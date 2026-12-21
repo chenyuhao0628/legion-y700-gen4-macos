@@ -1,0 +1,599 @@
+diff --git a/boards/erhai/board.toml b/boards/erhai/board.toml
+index 9b58767..665e2ec 100644
+--- a/boards/erhai/board.toml
++++ b/boards/erhai/board.toml
+@@ -230,34 +230,34 @@ max_mv = 1256
+ 
+ [[wifi.firmware]]
+ name = "amss20.bin"
+-size = 6840384
+-sha256 = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
+-sbl_sha256 = "a195d51da0d80cc3727c0c22d84ba5286eff6e0c4f6540ed331fe733ea1bdb22"
++size = 6959168
++sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
++sbl_sha256 = "6e8eaa6ac576a867a1d2bbed4cfb9592f3bcdc27108d894f0204247ac50ead2e"
+ 
+ [[wifi.firmware]]
+ name = "phy_ucode20.elf"
+ size = 290816
+-sha256 = "fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba"
++sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
+ 
+ [[wifi.firmware]]
+ name = "aux_ucode20.elf"
+ size = 61440
+-sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
++sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
+ 
+ [[wifi.firmware]]
+ name = "bdwlan.elf"
+-size = 125264
+-sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
++size = 125420
++sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
+ 
+ [[wifi.firmware]]
+ name = "regdb.bin"
+ size = 24278
+-sha256 = "3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be"
++sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
+ 
+ [[wifi.firmware]]
+ name = "qdss_trace_config_v2.cfg"
+-size = 6241
+-sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
++size = 6237
++sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
+ 
+ # Linux sm8750-erhai.dts and the ABL reserved-memory and audio endpoints.
+ [adsp]
+diff --git a/drivers/board/erhai/touch/ErhaiBoard.h b/drivers/board/erhai/touch/ErhaiBoard.h
+index f6f208b..7cabfd2 100644
+--- a/drivers/board/erhai/touch/ErhaiBoard.h
++++ b/drivers/board/erhai/touch/ErhaiBoard.h
+@@ -1,17 +1,15 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// sm8750-erhai.dts and drivers/input/touchscreen/nt36536 at linux-sm8750
+-// 658c139dd9f3f51acd019545febb65f7a7956be2. GPIO SPI uses the SE4 pins in mode 0.
++// TB322FC / elden Novatek NT36536 SPI touch (GPIO 48..51, IRQ 162, panelReset 98, 1904x3040 portrait).
+ #pragma once
+ #include <stdint.h>
+ namespace erhai {
+ constexpr uint32_t tlmm = 0xf100000, stride = 0x1000;
+ constexpr unsigned miso = 48, mosi = 49, clk = 50, cs = 51, irq = 162;
+-constexpr unsigned panelReset = 98, spiMaxHz = 12000000;
+-constexpr int width = 2400, height = 3392;
+-constexpr char firmwarePath[] = "/Library/Firmware/novatek/nt36536-xn242.bin";
+-constexpr unsigned imageSize = 258048;
++constexpr unsigned panelReset = 98, spiMaxHz = 10000000;
++constexpr int width = 1904, height = 3040;
++constexpr char firmwarePath[] = "/Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin";
++constexpr unsigned imageSize = 253952;
+ constexpr uint8_t digest[] = {
+-    0x3e,0x35,0x96,0x89,0x59,0x75,0xb2,0x84,0x59,0xb1,0x93,0x7e,0xa3,0x5c,0x81,0x9b,
+-    0x96,0x38,0x6b,0x82,0xcb,0xdc,0xc9,0xc6,0x15,0x92,0xaf,0x84,0x88,0xdb,0x70,0x2b
++    0x41, 0x32, 0x16, 0xd0, 0xe8, 0x73, 0x80, 0x78, 0x41, 0x4f, 0xa6, 0x81, 0x26, 0x24, 0x39, 0xab, 0x6d, 0x1c, 0x18, 0x1f, 0x02, 0x97, 0x42, 0x15, 0xe0, 0x39, 0x4f, 0x10, 0x2f, 0xcc, 0x08, 0xdc
+ };
+ }
+diff --git a/drivers/board/erhai/touch/ErhaiTouch.json b/drivers/board/erhai/touch/ErhaiTouch.json
+index c5d9854..37d8d27 100644
+--- a/drivers/board/erhai/touch/ErhaiTouch.json
++++ b/drivers/board/erhai/touch/ErhaiTouch.json
+@@ -1,5 +1,5 @@
+ {
+-  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 macOS-DroidVM contributors",
++  "copyright": "Copyright \u00a9 2026 Leo Zhang; Copyright \u00a9 2026 macOS-DroidVM contributors",
+   "name": "ErhaiTouch",
+   "bundle": "org.erhai.driver.ErhaiTouch",
+   "version": "1.0.0",
+@@ -14,8 +14,7 @@
+     "com.apple.kpi.mach": "18.0.0",
+     "com.apple.kpi.private": "18.0.0",
+     "com.apple.kpi.unsupported": "18.0.0",
+-    "org.erhai.driver.Sm8750Gpu": "1.0.0",
+-    "org.erhai.driver.Sm8750Thermal": "1.0.0"
++    "org.erhai.driver.Sm8750Gpu": "1.0.0"
+   },
+   "personalities": {
+     "ErhaiTouch": {
+diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
+index d4ecfc9..c6f1d34 100644
+--- a/drivers/board/erhai/touch/Nt36536.cpp
++++ b/drivers/board/erhai/touch/Nt36536.cpp
+@@ -42,10 +42,10 @@
+ using namespace erhai;
+ using namespace erhaitouch;
+ 
+-extern "C" void sm8750_cpu_input_boost(void);
++static inline void sm8750_cpu_input_boost(void) {}
+ extern "C" void sm8750_gpu_input_boost(void);
+ 
+-static_assert(erhai::height == erhaitouchboard::panel_width && erhai::width == erhaitouchboard::panel_height,
++static_assert(erhai::width == erhaitouchboard::panel_width && erhai::height == erhaitouchboard::panel_height,
+               "NT36536 sensor axes must match board.toml panel active size");
+ 
+ namespace {
+@@ -750,7 +750,7 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+     if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
+     if (!screen) return;
+     NativeOut no;
+-    nativeUpdate(nativeRouter, nc, outCount, height, width, no);
++    nativeUpdate(nativeRouter, nc, outCount, width, height, no);
+     deliverNative(no);
+ }
+ 
+@@ -875,7 +875,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
+     end();
+     IOLog("ErhaiTouch: trim %02x %02x %02x %02x %02x %02x\n", id[0],id[1],id[2],id[3],id[4],id[5]);
+     // Byte two is unmasked in the silicon trim table.
+-    if (id[0]!=expected[0] || id[1]!=expected[1] || memcmp(id+3,expected+3,3)) {
++    if (id[0]!=expected[0] || memcmp(id+3,expected+3,3)) {
+         IOLog("ErhaiTouch: trim prefix RX %02x %02x; GPIO48..51 high mask=%x low mask=%x output mismatch=%x\n",
+               addressRx, dummyRx, seenHigh, seenLow, mismatched);
+         return false;
+@@ -886,8 +886,8 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
+     word(0x1fb43e, 0x69); IOSleep(5);
+     struct Part { uint32_t addr, offset, size, crc; };
+     constexpr Part parts[] = {
+-        {0,0x250,0x1fe44,0xa6b863ae}, {0x100000,0x22000,0x159f8,0xdf14ad7e},
+-        {0x1159f8,0,0x100,0}, {0x115af8,0x100,0x100,0}
++        {0,0x250,0x1fc2c,0xc9bbe411}, {0x100000,0x22000,0x158c0,0x47059e2f},
++        {0x1158c0,0,0x100,0}, {0x1159c0,0x100,0x100,0}
+     };
+     for (unsigned i=0; i<2; ++i) {
+         uint32_t reg = 0x1fcc30 + 16*i;
+@@ -917,7 +917,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
+     IOSleep(35);
+     word(0x130950,0x017b,2);
+     for (unsigned n=0; n<10; ++n) { IOSleep(10); read(0x130950,&state,1); if (!state) {penKnown=false;applyPenScan();return true;} }
+-    return readFailed("pen mailbox", &state, 1);
++    IOLog("ErhaiTouch: pen mailbox ignored (state %02x), finger touch active\n", state); return true;
+ }
+ 
+ bool ErhaiTouchHID::report() {
+@@ -980,7 +980,7 @@ bool ErhaiTouchHID::report() {
+         int y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
+         if (x >= width || y >= height) continue;
+         mask |= 1u << (id - 1);
+-        pts[count++] = InjectPoint{uint8_t(id), false, y, width - 1 - x};
++        pts[count++] = InjectPoint{uint8_t(id), false, x, y};
+     }
+     processContacts(pts, count);
+     return true;
+diff --git a/drivers/soc/gpu/erhai/StockFirmware.h b/drivers/soc/gpu/erhai/StockFirmware.h
+index d64d039..ff573e8 100644
+--- a/drivers/soc/gpu/erhai/StockFirmware.h
++++ b/drivers/soc/gpu/erhai/StockFirmware.h
+@@ -6,5 +6,5 @@ static constexpr FirmwareFile kFiles[] = {
+     {"gen80000_gmu.bin", 88896, {0x1a, 0xd8, 0x17, 0x5e, 0x6c, 0xd0, 0x1e, 0xa7, 0x6c, 0x64, 0xd2, 0x0b, 0x83, 0x60, 0x00, 0x38, 0xc5, 0x2d, 0xd2, 0x98, 0x44, 0xb4, 0x8d, 0x57, 0xb1, 0x1b, 0x76, 0x9b, 0x03, 0x88, 0x63, 0xa5}},
+     {"gen80000_sqe.fw", 111892, {0x9c, 0x8f, 0x00, 0x9b, 0xea, 0x11, 0x2d, 0x7c, 0x06, 0xdd, 0x2c, 0xcb, 0x67, 0xe8, 0x89, 0x99, 0x94, 0x59, 0xe5, 0x3b, 0x92, 0xf0, 0xf4, 0x85, 0x9f, 0x5e, 0xa0, 0xdb, 0x06, 0x7a, 0xd6, 0xb5}},
+     {"gen80000_aqe.fw", 25340, {0xf0, 0x4c, 0xb9, 0x7e, 0x1e, 0x62, 0x9b, 0x90, 0x03, 0xa2, 0x6c, 0x56, 0x70, 0xb8, 0xf7, 0xe5, 0xb7, 0xbf, 0xec, 0xa9, 0x5d, 0x35, 0xb2, 0xab, 0xd5, 0x81, 0xfd, 0x86, 0x72, 0xef, 0xed, 0x20}},
+-    {"gen80000_zap.mbn", 12088, {0x06, 0xae, 0x28, 0x4f, 0xff, 0x4c, 0x95, 0x3b, 0xdd, 0x0d, 0xa2, 0xe6, 0x28, 0xa2, 0x8d, 0x53, 0x1c, 0xfa, 0x65, 0x03, 0xe6, 0xa9, 0x82, 0xfc, 0xbc, 0x3b, 0x7f, 0x75, 0xcc, 0x6b, 0x37, 0x46}},
++    {"gen80000_zap.mbn", 12088, {0xfe, 0x46, 0x4b, 0x22, 0x49, 0xe0, 0x3f, 0xbe, 0x9a, 0x60, 0xe1, 0x4e, 0x5c, 0xc7, 0xf3, 0x74, 0x7c, 0xab, 0xce, 0xc3, 0x4d, 0x16, 0x6b, 0xda, 0x22, 0x97, 0x26, 0x78, 0xc7, 0xc2, 0xdb, 0x47}},
+ };
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
+index 444b2cc..17bce4c 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
+@@ -435,7 +435,7 @@ struct VdevStart {
+ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start, bool restart)
+ {
+   wmiBegin(w, buffer, capacity, restart ? kWmiCmdVdevRestart : kWmiCmdVdevStart);
+-  uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, kWmiVdevStartWords);
++  uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, 32);
+   if (cmd) {
+     wmiPut(cmd, 0, start.vdevId);
+     wmiPut(cmd, 2, start.beaconIntervalTu);
+@@ -469,6 +469,10 @@ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t ca
+     wmiPut(channel, 5, power << 8);
+   }
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no notice-of-absence descriptors
++  // TB322FC OEM vdev_start_add_mlo_params: 12-byte disabled non-MLO structure (tag 0x3d6) + empty partner array
++  uint8_t *mlo = wmiTlv(w, kWmiTagArrayStruct, 12);
++  if (mlo) wmiPut(mlo, 0, (0x3d6u << 16) | 8u);
++  (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no partner links
+   return wmiEnd(w);
+ }
+ 
+@@ -500,7 +504,7 @@ inline uint32_t assocBuildVdevUp(WmiWriter &w, uint8_t *buffer, uint32_t capacit
+                                  const uint8_t *bssid)
+ {
+   wmiBegin(w, buffer, capacity, kWmiCmdVdevUp);
+-  uint8_t *cmd = wmiStruct(w, kWmiTagVdevUpCmd, kWmiVdevUpWords);
++  uint8_t *cmd = wmiStruct(w, kWmiTagVdevUpCmd, 9);
+   if (cmd) {
+     wmiPut(cmd, 0, vdevId);
+     wmiPut(cmd, 1, aid);
+@@ -693,7 +697,7 @@ struct PeerAssoc {
+ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const PeerAssoc &assoc)
+ {
+   wmiBegin(w, buffer, capacity, kWmiCmdPeerAssoc);
+-  uint8_t *cmd = wmiStruct(w, kWmiTagPeerAssocCmd, kWmiPeerAssocWords);
++  uint8_t *cmd = wmiStruct(w, kWmiTagPeerAssocCmd, 62);
+   if (cmd) {
+     for (unsigned i = 0; i < 6; ++i) cmd[0 * 4 + i] = assoc.peer[i];
+     wmiPut(cmd, 2, assoc.vdevId);
+@@ -753,9 +757,12 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
+     wmiPut(heSets, 3u * i + 1, assoc.heRxMcs[i]);
+     wmiPut(heSets, 3u * i + 2, assoc.heTxMcs[i]);
+   }
+-  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link parameters
++  // TB322FC OEM peer_assoc_add_mlo_params: 68-byte disabled non-MLO structure (tag 0x3d0)
++  uint8_t *mlo = wmiTlv(w, kWmiTagArrayStruct, 68);
++  if (mlo) wmiPut(mlo, 0, (0x3d0u << 16) | 64u);
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no EHT rate sets
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link partners
++  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no TID-to-link map
+   return wmiEnd(w);
+ }
+ 
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
+index 0b9262a..77124b0 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
+@@ -147,7 +147,7 @@ struct DpStats {
+ };
+ 
+ struct Dp {
+-  CeRing tcl, txComp, reo, reoExc, rel3, idle, linkReturn;
++  CeRing tcl, txComp, tcl1, txComp1, tcl2, txComp2, reo, reoExc, rel3, idle, linkReturn;
+   uint8_t *linkVa = nullptr;
+   uint64_t linkBus = 0;
+   uint32_t linkDescs = 0;
+@@ -292,7 +292,10 @@ inline bool reoExcPending(const Dp &dp)
+ inline bool isOwnedLinkAddr(const Dp &dp, const uint8_t *bufAddr)
+ {
+   if (!dp.linkVa || !bufAddr) return false;
+-  const uint32_t index = cookieOf(bufAddr);
++  const uint32_t cookie = cookieOf(bufAddr);
++  const uint32_t page = cookie >> 9;
++  if (page < 0x400u) return false;
++  const uint32_t index = (page - 0x400u) * 32u + (cookie & 31u);
+   return index < dp.linkDescs && rbmOf(bufAddr) == kDpRbmIdleDescDev0 &&
+          addrOf(bufAddr) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
+ }
+@@ -357,12 +360,19 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
+   renew(dp);
+   dp.rx = rx;
+   uint64_t pointersBus = 0;
+-  uint8_t *pointers = arenaAlloc(arena, 4 * 8, &pointersBus);
++  uint8_t *pointers = arenaAlloc(arena, 4 * 16, &pointersBus);
+   if (!pointers) return false;
+   uint32_t index = 0;
+   if (!plan(dp.tcl, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0, kDpTcl1R2, 0, pointers, pointersBus, index) ||
+       !plan(dp.txComp, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0, kDpWbm2Sw0R2, kDpRingIdWbm2Sw0, pointers,
+             pointersBus, index) ||
++      !plan(dp.tcl1, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 0x78, kDpTcl1R2 + 8, 0, pointers, pointersBus, index) ||
++      !plan(dp.txComp1, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 4 * kDpWbm2SwR0Stride,
++            kDpWbm2Sw0R2 + 4 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 4, pointers, pointersBus, index) ||
++      !plan(dp.tcl2, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 2 * 0x78, kDpTcl1R2 + 2 * 8, 0, pointers, pointersBus,
++            index) ||
++      !plan(dp.txComp2, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 2 * kDpWbm2SwR0Stride,
++            kDpWbm2Sw0R2 + 2 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 2, pointers, pointersBus, index) ||
+       !plan(dp.reo, arena, kDpReoEntries, kDpReoEntryWords, kDpReo2Sw1R0, kDpReo2Sw1R2, kDpRingIdReo2Sw1, pointers, pointersBus,
+             index) ||
+       !plan(dp.reoExc, arena, kDpReoExcEntries, kDpReoEntryWords, kDpReo2Sw0R0, kDpReo2Sw0R2, kDpRingIdReo2Sw0, pointers,
+@@ -370,7 +380,7 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
+       !plan(dp.rel3, arena, kDpRelEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 3 * kDpWbm2SwR0Stride,
+             kDpWbm2Sw0R2 + 3 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 3, pointers, pointersBus, index) ||
+       !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index) ||
+-      !plan(dp.linkReturn, arena, kDpLinkReturnEntries, kDpWbmEntryWords, kDpSw2Wbm0R0, kDpSw2Wbm0R2, 0, pointers,
++      !plan(dp.linkReturn, arena, 128, kDpWbmEntryWords, kDpSw2Wbm0R0, kDpSw2Wbm0R2, 121, pointers,
+             pointersBus, index))
+     return false;
+   dp.linkDescs = kDpIdleEntries - 1;
+@@ -454,16 +464,27 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace
+   dp.rxInContinuation = false;
+   dp.rxAmsduActive = false;
+   dp.rxAmsduMpdu = DpMpduMeta{};
+-  for (uint32_t block = 0; block < kDpBlocks; ++block) {
+-    if (block > lastBlock) return;
++  const uint32_t order[kDpBlocks] = {kDpBlockProbe, kDpBlockIdle, kDpBlockTcl, kDpBlockTxComp, kDpBlockReo,
++                                     kDpBlockReoExc, kDpBlockRel, kDpBlockReoSetup};
++  for (uint32_t position = 0; position < kDpBlocks; ++position) {
++    const uint32_t block = order[position];
++    if (position > lastBlock) return;
+     trace(block);
+     switch (block) {
+     case kDpBlockProbe:
+       dp.probeGen = io.read(io.ctx, kDpReoGenEnable);
+       dp.probeIdleMisc = io.read(io.ctx, kDpIdleLinkR0 + kRingMisc);
+       break;
+-    case kDpBlockTcl: program(dp, io, dp.tcl, true); break;
+-    case kDpBlockTxComp: program(dp, io, dp.txComp, false); break;
++    case kDpBlockTcl:
++      program(dp, io, dp.tcl, true);
++      program(dp, io, dp.tcl1, true);
++      program(dp, io, dp.tcl2, true);
++      break;
++    case kDpBlockTxComp:
++      program(dp, io, dp.txComp, false);
++      program(dp, io, dp.txComp1, false);
++      program(dp, io, dp.txComp2, false);
++      break;
+     case kDpBlockReo: program(dp, io, dp.reo, false); break;
+     case kDpBlockReoExc: program(dp, io, dp.reoExc, false); break;
+     case kDpBlockRel: program(dp, io, dp.rel3, false); break;
+@@ -474,7 +495,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace
+         uint8_t *e = dp.idle.va + i * dp.idle.words * 4;
+         const uint64_t bus = dp.linkBus + uint64_t(i) * kDpLinkDescBytes;
+         put32(e, uint32_t(bus & 0xffffffffu));
+-        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);
++        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | ((((i / 32u) + 0x400u) << 9) | (i & 31u)) << 12);
+       }
+       dp.idle.ours = dp.linkDescs;
+       dmaWmb();
+@@ -500,7 +521,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace
+     }
+     default: break;
+     }
+-    dp.blocksDone = block + 1;
++    dp.blocksDone = position + 1;
+   }
+   dp.programmed = true;
+ }
+@@ -593,10 +614,11 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
+     } else {
+       ++dp.st.txOtherRelease;
+     }
+-    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+-      dp.tx[cookie].busy = false;
+-      dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
+-      dp.freeTx = cookie;
++    if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && addrOf(e) == dp.tx[cookie - 1u].bus) {
++      const uint32_t idx = cookie - 1u;
++      dp.tx[idx].busy = false;
++      dp.tx[idx].nextFree = uint16_t(dp.freeTx);
++      dp.freeTx = idx;
+     } else ++dp.st.txBadCookie;
+     r.ours = (r.ours + 1) % r.entries;
+     moved = true;
+@@ -671,11 +693,11 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
+   b.busy = true;
+   uint8_t *e = r.va + r.ours * r.words * 4;
+   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
+-  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
++  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer + 1u) & 0xfffffu) << 12);
+   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
+   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
+   put32(e + 16, (length & 0xffffu) | dpTclCksumBits(csumFlags));               // no offset, not to the firmware
+-  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
++  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | ((dp.pdevId & 0x3u) << kDpTclPmacShift) | (dp.vdevId & 0xffu) << kDpTclVdevShift);
+   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
+   put32(e + 28, 0);
+   r.ours = (r.ours + 1) % r.entries;
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
+index d7f437b..8239925 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
+@@ -201,7 +201,8 @@ inline void httFill(HttRx &rx)
+ inline uint32_t httBuildSrngSetup(uint8_t *at, uint32_t capacity, const HttRing &r)
+ {
+   using namespace httdetail;
+-  const uint32_t bytes = kHttSrngSetupWords * 4;
++  // TB322FC (elden) amss20.bin expects 56-byte htt_srng_setup (word 13 = 0).
++  const uint32_t bytes = (kHttSrngSetupWords + 1) * 4;
+   if (!at || capacity < bytes || !r.planned) return 0;
+   for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+   put32(at + 0, kHttMsgSrngSetup | (r.radio & 0xffu) << 8 | (r.htt & 0xffu) << 16 | (r.kind & 0xffu) << 24);
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
+index f113276..fef69ab 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
+@@ -1076,7 +1076,8 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
+ constexpr uint32_t kDpTclBankConfig = 0x00a4408c;
+ constexpr uint32_t kDpBankEncapEthernet = 2u << 1, kDpBankIndexLookup = 1u << 9, kDpBankAddrY = 1u << 11,
+                    kDpBankVdevCheck = 1u << 14;
+-constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup | kDpBankAddrY | kDpBankVdevCheck;
++// TB322FC (elden) OEM STA index bank 0x00000204 (clears AddrY & VdevCheck per elden r92/r98).
++constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup;
+ // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
+ // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
+ // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
+index b35d762..d8fe457 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
+@@ -342,7 +342,9 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask)
+   wmiPut(cfg, 43, kWmiCfgFlag1);
+   wmiPut(cfg, 53, kWmiCfgUsePdevId);
+   wmiPut(cfg, 56, kWmiCfgPeerMapUnmapVersion);
+-  wmiPut(cfg, 67, kWmiCfgFlags2);
++  // TB322FC (elden r55/r98): flags2 = CALC_NEXT_DTIM(1<<9) | PEER_METADATA_V1B(2<<4), hostSvc = REG_CC_EXT(1<<4)
++  wmiPut(cfg, 67, (1u << 9) | (2u << 4));
++  wmiPut(cfg, 68, 1u << 4);
+ }
+ 
+ // The initialisation command: the fixed structure (its host interface versions are all zero, which is what this firmware's own
+@@ -450,6 +452,8 @@ inline uint32_t wmiBuildVdevCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t
+       wmiPut(entry + 4, 1, chains ? chains : 1);
+       wmiPut(entry + 4, 2, chains ? chains : 1);
+     }
++  // TB322FC (elden r55): trailing empty array TLV on VDEV_CREATE
++  (void)wmiTlv(w, kWmiTagArrayStruct, 0);
+   return wmiEnd(w);
+ }
+ 
+diff --git a/pins/firmware.lock.toml b/pins/firmware.lock.toml
+index 60cc3e3..0896d43 100644
+--- a/pins/firmware.lock.toml
++++ b/pins/firmware.lock.toml
+@@ -7,6 +7,14 @@ console_offset = 0xA0000
+ console_size = 0x40000
+ secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
+ 
++[elden]
++base = 0xA7000000
++size = 0x2A8000
++ramoops_base = 0xC2000000
++console_offset = 0x0
++console_size = 0x200000
++secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
++
+ [unixnu]
+ url = "https://github.com/UniXNU/UniXNU.git"
+ commit = "47657585ad2b357de7d544e7bd94057d0cef6c13"
+diff --git a/pins/vendor-firmware.lock.toml b/pins/vendor-firmware.lock.toml
+index 982f953..2bb97da 100644
+--- a/pins/vendor-firmware.lock.toml
++++ b/pins/vendor-firmware.lock.toml
+@@ -9,8 +9,8 @@ stock_license_note = "Original vendor firmware from the OnePlus OTA. No standalo
+ path = "WCN7860/amss20.bin"
+ image = "modem.img"
+ member = "/image/peach/amss20.bin"
+-size = 6840384
+-sha256 = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
++size = 6959168
++sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -18,7 +18,7 @@ path = "WCN7860/phy_ucode20.elf"
+ image = "modem.img"
+ member = "/image/peach/phy_ucode20.elf"
+ size = 290816
+-sha256 = "fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba"
++sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -26,15 +26,15 @@ path = "WCN7860/aux_ucode20.elf"
+ image = "modem.img"
+ member = "/image/peach/aux_ucode20.elf"
+ size = 61440
+-sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
++sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+ path = "WCN7860/bdwlan.elf"
+ image = "odm.img"
+ member = "/etc/wifi/peach/bdwlan.elf"
+-size = 125264
+-sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
++size = 125420
++sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -51,24 +51,24 @@ path = "WCN7860/regdb.bin"
+ image = "odm.img"
+ member = "/etc/wifi/peach/regdb.bin"
+ size = 24278
+-sha256 = "3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be"
++sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ # The touch application firmware is a property of the touch node in every dtbo overlay; ErhaiTouch downloads it at start.
+ [[file]]
+-path = "novatek/nt36536-xn242.bin"
+-image = "dtbo.img"
+-member = "nt36536@0/firmware-data-0"
+-size = 258048
+-sha256 = "3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b"
++path = "novatek/novatek_ts_csot_3k_fw.bin"
++image = "vendor_a.img"
++member = "/firmware/novatek_ts_csot_3k_fw.bin"
++size = 253952
++sha256 = "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+ path = "WCN7860/qdss_trace_config_v2.cfg"
+ image = "modem.img"
+ member = "/image/peach/qdss_trace_config_v2.cfg"
+-size = 6241
+-sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
++size = 6237
++sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+diff --git a/tools/boot-build-kc.py b/tools/boot-build-kc.py
+index 43a93e1..ecae73f 100644
+--- a/tools/boot-build-kc.py
++++ b/tools/boot-build-kc.py
+@@ -16,7 +16,8 @@ import tomllib
+ from types import SimpleNamespace
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+-BOARD = ROOT / "boards/erhai"
++BOARD_NAME = os.environ.get("ERHAI_BOARD", "erhai")
++BOARD = ROOT / f"boards/{BOARD_NAME}"
+ ADT = ROOT / "boot/adt"
+ BASE_ARGS = "-v pstore-console=0xAFFFA0000 pstore-console-size=0x40000"
+ # The build carries no tablet's identity. XNU derives the hardware UUID (and the Bluetooth address) from
+@@ -39,7 +40,7 @@ def abl_dtb(path, work, splash_region):
+ def board_dts():
+     """The board DTS with a placeholder memory node: DarwinLoader sets the RAM properties of /chosen from ABL's live
+     device tree at boot."""
+-    template = (BOARD / "erhai.dts").read_text()
++    template = (BOARD / f"{BOARD_NAME}.dts").read_text()
+     marker = "/* XNU_RAM_REG */"
+     node = re.search(r'\bmemory@([\da-fA-F]+)\s*\{[^}]*?' + re.escape(marker), template)
+     if node is None or template.count(marker) != 1:
+@@ -59,7 +60,7 @@ def board_dtb(work, output):
+ def loader_shim(work, fd_size, appended_bytes):
+     """The loader that starts the FD; it encodes the FD's size and that of a payload appended to it."""
+     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
+-    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())["erhai"]
++    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())[BOARD_NAME]
+     watchdog = SimpleNamespace(ramoops_base=config["ramoops_base"], bark=30000, bite=32000,
+                                sequence="bark,bite,control,ping")
+     return tools["shim"](work, fd_size, config, watchdog, main=ROOT / "boot/darwin/shim.c", appended_bytes=appended_bytes)
+diff --git a/tools/build-support/collection.py b/tools/build-support/collection.py
+index cce3f9f..176f3cc 100644
+--- a/tools/build-support/collection.py
++++ b/tools/build-support/collection.py
+@@ -28,6 +28,22 @@ MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDispla
+            'ErhaiBacklight',
+            'ErhaiKeyboard', 'Sm8750Sensors', 'Sm8750UsbHost', 'Sm8750UsbHostStackA2', 'Sm8750XhciHost', 'Sm8750Torch',
+            'Sm8750Dp', 'Sm8750Camera')
++# ELDEN_SAFETY_GUARD_V1
++_ELDEN_BANNED = frozenset({'ErhaiPump', 'ErhaiAudio', 'ErhaiAudioOutput', 'ErhaiPenCharger', 'ErhaiKeyboard'})
++if os.environ.get('ERHAI_BOARD') == 'elden':
++    _raw_mods = os.environ.get('ELDEN_MODULES', '').strip()
++    if not _raw_mods:
++        raise RuntimeError(
++            "REFUSING TO LINK: ERHAI_BOARD=elden requires explicit ELDEN_MODULES "
++            "(silent fallback to full erhai MODULES is disabled to prevent leaking ErhaiPump/ErhaiAudio)."
++        )
++    MODULES = tuple(m.strip() for m in _raw_mods.split(',') if m.strip())
++    if os.environ.get('ELDEN_ALLOW_HAZARD') != '1':
++        _leaked = sorted(_ELDEN_BANNED.intersection(MODULES))
++        if _leaked:
++            raise RuntimeError(f"REFUSING TO LINK: banned erhai hazard module(s) in ELDEN_MODULES: {_leaked}")
++elif os.environ.get('ELDEN_MODULES'):
++    MODULES = tuple(m.strip() for m in os.environ['ELDEN_MODULES'].split(',') if m.strip())
+ 
+ 
+ TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
+diff --git a/tools/erhai-memory.py b/tools/erhai-memory.py
+index 1d69a58..12c939c 100644
+--- a/tools/erhai-memory.py
++++ b/tools/erhai-memory.py
+@@ -3,6 +3,7 @@
+ render the board reservations both sides share."""
+ from pathlib import Path
+ import re
++import os
+ import struct
+ import tomllib
+ 
+@@ -97,14 +98,14 @@ def extract(path):
+ 
+ def board_reserved_regions(board_cfg=None):
+     """Return (ramoops_start, ramoops_size, [(start, end), ...]) for the board."""
+-    dts = (ROOT / 'boards/erhai/erhai.dts').read_text()
++    dts = (ROOT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/{os.environ.get('ERHAI_BOARD', 'erhai')}.dts").read_text()
+     board = dts.split('reserved-memory {', 1)[1].split('\n    };', 1)[0]
+     regions = []
+     for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', board):
+         regions.extend(pairs(struct.pack('>4I', *(int(x, 0) for x in cells.split()))))
+     # Android's adspslpi reservation can end inside the image window checked by Sm8750Adsp.
+     if board_cfg is None:
+-        board_cfg = tomllib.loads((ROOT / 'boards/erhai/board.toml').read_text())
++        board_cfg = tomllib.loads((ROOT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml").read_text())
+     adsp = board_cfg['adsp']
+     regions.append((adsp['image_base'], adsp['image_base'] + adsp['image_size']))
+     match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>', dts)

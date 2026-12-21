@@ -1,0 +1,47 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+legion-y700-gen4-macos: Bare-metal macOS 27.3 bring-up, board patches, and
+pre-flash safety tooling for the Lenovo Legion Y700 Gen 4 (TB322FC / elden)
+Copyright (c) 2026 chenyuhao0628 and contributors
+
+Non-Affiliation & Zero Proprietary Binaries Notice
+--------------------------------------------------
+This project is an independent community hardware bring-up effort and is NOT
+affiliated with, endorsed by, or sponsored by Apple Inc., Lenovo Group Ltd.,
+Qualcomm Incorporated, or OnePlus Technology Co., Ltd.
+
+This repository distributes ONLY source code, board descriptions, text patches,
+SHA-256 firmware verification pins, safety gates, and documentation.
+It contains and distributes:
+  - NO Apple macOS images, kernels, KDKs, frameworks, or proprietary binaries
+  - NO Lenovo or Qualcomm closed-source firmware (.mbn, .elf, .bin, .fw, .img)
+  - NO Firehose programmers or pre-built BOOT.BIN / esp.fat images
+
+Each user must legally obtain macOS build inputs and extract stock firmware
+from their own TB322FC device locally. Build outputs MUST NOT be redistributed.
+
+Upstream & Community Attribution
+--------------------------------
+This work stands on the shoulders of the SM8750 open-source & UniXNU community:
+
+1. yzddmr6/onepluspad-2pro-macos (pinned baseline: v0.14.0, commit 190aa67ffd30)
+   License: BSD-2-Clause-Patent (plus component licenses listed in upstream NOTICE)
+   Role: Core SM8750 bare-metal macOS 27.3 kernel collection linker, drivers
+   (Sm8750Gpu, ErhaiTouch, Sm8750Dwc3, Sm8750Wifi, etc.), and build pipeline.
+   The patch in patches/onepluspad-2pro-macos-v0.14.0-elden.patch applies cleanly
+   on top of v0.14.0 and preserves all upstream SPDX headers and attribution.
+
+2. xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux
+   Role: Mainline Linux device tree (DTS) and hardware bring-up reference for
+   Lenovo Legion Y700 Gen 4 (TB322FC / elden), documenting dual USB-C muxing
+   (TLMM GPIO 29), external NXP PTN3222 eUSB2 repeater, display geometry, and
+   peripheral pinouts/rails.
+
+3. jerry-2009/UNIXNU_elden
+   Role: Board-specific UniXNU reference for TB322FC (elden), including WCN7851
+   Peach firmware protocol findings (HTT SRNG 56B, DP bank 0x0204, Peach 16K
+   idle-link cookies, SW2WBM ringId=121, OEM-WIRE WMI extensions), AW99706
+   backlight register details, and WCN7851 Bluetooth firmware conventions.
+
+4. Droid-VM/macOS-DroidVM, lenzhang/UniXNU-xiaomipad8pro, Mesa / Turnip
+   (Freedreno), and the broader Qualcomm SM8750 mainline Linux community.

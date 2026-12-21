@@ -1,0 +1,326 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# DRAFT board contract for Lenovo Legion Y700 Gen 4 (TB322FC / elden / SM8750P 16+512).
+# Every numeric value below comes from verified TB322FC DTB06/DTBO51, rawprogram0/4.xml,
+# live ADB hardware probe, UNIXNU_elden, or elden-linux. Items marked TODO(stage2/3)
+# must NOT be enabled during Stage 1 diagnostic boot.
+
+[payload.adt]
+chip_id = "6050"
+unique_chip_id = "required"
+packed_data_ramdisk = true
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+
+[adt.root.string]
+model = "Mac17,11"
+target-type = "K114c"
+target-sub-type = "K114cAP"
+compatible = "K114cAP"
+
+[adt.chosen.string]
+osenvironment = "main"
+crypto-hash-method = "sha2-384"
+owner-preboot-uuid = "0BAB6062-B9B4-4F63-BA6D-B774C1509568"
+boot-uuid = "8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6"
+
+[adt.chosen.u32]
+board-id = 4
+security-domain = 1
+kernel-ctrr-to-be-enabled = 0
+display-scale = 2
+
+[adt.chosen.bytes]
+boot-manifest-hash = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
+mac-address-wifi0 = "025049414e01"
+
+[adt.chosen.asmb.u64]
+lp-sip0 = 2
+
+[adt.chosen.asmb.u32]
+lp-sip1 = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 0
+
+[adt.product.u32]
+udid-version = 2
+
+[adt.product.string]
+product-name = "Lenovo Legion Y700 Gen 4"
+product-soc-name = "Snapdragon 8 Elite"
+fdr-product-type = "Mac17,11"
+sub-product-type = "Mac17,11"
+
+# Verified from live ADB dumpsys display + dtbo_51.dts (nt36523/nt36536 3k 165Hz CPHY dual-DSI).
+# Stage 1 uses ABL GOP framebuffer only; Stage 2 fills exact on_commands/DSC/power GPIOs.
+[display.panel]
+model = "CSOT PP8807HB1-1 (elden 8.8-inch)"
+size_mm = [118, 189]
+active = [1904, 3040]
+# TODO(stage2): import verified on_commands, DSC 1.2 block, and power GPIOs from elden-linux DTS.
+
+[[display.panel.modes]]
+hz = 120
+horizontal_per_link = [138, 16, 16]
+vertical = [26, 2, 230]  # TODO(stage2): verify exact vertical porch from dtbo_51 timing node
+
+[display.backlight]
+# Verified from UNIXNU_elden EldenBacklightResources.h + live I2C node 4-0076:
+# AW99706 on QUPv3 wrapper2 SE2 (I2C10, 0x00888000), SDA=GPIO8, SCL=GPIO9, HWEN=GPIO88.
+controller = "aw99706"
+tlmm = 0x0f100000
+se_base = 0x00888000
+i2c_pins = [[8, 9]]
+hwen_gpio = 88
+address = 0x76
+
+[touch]
+# Verified from dtbo_51.dts novatek@0 (novatek,NVT-ts-spi) + live spi0.0 + NVTCapacitivePen.
+controller = "novatek,NVT-ts-spi"
+irq_gpio = 162
+pen_support = true
+# TODO(stage2): extract novatek_ts_csot_3k_fw.bin (253952 B) and verify SPI pins/reset GPIO.
+
+[adsp]
+# Verified from TB322FC vendor_dtb_06.dts (note: adspslpi size is 0x3a80000, NOT erhai 0x5080000).
+image_base = 0x9ee00000
+image_size = 0x03a80000
+dtb_base = 0x9ed80000
+dtb_size = 0x80000
+smem = 0x81d00000
+smem_size = 0x200000
+mutex = 0x01f43000
+ipcc = 0x00406000
+aoss = 0x0c300000
+rsc_drv = 0x16520000
+rsc_tcs_offset = 0xd00
+cmd_db = 0x81c60000
+cmd_db_size = 0x20000
+soccp_base = 0x9ec00000
+soccp_size = 0x180000
+
+[audio]
+# Verified from dtbo_51.dts + live I2C: dual AW882xx SmartPA at 0x34 and 0x37 (NOT erhai 6x AW88261).
+# TODO(stage3): disabled in Stage 1/2; must add attenuation & speaker protection before enabling.
+enabled = false
+smartpa_addresses = [0x34, 0x37]
+
+[power]
+# Dual USB-C UCSI ports verified via /sys/class/power_supply/ucsi1 & ucsi2.
+# OPlus SC8547A charge pump MUST remain disabled on elden.
+battery_layout = "lenovo-elden"
+glink_channel = "PMIC_RTR_ADSP_APPS"
+ucsi_connectors = [1, 2]
+pump_enabled = false
+
+[thermal]
+# Verified from UNIXNU_elden EldenAdcResources.h:
+# USB1: SID 7, AMUX 0x47 (Gen4); USB2: SID 1, AMUX 0x47 (Gen3).
+connectors = [
+    { name = "usb1-connector", sid = 7, amux = 0x47, gen = 4 },
+    { name = "usb2-connector", sid = 1, amux = 0x47, gen = 3 },
+]
+
+[rtc]
+# Verified from elden-linux 0002-arm64-dts-qcom-sm8750-elden-pmk8550-rtc-offset.patch.
+sdam_offset = 0xb0
+
+[gpu]
+# Verified from vendor_dtb_06.dts (Adreno830v2, gmu@3d37000).
+memory = "paged"
+mapped_cap_mib = 0
+render_reserve_mib = 1536
+idle_mode = 2
+idle_ddr_level = 8
+
+[video]
+carveout_base = 0x9c300000
+carveout_size = 0x800000
+# Stage 1/2 default: disable HW video decode (sm8750-video-vt=0) until vpu35_p4.mbn is validated.
+enabled = false
+
+[sensors]
+# Verified from TB322FC vendor_dtb_06.dts + dtbo_51.dts + elden-linux ramoops@0xc2000000.
+# TODO(stage1): cross-check full live ABL reserved-memory once RAM FDT dump is collected.
+reserved = [
+    ["gunyah-hyp", 0x80000000, 0x1200000],
+    ["cpucp", 0x81200000, 0x200000],
+    ["aop-image", 0x81c00000, 0x60000],
+    ["aop-cmd-db", 0x81c60000, 0x20000],
+    ["aop-tme-uefi-merged", 0x81c80000, 0x74000],
+    ["smem", 0x81d00000, 0x200000],
+    ["cpucp-scandump", 0x82000000, 0x380000],
+    ["adsp-mhi", 0x82380000, 0x20000],
+    ["soccp-sdi", 0x823a0000, 0x40000],
+    ["tz-stat", 0x82700000, 0x100000],
+    ["qdss", 0x82800000, 0x2000000],
+    ["dsm-partition-1", 0x84a00000, 0x4900000],
+    ["dsm-partition-2", 0x89300000, 0xa80000],
+    ["mpss", 0x8ba00000, 0xf600000],
+    ["q6-mpss-dtb", 0x9b000000, 0x80000],
+    ["ipa-fw", 0x9b080000, 0x10000],
+    ["ipa-gsi", 0x9b090000, 0xa000],
+    ["gpu-micro-code", 0x9b09a000, 0x2000],
+    ["spss", 0x9b0a0000, 0x1e0000],
+    ["camera", 0x9b300000, 0x800000],
+    ["camera-2", 0x9bb00000, 0x800000],
+    ["video", 0x9c300000, 0x800000],
+    ["cvp", 0x9cb00000, 0x700000],
+    ["cdsp", 0x9d200000, 0x1900000],
+    ["q6-cdsp-dtb", 0x9eb00000, 0x80000],
+    ["soccp", 0x9ec00000, 0x180000],
+    ["q6-adsp-dtb", 0x9ed80000, 0x80000],
+    ["adspslpi", 0x9ee00000, 0x3a80000],
+    ["hwfence-shbuf", 0xd4e23000, 0x2dd000],
+    ["tz-merged", 0xd8000000, 0x600000],
+    ["cont-splash", 0xfc800000, 0x2b00000],
+    ["llcc-lpi", 0xff800000, 0x800000],
+    ["ramoops", 0xc2000000, 0x400000],
+]
+
+# Verified from rawprogram0.xml (TB322FC 512 GB 22 GiB super layout; userdata is sda16).
+# DO NOT use erhai installer on this table without Stage 3 layout.py adaptation.
+[installer]
+disk = "/dev/sda"
+sector_bytes = 4096
+userdata_first_lba = 5972392
+alignment_bytes = 8388608
+android_gib = 16
+linux_root_gib = 60
+macos_nvram_mib = 8
+macos_gib = 64
+
+[[installer.protected]]
+number = 1
+first = 6
+last = 773
+name = "proinfo"
+
+[[installer.protected]]
+number = 2
+first = 774
+last = 901
+name = "lenovolock"
+
+[[installer.protected]]
+number = 3
+first = 902
+last = 77701
+name = "lenovocust"
+
+[[installer.protected]]
+number = 4
+first = 77702
+last = 81797
+name = "lenovoraw"
+
+[[installer.protected]]
+number = 5
+first = 81798
+last = 81799
+name = "ssd"
+
+[[installer.protected]]
+number = 6
+first = 81800
+last = 89991
+name = "persist"
+
+[[installer.protected]]
+number = 7
+first = 89992
+last = 90247
+name = "misc"
+
+[[installer.protected]]
+number = 8
+first = 90248
+last = 90375
+name = "keystore"
+
+[[installer.protected]]
+number = 9
+first = 90376
+last = 90503
+name = "frp"
+
+[[installer.protected]]
+number = 10
+first = 90504
+last = 5857671
+name = "super"
+
+[[installer.protected]]
+number = 11
+first = 5857672
+last = 5857687
+name = "vbmeta_system_a"
+
+[[installer.protected]]
+number = 12
+first = 5857688
+last = 5857703
+name = "vbmeta_system_b"
+
+[[installer.protected]]
+number = 13
+first = 5857704
+last = 5874087
+name = "metadata"
+
+[[installer.protected]]
+number = 14
+first = 5874088
+last = 5939623
+name = "rawdump"
+
+[[installer.protected]]
+number = 15
+first = 5939624
+last = 5972391
+name = "pstoredump"
+
+[boot.stage0]
+mailbox_base = 0x9cb00000
+boot_bytes = 0x6000000
+
+# Route 1 (Locked Bootloader / Verified Green) contract verified against
+# stock TB322FC boot.img, vbmeta.img, and rawprogram4.xml.
+[boot.verified_avb]
+pubkey_sha1 = "2597c218aae470a130f61162feaae70afd97f011"
+algorithm = "SHA256_RSA4096"
+rollback_index = 0
+flags = 0
+chain_location = 3
+partition_bytes = 100663296
+lun = 4
+start_sector = 113318
+num_sectors = 24576
+
+# SM8750 SoC SPMI controller base addresses (identical to EldenAdcResources.h); torch disabled (0 mA).
+[adt.chosen.erhai-torch.u64]
+sid = 1
+base = 0xee00
+channel-mask = 0x00
+max-milliamps = 0
+spmi-core = 0x0c400000
+spmi-config = 0x0c42d000
+spmi-observer = 0x0c440000
+spmi-channels = 0x0c500000
+
+[input]
+# SM8750 PMK8550 PON KPDPWR (power) + RESIN (volume).
+pon_ppid = 0x013
+pon_power_bit = 0x80
+pon_vol_up_bit = 0x00
+pon_vol_down_bit = 0x40
+gpio_ppid = 0x18d
+gpio_vol_down_bit = 0x00
+gpio_vol_up_bit = 0x01
+
+[boot.menu]
+reboot_reason_ppid = 0x071
+reboot_reason_offset = 0x48
+reboot_reason_shift = 1
+reboot_mode_bootloader = 0x02

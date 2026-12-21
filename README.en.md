@@ -1,0 +1,94 @@
+<div align="center">
+
+# Legion Y700 Gen 4 (`TB322FC` / `elden`) — Bare-Metal macOS 27.3
+
+**No Streaming · No VM · Reversible Green-Lock Route — Native Bare-Metal macOS 27.3 on the Lenovo Legion Y700 Gen 4 (Snapdragon 8 Elite / SM8750P)**
+
+[![License: BSD-2-Clause-Patent](https://img.shields.io/badge/License-BSD--2--Clause--Patent-blue.svg)](LICENSE)
+[![macOS 27.3](https://img.shields.io/badge/macOS-27.3%20(26C62)-black.svg)](#hardware-status-matrix)
+[![Device: TB322FC](https://img.shields.io/badge/Device-Lenovo%20Y700%20Gen%204%20(elden)-red.svg)](#hardware-status-matrix)
+[![Safety Gate](https://img.shields.io/badge/Pre--Flash%20Gate-verify__release.py-brightgreen.svg)](#safety-engineering--pre-flash-gates)
+
+[简体中文](README.md) | **English**
+
+</div>
+
+---
+
+<!-- Before flipping this repo public, add hero-landscape.jpg & demo-touch-wifi.gif under docs/images/ and uncomment:
+<p align="center">
+  <img src="docs/images/hero-landscape.jpg" width="82%" alt="Lenovo Legion Y700 Gen 4 running bare-metal macOS 27.3 in landscape mode" />
+</p>
+<p align="center">
+  <img src="docs/images/demo-touch-wifi.gif" width="82%" alt="Native multi-touch and Wi-Fi 6 demo on Legion Y700 Gen 4" />
+</p>
+-->
+
+> [!IMPORTANT]
+> **Source & Tooling Only**: This repository contains ONLY source patches, board definitions, SHA-256 firmware pins, pre-flash safety gates, and documentation.
+> It distributes **NO Apple macOS binaries/images/KDKs** and **NO proprietary Lenovo or Qualcomm firmware blobs** (`.mbn`, `.elf`, `.bin`, `.img`). Users must extract stock firmware from their own device locally and build for personal use only.
+
+---
+
+## Highlights
+
+- **True Bare-Metal macOS 27.3 (`26C62`)** on an 8.8-inch Snapdragon 8 Elite (`SM8750P`, 16 GB + 512 GB) tablet with **Adreno 830 Metal GPU acceleration**, **native Novatek NT36536 multi-touch**, **synchronized landscape display + touch rotation (`3040×1904`)**, **Qualcomm WCN7851 Wi-Fi 6 (5 GHz WPA3-SAE)**, and **USB-C debug serial / root shell / CDC-NCM Ethernet**.
+- **Locked-Bootloader ("Green Lock", `flash_locked=1`) Route 1 & Lossless Stock Recovery**: Strictly preserves AVB `rollback_index=0` / `flags=0` and **never writes** to protected LUN0 partitions `sda1..sda15`. Stock Android can be restored in seconds with byte-for-byte SHA-256 readback verification.
+- **Safety-First Engineering**: Hard pre-flash gate (`verify_release.py`), linker-level hazard guard (`ELDEN_SAFETY_GUARD_V1`), permanent ban on mismatched board hazard drivers (`ErhaiPump`, `ErhaiAudio`, etc.), `qdl -n` dry-run checks, and automated offline + live USB self-checks (`tablet_selfcheck.py`).
+
+---
+
+## Hardware Status Matrix
+
+> Verified `KNOWN_GOOD` milestone: profile `gpu_touch_wifi_usb_safe` (full bring-up log in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
+
+| Subsystem | Status | Verified Details |
+| --- | :---: | --- |
+| **Green-Lock UEFI (`boot_a` GKI v4)** | ✅ Working | `rb=0`, `flags=0`, AOSP `testkey_rsa4096`; native `1904×3040`; volume keys remapped per `dtbo_51.dts` |
+| **16 GB RAM & 8-Core SMP** | ✅ Working | Dynamic FDT memory map + `elden` reserved memory ([boards/elden/elden.dts](boards/elden/elden.dts)) |
+| **UFS & APFS Root (`sda17..sda19`)** | ✅ Working | Carved cleanly at the tail of `userdata`; protected `sda1..sda15` completely untouched |
+| **Adreno 830 Metal GPU (`Sm8750Gpu`)** | ✅ Working | Lenovo-signed `gen80000_zap.mbn` (`Elden Attestation CA1`); full Retina Metal desktop |
+| **Multi-Touch (`ErhaiTouch` / NT36536)** | ✅ Working | SPI4 (`GPIO 48..51`), `IRQ=GPIO 162`, `RST=GPIO 98`; Lenovo `novatek_ts_csot_3k_fw.bin` |
+| **Landscape Rotation (`sm8750-rotated`)** | ✅ Working | Keeps `native-gop-display-builtin=1`; `sm8750-rotated --set 90 --touch` rotates display & touch in lockstep |
+| **USB-C Serial / Root Shell / CDC-NCM** | ✅ Working | `sm8750-usb-cold-steps=0x15` (`kStepRails \| kStepPhy \| kStepRcg`, skipping PMIC `@fd00` repeater); long-edge port enumerates `ERHAIDBG1`/`ERHAIDBG3` + CDC-NCM in ~50s |
+| **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ Working | 6 Lenovo `modem_a` firmware files + **11 TB322FC protocol patches**; verified 5 GHz WPA3-SAE + DHCP + Internet ping (0% loss, 7.8 ms min, 0 firmware crashes, 0 SMMU faults) |
+| **Bluetooth (`Sm8750Bluetooth`)** | 🚧 Planned | Shared UART14/rails; needs `brhbtfw10.tlv` firmware filename/prefix loader adaptation |
+| **Backlight (`AW99706`)** | 🚧 Planned | I2C10 (`0x00888000`, `0x76`, `HWEN=GPIO 88`) driver adaptation pending |
+| **Sleep Wake / Power Button** | ⏳ Pending | Use `tablet_selfcheck.py --keep-awake` to prevent unrecoverable idle display sleep |
+| **Speakers / Charge Pump / Pogo** | 🔴 Banned | `ErhaiPump`, `ErhaiAudio`, `ErhaiAudioOutput`, `ErhaiPenCharger`, `ErhaiKeyboard` permanently blocked to protect hardware |
+
+---
+
+## Safety Engineering & Pre-Flash Gates
+
+Every hard-won hardware lesson is codified into automated checks:
+
+- **[config/elden_config.toml](config/elden_config.toml)** — Single source of truth for LUN0 protected LBA boundaries, whitelisted flash targets, AVB invariants, firmware SHA-256 pins, banned modules, and build profiles.
+- **[scripts/builder/patch_collection_guard.py](scripts/builder/patch_collection_guard.py)** — Refuses to link if `ERHAI_BOARD=elden` omits `ELDEN_MODULES` or includes any banned hardware-hazard driver.
+- **[scripts/verify_release.py](scripts/verify_release.py)** — Zero-dependency Python 3.11+ pre-flash gate that scans `BOOT.BIN`, `boot_a` AVB headers, and `qdl` XMLs in ~2 seconds and hard-blocks flashing on any violation (including `native-gop-display-builtin=0` with touch, `sm8750-usb-cold-steps` bit 1 `kStepRepeater`, short watchdog timers, leaked OnePlus firmware hashes, or protected LBA overlap).
+- **[scripts/tablet_selfcheck.py](scripts/tablet_selfcheck.py)** — Automated offline pin verification + live USB `DBG3` health audit + `--rotate 90` / `--keep-awake` / `--sync` helpers.
+- **[scripts/restore_android_boot.sh](scripts/restore_android_boot.sh)** — Restores stock `boot_a` with pre-flash AVB verification and post-flash byte-for-byte SHA-256 readback check.
+
+---
+
+## Quick Reproduction Overview
+
+1. Clone upstream [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) at `v0.14.0` (`190aa67ffd30`), apply [patches/onepluspad-2pro-macos-v0.14.0-elden.patch](patches/onepluspad-2pro-macos-v0.14.0-elden.patch), and copy `boards/elden/` and `scripts/elden-sign-boot.py`.
+2. Extract stock GPU, Novatek touch, and 6 WCN7851 Wi-Fi firmware files from your own `TB322FC` `vendor_a` and `modem_a` partitions, then verify with:
+   ```bash
+   python3 scripts/check_firmware_pins.py --fw-root /path/to/your_extracted_fw
+   ```
+3. Build on your Linux host with `scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_safe --rebuild-project`, validate via `scripts/verify_release.py`, and flash only `macos_esp` + `macos_nvram` via `scripts/flash_esp.sh`.
+4. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PITFALLS.md](docs/PITFALLS.md) for full details (including the TB322FC EDL 9008 key sequence: **power off completely, hold ONLY Vol+, plug long-edge USB-C for 3–5s**).
+
+---
+
+## Credits & Legal
+
+Huge thanks to the upstream and community authors whose work made this possible:
+
+- **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** (`v0.14.0`, `BSD-2-Clause-Patent`) — Core SM8750 macOS 27.3 drivers, kernel collection linker, and build tooling.
+- **[xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux](https://github.com/xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux)** — Mainline Linux DTS and `TB322FC` hardware documentation.
+- **[jerry-2009/UNIXNU_elden](https://github.com/jerry-2009/UNIXNU_elden)** — `elden` UniXNU board & WCN7851 Peach protocol reference.
+
+See [LICENSE](LICENSE), [NOTICE](NOTICE), and [SECURITY.md](SECURITY.md) for full licensing, attribution, and hardware safety terms.

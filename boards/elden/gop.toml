@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Lenovo Legion Y700 Gen 4 (TB322FC / elden) GOP display geometry.
+# Verified from dtbo_51.dts (cont_splash_region) and live ADB dumpsys display.
+[arm-io.gop-display.string]
+compatible = "paravirtualizedgraphics,gpu"
+framebuffer-format = "x8r8g8b8"
+
+[arm-io.gop-display.u32]
+native-gop-display = 1
+framebuffer-width = 1904
+framebuffer-height = 3040
+framebuffer-stride = 7616
+panel-width-mm = 118
+panel-height-mm = 189
+
+[arm-io.gop-display.u64]
+framebuffer-base = 0xfc800000
+framebuffer-size = 0x2b00000

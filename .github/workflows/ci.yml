@@ -1,0 +1,46 @@
+name: Safety Gate & Compliance CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run safety-gate & compliance unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Verify Python bytecode compilation
+        run: python3 -m py_compile scripts/*.py scripts/builder/*.py tests/*.py
+
+      - name: Verify shell script syntax
+        run: bash -n scripts/*.sh scripts/builder/*.sh
+
+      - name: Validate qdl XML templates against elden_config.toml
+        run: |
+          python3 scripts/verify_release.py --xml templates/qdl/flash_esp.xml
+          python3 scripts/verify_release.py --xml templates/qdl/flash_stage2b_full.xml --allow-boot-a
+
+      - name: Enforce zero proprietary binaries tracked in git
+        run: |
+          BAD=$(git ls-files | grep -iE '\.(img|sparse|dmg|pkg|ipsw|bin|mbn|elf|fw|fat|fd|dtb|dtbo|raw|zst|pem|key)$|BOOT\.BIN' || true)
+          if [ -n "$BAD" ]; then
+            echo "ERROR: Forbidden binary/proprietary files tracked in git:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "PASS: zero proprietary binaries tracked."

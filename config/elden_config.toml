@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Single Source of Truth for Lenovo Legion Y700 Gen 4 (TB322FC / elden) macOS 27.3 Bring-up
+# All verification gates, build scripts, and self-checks read this file directly.
+
+[device]
+model = "LENOVO TB322FC"
+board = "elden"
+soc = "SM8750P"
+ram_gb = 16
+storage_gb = 512
+display_width = 1904
+display_height = 3040
+display_stride = 7616
+
+[hosts]
+# Override via environment variables (ELDEN_BUILD_HOST, ELDEN_REPO, ELDEN_OUT, etc.)
+build_ssh = "builder"
+repo_dir = "/data/elden-macos/onepluspad-2pro-macos-v0.14.0"
+out_dir = "/data/elden-macos/out-desktop"
+release_dir = "/data/elden-macos/release"
+inputs_dir = "/data/elden-macos/inputs"
+docker_image = "gunyahvm-macos-kit-build:1a685a24600754c0"
+
+[avb_redlines]
+# Route 1 Green Lock (flash_locked=1) absolute invariants — NEVER violate
+boot_partition_bytes = 100663296
+required_rollback_index = 0
+required_flags = 0
+required_rollback_location = 0
+# Standard AOSP testkey_rsa4096.pem public key SHA-1
+required_pubkey_sha1 = "2597c218aae470a130f61162feaae70afd97f011"
+# Reference stock TB322FC 1.5.10.096 hashes (verify against your own device dump)
+stock_boot_sha256 = "46279ad0a9d0f6cafbdfd9594ce1d6dd852790a57ae85f120a361760e70ff6bd"
+stock_vbmeta_sha256 = "afd95a0a768be0a2f465978df361ba0d6307b03a20f317761c5d23f89d0df68b"
+firehose_sha256 = "a38993803139d881f47adfa66309f8d5e545c2e33eb4576d0a585afae9cd3da0"
+
+[partitions]
+sector_size = 4096
+# Protected Lenovo partitions on LUN0: sda1..sda15 (LBA 6 .. 5,972,391) — NEVER write!
+lun0_protected_start = 6
+lun0_protected_end_inclusive = 5972391
+
+[partitions.allowed_targets.macos_esp]
+lun = 0
+start_sector = 86835200
+num_sectors = 262144
+
+[partitions.allowed_targets.macos_nvram]
+lun = 0
+start_sector = 87097344
+num_sectors = 2048
+
+[partitions.allowed_targets.macos]
+lun = 0
+start_sector = 87099392
+num_sectors = 36771835
+
+[partitions.allowed_targets.boot_a]
+lun = 4
+start_sector = 113318
+num_sectors = 24576
+
+[firmware]
+# Verified Lenovo TB322FC / elden stock firmware SHA-256 digests
+# Extract these locally from your own device's vendor_a and modem_a partitions; NEVER distribute binaries.
+zap_mbn_sha256 = "fe464b2249e03fbe9a60e14e5cc7f3747cabcec34d166bda22972678c7c2db47"
+zap_mbn_bytes = 12088
+zap_cert_marker = "Elden Attestation CA1"
+gmu_bin_sha256 = "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5"
+sqe_fw_sha256 = "30ee3301534f95799d4afaf73864f3c369baa5a5dea8481e7f0cb8cc941f396c"
+aqe_fw_sha256 = "67562ad5baae3a133c92a6e48a9d1b1a9a867fe2f85b49324e244e963f3b89c5"
+touch_fw_name = "novatek_ts_csot_3k_fw.bin"
+touch_fw_sha256 = "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc"
+wifi_amss_sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
+wifi_amss_bytes = 6959168
+wifi_amss_sbl_sha256 = "6e8eaa6ac576a867a1d2bbed4cfb9592f3bcdc27108d894f0204247ac50ead2e"
+wifi_phy_ucode_sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
+wifi_aux_ucode_sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
+wifi_bdwlan_sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
+wifi_bdwlan_bytes = 125420
+wifi_regdb_sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
+wifi_qdss_sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
+oplus_zap_sha256_banned = "06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7f75cc6b3746"
+oplus_amss_sha256_banned = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
+
+[modules]
+# Modules STRICTLY BANNED from linking into ANY elden kernelcollection (hardware-hazard or erhai-only peripherals)
+banned_module_names = [
+  "ErhaiPump",
+  "ErhaiAudio",
+  "ErhaiAudioOutput",
+  "ErhaiPenCharger",
+  "ErhaiKeyboard",
+]
+
+banned_bundle_ids = [
+  "org.erhai.driver.ErhaiPump",
+  "org.erhai.driver.ErhaiAudio",
+  "org.erhai.driver.ErhaiAudioOutput",
+  "org.erhai.driver.ErhaiPenCharger",
+  "org.erhai.driver.ErhaiKeyboard",
+]
+
+# Caution modules: retained only for Apple kext closure / boot-arg gated checks.
+caution_bundle_ids = [
+  "org.erhai.driver.Backlight",
+  "org.erhai.driver.ErhaiPower",
+  "org.erhai.driver.ErhaiAdsp",
+  "org.erhai.driver.ErhaiButtons",
+  "org.erhai.driver.Sm8750Dpu",
+]
+
+# Common base boot-args required on every elden desktop boot
+required_boot_args = [
+  "sheng-smp=1",
+  "pstore-console=0xc2000000",
+  "pstore-console-size=0x200000",
+  "native-ufs-root=1",
+  "native-gop-display-builtin=1",
+  "sm8750-rtc=1",
+  "sm8750-rtc-sdam-offset=0xb0",
+  "erhai-boot-guard-exec=WindowServer",
+  "erhai-reset-to=normal",
+]
+
+[profiles.minimal_9]
+description = "Strict 9-module hardware-safe kernel (no GPU desktop; diagnostic/userland bringup only)"
+modules = [
+  "ARMPlatformStandIn",
+  "NativeUfs",
+  "NativeRamBlock",
+  "NativeGopDisplay",
+  "SoftwareAES",
+  "ErhaiBootMailbox",
+  "Sm8750Gpu",
+  "Sm8750Dwc3",
+  "Sm8750Bluetooth",
+]
+required_bundle_ids = [
+  "org.erhai.driver.ARMPlatformStandIn",
+  "org.erhai.driver.NativeUfs",
+  "org.erhai.driver.NativeRamBlock",
+  "org.erhai.driver.NativeGopDisplay",
+  "org.erhai.driver.Sm8750Gpu",
+]
+require_lenovo_zap = false
+require_touch_fw = false
+extra_boot_args = []
+
+[profiles.gpu_touch_safe]
+description = "Full Apple kext closure + Lenovo Adreno 830 GPU + Thermal + elden NT36536 touch; bans Pump/Audio/PenCharger/Keyboard"
+modules = [
+  "ARMPlatformStandIn",
+  "NativeUfs",
+  "NativeRamBlock",
+  "NativeGopDisplay",
+  "SoftwareAES",
+  "ErhaiBootMailbox",
+  "Sm8750Gpu",
+  "Sm8750Video",
+  "Sm8750Dpu",
+  "ErhaiButtons",
+  "Sm8750Thermal",
+  "ErhaiTouch",
+  "Sm8750Policy",
+  "Sm8750Dwc3",
+  "Sm8750Wifi",
+  "Sm8750WifiEthernet",
+  "Sm8750AirLink",
+  "Sm8750Bluetooth",
+  "ErhaiAdsp",
+  "ErhaiPower",
+  "ErhaiBacklight",
+  "Sm8750Sensors",
+  "Sm8750UsbHost",
+  "Sm8750UsbHostStackA2",
+  "Sm8750XhciHost",
+  "Sm8750Torch",
+  "Sm8750Dp",
+  "Sm8750Camera",
+]
+required_bundle_ids = [
+  "org.erhai.driver.ARMPlatformStandIn",
+  "org.erhai.driver.NativeUfs",
+  "org.erhai.driver.NativeRamBlock",
+  "org.erhai.driver.NativeGopDisplay",
+  "org.erhai.driver.Sm8750Gpu",
+  "org.erhai.driver.Sm8750Thermal",
+  "org.erhai.driver.ErhaiTouch",
+]
+require_lenovo_zap = true
+require_touch_fw = true
+extra_boot_args = [
+  "sm8750-gpu=2",
+  "sm8750-gpu-user-vm=1",
+  "sm8750-gpu-mem=paged",
+  "sm8750-gpu-mem-ws-reserve-mib=1536",
+  "sm8750-gpu-idle=1",
+  "sm8750-gpu-cohtest=1",
+]
+
+[profiles.gpu_touch_usb_safe]
+description = "Same as gpu_touch_safe plus safe USB-C serial root shell & NCM (0x15: skips erhai PMIC repeater @fd00)"
+modules = [
+  "ARMPlatformStandIn",
+  "NativeUfs",
+  "NativeRamBlock",
+  "NativeGopDisplay",
+  "SoftwareAES",
+  "ErhaiBootMailbox",
+  "Sm8750Gpu",
+  "Sm8750Video",
+  "Sm8750Dpu",
+  "ErhaiButtons",
+  "Sm8750Thermal",
+  "ErhaiTouch",
+  "Sm8750Policy",
+  "Sm8750Dwc3",
+  "Sm8750Wifi",
+  "Sm8750WifiEthernet",
+  "Sm8750AirLink",
+  "Sm8750Bluetooth",
+  "ErhaiAdsp",
+  "ErhaiPower",
+  "ErhaiBacklight",
+  "Sm8750Sensors",
+  "Sm8750UsbHost",
+  "Sm8750UsbHostStackA2",
+  "Sm8750XhciHost",
+  "Sm8750Torch",
+  "Sm8750Dp",
+  "Sm8750Camera",
+]
+required_bundle_ids = [
+  "org.erhai.driver.ARMPlatformStandIn",
+  "org.erhai.driver.NativeUfs",
+  "org.erhai.driver.NativeRamBlock",
+  "org.erhai.driver.NativeGopDisplay",
+  "org.erhai.driver.Sm8750Gpu",
+  "org.erhai.driver.Sm8750Thermal",
+  "org.erhai.driver.ErhaiTouch",
+  "org.erhai.driver.Sm8750Dwc3",
+]
+require_lenovo_zap = true
+require_touch_fw = true
+extra_boot_args = [
+  "sm8750-gpu=2",
+  "sm8750-gpu-user-vm=1",
+  "sm8750-gpu-mem=paged",
+  "sm8750-gpu-mem-ws-reserve-mib=1536",
+  "sm8750-gpu-idle=1",
+  "sm8750-gpu-cohtest=1",
+  "sm8750-usb=2",
+  "sm8750-usb-net=1",
+  "sm8750-usb-shell=1",
+  "sm8750-usb-cold-steps=0x15",
+]
+
+[profiles.gpu_touch_wifi_safe]
+description = "Safe full-closure + GPU + Thermal + elden NT36536 touch + elden WCN7851 Wi-Fi (keeps builtin=1 for direct touch)"
+builtin_display = true
+modules = [
+  "ARMPlatformStandIn",
+  "NativeUfs",
+  "NativeRamBlock",
+  "NativeGopDisplay",
+  "SoftwareAES",
+  "ErhaiBootMailbox",
+  "Sm8750Gpu",
+  "Sm8750Video",
+  "Sm8750Dpu",
+  "ErhaiButtons",
+  "Sm8750Thermal",
+  "ErhaiTouch",
+  "Sm8750Policy",
+  "Sm8750Dwc3",
+  "Sm8750Wifi",
+  "Sm8750WifiEthernet",
+  "Sm8750AirLink",
+  "Sm8750Bluetooth",
+  "ErhaiAdsp",
+  "ErhaiPower",
+  "ErhaiBacklight",
+  "Sm8750Sensors",
+  "Sm8750UsbHost",
+  "Sm8750UsbHostStackA2",
+  "Sm8750XhciHost",
+  "Sm8750Torch",
+  "Sm8750Dp",
+  "Sm8750Camera",
+]
+required_bundle_ids = [
+  "org.erhai.driver.ARMPlatformStandIn",
+  "org.erhai.driver.NativeUfs",
+  "org.erhai.driver.NativeRamBlock",
+  "org.erhai.driver.NativeGopDisplay",
+  "org.erhai.driver.Sm8750Gpu",
+  "org.erhai.driver.Sm8750Thermal",
+  "org.erhai.driver.ErhaiTouch",
+  "org.erhai.driver.Sm8750Wifi",
+  "org.erhai.driver.Sm8750WifiEthernet",
+  "org.erhai.driver.Sm8750AirLink",
+]
+require_lenovo_zap = true
+require_touch_fw = true
+require_lenovo_wifi = true
+extra_boot_args = [
+  "sm8750-gpu=2",
+  "sm8750-gpu-user-vm=1",
+  "sm8750-gpu-mem=paged",
+  "sm8750-gpu-mem-ws-reserve-mib=1536",
+  "sm8750-gpu-idle=1",
+  "sm8750-gpu-cohtest=1",
+  "sm8750-wifi=8",
+  "sm8750-wifi-l8status=0",
+  "sm8750-wifi-iova=1",
+  "sm8750-wifi-apple80211=1",
+  "sm8750-wifi-native-boot=1",
+  "sm8750-wifi-phy=3",
+  "sm8750-wifi-sheng=0x7b",
+  "sm8750-wifi-country=CN",
+]
+
+[profiles.gpu_touch_wifi_usb_safe]
+description = "Recommended full milestone: GPU + Thermal + elden NT36536 touch + elden WCN7851 Wi-Fi 6 + USB serial/NCM (0x15)"
+builtin_display = true
+modules = [
+  "ARMPlatformStandIn",
+  "NativeUfs",
+  "NativeRamBlock",
+  "NativeGopDisplay",
+  "SoftwareAES",
+  "ErhaiBootMailbox",
+  "Sm8750Gpu",
+  "Sm8750Video",
+  "Sm8750Dpu",
+  "ErhaiButtons",
+  "Sm8750Thermal",
+  "ErhaiTouch",
+  "Sm8750Policy",
+  "Sm8750Dwc3",
+  "Sm8750Wifi",
+  "Sm8750WifiEthernet",
+  "Sm8750AirLink",
+  "Sm8750Bluetooth",
+  "ErhaiAdsp",
+  "ErhaiPower",
+  "ErhaiBacklight",
+  "Sm8750Sensors",
+  "Sm8750UsbHost",
+  "Sm8750UsbHostStackA2",
+  "Sm8750XhciHost",
+  "Sm8750Torch",
+  "Sm8750Dp",
+  "Sm8750Camera",
+]
+required_bundle_ids = [
+  "org.erhai.driver.ARMPlatformStandIn",
+  "org.erhai.driver.NativeUfs",
+  "org.erhai.driver.NativeRamBlock",
+  "org.erhai.driver.NativeGopDisplay",
+  "org.erhai.driver.Sm8750Gpu",
+  "org.erhai.driver.Sm8750Thermal",
+  "org.erhai.driver.ErhaiTouch",
+  "org.erhai.driver.Sm8750Wifi",
+  "org.erhai.driver.Sm8750WifiEthernet",
+  "org.erhai.driver.Sm8750AirLink",
+  "org.erhai.driver.Sm8750Dwc3",
+]
+require_lenovo_zap = true
+require_touch_fw = true
+require_lenovo_wifi = true
+extra_boot_args = [
+  "sm8750-gpu=2",
+  "sm8750-gpu-user-vm=1",
+  "sm8750-gpu-mem=paged",
+  "sm8750-gpu-mem-ws-reserve-mib=1536",
+  "sm8750-gpu-idle=1",
+  "sm8750-gpu-cohtest=1",
+  "sm8750-wifi=8",
+  "sm8750-wifi-l8status=0",
+  "sm8750-wifi-iova=1",
+  "sm8750-wifi-apple80211=1",
+  "sm8750-wifi-native-boot=1",
+  "sm8750-wifi-phy=3",
+  "sm8750-wifi-sheng=0x7b",
+  "sm8750-wifi-country=CN",
+  "sm8750-usb=2",
+  "sm8750-usb-net=1",
+  "sm8750-usb-net-txflow=1",
+  "sm8750-usb-shell=1",
+  "sm8750-usb-cold-steps=0x15",
+]

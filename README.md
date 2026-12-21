@@ -1,0 +1,194 @@
+<div align="center">
+
+# Legion Y700 Gen 4 (`TB322FC` / `elden`) — Bare-Metal macOS 27.3
+
+**非串流 · 非虚拟机 · 绿锁可无损回退 — 联想拯救者 Y700 四代（骁龙 8 至尊版 / SM8750P）裸机原生运行 macOS 27.3**
+
+[![License: BSD-2-Clause-Patent](https://img.shields.io/badge/License-BSD--2--Clause--Patent-blue.svg)](LICENSE)
+[![macOS 27.3](https://img.shields.io/badge/macOS-27.3%20(26C62)-black.svg)](#硬件支持矩阵)
+[![Device: TB322FC](https://img.shields.io/badge/Device-Lenovo%20Y700%20Gen%204%20(elden)-red.svg)](#硬件支持矩阵)
+[![Safety Gate](https://img.shields.io/badge/Pre--Flash%20Gate-verify__release.py-brightgreen.svg)](#安全工程体系核心卖点)
+
+**简体中文** | [English](README.en.md)
+
+</div>
+
+---
+
+<!-- 发布前请将横屏实拍图与触控操作 GIF 放到 docs/images/ 并取消下方注释
+<p align="center">
+  <img src="docs/images/hero-landscape.jpg" width="82%" alt="Lenovo Legion Y700 Gen 4 running bare-metal macOS 27.3 in landscape mode" />
+</p>
+<p align="center">
+  <img src="docs/images/demo-touch-wifi.gif" width="82%" alt="Native multi-touch and Wi-Fi 6 demo on Legion Y700 Gen 4" />
+</p>
+-->
+
+> [!IMPORTANT]
+> **声明：本仓库仅包含开源源码补丁、板级描述、固件 SHA-256 校验值、自动化门禁脚本与工程文档。**
+> 不包含也不分发任何 Apple 专有系统镜像/内核/二进制，不包含任何联想或高通闭源固件（`.mbn`/`.elf`/`.bin`/`.img`）。所有专有固件需由用户从**自己的真机原厂分区**本地提取，并经脚本校验后自行构建。
+
+---
+
+## 项目亮点
+
+- **真·裸机原生 macOS 27.3（`26C62`）**：8.8 英寸掌上性能平板（骁龙 8 至尊版 SM8750P，16 GB + 512 GB）裸机启动 XNU 27.3，配备 **Adreno 830 Metal 硬件加速**、**原生多点触控**、**横屏显示与触控同步旋转**、**Wi-Fi 6 5GHz WPA3-SAE 联网** 与 **USB-C 调试串口 / root shell / CDC-NCM 网卡**。
+- **绿锁（`flash_locked=1`）Route 1 方案 + 无损一键回退原厂安卓**：严格遵守 AVB `rollback_index=0` / `flags=0` 红线，**绝不写入** LUN0 保护分区 `sda1..sda15`，随时可通过 9008 刷回原厂 `boot_a` 并做读回 SHA-256 校验，无损回启原厂 Android / ZUI / ColorOS。
+- **把“防变砖 / 防烧硬件”做成自动化硬门禁**：内置 `verify_release.py` 刷前门禁、`collection.py` 链接期卫兵、硬件高危模块永久黑名单、`qdl -n` 干跑拦截与 `tablet_selfcheck.py` 离线+实机自检体系，告别“野路子盲刷”。
+
+---
+
+## 硬件支持矩阵
+
+> 当前已验证稳定基准：`KNOWN_GOOD`（profile `gpu_touch_wifi_usb_safe`，实机测试记录见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
+
+| 子系统 | 状态 | 实测详情与备注 |
+| --- | :---: | --- |
+| **绿锁引导 & UEFI (`boot_a` GKI v4)** | ✅ 已跑通 | `rb=0` / `flags=0` / AOSP `testkey_rsa4096`；原生 `1904×3040` 分辨率；音量键映射按 `dtbo_51.dts` 修正 |
+| **16 GB 内存 & 8 核 SMP** | ✅ 已跑通 | 动态 FDT 内存表 + `elden` 保留内存映射（[boards/elden/elden.dts](boards/elden/elden.dts)） |
+| **UFS & APFS 根系统盘 (`sda17..sda19`)** | ✅ 已跑通 | 无损从 `userdata` 末尾切出 `macos_esp` / `macos_nvram` / `macos`，保护分区 `sda1..sda15` 零触碰 |
+| **Adreno 830 Metal GPU (`Sm8750Gpu`)** | ✅ 已跑通 | 提取并替换为联想真机签名 `gen80000_zap.mbn`（`Elden Attestation CA1`）；Retina 完整桌面加速 |
+| **原生多点触控 (`ErhaiTouch` / NT36536)** | ✅ 已跑通 | SPI4 (`GPIO 48..51`) + `IRQ=GPIO 162` + `RST=GPIO 98`；嵌入联想 `novatek_ts_csot_3k_fw.bin` |
+| **横屏同步旋转 (`sm8750-rotated`)** | ✅ 已跑通 | 保持 `native-gop-display-builtin=1`，通过 `sm8750-rotated --set 90 --touch` 实现 `3040×1904` 横屏与触控坐标同步 |
+| **USB-C 串口 / Root Shell / CDC-NCM** | ✅ 已跑通 | `sm8750-usb-cold-steps=0x15`（上电 `kStepRails` 且跳过 PMIC `@fd00` 中继）；长边口开机 ~50s 稳定枚举 `ERHAIDBG1`/`ERHAIDBG3` + `en1` NCM |
+| **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ 已跑通 | 联想 `modem_a` 6 件套固件 + **11 处 `TB322FC` 专属协议补丁**；实机已通 5GHz WPA3-SAE + DHCP + 公网 0% 丢包（min 7.8 ms，0 固件崩溃，0 SMMU 故障） |
+| **蓝牙 (`Sm8750Bluetooth` / WCN7851)** | 🚧 适配中 | UART14 引脚与供电一致；需适配联想 `bluetooth_a` 的 `brhbtfw10.tlv` 固件前缀加载 |
+| **屏幕背光调光 (`AW99706`)** | 🚧 适配中 | I2C10 (`0x00888000`, `addr=0x76`, `HWEN=GPIO88`)，独立驱动待移植 |
+| **息屏唤醒 / 实体电源键** | ⏳ 待适配 | 当前需用 `tablet_selfcheck.py --keep-awake` 防息屏黑屏（见 [docs/PITFALLS.md](docs/PITFALLS.md)） |
+| **扬声器音频 / 电池电量 / 充电泵** | 🔴 禁装上游模块 | `ErhaiPump` / `ErhaiAudio` / `ErhaiAudioOutput` / `ErhaiPenCharger` / `ErhaiKeyboard` 已列入永久黑名单，防异构板级芯片受损 |
+
+---
+
+## 安全工程体系（核心卖点）
+
+本项目将每一次真实踩坑都沉淀为**代码级硬门禁**，而非口头提醒：
+
+1. **单一事实配置源（[config/elden_config.toml](config/elden_config.toml)）**
+   - 统一锁定分区 LBA 白名单、`sda1..sda15` 保护区红线、AVB 绿锁参数、9 份联想固件 SHA-256 校验值、高危黑名单模块与 5 套分层构建 Profile。
+2. **链接期卫兵（[scripts/builder/patch_collection_guard.py](scripts/builder/patch_collection_guard.py)）**
+   - 给上游 `collection.py` 注入 `ELDEN_SAFETY_GUARD_V1`：`ERHAI_BOARD=elden` 下若漏传 `ELDEN_MODULES` 或混入黑名单模块，链接器直接抛异常中止，杜绝静默回退到一加全量驱动。
+3. **刷前硬门禁（[scripts/verify_release.py](scripts/verify_release.py)）**
+   - **纯 Python 3.11+ 标准库，2 秒完成四重扫描**：
+     - 扫描 `BOOT.BIN` 二进制：零黑名单模块泄露、必需模块齐全、校验所有 9 份联想固件 SHA-256 且严禁残留一加 `zap`/`amss20` 摘要；
+     - 校验启动参数铁律：强制 `erhai-boot-guard >= 180`（建议 `300`）、启用触控时严禁 `native-gop-display-builtin=0`、启用 USB 时严禁 `sm8750-usb-cold-steps` 置位 bit 1（`kStepRepeater`）；
+     - 校验 `qdl` XML：逐条核对 `<program>` 是否具备 `file_sector_offset`、是否严格命中白名单 LBA、与 `sda1..sda15` 零重叠；
+     - 校验 `boot_a` AVB：严格验证 `100,663,296 B`、`rollback_index=0`、`flags=0`、`rollback_location=0` 与 AOSP `testkey_rsa4096`。
+4. **一键离线 + 实机自检（[scripts/tablet_selfcheck.py](scripts/tablet_selfcheck.py)）**
+   - 离线校验全部固件摘要、补丁完整性与 `KNOWN_GOOD` 门禁；连上长边 USB-C 后通过 `ERHAIDBG3` 自动检查显示唤醒、`WindowServer`/`airportd`、横屏与触控角度同步、Wi-Fi DHCP、公网连通性与 SMMU/固件零崩溃，并提供 `--keep-awake`、`--rotate 90`、`--sync` 快捷运维指令。
+5. **一键无损回退原厂安卓（[scripts/restore_android_boot.sh](scripts/restore_android_boot.sh)）**
+   - 刷写原厂 `boot.img` 前做 AVB 校验，刷后自动执行 `qdl read` 读回并比对 SHA-256 逐字节一致。
+
+---
+
+## 仓库目录结构
+
+```text
+legion-y700-gen4-macos/
+├── boards/elden/                 # TB322FC (elden) 板级配置、DTS 与 GOP 几何定义
+├── config/elden_config.toml      # 单一事实配置源（分区/AVB/固件校验值/Profile/黑名单）
+├── patches/
+│   └── onepluspad-2pro-macos-v0.14.0-elden.patch  # 基于上游 v0.14.0 的纯文本完整补丁（GPU/触控/Wi-Fi 11处/卫兵）
+├── scripts/
+│   ├── verify_release.py         # 刷前硬门禁与二进制 diff 工具
+│   ├── tablet_selfcheck.py       # 离线 + 实机 USB 自检与快捷运维脚本
+│   ├── check_firmware_pins.py    # 本地提取固件 SHA-256 一键校验器
+│   ├── elden-sign-boot.py        # 绿锁 Route 1 AVB boot_a 签名与防呆校验器
+│   ├── stage_esp.sh              # 拉取、归档、过门禁并写入 esp.fat
+│   ├── flash_esp.sh              # 仅刷 6 秒 macos_esp + macos_nvram 的门禁刷机脚本
+│   ├── restore_android_boot.sh   # 原厂 boot_a 无损恢复与读回校验脚本
+│   ├── watch_qdl.py              # 大镜像 9008 写入实时进度监控
+│   └── builder/                  # Linux 构建机防呆脚本（增量编译、打包、卫兵补丁）
+├── templates/qdl/                # 通过门禁白名单校验的 qdl XML 模板
+├── docs/
+│   ├── ARCHITECTURE.md           # 分区表、绿锁引导链、TB322FC 硬件差异与 Wi-Fi 11 处协议解析
+│   ├── EXPERIMENTS.md            # 实机从首亮到 Wi-Fi 6 跑通的 14 轮试验台账
+│   └── PITFALLS.md               # 7 个真机踩坑复盘与防呆守则
+├── tests/                        # 门禁脚本自动化单元测试（CI 持续验证）
+├── LICENSE                       # BSD-2-Clause-Patent
+├── NOTICE                        # 上游致谢与零专有二进制声明
+└── SECURITY.md                   # 硬件安全红线与救砖恢复指引
+```
+
+---
+
+## 快速复现总览（面向进阶玩家）
+
+> [!WARNING]
+> 在执行任何 9008 写操作之前，请务必先完整备份自己设备的原厂 `boot_a`、`vbmeta_a` 与 LUN0 GPT，确认电量 ≥ 50%，并通读 [SECURITY.md](SECURITY.md) 与 [docs/PITFALLS.md](docs/PITFALLS.md)。
+
+### 1. 准备上游源码并应用 `elden` 补丁
+
+```bash
+# 拉取上游固定基线版本 v0.14.0 (commit 190aa67ffd30)
+git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
+cd onepluspad-2pro-macos
+git checkout 190aa67ffd30
+
+# 合入 elden 纯文本补丁与板级目录
+git apply /path/to/legion-y700-gen4-macos/patches/onepluspad-2pro-macos-v0.14.0-elden.patch
+cp -r /path/to/legion-y700-gen4-macos/boards/elden boards/
+cp /path/to/legion-y700-gen4-macos/scripts/elden-sign-boot.py tools/
+```
+
+### 2. 从自己的真机提取并校验原厂固件
+
+从你自己的 `TB322FC` 设备的 `vendor_a` 和 `modem_a` 分区提取以下 11 个固件文件，放入本地工作目录后执行校验：
+
+```bash
+python3 scripts/check_firmware_pins.py --fw-root /path/to/your_extracted_fw
+```
+
+覆盖范围：
+- **Adreno 830 GPU**（`vendor_a`）：`gen80000_zap.mbn`、`gen80000_gmu.bin`、`gen80000_sqe.fw`、`gen80000_aqe.fw`
+- **Novatek NT36536 触控**（`vendor_a`）：`novatek_ts_csot_3k_fw.bin`
+- **WCN7851 Wi-Fi 6**（`modem_a ::/image/peach/`）：`amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg`
+
+### 3. 构建、过门禁与安全刷写
+
+```bash
+# 在 Linux 构建机打包（自动读取 config/elden_config.toml 并校验零黑名单泄露）
+ELDEN_REPO=/path/to/onepluspad-2pro-macos \
+ELDEN_OUT=/path/to/out-desktop \
+ELDEN_REL=/path/to/release \
+./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_safe --rebuild-project
+
+# 在 Mac 侧校验 XML 与 BOOT.BIN（严禁跳过）
+python3 scripts/verify_release.py \
+  --boot-bin /path/to/work/stage2b/BOOT.BIN \
+  --profile gpu_touch_wifi_usb_safe \
+  --xml templates/qdl/flash_esp.xml
+
+# 仅更新 1 GiB macos_esp + 8 MiB macos_nvram（~6 秒，不动 21 GiB 系统盘与保护分区）
+ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_safe --dry-run
+ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_safe
+```
+
+### 4. 进入桌面后一键横屏、防息屏与自检
+
+插入**长边 USB-C 口**，开机约 50 秒后 Mac 端会自动枚举 `/dev/cu.usbmodemERHAIDBG3`：
+
+```bash
+# 旋转为横屏 90° 并同步触控坐标
+python3 scripts/tablet_selfcheck.py --rotate 90
+
+# 关闭闲置息屏（避免未适配按键唤醒前黑屏）
+python3 scripts/tablet_selfcheck.py --keep-awake
+
+# 运行离线 + 实机全套自检
+python3 scripts/tablet_selfcheck.py --workdir /path/to/work --live
+```
+
+> **提示**：TB322FC 实测进入 9008 的正确手法是：**拔线 → 长按电源+音量减 10 秒彻底关机 → 松手后仅按住【音量+】插入长边 USB-C 口 3~5 秒**（双音量键在 TB322FC 上无效）。
+
+---
+
+## 致谢与合规说明
+
+本项目站在开源社区前人的肩膀上完成，特此郑重致谢：
+
+- **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)**：提供完整的 SM8750 裸机 macOS 27.3 驱动框架、内核集合链接器与构建系统（本仓库补丁基于 `v0.14.0` 构建，完整保留 `BSD-2-Clause-Patent` 与上游署名）。
+- **[xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux](https://github.com/xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux)**：提供详尽的联想拯救者 Y700 四代主线 Linux 设备树与外设硬件拓扑参考（双口 USB-C 切换、PTN3222 中继器、显示与引脚信息）。
+- **[jerry-2009/UNIXNU_elden](https://github.com/jerry-2009/UNIXNU_elden)**：提供同机型 `elden` 的 UniXNU 适配与高通 WCN7851 `peach` 协议关键线索，直接促成了 5GHz WPA3 Wi-Fi 6 的零故障跑通。
+- 以及 DroidVM、UniXNU、Mesa/Turnip 与高通 SM8750 主线 Linux 社区的每一位贡献者。
+
+详细许可条款与第三方来源清单请见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
