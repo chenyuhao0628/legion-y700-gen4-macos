@@ -67,8 +67,13 @@ zap_mbn_sha256 = "fe464b2249e03fbe9a60e14e5cc7f3747cabcec34d166bda22972678c7c2db
 zap_mbn_bytes = 12088
 zap_cert_marker = "Elden Attestation CA1"
 gmu_bin_sha256 = "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5"
-sqe_fw_sha256 = "30ee3301534f95799d4afaf73864f3c369baa5a5dea8481e7f0cb8cc941f396c"
-aqe_fw_sha256 = "67562ad5baae3a133c92a6e48a9d1b1a9a867fe2f85b49324e244e963f3b89c5"
+# Active runtime SQE/AQE microcode hashes pinned in upstream drivers/soc/gpu/erhai/StockFirmware.h
+# (unsigned microcode; only gen80000_zap.mbn must come from Lenovo vendor_a unless StockFirmware.h is also updated).
+sqe_fw_sha256 = "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5"
+aqe_fw_sha256 = "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20"
+# Reference hashes of raw Lenovo TB322FC vendor_a gen80000_{sqe,aqe}.fw dumps (not used unless StockFirmware.h is updated)
+sqe_fw_lenovo_stock_sha256 = "30ee3301534f95799d4afaf73864f3c369baa5a5dea8481e7f0cb8cc941f396c"
+aqe_fw_lenovo_stock_sha256 = "67562ad5baae3a133c92a6e48a9d1b1a9a867fe2f85b49324e244e963f3b89c5"
 touch_fw_name = "novatek_ts_csot_3k_fw.bin"
 touch_fw_sha256 = "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc"
 wifi_amss_sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"

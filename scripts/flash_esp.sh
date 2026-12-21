@@ -17,14 +17,16 @@ PROFILE="gpu_touch_wifi_usb_safe"
 DRY_RUN=0
 XML="$REPO_ROOT/templates/qdl/flash_esp.xml"
 BOOT_BIN="$STAGE2B/BOOT.BIN"
+ESP_FAT="$STAGE2B/esp.fat"
 EDL_SERIAL="${ELDEN_EDL_SERIAL:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2 ;;
-    --workdir) WORKDIR="$2"; STAGE2B="$WORKDIR/stage2b"; BOOT_BIN="$STAGE2B/BOOT.BIN"; shift 2 ;;
+    --workdir) WORKDIR="$2"; STAGE2B="$WORKDIR/stage2b"; BOOT_BIN="$STAGE2B/BOOT.BIN"; ESP_FAT="$STAGE2B/esp.fat"; shift 2 ;;
     --xml) XML="$2"; shift 2 ;;
     --boot-bin) BOOT_BIN="$2"; shift 2 ;;
+    --esp-fat) ESP_FAT="$2"; shift 2 ;;
     --serial) EDL_SERIAL="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
@@ -35,12 +37,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "[1/3] Running pre-flash hard gate (BOOT.BIN + XML partition whitelist)..."
+echo "[1/3] Running pre-flash hard gate (BOOT.BIN + esp.fat payload match + XML partition whitelist)..."
 DIFF_ARGS=()
 if [[ -f "$STAGE2B/releases/KNOWN_GOOD.BOOT.BIN" ]]; then
   DIFF_ARGS=(--diff-against "$STAGE2B/releases/KNOWN_GOOD.BOOT.BIN")
 fi
-python3 "$VERIFY" --config "$CONFIG" --boot-bin "$BOOT_BIN" --profile "$PROFILE" --xml "$XML" ${DIFF_ARGS[@]+"${DIFF_ARGS[@]}"}
+python3 "$VERIFY" --config "$CONFIG" --boot-bin "$BOOT_BIN" --esp-fat "$ESP_FAT" --profile "$PROFILE" --xml "$XML" ${DIFF_ARGS[@]+"${DIFF_ARGS[@]}"}
 
 echo "[2/3] Running qdl -n dry-run against $XML..."
 (cd "$WORKDIR" && qdl -n -s ufs prog_firehose_ddr.elf "$XML")

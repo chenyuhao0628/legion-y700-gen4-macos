@@ -39,7 +39,7 @@
 
 ## 硬件支持矩阵
 
-> 当前已验证稳定基准：`KNOWN_GOOD` `ceba02b2`（profile `gpu_touch_wifi_usb_p3_safe`，离线 15/15 + 实机 13/13 + CI 17/17 回归测试全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
+> 当前已验证稳定基准：`KNOWN_GOOD` `ceba02b2`（profile `gpu_touch_wifi_usb_p3_safe`，离线 15/15 + 实机 13/13 + CI 21/21 回归测试全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
 
 | 子系统 | 状态 | 实测详情与备注 |
 | --- | :---: | --- |
@@ -77,7 +77,7 @@
 4. **一键离线 + 实机自检（[scripts/tablet_selfcheck.py](scripts/tablet_selfcheck.py)）**
    - 离线校验全部固件摘要、补丁完整性与 `KNOWN_GOOD` 门禁；连上长边 USB-C 后通过 `ERHAIDBG3` 自动检查显示唤醒、`WindowServer`/`airportd`、横屏与触控角度同步、Wi-Fi DHCP、公网连通性与 SMMU/固件零崩溃，并提供 `--keep-awake`、`--rotate 90`、`--sync` 快捷运维指令。
 5. **一键无损回退原厂安卓（[scripts/restore_android_boot.sh](scripts/restore_android_boot.sh)）**
-   - 刷写原厂 `boot.img` 前做 AVB 校验，刷后自动执行 `qdl read` 读回并比对 SHA-256 逐字节一致。
+   - 刷写原厂 `boot.img` 前做 AVB 校验，刷后自动执行 `qdl read` 读回并比对 SHA-256 逐字节一致；支持可选 `--restore-gpt <gpt_main0.bin>`（经 `EFI PART` + CRC32 校验）一键恢复原始 LUN0 分区表并回收全部 512 GB `userdata`。
 
 ---
 
@@ -104,7 +104,7 @@ legion-y700-gen4-macos/
 │   ├── ARCHITECTURE.md           # 分区表、绿锁引导链、TB322FC 硬件差异与 Wi-Fi 11 处协议解析
 │   ├── EXPERIMENTS.md            # 实机从首亮到 Phase 3 跑通的 18 轮试验台账
 │   └── PITFALLS.md               # 12 个真机踩坑复盘（每一项均已固化为自动化回归测试）
-├── tests/                        # 17 项门禁与源码补丁回归单测（CI 持续验证）
+├── tests/                        # 21 项门禁与源码补丁回归单测（CI 持续验证）
 ├── LICENSE                       # BSD-2-Clause-Patent
 ├── NOTICE                        # 上游致谢与零专有二进制声明
 └── SECURITY.md                   # 硬件安全红线与救砖恢复指引

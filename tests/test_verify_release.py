@@ -312,6 +312,93 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                                     )
         self.assertTrue(found_chunks, "Expected chunked DBG3 commands in tablet_selfcheck.py")
 
+    def test_sqe_aqe_pins_match_stock_firmware_header(self) -> None:
+        """Catch: elden_config.toml sqe/aqe runtime pins must stay aligned with StockFirmware.h."""
+        import re
+        sec = self._file_section("drivers/soc/gpu/erhai/StockFirmware.h")
+        for fname, key in (("gen80000_sqe.fw", "sqe_fw_sha256"), ("gen80000_aqe.fw", "aqe_fw_sha256")):
+            m = re.search(rf'"{fname}",\s*\d+,\s*\{{([^}}]+)\}}', sec)
+            self.assertIsNotNone(m, f"Missing {fname} entry in StockFirmware.h hunk")
+            hex_str = "".join(f"{int(tok.strip(), 16):02x}" for tok in m.group(1).split(",") if tok.strip())
+            self.assertEqual(
+                self.cfg["firmware"][key],
+                hex_str,
+                f"firmware.{key} ({self.cfg['firmware'][key]}) conflicts with StockFirmware.h ({hex_str})",
+            )
+
+    def test_esp_fat_gate_matches_and_blocks_stale_boot_bin(self) -> None:
+        """Catch: flash_esp.sh must verify esp.fat ::/EFI/DARWIN/BOOT.BIN matches the gated BOOT.BIN."""
+        import hashlib, struct
+
+        def make_tiny_fat32(payload: bytes) -> bytes:
+            bps = 512
+            spc = 1
+            rsvd = 1
+            nfats = 1
+            fat_sz = 1
+            # Layout: sector 0 = BPB, sector 1 = FAT, sector 2.. = data (cluster 2=root, 3=EFI, 4=DARWIN, 5..=BOOT.BIN)
+            file_clusters = max(1, (len(payload) + bps - 1) // bps)
+            total_sectors = rsvd + nfats * fat_sz + 3 + file_clusters
+            img = bytearray(total_sectors * bps)
+            # BPB
+            img[11:17] = struct.pack("<HBHB", bps, spc, rsvd, nfats)
+            img[36:40] = struct.pack("<I", fat_sz)
+            img[44:48] = struct.pack("<I", 2)  # root cluster = 2
+            img[510:512] = b"\x55\xaa"
+            # FAT entries
+            fat_off = rsvd * bps
+            def set_fat(c: int, val: int) -> None:
+                img[fat_off + c * 4 : fat_off + c * 4 + 4] = struct.pack("<I", val)
+            set_fat(0, 0x0FFFFFF8)
+            set_fat(1, 0x0FFFFFFF)
+            set_fat(2, 0x0FFFFFFF)
+            set_fat(3, 0x0FFFFFFF)
+            set_fat(4, 0x0FFFFFFF)
+            for i in range(file_clusters):
+                c = 5 + i
+                set_fat(c, c + 1 if i + 1 < file_clusters else 0x0FFFFFFF)
+            # Data area helper
+            data_off = (rsvd + nfats * fat_sz) * bps
+            def put_dir(clus: int, name83: bytes, attr: int, target_clus: int, size: int) -> None:
+                off = data_off + (clus - 2) * bps
+                ent = bytearray(32)
+                ent[0:11] = name83
+                ent[11] = attr
+                ent[20:22] = struct.pack("<H", (target_clus >> 16) & 0xFFFF)
+                ent[26:28] = struct.pack("<H", target_clus & 0xFFFF)
+                ent[28:32] = struct.pack("<I", size)
+                img[off : off + 32] = ent
+            put_dir(2, b"EFI        ", 0x10, 3, 0)
+            put_dir(3, b"DARWIN     ", 0x10, 4, 0)
+            put_dir(4, b"BOOT    BIN", 0x20, 5, len(payload))
+            img[data_off + (5 - 2) * bps : data_off + (5 - 2) * bps + len(payload)] = payload
+            return bytes(img)
+
+        good_payload = b"ELDEN_BOOT_BIN_PAYLOAD_V1" * 40
+        stale_payload = b"STALE_BOOT_BIN_PAYLOAD_V0" * 40
+        with tempfile.TemporaryDirectory() as td:
+            boot_p = Path(td) / "BOOT.BIN"
+            esp_p = Path(td) / "esp.fat"
+            boot_p.write_bytes(good_payload)
+            good_sha = hashlib.sha256(good_payload).hexdigest()
+
+            esp_p.write_bytes(make_tiny_fat32(good_payload))
+            errs, meta = vr.check_esp_fat_boot_bin(esp_p, boot_p, good_sha)
+            self.assertEqual(errs, [], f"Valid esp.fat failed: {errs}")
+            self.assertTrue(meta["matches_boot_bin"])
+
+            esp_p.write_bytes(make_tiny_fat32(stale_payload))
+            errs_bad, meta_bad = vr.check_esp_fat_boot_bin(esp_p, boot_p, good_sha)
+            self.assertTrue(any("STALE ESP FAT MISMATCH" in e for e in errs_bad))
+            self.assertFalse(meta_bad["matches_boot_bin"])
+
+    def test_flash_and_restore_scripts_enforce_esp_fat_and_gpt_support(self) -> None:
+        flash_src = (REPO_ROOT / "scripts/flash_esp.sh").read_text()
+        self.assertIn("--esp-fat", flash_src, "flash_esp.sh must pass --esp-fat to verify_release.py")
+        restore_src = (REPO_ROOT / "scripts/restore_android_boot.sh").read_text()
+        self.assertIn("--restore-gpt", restore_src, "restore_android_boot.sh must support --restore-gpt")
+        self.assertIn("EFI PART", restore_src, "restore_android_boot.sh must validate EFI PART signature")
+
 
 if __name__ == "__main__":
     unittest.main()

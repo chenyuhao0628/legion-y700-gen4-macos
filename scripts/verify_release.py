@@ -333,6 +333,128 @@ def check_qdl_xml(xml_path: Path, cfg: dict, allow_boot_a: bool = False) -> tupl
     return errors, programs
 
 
+def _fat32_read_cluster_chain(f, fat_off: int, data_off: int, clus_sz: int, start_clus: int, max_bytes: int | None = None) -> bytes:
+    out = bytearray()
+    clus = start_clus & 0x0FFFFFFF
+    seen: set[int] = set()
+    while 2 <= clus < 0x0FFFFFF8:
+        if clus in seen:
+            raise ValueError(f"FAT32 cluster loop at cluster {clus}")
+        seen.add(clus)
+        f.seek(data_off + (clus - 2) * clus_sz)
+        chunk = f.read(clus_sz)
+        if not chunk:
+            break
+        if max_bytes is not None:
+            rem = max_bytes - len(out)
+            if rem <= 0:
+                break
+            out.extend(chunk[:rem])
+            if len(out) >= max_bytes:
+                break
+        else:
+            out.extend(chunk)
+        f.seek(fat_off + clus * 4)
+        nxt_raw = f.read(4)
+        if len(nxt_raw) < 4:
+            break
+        clus = struct.unpack("<I", nxt_raw)[0] & 0x0FFFFFFF
+    return bytes(out)
+
+
+def _fat32_find_entry(dir_bytes: bytes, short_name_83: bytes) -> tuple[int, int] | None:
+    for off in range(0, len(dir_bytes), 32):
+        ent = dir_bytes[off : off + 32]
+        if len(ent) < 32 or ent[0] == 0x00:
+            break
+        if ent[0] == 0xE5 or ent[11] == 0x0F:
+            continue
+        if ent[:11] == short_name_83:
+            hi = struct.unpack("<H", ent[20:22])[0]
+            lo = struct.unpack("<H", ent[26:28])[0]
+            sz = struct.unpack("<I", ent[28:32])[0]
+            return (hi << 16) | lo, sz
+    return None
+
+
+def check_esp_fat_boot_bin(esp_fat: Path, expected_boot_bin: Path, expected_sha256: str) -> tuple[list[str], dict]:
+    """Verify esp.fat ::/EFI/DARWIN/BOOT.BIN matches the gated BOOT.BIN byte-for-byte (pure Python FAT32)."""
+    errors: list[str] = []
+    if not esp_fat.is_file():
+        return [f"ESP FAT image not found: {esp_fat}"], {}
+    try:
+        with esp_fat.open("rb") as f:
+            bpb = f.read(512)
+            if len(bpb) < 512 or bpb[510:512] != b"\x55\xaa":
+                return [f"Invalid FAT boot sector signature in {esp_fat}"], {}
+            bps, spc, rsvd, nfats = struct.unpack("<HBHB", bpb[11:17])
+            fat_sz16 = struct.unpack("<H", bpb[22:24])[0]
+            fat_sz32 = struct.unpack("<I", bpb[36:40])[0]
+            root_clus = struct.unpack("<I", bpb[44:48])[0]
+            if bps == 0 or spc == 0 or nfats == 0 or fat_sz16 != 0 or fat_sz32 == 0 or root_clus < 2:
+                return [f"Unsupported or non-FAT32 BPB in {esp_fat}"], {}
+            fat_off = rsvd * bps
+            data_off = (rsvd + nfats * fat_sz32) * bps
+            clus_sz = spc * bps
+
+            clus = root_clus
+            for part in (b"EFI        ", b"DARWIN     "):
+                dir_data = _fat32_read_cluster_chain(f, fat_off, data_off, clus_sz, clus)
+                found = _fat32_find_entry(dir_data, part)
+                if not found:
+                    return [f"ESP FAT {esp_fat} missing directory /{part.decode().strip()}"], {}
+                clus, _ = found
+
+            darwin_dir = _fat32_read_cluster_chain(f, fat_off, data_off, clus_sz, clus)
+            boot_ent = _fat32_find_entry(darwin_dir, b"BOOT    BIN")
+            if not boot_ent:
+                return [f"ESP FAT {esp_fat} missing ::/EFI/DARWIN/BOOT.BIN"], {}
+            boot_clus, boot_sz = boot_ent
+
+            # Stream-hash ::/EFI/DARWIN/BOOT.BIN without holding 167 MiB twice in RAM
+            h = hashlib.sha256()
+            remaining = boot_sz
+            cur = boot_clus & 0x0FFFFFFF
+            seen: set[int] = set()
+            while remaining > 0 and 2 <= cur < 0x0FFFFFF8:
+                if cur in seen:
+                    return [f"FAT32 cluster loop in ::/EFI/DARWIN/BOOT.BIN at cluster {cur}"], {}
+                seen.add(cur)
+                f.seek(data_off + (cur - 2) * clus_sz)
+                take = min(clus_sz, remaining)
+                chunk = f.read(take)
+                if len(chunk) < take:
+                    return [f"Truncated FAT32 image {esp_fat} while reading ::/EFI/DARWIN/BOOT.BIN"], {}
+                h.update(chunk)
+                remaining -= take
+                if remaining <= 0:
+                    break
+                f.seek(fat_off + cur * 4)
+                nxt_raw = f.read(4)
+                if len(nxt_raw) < 4:
+                    break
+                cur = struct.unpack("<I", nxt_raw)[0] & 0x0FFFFFFF
+            if remaining != 0:
+                return [f"FAT32 cluster chain ended early ({remaining} B unread) for ::/EFI/DARWIN/BOOT.BIN"], {}
+            emb_sha = h.hexdigest()
+    except OSError as e:
+        return [f"Failed reading ESP FAT {esp_fat}: {e}"], {}
+
+    exp_sz = expected_boot_bin.stat().st_size if expected_boot_bin.is_file() else -1
+    if boot_sz != exp_sz or emb_sha != expected_sha256:
+        errors.append(
+            f"STALE ESP FAT MISMATCH: {esp_fat}::/EFI/DARWIN/BOOT.BIN "
+            f"(size={boot_sz}, sha256={emb_sha[:12]}...) != gated BOOT.BIN "
+            f"(size={exp_sz}, sha256={expected_sha256[:12]}...)! Re-run stage_esp.sh before flashing."
+        )
+    return errors, {
+        "path": str(esp_fat),
+        "embedded_size": boot_sz,
+        "embedded_sha256": emb_sha,
+        "matches_boot_bin": len(errors) == 0,
+    }
+
+
 def diff_boot_bins(cur_info: dict, base_path: Path) -> dict:
     base_info = inspect_boot_bin(base_path)
     cur_mods = set(cur_info["drivers"])
@@ -357,6 +479,7 @@ def main() -> int:
     ap.add_argument("--profile", default="gpu_touch_wifi_usb_safe", help="Profile name in elden_config.toml")
     ap.add_argument("--diff-against", type=Path, help="Optional baseline BOOT.BIN for module/boot-arg diff")
     ap.add_argument("--boot-a", type=Path, help="Optional boot_a image to verify AVB Green Lock invariants")
+    ap.add_argument("--esp-fat", type=Path, help="Optional esp.fat image to verify ::/EFI/DARWIN/BOOT.BIN matches --boot-bin byte-for-byte")
     ap.add_argument("--xml", type=Path, help="Optional qdl XML to verify partition whitelist & protected LBA redline")
     ap.add_argument("--allow-boot-a", action="store_true", help="Allow XML to target boot_a (requires explicit opt-in)")
     ap.add_argument("--strict-caution", action="store_true", help="Treat caution modules as hard failures")
@@ -383,6 +506,12 @@ def main() -> int:
                 report["checks"]["diff"] = diff_boot_bins(info, args.diff_against)
             else:
                 all_warnings.append(f"Baseline for diff not found: {args.diff_against}")
+        if args.esp_fat and info:
+            ef_errs, ef_meta = check_esp_fat_boot_bin(args.esp_fat, args.boot_bin, info["sha256"])
+            all_errors.extend(ef_errs)
+            report["checks"]["esp_fat"] = ef_meta
+    elif args.esp_fat:
+        all_errors.append("--esp-fat requires --boot-bin to compare SHA-256 against")
 
     if args.boot_a:
         errs, meta = check_boot_a_avb(args.boot_a, cfg)
@@ -415,6 +544,10 @@ def main() -> int:
             print(f"  -drivers: {d['removed_drivers']}")
             print(f"  +args   : {d['added_boot_args']}")
             print(f"  -args   : {d['removed_boot_args']}")
+        if "esp_fat" in report["checks"] and report["checks"]["esp_fat"]:
+            ef = report["checks"]["esp_fat"]
+            status = "MATCHES BOOT.BIN ✅" if ef["matches_boot_bin"] else "MISMATCH ❌"
+            print(f"[esp.fat] {ef['path']} ::/EFI/DARWIN/BOOT.BIN ({ef['embedded_size']:,} B, {ef['embedded_sha256'][:12]}...) — {status}")
         if "boot_a" in report["checks"] and report["checks"]["boot_a"]:
             ba = report["checks"]["boot_a"]
             print(f"[boot_a] {ba['path']} | rb={ba['rollback_index']} flags={ba['flags']} loc={ba['rollback_location']} pk={ba['pubkey_sha1'][:12]}...")

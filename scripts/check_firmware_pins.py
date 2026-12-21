@@ -35,21 +35,21 @@ def main() -> int:
     cfg = tomllib.loads(args.config.read_text())
     fw = cfg["firmware"]
     expected = [
-        ("elden_gpu_fw/gen80000_zap.mbn", fw["zap_mbn_sha256"]),
-        ("elden_gpu_fw/gen80000_gmu.bin", fw["gmu_bin_sha256"]),
-        ("elden_gpu_fw/gen80000_sqe.fw", fw["sqe_fw_sha256"]),
-        ("elden_gpu_fw/gen80000_aqe.fw", fw["aqe_fw_sha256"]),
-        ("elden_touch_fw/novatek_ts_csot_3k_fw.bin", fw["touch_fw_sha256"]),
-        ("elden_wifi_fw/amss20.bin", fw["wifi_amss_sha256"]),
-        ("elden_wifi_fw/phy_ucode20.elf", fw["wifi_phy_ucode_sha256"]),
-        ("elden_wifi_fw/aux_ucode20.elf", fw["wifi_aux_ucode_sha256"]),
-        ("elden_wifi_fw/bdwlan.elf", fw["wifi_bdwlan_sha256"]),
-        ("elden_wifi_fw/regdb.bin", fw["wifi_regdb_sha256"]),
-        ("elden_wifi_fw/qdss_trace_config_v2.cfg", fw["wifi_qdss_sha256"]),
+        ("elden_gpu_fw/gen80000_zap.mbn", fw["zap_mbn_sha256"], None),
+        ("elden_gpu_fw/gen80000_gmu.bin", fw["gmu_bin_sha256"], None),
+        ("elden_gpu_fw/gen80000_sqe.fw", fw["sqe_fw_sha256"], fw.get("sqe_fw_lenovo_stock_sha256")),
+        ("elden_gpu_fw/gen80000_aqe.fw", fw["aqe_fw_sha256"], fw.get("aqe_fw_lenovo_stock_sha256")),
+        ("elden_touch_fw/novatek_ts_csot_3k_fw.bin", fw["touch_fw_sha256"], None),
+        ("elden_wifi_fw/amss20.bin", fw["wifi_amss_sha256"], None),
+        ("elden_wifi_fw/phy_ucode20.elf", fw["wifi_phy_ucode_sha256"], None),
+        ("elden_wifi_fw/aux_ucode20.elf", fw["wifi_aux_ucode_sha256"], None),
+        ("elden_wifi_fw/bdwlan.elf", fw["wifi_bdwlan_sha256"], None),
+        ("elden_wifi_fw/regdb.bin", fw["wifi_regdb_sha256"], None),
+        ("elden_wifi_fw/qdss_trace_config_v2.cfg", fw["wifi_qdss_sha256"], None),
     ]
 
     failed = 0
-    for rel, want in expected:
+    for rel, want, alt_ref in expected:
         p = args.fw_root / rel
         if not p.is_file():
             print(f"[MISSING] {rel}")
@@ -58,6 +58,8 @@ def main() -> int:
         got = sha256_file(p)
         if got == want:
             print(f"[PASS]    {rel} ({got[:16]}...)")
+        elif alt_ref and got == alt_ref:
+            print(f"[PASS*]   {rel} ({got[:16]}... — raw Lenovo vendor_a dump; keep upstream StockFirmware.h copy unless you also update StockFirmware.h)")
         else:
             print(f"[FAIL]    {rel}: got {got[:16]}... expected {want[:16]}...")
             failed += 1
