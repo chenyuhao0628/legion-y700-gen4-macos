@@ -15,14 +15,13 @@
 
 ---
 
-<!-- 发布前请将横屏实拍图与触控操作 GIF 放到 docs/images/ 并取消下方注释
 <p align="center">
-  <img src="docs/images/hero-landscape.jpg" width="82%" alt="Lenovo Legion Y700 Gen 4 running bare-metal macOS 27.3 in landscape mode" />
+  <img src="docs/images/desktop-showcase.png" width="88%" alt="Lenovo Legion Y700 Gen 4 running bare-metal macOS 27.3 in 3040x1904 landscape mode" />
 </p>
 <p align="center">
-  <img src="docs/images/demo-touch-wifi.gif" width="82%" alt="Native multi-touch and Wi-Fi 6 demo on Legion Y700 Gen 4" />
+  <img src="docs/images/system-info.png" width="88%" alt="macOS System Information showing Lenovo Legion Y700 Gen 4 with Snapdragon 8 Elite, 14.94 GB RAM, Wi-Fi 6, and live 95% 15W PD battery telemetry" />
 </p>
--->
+<p align="center"><sub>实机原生帧缓冲无损直出截图（<code>3040×1904</code> Retina，非串流、非虚拟机，通过适配后的 <code>gop-shot</code> 直接从内核显存抓取）</sub></p>
 
 > [!IMPORTANT]
 > **声明：本仓库仅包含开源源码补丁、板级描述、固件 SHA-256 校验值、自动化门禁脚本与工程文档。**
@@ -32,7 +31,7 @@
 
 ## 项目亮点
 
-- **真·裸机原生 macOS 27.3（`26C62`）**：8.8 英寸掌上性能平板（骁龙 8 至尊版 SM8750P，16 GB + 512 GB）裸机启动 XNU 27.3，配备 **Adreno 830 Metal 硬件加速**、**原生多点触控**、**横屏显示与触控同步旋转**、**Wi-Fi 6 5GHz WPA3-SAE 联网** 与 **USB-C 调试串口 / root shell / CDC-NCM 网卡**。
+- **真·裸机原生 macOS 27.3（`26C62`）**：8.8 英寸掌上性能平板（骁龙 8 至尊版 SM8750P，16 GB + 512 GB）裸机启动 XNU 27.3，配备 **Adreno 830 Metal 硬件加速**、**原生多点触控与横屏旋转**、**Wi-Fi 6 5GHz WPA3-SAE 联网**、**ADSP 纯只读实时电池电量与 PD 功率遥测**、**实体三键与电源键 1.1 ms 息屏唤醒**、**USB-C 调试串口 / root shell / CDC-NCM 网卡** 以及 **原生 `3040×1904` 帧缓冲截屏**。
 - **绿锁（`flash_locked=1`）Route 1 方案 + 无损一键回退原厂安卓**：严格遵守 AVB `rollback_index=0` / `flags=0` 红线，**绝不写入** LUN0 保护分区 `sda1..sda15`，随时可通过 9008 刷回原厂 `boot_a` 并做读回 SHA-256 校验，无损回启原厂 Android / ZUI / ColorOS。
 - **把“防变砖 / 防烧硬件”做成自动化硬门禁**：内置 `verify_release.py` 刷前门禁、`collection.py` 链接期卫兵、硬件高危模块永久黑名单、`qdl -n` 干跑拦截与 `tablet_selfcheck.py` 离线+实机自检体系，告别“野路子盲刷”。
 
@@ -40,7 +39,7 @@
 
 ## 硬件支持矩阵
 
-> 当前已验证稳定基准：`KNOWN_GOOD`（profile `gpu_touch_wifi_usb_safe`，实机测试记录见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
+> 当前已验证稳定基准：`KNOWN_GOOD` `ceba02b2`（profile `gpu_touch_wifi_usb_p3_safe`，离线 15/15 + 实机 13/13 + CI 17/17 回归测试全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
 
 | 子系统 | 状态 | 实测详情与备注 |
 | --- | :---: | --- |
@@ -48,14 +47,16 @@
 | **16 GB 内存 & 8 核 SMP** | ✅ 已跑通 | 动态 FDT 内存表 + `elden` 保留内存映射（[boards/elden/elden.dts](boards/elden/elden.dts)） |
 | **UFS & APFS 根系统盘 (`sda17..sda19`)** | ✅ 已跑通 | 无损从 `userdata` 末尾切出 `macos_esp` / `macos_nvram` / `macos`，保护分区 `sda1..sda15` 零触碰 |
 | **Adreno 830 Metal GPU (`Sm8750Gpu`)** | ✅ 已跑通 | 提取并替换为联想真机签名 `gen80000_zap.mbn`（`Elden Attestation CA1`）；Retina 完整桌面加速 |
-| **原生多点触控 (`ErhaiTouch` / NT36536)** | ✅ 已跑通 | SPI4 (`GPIO 48..51`) + `IRQ=GPIO 162` + `RST=GPIO 98`；嵌入联想 `novatek_ts_csot_3k_fw.bin` |
-| **横屏同步旋转 (`sm8750-rotated`)** | ✅ 已跑通 | 保持 `native-gop-display-builtin=1`，通过 `sm8750-rotated --set 90 --touch` 实现 `3040×1904` 横屏与触控坐标同步 |
+| **原生多点触控 (`ErhaiTouch` / NT36536)** | ✅ 已跑通 | SPI4 (`GPIO 48..51`) + `IRQ=GPIO 162` + `RST=GPIO 98`；嵌入联想 `novatek_ts_csot_3k_fw.bin`；`BackBoard` 经 `displayUUID` 自动跟随横竖屏 |
+| **横屏旋转 & 原生帧缓冲截屏** | ✅ 已跑通 | 保持 `native-gop-display-builtin=1`，`sm8750-rotated --set 90 --touch` 切 `3040×1904` 横屏；`GopShot.h` 适配 `1904×3040` 可直接无损抓取 Retina PNG |
 | **USB-C 串口 / Root Shell / CDC-NCM** | ✅ 已跑通 | `sm8750-usb-cold-steps=0x15`（上电 `kStepRails` 且跳过 PMIC `@fd00` 中继）；长边口开机 ~50s 稳定枚举 `ERHAIDBG1`/`ERHAIDBG3` + `en1` NCM |
-| **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ 已跑通 | 联想 `modem_a` 6 件套固件 + **11 处 `TB322FC` 专属协议补丁**；实机已通 5GHz WPA3-SAE + DHCP + 公网 0% 丢包（min 7.8 ms，0 固件崩溃，0 SMMU 故障） |
+| **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ 已跑通 | 联想 `modem_a` 6 件套固件 + **11 处 `TB322FC` 专属协议补丁**；实机 5GHz WPA3-SAE 联网 0% 丢包（7.8 ms，Wi-Fi 传输 28 MB/s，0 崩溃） |
+| **电池电量 & PD 功率遥测 (`ErhaiAdsp` + `ErhaiPower`)** | ✅ 已跑通 | `adspslpi=0x03a80000` + **`-DELDEN_POWER_READONLY=1` 严格纯只读模式**（零充电写命令、零 OPLUS 扩展）；实时百分比、`7600 mAh`、PD 15W、`BatteryErrors=0` |
+| **实体三键 & 电源键息屏秒唤醒 (`ErhaiButtons` + `Sm8750Policy`)** | ✅ 已跑通 | SPMI 纯只读轮询（`Vol+`/`Vol-`/`Power` 按 `elden` 引脚互换适配）；息屏后短按电源键 **1.1 ms 唤醒亮屏** |
+| **重力感应自动旋转 (`Sm8750Sensors`)** | 🟡 摸底已通 | `sm8750-sensors=1` 已确认 `SNS 0x190`（`node 5 port 24`）与 SMMU/arena 就绪；待打包 `erhai-sensors.pack` 开启自动旋转 |
 | **蓝牙 (`Sm8750Bluetooth` / WCN7851)** | 🚧 适配中 | UART14 引脚与供电一致；需适配联想 `bluetooth_a` 的 `brhbtfw10.tlv` 固件前缀加载 |
-| **屏幕背光调光 (`AW99706`)** | 🚧 适配中 | I2C10 (`0x00888000`, `addr=0x76`, `HWEN=GPIO88`)，独立驱动待移植 |
-| **息屏唤醒 / 实体电源键** | ⏳ 待适配 | 当前需用 `tablet_selfcheck.py --keep-awake` 防息屏黑屏（见 [docs/PITFALLS.md](docs/PITFALLS.md)） |
-| **扬声器音频 / 电池电量 / 充电泵** | 🔴 禁装上游模块 | `ErhaiPump` / `ErhaiAudio` / `ErhaiAudioOutput` / `ErhaiPenCharger` / `ErhaiKeyboard` 已列入永久黑名单，防异构板级芯片受损 |
+| **屏幕背光调光 (`AW99706`)** | 🚧 适配中 | I2C10 (`0x00888000`, `addr=0x76`, `HWEN=GPIO88`)，接通后将同步实现息屏彻底断背光 |
+| **扬声器功放 / 充电泵 / 磁吸键盘** | 🔴 永久禁装 | `ErhaiPump` / `ErhaiAudio` / `ErhaiAudioOutput` / `ErhaiPenCharger` / `ErhaiKeyboard` 已列入永久黑名单，防异构板级芯片受损 |
 
 ---
 
@@ -101,9 +102,9 @@ legion-y700-gen4-macos/
 ├── templates/qdl/                # 通过门禁白名单校验的 qdl XML 模板
 ├── docs/
 │   ├── ARCHITECTURE.md           # 分区表、绿锁引导链、TB322FC 硬件差异与 Wi-Fi 11 处协议解析
-│   ├── EXPERIMENTS.md            # 实机从首亮到 Wi-Fi 6 跑通的 14 轮试验台账
-│   └── PITFALLS.md               # 7 个真机踩坑复盘与防呆守则
-├── tests/                        # 门禁脚本自动化单元测试（CI 持续验证）
+│   ├── EXPERIMENTS.md            # 实机从首亮到 Phase 3 跑通的 18 轮试验台账
+│   └── PITFALLS.md               # 12 个真机踩坑复盘（每一项均已固化为自动化回归测试）
+├── tests/                        # 17 项门禁与源码补丁回归单测（CI 持续验证）
 ├── LICENSE                       # BSD-2-Clause-Patent
 ├── NOTICE                        # 上游致谢与零专有二进制声明
 └── SECURITY.md                   # 硬件安全红线与救砖恢复指引

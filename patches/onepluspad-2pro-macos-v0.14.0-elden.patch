@@ -1,8 +1,8 @@
 diff --git a/boards/erhai/board.toml b/boards/erhai/board.toml
-index 9b58767..665e2ec 100644
+index 9b58767..ec4f3d7 100644
 --- a/boards/erhai/board.toml
 +++ b/boards/erhai/board.toml
-@@ -230,34 +230,34 @@ max_mv = 1256
+@@ -230,39 +230,39 @@ max_mv = 1256
  
  [[wifi.firmware]]
  name = "amss20.bin"
@@ -47,6 +47,28 @@ index 9b58767..665e2ec 100644
  
  # Linux sm8750-erhai.dts and the ABL reserved-memory and audio endpoints.
  [adsp]
+ image_base = 0x9ee00000
+-image_size = 0x05080000
++image_size = 0x03a80000
+ dtb_base = 0x9ed80000
+ dtb_size = 0x80000
+ smem = 0x81d00000
+@@ -464,11 +464,11 @@ ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
+ # Linux sm8750-erhai.dts: PON KPDPWR (power) + RESIN (volume up), PM8550 GPIO6 (volume down).
+ pon_ppid = 0x013
+ pon_power_bit = 0x80
+-pon_vol_up_bit = 0x40
+-pon_vol_down_bit = 0x00
++pon_vol_up_bit = 0x00
++pon_vol_down_bit = 0x40
+ gpio_ppid = 0x18d
+-gpio_vol_down_bit = 0x01
+-gpio_vol_up_bit = 0x00
++gpio_vol_down_bit = 0x00
++gpio_vol_up_bit = 0x01
+ 
+ [rtc]
+ # Linux sm8750-erhai.dts: pmk8550_sdam_2 rtc-offset@bc.
 diff --git a/drivers/board/erhai/touch/ErhaiBoard.h b/drivers/board/erhai/touch/ErhaiBoard.h
 index f6f208b..7cabfd2 100644
 --- a/drivers/board/erhai/touch/ErhaiBoard.h
@@ -97,7 +119,7 @@ index c5d9854..37d8d27 100644
    "personalities": {
      "ErhaiTouch": {
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index d4ecfc9..c6f1d34 100644
+index d4ecfc9..7491de6 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
 @@ -42,10 +42,10 @@
@@ -113,16 +135,17 @@ index d4ecfc9..c6f1d34 100644
                "NT36536 sensor axes must match board.toml panel active size");
  
  namespace {
-@@ -750,7 +750,7 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+@@ -750,7 +750,8 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
      if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
      if (!screen) return;
      NativeOut no;
 -    nativeUpdate(nativeRouter, nc, outCount, height, width, no);
++    // Note: Do NOT call pat_rotate() for fingers — BackBoard rotates native direct-touch via displayUUID.
 +    nativeUpdate(nativeRouter, nc, outCount, width, height, no);
      deliverNative(no);
  }
  
-@@ -875,7 +875,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
+@@ -875,7 +876,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
      end();
      IOLog("ErhaiTouch: trim %02x %02x %02x %02x %02x %02x\n", id[0],id[1],id[2],id[3],id[4],id[5]);
      // Byte two is unmasked in the silicon trim table.
@@ -131,7 +154,7 @@ index d4ecfc9..c6f1d34 100644
          IOLog("ErhaiTouch: trim prefix RX %02x %02x; GPIO48..51 high mask=%x low mask=%x output mismatch=%x\n",
                addressRx, dummyRx, seenHigh, seenLow, mismatched);
          return false;
-@@ -886,8 +886,8 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
+@@ -886,8 +887,8 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
      word(0x1fb43e, 0x69); IOSleep(5);
      struct Part { uint32_t addr, offset, size, crc; };
      constexpr Part parts[] = {
@@ -142,7 +165,7 @@ index d4ecfc9..c6f1d34 100644
      };
      for (unsigned i=0; i<2; ++i) {
          uint32_t reg = 0x1fcc30 + 16*i;
-@@ -917,7 +917,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
+@@ -917,7 +918,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
      IOSleep(35);
      word(0x130950,0x017b,2);
      for (unsigned n=0; n<10; ++n) { IOSleep(10); read(0x130950,&state,1); if (!state) {penKnown=false;applyPenScan();return true;} }
@@ -151,7 +174,7 @@ index d4ecfc9..c6f1d34 100644
  }
  
  bool ErhaiTouchHID::report() {
-@@ -980,7 +980,7 @@ bool ErhaiTouchHID::report() {
+@@ -980,7 +981,7 @@ bool ErhaiTouchHID::report() {
          int y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
          if (x >= width || y >= height) continue;
          mask |= 1u << (id - 1);
@@ -160,6 +183,39 @@ index d4ecfc9..c6f1d34 100644
      }
      processContacts(pts, count);
      return true;
+diff --git a/drivers/common/policy/Sm8750Policy/Policy.h b/drivers/common/policy/Sm8750Policy/Policy.h
+index 917802e..f866e43 100644
+--- a/drivers/common/policy/Sm8750Policy/Policy.h
++++ b/drivers/common/policy/Sm8750Policy/Policy.h
+@@ -260,11 +260,11 @@ class Engine {
+     if (!c_.act) return *why = "sm8750-policy=1: decisions only", Key::passThrough;
+     if (!c_.powerKey) return *why = "sm8750-policy-powerkey=0", Key::passThrough;
+     if (heldMs >= kLongPressMs) return *why = "a long press is macOS's", Key::passThrough;
+-    if (!in.sleepOn) return *why = "no system sleep: macOS's own power key", Key::passThrough;
+     if (in.screen == Screen::off) {
+       out.add(Kind::userActive, 0, "power key");
+       return *why = "the display is off: wake it", Key::wakeDisplay;
+     }
++    if (!in.sleepOn) return *why = "no system sleep: macOS's own power key", Key::passThrough;
+     out.add(Kind::root, kSleepNow, "power key");
+     return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
+   }
+diff --git a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
+index 6cd6925..6ef4f52 100644
+--- a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -3167,10 +3167,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
+                                                           diagnose ? &dpuDiagnostics : nullptr, nullptr, nullptr)
+                                 : kIOReturnNotFound;
+     OSSafeReleaseNULL(dpu);
+-    if (result == kIOReturnNotFound)
++    if (result != kIOReturnSuccess)
+         request.error = shotRead(&read, nullptr, nullptr, 0, 0, 0, 0);
+-    else if (result != kIOReturnSuccess)
+-        return ENXIO;
+     if (request.error)
+         return request.error;
+     if (!req->oldptr)
 diff --git a/drivers/soc/gpu/erhai/StockFirmware.h b/drivers/soc/gpu/erhai/StockFirmware.h
 index d64d039..ff573e8 100644
 --- a/drivers/soc/gpu/erhai/StockFirmware.h
@@ -171,6 +227,119 @@ index d64d039..ff573e8 100644
 -    {"gen80000_zap.mbn", 12088, {0x06, 0xae, 0x28, 0x4f, 0xff, 0x4c, 0x95, 0x3b, 0xdd, 0x0d, 0xa2, 0xe6, 0x28, 0xa2, 0x8d, 0x53, 0x1c, 0xfa, 0x65, 0x03, 0xe6, 0xa9, 0x82, 0xfc, 0xbc, 0x3b, 0x7f, 0x75, 0xcc, 0x6b, 0x37, 0x46}},
 +    {"gen80000_zap.mbn", 12088, {0xfe, 0x46, 0x4b, 0x22, 0x49, 0xe0, 0x3f, 0xbe, 0x9a, 0x60, 0xe1, 0x4e, 0x5c, 0xc7, 0xf3, 0x74, 0x7c, 0xab, 0xce, 0xc3, 0x4d, 0x16, 0x6b, 0xda, 0x22, 0x97, 0x26, 0x78, 0xc7, 0xc2, 0xdb, 0x47}},
  };
+diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
+index 1da6983..24779f8 100644
+--- a/drivers/soc/power/ErhaiPower.cpp
++++ b/drivers/soc/power/ErhaiPower.cpp
+@@ -571,7 +571,7 @@ static void keepAwake(bool want) {
+ 
+ /* One decision per finished battery manager cycle, never with a write in
+  * flight, and only on a cycle that started after the last write ended. */
+-static void charge(uint64_t now) {
++[[maybe_unused]] static void charge(uint64_t now) {
+     Session &s = session;
+     PbmState &b = s.battery;
+     ChargeModel &m = s.model;
+@@ -663,6 +663,13 @@ static void pump(uint64_t now) {
+     // Decide first, so what is published is what was decided on this cycle.
+     const bool completed = b.cycles_done != s.completed;
+     s.completed = b.cycles_done;
++#ifdef ELDEN_POWER_READONLY
++    /* Strict GET-only battery telemetry on elden: never emit ChargeModel SETs,
++     * OPLUS ERHAI_READ_PDOS (0x10004), or UCSI PPM writes. */
++    const bool verify = false;
++    (void)c;
++    if (completed) sample(now);
++#else
+     charge(now);
+     if (completed) sample(now);
+     /* If UCSI lacks GET_PDOS, read the board's source objects between two
+@@ -681,6 +688,7 @@ static void pump(uint64_t now) {
+         unsigned n = sm8750_contract_next(&c, now, bytes);
+         if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
+     }
++#endif
+     if (!s.readingPdos && (!verify || s.attemptedPdos)) {
+         unsigned n = pagani_bm_next(&b, bytes);
+         if (n) {
+@@ -699,7 +707,7 @@ static void pump(uint64_t now) {
+  * percent, the temperature rounded to 0.1 C; no voltage, an impossible
+  * capacity or the firmware's invalid current is no reading). A changed want
+  * wakes the pump thread, outside the lock. */
+-static void feedPump(uint64_t now) {
++[[maybe_unused]] static void feedPump(uint64_t now) {
+     const PbmState &b = session.battery;
+     const int32_t *v = b.value;
+     auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
+@@ -742,7 +750,7 @@ static void publishPresence() {
+     __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
+ }
+ 
+-static void pumpPen(bool ready, uint64_t now) {
++[[maybe_unused]] static void pumpPen(bool ready, uint64_t now) {
+     IOLockLock(runtime.lock);
+     const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
+     IOLockUnlock(runtime.lock);
+@@ -798,8 +806,10 @@ static void worker(void *, wait_result_t) {
+         }
+         uint64_t now = uptimeMs();
+         if (ready) pump(now);
++#ifndef ELDEN_POWER_READONLY
+         pumpPen(ready, now);
+         feedPump(now);
++#endif
+         publishPresence();
+         IOLockLock(runtime.lock);
+         bool notifyUsbc = false;
+@@ -931,6 +941,10 @@ public:
+         IOService::stop(provider);
+     }
+     IOReturn setProperties(OSObject *properties) override {
++#ifdef ELDEN_POWER_READONLY
++        (void)properties;
++        return kIOReturnUnsupported;
++#endif
+         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+         if (!dict) return kIOReturnBadArgument;
+         OSObject *limitObj = dict->getObject("erhai-charge-limit");
+diff --git a/drivers/soc/power/protocol/BatteryBattmgr.c b/drivers/soc/power/protocol/BatteryBattmgr.c
+index f4b2352..fe2d73f 100644
+--- a/drivers/soc/power/protocol/BatteryBattmgr.c
++++ b/drivers/soc/power/protocol/BatteryBattmgr.c
+@@ -35,7 +35,11 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
+     [PbmChargeCounter] = {PBM_OP_BATTERY_GET, 14, 15, F_LAYOUT},
+     [PbmTimeToFull] = {PBM_OP_BATTERY_GET, 19, 20, F_LAYOUT},
+     [PbmTimeToEmpty] = {PBM_OP_BATTERY_GET, 20, 21, F_LAYOUT},
++#ifdef ELDEN_POWER_READONLY
++    [PbmChargeEnable] = {PBM_OP_BATTERY_GET, NA, NA, F_LAYOUT},
++#else
+     [PbmChargeEnable] = {PBM_OP_BATTERY_GET, 24, NA, F_LAYOUT},
++#endif
+     [PbmCycles] = {PBM_OP_BATTERY_GET, 15, 16, F_LAYOUT | F_SLOW},
+     [PbmDesign] = {PBM_OP_BATTERY_GET, 16, 17, F_LAYOUT | F_SLOW},
+     [PbmFull] = {PBM_OP_BATTERY_GET, 17, 18, F_LAYOUT | F_SLOW},
+@@ -50,12 +54,21 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
+     [PbmProbe12] = {PBM_OP_BATTERY_GET, 12, 12, F_PROBE},
+     [PbmProbe13] = {PBM_OP_BATTERY_GET, 13, 13, F_PROBE},
+     [PbmChargeLimitMax] = {PBM_OP_BATTERY_GET, 11, 11, F_SLOW},
++#ifdef ELDEN_POWER_READONLY
++    [PbmAuth] = {PBM_OP_BATTERY_GET, NA, NA, F_LAYOUT | F_SLOW},
++    [PbmHmac] = {PBM_OP_BATTERY_GET, NA, NA, F_LAYOUT | F_SLOW},
++    [PbmUsbCid] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
++    [PbmUsbFastType] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
++    [PbmUsbPpsStatus] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
++    [PbmUsbPpsMax] = {PBM_OP_USB_GET, NA, NA, F_LAYOUT},
++#else
+     [PbmAuth] = {PBM_OP_BATTERY_GET, 30, NA, F_LAYOUT | F_SLOW},
+     [PbmHmac] = {PBM_OP_BATTERY_GET, 40, NA, F_LAYOUT | F_SLOW},
+     [PbmUsbCid] = {PBM_OP_USB_GET, 21, NA, F_LAYOUT},
+     [PbmUsbFastType] = {PBM_OP_USB_GET, 26, NA, F_LAYOUT},
+     [PbmUsbPpsStatus] = {PBM_OP_USB_GET, 33, NA, F_LAYOUT},
+     [PbmUsbPpsMax] = {PBM_OP_USB_GET, 36, NA, F_LAYOUT},
++#endif
+ };
+ 
+ static void header(uint8_t *out, uint32_t type, uint32_t opcode)
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
 index 444b2cc..17bce4c 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
@@ -414,6 +583,27 @@ index b35d762..d8fe457 100644
    return wmiEnd(w);
  }
  
+diff --git a/firmware/vendor/erhai/Adreno830/gen80000_zap.mbn b/firmware/vendor/erhai/Adreno830/gen80000_zap.mbn
+index b203204..2aa17c0 100644
+Binary files a/firmware/vendor/erhai/Adreno830/gen80000_zap.mbn and b/firmware/vendor/erhai/Adreno830/gen80000_zap.mbn differ
+diff --git a/firmware/vendor/erhai/WCN7860/amss20.bin b/firmware/vendor/erhai/WCN7860/amss20.bin
+index 8423f67..ad7f972 100644
+Binary files a/firmware/vendor/erhai/WCN7860/amss20.bin and b/firmware/vendor/erhai/WCN7860/amss20.bin differ
+diff --git a/firmware/vendor/erhai/WCN7860/aux_ucode20.elf b/firmware/vendor/erhai/WCN7860/aux_ucode20.elf
+index 64edd6b..83891f6 100644
+Binary files a/firmware/vendor/erhai/WCN7860/aux_ucode20.elf and b/firmware/vendor/erhai/WCN7860/aux_ucode20.elf differ
+diff --git a/firmware/vendor/erhai/WCN7860/bdwlan.elf b/firmware/vendor/erhai/WCN7860/bdwlan.elf
+index db8f03f..0108881 100644
+Binary files a/firmware/vendor/erhai/WCN7860/bdwlan.elf and b/firmware/vendor/erhai/WCN7860/bdwlan.elf differ
+diff --git a/firmware/vendor/erhai/WCN7860/phy_ucode20.elf b/firmware/vendor/erhai/WCN7860/phy_ucode20.elf
+index b41fdcd..320ec5b 100644
+Binary files a/firmware/vendor/erhai/WCN7860/phy_ucode20.elf and b/firmware/vendor/erhai/WCN7860/phy_ucode20.elf differ
+diff --git a/firmware/vendor/erhai/WCN7860/qdss_trace_config_v2.cfg b/firmware/vendor/erhai/WCN7860/qdss_trace_config_v2.cfg
+index 8c9921a..388d925 100644
+Binary files a/firmware/vendor/erhai/WCN7860/qdss_trace_config_v2.cfg and b/firmware/vendor/erhai/WCN7860/qdss_trace_config_v2.cfg differ
+diff --git a/firmware/vendor/erhai/WCN7860/regdb.bin b/firmware/vendor/erhai/WCN7860/regdb.bin
+index 57d58ce..2dd9732 100644
+Binary files a/firmware/vendor/erhai/WCN7860/regdb.bin and b/firmware/vendor/erhai/WCN7860/regdb.bin differ
 diff --git a/pins/firmware.lock.toml b/pins/firmware.lock.toml
 index 60cc3e3..0896d43 100644
 --- a/pins/firmware.lock.toml
@@ -597,3 +787,18 @@ index 1d69a58..12c939c 100644
      adsp = board_cfg['adsp']
      regions.append((adsp['image_base'], adsp['image_base'] + adsp['image_size']))
      match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>', dts)
+diff --git a/userland/gop-shot/GopShot.h b/userland/gop-shot/GopShot.h
+index e8aa32b..03011ff 100644
+--- a/userland/gop-shot/GopShot.h
++++ b/userland/gop-shot/GopShot.h
+@@ -9,8 +9,8 @@
+ 
+ #define GOP_SHOT_SYSCTL "machdep.native_gop_display_shot"
+ #define GOP_SHOT_VERSION 2u
+-#define GOP_SHOT_WIDTH 3392u
+-#define GOP_SHOT_HEIGHT 2400u
++#define GOP_SHOT_WIDTH 1904u
++#define GOP_SHOT_HEIGHT 3040u
+ #define GOP_SHOT_ROW_BYTES (GOP_SHOT_WIDTH * 4u)
+ #define GOP_SHOT_CHUNK_BYTES 65536u
+ #define GOP_SHOT_MAX_DIM 16383u           // 4-byte stride fits UINT16_MAX

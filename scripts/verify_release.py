@@ -56,7 +56,19 @@ def extract_boot_args(data: bytes) -> str | None:
     end = data.find(b"\x00", idx)
     if end < 0:
         end = min(len(data), idx + 2048)
-    return data[idx:end].decode("ascii", errors="replace")
+    head = data[idx:end].decode("ascii", errors="replace").strip()
+
+    # boot-build-kc.py splits boot-args > 896 B into CommandLine + ADT /chosen/erhai-boot-args
+    # ADT property encoding: 32-byte NUL-padded name + uint32le length + value bytes.
+    adt_key = b"erhai-boot-args".ljust(32, b"\x00")
+    kidx = data.find(adt_key)
+    if kidx >= 0 and kidx + 36 <= len(data):
+        (val_len,) = struct.unpack_from("<I", data, kidx + 32)
+        if 0 < val_len <= 4096 and kidx + 36 + val_len <= len(data):
+            tail = data[kidx + 36 : kidx + 36 + val_len].rstrip(b"\x00").decode("ascii", errors="replace").strip()
+            if tail:
+                return f"{head} {tail}"
+    return head
 
 
 def inspect_boot_bin(path: Path) -> dict:

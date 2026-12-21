@@ -183,6 +183,135 @@ class TestEldenSafetyGates(unittest.TestCase):
                 f"Forbidden binary file present in repository: {path.relative_to(REPO_ROOT)}",
             )
 
+    def test_p3_safe_profile_passes_gate(self) -> None:
+        blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_p3_safe")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(blob)
+            errs, _, info = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_p3_safe")
+            self.assertEqual(errs, [], f"Unexpected P3 errors: {errs}")
+            self.assertIn("org.erhai.driver.ErhaiPower", info["drivers"])
+            self.assertIn("org.erhai.driver.ErhaiButtons", info["drivers"])
+
+    def test_adt_split_boot_args_merging(self) -> None:
+        # Simulate boot-build-kc.py splitting boot-args > 896 B into CommandLine + ADT /chosen/erhai-boot-args
+        prof = self.cfg["profiles"]["gpu_touch_wifi_usb_p3_safe"]
+        all_args = (
+            ["-v"]
+            + list(self.cfg["modules"]["required_boot_args"])
+            + list(prof["extra_boot_args"])
+            + ["erhai-boot-guard=300"]
+        )
+        head_str = " ".join(all_args[:-3])
+        tail_str = " ".join(all_args[-3:]) + "\x00"
+        adt_prop = (
+            b"erhai-boot-args"
+            + b"\x00" * (32 - len("erhai-boot-args"))
+            + len(tail_str).to_bytes(4, "little")
+            + tail_str.encode("ascii")
+        )
+        blob = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_p3_safe",
+            boot_args_override=head_str,
+            extra_blobs=[adt_prop],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(blob)
+            errs, _, info = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_p3_safe")
+            self.assertEqual(errs, [], f"ADT split boot-args failed: {errs}")
+            self.assertIn("erhai-boot-guard=300", info["boot_args"])
+
+
+class TestEldenPatchRegressionInvariants(unittest.TestCase):
+    """Static regression tests encoding real-hardware pitfalls so they can never silently recur."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cfg = tomllib.loads(CONFIG_PATH.read_text())
+        cls.patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.0-elden.patch").read_text()
+
+    def _file_section(self, rel_path: str) -> str:
+        marker = f"diff --git a/{rel_path} b/{rel_path}\n"
+        idx = self.patch_text.find(marker)
+        self.assertNotEqual(idx, -1, f"Missing expected patch section for {rel_path}")
+        nxt = self.patch_text.find("\ndiff --git ", idx + len(marker))
+        return self.patch_text[idx:] if nxt == -1 else self.patch_text[idx:nxt]
+
+    def test_nt36536_never_double_rotates_finger_touch(self) -> None:
+        """Pitfall: macOS BackBoard already rotates native direct-touch via displayUUID.
+        Calling pat_rotate() in ErhaiTouchHID::processContacts() causes a 180-deg double rotation!"""
+        sec = self._file_section("drivers/board/erhai/touch/Nt36536.cpp")
+        added_lines = [l[1:] for l in sec.splitlines() if l.startswith("+") and not l.startswith("+++")]
+        code_added = [l for l in added_lines if not l.lstrip().startswith("//")]
+        for bad in ("pat_rotate(", "pat_latch("):
+            offending = [l for l in code_added if bad in l]
+            self.assertEqual(
+                offending,
+                [],
+                f"Nt36536.cpp must NOT call {bad} on finger contacts (BackBoard rotates via displayUUID): {offending}",
+            )
+        self.assertTrue(
+            any("nativeUpdate(nativeRouter, nc, outCount, width, height, no)" in l for l in code_added),
+            "Nt36536.cpp must pass (width, height) directly to nativeUpdate() for elden portrait panel",
+        )
+
+    def test_gop_shot_dimensions_match_elden_panel(self) -> None:
+        """Pitfall: Hardcoded OnePlus 3392x2400 dimensions in GopShot.h cause ENXIO ('no readable scanout')."""
+        w = self.cfg["device"]["display_width"]
+        h = self.cfg["device"]["display_height"]
+        sec = self._file_section("userland/gop-shot/GopShot.h")
+        self.assertIn(f"+#define GOP_SHOT_WIDTH {w}u", sec)
+        self.assertIn(f"+#define GOP_SHOT_HEIGHT {h}u", sec)
+        ng = self._file_section("drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
+        self.assertIn("+    if (result != kIOReturnSuccess)", ng)
+
+    def test_erhai_power_readonly_guards_present(self) -> None:
+        """Pitfall: Unmodified ErhaiPower writes OPLUS charger/pump properties and crashes/risks elden PMIC."""
+        pwr = self._file_section("drivers/soc/power/ErhaiPower.cpp")
+        bat = self._file_section("drivers/soc/power/protocol/BatteryBattmgr.c")
+        self.assertIn("ELDEN_POWER_READONLY", pwr)
+        self.assertIn("ELDEN_POWER_READONLY", bat)
+
+    def test_policy_screen_off_wakes_with_sleep_disabled(self) -> None:
+        """Pitfall: Checking !in.sleepOn before in.screen == Screen::off disables power-key display wake."""
+        pol = self._file_section("drivers/common/policy/Sm8750Policy/Policy.h")
+        idx_off = pol.find("if (in.screen == Screen::off)")
+        idx_sleep_added = pol.find("+    if (!in.sleepOn)")
+        self.assertNotEqual(idx_off, -1, "Policy.h hunk missing Screen::off branch")
+        self.assertNotEqual(idx_sleep_added, -1, "Policy.h must move !in.sleepOn below Screen::off")
+        self.assertLess(idx_off, idx_sleep_added, "Screen::off must precede !in.sleepOn")
+
+    def test_board_toml_adsp_size_and_swapped_buttons(self) -> None:
+        """Pitfall: OnePlus ADSP 0x05080000 overflows elden adspslpi_region (0x03a80000); Vol+/Vol- are swapped."""
+        bt = self._file_section("boards/erhai/board.toml")
+        self.assertIn("+image_size = 0x03a80000", bt)
+        self.assertIn("+pon_vol_down_bit = 0x40", bt)
+        self.assertIn("+gpio_vol_up_bit = 0x01", bt)
+
+    def test_selfcheck_dbg3_chunks_stay_under_serial_buffer_limit(self) -> None:
+        """Pitfall: Single DBG3 lines > ~300 chars get truncated by USB CDC-ACM line buffer."""
+        import ast
+        src = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
+        tree = ast.parse(src)
+        found_chunks = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id == "chunks" and isinstance(node.value, ast.List):
+                        found_chunks = True
+                        for elt in node.value.elts:
+                            if isinstance(elt, ast.Tuple) and len(elt.elts) == 2:
+                                cmd_node = elt.elts[1]
+                                if isinstance(cmd_node, ast.Constant) and isinstance(cmd_node.value, str):
+                                    self.assertLess(
+                                        len(cmd_node.value),
+                                        220,
+                                        f"DBG3 chunk too long ({len(cmd_node.value)} chars): {cmd_node.value}",
+                                    )
+        self.assertTrue(found_chunks, "Expected chunked DBG3 commands in tablet_selfcheck.py")
+
 
 if __name__ == "__main__":
     unittest.main()

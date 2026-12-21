@@ -69,6 +69,25 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
 
     if PATCH_PATH.is_file() and PATCH_PATH.stat().st_size > 1000:
         rep.ok("source patch snapshot", f"{PATCH_PATH.name} ({PATCH_PATH.stat().st_size} B)")
+        ptxt = PATCH_PATH.read_text(errors="replace")
+        m_nt = re.search(r"diff --git a/drivers/board/erhai/touch/Nt36536\.cpp.*?(?=\ndiff --git |\Z)", ptxt, re.S)
+        if m_nt:
+            added = [l[1:] for l in m_nt.group(0).splitlines() if l.startswith("+") and not l.startswith("+++") and not l[1:].lstrip().startswith("//")]
+            if any("pat_rotate(" in l or "pat_latch(" in l for l in added):
+                rep.fail("Touch rotation invariant", "Nt36536.cpp adds pat_rotate/pat_latch on fingers (double-rotates with BackBoard!)")
+            elif any("nativeUpdate(nativeRouter, nc, outCount, width, height, no)" in l for l in added):
+                rep.ok("Touch rotation invariant", "Nt36536.cpp leaves finger rotation to BackBoard (no pat_rotate)")
+            else:
+                rep.warn("Touch rotation invariant", "could not verify nativeUpdate(width, height) line in Nt36536.cpp")
+        w, h = cfg["device"]["display_width"], cfg["device"]["display_height"]
+        if f"+#define GOP_SHOT_WIDTH {w}u" in ptxt and f"+#define GOP_SHOT_HEIGHT {h}u" in ptxt:
+            rep.ok("GopShot panel dimensions", f"GopShot.h matches {w}x{h}")
+        else:
+            rep.fail("GopShot panel dimensions", f"GopShot.h missing {w}x{h} definitions")
+        if "ELDEN_POWER_READONLY" in ptxt:
+            rep.ok("ErhaiPower read-only guard", "ELDEN_POWER_READONLY present in patch")
+        else:
+            rep.fail("ErhaiPower read-only guard", "ELDEN_POWER_READONLY missing from patch")
     else:
         rep.fail("source patch snapshot", f"missing or empty: {PATCH_PATH}")
 
@@ -145,15 +164,16 @@ def usb_shell_exec(dev: str, cmd: str, timeout: float = 20.0) -> str:
         attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
         attrs[3] = 0
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
-        os.write(fd, b"\x03\n")
-        time.sleep(0.2)
+        os.write(fd, b"\x03\r")
+        time.sleep(0.25)
         while select.select([fd], [], [], 0.1)[0]:
             try:
                 os.read(fd, 16384)
             except BlockingIOError:
                 break
-        tag = f"SC_{int(time.time() * 1000) % 100000}_END"
-        os.write(fd, f"{cmd}; printf 'SC_%s_END\\n' {tag.split('_')[1]}\n".encode())
+        tok = str(int(time.time() * 1000) % 100000)
+        tag = f"SC_{tok}_END"
+        os.write(fd, f"{cmd}; printf 'SC_%s_END\\n' {tok}\r".encode())
         buf = bytearray()
         end_b = tag.encode()
         t0 = time.time()
@@ -176,28 +196,30 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         rep.warn("USB DBG3 device", f"{dev} not connected (skipped live checks)")
         return
 
-    script = (
-        "echo '@@UPTIME@@'; uptime; "
-        "echo '@@DISP_PWR@@'; ioreg -rc NativeGopDisplay -d 1 | grep -i 'sm8750-display-power' | head -n 1; "
-        "echo '@@PMSET@@'; pmset -g | grep -E 'displaysleep|^[[:space:]]+sleep'; "
-        "echo '@@CAFF@@'; pgrep -x caffeinate >/dev/null && echo CAFF_UP || echo CAFF_DOWN; "
-        "echo '@@PROCS@@'; "
-        "for p in WindowServer Dock airportd sm8750-wifi-supplicant; do "
-        "  pgrep -x \"$p\" >/dev/null && echo \"PROC_UP:$p\" || echo \"PROC_DOWN:$p\"; "
-        "done; "
-        "echo '@@ROT@@'; launchctl asuser $(id -u erhai) /opt/erhai/libexec/sm8750-rotated --probe 2>&1 | grep -E 'display 0x1:|ErhaiTouch:'; "
-        "echo '@@EN0@@'; ifconfig en0 2>&1 | grep -E 'inet |status:'; "
-        "echo '@@EN1@@'; ifconfig en1 2>&1 | grep -E 'status:|ether '; "
-        f"echo '@@PING@@'; ping -c 2 -W 2000 {ping_target} 2>&1 | tail -n 2; "
-        "echo '@@FAULTS@@'; "
-        "dmesg | grep -c 'the chip died' || true; "
-        "dmesg | grep -c 'SMMU bank 81' || true"
-    )
-    out = usb_shell_exec(dev, script, timeout=25.0)
+    # Split into short (<220 char) lines so USB CDC-ACM DBG3 never truncates the command buffer
+    chunks = [
+        ("UPTIME", "uptime"),
+        ("DISP_PWR", "ioreg -rc NativeGopDisplay -d 1 | grep -i sm8750-display-power | head -n 1"),
+        ("PMSET", "pmset -g | grep -E 'displaysleep|^[[:space:]]+sleep'"),
+        ("CAFF", "pgrep -x caffeinate >/dev/null && echo CAFF_UP || echo CAFF_DOWN"),
+        ("PROCS", "for p in WindowServer Dock airportd sm8750-wifi-supplicant; do pgrep -x $p >/dev/null && echo PROC_UP:$p || echo PROC_DOWN:$p; done"),
+        ("ROT", "launchctl asuser $(id -u erhai) /opt/erhai/libexec/sm8750-rotated --probe 2>&1 | grep -E 'display 0x1:|ErhaiTouch:'"),
+        ("TOUCH_BB", "ioreg -rc NativeGopDisplay -d 1 | grep IOMFBUUID | head -n 1; ioreg -rc ErhaiTouchHID -d 1 | grep -E 'DisplayIntegrated|DisplayUUID|NativeErrors'"),
+        ("LOCK", "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>&1 || true"),
+        ("BATT", "ioreg -rc ErhaiPower -d 1 | grep -E 'Ready|BatteryErrors' | head -n 4"),
+        ("EN0", "ifconfig en0 2>&1 | grep -E 'inet |status:'"),
+        ("EN1", "ifconfig en1 2>&1 | grep -E 'status:|ether '"),
+        ("PING", f"ping -c 2 -W 2000 {ping_target} 2>&1 | tail -n 2"),
+        ("FAULTS", "dmesg | grep -c 'the chip died' || true; dmesg | grep -c 'SMMU bank 81' || true"),
+    ]
+    sections: dict[str, str] = {}
+    for key, cmd in chunks:
+        raw = usb_shell_exec(dev, f"echo '@@{key}@@'; {cmd}", timeout=10.0)
+        m = re.search(rf"@@{key}@@\r?\n(.*?)(?=SC_\d+_END|\Z)", raw, re.S)
+        sections[key] = m.group(1).strip() if m else ""
 
     def section(name: str) -> str:
-        m = re.search(rf"@@{name}@@\r?\n(.*?)(?=@@[A-Z0-9_]+@@|SC_\d+_END|\Z)", out, re.S)
-        return m.group(1).strip() if m else ""
+        return sections.get(name, "")
 
     disp = section("DISP_PWR")
     if "= Yes" in disp:
@@ -220,15 +242,27 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
             rep.fail(f"Process {p}", "NOT running")
 
     rot = section("ROT")
+    tbb = section("TOUCH_BB")
     m_disp = re.search(r"rotation (\d+) degrees", rot)
-    m_touch = re.search(r"erhai-touch-rotation (\d+)", rot)
-    if m_disp and m_touch:
-        if m_disp.group(1) == m_touch.group(1):
-            rep.ok("Display & Touch rotation sync", f"{m_disp.group(1)}° (synchronized)")
-        else:
-            rep.fail("Display & Touch rotation sync", f"display={m_disp.group(1)}° vs touch={m_touch.group(1)}°")
+    m_gop_uuid = re.search(r'"IOMFBUUID"\s*=\s*"([^"]+)"', tbb)
+    m_tch_uuid = re.search(r'"ErhaiTouchNativeDisplayUUID"\s*=\s*"([^"]+)"', tbb)
+    if '"ErhaiTouchNativeDisplayIntegrated" = Yes' in tbb and m_gop_uuid and m_tch_uuid and m_gop_uuid.group(1) == m_tch_uuid.group(1):
+        deg_str = f"{m_disp.group(1)}°" if m_disp else "unknown°"
+        rep.ok("BackBoard direct-touch UUID binding", f"display {deg_str}, UUID {m_tch_uuid.group(1)} matched (BackBoard owns finger rotation)")
     else:
-        rep.warn("Display & Touch rotation sync", rot.replace("\n", " | ")[:140])
+        rep.fail("BackBoard direct-touch UUID binding", tbb.replace("\n", " | ")[:160] or "UUID mismatch or DisplayIntegrated!=Yes")
+
+    lock_val = section("LOCK").strip()
+    if lock_val == "1":
+        rep.fail("Auto-login lock trap", "autoLoginUserScreenLocked=1! Run --sync to clear before rebooting")
+    else:
+        rep.ok("Auto-login lock trap", "clear (will boot directly to unlocked desktop)")
+
+    batt = section("BATT")
+    if '"BatteryErrors" = 0' in batt:
+        rep.ok("Battery telemetry (P3)", "ErhaiPower ready, BatteryErrors=0")
+    elif batt:
+        rep.warn("Battery telemetry (P3)", batt.replace("\n", " | ")[:120])
 
     en0 = section("EN0")
     m_ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", en0)
@@ -279,7 +313,10 @@ def main() -> int:
     if args.keep_awake:
         print(usb_shell_exec(
             args.dbg3,
-            "pmset -a displaysleep 0 sleep 0; killall caffeinate 2>/dev/null; "
+            "pmset -a displaysleep 0 sleep 0; "
+            "sudo -u erhai defaults -currentHost write com.apple.screensaver idleTime -int 0; "
+            "sudo -u erhai defaults write com.apple.screensaver askForPassword -int 0; "
+            "killall caffeinate 2>/dev/null; "
             "(/usr/bin/caffeinate -dimsu -t 86400 </dev/null >/dev/null 2>&1 &); sleep 1; "
             "ioreg -rc NativeGopDisplay -d 1 | grep -i sm8750-display-power",
             timeout=12.0,
@@ -293,8 +330,12 @@ def main() -> int:
         ))
         return 0
     if args.sync:
-        usb_shell_exec(args.dbg3, "sync; sync", timeout=10.0)
-        print("PASS: tablet APFS synced cleanly.")
+        usb_shell_exec(
+            args.dbg3,
+            "defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>/dev/null || true; sync; sync",
+            timeout=10.0,
+        )
+        print("PASS: cleared autoLoginUserScreenLocked & synced tablet APFS cleanly.")
         return 0
 
     do_offline = args.offline or not args.live

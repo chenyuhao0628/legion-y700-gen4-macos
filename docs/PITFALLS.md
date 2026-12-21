@@ -43,3 +43,31 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
 ## 7. 9008 Flashing Stability Over USB Hubs
 - **Symptom**: Flashing 1 GiB `macos_esp` through a USB hub or USB 2.0 cable may intermittently hit `qdl: bulk write failed: Input/Output Error` mid-transfer (harmless, as `flash_esp.xml` only targets `macos_esp` and `macos_nvram`).
 - **Fix**: Connect directly to a native host USB-C port with a short data cable (~340 MiB/s, finishes in ~6 seconds).
+
+## 8. Never Apply `pat_rotate()` to Finger Contacts in `Nt36536.cpp` (Double-Rotation Trap)
+- **Symptom**: Adding `pat_rotate()` to `ErhaiTouchHID::processContacts()` and rotating with `sm8750-rotated --set 90 --touch` rotates finger touches **twice** (driver +90° + macOS `BackBoard` +90° = 180° inverted/scrambled coordinates).
+- **Root Cause**: `TouchNative.h` uses macOS native direct-touch (`ErhaiTouchNativeDisplayIntegrated = Yes` + `ErhaiTouchNativeDisplayUUID = 4E474F50-4449-5350-0000-000000008750`). macOS `BackBoard` **already rotates finger coordinates automatically** whenever `MPDisplay -setOrientation:` rotates display `0x1`. The `erhai-touch-rotation` property is strictly for the active stylus (`ErhaiStylusHID`), not fingers.
+- **Automated Regression Tests**:
+  - `tests/test_verify_release.py::TestEldenPatchRegressionInvariants::test_nt36536_never_double_rotates_finger_touch` (fails CI if `pat_rotate(` or `pat_latch(` is ever added to `Nt36536.cpp`);
+  - `scripts/tablet_selfcheck.py --offline` (static patch invariant check) and `--live` (verifies `ErhaiTouchNativeDisplayIntegrated = Yes` and `ErhaiTouchNativeDisplayUUID == NativeGopDisplay.IOMFBUUID`).
+
+## 9. `autoLoginUserScreenLocked = 1` + Lock-Screen OSK Trap
+- **Symptom**: Hard-powering off or rebooting while macOS is locked leaves `autoLoginUserScreenLocked = 1` in `/Library/Preferences/com.apple.loginwindow.plist`. On the next boot, macOS auto-logs in `erhai` behind `LWDefaultScreenLockUI`, where Aqua's `Assistive Control` virtual keyboard is blocked by Secure Event Input — tapping keys fires `sendAction:` locally but never submits the password to `loginwindow`/`opendirectoryd`.
+- **Fix & Automated Check**:
+  - `scripts/tablet_selfcheck.py --sync` automatically deletes `autoLoginUserScreenLocked` before `sync; sync`;
+  - `scripts/tablet_selfcheck.py --keep-awake` sets `com.apple.screensaver idleTime = 0` and `askForPassword = 0` in addition to `pmset displaysleep=0` + `caffeinate`;
+  - `scripts/tablet_selfcheck.py --live` flags `autoLoginUserScreenLocked = 1` as a `[FAIL]` before reboot.
+
+## 10. `GopShot.h` Panel Dimensions Hardcoded to `3392×2400` (`gop-shot` `ENXIO`)
+- **Symptom**: Running `/opt/erhai/bin/gop-shot` on `elden` even with `native-gop-display-shot=1` fails with `gop-shot: no readable scanout` (`ENXIO`).
+- **Root Cause**: `userland/gop-shot/GopShot.h` hardcoded OnePlus Pad 2 Pro's `3392×2400` instead of `elden`'s `1904×3040`, and `NativeGopDisplay::shotSysctl()` only fell back to GOP boot scanout on `kIOReturnNotFound` rather than any non-success when `Sm8750Dpu` is registered without active DPU flips.
+- **Fix & Automated Test**: Patched `GopShot.h` to `1904×3040`, fell back to `shotRead()` on `result != kIOReturnSuccess`, rebuilt matching userland `gop-shot-elden`, and locked both in `tests/test_verify_release.py::TestEldenPatchRegressionInvariants::test_gop_shot_dimensions_match_elden_panel`.
+
+## 11. `Policy.h` Power-Key Display Wake Blocked When `sm8750-sleep=0`
+- **Symptom**: With `erhai-buttons=2 sm8750-policy=2` and `sm8750-sleep=0` (default safe bring-up), pressing the physical Power key while the display is off (`sm8750-display-power = No`) does nothing.
+- **Root Cause**: `Sm8750Policy/Policy.h` returned early on `if (!in.sleepOn)` **before** checking `if (in.screen == Screen::off)`.
+- **Fix & Automated Test**: Moved `if (in.screen == Screen::off)` above `if (!in.sleepOn)` (verified 1.1 ms hardware wake) and locked in `tests/test_verify_release.py::TestEldenPatchRegressionInvariants::test_policy_screen_off_wakes_with_sleep_disabled`.
+
+## 12. Boot-Args > 896 Bytes Split Into ADT `/chosen/erhai-boot-args`
+- **Symptom**: Once Phase 3 boot-args pushed the kernel command line past 896 bytes, `boot-build-kc.py` split the tail into ADT `/chosen/erhai-boot-args`, causing naive `CommandLine`-only parsers to miss trailing guard flags.
+- **Fix & Automated Test**: `scripts/verify_release.py` parses and merges both `CommandLine` and `/chosen/erhai-boot-args`, covered by `tests/test_verify_release.py::TestEldenSafetyGates::test_adt_split_boot_args_merging`.
