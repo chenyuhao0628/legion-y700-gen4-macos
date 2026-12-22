@@ -3,6 +3,7 @@
 """Unit tests for elden_config.toml, verify_release.py safety gates, and repo compliance."""
 from __future__ import annotations
 
+import copy
 import importlib.util
 import tempfile
 import tomllib
@@ -544,6 +545,112 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "+  if (!decodeLinkCookie(curHi >> 12, dp.linkDescs, index)) break;\n"
         )
         self.assertEqual(vr.check_wifi_link_cookie_patch(good_wifi), [])
+
+    def test_blocks_dpu_flip_combined_with_rotate90_and_wcd9390_port_events(self) -> None:
+        """Stage 4 N3 & N5 negative tests: block flip+rotate90 garbled scanout and WCD9390 port-events."""
+        req = " ".join(["-v"] + list(self.cfg["modules"]["required_boot_args"]) + list(self.cfg["profiles"]["gpu_touch_safe"]["extra_boot_args"]) + ["erhai-boot-guard=300"])
+        # N3: flip=1 + rotate=90 MUST be rejected
+        args_bad_flip = req + " native-gop-display-rotate=90 erhai-touch-fixed-rotate=90 native-gop-display-flip=1"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad_flip.bin"
+            p.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_safe", boot_args_override=args_bad_flip))
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_safe")
+            self.assertTrue(any("native-gop-display-flip=1" in e for e in errs), f"Must block flip+rotate90: {errs}")
+
+            # N5: erhai-port-events=1 MUST be rejected (no WCD9390 on elden)
+            args_bad_pe = req + " erhai-port-events=1"
+            p2 = Path(td) / "bad_pe.bin"
+            p2.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_safe", boot_args_override=args_bad_pe))
+            errs2, _, _ = vr.check_boot_bin(p2, self.cfg, "gpu_touch_safe")
+            self.assertTrue(any("erhai-port-events=1" in e for e in errs2), f"Must block erhai-port-events=1: {errs2}")
+
+    def test_blocks_sm8750_video_firmware_load_without_lenovo_vpu35_pin(self) -> None:
+        """Stage 4 N4 negative test: allow read-only sm8750-video=1, block sm8750-video>=3 without vpu35 pin."""
+        base = " ".join(["-v"] + list(self.cfg["modules"]["required_boot_args"]) + list(self.cfg["profiles"]["gpu_touch_safe"]["extra_boot_args"]) + ["erhai-boot-guard=300"])
+        with tempfile.TemporaryDirectory() as td:
+            p_ro = Path(td) / "video_ro.bin"
+            p_ro.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_safe", boot_args_override=base + " sm8750-video=1 sm8750-dpu=1"))
+            errs_ro, _, _ = vr.check_boot_bin(p_ro, self.cfg, "gpu_touch_safe")
+            self.assertEqual(errs_ro, [], f"Read-only sm8750-video=1 sm8750-dpu=1 must pass: {errs_ro}")
+
+            # Missing pin in config must block sm8750-video>=3
+            cfg_no_pin = copy.deepcopy(self.cfg)
+            cfg_no_pin["firmware"].pop("vpu35_mbn_sha256", None)
+            p_fw = Path(td) / "video_fw.bin"
+            p_fw.write_bytes(build_synthetic_boot_bin(cfg_no_pin, "gpu_touch_safe", boot_args_override=base + " sm8750-video=3"))
+            errs_fw, _, _ = vr.check_boot_bin(p_fw, cfg_no_pin, "gpu_touch_safe")
+            self.assertTrue(any("vpu35_mbn_sha256" in e for e in errs_fw), f"Must block sm8750-video=3 without pin: {errs_fw}")
+
+            # With Lenovo pin configured: leaked OnePlus vpu35 digest must be blocked; Lenovo digest+path passes
+            cfg_pin = copy.deepcopy(self.cfg)
+            lenovo_vpu = "a4ffc2ce4d35e0a7d3af8a5047a240ea2e00631dc933decc92037df14ecd1d3e"
+            oplus_vpu = "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65"
+            cfg_pin["firmware"]["vpu35_mbn_sha256"] = lenovo_vpu
+            cfg_pin["firmware"]["vpu35_mbn_name"] = "Sm8750Video-elden/vpu35_4v.mbn"
+            cfg_pin["firmware"]["oplus_vpu35_sha256_banned"] = oplus_vpu
+            raw_v6 = build_synthetic_boot_bin(cfg_pin, "gpu_touch_safe", boot_args_override=base + " sm8750-video=6 sm8750-video-vt=1")
+
+            p_oplus = Path(td) / "video_oplus.bin"
+            p_oplus.write_bytes(raw_v6 + bytes.fromhex(oplus_vpu))
+            errs_oplus, _, _ = vr.check_boot_bin(p_oplus, cfg_pin, "gpu_touch_safe")
+            self.assertTrue(any("BANNED OnePlus vpu35_4v.mbn" in e for e in errs_oplus), f"Must block OnePlus vpu35: {errs_oplus}")
+
+            p_lenovo = Path(td) / "video_lenovo.bin"
+            p_lenovo.write_bytes(raw_v6 + bytes.fromhex(lenovo_vpu) + b"\x00Sm8750Video-elden/vpu35_4v.mbn\x00")
+            errs_lenovo, _, _ = vr.check_boot_bin(p_lenovo, cfg_pin, "gpu_touch_safe")
+            self.assertEqual(errs_lenovo, [], f"Valid Lenovo vpu35 pin+path must pass: {errs_lenovo}")
+
+    def test_strict_compose_band_zero_alloc_catches_scratch_and_overlay_iomalloc(self) -> None:
+        """Stage 4 N2 negative test: catch 24 KB scratchBytes and 12 KB overlayScratch per-frame IOMalloc."""
+        bad_src = (
+            "void NativeGopDisplay::composeBand(int a) {\n"
+            "    uint8_t *scratch = static_cast<uint8_t *>(IOMalloc(scratchBytes));\n"
+            "    uint32_t *overlayScratch = static_cast<uint32_t *>(IOMalloc(uint64_t(fVideo.v_width) * 4));\n"
+            "}\n"
+        )
+        errs = vr.check_compose_band_strict_zero_alloc(bad_src)
+        self.assertEqual(len(errs), 2, f"Must catch BOTH scratchBytes and overlayScratch IOMalloc: {errs}")
+
+        good_src = (
+            "void NativeGopDisplay::composeBand(int a) {\n"
+            "    uint8_t *scratch = preallocScratch;\n"
+            "    uint32_t *overlayScratch = preallocOverlay;\n"
+            "}\n"
+        )
+        self.assertEqual(vr.check_compose_band_strict_zero_alloc(good_src), [])
+
+    def test_aw99706_apply_clear_on_read_enforces_reread_and_persistent_fault_abort(self) -> None:
+        """Stage 4 N1 negative test: require single clear-on-read re-read AND persistent -5 abort before write."""
+        old_no_reread = (
+            "inline bool applyAw99706(Io &io, unsigned code, bool on, Aw99706State &s) {\n"
+            "    if (!io.read(0x12u, open) || !io.read(0x13u, shorted) || !io.read(0x10u, flags)) return false;\n"
+            "    if (open || shorted || flags) { s.lastError = -5; return false; }\n"
+            "    io.write(0x04u, wantHi);\n"
+            "}\n"
+        )
+        errs_old = vr.check_aw99706_apply_clear_on_read(old_no_reread)
+        self.assertTrue(any("re-read 0x12/0x13/0x10 once" in e for e in errs_old), f"Must reject missing re-read: {errs_old}")
+
+        unsafe_swallow = (
+            "inline bool applyAw99706(Io &io, unsigned code, bool on, Aw99706State &s) {\n"
+            "    io.read(0x12u, open); io.read(0x12u, open);\n"
+            "    io.write(0x04u, wantHi);\n"
+            "}\n"
+        )
+        errs_swallow = vr.check_aw99706_apply_clear_on_read(unsafe_swallow)
+        self.assertTrue(any("lastError = -5" in e for e in errs_swallow), f"Must reject swallowing persistent faults: {errs_swallow}")
+
+        good_apply = (
+            "inline bool applyAw99706(Io &io, unsigned code, bool on, Aw99706State &s) {\n"
+            "    if (!io.read(0x12u, open) || !io.read(0x13u, shorted) || !io.read(0x10u, flags)) return false;\n"
+            "    if (open || shorted || flags) {\n"
+            "        if (!io.read(0x12u, open) || !io.read(0x13u, shorted) || !io.read(0x10u, flags)) return false;\n"
+            "        if (open || shorted || flags) { s.failed = true; s.lastError = -5; return false; }\n"
+            "    }\n"
+            "    io.write(0x04u, wantHi);\n"
+            "}\n"
+        )
+        self.assertEqual(vr.check_aw99706_apply_clear_on_read(good_apply), [])
 
 
 if __name__ == "__main__":

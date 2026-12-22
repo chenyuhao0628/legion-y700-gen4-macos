@@ -137,8 +137,9 @@ idle_ddr_level = 8
 [video]
 carveout_base = 0x9c300000
 carveout_size = 0x800000
-# Stage 1/2 default: disable HW video decode (sm8750-video-vt=0) until vpu35_p4.mbn is validated.
-enabled = false
+firmware_name = "qcom/sm8750/elden/vpu35_4v.mbn"
+firmware_path = "Sm8750Video-elden/vpu35_4v.mbn"
+enabled = true
 
 [sensors]
 # Verified from TB322FC vendor_dtb_06.dts + dtbo_51.dts + elden-linux ramoops@0xc2000000.

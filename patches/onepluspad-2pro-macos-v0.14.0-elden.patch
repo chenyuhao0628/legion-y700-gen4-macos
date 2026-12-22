@@ -625,10 +625,10 @@ index baa9126..0eefa27 100644
 +
 +#endif  // ELDEN_BACKLIGHT_AW99706
 diff --git a/drivers/board/erhai/backlight/BacklightLogic.h b/drivers/board/erhai/backlight/BacklightLogic.h
-index d223545..2a07fa0 100644
+index d223545..388de8a 100644
 --- a/drivers/board/erhai/backlight/BacklightLogic.h
 +++ b/drivers/board/erhai/backlight/BacklightLogic.h
-@@ -182,4 +182,216 @@ inline void formatSleepLine(char *buf, size_t cap, uint32_t sleepSeq, bool readO
+@@ -182,4 +182,228 @@ inline void formatSleepLine(char *buf, size_t cap, uint32_t sleepSeq, bool readO
               unsigned(s[0].sinks), unsigned(s[1].sinks));
  }
  
@@ -750,6 +750,18 @@ index d223545..2a07fa0 100644
 +    if (!io.read(0x12u, open) || !io.read(0x13u, shorted) || !io.read(0x10u, flags) || !io.read(0x0du, before)) {
 +        s.lastError = -2;
 +        return false;
++    }
++    // TB322FC AW99706 latches benign boost-transition status across sleep/wake (clears on read).
++    // Re-read once to distinguish a transient latch from a persistent LED open/short hardware fault.
++    if (open != 0u || shorted != 0u || flags != 0u) {
++        uint8_t o2 = 0xffu, sh2 = 0xffu, f2 = 0xffu;
++        if (!io.read(0x12u, o2) || !io.read(0x13u, sh2) || !io.read(0x10u, f2)) {
++            s.lastError = -2;
++            return false;
++        }
++        open = o2;
++        shorted = sh2;
++        flags = f2;
 +    }
 +    s.observedOpen = open;
 +    s.observedShort = shorted;
@@ -968,10 +980,10 @@ index db3b4fd..a126f7b 100644
 +if __name__ == "__main__":
      generate(Path(sys.argv[1]), Path(sys.argv[2]))
 diff --git a/drivers/board/erhai/backlight/tests/backlight.cpp b/drivers/board/erhai/backlight/tests/backlight.cpp
-index 3b48b08..47ecdd7 100644
+index 3b48b08..ba527a7 100644
 --- a/drivers/board/erhai/backlight/tests/backlight.cpp
 +++ b/drivers/board/erhai/backlight/tests/backlight.cpp
-@@ -339,8 +339,149 @@ static void testRequestDeduplication()
+@@ -339,8 +339,184 @@ static void testRequestDeduplication()
    CHECK(e2e.seq == 2u && hw.writes.empty());
  }
  
@@ -1113,11 +1125,46 @@ index 3b48b08..47ecdd7 100644
 +  CHECK(!ok && !pol.appliedOk && st.lastError == -5 && hw.writes.empty());
 +}
 +
++static void testAw99706WakeLatchClearOnRead()
++{
++  // 1. Transient clear-on-read wake latch (open=0x3c, flags=0x09 -> clears on 2nd read) MUST succeed on applyAw99706().
++  struct WakeLatchAw : FakeAw99706 {
++    bool clearOnRead = true;
++    bool read(uint8_t reg, uint8_t &val) {
++      if (!FakeAw99706::read(reg, val)) return false;
++      if (clearOnRead && (reg == 0x10 || reg == 0x12 || reg == 0x13)) regs[reg] = 0;
++      return true;
++    }
++  } hw;
++
++  Aw99706State st{};
++  CHECK(inspectAw99706(hw, st));
++  CHECK(applyAw99706(hw, 0u, false, st));  // sleep off
++  CHECK(st.fullyOff());
++
++  // Simulate AW99706 latching boost-transition bits upon wake before first applyAw99706() write.
++  hw.regs[0x12] = 0x3c;
++  hw.regs[0x10] = 0x09;
++  hw.writes.clear();
++  CHECK(applyAw99706(hw, 1313u, true, st));
++  CHECK(st.on() && st.code == 1313u && st.lastError == 0 && !st.failed);
++  CHECK(st.observedOpen == 0u && st.observedShort == 0u && st.observedFlags == 0u);
++  CHECK(hw.writes.size() == 3u && hw.writes[2].first == 0x0du && hw.writes[2].second == 0xf8u);
++
++  // 2. Persistent LED short fault (remains non-zero on 2nd read) MUST still abort with -5 and ZERO writes!
++  hw.clearOnRead = false;
++  hw.regs[0x13] = 0x02;
++  hw.writes.clear();
++  CHECK(!applyAw99706(hw, 2000u, true, st));
++  CHECK(st.failed && st.lastError == -5 && st.observedShort == 0x02u && hw.writes.empty());
++}
++
  int main()
  {
 +  testAw99706InspectAndGuardrails();
 +  testAw99706DimSleepAndWakeSequence();
 +  testAw99706RetryAndFaultStop();
++  testAw99706WakeLatchClearOnRead();
    testSleepForcesOffEvenWithLitDisplayPower();
    testDarkWakeStaysOffThenDisplayOnRestores();
    testRetryAndFailureReporting();
@@ -1170,11 +1217,89 @@ index c5d9854..37d8d27 100644
    },
    "personalities": {
      "ErhaiTouch": {
+diff --git a/drivers/board/erhai/touch/ErhaiTouchWake.h b/drivers/board/erhai/touch/ErhaiTouchWake.h
+index 25cac14..c8eda0a 100644
+--- a/drivers/board/erhai/touch/ErhaiTouchWake.h
++++ b/drivers/board/erhai/touch/ErhaiTouchWake.h
+@@ -30,14 +30,12 @@ static constexpr unsigned kMaxDrainFrames = 8;
+ 
+ // Linux drivers/input/touchscreen/nt36536/nt36536.h NVT_TOUCH_ESD_CHECK_PERIOD (1500 ms).
+ static constexpr uint32_t kAwakeCheckMs = 1500;
+-// Bounded idle wait in healthy Active state when GPIO162 IRQ is live and UUID is bound (Sm8750Irq.h wakeLogMs 60 s).
++// Bounded idle wait in healthy Active state when GPIO162 IRQ is live (Sm8750Irq.h wakeLogMs 60 s).
+ static constexpr uint32_t kActiveIdleWaitMs = 60000;
+ // Sm8750Irq.h wakeLogMs 60 s idle window; zero SPI or GPIO polling while display is asleep.
+ static constexpr uint32_t kAsleepWaitMs = 60000;
+ // Sm8750Irq.h waitFor 20 ms fallback poll when the TLMM summary SPI is unavailable.
+ static constexpr uint32_t kFallbackPollMs = 20;
+-// Nt36536.cpp nativeDeferred 500 ms displayUUID lookup cadence before NativeGopDisplay publishes.
+-static constexpr uint32_t kDeferredUuidMs = 500;
+ // Linux drivers/input/touchscreen/nt36536/nt36536.c 2 ms frame yield when latched burst exceeds 8 frames.
+ static constexpr uint32_t kDrainYieldMs = 2;
+ 
+@@ -65,6 +63,7 @@ constexpr bool bootSignatureOk(uint8_t resetState, uint8_t fwVer, uint8_t fwVerB
+ struct TouchWakeMachine {
+     WakePhase phase = WakePhase::Active;
+     bool forceReload = false;
++    bool reloadOnWake = true;
+     uint8_t expectedFwVer = 0;
+     uint32_t sleeps = 0;
+     uint32_t wakes = 0;
+@@ -90,7 +89,7 @@ struct TouchWakeMachine {
+     // Advances the wake/active state machine by one bounded pass and returns the
+     // deadline duration (ms) for assert_wait_deadline_with_leeway.
+     template <class Ops>
+-    uint32_t step(Ops &ops, bool wantSleep, bool irqLive, bool deferredUuid)
++    uint32_t step(Ops &ops, bool wantSleep, bool irqLive)
+     {
+         if (wantSleep) {
+             if (phase != WakePhase::Asleep) {
+@@ -103,10 +102,10 @@ struct TouchWakeMachine {
+ 
+         if (phase == WakePhase::Asleep) {
+             phase = WakePhase::Wake;
+-            // Match Linux drivers/input/touchscreen/nt36536/nt36536.c nvt_ts_resume: L12B stays up across
+-            // display sleep so passive SRAM bytes remain stale at T=0 ms while Sm8750Dpu runs DCS 0x11
+-            // Sleep-Out (~135 ms); always wait the 500 ms TDDI settle and reload cascade SRAM on wake.
+-            forceReload = true;
++            // Match Linux drivers/input/touchscreen/nt36536/nt36536.c nvt_ts_resume when Sm8750Dpu runs
++            // DCS Sleep-Out (reloadOnWake=true); when panel stays powered (sm8750-dpu-panel=0), verify
++            // NT36536 SRAM via checkFirmwareAlive() first and only reload if the boot signature fails.
++            if (reloadOnWake) forceReload = true;
+             ++wakes;
+         }
+ 
+@@ -138,7 +137,7 @@ struct TouchWakeMachine {
+             phase = WakePhase::Active;
+         }
+ 
+-        ops.syncPenAndUuid();
++        ops.syncPen();
+         unsigned serviced = 0;
+         while (serviced < kMaxDrainFrames && ops.irqLatched()) {
+             ops.maskAndClearIrq();
+@@ -152,7 +151,7 @@ struct TouchWakeMachine {
+         }
+         if (ops.irqLatched()) return kDrainYieldMs;
+         ops.armIrq();
+-        return !irqLive ? kFallbackPollMs : (deferredUuid ? kDeferredUuidMs : kActiveIdleWaitMs);
++        return !irqLive ? kFallbackPollMs : kActiveIdleWaitMs;
+     }
+ };
+ 
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index d4ecfc9..5cfe6fe 100644
+index d4ecfc9..7dfddd3 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
-@@ -42,10 +42,10 @@
+@@ -34,6 +34,7 @@
+ #include "ErhaiTouchWake.h"
+ #include "TouchRotation.h"
+ #include "TouchScreenHid.h"
++#include "TouchDisplaySync.h"
+ #include "TouchNative.h"
+ #include "TouchInject.h"
+ #include "TouchSpiTiming.h"
+@@ -42,10 +43,10 @@
  using namespace erhai;
  using namespace erhaitouch;
  
@@ -1187,7 +1312,35 @@ index d4ecfc9..5cfe6fe 100644
                "NT36536 sensor axes must match board.toml panel active size");
  
  namespace {
-@@ -165,12 +165,16 @@ public:
+@@ -98,27 +99,6 @@ uint32_t bootArgU32(const char *name, uint32_t fallback) {
+     return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : fallback;
+ }
+ 
+-bool panelDisplayUuid(char *out, size_t size) {
+-    bool found = false;
+-    OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
+-    if (!match) return false;
+-    if (OSIterator *it = IOService::getMatchingServices(match)) {
+-        while (OSObject *o = it->getNextObject()) {
+-            IOService *svc = OSDynamicCast(IOService, o);
+-            if (!svc) continue;
+-            const OSString *u = OSDynamicCast(OSString, svc->getProperty("IOMFBUUID"));
+-            if (u && screenUuidValid(u->getCStringNoCopy())) {
+-                strlcpy(out, u->getCStringNoCopy(), size);
+-                found = true;
+-                break;
+-            }
+-        }
+-        it->release();
+-    }
+-    match->release();
+-    return found;
+-}
+-
+ IOBufferMemoryDescriptor *loadImage() {
+     auto ctx = vfs_context_kernel();
+     vnode_t file = nullptr;
+@@ -165,12 +145,16 @@ public:
  OSDefineMetaClassAndStructors(ErhaiStylusHID,IOHIDDevice)
  
  // Standard HID Digitizer / Touch Screen (TouchScreenHid.h) for macOS 27.3's direct-touch stack.
@@ -1206,15 +1359,66 @@ index d4ecfc9..5cfe6fe 100644
          return *d ? kIOReturnSuccess : kIOReturnNoMemory;
      }
      OSString *newTransportString() const override { return OSString::withCString("SPI"); }
-@@ -237,6 +241,7 @@ class ErhaiTouchHID : public IOService {
+@@ -199,8 +183,10 @@ class ErhaiTouchHID : public IOService {
+     erhaitouch::TouchWakeMachine wakeState{};
+     uint32_t publishedWakes = ~0u, publishedReloads = ~0u, publishedSkips = ~0u;
+     bool publishedAsleep = false;
++    sm8750display::Follow displayFollow{};
+     static void irqThread(void *context, wait_result_t);
+-    static void displayPowerChanged(void *, int state);
++    static void displayPowerChanged(void *context, int state);
++    static void displayPublished(void *context, IOService *display);
+     static IOReturn sleepWakeEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t);
+     IOWorkLoop *pollLoop = nullptr;
+     IOTimerEventSource *pollTimer = nullptr;
+@@ -237,8 +223,10 @@ class ErhaiTouchHID : public IOService {
      // Native multi-touch screen (TouchScreenHid.h, TouchNative.h) and dev-only injection
      // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311, 8 ms frame step).
      bool injectEnabled = false;
 +    uint32_t fixedRotate = 0;
      static constexpr uint32_t injectPeriodMs = 8;
      ErhaiTouchScreenHID *screen = nullptr;
++    IOService *eventService = nullptr;
      IONotifier *eventPublished = nullptr;
-@@ -534,6 +539,7 @@ void ErhaiTouchHID::publishNativeProps() {
+     IOLock *screenLock = nullptr;
+     NativeRouter nativeRouter{};
+@@ -246,8 +234,7 @@ class ErhaiTouchHID : public IOService {
+     const char *volatile nativeDriver = "none";
+     volatile int32_t nativeDispInt = -1, nativeBuiltIn = -1, nativeCollection = -1, nativeUuidOnService = -1;
+     volatile uint32_t nativePage = 0, nativeUsage = 0;
+-    char nativeUuid[40]{};
+-    uint64_t nativeDeferredStartMs = 0, nativeDeferredTryMs = 0;
++    erhaitouch::DisplayUuidLatch nativeUuidLatch{};
+ 
+     // Dev-only touch frame injection (allocated dynamically when erhai-touch-inject=1).
+     IOLock *injectLock = nullptr;
+@@ -293,7 +280,7 @@ class ErhaiTouchHID : public IOService {
+     }
+     static bool eventServicePublished(void *target, void *, IOService *service, IONotifier *);
+     bool publishNative();
+-    void nativeDeferred(uint64_t now);
++    void syncNativeScreen();
+     void deliverNative(const NativeOut &o);
+     void publishNativeProps();
+     void processContacts(const InjectPoint *pts, unsigned count);
+@@ -444,7 +431,6 @@ OSDefineMetaClassAndStructors(ErhaiTouchHID, IOService)
+ 
+ namespace {
+ ErhaiTouchHID *volatile gTouch = nullptr;
+-sm8750display::Follow gDisplay;
+ struct sysctl_oid gOidTouchNative{}, gOidTouchInject{};
+ bool gRegisteredNative = false, gRegisteredInject = false;
+ 
+@@ -515,7 +501,7 @@ void ErhaiTouchHID::publishNativeProps() {
+     bool published = false;
+     if (screenLock) {
+         IOLockLock(screenLock);
+-        strlcpy(uuid, nativeUuid, sizeof(uuid));
++        strlcpy(uuid, nativeUuidLatch.uuid, sizeof(uuid));
+         published = screen != nullptr;
+         IOLockUnlock(screenLock);
+     }
+@@ -534,6 +520,7 @@ void ErhaiTouchHID::publishNativeProps() {
      setProperty("ErhaiTouchNativeCancels", uint64_t(nativeRouter.cancels), 64);
      setProperty("ErhaiTouchNativePalms", uint64_t(nativeRouter.palms), 64);
      setProperty("ErhaiTouchNativeMaxFingers", uint64_t(nativeRouter.maxFingers), 64);
@@ -1222,7 +1426,33 @@ index d4ecfc9..5cfe6fe 100644
      setProperty("ErhaiTouchInjectEnabled", injectEnabled);
      if (injectEnabled) {
          setProperty("ErhaiTouchInjectPlayed", uint64_t(injectPlayed), 64);
-@@ -596,6 +602,7 @@ bool ErhaiTouchHID::publishNative() {
+@@ -560,6 +547,14 @@ bool ErhaiTouchHID::eventServicePublished(void *target, void *, IOService *servi
+             const OSNumber *us = OSDynamicCast(OSNumber, service->getProperty("PrimaryUsage"));
+             self->nativePage = pg ? pg->unsigned32BitValue() : 0;
+             self->nativeUsage = us ? us->unsigned32BitValue() : 0;
++            if (self->screenLock) {
++                service->retain();
++                IOLockLock(self->screenLock);
++                IOService *prevEvent = self->eventService;
++                self->eventService = service;
++                IOLockUnlock(self->screenLock);
++                OSSafeReleaseNULL(prevEvent);
++            }
+             // Attach displayUUID to the event service in first-publish, before WindowServer/BackBoard reads it.
+             const char *loggedUuid = "none";
+             if (OSString *uuid = OSDynamicCast(OSString, provider->getProperty("displayUUID"))) {
+@@ -586,9 +581,7 @@ bool ErhaiTouchHID::eventServicePublished(void *target, void *, IOService *servi
+ 
+ bool ErhaiTouchHID::publishNative() {
+     char uuid[40]{};
+-    IOLockLock(screenLock);
+-    strlcpy(uuid, nativeUuid, sizeof(uuid));
+-    IOLockUnlock(screenLock);
++    nativeUuidLatch.copyUuid(screenLock, uuid, sizeof(uuid));
+ 
+     auto *s = new ErhaiTouchScreenHID;
+     if (!s || !s->init()) {
+@@ -596,6 +589,7 @@ bool ErhaiTouchHID::publishNative() {
          IOLog("ErhaiTouch: native screen init failed\n");
          return false;
      }
@@ -1230,6 +1460,81 @@ index d4ecfc9..5cfe6fe 100644
      s->setProperty("Built-In", true);
      s->setProperty("DisplayIntegrated", true);
      s->setProperty("DigitizerCollectionDispatch", true);
+@@ -622,23 +616,36 @@ bool ErhaiTouchHID::publishNative() {
+     return true;
+ }
+ 
+-void ErhaiTouchHID::nativeDeferred(uint64_t now) {
+-    if (now - nativeDeferredTryMs < 500) return;
+-    nativeDeferredTryMs = now;
++void ErhaiTouchHID::displayPublished(void *context, IOService *display) {
++    auto *self = static_cast<ErhaiTouchHID *>(context);
++    if (!self || __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) return;
++    if (self->nativeUuidLatch.record(display, self->screenLock, &self->screen)) {
++        self->kickWorker();
++    }
++}
++
++void ErhaiTouchHID::syncNativeScreen() {
+     char uuid[40]{};
+-    if (panelDisplayUuid(uuid, sizeof(uuid))) {
+-        IOLockLock(screenLock);
+-        strlcpy(nativeUuid, uuid, sizeof(uuid));
+-        IOLockUnlock(screenLock);
+-        IOLog("ErhaiTouch: native displayUUID found after %llu ms\n",
+-              (unsigned long long)(now - nativeDeferredStartMs));
+-    } else if (now - nativeDeferredStartMs < 60000) {
++    if (!nativeUuidLatch.takePending(screenLock, uuid, sizeof(uuid))) return;
++    ErhaiTouchScreenHID *existing = nullptr;
++    IOService *ev = nullptr;
++    IOLockLock(screenLock);
++    existing = screen;
++    if (existing) existing->retain();
++    ev = eventService;
++    if (ev) ev->retain();
++    IOLockUnlock(screenLock);
++    if (!existing) {
++        OSSafeReleaseNULL(ev);
++        publishNative();
+         return;
+-    } else {
+-        IOLog("ErhaiTouch: no NativeGopDisplay IOMFBUUID after 60 s; publishing native touch screen without displayUUID\n");
+     }
+-    nativeDeferredStartMs = 0;
+-    publishNative();
++    const int uuidState = erhaitouch::updateScreenDisplayUuid(existing, ev, uuid);
++    if (uuidState >= 0) nativeUuidOnService = uuidState;
++    OSSafeReleaseNULL(ev);
++    OSSafeReleaseNULL(existing);
++    publishNativeProps();
++    IOLog("ErhaiTouch: native touch screen displayUUID updated (%s)\n", uuid);
+ }
+ 
+ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
+@@ -646,20 +653,20 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
+     bool published = false;
+     if (screenLock) {
+         IOLockLock(screenLock);
+-        strlcpy(uuid, nativeUuid, sizeof(uuid));
++        strlcpy(uuid, nativeUuidLatch.uuid, sizeof(uuid));
+         published = screen != nullptr;
+         IOLockUnlock(screenLock);
+     }
+     snprintf(out, size,
+              "published=%u driver=%s dispint=%d builtin=%d collection=%d usage=%#x/%#x "
+-             "uuid=%s uuidservice=%d deferred=%u reports=%u sent=%u errors=%u dropped=%u "
++             "uuid=%s uuidservice=%d reports=%u sent=%u errors=%u dropped=%u "
+              "downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u "
+              "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
+              "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
+              "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u",
+              published ? 1u : 0u, nativeDriver, nativeDispInt, nativeBuiltIn, nativeCollection,
+              nativePage, nativeUsage, uuid[0] ? uuid : "none", nativeUuidOnService,
+-             nativeDeferredStartMs ? 1u : 0u, nativeRouter.reports,
++             nativeRouter.reports,
+              __atomic_load_n(&nativeSent, __ATOMIC_RELAXED), __atomic_load_n(&nativeErrors, __ATOMIC_RELAXED),
+              __atomic_load_n(&nativeDropped, __ATOMIC_RELAXED), nativeRouter.downs, nativeRouter.ups,
+              nativeRouter.cancels, nativeRouter.palms, nativeRouter.full, nativeRouter.maxFingers,
 @@ -740,17 +747,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
      unsigned mask = 0;
      NativeContact nc[10];
@@ -1290,7 +1595,7 @@ index d4ecfc9..5cfe6fe 100644
  }
  
  bool ErhaiTouchHID::report() {
-@@ -980,7 +998,7 @@ bool ErhaiTouchHID::report() {
+@@ -980,15 +998,15 @@ bool ErhaiTouchHID::report() {
          int y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
          if (x >= width || y >= height) continue;
          mask |= 1u << (id - 1);
@@ -1299,14 +1604,466 @@ index d4ecfc9..5cfe6fe 100644
      }
      processContacts(pts, count);
      return true;
-@@ -1218,6 +1236,7 @@ void ErhaiTouchHID::releaseBus() {
+ }
+ 
+-void ErhaiTouchHID::displayPowerChanged(void *, int state) {
++void ErhaiTouchHID::displayPowerChanged(void *context, int state) {
++    auto *t = static_cast<ErhaiTouchHID *>(context);
+     const uint32_t dark = state == sm8750display::kOff ? 1u : 0u;
+-    ErhaiTouchHID *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
+     if (!t || __atomic_load_n(&t->stopping, __ATOMIC_ACQUIRE)) return;
+     if (__atomic_exchange_n(&t->displayDark, dark, __ATOMIC_ACQ_REL) != dark)
+         t->kickWorker();
+@@ -1055,6 +1073,7 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
+ 
+ // Both execution paths serialize SPI transfers on their sole worker through TouchWakeMachine.
+ uint32_t ErhaiTouchHID::serviceStep() {
++    syncNativeScreen();
+     struct Ops {
+         ErhaiTouchHID *self;
+         void onSleep() {
+@@ -1063,8 +1082,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
+             self->cancelAllTouches();
+             self->ackPendingSleep();
+         }
+-        void syncPenAndUuid() {
+-            if (self->nativeDeferredStartMs) self->nativeDeferred(nowMs());
++        void syncPen() {
+             uint32_t want = __atomic_load_n(&self->penWanted, __ATOMIC_ACQUIRE);
+             const uint8_t applied = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
+             if (!self->penKnown || want != applied) {
+@@ -1092,7 +1110,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
+     } ops{this};
+ 
+     if (recoveryPending) wakeState.requestRecovery();
+-    const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live(), nativeDeferredStartMs != 0);
++    const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live());
+     recoveryPending = wakeState.forceReload;
+     const bool asleepNow = wakeState.asleep();
+     if (asleepNow != publishedAsleep || wakeState.wakes != publishedWakes ||
+@@ -1124,6 +1142,7 @@ void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
+ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t waitMs) {
+     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
+         sm8750irq::generation(event) != seen ||
++        nativeUuidLatch.hasPending() ||
+         (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+         (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE)))
+         return;
+@@ -1139,6 +1158,7 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
+                                      mach_absolute_time() + waitAbs, leewayAbs);
+     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
+         sm8750irq::generation(event) != seen ||
++        nativeUuidLatch.hasPending() ||
+         (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+         (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE))) {
+         clear_wait(current_thread(), THREAD_AWAKENED);
+@@ -1169,6 +1189,7 @@ void ErhaiTouchHID::irqThread(void *context, wait_result_t) {
+ void ErhaiTouchHID::releaseBus() {
+     unregisterTouchSysctls();
+     __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
++    displayFollow.stop();
+     if (sleepNotifier) {
+         sleepNotifier->remove();
+         sleepNotifier = nullptr;
+@@ -1191,6 +1212,13 @@ void ErhaiTouchHID::releaseBus() {
+     ackPendingSleep();
+     OSSafeReleaseNULL(firmware);
+     if (eventPublished) { eventPublished->remove(); eventPublished = nullptr; }
++    if (eventService && screenLock) {
++        IOLockLock(screenLock);
++        IOService *oldEvent = eventService;
++        eventService = nullptr;
++        IOLockUnlock(screenLock);
++        OSSafeReleaseNULL(oldEvent);
++    }
+     if (screen) {
+         cancelAllTouches();
+         IOLockLock(screenLock);
+@@ -1218,6 +1246,8 @@ void ErhaiTouchHID::releaseBus() {
  
  bool ErhaiTouchHID::start(IOService *provider) {
      injectEnabled = bootArgU32("erhai-touch-inject", 0) != 0;
 +    fixedRotate = bootArgU32("erhai-touch-fixed-rotate", 0) == 90 ? 90 : 0;
++    wakeState.reloadOnWake = (bootArgU32("sm8750-dpu-panel", 0) == 1);
      uint64_t cntfrq = 0;
      __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
      halfCycleTicks = spiHalfCycleTicks(cntfrq, spiMaxHz);
+@@ -1270,15 +1300,6 @@ bool ErhaiTouchHID::start(IOService *provider) {
+                                                             eventServicePublished, this, nullptr);
+         matching->release();
+     }
+-    if (panelDisplayUuid(nativeUuid, sizeof(nativeUuid))) {
+-        publishNative();
+-    } else {
+-        nativeDeferredStartMs = nowMs();
+-        nativeDeferredTryMs = nativeDeferredStartMs;
+-        publishNativeProps();
+-        IOLog("ErhaiTouch: waiting for NativeGopDisplay IOMFBUUID before publishing native touch screen\n");
+-    }
+-
+     if (injectEnabled) {
+         injectLock = IOLockAlloc();
+         injectNext = static_cast<InjectScript *>(IOMallocZeroData(sizeof(InjectScript)));
+@@ -1293,8 +1314,12 @@ bool ErhaiTouchHID::start(IOService *provider) {
+     const bool irqOk = irqPin.open("ErhaiTouch", irq, reinterpret_cast<uintptr_t>(interrupt.regs),
+                                    sm8750irq::tlmm::Trigger::falling, why, sizeof why, false);
+     registerTouchSysctls(this, irqOk && injectEnabled);
+-    gDisplay.start(&ErhaiTouchHID::displayPowerChanged, nullptr);
+-    __atomic_store_n(&displayDark, gDisplay.dark() ? 1u : 0u, __ATOMIC_RELEASE);
++    const bool watchingDisplay = displayFollow.start(&ErhaiTouchHID::displayPowerChanged, this, &ErhaiTouchHID::displayPublished);
++    if (!watchingDisplay) {
++        IOLog("ErhaiTouch: failed to watch NativeGopDisplay\n");
++    }
++    __atomic_store_n(&displayDark, displayFollow.dark() ? 1u : 0u, __ATOMIC_RELEASE);
++    syncNativeScreen();
+     sleepNotifier = registerSleepWakeInterest(&ErhaiTouchHID::sleepWakeEntry, this);
+     if (!irqOk) {
+         IOLog("ErhaiTouch: IRQ setup failed: %s; falling back to 2 ms polling\n", why);
+diff --git a/drivers/board/erhai/touch/tests/wake.cpp b/drivers/board/erhai/touch/tests/wake.cpp
+index 0417b14..67fdf4d 100644
+--- a/drivers/board/erhai/touch/tests/wake.cpp
++++ b/drivers/board/erhai/touch/tests/wake.cpp
+@@ -30,7 +30,7 @@ struct FakeTouchHw {
+         ++sleepCalls;
+     }
+ 
+-    void syncPenAndUuid() { ++syncCalls; }
++    void syncPen() { ++syncCalls; }
+ 
+     bool checkFirmwareAlive()
+     {
+@@ -109,9 +109,9 @@ int main()
+         m.expectedFwVer = 0x12;
+ 
+         // Sleep: masks IRQ, returns bounded 60 s idle wait, zero SPI reads while asleep.
+-        assert(m.step(hw, true, true, false) == kAsleepWaitMs);
++        assert(m.step(hw, true, true) == kAsleepWaitMs);
+         assert(m.phase == WakePhase::Asleep && m.sleeps == 1 && !hw.irqArmed);
+-        assert(m.step(hw, true, true, false) == kAsleepWaitMs);
++        assert(m.step(hw, true, true) == kAsleepWaitMs);
+         assert(m.sleeps == 1 && hw.sleepCalls == 2 && hw.checkCalls == 0 && hw.frameReads == 0);
+ 
+         // Panel resets TDDI SRAM across sleep, 1 stale edge cleared on Wake, then 3 edges arrive.
+@@ -119,14 +119,14 @@ int main()
+         hw.pendingEdges = 4;  // Wake maskAndClearIrq consumes 1, leaving 3 real edges
+         hw.raceEdgeAfterDrain = true;
+ 
+-        const uint32_t waitMs = m.step(hw, false, true, false);
++        const uint32_t waitMs = m.step(hw, false, true);
+         assert(waitMs == kActiveIdleWaitMs);
+         assert(m.phase == WakePhase::Active);
+         assert(m.wakes == 1 && m.aliveChecks == 0 && m.aliveSkips == 0 && m.reloads == 1);
+         assert(m.drainedFrames == 3 && hw.frameReads == 3 && hw.irqArmed);
+         // The edge arriving at armIrq() stays latched for the next pass and interrupts immediately.
+         assert(hw.irqLatched());
+-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
++        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+         assert(hw.frameReads == 4 && !hw.irqLatched() && hw.irqArmed);
+     }
+ 
+@@ -136,18 +136,18 @@ int main()
+     {
+         FakeTouchHw hw;
+         TouchWakeMachine m;
+-        assert(m.step(hw, true, true, false) == kAsleepWaitMs);
++        assert(m.step(hw, true, true) == kAsleepWaitMs);
+         hw.firmwareAlive = true;
+         hw.pendingEdges = 3;  // 1 cleared on Wake + 2 frames in Active
+ 
+-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
++        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+         assert(m.phase == WakePhase::Active);
+         assert(m.wakes == 1 && m.aliveChecks == 0 && m.aliveSkips == 0 && m.reloads == 1);
+         assert(m.drainedFrames == 2 && hw.frameReads == 2 && hw.irqArmed);
+ 
+         // Non-sleep FwCheckOrReload probe (forceReload == false) uses checkFirmwareAlive().
+         m.phase = WakePhase::FwCheckOrReload;
+-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
++        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+         assert(m.aliveChecks == 1 && m.aliveSkips == 1 && m.reloads == 1);
+     }
+ 
+@@ -156,16 +156,16 @@ int main()
+     {
+         FakeTouchHw hw;
+         TouchWakeMachine m;
+-        m.step(hw, true, true, false);
++        m.step(hw, true, true);
+         hw.firmwareAlive = false;
+         hw.reloadOk = false;
+ 
+-        assert(m.step(hw, false, true, false) == kAwakeCheckMs);
++        assert(m.step(hw, false, true) == kAwakeCheckMs);
+         assert(m.phase == WakePhase::FwCheckOrReload && m.reloadFailures == 1 && m.forceReload);
+         assert(!hw.irqArmed);
+ 
+         hw.reloadOk = true;
+-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
++        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+         assert(m.phase == WakePhase::Active && m.reloads == 1 && !m.forceReload && hw.irqArmed);
+     }
+ 
+@@ -176,10 +176,10 @@ int main()
+         hw.pendingEdges = 1;
+         hw.nextFrameRecovery = true;
+ 
+-        assert(m.step(hw, false, true, false) == kDrainYieldMs);
++        assert(m.step(hw, false, true) == kDrainYieldMs);
+         assert(m.phase == WakePhase::FwCheckOrReload && m.forceReload);
+ 
+-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
++        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+         assert(m.phase == WakePhase::Active && m.reloads == 1 && !m.forceReload && hw.irqArmed);
+     }
+ 
+@@ -189,10 +189,10 @@ int main()
+         TouchWakeMachine m;
+         hw.pendingEdges = kMaxDrainFrames + 3;
+ 
+-        assert(m.step(hw, false, true, false) == kDrainYieldMs);
++        assert(m.step(hw, false, true) == kDrainYieldMs);
+         assert(m.phase == WakePhase::Active && hw.frameReads == kMaxDrainFrames && !hw.irqArmed);
+ 
+-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
++        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+         assert(m.phase == WakePhase::Active && hw.frameReads == kMaxDrainFrames + 3 && hw.irqArmed);
+     }
+ 
+@@ -205,11 +205,40 @@ int main()
+         hw.pendingEdges = 0;
+         TouchWakeMachine m;
+ 
+-        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
++        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
+         assert(m.phase == WakePhase::Active && hw.irqArmed && hw.frameReads == 0);
+-        // Deferred UUID and IRQ-down fallback intervals remain distinct from live Active.
+-        assert(m.step(hw, false, true, true) == kDeferredUuidMs && hw.frameReads == 0);
+-        assert(m.step(hw, false, false, false) == kFallbackPollMs && hw.frameReads == 0);
++        // IRQ-down fallback interval remains distinct from live Active.
++        assert(m.step(hw, false, false) == kFallbackPollMs && hw.frameReads == 0);
++    }
++
++        // Panel-powered display sleep (reloadOnWake=false): alive SRAM skips 2.8s SPI reload.
++    {
++        FakeTouchHw hw;
++        TouchWakeMachine m;
++        m.reloadOnWake = false;
++        assert(m.step(hw, true, true) == kAsleepWaitMs);
++        hw.firmwareAlive = true;
++        hw.pendingEdges = 3; // 1 cleared on Wake + 2 frames in Active
++
++        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
++        assert(m.phase == WakePhase::Active);
++        assert(m.wakes == 1 && m.aliveChecks == 1 && m.aliveSkips == 1 && m.reloads == 0);
++        assert(m.drainedFrames == 2 && hw.frameReads == 2 && hw.irqArmed);
++    }
++
++    // Panel-powered display sleep (reloadOnWake=false): lost SRAM still falls back to reload.
++    {
++        FakeTouchHw hw;
++        TouchWakeMachine m;
++        m.reloadOnWake = false;
++        assert(m.step(hw, true, true) == kAsleepWaitMs);
++        hw.firmwareAlive = false;
++        hw.reloadOk = true;
++
++        assert(m.step(hw, false, true) == kActiveIdleWaitMs);
++        assert(m.phase == WakePhase::Active);
++        assert(m.wakes == 1 && m.aliveChecks == 1 && m.aliveSkips == 0 && m.reloads == 1);
++        assert(hw.irqArmed);
+     }
+ 
+     return 0;
+diff --git a/drivers/common/include/Sm8750DisplayFollow.h b/drivers/common/include/Sm8750DisplayFollow.h
+index e60d449..bf0916f 100644
+--- a/drivers/common/include/Sm8750DisplayFollow.h
++++ b/drivers/common/include/Sm8750DisplayFollow.h
+@@ -3,11 +3,12 @@
+ // NativeGopDisplay publishes "sm8750-display-power" (boolean) on every power change call and messages
+ // kIOMessageServicePropertyChange (argument: the property's name) on each change; its "sm8750-display-power-messages" = true says so
+ // before it registers. A driver that wants the display's state keeps one sm8750display::Follow, calls start() once (thread context,
+-// after its own setup), and reads state() whenever it needs it (lock-free, any context); an optional callback runs on each change.
++// after its own setup), and reads state() whenever it needs it (lock-free, any context); an optional callback runs on each change,
++// and an optional PublishedCallback runs whenever a NativeGopDisplay instance is adopted (at start if already published, or later).
+ //
+-// The callback runs in the sender's context: NativeGopDisplay's gated power change (its work loop). It may only record (atomics,
+-// thread_wakeup, IOLockWakeup with a lock the driver never holds while calling NativeGopDisplay): never call back into
+-// NativeGopDisplay, never block, never print at length.
++// Both callbacks run in the sender's / IOKit notification context (power changes inside NativeGopDisplay's gated work loop). They may
++// only read properties or record (atomics, thread_wakeup, IOLockWakeup, or a short lock the driver never holds while calling
++// NativeGopDisplay): never call back into NativeGopDisplay, never call registerService(), never wait on I/O, never print at length.
+ //
+ // The panel's instance is preferred: one with sm8750-display-power-messages replaces one without. Without the property (a NativeGopDisplay from before 2026-11-12)
+ // the messages still arrive if it sends them (from 2026-11-11); state() is then what the property says, read at each message and at
+@@ -58,32 +59,85 @@ marked(IOService *display)
+ class Follow {
+ public:
+ 	using Callback = void (*)(void *context, int state);
++	using PublishedCallback = void (*)(void *context, IOService *display);
+ 
+ 	// Once, thread context. False when nothing could be set up (no lock, no notification): state() then stays unknown.
+ 	bool
+-	start(Callback callback, void *context)
++	start(Callback callback, void *context, PublishedCallback onPublished = nullptr)
+ 	{
+ 		if (lock_ != nullptr) {
+ 			return true;
+ 		}
+ 		callback_ = callback;
++		onPublished_ = onPublished;
+ 		context_ = context;
++		__atomic_store_n(&stopped_, 0u, __ATOMIC_RELEASE);
+ 		lock_ = IOLockAlloc();
+ 		if (lock_ == nullptr) {
+ 			return false;
+ 		}
+ 		OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
+ 		if (match == nullptr) {
++			callback_ = nullptr;
++			onPublished_ = nullptr;
++			context_ = nullptr;
++			IOLockFree(lock_);
++			lock_ = nullptr;
+ 			return false;
+ 		}
+ 		notifier_ = IOService::addMatchingNotification(gIOPublishNotification, match, &Follow::published, this, nullptr);
+ 		match->release();
+-		return notifier_ != nullptr;
++		if (notifier_ == nullptr) {
++			stop();
++			return false;
++		}
++		return true;
++	}
++
++	// Thread context, serialized with start(). Drains both notifiers before freeing the lock.
++	void
++	stop()
++	{
++		if (lock_ == nullptr) {
++			return;
++		}
++		IOLockLock(lock_);
++		__atomic_store_n(&stopped_, 1u, __ATOMIC_RELEASE);
++		IONotifier *notifier = notifier_;
++		notifier_ = nullptr;
++		IOLockUnlock(lock_);
++		if (notifier != nullptr) {
++			notifier->remove();
++		}
++		IOLockLock(lock_);
++		IONotifier *interest = interest_;
++		IOService *display = display_;
++		interest_ = nullptr;
++		display_ = nullptr;
++		IOLockUnlock(lock_);
++		if (interest != nullptr) {
++			interest->remove();
++		}
++		OSSafeReleaseNULL(display);
++		__atomic_store_n(&state_, kUnknown, __ATOMIC_RELEASE);
++		__atomic_store_n(&marked_, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&found_, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&interested_, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&messages_, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&gen_, 0u, __ATOMIC_RELEASE);
++		callback_ = nullptr;
++		onPublished_ = nullptr;
++		context_ = nullptr;
++		IOLock *lock = lock_;
++		lock_ = nullptr;
++		__atomic_store_n(&stopped_, 0u, __ATOMIC_RELEASE);
++		IOLockFree(lock);
+ 	}
+ 
+ 	int state() const { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE); }
+ 	bool dark() const { return state() == kOff; }
+ 	bool found() const { return __atomic_load_n(&found_, __ATOMIC_ACQUIRE) != 0; }
++	bool interested() const { return __atomic_load_n(&interested_, __ATOMIC_ACQUIRE) != 0; }
+ 	bool evented() const { return __atomic_load_n(&marked_, __ATOMIC_ACQUIRE) != 0 || changes() != 0; }
+ 	uint32_t changes() const { return __atomic_load_n(&messages_, __ATOMIC_ACQUIRE); }
+ 
+@@ -106,6 +160,9 @@ private:
+ 			return kIOReturnSuccess;
+ 		}
+ 		Follow *self = static_cast<Follow *>(target);
++		if (__atomic_load_n(&self->stopped_, __ATOMIC_ACQUIRE) != 0) {
++			return kIOReturnSuccess;
++		}
+ 		__atomic_add_fetch(&self->messages_, 1u, __ATOMIC_ACQ_REL);
+ 		self->update(readState(provider));
+ 		return kIOReturnSuccess;
+@@ -124,34 +181,50 @@ private:
+ 	void
+ 	adopt(IOService *service)
+ 	{
++		if (service == nullptr) {
++			return;
++		}
+ 		const bool m = marked(service);
+ 		IOLockLock(lock_);
+-		if (service == display_ || (display_ != nullptr && (marked_ || !m))) {
++		if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || service == display_ || (display_ != nullptr && (marked_ || !m))) {
+ 			IOLockUnlock(lock_);
+ 			return;
+ 		}
+ 		IOService *old = display_;
+ 		IONotifier *oldInterest = interest_;
++		const uint32_t gen = __atomic_add_fetch(&gen_, 1u, __ATOMIC_ACQ_REL);
+ 		service->retain();
+ 		display_ = service;
+ 		__atomic_store_n(&marked_, m ? 1u : 0u, __ATOMIC_RELEASE);
+ 		interest_ = service->registerInterest(gIOGeneralInterest, &Follow::interest, this, nullptr);
++		__atomic_store_n(&interested_, interest_ != nullptr ? 1u : 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&found_, 1u, __ATOMIC_RELEASE);
+ 		IOLockUnlock(lock_);
+ 		if (oldInterest != nullptr) {
+ 			oldInterest->remove();
+ 		}
+ 		OSSafeReleaseNULL(old);
+-		__atomic_store_n(&found_, 1u, __ATOMIC_RELEASE);
+-		update(readState(service));
++		const int s = readState(service);
++		if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&gen_, __ATOMIC_ACQUIRE) != gen) {
++			return;
++		}
++		update(s);
++		if (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&gen_, __ATOMIC_ACQUIRE) != gen) {
++			return;
++		}
++		if (onPublished_ != nullptr) {
++			onPublished_(context_, service);
++		}
+ 	}
+ 
+ 	IOLock *lock_ = nullptr;
+ 	IONotifier *notifier_ = nullptr, *interest_ = nullptr;
+ 	IOService *display_ = nullptr;
+ 	Callback callback_ = nullptr;
++	PublishedCallback onPublished_ = nullptr;
+ 	void *context_ = nullptr;
+ 	int state_ = kUnknown;
+-	uint32_t marked_ = 0, found_ = 0, messages_ = 0;
++	uint32_t marked_ = 0, found_ = 0, interested_ = 0, messages_ = 0, gen_ = 0, stopped_ = 0;
+ };
+ 
+ } // namespace sm8750display
+diff --git a/drivers/common/include/tests/run.sh b/drivers/common/include/tests/run.sh
+index 22b0457..aab2d70 100755
+--- a/drivers/common/include/tests/run.sh
++++ b/drivers/common/include/tests/run.sh
+@@ -13,5 +13,11 @@ for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host extra_ram_hos
+   "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" -I "$T" "$P/tests/$t.cpp" -o "$T/$t"
+   "$T/$t"
+ done
++mkdir -p "$T/host/IOKit" "$T/host/libkern/c++"
++for h in IOKit/IOService.h IOKit/IOLocks.h IOKit/IOMessage.h libkern/c++/OSBoolean.h libkern/c++/OSNumber.h; do
++  echo '#include "display_follow_fixture.h"' > "$T/host/$h"
++done
++"${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$T/host" -I "$P/tests" -I "$P" "$P/tests/display_follow_host.cpp" -o "$T/display_follow_host"
++"$T/display_follow_host"
+ printf '#include "Sm8750ScmLock.h"\n#include "Sm8750WcnRails.h"\n#include "Sm8750MmVotes.h"\n#include "Sm8750Spmi.h"\nint main(void) { return sm8750_scm_lock_owner(0) == 0 && sm8750_wcn_rails_owners(0) == 0 && sm8750_mm_need(0, 0, 0) == 0 && sm8750_spmi_owner(0) == 0 ? 0 : 1; }\n' > "$T/c.c"
+ "${CC:-cc}" -std=c11 "${flags[@]}" -I "$P" -I "$T" "$T/c.c" -o "$T/c" && "$T/c"
 diff --git a/drivers/common/policy/Sm8750Policy/Policy.h b/drivers/common/policy/Sm8750Policy/Policy.h
 index 917802e..6ed39c5 100644
 --- a/drivers/common/policy/Sm8750Policy/Policy.h
@@ -2578,20 +3335,71 @@ index 325f87e..34f15b5 100644
    // 2. Documented Broadcom SCO/WBS VSCs (0xfc1c/0xfc1e/0xfc7e): valid lengths return 0x00, bad lengths return 0x12.
    toHost.clear();
    txIn.push({0x01, 0x1c, 0xfc, 0x05, 0x01, 0x02, 0x00, 0x00, 0x00});  // valid Write_SCO_PCM_INT_Param
+diff --git a/drivers/soc/display/NativeGopDisplay/GopRotate.h b/drivers/soc/display/NativeGopDisplay/GopRotate.h
+new file mode 100644
+index 0000000..ca54e2f
+--- /dev/null
++++ b/drivers/soc/display/NativeGopDisplay/GopRotate.h
+@@ -0,0 +1,37 @@
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace goprotate {
++
++// Transpose a w x h (1..16 x 1..16) block from logical rows [0..h) x [xLo..xLo+w)
++// into 90-deg CW tile[dr][ry] = lineBase[ry * lineStridePixels + xLo + (w - 1 - dr)].
++// Pure integer 64-bit GPR path (XNU kernel forbids FP/NEON in kexts).
++inline void transposeTileCw90(uint32_t tile[16][16], const uint32_t *lineBase,
++                              uint64_t lineStridePixels, int32_t xLo, int32_t w, int32_t h)
++{
++    if (w == 16 && h == 16) {
++        for (int32_t ry = 0; ry < 16; ry += 2) {
++            const uint32_t *s0 = lineBase + uint64_t(ry) * lineStridePixels + xLo;
++            const uint32_t *s1 = s0 + lineStridePixels;
++            for (int32_t rx = 0; rx < 16; rx += 2) {
++                uint64_t a, b;
++                memcpy(&a, s0 + rx, sizeof(a));
++                memcpy(&b, s1 + rx, sizeof(b));
++                const uint64_t t0 = (a & 0xffffffffull) | ((b & 0xffffffffull) << 32);
++                const uint64_t t1 = (a >> 32) | (b & 0xffffffff00000000ull);
++                memcpy(&tile[15 - rx][ry], &t0, sizeof(t0));
++                memcpy(&tile[14 - rx][ry], &t1, sizeof(t1));
++            }
++        }
++        return;
++    }
++    for (int32_t ry = 0; ry < h; ++ry) {
++        const uint32_t *src = lineBase + uint64_t(ry) * lineStridePixels + xLo;
++        for (int32_t rx = 0; rx < w; ++rx)
++            tile[w - 1 - rx][ry] = src[rx];
++    }
++}
++
++}  // namespace goprotate
 diff --git a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-index 6cd6925..7f5a87b 100644
+index 6cd6925..4c1f203 100644
 --- a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-@@ -367,7 +367,7 @@ private:
+@@ -49,6 +49,7 @@
+ #include "../Sm8750Dpu/DpuHw.h"
+ #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
+ #include "GopScale.h"
++#include "GopRotate.h"
+ #include "GopDensity.h"
+ #include "GopFence.h"
+ #include "GopPanelPower.h"
+@@ -367,7 +368,7 @@ private:
      struct BandWork;
      static void copyBandThreadMain(void *, wait_result_t);
      void composeBand(const gopcompose::RowSource &, const gopcompose::RowSource &, bool, bool, const gopcompose::Overlay &,
 -                     const Rect &, const Rect &, const Job &, BandResult *, IOLock *, uint32_t *);
-+                     const Rect &, const Rect &, const Job &, BandResult *, IOLock *, uint32_t *, uint32_t * = nullptr);
++                     const Rect &, const Rect &, const Job &, BandResult *, IOLock *, uint32_t *, uint32_t = 0);
      const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *, bool *cached);
      void releaseSurfaceMaps();
      void stopCopies();
-@@ -400,6 +400,11 @@ private:
+@@ -400,6 +401,17 @@ private:
      static constexpr unsigned kSwapInfoRing = 6;
  
      PE_Video fVideo;
@@ -2600,10 +3408,16 @@ index 6cd6925..7f5a87b 100644
 +    static constexpr unsigned kMaxComposeBands = 16;
 +    uint32_t *fBandRotateLines[kMaxComposeBands] = {};
 +    uint64_t fBandRotateBytes = 0;
++    uint32_t *fBandLines[kMaxComposeBands] = {};
++    uint64_t fBandLineBytes = 0;
++    uint8_t *fBandScratch[kMaxComposeBands] = {};
++    uint64_t fBandScratchBytes = 0;
++    uint32_t *fBandOverlay[kMaxComposeBands] = {};
++    uint64_t fBandOverlayBytes = 0;
      uint64_t fVideoPhys;
      IOMemoryMap *fScanoutMap;
      uint8_t *fScanout;
-@@ -825,6 +830,15 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -825,6 +837,15 @@ bool NativeGopDisplay::readFramebuffer()
      if (size && fVideo.v_rowBytes * fVideo.v_height > size)
          GOPLOG("the framebuffer (%lu bytes) is larger than the ADT's region (%llu bytes)\n",
                fVideo.v_rowBytes * fVideo.v_height, size);
@@ -2619,7 +3433,7 @@ index 6cd6925..7f5a87b 100644
      return true;
  }
  
-@@ -832,10 +846,10 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -832,10 +853,10 @@ bool NativeGopDisplay::readFramebuffer()
  void NativeGopDisplay::drawBars()
  {
      static const uint32_t colors[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
@@ -2634,7 +3448,7 @@ index 6cd6925..7f5a87b 100644
      }
  }
  
-@@ -854,8 +868,16 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -854,8 +875,16 @@ bool NativeGopDisplay::start(IOService *provider)
      uint32_t builtin = 0;
      PE_parse_boot_argn("native-gop-display-builtin", &builtin, sizeof(builtin));
      fBuiltin = builtin == 1;
@@ -2651,7 +3465,7 @@ index 6cd6925..7f5a87b 100644
      char mm[32] = {};
      if (PE_parse_boot_arg_str("native-gop-display-mm", mm, sizeof(mm))) {
          uint32_t w = 0, h = 0;
-@@ -984,7 +1006,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -984,7 +1013,7 @@ bool NativeGopDisplay::start(IOService *provider)
      PE_parse_boot_argn("sm8750-dpu-flip", &dpuFlip, sizeof(dpuFlip));
      unsigned flip = dpuLevel >= 2 && dpuFlip >= 4 ? 1 : 0;
      PE_parse_boot_argn("native-gop-display-flip", &flip, sizeof(flip));
@@ -2660,7 +3474,7 @@ index 6cd6925..7f5a87b 100644
      unsigned hwCursor = 1;
      PE_parse_boot_argn("native-gop-display-hw-cursor", &hwCursor, sizeof(hwCursor));
      fHwCursor = false;
-@@ -1028,7 +1050,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -1028,7 +1057,7 @@ bool NativeGopDisplay::start(IOService *provider)
                 fVblIdleStop ? "stops while nothing moves (native-gop-display-vbl=2)" : "runs while the display is on");
      if (!readFramebuffer())
          return false;
@@ -2669,7 +3483,7 @@ index 6cd6925..7f5a87b 100644
                                                                           kIODirectionInOut);
      if (memory) {
          fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-@@ -1039,7 +1061,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -1039,7 +1068,7 @@ bool NativeGopDisplay::start(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -2678,7 +3492,7 @@ index 6cd6925..7f5a87b 100644
      // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
      // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
      // 2026-11-12), a graphics boot's is cleared to black; native-gop-display-fill=0xRRGGBB paints a colour, -bars=1 the colour bars.
-@@ -1057,9 +1079,9 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -1057,9 +1086,9 @@ bool NativeGopDisplay::start(IOService *provider)
      if (plan.kind == gopcompose::StartFill::Bars) {
          drawBars();
      } else if (plan.kind != gopcompose::StartFill::Keep) {
@@ -2691,7 +3505,7 @@ index 6cd6925..7f5a87b 100644
                  row[x] = plan.pixel;
          }
      }
-@@ -1158,6 +1180,15 @@ void NativeGopDisplay::stop(IOService *provider)
+@@ -1158,6 +1187,33 @@ void NativeGopDisplay::stop(IOService *provider)
      fRow = nullptr;
      fLine = nullptr;
      fOverlayRow = nullptr;
@@ -2704,10 +3518,28 @@ index 6cd6925..7f5a87b 100644
 +        }
 +        fBandRotateBytes = 0;
 +    }
++    if (fBandLineBytes) {
++        for (unsigned i = 0; i < kMaxComposeBands; ++i) {
++            if (fBandLines[i]) { IOFree(fBandLines[i], fBandLineBytes); fBandLines[i] = nullptr; }
++        }
++        fBandLineBytes = 0;
++    }
++    if (fBandScratchBytes) {
++        for (unsigned i = 0; i < kMaxComposeBands; ++i) {
++            if (fBandScratch[i]) { IOFree(fBandScratch[i], fBandScratchBytes); fBandScratch[i] = nullptr; }
++        }
++        fBandScratchBytes = 0;
++    }
++    if (fBandOverlayBytes) {
++        for (unsigned i = 0; i < kMaxComposeBands; ++i) {
++            if (fBandOverlay[i]) { IOFree(fBandOverlay[i], fBandOverlayBytes); fBandOverlay[i] = nullptr; }
++        }
++        fBandOverlayBytes = 0;
++    }
      if (fThumbLuma)
          IOFree(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
      if (fThumbCount)
-@@ -3101,11 +3132,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
+@@ -3101,11 +3157,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
              return ENOTSUP;
      } else {
          const auto *display = read->display;
@@ -2722,7 +3554,7 @@ index 6cd6925..7f5a87b 100644
          width = GOP_SHOT_WIDTH;
          height = GOP_SHOT_HEIGHT;
      }
-@@ -3167,10 +3198,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
+@@ -3167,10 +3223,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
                                                            diagnose ? &dpuDiagnostics : nullptr, nullptr, nullptr)
                                  : kIOReturnNotFound;
      OSSafeReleaseNULL(dpu);
@@ -2734,66 +3566,99 @@ index 6cd6925..7f5a87b 100644
      if (request.error)
          return request.error;
      if (!req->oldptr)
-@@ -3306,6 +3335,27 @@ bool NativeGopDisplay::ensureBuffers()
+@@ -3306,6 +3360,42 @@ bool NativeGopDisplay::ensureBuffers()
          GOPLOG("no memory for the row buffers\n");
          return false;
      }
-+    if (fRotate90 && !fBandRotateLines[0]) {
-+        const uint64_t rotBytes = uint64_t(fVideo.v_width) * 4 * 16;
-+        bool rotOk = true;
++    if (!fBandScratch[0]) {
++        const uint64_t rotBytes = fRotate90 ? uint64_t(fVideo.v_width) * 4 * 16 : 0;
++        const uint64_t oneLineBytes = uint64_t(fVideo.v_width) * 4;
++        const uint64_t oneScratchBytes = uint64_t(fVideo.v_width) * 8;
++        const uint64_t oneOverlayBytes = uint64_t(fVideo.v_width) * 4;
++        bool bandOk = true;
 +        for (unsigned i = 0; i < kMaxComposeBands; ++i) {
-+            fBandRotateLines[i] = static_cast<uint32_t *>(IOMalloc(rotBytes));
-+            if (!fBandRotateLines[i]) { rotOk = false; break; }
++            if (rotBytes) {
++                fBandRotateLines[i] = static_cast<uint32_t *>(IOMalloc(rotBytes));
++                if (!fBandRotateLines[i]) { bandOk = false; break; }
++            }
++            fBandLines[i] = static_cast<uint32_t *>(IOMalloc(oneLineBytes));
++            fBandScratch[i] = static_cast<uint8_t *>(IOMalloc(oneScratchBytes));
++            fBandOverlay[i] = static_cast<uint32_t *>(IOMalloc(oneOverlayBytes));
++            if (!fBandLines[i] || !fBandScratch[i] || !fBandOverlay[i]) { bandOk = false; break; }
 +        }
-+        if (!rotOk) {
++        if (!bandOk) {
 +            for (unsigned i = 0; i < kMaxComposeBands; ++i) {
 +                if (fBandRotateLines[i]) { IOFree(fBandRotateLines[i], rotBytes); fBandRotateLines[i] = nullptr; }
++                if (fBandLines[i]) { IOFree(fBandLines[i], oneLineBytes); fBandLines[i] = nullptr; }
++                if (fBandScratch[i]) { IOFree(fBandScratch[i], oneScratchBytes); fBandScratch[i] = nullptr; }
++                if (fBandOverlay[i]) { IOFree(fBandOverlay[i], oneOverlayBytes); fBandOverlay[i] = nullptr; }
 +            }
 +            IOFree(fRow, fRowBytes);
 +            IOFree(fOverlayRow, fVideo.v_width * 4);
 +            IOFree(fTables, sizeof(gopcompose::Tables));
 +            IOFree(line, fVideo.v_width * 4);
 +            fRow = nullptr; fOverlayRow = nullptr; fTables = nullptr;
-+            GOPLOG("no memory for rotate band buffers\n");
++            GOPLOG("no memory for per-worker band buffers\n");
 +            return false;
 +        }
 +        fBandRotateBytes = rotBytes;
++        fBandLineBytes = oneLineBytes;
++        fBandScratchBytes = oneScratchBytes;
++        fBandOverlayBytes = oneOverlayBytes;
 +    }
      fTables->init();
      fLine = line;
      return true;
-@@ -3369,6 +3419,7 @@ struct NativeGopDisplay::BandWork {
+@@ -3369,19 +3459,20 @@ struct NativeGopDisplay::BandWork {
      BandResult *result;
      IOLock *doneLock;
      uint32_t *pending;
-+    uint32_t *rotateLine;
++    uint32_t bandIndex;
  };
  
- // Compose one row band. Each worker has private scratch buffers and writes only
-@@ -3376,7 +3427,7 @@ struct NativeGopDisplay::BandWork {
- // description are immutable for the duration of the job.
+-// Compose one row band. Each worker has private scratch buffers and writes only
+-// its own destination rows; the source mappings, conversion tables and cursor
+-// description are immutable for the duration of the job.
++// Compose one row band. Each worker uses pre-allocated private scratch buffers
++// (zero per-frame IOMalloc in the unscaled hot path) and writes only its own
++// destination rows; source mappings, conversion tables and cursor description
++// are immutable for the duration of the job.
  void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopcompose::RowSource &cursor, bool haveBase,
                                     bool haveCursor, const gopcompose::Overlay &o, const Rect &onPanel, const Rect &r,
 -                                   const Job &job, BandResult *result, IOLock *, uint32_t *)
-+                                   const Job &job, BandResult *result, IOLock *, uint32_t *, uint32_t *preallocRotateLine)
++                                   const Job &job, BandResult *result, IOLock *, uint32_t *, uint32_t bandIndex)
  {
-     const uint64_t lineBytes = uint64_t(fVideo.v_width) * 4;
+-    const uint64_t lineBytes = uint64_t(fVideo.v_width) * 4;
      const auto geometry = gopscale::resolve(job.geometry, base.width, base.height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
-@@ -3396,56 +3447,111 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
+     const bool scaled = haveBase && !gopscale::identity(geometry, base.width, base.height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+-    const uint64_t scratchBytes = scaled ? gopcompose::max64(fVideo.v_width, base.width) * 8 : uint64_t(fVideo.v_width) * 8;
++    const uint64_t needScratch = scaled ? gopcompose::max64(fVideo.v_width, base.width) * 8 : uint64_t(fVideo.v_width) * 8;
+     const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
+     const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
+     auto *scaleRows = scaled ? static_cast<uint32_t *>(IOMalloc(scaleBytes)) : nullptr;
+@@ -3396,65 +3487,110 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
              if (x >= geometry.destination.x && x < geometry.destination.right())
                  xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
      }
 -    uint32_t *line = static_cast<uint32_t *>(IOMalloc(lineBytes));
-+    uint32_t *line = fRotate90 ? preallocRotateLine : static_cast<uint32_t *>(IOMalloc(lineBytes));
-     uint8_t *scratch = static_cast<uint8_t *>(IOMalloc(scratchBytes));
-     uint32_t *overlayScratch = static_cast<uint32_t *>(IOMalloc(uint64_t(fVideo.v_width) * 4));
+-    uint8_t *scratch = static_cast<uint8_t *>(IOMalloc(scratchBytes));
+-    uint32_t *overlayScratch = static_cast<uint32_t *>(IOMalloc(uint64_t(fVideo.v_width) * 4));
++    const bool validBand = bandIndex < kMaxComposeBands;
++    uint32_t *line = validBand ? (fRotate90 ? fBandRotateLines[bandIndex] : fBandLines[bandIndex]) : nullptr;
++    uint8_t *scratch = (validBand && needScratch <= fBandScratchBytes) ? fBandScratch[bandIndex] : nullptr;
++    bool ownedScratch = false;
++    if (!scratch && scaled && needScratch > fBandScratchBytes) {
++        scratch = static_cast<uint8_t *>(IOMalloc(needScratch));
++        ownedScratch = (scratch != nullptr);
++    }
++    uint32_t *overlayScratch = validBand ? fBandOverlay[bandIndex] : nullptr;
      if (!line || !scratch || !overlayScratch || (scaled && (!scaleRows || !xmap))) {
          if (scaleRows) IOFree(scaleRows, scaleBytes);
          if (xmap) IOFree(xmap, mapBytes);
 -        if (line) IOFree(line, lineBytes);
-+        if (!fRotate90 && line) IOFree(line, lineBytes);
-         if (scratch) IOFree(scratch, scratchBytes);
-         if (overlayScratch) IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
+-        if (scratch) IOFree(scratch, scratchBytes);
+-        if (overlayScratch) IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
++        if (ownedScratch && scratch) IOFree(scratch, needScratch);
          result->aborted = true;
          return;
      }
@@ -2815,87 +3680,19 @@ index 6cd6925..7f5a87b 100644
 +                gopscale::row(line, scratch, y, r.x, static_cast<int32_t>(r.right()), base, geometry, xmap, scaleCache, *fTables);
 +            else
 +                count = gopcompose::readBaseSpan(line, scratch, y, r.x, static_cast<int32_t>(r.right()), haveBase ? &base : nullptr);
-+            uint64_t now = mach_absolute_time(), ns = 0;
-+            absolutetime_to_nanoseconds(now - mark, &ns);
-+            result->readNs += ns;
-+            mark = now;
 +            if (!scaled)
 +                gopcompose::convertBaseSpan(line, scratch, r.x, static_cast<int32_t>(r.right()), count, haveBase ? &base : nullptr, *fTables);
 +            if (haveCursor)
 +                gopcompose::blendOverlayRow(line, overlayScratch, y, r.x, static_cast<int32_t>(r.right()), &cursor, o, onPanel);
-+            now = mach_absolute_time();
-+            absolutetime_to_nanoseconds(now - mark, &ns);
-+            result->convertNs += ns;
-+            mark = now;
 +            memcpy(fScanout + uint64_t(y) * fPhysRowBytes + uint64_t(r.x) * 4, line + r.x, static_cast<size_t>(r.w) * 4);
-+            now = mach_absolute_time();
-+            absolutetime_to_nanoseconds(now - mark, &ns);
-+            result->writeNs += ns;
-+            mark = now;
-+        }
-+    } else if (!r.empty()) {
-+        // 90-deg CW logical (lx, ly) -> physical (px = ly, py = fPhysHeight - 1 - lx).
-+        // Compose up to 16 logical rows aligned to 16-pixel physical columns so every WC write is a sequential 64-byte burst.
-+        uint32_t tile[16][16];
-+        const uint32_t physH1 = static_cast<uint32_t>(fPhysHeight - 1);
-+        const uint64_t stride = fPhysRowBytes;
-+        const int32_t rBottom = static_cast<int32_t>(r.bottom());
-+        const int32_t rRight = static_cast<int32_t>(r.right());
-+        for (int32_t y0 = r.y; y0 < rBottom; ) {
-+            if (job.refresh && __atomic_load_n(&fAbortSerial, __ATOMIC_ACQUIRE) == job.serial) {
-+                result->aborted = true;
-+                break;
-+            }
-+            int32_t y1 = (y0 + 16) & ~15;
-+            if (y1 > rBottom) y1 = rBottom;
-+            const int32_t h = y1 - y0;
-+            for (int32_t ry = 0; ry < h; ++ry) {
-+                const int32_t y = y0 + ry;
-+                uint32_t *dstRow = line + uint64_t(ry) * fVideo.v_width;
-+                uint32_t count = 0;
-+                if (scaled)
-+                    gopscale::row(dstRow, scratch, y, r.x, rRight, base, geometry, xmap, scaleCache, *fTables);
-+                else
-+                    count = gopcompose::readBaseSpan(dstRow, scratch, y, r.x, rRight, haveBase ? &base : nullptr);
-+                uint64_t now = mach_absolute_time(), ns = 0;
-+                absolutetime_to_nanoseconds(now - mark, &ns);
-+                result->readNs += ns;
-+                mark = now;
-+                if (!scaled)
-+                    gopcompose::convertBaseSpan(dstRow, scratch, r.x, rRight, count, haveBase ? &base : nullptr, *fTables);
-+                if (haveCursor)
-+                    gopcompose::blendOverlayRow(dstRow, overlayScratch, y, r.x, rRight, &cursor, o, onPanel);
-+                now = mach_absolute_time(), ns = 0;
-+                absolutetime_to_nanoseconds(now - mark, &ns);
-+                result->convertNs += ns;
-+                mark = now;
-+            }
-+            for (int32_t xHi = rRight; xHi > r.x; ) {
-+                const int32_t xLo = (xHi - 16 > r.x) ? (xHi - 16) : r.x;
-+                const int32_t w = xHi - xLo;
-+                for (int32_t ry = 0; ry < h; ++ry) {
-+                    const uint32_t *src = line + uint64_t(ry) * fVideo.v_width + xLo;
-+                    for (int32_t rx = 0; rx < w; ++rx)
-+                        tile[w - 1 - rx][ry] = src[rx];
-+                }
-+                const uint32_t py0 = physH1 - static_cast<uint32_t>(xHi - 1);
-+                for (int32_t dr = 0; dr < w; ++dr)
-+                    memcpy(fScanout + uint64_t(py0 + dr) * stride + uint64_t(y0) * 4, tile[dr], static_cast<size_t>(h) * 4);
-+                xHi = xLo;
-+            }
-+            uint64_t now = mach_absolute_time(), ns = 0;
-+            absolutetime_to_nanoseconds(now - mark, &ns);
-+            result->writeNs += ns;
-+            mark = now;
-+            y0 = y1;
          }
 -        uint32_t count = 0;
 -        if (scaled)
 -            gopscale::row(line, scratch, y, r.x, static_cast<int32_t>(r.right()), base, geometry, xmap, scaleCache, *fTables);
 -        else
 -            count = gopcompose::readBaseSpan(line, scratch, y, r.x, static_cast<int32_t>(r.right()), haveBase ? &base : nullptr);
--        uint64_t now = mach_absolute_time(), ns = 0;
--        absolutetime_to_nanoseconds(now - mark, &ns);
+         uint64_t now = mach_absolute_time(), ns = 0;
+         absolutetime_to_nanoseconds(now - mark, &ns);
 -        result->readNs += ns;
 -        mark = now;
 -        if (!scaled)
@@ -2912,28 +3709,91 @@ index 6cd6925..7f5a87b 100644
 -        memcpy(fScanout + uint64_t(y) * fVideo.v_rowBytes + uint64_t(r.x) * 4, line + r.x, static_cast<size_t>(r.w) * 4);
 -        now = mach_absolute_time();
 -        absolutetime_to_nanoseconds(now - mark, &ns);
--        result->writeNs += ns;
+         result->writeNs += ns;
 -        mark = now;
++    } else if (!r.empty()) {
++        // 90-deg CW logical (lx, ly) -> physical (px = ly, py = fPhysHeight - 1 - lx).
++        // Compose up to 16 logical rows aligned to 16-pixel physical columns so every WC write is a sequential 64-byte burst.
++        alignas(64) uint32_t tile[16][16];
++        const uint32_t physH1 = static_cast<uint32_t>(fPhysHeight - 1);
++        const uint64_t stride = fPhysRowBytes;
++        const int32_t rBottom = static_cast<int32_t>(r.bottom());
++        const int32_t rRight = static_cast<int32_t>(r.right());
++        for (int32_t y0 = r.y; y0 < rBottom; ) {
++            if (job.refresh && __atomic_load_n(&fAbortSerial, __ATOMIC_ACQUIRE) == job.serial) {
++                result->aborted = true;
++                break;
++            }
++            int32_t y1 = (y0 + 16) & ~15;
++            if (y1 > rBottom) y1 = rBottom;
++            const int32_t h = y1 - y0;
++            for (int32_t ry = 0; ry < h; ++ry) {
++                const int32_t y = y0 + ry;
++                uint32_t *dstRow = line + uint64_t(ry) * fVideo.v_width;
++                if (scaled) {
++                    gopscale::row(dstRow, scratch, y, r.x, rRight, base, geometry, xmap, scaleCache, *fTables);
++                } else {
++                    const uint32_t count = gopcompose::readBaseSpan(dstRow, scratch, y, r.x, rRight, haveBase ? &base : nullptr);
++                    gopcompose::convertBaseSpan(dstRow, scratch, r.x, rRight, count, haveBase ? &base : nullptr, *fTables);
++                }
++                if (haveCursor)
++                    gopcompose::blendOverlayRow(dstRow, overlayScratch, y, r.x, rRight, &cursor, o, onPanel);
++            }
++            uint64_t now = mach_absolute_time(), ns = 0;
++            absolutetime_to_nanoseconds(now - mark, &ns);
++            result->convertNs += ns;
++            mark = now;
++            const size_t copyBytes = static_cast<size_t>(h) * 4;
++            for (int32_t xHi = rRight; xHi > r.x; ) {
++                const int32_t xLo = (xHi - 16 > r.x) ? (xHi - 16) : r.x;
++                const int32_t w = xHi - xLo;
++                goprotate::transposeTileCw90(tile, line, fVideo.v_width, xLo, w, h);
++                const uint32_t py0 = physH1 - static_cast<uint32_t>(xHi - 1);
++                if (h == 16) {
++                    for (int32_t dr = 0; dr < w; ++dr)
++                        memcpy(fScanout + uint64_t(py0 + dr) * stride + uint64_t(y0) * 4, tile[dr], 64);
++                } else {
++                    for (int32_t dr = 0; dr < w; ++dr)
++                        memcpy(fScanout + uint64_t(py0 + dr) * stride + uint64_t(y0) * 4, tile[dr], copyBytes);
++                }
++                xHi = xLo;
++            }
++            now = mach_absolute_time();
++            absolutetime_to_nanoseconds(now - mark, &ns);
++            result->writeNs += ns;
++            mark = now;
++            y0 = y1;
++        }
      }
      // Each worker drains its own WC stores before announcing completion to the copy thread.
      __asm__ volatile("dsb sy" ::: "memory");
      if (scaleRows) IOFree(scaleRows, scaleBytes);
      if (xmap) IOFree(xmap, mapBytes);
 -    IOFree(line, lineBytes);
-+    if (!fRotate90 && line) IOFree(line, lineBytes);
-     IOFree(scratch, scratchBytes);
-     IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
+-    IOFree(scratch, scratchBytes);
+-    IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
++    if (ownedScratch && scratch) IOFree(scratch, needScratch);
  }
-@@ -3454,7 +3560,7 @@ void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
+ 
+ void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
  {
      BandWork *w = static_cast<BandWork *>(arg);
      w->owner->composeBand(*w->base, *w->cursor, w->haveBase, w->haveCursor, w->overlay, w->onPanel, w->rect, w->job,
 -                          w->result, w->doneLock, w->pending);
-+                          w->result, w->doneLock, w->pending, w->rotateLine);
++                          w->result, w->doneLock, w->pending, w->bandIndex);
      IOLockLock(w->doneLock);
      if (*w->pending)
          --*w->pending;
-@@ -3559,9 +3665,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3547,7 +3683,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+         bzero(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
+         bzero(fThumbCount, kThumbCols * kThumbRows * sizeof(uint32_t));
+     }
+-    const bool sample = full && (!refresh || thumb);
++    const bool sample = full && (!fFirstLitLogged || thumb);
+     const uint64_t width = fVideo.v_width, height = fVideo.v_height;
+     const bool halfFloat = haveBase && baseRows.format == gopcompose::kFormatRGhA;
+     bool aborted = false;
+@@ -3559,9 +3695,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      unsigned bandCount = 0;
      for (unsigned i = 0; i < plan.count && bandCount < 16; i++) {
          const Rect &r = plan.rect[i];
@@ -2961,31 +3821,31 @@ index 6cd6925..7f5a87b 100644
              works[bandCount].owner = this;
              works[bandCount].base = &baseRows;
              works[bandCount].cursor = &cursorRows;
-@@ -3575,6 +3697,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3575,6 +3727,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
              works[bandCount].rect = {r.x, slice.y0, r.w, slice.y1 - slice.y0};
              works[bandCount].job = job;
              works[bandCount].result = &results[bandCount];
-+            works[bandCount].rotateLine = fRotate90 ? fBandRotateLines[bandCount] : nullptr;
++            works[bandCount].bandIndex = bandCount;
              ++bandCount;
          }
      }
-@@ -3596,13 +3719,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3596,13 +3749,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          if (started) {
              thread_deallocate(thread);
          } else {
 -            composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[i].rect, job, &results[i], bandLock, &pending);
-+            composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[i].rect, job, &results[i], bandLock, &pending, works[i].rotateLine);
++            composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[i].rect, job, &results[i], bandLock, &pending, works[i].bandIndex);
          }
      }
      if (bandCount) {
          works[0].sample = sample;
          works[0].thumb = thumb;
 -        composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[0].rect, job, &results[0], bandLock, &pending);
-+        composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[0].rect, job, &results[0], bandLock, &pending, works[0].rotateLine);
++        composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[0].rect, job, &results[0], bandLock, &pending, works[0].bandIndex);
      }
      if (bandLock) {
          IOLockLock(bandLock);
-@@ -3632,8 +3755,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3632,8 +3785,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          // row partition and without concurrent writes to fThumbLuma/fThumbCount.
          __asm__ volatile("dsb sy" ::: "memory");
          for (uint64_t y = 0; y < height; y += kSampleStep) {
@@ -3002,7 +3862,24 @@ index 6cd6925..7f5a87b 100644
          }
      }
      if (plan.damage && !refresh && !aborted && haveBase)   // a frame from its region: what it left out must still be on the panel
-@@ -3731,7 +3860,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
+@@ -3688,10 +3847,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+     }
+     if (refresh)
+         return false;
+-    const uint64_t samples = stats.samples ? stats.samples : 1;
+-    fLastLitPerMille = stats.lit * 1000 / samples;
+-    fLastMean = (stats.red / samples) << 16 | (stats.green / samples) << 8 | stats.blue / samples;
+-    fLastCenter = stats.centre;
++    if (stats.samples) {
++        const uint64_t samples = stats.samples;
++        fLastLitPerMille = stats.lit * 1000 / samples;
++        fLastMean = (stats.red / samples) << 16 | (stats.green / samples) << 8 | (stats.blue / samples);
++        fLastCenter = stats.centre;
++    }
+     if (!fFirstLitLogged && stats.samples && fLastLitPerMille >= 500) {   // the login window (or a desktop) reached the panel
+         fFirstLitLogged = true;
+         uint64_t nowNs = 0;
+@@ -3731,7 +3892,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
          const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
          gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables);
          const uint32_t wanted = fLine[x];
@@ -3013,6 +3890,100 @@ index 6cd6925..7f5a87b 100644
          if (shown != wanted && !bad++) {
              fAuditX = x;
              fAuditY = y;
+diff --git a/drivers/soc/display/tests/rotate-tile.cpp b/drivers/soc/display/tests/rotate-tile.cpp
+new file mode 100644
+index 0000000..e44a091
+--- /dev/null
++++ b/drivers/soc/display/tests/rotate-tile.cpp
+@@ -0,0 +1,88 @@
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#include "../NativeGopDisplay/GopRotate.h"
++
++namespace {
++
++uint32_t pixelPattern(int32_t x, int32_t y)
++{
++    return 0xff000000u | (uint32_t(x & 0xfff) << 12) | uint32_t(y & 0xfff);
++}
++
++void verifyRect(uint32_t logW, uint32_t logH, int32_t rx, int32_t ry, int32_t rw, int32_t rh)
++{
++    const uint32_t physW = logH;
++    const uint32_t physH = logW;
++    const uint64_t physStride = uint64_t(physW) * 4;
++    const uint32_t physH1 = physH - 1;
++
++    std::vector<uint32_t> logical(uint64_t(logW) * logH);
++    for (uint32_t y = 0; y < logH; ++y)
++        for (uint32_t x = 0; x < logW; ++x)
++            logical[uint64_t(y) * logW + x] = pixelPattern(int32_t(x), int32_t(y));
++
++    std::vector<uint8_t> refFb(uint64_t(physH) * physStride, 0x5au);
++    std::vector<uint8_t> optFb(uint64_t(physH) * physStride, 0x5au);
++
++    // Reference scalar mapping: (lx, ly) -> (px = ly, py = physH - 1 - lx)
++    for (int32_t ly = ry; ly < ry + rh; ++ly) {
++        for (int32_t lx = rx; lx < rx + rw; ++lx) {
++            const uint32_t px = uint32_t(ly);
++            const uint32_t py = physH1 - uint32_t(lx);
++            const uint32_t val = logical[uint64_t(ly) * logW + uint32_t(lx)];
++            memcpy(refFb.data() + uint64_t(py) * physStride + uint64_t(px) * 4, &val, 4);
++        }
++    }
++
++    // Optimized tiled path identical to NativeGopDisplay::composeBand
++    alignas(64) uint32_t tile[16][16];
++    const int32_t rBottom = ry + rh;
++    const int32_t rRight = rx + rw;
++    for (int32_t y0 = ry; y0 < rBottom; ) {
++        int32_t y1 = (y0 + 16) & ~15;
++        if (y1 > rBottom) y1 = rBottom;
++        const int32_t h = y1 - y0;
++        const uint32_t *lineBase = logical.data() + uint64_t(y0) * logW;
++        for (int32_t xHi = rRight; xHi > rx; ) {
++            const int32_t xLo = (xHi - 16 > rx) ? (xHi - 16) : rx;
++            const int32_t w = xHi - xLo;
++            goprotate::transposeTileCw90(tile, lineBase, logW, xLo, w, h);
++            const uint32_t py0 = physH1 - static_cast<uint32_t>(xHi - 1);
++            const size_t copyBytes = static_cast<size_t>(h) * 4;
++            for (int32_t dr = 0; dr < w; ++dr)
++                memcpy(optFb.data() + uint64_t(py0 + dr) * physStride + uint64_t(y0) * 4, tile[dr], copyBytes);
++            xHi = xLo;
++        }
++        y0 = y1;
++    }
++
++    if (refFb != optFb) {
++        std::fprintf(stderr, "MISMATCH on %ux%u rect=(%d,%d %dx%d)\n", logW, logH, rx, ry, rw, rh);
++        std::exit(1);
++    }
++}
++
++}  // namespace
++
++int main()
++{
++    // Full TB322FC landscape frame (3040x1904)
++    verifyRect(3040, 1904, 0, 0, 3040, 1904);
++    // Multi-band sub-rects mimicking 6 workers & unaligned cursor dirty rects
++    verifyRect(3040, 1904, 0, 0, 3040, 320);
++    verifyRect(3040, 1904, 17, 33, 61, 79);
++    verifyRect(3040, 1904, 3023, 1887, 17, 17);
++    verifyRect(3040, 1904, 0, 0, 3040, 1);
++    verifyRect(3040, 1904, 0, 0, 1, 1904);
++    verifyRect(3040, 1904, 3039, 1903, 1, 1);
++    // Odd panel sizes & small corner cases
++    verifyRect(15, 17, 0, 0, 15, 17);
++    verifyRect(17, 15, 1, 1, 16, 14);
++    verifyRect(33, 31, 3, 5, 29, 25);
++    std::printf("rotate-tile: ok (10 full & edge-case bit-exact checks passed)\n");
++    return 0;
++}
 diff --git a/drivers/soc/gpu/erhai/StockFirmware.h b/drivers/soc/gpu/erhai/StockFirmware.h
 index d64d039..ff573e8 100644
 --- a/drivers/soc/gpu/erhai/StockFirmware.h
@@ -3500,7 +4471,7 @@ index 60cc3e3..0896d43 100644
  url = "https://github.com/UniXNU/UniXNU.git"
  commit = "47657585ad2b357de7d544e7bd94057d0cef6c13"
 diff --git a/pins/vendor-firmware.lock.toml b/pins/vendor-firmware.lock.toml
-index 982f953..2bb97da 100644
+index 982f953..0a707db 100644
 --- a/pins/vendor-firmware.lock.toml
 +++ b/pins/vendor-firmware.lock.toml
 @@ -9,8 +9,8 @@ stock_license_note = "Original vendor firmware from the OnePlus OTA. No standalo
@@ -3575,6 +4546,18 @@ index 982f953..2bb97da 100644
  license = "LicenseRef-OnePlus-C34-Stock"
  
  [[file]]
+@@ -118,3 +118,11 @@ member = "FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW"
+ size = 4984
+ sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
+ license = "LicenseRef-OnePlus-C34-Stock"
++
++[[file]]
++path = "Sm8750Video-elden/vpu35_4v.mbn"
++image = "vendor_a.img"
++member = "/firmware/vpu35_4v.mbn"
++size = 2392776
++sha256 = "a4ffc2ce4d35e0a7d3af8a5047a240ea2e00631dc933decc92037df14ecd1d3e"
++license = "LicenseRef-Lenovo-TB322FC-Stock"
 diff --git a/tools/boot-build-kc.py b/tools/boot-build-kc.py
 index 43a93e1..ecae73f 100644
 --- a/tools/boot-build-kc.py
@@ -3635,7 +4618,7 @@ index cce3f9f..176f3cc 100644
  
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index cf57005..0106b56 100644
+index cf57005..137db3f 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
 @@ -197,7 +197,7 @@ def compile_graphics(root):
@@ -3647,7 +4630,7 @@ index cf57005..0106b56 100644
      compile_driver('ErhaiBacklight', [panel / 'Backlight.cpp'], [INCLUDE],
                     descriptor=panel / 'ErhaiBacklight.json')
      display = DRIVERS / 'soc/display'
-@@ -314,7 +314,8 @@ def bluetooth_driver():
+@@ -314,14 +314,15 @@ def bluetooth_driver():
      includes = [work, bt, DRIVERS / 'soc/power/Sm8750Power', INCLUDE]
      sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
                 DRIVERS / 'common/fat/FatVolume.c']
@@ -3657,6 +4640,14 @@ index cf57005..0106b56 100644
                     descriptor=bt / 'Sm8750Bluetooth.json')
  
  
+ def video_driver():
+     video = DRIVERS / 'soc/video'
+     stage_common_headers()
+-    run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
++    run(sys.executable, video / 'video-pin.py', PROJECT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml",
+         PROJECT / 'pins/vendor-firmware.lock.toml', INCLUDE / 'ErhaiVideoBoard.h')
+     sources = [video / name for name in ('Sm8750Video.cpp',
+                'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp',
 diff --git a/tools/erhai-memory.py b/tools/erhai-memory.py
 index 1d69a58..12c939c 100644
 --- a/tools/erhai-memory.py
@@ -3736,3 +4727,875 @@ index 703262d..da6181d 100644
  // sm8750-rotated's rotation lock: the preference Locked of its domain, which it reads again on this notification
  // (drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m reloadPrefs).
  #define ROTATION_DOMAIN CFSTR("org.erhai.sm8750-rotated")
+diff --git adrivers/board/erhai/touch/TouchDisplaySync.h bdrivers/board/erhai/touch/TouchDisplaySync.h
+new file mode 100644
+index 0000000..8a9c960
+--- /dev/null
++++ bdrivers/board/erhai/touch/TouchDisplaySync.h
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// NativeGopDisplay IOMFBUUID reader and ErhaiTouchScreenHID / IOHIDEventService displayUUID sync helper.
++#ifndef ERHAI_TOUCH_DISPLAY_SYNC_H
++#define ERHAI_TOUCH_DISPLAY_SYNC_H
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOService.h>
++#include <libkern/c++/OSString.h>
++#include <string.h>
++#include "TouchScreenHid.h"
++
++namespace erhaitouch {
++
++inline bool readDisplayUuid(IOService *display, char *out, size_t size) {
++    if (!display || !out || !size) return false;
++    OSObject *obj = display->copyProperty("IOMFBUUID");
++    const OSString *u = OSDynamicCast(OSString, obj);
++    const bool ok = u && screenUuidValid(u->getCStringNoCopy());
++    if (ok) snprintf(out, size, "%s", u->getCStringNoCopy());
++    OSSafeReleaseNULL(obj);
++    return ok;
++}
++
++// Updates displayUUID on an already-published ErhaiTouchScreenHID and (if attached) its child IOHIDEventService.
++// Returns 1 if the child event service holds an OSString displayUUID after the update, 0 if setting it failed,
++// or -1 if no event service is attached yet.
++inline int updateScreenDisplayUuid(IOService *screen, IOService *eventService, const char *uuid) {
++    if (!screen || !uuid || !screenUuidValid(uuid)) return -1;
++    screen->setProperty("displayUUID", uuid);
++    if (!eventService) return -1;
++    eventService->setProperty("displayUUID", uuid);
++    OSObject *check = eventService->copyProperty("displayUUID");
++    const bool ok = OSDynamicCast(OSString, check) != nullptr;
++    OSSafeReleaseNULL(check);
++    return ok ? 1 : 0;
++}
++
++// Lock-serialized displayUUID latch between Follow's notification callback and the touch worker.
++struct DisplayUuidLatch {
++    char uuid[40]{};
++    volatile uint32_t pending = 0;
++
++    // Called from Follow::PublishedCallback; records a valid IOMFBUUID and reports whether the worker should run.
++    template <class ScreenPtr>
++    bool record(IOService *display, IOLock *lock, ScreenPtr const *screenSlot) {
++        char next[40]{};
++        if (!readDisplayUuid(display, next, sizeof(next))) return false;
++        IOLockLock(lock);
++        const bool changed = strcmp(uuid, next) != 0;
++        if (changed) snprintf(uuid, sizeof(uuid), "%s", next);
++        const bool needWork = changed || !screenSlot || *screenSlot == nullptr;
++        IOLockUnlock(lock);
++        if (needWork) __atomic_store_n(&pending, 1u, __ATOMIC_RELEASE);
++        return needWork;
++    }
++
++    bool hasPending() const { return __atomic_load_n(&pending, __ATOMIC_ACQUIRE) != 0; }
++
++    // Called on the worker/start thread to consume a pending UUID publication or update.
++    bool takePending(IOLock *lock, char *out, size_t size) {
++        if (!__atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL)) return false;
++        IOLockLock(lock);
++        snprintf(out, size, "%s", uuid);
++        IOLockUnlock(lock);
++        return out[0] != '\0';
++    }
++
++    void copyUuid(IOLock *lock, char *out, size_t size) const {
++        if (!out || !size) return;
++        out[0] = '\0';
++        if (!lock) return;
++        IOLockLock(lock);
++        snprintf(out, size, "%s", uuid);
++        IOLockUnlock(lock);
++    }
++};
++
++}  // namespace erhaitouch
++
++#endif
+diff --git adrivers/board/erhai/touch/tests/display-sync.cpp bdrivers/board/erhai/touch/tests/display-sync.cpp
+new file mode 100644
+index 0000000..21df56f
+--- /dev/null
++++ bdrivers/board/erhai/touch/tests/display-sync.cpp
+@@ -0,0 +1,155 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for TouchDisplaySync.h + sm8750display::Follow:
++// verifies late NativeGopDisplay publication, invalid UUID rejection, and synchronized
++// displayUUID updates on both ErhaiTouchScreenHID and its child IOHIDEventService.
++#include <Sm8750DisplayFollow.h>
++#include "TouchDisplaySync.h"
++#include <assert.h>
++#include <cstdio>
++#include <string>
++
++namespace {
++
++std::string
++readPropString(IOService *svc, const char *key)
++{
++    OSObject *o = svc ? svc->copyProperty(key) : nullptr;
++    const OSString *s = OSDynamicCast(OSString, o);
++    std::string out = s ? s->getCStringNoCopy() : "";
++    OSSafeReleaseNULL(o);
++    return out;
++}
++
++struct TouchHarness {
++    IOLock *lock = nullptr;
++    IOService *screen = nullptr;
++    IOService *eventService = nullptr;
++    erhaitouch::DisplayUuidLatch latch{};
++    sm8750display::Follow follow{};
++    int kicks = 0;
++    int screenUpdates = 0;
++    int uuidOnService = -1;
++
++    static void onPower(void *, int) {}
++
++    static void onDisplayPublished(void *ctx, IOService *display)
++    {
++        auto *self = static_cast<TouchHarness *>(ctx);
++        if (self->latch.record(display, self->lock, &self->screen)) {
++            ++self->kicks;
++        }
++    }
++
++    void sync()
++    {
++        char uuid[40]{};
++        if (!latch.takePending(lock, uuid, sizeof(uuid))) return;
++        if (!screen) {
++            screen = new IOService("ErhaiTouchScreenHID");
++            screen->setProperty("displayUUID", uuid);
++            eventService = new IOService("IOHIDEventDriver");
++            eventService->setProperty("displayUUID", uuid);
++            uuidOnService = 1;
++            return;
++        }
++        const int st = erhaitouch::updateScreenDisplayUuid(screen, eventService, uuid);
++        if (st >= 0) uuidOnService = st;
++        ++screenUpdates;
++    }
++
++    void teardown()
++    {
++        follow.stop();
++        OSSafeReleaseNULL(eventService);
++        OSSafeReleaseNULL(screen);
++        if (lock) {
++            IOLockFree(lock);
++            lock = nullptr;
++        }
++    }
++};
++
++void
++testLatePublishAndInvalidUuidRejection()
++{
++    host_iokit::reset();
++    TouchHarness th;
++    th.lock = IOLockAlloc();
++    assert(th.follow.start(&TouchHarness::onPower, &th, &TouchHarness::onDisplayPublished));
++
++    // Before NativeGopDisplay publishes, no screen is published (no 60 s fallback without displayUUID).
++    th.sync();
++    assert(!th.screen && th.kicks == 0 && !th.latch.hasPending());
++
++    // An unmarked NativeGopDisplay with an invalid IOMFBUUID is rejected.
++    auto *bad = new IOService("NativeGopDisplay");
++    bad->setProperty("IOMFBUUID", "<main>");
++    host_iokit::publishService(bad);
++    th.sync();
++    assert(!th.screen && th.kicks == 0);
++
++    // Marked panel arrives late with valid IOMFBUUID -> wakes worker and publishes screen + eventService.
++    auto *panel = new IOService("NativeGopDisplay");
++    panel->setProp(sm8750display::kMessagesKey, new OSBoolean(true));
++    panel->setProperty("IOMFBUUID", "4E474F50-4449-5350-0000-000000008750");
++    host_iokit::publishService(panel);
++    assert(th.kicks == 1 && th.latch.hasPending());
++    th.sync();
++    assert(th.screen != nullptr && th.eventService != nullptr);
++    assert(readPropString(th.screen, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
++    assert(readPropString(th.eventService, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
++    assert(th.uuidOnService == 1 && !th.latch.hasPending());
++
++    th.teardown();
++    bad->release();
++    panel->release();
++    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++}
++
++void
++testPanelReplacementUpdatesScreenAndEventService()
++{
++    host_iokit::reset();
++    TouchHarness th;
++    th.lock = IOLockAlloc();
++    assert(th.follow.start(&TouchHarness::onPower, &th, &TouchHarness::onDisplayPublished));
++
++    // Unmarked instance publishes first with uuid1 -> screen & IOHIDEventService bind to uuid1.
++    auto *unmarked = new IOService("NativeGopDisplay");
++    unmarked->setProperty("IOMFBUUID", "00000000-0000-0000-0000-000000000001");
++    host_iokit::publishService(unmarked);
++    th.sync();
++    assert(readPropString(th.screen, "displayUUID") == "00000000-0000-0000-0000-000000000001");
++    assert(readPropString(th.eventService, "displayUUID") == "00000000-0000-0000-0000-000000000001");
++
++    // Marked panel replaces unmarked with panel UUID -> BOTH ErhaiTouchScreenHID and child IOHIDEventService update.
++    auto *panel = new IOService("NativeGopDisplay");
++    panel->setProp(sm8750display::kMessagesKey, new OSBoolean(true));
++    panel->setProperty("IOMFBUUID", "4E474F50-4449-5350-0000-000000008750");
++    host_iokit::publishService(panel);
++    assert(th.kicks == 2 && th.latch.hasPending());
++    th.sync();
++    assert(th.screenUpdates == 1);
++    assert(readPropString(th.screen, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
++    assert(readPropString(th.eventService, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
++    assert(th.uuidOnService == 1);
++
++    // Repeating same UUID does not trigger redundant work.
++    assert(!th.latch.record(panel, th.lock, &th.screen));
++
++    th.teardown();
++    unmarked->release();
++    panel->release();
++    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++}
++
++}  // namespace
++
++int
++main()
++{
++    testLatePublishAndInvalidUuidRejection();
++    testPanelReplacementUpdatesScreenAndEventService();
++    std::printf("PASS touch display-sync host\n");
++    return 0;
++}
+diff --git adrivers/common/include/tests/display_follow_fixture.h bdrivers/common/include/tests/display_follow_fixture.h
+new file mode 100644
+index 0000000..260f8f5
+--- /dev/null
++++ bdrivers/common/include/tests/display_follow_fixture.h
+@@ -0,0 +1,364 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Minimal host fixture for Sm8750DisplayFollow.h unit tests (IOKit publish/interest + locks).
++#ifndef DISPLAY_FOLLOW_HOST_FIXTURE_H
++#define DISPLAY_FOLLOW_HOST_FIXTURE_H
++
++#include <assert.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <map>
++#include <string>
++#include <vector>
++
++using IOReturn = int;
++using UInt32 = uint32_t;
++using vm_size_t = size_t;
++
++// XNU IOKit/IOReturn.h (iokit_common_err(0x2c7)) and IOKit/IOMessage.h (iokit_common_msg(0x130)).
++constexpr IOReturn kIOReturnSuccess = 0;
++constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7u);
++constexpr UInt32 kIOMessageServicePropertyChange = 0xe0000130u;
++
++class OSSymbol {};
++inline OSSymbol gIOPublishNotificationObj;
++inline OSSymbol gIOFirstPublishNotificationObj;
++inline OSSymbol gIOGeneralInterestObj;
++inline const OSSymbol *gIOPublishNotification = &gIOPublishNotificationObj;
++inline const OSSymbol *gIOFirstPublishNotification = &gIOFirstPublishNotificationObj;
++inline const OSSymbol *gIOGeneralInterest = &gIOGeneralInterestObj;
++
++struct IOLock {
++	int held = 0;
++	bool freed = false;
++};
++
++namespace host_iokit {
++inline int liveLocks = 0;
++inline int liveObjects = 0;
++inline int liveNotifiers = 0;
++inline bool failMatching = false;
++inline bool failInterest = false;
++inline void (*onInterestRemove)() = nullptr;
++inline void (*onPowerCopy)() = nullptr;
++}
++
++inline IOLock *
++IOLockAlloc()
++{
++	++host_iokit::liveLocks;
++	return new IOLock{};
++}
++
++inline void
++IOLockFree(IOLock *lock)
++{
++	assert(lock != nullptr && !lock->freed && lock->held == 0);
++	lock->freed = true;
++	--host_iokit::liveLocks;
++	delete lock;
++}
++
++inline void
++IOLockLock(IOLock *lock)
++{
++	assert(lock != nullptr && !lock->freed && lock->held == 0);
++	lock->held = 1;
++}
++
++inline void
++IOLockUnlock(IOLock *lock)
++{
++	assert(lock != nullptr && !lock->freed && lock->held == 1);
++	lock->held = 0;
++}
++
++class OSObject {
++public:
++	OSObject() { ++host_iokit::liveObjects; }
++	virtual ~OSObject() { --host_iokit::liveObjects; }
++	void retain() { ++refs_; }
++	void release()
++	{
++		assert(refs_ > 0);
++		if (--refs_ == 0) {
++			delete this;
++		}
++	}
++	int retainCount() const { return refs_; }
++
++private:
++	int refs_ = 1;
++};
++
++#define OSDynamicCast(type, inst) dynamic_cast<type *>(inst)
++#define OSSafeReleaseNULL(inst) \
++	do { \
++		if ((inst) != nullptr) { \
++			(inst)->release(); \
++			(inst) = nullptr; \
++		} \
++	} while (0)
++
++class OSBoolean : public OSObject {
++public:
++	explicit OSBoolean(bool v) : value_(v) {}
++	bool isTrue() const { return value_; }
++
++private:
++	bool value_;
++};
++
++class OSNumber : public OSObject {
++public:
++	explicit OSNumber(uint32_t v) : value_(v) {}
++	uint32_t unsigned32BitValue() const { return value_; }
++
++private:
++	uint32_t value_;
++};
++
++class OSString : public OSObject {
++public:
++	explicit OSString(const char *s) : value_(s ? s : "") {}
++	const char *getCStringNoCopy() const { return value_.c_str(); }
++
++private:
++	std::string value_;
++};
++
++class OSDictionary : public OSObject {
++public:
++	explicit OSDictionary(std::string cls) : cls_(std::move(cls)) {}
++	const std::string &matchedClass() const { return cls_; }
++
++private:
++	std::string cls_;
++};
++
++class IOService;
++class IONotifier;
++
++using MatchingFn = bool (*)(void *target, void *refCon, IOService *newService, IONotifier *notifier);
++using InterestFn = IOReturn (*)(void *target, void *refCon, UInt32 messageType, IOService *provider,
++                                void *messageArgument, vm_size_t argSize);
++
++class IONotifier {
++public:
++	IONotifier() { ++host_iokit::liveNotifiers; }
++	virtual ~IONotifier() { --host_iokit::liveNotifiers; }
++	virtual void remove() = 0;
++};
++
++namespace host_iokit {
++
++struct MatchReg : public IONotifier {
++	std::string cls;
++	MatchingFn fn = nullptr;
++	void *target = nullptr;
++	void *ref = nullptr;
++	bool active = true;
++	void remove() override;
++};
++
++struct InterestReg : public IONotifier {
++	IOService *service = nullptr;
++	InterestFn fn = nullptr;
++	void *target = nullptr;
++	void *ref = nullptr;
++	bool active = true;
++	void remove() override;
++};
++
++inline std::vector<IOService *> publishedServices;
++inline std::vector<MatchReg *> matchRegs;
++
++inline void
++reset()
++{
++	publishedServices.clear();
++	matchRegs.clear();
++	failMatching = false;
++	failInterest = false;
++	onInterestRemove = nullptr;
++	onPowerCopy = nullptr;
++}
++
++} // namespace host_iokit
++
++class IOService : public OSObject {
++public:
++	explicit IOService(std::string cls) : cls_(std::move(cls)) {}
++	~IOService() override
++	{
++		for (auto &kv : props_) {
++			kv.second->release();
++		}
++	}
++
++	const std::string &className() const { return cls_; }
++
++	void setProp(const char *key, OSObject *obj)
++	{
++		auto it = props_.find(key);
++		if (it != props_.end()) {
++			it->second->release();
++			props_.erase(it);
++		}
++		if (obj != nullptr) {
++			props_[key] = obj;
++		}
++	}
++
++	bool setProperty(const char *key, const char *value)
++	{
++		setProp(key, new OSString(value));
++		return true;
++	}
++
++	bool setProperty(const char *key, OSObject *obj)
++	{
++		if (obj != nullptr) {
++			obj->retain();
++		}
++		setProp(key, obj);
++		return true;
++	}
++
++	OSObject *getProperty(const char *key) const
++	{
++		auto it = props_.find(key);
++		return it == props_.end() ? nullptr : it->second;
++	}
++
++	OSObject *copyProperty(const char *key) const
++	{
++		if (key != nullptr && strcmp(key, "sm8750-display-power") == 0 && host_iokit::onPowerCopy != nullptr) {
++			void (*hook)() = host_iokit::onPowerCopy;
++			host_iokit::onPowerCopy = nullptr;
++			hook();
++		}
++		auto it = props_.find(key);
++		if (it == props_.end()) {
++			return nullptr;
++		}
++		it->second->retain();
++		return it->second;
++	}
++
++	IONotifier *registerInterest(const OSSymbol *type, InterestFn fn, void *target, void *ref)
++	{
++		assert(type == gIOGeneralInterest);
++		if (host_iokit::failInterest) {
++			return nullptr;
++		}
++		auto *reg = new host_iokit::InterestReg{};
++		reg->service = this;
++		reg->fn = fn;
++		reg->target = target;
++		reg->ref = ref;
++		interests_.push_back(reg);
++		return reg;
++	}
++
++	void removeInterest(host_iokit::InterestReg *reg)
++	{
++		for (auto it = interests_.begin(); it != interests_.end(); ++it) {
++			if (*it == reg) {
++				interests_.erase(it);
++				break;
++			}
++		}
++	}
++
++	IOReturn message(UInt32 type, const char *key)
++	{
++		IOReturn last = kIOReturnSuccess;
++		auto copy = interests_;
++		for (auto *reg : copy) {
++			if (reg->active) {
++				last = reg->fn(reg->target, reg->ref, type, this, const_cast<char *>(key), 0);
++			}
++		}
++		return last;
++	}
++
++	void messagePropertyChange(const char *key) { (void)message(kIOMessageServicePropertyChange, key); }
++
++	size_t interestCount() const { return interests_.size(); }
++
++	static OSDictionary *serviceMatching(const char *name) { return new OSDictionary(name); }
++
++	static IONotifier *addMatchingNotification(const OSSymbol *type, OSDictionary *matching,
++	                                           MatchingFn fn, void *target, void *ref)
++	{
++		assert(type == gIOPublishNotification || type == gIOFirstPublishNotification);
++		if (host_iokit::failMatching) {
++			return nullptr;
++		}
++		auto *reg = new host_iokit::MatchReg{};
++		reg->cls = matching->matchedClass();
++		reg->fn = fn;
++		reg->target = target;
++		reg->ref = ref;
++		host_iokit::matchRegs.push_back(reg);
++		for (IOService *svc : host_iokit::publishedServices) {
++			if (svc->className() == reg->cls && reg->active) {
++				reg->fn(reg->target, reg->ref, svc, reg);
++			}
++		}
++		return reg;
++	}
++
++private:
++	std::string cls_;
++	std::map<std::string, OSObject *> props_;
++	std::vector<host_iokit::InterestReg *> interests_;
++};
++
++namespace host_iokit {
++
++inline void
++MatchReg::remove()
++{
++	active = false;
++	for (auto it = matchRegs.begin(); it != matchRegs.end(); ++it) {
++		if (*it == this) {
++			matchRegs.erase(it);
++			break;
++		}
++	}
++	delete this;
++}
++
++inline void
++InterestReg::remove()
++{
++	active = false;
++	if (service != nullptr) {
++		service->removeInterest(this);
++	}
++	void (*hook)() = onInterestRemove;
++	onInterestRemove = nullptr;
++	if (hook != nullptr) {
++		hook();
++	}
++	delete this;
++}
++
++inline void
++publishService(IOService *svc)
++{
++	publishedServices.push_back(svc);
++	auto copy = matchRegs;
++	for (auto *reg : copy) {
++		if (reg->active && svc->className() == reg->cls) {
++			reg->fn(reg->target, reg->ref, svc, reg);
++		}
++	}
++}
++
++} // namespace host_iokit
++
++#endif
+diff --git adrivers/common/include/tests/display_follow_host.cpp bdrivers/common/include/tests/display_follow_host.cpp
+new file mode 100644
+index 0000000..267fd04
+--- /dev/null
++++ bdrivers/common/include/tests/display_follow_host.cpp
+@@ -0,0 +1,248 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for sm8750display::Follow: publish notification callback, panel preference,
++// power-state delivery, interest reporting, and stop()/cleanup without leaks.
++#include "Sm8750DisplayFollow.h"
++#include <cstdio>
++
++namespace {
++
++struct Harness {
++	sm8750display::Follow *follow = nullptr;
++	int powerCalls = 0;
++	int lastState = sm8750display::kUnknown;
++	int publishCalls = 0;
++	int stateAtPublish = sm8750display::kUnknown;
++	IOService *lastDisplay = nullptr;
++	std::string lastUuid;
++
++	static void onPower(void *ctx, int state)
++	{
++		auto *h = static_cast<Harness *>(ctx);
++		++h->powerCalls;
++		h->lastState = state;
++	}
++
++	static void onPublish(void *ctx, IOService *display)
++	{
++		auto *h = static_cast<Harness *>(ctx);
++		++h->publishCalls;
++		h->lastDisplay = display;
++		h->stateAtPublish = h->follow ? h->follow->state() : sm8750display::kUnknown;
++		OSObject *o = display ? display->copyProperty("IOMFBUUID") : nullptr;
++		if (OSString *s = OSDynamicCast(OSString, o)) {
++			h->lastUuid = s->getCStringNoCopy();
++		} else {
++			h->lastUuid.clear();
++		}
++		OSSafeReleaseNULL(o);
++	}
++};
++
++IOService *
++makeDisplay(bool marked, const char *uuid, int initialPower)
++{
++	auto *d = new IOService("NativeGopDisplay");
++	if (marked) {
++		d->setProp(sm8750display::kMessagesKey, new OSBoolean(true));
++	}
++	if (uuid != nullptr) {
++		d->setProp("IOMFBUUID", new OSString(uuid));
++	}
++	if (initialPower >= 0) {
++		d->setProp(sm8750display::kPowerKey, new OSBoolean(initialPower != 0));
++	}
++	return d;
++}
++
++void
++testAlreadyPublishedBeforePower()
++{
++	host_iokit::reset();
++	IOService *panel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", -1);
++	host_iokit::publishService(panel);
++
++	Harness h;
++	sm8750display::Follow follow;
++	h.follow = &follow;
++	assert(follow.start(&Harness::onPower, &h, &Harness::onPublish));
++	assert(follow.found());
++	assert(follow.interested());
++	assert(follow.evented());
++	assert(follow.state() == sm8750display::kUnknown);
++	// Publish callback fires synchronously even before sm8750-display-power is set.
++	assert(h.publishCalls == 1);
++	assert(h.lastDisplay == panel);
++	assert(h.lastUuid == "4E474F50-4449-5350-0000-000000008750");
++	assert(h.stateAtPublish == sm8750display::kUnknown);
++	assert(h.powerCalls == 0);
++
++	// Unrelated property changes and non-property-change messages do not alter state.
++	panel->messagePropertyChange("other-key");
++	assert(h.powerCalls == 0 && follow.changes() == 0);
++	assert(panel->message(0xe0000001u, sm8750display::kPowerKey) == kIOReturnUnsupported);
++	assert(h.powerCalls == 0 && follow.changes() == 0);
++
++	panel->setProp(sm8750display::kPowerKey, new OSBoolean(true));
++	panel->messagePropertyChange(sm8750display::kPowerKey);
++	assert(follow.state() == sm8750display::kOn && !follow.dark());
++	assert(h.powerCalls == 1 && h.lastState == sm8750display::kOn && follow.changes() == 1);
++
++	panel->setProp(sm8750display::kPowerKey, new OSBoolean(false));
++	panel->messagePropertyChange(sm8750display::kPowerKey);
++	assert(follow.state() == sm8750display::kOff && follow.dark());
++	assert(h.powerCalls == 2 && h.lastState == sm8750display::kOff && follow.changes() == 2);
++
++	follow.stop();
++	follow.stop(); // idempotent
++	assert(panel->interestCount() == 0);
++	assert(panel->retainCount() == 1);
++	panel->release();
++	assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++}
++
++void
++testLatePublishAndPanelPreference()
++{
++	host_iokit::reset();
++	Harness h;
++	sm8750display::Follow follow;
++	h.follow = &follow;
++	assert(follow.start(&Harness::onPower, &h, &Harness::onPublish));
++	assert(!follow.found() && !follow.interested() && h.publishCalls == 0);
++
++	// Unmarked instance arrives first without UUID.
++	IOService *unmarked = makeDisplay(false, nullptr, -1);
++	host_iokit::publishService(unmarked);
++	assert(follow.found() && follow.interested() && !follow.evented());
++	assert(h.publishCalls == 1 && h.lastDisplay == unmarked && h.lastUuid.empty());
++	assert(unmarked->interestCount() == 1 && unmarked->retainCount() == 2);
++
++	// Marked panel instance replaces the unmarked one, releases its interest and ref, updates state BEFORE onPublish, and delivers IOMFBUUID.
++	IOService *panel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", 0);
++	host_iokit::publishService(panel);
++	assert(unmarked->interestCount() == 0 && unmarked->retainCount() == 1);
++	assert(panel->interestCount() == 1 && panel->retainCount() == 2);
++	assert(h.publishCalls == 2 && h.lastDisplay == panel);
++	assert(h.lastUuid == "4E474F50-4449-5350-0000-000000008750");
++	assert(h.stateAtPublish == sm8750display::kOff);
++	assert(h.powerCalls == 1 && h.lastState == sm8750display::kOff);
++
++	// Subsequent NativeGopDisplay instances (marked or unmarked) do not replace the panel or re-fire publish.
++	IOService *extra = makeDisplay(true, "00000000-0000-0000-0000-000000000002", 1);
++	host_iokit::publishService(extra);
++	assert(extra->interestCount() == 0 && extra->retainCount() == 1);
++	assert(h.publishCalls == 2 && h.lastDisplay == panel && follow.state() == sm8750display::kOff);
++
++	follow.stop();
++	assert(panel->interestCount() == 0 && panel->retainCount() == 1);
++	unmarked->release();
++	panel->release();
++	extra->release();
++	assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++}
++
++void
++testSupersededAdoptAndStopRace()
++{
++	// 1. Concurrent adopt(panel) overtakes adopt(unmarked) before unmarked finishes readState():
++	//    unmarked must see gen_ advanced and must not overwrite panel's state or publish callback.
++	{
++		host_iokit::reset();
++		Harness h;
++		sm8750display::Follow follow;
++		h.follow = &follow;
++		assert(follow.start(&Harness::onPower, &h, &Harness::onPublish));
++
++		IOService *unmarked = makeDisplay(false, "00000000-0000-0000-0000-000000000001", 1);
++		static IOService *panel = nullptr;
++		panel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", 0);
++		host_iokit::onPowerCopy = []() { host_iokit::publishService(panel); };
++		host_iokit::publishService(unmarked);
++
++		assert(h.publishCalls == 1 && h.lastDisplay == panel);
++		assert(h.lastUuid == "4E474F50-4449-5350-0000-000000008750");
++		assert(h.stateAtPublish == sm8750display::kOff);
++		assert(follow.state() == sm8750display::kOff && follow.dark());
++		assert(unmarked->interestCount() == 0 && unmarked->retainCount() == 1);
++		assert(panel->interestCount() == 1 && panel->retainCount() == 2);
++
++		follow.stop();
++		unmarked->release();
++		panel->release();
++		panel = nullptr;
++		assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++	}
++
++	// 2. stop() races during oldInterest->remove() on replacement: no callbacks fire after stop().
++	{
++		host_iokit::reset();
++		Harness h;
++		sm8750display::Follow follow;
++		h.follow = &follow;
++		assert(follow.start(&Harness::onPower, &h, &Harness::onPublish));
++
++		IOService *firstUnmarked = makeDisplay(false, "00000000-0000-0000-0000-000000000001", 1);
++		host_iokit::publishService(firstUnmarked);
++		assert(h.publishCalls == 1 && follow.state() == sm8750display::kOn);
++
++		IOService *secondPanel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", 0);
++		static sm8750display::Follow *racingFollow = nullptr;
++		racingFollow = &follow;
++		host_iokit::onInterestRemove = []() { racingFollow->stop(); };
++		host_iokit::publishService(secondPanel);
++
++		assert(h.publishCalls == 1);
++		assert(!follow.found() && follow.state() == sm8750display::kUnknown);
++		firstUnmarked->release();
++		secondPanel->release();
++		assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++	}
++}
++
++void
++testTwoArgCompatibilityAndFailureCleanup()
++{
++	host_iokit::reset();
++	Harness h;
++	sm8750display::Follow follow;
++	h.follow = &follow;
++
++	// If addMatchingNotification fails, start() cleans up its lock and can be retried cleanly.
++	host_iokit::failMatching = true;
++	assert(!follow.start(&Harness::onPower, &h));
++	assert(host_iokit::liveLocks == 0);
++	host_iokit::failMatching = false;
++
++	// Two-argument callers (DpuSlices, Sm8750Gpu) keep working unchanged even when registerInterest fails.
++	host_iokit::failInterest = true;
++	IOService *panel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", 0);
++	host_iokit::publishService(panel);
++	assert(follow.start(&Harness::onPower, &h));
++	assert(follow.found() && !follow.interested() && follow.dark());
++	assert(h.powerCalls == 1 && h.lastState == sm8750display::kOff);
++
++	follow.stop();
++
++	// Three-argument caller also receives onPublish when registerInterest fails, with interested() == false.
++	Harness h2;
++	h2.follow = &follow;
++	assert(follow.start(&Harness::onPower, &h2, &Harness::onPublish));
++	assert(follow.found() && !follow.interested() && h2.publishCalls == 1 && h2.stateAtPublish == sm8750display::kOff);
++
++	follow.stop();
++	panel->release();
++	assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++}
++
++} // namespace
++
++int
++main()
++{
++	testAlreadyPublishedBeforePower();
++	testLatePublishAndPanelPreference();
++	testSupersededAdoptAndStopRace();
++	testTwoArgCompatibilityAndFailureCleanup();
++	std::printf("PASS display_follow_host\n");
++	return 0;
++}

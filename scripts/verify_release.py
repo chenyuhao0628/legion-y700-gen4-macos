@@ -183,6 +183,34 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                 except ValueError:
                     errors.append(f"Unparseable sm8750-usb-cold-steps={step_toks[0]}")
 
+        # Hard invariant (Stage 4 N3): never mix native-gop-display-flip=1 (DPU zero-copy) with
+        # native-gop-display-rotate=90 unless hardware inline DPU rotation is verified.
+        if "native-gop-display-flip=1" in tokens and "native-gop-display-rotate=90" in tokens:
+            errors.append(
+                "FORBIDDEN: native-gop-display-flip=1 combined with native-gop-display-rotate=90 "
+                "(DPU scanout lacks verified 90-deg inline rotation; would display garbled unrotated frames)"
+            )
+
+        # Hard invariant (Stage 4 N5): elden has no WCD9390-USBSS; block erhai-port-events != 0.
+        pe_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("erhai-port-events=")]
+        if pe_toks and pe_toks[0] != "0":
+            errors.append(
+                f"FORBIDDEN: erhai-port-events={pe_toks[0]} (elden has no WCD9390-USBSS; keep erhai-port-events=0)"
+            )
+
+        # Hard invariant (Stage 4 N4): block sm8750-video >= 3 (firmware load) unless Lenovo vpu35 pin exists.
+        vid_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-video=")]
+        if vid_toks:
+            try:
+                vid_lvl = int(vid_toks[0], 0)
+                if vid_lvl >= 3 and "vpu35_mbn_sha256" not in cfg.get("firmware", {}):
+                    errors.append(
+                        f"FORBIDDEN: sm8750-video={vid_lvl} loads VPU firmware without a pinned Lenovo "
+                        f"firmware.vpu35_mbn_sha256 in elden_config.toml (risk of OnePlus vpu35_4v.mbn leak!)"
+                    )
+            except ValueError:
+                errors.append(f"Unparseable sm8750-video={vid_toks[0]}")
+
     # 5. Firmware digest checks
     fw = cfg["firmware"]
     if prof.get("require_lenovo_zap", False):
@@ -219,6 +247,30 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
         banned_amss_hex = fw.get("oplus_amss_sha256_banned", "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e")
         if bytes.fromhex(banned_amss_hex) in data:
             errors.append(f"BANNED OnePlus Wi-Fi amss20.bin SHA-256 still present in {path.name}!")
+
+    # Stage 4 N4 binary pin check: require Lenovo vpu35 digest & path and forbid OnePlus vpu35_4v.mbn
+    vid_lvl_loaded = False
+    boot_args_str = info.get("boot_args") or ""
+    for t in boot_args_str.split():
+        if t.startswith("sm8750-video="):
+            try:
+                if int(t.split("=", 1)[1], 0) >= 3:
+                    vid_lvl_loaded = True
+            except ValueError:
+                pass
+    if prof.get("require_lenovo_video", False) or vid_lvl_loaded:
+        vpu_hex = fw.get("vpu35_mbn_sha256")
+        if not vpu_hex:
+            errors.append("Lenovo VPU firmware pin (firmware.vpu35_mbn_sha256) missing in elden_config.toml")
+        else:
+            if bytes.fromhex(vpu_hex) not in data:
+                errors.append(f"Lenovo vpu35_4v.mbn SHA-256 ({vpu_hex[:12]}...) NOT found in {path.name} (did you rebuild Sm8750Video with ERHAI_BOARD=elden?)")
+        vpu_name = fw.get("vpu35_mbn_name", "Sm8750Video-elden/vpu35_4v.mbn").encode("ascii")
+        if vpu_name not in data:
+            errors.append(f"Lenovo VPU firmware path '{vpu_name.decode()}' NOT found in {path.name}")
+        banned_vpu_hex = fw.get("oplus_vpu35_sha256_banned", "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65")
+        if bytes.fromhex(banned_vpu_hex) in data:
+            errors.append(f"BANNED OnePlus vpu35_4v.mbn SHA-256 ({banned_vpu_hex[:12]}...) still present in {path.name}!")
 
     summary = {k: v for k, v in info.items() if k != "raw"}
     summary["caution_drivers"] = caution
@@ -600,6 +652,53 @@ def check_wifi_link_cookie_patch(text: str) -> list[str]:
             errors.append(f"WIFI LINK COOKIE REDLINE: {msg}; decode via decodeLinkCookie()")
     if "decodeLinkCookie(" not in active:
         errors.append("WIFI LINK COOKIE REDLINE: paged 0x400u link cookies active without unified decodeLinkCookie() helper")
+    return errors
+
+
+def check_compose_band_strict_zero_alloc(text: str) -> list[str]:
+    """Stage 4 N2 guard: catch ANY per-frame IOMalloc() inside NativeGopDisplay::composeBand()
+    (including 24 KB scratchBytes and 12 KB overlayScratch, not just 194 KB lineAlloc)."""
+    errors = check_compose_band_zero_alloc(text)
+    active = "\n".join(
+        l[1:] if l.startswith("+") and not l.startswith("+++") else l
+        for l in text.splitlines()
+        if not (l.startswith("-") and not l.startswith("---"))
+    )
+    m = re.search(r"void\s+NativeGopDisplay::composeBand\s*\([^)]*\)\s*\{([\s\S]*?)^\}", active, re.M)
+    body = m.group(1) if m else active
+    strict_patterns = (
+        (r"IOMalloc\s*\(\s*scratchBytes\s*\)", "per-frame IOMalloc(scratchBytes) (24 KB) in composeBand(); pre-allocate per-worker buffer"),
+        (r"overlayScratch\s*=\s*static_cast<[^>]+>\s*\(\s*IOMalloc\s*\(", "per-frame IOMalloc(overlayScratch) (12 KB) in composeBand(); pre-allocate per-worker buffer"),
+    )
+    for pat, msg in strict_patterns:
+        if re.search(pat, body):
+            errors.append(f"DISPLAY STRICT ALLOC REDLINE: {msg}")
+    return errors
+
+
+def check_aw99706_apply_clear_on_read(text: str) -> list[str]:
+    """Stage 4 N1 guard: verify applyAw99706() performs a single clear-on-read re-read on
+    0x12/0x13/0x10 before failing with -5, while STILL aborting with -5 (0 writes) on persistent faults."""
+    errors: list[str] = []
+    active = "\n".join(
+        l[1:] if l.startswith("+") and not l.startswith("+++") else l
+        for l in text.splitlines()
+        if not (l.startswith("-") and not l.startswith("---"))
+    )
+    m = re.search(r"applyAw99706\s*\([^)]*\)\s*\{([\s\S]*?)^\}", active, re.M)
+    if not m:
+        return ["AW99706 APPLY CHECK: applyAw99706() body not found"]
+    body = m.group(1)
+    read_0x12_count = len(re.findall(r"io\.read\s*\(\s*0x12u\b", body))
+    if read_0x12_count < 2:
+        errors.append("AW99706 WAKE REDLINE: applyAw99706() must re-read 0x12/0x13/0x10 once to clear benign wake latches")
+    if "s.lastError = -5" not in body:
+        errors.append("AW99706 SAFETY REDLINE: applyAw99706() must STILL abort with lastError = -5 on persistent non-zero faults")
+    # Ensure persistent fault check appears BEFORE any io.write(...)
+    idx_err5 = body.find("s.lastError = -5")
+    idx_write = body.find("io.write(")
+    if idx_err5 != -1 and idx_write != -1 and idx_err5 > idx_write:
+        errors.append("AW99706 SAFETY REDLINE: fault abort (-5) must execute BEFORE any io.write()")
     return errors
 
 

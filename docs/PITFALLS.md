@@ -120,7 +120,7 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
 
 ## 20. Incremental Compilation, Wi-Fi & Serial Tooling Traps
 - **Driver-specific macros**: Generic `elden-compile-driver.sh` does not automatically supply custom flags from `tools/build-support/drivers.py` (e.g., `-DELDEN_BT_WCN7861` for `Sm8750Bluetooth`, `-DNATIVE_GOP_IOMFB_ABI=2` + `userland/gop-shot` include for `NativeGopDisplay`). Always verify against `drivers.py`.
-- **Wi-Fi SSID/PSK**: `Sm8750Wifi` SSID matching is case-sensitive (`<redacted>` ≠ `gdjt`); after updating `/private/var/db/sm8750-wifi/profile`, restart `sm8750-wifi-supplicant` so it reloads the PSK.
+- **Wi-Fi SSID/PSK**: `Sm8750Wifi` SSID matching is case-sensitive (`MyWiFi` ≠ `mywifi`); after updating `/private/var/db/sm8750-wifi/profile`, restart `sm8750-wifi-supplicant` so it reloads the PSK.
 - **USB `DBG3` & tablet rootfs**: Keep serial commands `< 220` chars (enforced by unit test); note `DBG3` helper sends `\x03` before each command (which kills foreground jobs like `sm8750-wifi-join`); never invoke `python3` on the tablet (no Xcode CLT).
 - **macOS `qdl` SIGSEGV**: Occasional `qdl` segfault during USB re-enumeration occurs before any write; simply re-run `flash_esp.sh`.
 
@@ -132,6 +132,15 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
   - Why USB `ERHAIDBG1` never printed the panic: `Sm8750Dwc3` stops polling USB the instant XNU enters `panic()`, making a kernel panic look like a silent hard reset unless `erhai-panic-record` is enabled in ramoops (`0xc2200000`, disjoint from `pstore-console=0xc2000000`).
 - **Root Cause**: When porting WCN7861's paged idle-link cookie encoding `(((i / 32) + 0x400) << 9) | (i & 31)` to `WifiDp.h`, `isOwnedLinkAddr()` decoded `(page - 0x400) * 32 + (cookie & 31)`, but 4 other sites still multiplied raw `cookieOf(...)` / `curHi >> 12` (`>= 0x80000`) by `kDpLinkDescBytes` (128): `isOwnedLinkDesc()`, `countOwnedLinkChain()`, the `reoExc` loop, and the `errDst` chain walk.
 - **Fix & Guard**: Introduce a single `decodeLinkCookie(cookie, dp.linkDescs, indexOut)` helper (validating `page >= 0x400u`, `(cookie & 0x1ffu) < 32u`, and `index < linkDescs`) and use it at all 5 decode/index sites while returning original raw `curLo/curHi` to hardware `SW2WBM0`. Guarded statically by `check_wifi_link_cookie_patch()` in `scripts/verify_release.py`, `scripts/tablet_selfcheck.py` (`--offline` + live `RESET` black-box check), and `tests/test_verify_release.py`.
+
+## 22. `drivers.py:video_driver()` Hardcoded `boards/erhai` & `sm8750-dpu-ahb-vote=1` Boot Loop
+- **Symptom**: Enabling `sm8750-video=6` with unpatched `drivers.py` embeds OnePlus `vpu35_4v.mbn` (`4fbe0a97...`), which fails Lenovo TZ/PAS authentication. Separately, mixing `sm8750-dpu-ahb-vote=1` with `sm8750-video=6` while `Sm8750Dpu` still uses OnePlus `ErhaiDpuBoard.h` caused a verbose boot hang before USB enumeration.
+- **Fix & Guard**: Patch `video_driver()` to respect `ERHAI_BOARD`, deploy stock Lenovo `vpu35_4v.mbn` (`a4ffc2ce...`) to writable `/Library/Firmware/Sm8750Video-elden/vpu35_4v.mbn` (zero touch to `sda19`), enforce the N4 binary gate in `verify_release.py` (requiring Lenovo `vpu35` hash and banning OnePlus `4fbe0a97...`), and strictly isolate one new hardware subsystem per flash.
+
+## 23. `NativeGopDisplay` 43 ms/Frame Uncached WC `fScanout` Readback & `ErhaiTouch` 2.8 s Wake Reload Freeze
+- **Symptom 1 (Display capped at ~19 FPS)**: Even with 6 copy threads and zero-alloc 64-bit tiled transpose, `NativeGopDisplay` logged `copies mean = 52 ms`. Root cause: `sample = full && (!refresh || thumb)` executed `476 × 760 = 361,760` strided `volatile uint32_t` reads from uncached Write-Combining `fScanout` on a single core **every single frame** (~43 ms wasted), while `fCopyMode = 0` read GPU IOSurfaces uncached (~40 ms CPU-sum).
+- **Symptom 2 (Touch dead for 2.8 s after screen wake)**: `ErhaiTouchWake.h` unconditionally set `forceReload = true` on `Asleep → Wake`, re-downloading 254 KB SPI firmware (`500 ms + 2,269 ms`) even though TDDI SRAM never lost power under `sm8750-dpu-panel=0`.
+- **Fix & Guard (`d13439ec`)**: Gate `sample` on `full && (!fFirstLitLogged || thumb)` + enable `native-gop-display-copy=2` (cuts mean copy from **52.2 ms → 3.85–4.31 ms**, **84 FPS peak**, 0 drops); add `TouchWakeMachine::reloadOnWake = (sm8750-dpu-panel == 1)` so alive SRAM skips reload via `checkFirmwareAlive()` in **~1–2 ms** while still falling back automatically if SRAM resets. Covered by host `wake.cpp` tests and workspace regression guards.
 
 ---
 

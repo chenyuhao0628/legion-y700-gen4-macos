@@ -24,10 +24,12 @@ Upstream & Community Attribution
 --------------------------------
 This work stands on the shoulders of the SM8750 open-source & UniXNU community:
 
-1. yzddmr6/onepluspad-2pro-macos (pinned baseline: v0.14.0, commit 190aa67ffd30)
+1. yzddmr6/onepluspad-2pro-macos (pinned baseline: v0.14.0, commit 190aa67ffd30;
+   selected touch/display sync cherry-picks from v0.14.1, commit 619a2d3)
    License: BSD-2-Clause-Patent (plus component licenses listed in upstream NOTICE)
    Role: Core SM8750 bare-metal macOS 27.3 kernel collection linker, drivers
-   (Sm8750Gpu, ErhaiTouch, Sm8750Dwc3, Sm8750Wifi, etc.), and build pipeline.
+   (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750Wifi, etc.),
+   Sm8750DisplayFollow.h / TouchDisplaySync.h, and build pipeline.
    The patch in patches/onepluspad-2pro-macos-v0.14.0-elden.patch applies cleanly
    on top of v0.14.0 and preserves all upstream SPDX headers and attribution.
 
