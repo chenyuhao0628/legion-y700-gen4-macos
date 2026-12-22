@@ -193,6 +193,59 @@ class TestEldenSafetyGates(unittest.TestCase):
             self.assertIn("org.erhai.driver.ErhaiPower", info["drivers"])
             self.assertIn("org.erhai.driver.ErhaiButtons", info["drivers"])
 
+    def test_pa_safe_and_pa_land_safe_profiles_pass_gate(self) -> None:
+        for pname in ("gpu_touch_wifi_usb_pa_safe", "gpu_touch_wifi_usb_pa_land_safe"):
+            blob = build_synthetic_boot_bin(self.cfg, pname)
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "BOOT.BIN"
+                p.write_bytes(blob)
+                errs, _, info = vr.check_boot_bin(p, self.cfg, pname)
+                self.assertEqual(errs, [], f"Unexpected errors for {pname}: {errs}")
+                self.assertIn("org.erhai.driver.Sm8750Bluetooth", info["drivers"])
+                self.assertIn("org.erhai.driver.Backlight", info["drivers"])
+
+    def test_blocks_unpaired_native_display_or_touch_fixed_rotate(self) -> None:
+        """Pitfall #15: native-gop-display-rotate=90 and erhai-touch-fixed-rotate=90 must be paired in lockstep."""
+        base_args = (
+            ["-v"]
+            + list(self.cfg["modules"]["required_boot_args"])
+            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_pa_safe"]["extra_boot_args"])
+            + ["erhai-boot-guard=300"]
+        )
+        for lone_arg in ("native-gop-display-rotate=90", "erhai-touch-fixed-rotate=90"):
+            blob = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_pa_safe",
+                boot_args_override=" ".join(base_args + [lone_arg]),
+            )
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "BOOT.BIN"
+                p.write_bytes(blob)
+                errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_pa_safe")
+                self.assertTrue(
+                    any("paired in lockstep" in e for e in errs),
+                    f"Expected lockstep error for unpaired {lone_arg}, got: {errs}",
+                )
+
+    def test_blocks_unsupported_rotate_boot_arg_values(self) -> None:
+        base_args = (
+            ["-v"]
+            + list(self.cfg["modules"]["required_boot_args"])
+            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_pa_safe"]["extra_boot_args"])
+            + ["erhai-boot-guard=300", "native-gop-display-rotate=180", "erhai-touch-fixed-rotate=180"]
+        )
+        blob = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_pa_safe",
+            boot_args_override=" ".join(base_args),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_pa_safe")
+            self.assertTrue(any("unsupported native-gop-display-rotate=180" in e for e in errs))
+            self.assertTrue(any("unsupported erhai-touch-fixed-rotate=180" in e for e in errs))
+
     def test_adt_split_boot_args_merging(self) -> None:
         # Simulate boot-build-kc.py splitting boot-args > 896 B into CommandLine + ADT /chosen/erhai-boot-args
         prof = self.cfg["profiles"]["gpu_touch_wifi_usb_p3_safe"]
@@ -296,6 +349,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         src = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
         tree = ast.parse(src)
         found_chunks = False
+        seen_keys: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 for t in node.targets:
@@ -303,7 +357,9 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                         found_chunks = True
                         for elt in node.value.elts:
                             if isinstance(elt, ast.Tuple) and len(elt.elts) == 2:
-                                cmd_node = elt.elts[1]
+                                key_node, cmd_node = elt.elts
+                                if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
+                                    seen_keys.add(key_node.value)
                                 if isinstance(cmd_node, ast.Constant) and isinstance(cmd_node.value, str):
                                     self.assertLess(
                                         len(cmd_node.value),
@@ -311,6 +367,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                                         f"DBG3 chunk too long ({len(cmd_node.value)} chars): {cmd_node.value}",
                                     )
         self.assertTrue(found_chunks, "Expected chunked DBG3 commands in tablet_selfcheck.py")
+        for req_key in ("THERM", "BT", "BL", "LOCK", "TOUCH_BB", "RESET"):
+            self.assertIn(req_key, seen_keys, f"tablet_selfcheck.py missing live check chunk {req_key}")
 
     def test_sqe_aqe_pins_match_stock_firmware_header(self) -> None:
         """Catch: elden_config.toml sqe/aqe runtime pins must stay aligned with StockFirmware.h."""
@@ -398,6 +456,94 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         restore_src = (REPO_ROOT / "scripts/restore_android_boot.sh").read_text()
         self.assertIn("--restore-gpt", restore_src, "restore_android_boot.sh must support --restore-gpt")
         self.assertIn("EFI PART", restore_src, "restore_android_boot.sh must validate EFI PART signature")
+
+    def test_thermal_guard_blocks_erhai_118c_and_accepts_elden_85c(self) -> None:
+        """Pitfall #13: 8.8-inch elden inheriting 13.2-inch erhai cpuPassive=118C triggers silent HW over-temp reset."""
+        erhai_bad = (
+            "constexpr Trip tsensHot{120000, 5000}, cpuPassive{118000, 8000}, gpuPassive{105000, 5000};\n"
+            "constexpr Trip xoPassive0{88000, 8000}, xoPassive1{90000, 10000}, xoHot{100000, 0};\n"
+        )
+        errs_bad = vr.check_thermal_board_source(erhai_bad)
+        self.assertTrue(any("cpuPassive=118000" in e for e in errs_bad), f"Must reject 118C cpuPassive: {errs_bad}")
+        self.assertTrue(any("xoPassive0=88000" in e for e in errs_bad), f"Must reject 88C xoPassive0: {errs_bad}")
+
+        elden_good_diff = (
+            "-constexpr Trip tsensHot{120000, 5000}, cpuPassive{118000, 8000}, gpuPassive{105000, 5000};\n"
+            "-constexpr Trip xoPassive0{88000, 8000}, xoPassive1{90000, 10000}, xoHot{100000, 0};\n"
+            "+constexpr Trip tsensHot{120000, 5000}, cpuPassive{85000, 5000}, gpuPassive{85000, 5000};\n"
+            "+constexpr Trip xoPassive0{52000, 4000}, xoPassive1{56000, 4000}, xoHot{100000, 0};\n"
+        )
+        self.assertEqual(vr.check_thermal_board_source(elden_good_diff), [])
+
+    def test_compose_band_zero_alloc_guard_blocks_per_frame_194kb_iomalloc(self) -> None:
+        """Pitfall #14: Per-frame IOMalloc(lineBytes * 16 / lineAlloc) triggers kernel_map lock & TLB shootdowns."""
+        bad_diff = (
+            "+    const uint64_t lineAlloc = fRotate90 ? (lineBytes * 16) : lineBytes;\n"
+            "+    uint32_t *line = static_cast<uint32_t *>(IOMalloc(lineAlloc));\n"
+        )
+        errs_bad = vr.check_compose_band_zero_alloc(bad_diff)
+        self.assertTrue(any("DISPLAY ALLOC REDLINE" in e for e in errs_bad), f"Must catch per-frame IOMalloc(lineAlloc): {errs_bad}")
+
+        good_diff = (
+            "-    const uint64_t lineAlloc = fRotate90 ? (lineBytes * 16) : lineBytes;\n"
+            "-    uint32_t *line = static_cast<uint32_t *>(IOMalloc(lineAlloc));\n"
+            "+    uint32_t *line = fWorkerRotateScratch[workerIndex];\n"
+        )
+        self.assertEqual(vr.check_compose_band_zero_alloc(good_diff), [])
+
+    def test_bt_vsc_and_ibs_guard_enforces_all_6_vscs_and_capture_peri(self) -> None:
+        """Pitfall #18: WCN7861 needs all 6 _BCM_ByteStreamEventParser VSCs and live capturePeri=true."""
+        good_patch = (
+            "diff --git a/drivers/soc/bluetooth/ErhaiBtHciShim.h b/drivers/soc/bluetooth/ErhaiBtHciShim.h\n"
+            "+    case 0xfce2u:\n+    case 0xfc4du:\n+    case 0xfd1bu:\n"
+            "+    case 0xfd21u:\n+    case 0xfe07u:\n+    case 0xfe64u:\n"
+            "\ndiff --git a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp\n"
+            "+    gB.port.capturePeri = true;\n"
+        )
+        self.assertEqual(vr.check_bt_vsc_and_ibs_patch(good_patch), [])
+
+        missing_vsc_patch = good_patch.replace("0xfce2u", "0x0000u")
+        self.assertTrue(any("0xfce2" in e for e in vr.check_bt_vsc_and_ibs_patch(missing_vsc_patch)))
+
+        missing_ibs_patch = good_patch.replace("capturePeri = true", "capturePeri = false")
+        self.assertTrue(any("capturePeri = true" in e for e in vr.check_bt_vsc_and_ibs_patch(missing_ibs_patch)))
+
+    def test_aw99706_backlight_guard_enforces_whitelist_clamp_and_inspect(self) -> None:
+        """Pitfall #17: AW99706 must enforce writable register whitelist, awake min clamp, and clear-on-read inspect."""
+        good_patch = (
+            "diff --git a/drivers/board/erhai/backlight/Backlight.cpp b/drivers/board/erhai/backlight/Backlight.cpp\n"
+            "+        if (!erhaibacklight::aw99706WritableReg(reg)) return false;\n"
+            "+    else if (value == 0) code = kPanel[kMinLevel].code;\n"
+            "\ndiff --git a/drivers/board/erhai/backlight/BacklightLogic.h b/drivers/board/erhai/backlight/BacklightLogic.h\n"
+            "+inline bool inspectAw99706(Io &io, Aw99706State &s)\n"
+        )
+        self.assertEqual(vr.check_aw99706_patch(good_patch), [])
+
+        bad_patch = good_patch.replace("kPanel[kMinLevel].code", "0")
+        self.assertTrue(any("minimum clamp" in e for e in vr.check_aw99706_patch(bad_patch)))
+
+    def test_wifi_link_cookie_guard_blocks_raw_cookie_pointer_math(self) -> None:
+        """Pitfall #22: WCN7861 paged link cookies (>= 0x80000) must go through decodeLinkCookie(), never raw dp.linkVa + cookie*128."""
+        bad_wifi = (
+            "+  const uint32_t page = cookie >> 9;\n"
+            "+  if (page < 0x400u) return false;\n"
+            "   return dp.linkVa + uint64_t(cookieOf(p)) * kDpLinkDescBytes + kDpLinkNextAt;\n"
+            "   const uint32_t index = curHi >> 12;\n"
+        )
+        errs = vr.check_wifi_link_cookie_patch(bad_wifi)
+        self.assertTrue(any("countOwnedLinkChain" in e for e in errs), f"Must block raw cookieOf() linkVa math: {errs}")
+        self.assertTrue(any("curHi >> 12" in e for e in errs), f"Must block raw curHi >> 12 linkVa math: {errs}")
+
+        good_wifi = (
+            "+inline bool decodeLinkCookie(uint32_t cookie, uint32_t linkDescs, uint32_t &indexOut)\n"
+            "+  if (page < 0x400u) return false;\n"
+            "-  return dp.linkVa + uint64_t(cookieOf(p)) * kDpLinkDescBytes + kDpLinkNextAt;\n"
+            "+  if (!decodeLinkCookie(cookieOf(p), dp.linkDescs, index)) return nullptr;\n"
+            "+  return dp.linkVa + uint64_t(index) * kDpLinkDescBytes + kDpLinkNextAt;\n"
+            "-  const uint32_t index = curHi >> 12;\n"
+            "+  if (!decodeLinkCookie(curHi >> 12, dp.linkDescs, index)) break;\n"
+        )
+        self.assertEqual(vr.check_wifi_link_cookie_patch(good_wifi), [])
 
 
 if __name__ == "__main__":

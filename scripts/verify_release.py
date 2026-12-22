@@ -138,6 +138,21 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
         if "org.erhai.driver.ErhaiTouch" in req_mods and "native-gop-display-builtin=0" in tokens:
             errors.append("FORBIDDEN: native-gop-display-builtin=0 breaks ErhaiTouch direct-touch routing; must be 1")
 
+        # Hard invariant: native-gop-display-rotate and erhai-touch-fixed-rotate must stay in lockstep (0 or 90)
+        disp_rot_vals = [t.split("=", 1)[1] for t in tokens if t.startswith("native-gop-display-rotate=")]
+        touch_rot_vals = [t.split("=", 1)[1] for t in tokens if t.startswith("erhai-touch-fixed-rotate=")]
+        disp_rot = disp_rot_vals[0] if disp_rot_vals else "0"
+        touch_rot = touch_rot_vals[0] if touch_rot_vals else "0"
+        if disp_rot not in ("0", "90"):
+            errors.append(f"FORBIDDEN: unsupported native-gop-display-rotate={disp_rot} (only 0 or 90 supported)")
+        if touch_rot not in ("0", "90"):
+            errors.append(f"FORBIDDEN: unsupported erhai-touch-fixed-rotate={touch_rot} (only 0 or 90 supported)")
+        if "org.erhai.driver.ErhaiTouch" in req_mods and disp_rot != touch_rot:
+            errors.append(
+                f"FORBIDDEN: native-gop-display-rotate={disp_rot} and erhai-touch-fixed-rotate={touch_rot} "
+                f"must be paired in lockstep when ErhaiTouch is enabled (unpaired 90-deg causes display/touch mismatch)"
+            )
+
         # Hard invariant: erhai-boot-guard must be present and >= 180s (warn if < 300s)
         guard_vals = [int(t.split("=", 1)[1], 0) for t in tokens if t.startswith("erhai-boot-guard=") and t.split("=", 1)[1].isdigit()]
         if not guard_vals:
@@ -470,6 +485,122 @@ def diff_boot_bins(cur_info: dict, base_path: Path) -> dict:
         "added_boot_args": sorted(cur_args - base_args),
         "removed_boot_args": sorted(base_args - cur_args),
     }
+
+
+def _extract_patch_section(patch_text: str, rel_path: str) -> str | None:
+    marker = f"diff --git a/{rel_path} b/{rel_path}\n"
+    idx = patch_text.find(marker)
+    if idx < 0:
+        return None
+    nxt = patch_text.find("\ndiff --git ", idx + len(marker))
+    return patch_text[idx:] if nxt < 0 else patch_text[idx:nxt]
+
+
+def check_thermal_board_source(text: str) -> list[str]:
+    """Validate 8.8-inch elden passive thermal trips (block 13.2-inch erhai 118C/88C defaults)."""
+    errors: list[str] = []
+    # Strip removed diff lines so unified diffs check only active/added thresholds.
+    active = "\n".join(
+        l[1:] if l.startswith("+") and not l.startswith("+++") else l
+        for l in text.splitlines()
+        if not (l.startswith("-") and not l.startswith("---"))
+    )
+    limits = [
+        ("cpuPassive", 95000, "8.8-inch elden trips HW thermal reset ~110-115C; keep cpuPassive <= 95C (rec 85C)"),
+        ("gpuPassive", 95000, "keep gpuPassive <= 95C (rec 85C)"),
+        ("xoPassive0", 65000, "keep xoPassive0 <= 65C (rec 52C)"),
+        ("xoPassive1", 70000, "keep xoPassive1 <= 70C (rec 56C)"),
+    ]
+    found_any = False
+    for name, max_mc, hint in limits:
+        m = re.search(rf"\b{name}\s*\{{\s*(\d+)\s*,\s*(\d+)\s*\}}", active)
+        if m:
+            found_any = True
+            val = int(m.group(1))
+            if val > max_mc:
+                errors.append(f"THERMAL REDLINE: {name}={val} mC exceeds {max_mc} mC ({hint})")
+    if not found_any:
+        errors.append("THERMAL CHECK: could not locate cpuPassive/gpuPassive/xoPassive trips")
+    return errors
+
+
+def check_compose_band_zero_alloc(text: str) -> list[str]:
+    """Catch per-frame >32 KB IOMalloc(lineBytes * 16 / lineAlloc) inside NativeGopDisplay::composeBand()."""
+    errors: list[str] = []
+    active = "\n".join(
+        l[1:] if l.startswith("+") and not l.startswith("+++") else l
+        for l in text.splitlines()
+        if not (l.startswith("-") and not l.startswith("---"))
+    )
+    bad_patterns = (
+        (r"IOMalloc\s*\(\s*lineAlloc\s*\)", "per-frame IOMalloc(lineAlloc) (~194 KB) causes kernel_map contention & TLB shootdowns"),
+        (r"IOMalloc\s*\([^)]*lineBytes\s*\*\s*16", "per-frame IOMalloc(lineBytes * 16) (~194 KB) causes kernel_map contention & TLB shootdowns"),
+    )
+    for pat, msg in bad_patterns:
+        if re.search(pat, active):
+            errors.append(f"DISPLAY ALLOC REDLINE: {msg}; pre-allocate per-worker buffer at init")
+    return errors
+
+
+def check_bt_vsc_and_ibs_patch(patch_text: str) -> list[str]:
+    """Verify WCN7861 Bluetooth patch keeps all 6 _BCM_ByteStreamEventParser VSCs and live capturePeri=true."""
+    errors: list[str] = []
+    shim = _extract_patch_section(patch_text, "drivers/soc/bluetooth/ErhaiBtHciShim.h")
+    bt_cpp = _extract_patch_section(patch_text, "drivers/soc/bluetooth/Sm8750Bluetooth.cpp")
+    if shim is not None:
+        required_vscs = ("0xfce2", "0xfc4d", "0xfd1b", "0xfd21", "0xfe07", "0xfe64")
+        missing = [op for op in required_vscs if op not in shim.lower()]
+        if missing:
+            errors.append(f"BT VSC REDLINE: ErhaiBtHciShim.h missing _BCM_ByteStreamEventParser VSC(s): {missing}")
+    if bt_cpp is not None:
+        if "capturePeri = true" not in bt_cpp:
+            errors.append("BT IBS REDLINE: Sm8750Bluetooth.cpp missing live H4 'capturePeri = true' for WCN7861 IBS 0xfd->0xfc")
+    return errors
+
+
+def check_aw99706_patch(patch_text: str) -> list[str]:
+    """Verify AW99706 backlight patch enforces register whitelist, zero-slider clamp, and clear-on-read inspect."""
+    errors: list[str] = []
+    bl_cpp = _extract_patch_section(patch_text, "drivers/board/erhai/backlight/Backlight.cpp")
+    bl_hdr = _extract_patch_section(patch_text, "drivers/board/erhai/backlight/BacklightLogic.h")
+    if bl_cpp is not None:
+        if "aw99706WritableReg(" not in bl_cpp:
+            errors.append("BACKLIGHT REDLINE: Backlight.cpp missing aw99706WritableReg() register whitelist guard")
+        if "kPanel[kMinLevel].code" not in bl_cpp:
+            errors.append("BACKLIGHT REDLINE: Backlight.cpp missing awake minimum clamp (kPanel[kMinLevel].code)")
+    if bl_hdr is not None:
+        if "inspectAw99706(" not in bl_hdr:
+            errors.append("BACKLIGHT REDLINE: BacklightLogic.h missing inspectAw99706() clear-on-read safety inspect")
+    return errors
+
+
+def check_wifi_link_cookie_patch(text: str) -> list[str]:
+    """Catch WCN7861 paged link-descriptor cookie OOB deref in WifiDp.h (Pitfall #22).
+
+    When idle link descriptors use paged cookies `(((i/32)+0x400)<<9)|(i&31)`,
+    raw `cookieOf(...)` is >= 0x80000; multiplying by kDpLinkDescBytes (128) jumps
+    +64 MiB past dp.linkVa and triggers an immediate Kernel data abort.
+    """
+    errors: list[str] = []
+    active = "\n".join(
+        l[1:] if l.startswith("+") and not l.startswith("+++") else l
+        for l in text.splitlines()
+        if not (l.startswith("-") and not l.startswith("---"))
+    )
+    uses_paged = "0x400u" in active or "decodeLinkCookie(" in active
+    if not uses_paged:
+        return errors
+    bad_patterns = (
+        (r"dp\.linkVa\s*\+\s*uint64_t\s*\(\s*cookieOf\s*\(", "raw cookieOf() used to index dp.linkVa (+64 MiB OOB panic in countOwnedLinkChain)"),
+        (r"const\s+uint32_t\s+index\s*=\s*cookieOf\s*\(\s*e\s*\)\s*;", "raw cookieOf(e) used as link index (breaks isOwnedLinkDesc/reoExc)"),
+        (r"const\s+uint32_t\s+index\s*=\s*curHi\s*>>\s*12\s*;", "raw curHi >> 12 used as link index (+64 MiB OOB panic in errDst chain walk)"),
+    )
+    for pat, msg in bad_patterns:
+        if re.search(pat, active):
+            errors.append(f"WIFI LINK COOKIE REDLINE: {msg}; decode via decodeLinkCookie()")
+    if "decodeLinkCookie(" not in active:
+        errors.append("WIFI LINK COOKIE REDLINE: paged 0x400u link cookies active without unified decodeLinkCookie() helper")
+    return errors
 
 
 def main() -> int:

@@ -88,6 +88,44 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
             rep.ok("ErhaiPower read-only guard", "ELDEN_POWER_READONLY present in patch")
         else:
             rep.fail("ErhaiPower read-only guard", "ELDEN_POWER_READONLY missing from patch")
+        import importlib.util
+        _spec = importlib.util.spec_from_file_location("verify_release", VERIFY_SCRIPT)
+        assert _spec and _spec.loader
+        _vr = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_vr)
+        ng_sec = _vr._extract_patch_section(ptxt, "drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
+        if ng_sec:
+            alloc_errs = _vr.check_compose_band_zero_alloc(ng_sec)
+            if alloc_errs:
+                rep.fail("NativeGopDisplay composeBand alloc", alloc_errs[0])
+            else:
+                rep.ok("NativeGopDisplay composeBand alloc", "no per-frame 194 KB IOMalloc in patch")
+        th_sec = _vr._extract_patch_section(ptxt, "drivers/soc/thermal/ErhaiThermalBoard.h")
+        if th_sec:
+            th_errs = _vr.check_thermal_board_source(th_sec)
+            if th_errs:
+                rep.fail("Sm8750Thermal 8.8\" thresholds", "; ".join(th_errs))
+            else:
+                rep.ok("Sm8750Thermal 8.8\" thresholds", "passive trips adapted for 8.8\" elden")
+        else:
+            rep.warn("Sm8750Thermal 8.8\" thresholds", "ErhaiThermalBoard.h not yet adapted in patch (P0: lower cpuPassive from 118C to 85C!)")
+        bt_errs = _vr.check_bt_vsc_and_ibs_patch(ptxt)
+        if bt_errs:
+            rep.fail("WCN7861 Bluetooth guards", "; ".join(bt_errs))
+        elif "drivers/soc/bluetooth/ErhaiBtHciShim.h" in ptxt:
+            rep.ok("WCN7861 Bluetooth guards", "6 _BCM_ByteStreamEventParser VSCs + live capturePeri=true present")
+        bl_errs = _vr.check_aw99706_patch(ptxt)
+        if bl_errs:
+            rep.fail("AW99706 Backlight guards", "; ".join(bl_errs))
+        elif "drivers/board/erhai/backlight/Backlight.cpp" in ptxt:
+            rep.ok("AW99706 Backlight guards", "register whitelist + min-code clamp + clear-on-read inspect present")
+        wf_sec = _vr._extract_patch_section(ptxt, "drivers/soc/wifi/Sm8750Wifi/WifiDp.h")
+        if wf_sec:
+            wf_errs = _vr.check_wifi_link_cookie_patch(wf_sec)
+            if wf_errs:
+                rep.fail("WCN7861 WifiDp link-cookie decode", "; ".join(wf_errs))
+            else:
+                rep.ok("WCN7861 WifiDp link-cookie decode", "decodeLinkCookie() guards all dp.linkVa derefs")
     else:
         rep.fail("source patch snapshot", f"missing or empty: {PATCH_PATH}")
 
@@ -199,6 +237,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
     # Split into short (<220 char) lines so USB CDC-ACM DBG3 never truncates the command buffer
     chunks = [
         ("UPTIME", "uptime"),
+        ("RESET", "sysctl -n machdep.sm8750_last_reset 2>/dev/null || true"),
         ("DISP_PWR", "ioreg -rc NativeGopDisplay -d 1 | grep -i sm8750-display-power | head -n 1"),
         ("PMSET", "pmset -g | grep -E 'displaysleep|^[[:space:]]+sleep'"),
         ("CAFF", "pgrep -x caffeinate >/dev/null && echo CAFF_UP || echo CAFF_DOWN"),
@@ -207,6 +246,9 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("TOUCH_BB", "ioreg -rc NativeGopDisplay -d 1 | grep IOMFBUUID | head -n 1; ioreg -rc ErhaiTouchHID -d 1 | grep -E 'DisplayIntegrated|DisplayUUID|NativeErrors'"),
         ("LOCK", "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>&1 || true"),
         ("BATT", "ioreg -rc ErhaiPower -d 1 | grep -E 'Ready|BatteryErrors' | head -n 4"),
+        ("THERM", "dmesg | grep 'Sm8750Thermal: thermal state' | tail -n 1; dmesg | grep 'Sm8750Thermal: XO ' | tail -n 1"),
+        ("BT", "ioreg -rc Sm8750Bluetooth -d 1 | grep -E 'bt-state|ibs|resyncs' | head -n 6"),
+        ("BL", "ioreg -rc ErhaiBacklight -d 1 | grep -E 'backlight-chip|aw99706-code|aw99706-error' | head -n 6"),
         ("EN0", "ifconfig en0 2>&1 | grep -E 'inet |status:'"),
         ("EN1", "ifconfig en1 2>&1 | grep -E 'status:|ether '"),
         ("PING", f"ping -c 2 -W 2000 {ping_target} 2>&1 | tail -n 2"),
@@ -220,6 +262,13 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
 
     def section(name: str) -> str:
         return sections.get(name, "")
+
+    rst = section("RESET").strip()
+    if rst:
+        if "kernel panic" in rst.lower():
+            rep.fail("Last reset black-box", f"PREVIOUS BOOT PANICKED: {rst[:140]}")
+        else:
+            rep.ok("Last reset black-box", rst[:120])
 
     disp = section("DISP_PWR")
     if "= Yes" in disp:
@@ -263,6 +312,35 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         rep.ok("Battery telemetry (P3)", "ErhaiPower ready, BatteryErrors=0")
     elif batt:
         rep.warn("Battery telemetry (P3)", batt.replace("\n", " | ")[:120])
+
+    therm = section("THERM")
+    m_cpu = re.search(r"CPU\s+(\d+)/(\d+)\s+deci-C", therm)
+    m_xo = re.search(r"XO\s+(\d+)\s+mC", therm)
+    if m_cpu:
+        c0, c1 = int(m_cpu.group(1)) / 10.0, int(m_cpu.group(2)) / 10.0
+        peak_c = max(c0, c1)
+        xo_str = f", XO {int(m_xo.group(1))/1000.0:.1f}°C" if m_xo else ""
+        if peak_c >= 95.0:
+            rep.fail("Thermal safety (Sm8750Thermal)", f"CRITICAL CPU {c0:.1f}/{c1:.1f}°C{xo_str} (risk of HW over-temp reset!)")
+        elif peak_c >= 80.0:
+            rep.warn("Thermal safety (Sm8750Thermal)", f"HIGH CPU {c0:.1f}/{c1:.1f}°C{xo_str}")
+        else:
+            rep.ok("Thermal safety (Sm8750Thermal)", f"CPU {c0:.1f}/{c1:.1f}°C{xo_str}")
+    elif therm:
+        rep.warn("Thermal safety (Sm8750Thermal)", therm.replace("\n", " | ")[:120])
+
+    bt = section("BT")
+    if "up step 412" in bt:
+        rep.ok("Bluetooth (WCN7861)", "up step 412 (live H4 active)")
+    elif bt:
+        rep.warn("Bluetooth (WCN7861)", bt.replace("\n", " | ")[:120])
+
+    bl = section("BL")
+    if '"elden-backlight-chip" = "aw99706"' in bl:
+        if '"elden-aw99706-error" = 0' in bl:
+            rep.ok("Backlight (AW99706)", "aw99706 active, err=0")
+        else:
+            rep.warn("Backlight (AW99706)", bl.replace("\n", " | ")[:120])
 
     en0 = section("EN0")
     m_ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", en0)

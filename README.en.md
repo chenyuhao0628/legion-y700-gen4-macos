@@ -31,7 +31,7 @@
 
 ## Highlights
 
-- **True Bare-Metal macOS 27.3 (`26C62`)** on an 8.8-inch Snapdragon 8 Elite (`SM8750P`, 16 GB + 512 GB) tablet with **Adreno 830 Metal GPU acceleration**, **native Novatek NT36536 multi-touch & landscape rotation (`3040×1904`)**, **Qualcomm WCN7851 Wi-Fi 6 (5 GHz WPA3-SAE)**, **ADSP read-only battery & PD power telemetry**, **physical buttons + 1.1 ms power-key display wake**, **USB-C debug serial / root shell / CDC-NCM Ethernet**, and **native `3040×1904` Retina framebuffer capture (`gop-shot`)**.
+- **True Bare-Metal macOS 27.3 (`26C62`)** on an 8.8-inch Snapdragon 8 Elite (`SM8750P`, 16 GB + 512 GB) tablet with **Adreno 830 Metal GPU acceleration**, **native `0°` landscape `3040×1904 @ 120 Hz` scanout & Novatek NT36536 multi-touch (zero-offset Apple `Assistive Control` keyboard with SIP intact)**, **Qualcomm WCN7851 Wi-Fi 6 (5 GHz WPA3-SAE + `awdl0`)**, **Qualcomm WCN7861 native Bluetooth 6.0 (verified headset pairing)**, **AW99706 12-bit hardware backlight dimming & true sleep-off**, **8.8" `85°C` thermal throttling**, **ADSP read-only battery & PD power telemetry**, **physical buttons + power-key sleep/1.1 ms wake**, **USB-C debug serial / root shell / CDC-NCM Ethernet**, and **native `3040×1904` Retina framebuffer capture (`gop-shot`)**.
 - **Locked-Bootloader ("Green Lock", `flash_locked=1`) Route 1 & Lossless Stock Recovery**: Strictly preserves AVB `rollback_index=0` / `flags=0` and **never writes** to protected LUN0 partitions `sda1..sda15`. Stock Android can be restored in seconds with byte-for-byte SHA-256 readback verification.
 - **Safety-First Engineering**: Hard pre-flash gate (`verify_release.py`), linker-level hazard guard (`ELDEN_SAFETY_GUARD_V1`), permanent ban on mismatched board hazard drivers (`ErhaiPump`, `ErhaiAudio`, etc.), `qdl -n` dry-run checks, and automated offline + live USB self-checks (`tablet_selfcheck.py`).
 
@@ -39,7 +39,7 @@
 
 ## Hardware Status Matrix
 
-> Verified `KNOWN_GOOD` milestone: `ceba02b2` (profile `gpu_touch_wifi_usb_p3_safe`, 15/15 offline + 13/13 live + 17/17 CI regression tests passing; full bring-up log in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
+> Verified `KNOWN_GOOD` milestone: `4bc91e8a` (profile `gpu_touch_wifi_usb_pa_land_safe`, 20/20 offline + 500s+ live soak + 29/29 CI regression tests passing; full bring-up log in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
 
 | Subsystem | Status | Verified Details |
 | --- | :---: | --- |
@@ -48,14 +48,15 @@
 | **UFS & APFS Root (`sda17..sda19`)** | ✅ Working | Carved cleanly at the tail of `userdata`; protected `sda1..sda15` completely untouched |
 | **Adreno 830 Metal GPU (`Sm8750Gpu`)** | ✅ Working | Lenovo-signed `gen80000_zap.mbn` (`Elden Attestation CA1`); full Retina Metal desktop |
 | **Multi-Touch (`ErhaiTouch` / NT36536)** | ✅ Working | SPI4 (`GPIO 48..51`), `IRQ=GPIO 162`, `RST=GPIO 98`; Lenovo `novatek_ts_csot_3k_fw.bin`; macOS `BackBoard` auto-rotates via `displayUUID` |
-| **Landscape Rotation & Native `gop-shot`** | ✅ Working | Keeps `native-gop-display-builtin=1`; `sm8750-rotated --set 90 --touch` rotates to `3040×1904`; `GopShot.h` adapted to `1904×3040` for lossless PNG capture |
+| **Native `0°` Landscape & `gop-shot`** | ✅ Working | Paired `native-gop-display-rotate=90` + `erhai-touch-fixed-rotate=90` with zero-alloc pre-allocated transpose buffers (`3040×1904 @ 120 Hz`), fixing macOS 27.3 `Assistive Control` touch offset under SIP; `GopShot.h` adapted to `1904×3040` |
 | **USB-C Serial / Root Shell / CDC-NCM** | ✅ Working | `sm8750-usb-cold-steps=0x15` (`kStepRails \| kStepPhy \| kStepRcg`, skipping PMIC `@fd00` repeater); long-edge port enumerates `ERHAIDBG1`/`ERHAIDBG3` + CDC-NCM in ~50s |
-| **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ Working | 6 Lenovo `modem_a` firmware files + **11 TB322FC protocol patches**; verified 5 GHz WPA3-SAE + DHCP + Internet ping (0% loss, 7.8 ms min, ~28 MB/s SCP, 0 crashes) |
+| **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ Working | 6 Lenovo `modem_a` firmware files + **11 TB322FC protocol patches** + **`WifiDp.h` `decodeLinkCookie()` 4-site paged cookie OOB fix**; 5 GHz WPA3-SAE + `awdl0` soak verified (0% loss, 0 faults) |
+| **8.8" Thermal (`Sm8750Thermal`)** | ✅ Working | Tuned passive trips for the 8.8" chassis (`cpuPassive=85°C/5°C`, `gpuPassive=85°C/5°C`, `xoPassive=52°C/56°C`), eliminating HW over-temp resets and holding steady `56–76°C` |
 | **Battery & PD Telemetry (`ErhaiAdsp` + `ErhaiPower`)** | ✅ Working | `adspslpi=0x03a80000` + **`-DELDEN_POWER_READONLY=1`** (zero charger `SET` writes, zero OPLUS vendor GETs); live `%`, `7600 mAh`, PD 15W, `BatteryErrors=0` |
-| **Physical Buttons & Power-Key Wake** | ✅ Working | Read-only SPMI polling (`Vol+`/`Vol-`/`Power` remapped for `elden`); `Policy.h` wakes display in **1.1 ms** on Power press |
+| **Physical Buttons & Power-Key Sleep/Wake** | ✅ Working | Read-only SPMI polling (`Vol+`/`Vol-`/`Power` remapped for `elden`); supports power-key display sleep (`pmset displaysleepnow`) and **1.1 ms** wake |
+| **Bluetooth 6.0 (`Sm8750Bluetooth` / WCN7861)** | ✅ Working | Brahma v2 8 Mbps UART14 + live H4 IBS `0xfd→0xfc` (`capturePeri=true`) + 6 `_BCM_ByteStreamEventParser` VSC shims; `State: On`, live BLE scan & headset pairing verified (`Redmi Buds 6`), 0 drops |
+| **Backlight (`AW99706`)** | ✅ Working | I2C10 (`0x00888000`, `0x76`, `HWEN=GPIO 88`) 12-bit hardware dimming + writable register whitelist + awake floor clamp (`code=35`) + true backlight-off on sleep |
 | **IMU Auto-Rotation (`Sm8750Sensors`)** | 🟡 Surveyed | `sm8750-sensors=1` confirmed `SNS 0x190` (`node 5 port 24`), 4 SMMU streams & `0x9d200000` arena ready; needs per-unit `erhai-sensors.pack` |
-| **Bluetooth (`Sm8750Bluetooth`)** | 🚧 Planned | Shared UART14/rails; needs `brhbtfw10.tlv` firmware filename/prefix loader adaptation |
-| **Backlight (`AW99706`)** | 🚧 Planned | I2C10 (`0x00888000`, `0x76`, `HWEN=GPIO 88`) driver adaptation pending (also enables full backlight off on sleep) |
 | **Speakers / Charge Pump / Pogo** | 🔴 Banned | `ErhaiPump`, `ErhaiAudio`, `ErhaiAudioOutput`, `ErhaiPenCharger`, `ErhaiKeyboard` permanently blocked to protect hardware |
 
 ---

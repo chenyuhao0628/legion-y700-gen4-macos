@@ -29,9 +29,10 @@ This document captures verified hardware facts for the **Lenovo Legion Y700 Gen 
 | **Touch Controller** | Novatek `erhai` FW | Novatek NT36536 on SPI4 (`GPIO 48..51`), `IRQ=162`, `RST=98`, `novatek_ts_csot_3k_fw.bin` | `ErhaiBoard.h`, `Nt36536.cpp` (`1904×3040` portrait mapping), `ErhaiTouch.json` |
 | **USB-C Topology** | Single USB-C + PMIC `@fd00` eUSB2 repeater | Dual USB-C muxed by `TLMM GPIO 29` (`low` = long-edge port0, `high` = short-edge port1) + external **NXP PTN3222** on `qupv3_se5_i2c` `@4f`; same rails (`ldod2`, `ldob15`, `ldob5`) | `sm8750-usb-cold-steps=0x15` (`kStepRails \| kStepPhy \| kStepRcg`), **forbid bit 1 (`kStepRepeater`)**; use long-edge port |
 | **Wi-Fi 6 (`WCN7851`)** | OPLUS `amss20.bin` | Lenovo `modem_a ::/image/peach/` 6 files (`qca_cld3_peach_v2.ko` ABI) | Replace all 6 firmware blobs + apply all 11 TB322FC protocol patches (Section 3) |
-| **Backlight** | `erhai` backlight IC | `AW99706` on I2C10 (`0x00888000`, `addr=0x76`, `HWEN=GPIO 88`) | Pending dedicated driver |
-| **Bluetooth** | `gngbtfw20.mbn` | Lenovo `bluetooth_a`: `brhbtfw10.tlv` / `brhbtnv10.b*` | Pending filename/prefix loader update |
-| **Audio / Charging** | `erhai` amps & charge pump | Different Lenovo ICs | Permanently banned: `ErhaiPump`, `ErhaiAudio`, `ErhaiAudioOutput`, `ErhaiPenCharger`, `ErhaiKeyboard` |
+| **Backlight** | `erhai` backlight IC | `AW99706` on I2C10 (`0x00888000`, `addr=0x76`, `HWEN=GPIO 88`) | ✅ Working (`erhai-backlight=2`): clear-on-read latch re-check, awake min clamped to `code=35` (`2.13 nits`), true dark sleep (`0x0d bit 7`), paired with `elden-powerkey-sleep` (`pmset displaysleepnow`) |
+| **Bluetooth** | `gngbtfw20.mbn` (`WCN7860`) | `WCN7861` Brahma v2 (`bluetooth_a` + `modem_a`: `brhperifw20`/`brhperinv20`/`tmel_peach_20.elf`/`brhbtfw20.tlv`/`brhbtnv20.bin`) | ✅ Working (`sm8750-bt=1`): 8 Mbps read-only partition load, persistent IBS `0xfd → 0xfc` acks (`capturePeri=true`), and ≥2 B payload replies for 6 `_BCM_ByteStreamEventParser` VSCs (`0xfce2` et al.) |
+| **Thermal (`Sm8750Thermal`)** | 13.2" chassis (`cpuPassive=118°C`, `gpuPassive=105°C`, `xoPassive=88°C/90°C`) | 8.8" compact chassis (hardware over-temp reset ~110–115°C; uncapped die spikes >103°C even with rear cooler) | ✅ **Fixed (`83500dc4`)**: lowered `ErhaiThermalBoard.h` passive trips (`cpuPassive=85°C/5°C`, `gpuPassive=85°C/5°C`, `xoPassive=52°C/56°C`), verified steady `41.3°C` with zero resets |
+| **Audio / Charging** | `erhai` amps & charge pump | Different Lenovo ICs (`AW88461` amps) | Permanently banned: `ErhaiPump`, `ErhaiAudio`, `ErhaiAudioOutput`, `ErhaiPenCharger`, `ErhaiKeyboard` |
 
 ---
 

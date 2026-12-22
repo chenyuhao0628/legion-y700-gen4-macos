@@ -71,3 +71,76 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
 ## 12. Boot-Args > 896 Bytes Split Into ADT `/chosen/erhai-boot-args`
 - **Symptom**: Once Phase 3 boot-args pushed the kernel command line past 896 bytes, `boot-build-kc.py` split the tail into ADT `/chosen/erhai-boot-args`, causing naive `CommandLine`-only parsers to miss trailing guard flags.
 - **Fix & Automated Test**: `scripts/verify_release.py` parses and merges both `CommandLine` and `/chosen/erhai-boot-args`, covered by `tests/test_verify_release.py::TestEldenSafetyGates::test_adt_split_boot_args_merging`.
+
+---
+
+## 13. 8.8" `elden` Inheriting 13.2" `erhai` Thermal Limits (`cpuPassive = 118°C`) → Silent Over-Temperature Hard Reset (P0)
+- **Symptom**: On warm consecutive boots (even on unchanged `KNOWN_GOOD`), the tablet hard-resets ~300s after boot right as the graphical desktop comes up — with **zero kernel panic** and **zero `DiagnosticReports`**.
+- **Root Cause & Hardware Evidence (`ERHAIDBG1` passive capture)**:
+  - `drivers/soc/thermal/ErhaiThermalBoard.h` inherited OnePlus Pad 2 Pro's 13.2" chassis thresholds (`cpuPassive{118000, 8000}`, `gpuPassive{105000, 5000}`, `xoPassive0{88000, 8000}`, `xoPassive1{90000, 10000}`).
+  - Live `ERHAIDBG1` telemetry right before reset showed: `TSENS0 = 104.2°C`, `TSENS1 = 105.8°C`, `GPU = 85.3°C`, `XO = 53.1°C`, while `Sm8750Thermal` stayed at `thermal state 0 (states 0/0)` (zero throttling). Eleven seconds later Qualcomm's hardware thermal shutdown (~110–115°C on the 8.8" chassis) tripped.
+- **Fix & Automated Guard**:
+  - Lower `ErhaiThermalBoard.h` passive trips for 8.8" `elden` to `cpuPassive{85000, 5000}`, `gpuPassive{85000, 5000}`, `xoPassive0{52000, 4000}`, `xoPassive1{56000, 4000}`.
+  - Guarded by thermal threshold parser tests in `tests/test_verify_release.py` (`cpuPassive <= 95°C`, `xoPassive0 <= 60°C`) and live `THERM` checks in `scripts/tablet_selfcheck.py --live`.
+
+## 14. `NativeGopDisplay::composeBand()` Per-Frame `IOMalloc(194 KB)` Kernel-Map Contention (P0)
+- **Symptom**: Implementing 16×16 tiled 90° scanout rotation by calling `IOMalloc(lineBytes * 16)` (~194 KB) inside `composeBand()` per worker per frame slows boot (`WindowServer` delayed to ~216s) and amplifies CPU heat.
+- **Root Cause**: Allocations > 32 KB in XNU `IOMalloc()` fall back to `kmem_alloc` / `kmem_free`, taking the global `kernel_map` lock and issuing 8-core TLB shootdowns on every frame.
+- **Fix & Automated Guard**: Pre-allocate per-worker rotation scratch buffers once at driver init so `composeBand()` does zero per-frame allocations; guarded by static invariant checks in `tests/test_verify_release.py` and `scripts/tablet_selfcheck.py --offline`.
+
+## 15. macOS 27.3 `Assistive Control` Native Bug Under Software `90°` Rotation (`AXESidecarTouchEvent`)
+- **Symptom**: At `0°` portrait, Apple's `Assistive Control` virtual keyboard types accurately. At `90°` landscape via `sm8750-rotated`, normal AppKit windows receive 100% accurate touch coordinates, yet `Assistive Control` mis-maps keys by 90° (tapping `-` triggers media mute at `+121ms`, tapping `⇪`/`a` misses the panel entirely, and tapping *outside* the keyboard triggers brightness-down at `+3ms`).
+- **Root Cause (verified by disassembling tablet macOS 27.3 `Assistive Control.app`)**:
+  - macOS 27.3 unconditionally registers `registerSidecarTouchEventListener:listenOnly:YES` → `eventTapManager:passivelyTappedSidecarTouchEvent:withProxy:`, which feeds raw unrotated `[path pathLocation]` straight into `denormalizePoint:toScreen:` (`1520×952`) without applying `CGDisplayRotation = 90°`.
+  - Meanwhile `ACAPPanelWindow -sendEvent:` calls `_isDirectTouchClickOnButtonView:` to actively drop AppKit's accurately-rotated emulated clicks.
+- **Workaround & Root Fix**:
+  - **Userland workaround**: Custom floating AppKit OSK (`EldenOSK.app`, requires macOS 27.3 Accessibility "覆盖系统保护" approval; avoid ad-hoc re-signing so TCC CDHash remains intact).
+  - **Kernel root fix (SIP-safe)**: Pair `native-gop-display-rotate=90` (exposing native `0°` `3040×1904` landscape to macOS) strictly with `erhai-touch-fixed-rotate=90` (and reset persisted `WindowServer` rotation to `0°` before reboot).
+  - **Hard Gate**: `scripts/verify_release.py` hard-blocks any `BOOT.BIN` where `native-gop-display-rotate=90` and `erhai-touch-fixed-rotate=90` are not paired in lockstep.
+
+## 16. `Assistive Control` Preference Domain Case & `launchd` Overwrite Trap
+- **Symptom**: Editing `com.apple.AssistiveControl.virtualkeyboard` (lowercase `k`) has no effect; killing `Assistive Control` with `SIGTERM` lets it write its old coordinates back before `launchd` restarts it.
+- **Fix**: The real domain uses capital **`K`**: `com.apple.AssistiveControl.virtualKeyboard`. Stop/SIGKILL cleanly before editing and always verify the resulting frame via `CGWindowList` or `gop-shot-elden`.
+
+## 17. `AW99706` Backlight: Clear-On-Read Latched Faults, Zero-Slider Blackout & Wake Error
+- **Symptom 1**: UEFI leaves clear-on-read fault bits (`open=0x3c`, `flags=0x09`) latched on `AW99706`; failing on the first read aborts probe with `err=-5`. **Fix**: Clear-on-read then re-read live status before failing.
+- **Symptom 2**: Dragging Control Center brightness to 0% wrote `code=0`, turning the awake screen completely black. **Fix**: Clamp awake minimum to `code = 35` (`2.134 nits`) while still clearing `0x0d bit 7` (true dark) on display sleep.
+- **Symptom 3**: Occasional transient `elden-aw99706-error = -5` observed immediately after wake; track via `tablet_selfcheck.py --live` (`BL` check) and add bounded I2C retry on wake.
+
+## 18. `WCN7861` Bluetooth Brahma v2: IBS `0xfd → 0xfc`, `capturePeri`, and 6 `_BCM_ByteStreamEventParser` VSCs
+- **Symptom 1 & 2 (Bring-up steps 402 & 404)**: Both TME-L ready wait and the tail of `brhbtfw20.tlv` 903-segment download stall if the host fails to reply `0xfc` (WAKE_ACK) to controller IBS `0xfd` (WAKE_IND).
+- **Symptom 3 (Live H4 stall)**: Both `brhperinv20.bin` and `brhbtnv20.bin` set `tag 27 = 01 01` (IBS enabled), yet `BtBringup.h::controllerUp()` reset `capturePeri = false` on completion, causing `bluetoothd`'s initial `HCI_Reset` to time out. Keeping `capturePeri = true` yields zero drops (`IBS=0`, `resyncs=0`).
+- **Symptom 4 (`VSCommandStall ErrorCode: 247` every 15s)**: After `Stack initialization complete`, `bluetoothd` sends `0xfce2` (`p=42 00 00 00 01`, `_BCM_OlympicDisableDiagDebugEventWakeUpAP`). Its parser `_BCM_ByteStreamEventParser` requires **≥2 bytes of payload after `status`** (`evLen >= 9`) or it logs `Invalid data size 0`, skips `hlCb`, and stalls 15s.
+- **Fix & Guard**: Return `status=0x01` + ≥2 B payload (`evLen=9..11`) for all **6** `_BCM_ByteStreamEventParser` VSCs (`0xfce2`, `0xfc4d`, `0xfd1b`, `0xfd21`, `0xfe07`, `0xfe64`) in `ErhaiBtHciShim.h`, locked by `hci_shim.cpp` and regression tests.
+
+## 19. Apple Silicon Power-Key Short-Press Display Sleep (`pmset displaysleepnow` vs `IODisplayWrangler`)
+- **Symptom**: Calling kernel `IODisplayWrangler::IORequestIdle` returns `kIOReturnSuccess` (`0x0`) without turning off the display.
+- **Root Cause**: Disassembly of macOS 27.3 `/usr/bin/pmset` shows Apple Silicon display sleep calls userland WindowServer private API `_SLSDisplayManagerRequestDisplaysIdle`.
+- **Fix**: `Sm8750Policy` publishes `sm8750-policy-display-sleep-seq`, watched by a minimal LaunchDaemon (`elden-powerkey-sleep`) that invokes `pmset displaysleepnow`.
+
+## 20. Incremental Compilation, Wi-Fi & Serial Tooling Traps
+- **Driver-specific macros**: Generic `elden-compile-driver.sh` does not automatically supply custom flags from `tools/build-support/drivers.py` (e.g., `-DELDEN_BT_WCN7861` for `Sm8750Bluetooth`, `-DNATIVE_GOP_IOMFB_ABI=2` + `userland/gop-shot` include for `NativeGopDisplay`). Always verify against `drivers.py`.
+- **Wi-Fi SSID/PSK**: `Sm8750Wifi` SSID matching is case-sensitive (`<redacted>` ≠ `gdjt`); after updating `/private/var/db/sm8750-wifi/profile`, restart `sm8750-wifi-supplicant` so it reloads the PSK.
+- **USB `DBG3` & tablet rootfs**: Keep serial commands `< 220` chars (enforced by unit test); note `DBG3` helper sends `\x03` before each command (which kills foreground jobs like `sm8750-wifi-join`); never invoke `python3` on the tablet (no Xcode CLT).
+- **macOS `qdl` SIGSEGV**: Occasional `qdl` segfault during USB re-enumeration occurs before any write; simply re-run `flash_esp.sh`.
+
+## 21. WCN7861 `WifiDp.h` Paged Link-Descriptor Cookie OOB Kernel Panic (P0)
+- **Symptom**: Even with `85°C` thermal throttling and an external cooler attached (`XO ~33°C`), connecting Wi-Fi triggers a sudden reboot ~2–5 minutes after boot with *zero* panic text visible on `ERHAIDBG1` (the last lines always show `Sm8750AirLink` / `awdl0` activity).
+- **Forensic Proof (via `erhai-reset-cause-sdam=0x6e` + `erhai-panic-record=0xc2200000`)**:
+  - `machdep.sm8750_last_reset` reported `kernel panic (SDAM2 0x6e = 0x70)`.
+  - `machdep.sm8750_last_console` captured an intact `Kernel data abort` (`esr=0x96000007`) at `Sm8750Wifi::sm8750wifi::dpdetail::countOwnedLinkChain + 0xc0` called from `level8Turn()` on `kHttErrDst` (AWDL / non-AST frame entrance ring), reading `far = dp.linkVa + 0x4680c80 + 4 + 7` (`0x8d019 × 128` = **+70.5 MiB out-of-bounds**!).
+  - Why USB `ERHAIDBG1` never printed the panic: `Sm8750Dwc3` stops polling USB the instant XNU enters `panic()`, making a kernel panic look like a silent hard reset unless `erhai-panic-record` is enabled in ramoops (`0xc2200000`, disjoint from `pstore-console=0xc2000000`).
+- **Root Cause**: When porting WCN7861's paged idle-link cookie encoding `(((i / 32) + 0x400) << 9) | (i & 31)` to `WifiDp.h`, `isOwnedLinkAddr()` decoded `(page - 0x400) * 32 + (cookie & 31)`, but 4 other sites still multiplied raw `cookieOf(...)` / `curHi >> 12` (`>= 0x80000`) by `kDpLinkDescBytes` (128): `isOwnedLinkDesc()`, `countOwnedLinkChain()`, the `reoExc` loop, and the `errDst` chain walk.
+- **Fix & Guard**: Introduce a single `decodeLinkCookie(cookie, dp.linkDescs, indexOut)` helper (validating `page >= 0x400u`, `(cookie & 0x1ffu) < 32u`, and `index < linkDescs`) and use it at all 5 decode/index sites while returning original raw `curLo/curHi` to hardware `SW2WBM0`. Guarded statically by `check_wifi_link_cookie_patch()` in `scripts/verify_release.py`, `scripts/tablet_selfcheck.py` (`--offline` + live `RESET` black-box check), and `tests/test_verify_release.py`.
+
+---
+
+## Bring-Up Debugging Methodology & Anti-Loop Playbook
+
+Lessons distilled from multi-hour live bring-up sessions on `TB322FC`:
+
+1. **Always inspect the target OS binary**: Never assume the host Mac's macOS build (e.g. 27.2.1) matches the tablet's macOS 27.3 binary (`AXESidecarTouchEvent` exists in 27.3, not 27.2.1).
+2. **Run a 10-second A/B control before deep disassembly**: Never test a 90° rotation bug at screen center (center is invariant under rotation!). Switch to `0°` portrait or tap asymmetric corners first.
+3. **Instrument instead of blind-grepping**: If 2–3 log queries don't expose the exact failing opcode or crash, stop grepping and add ~15 lines of read-only telemetry (caught `0xfce2` in 1 boot) or run a continuous passive `ERHAIDBG1` capture (caught `105.8°C` thermal reset in 1 boot).
+4. **Verify UI/preference changes empirically**: Always confirm with `CGWindowList`, `gop-shot-elden`, or `ioreg` before claiming a change took effect.
+5. **Flush pitfalls to docs & tests before switching milestones**: Keep session contexts lean (~250k–300k tokens max) and encode every real-hardware discovery into `verify_release.py`, `tablet_selfcheck.py`, or `tests/test_verify_release.py`.
