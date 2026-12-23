@@ -44,3 +44,15 @@ jobs:
             exit 1
           fi
           echo "PASS: zero proprietary binaries tracked."
+
+      - name: Verify source patch is pure text and git-apply parseable
+        run: |
+          if grep -nE '^(Binary files |GIT binary patch)' patches/*.patch; then
+            echo "ERROR: Binary diff placeholder found in patches/*.patch (breaks plain git apply)"
+            exit 1
+          fi
+          if git apply --stat patches/onepluspad-2pro-macos-v0.14.0-elden.patch | grep -E '\|[[:space:]]+Bin'; then
+            echo "ERROR: git apply --stat reported binary hunk in source patch"
+            exit 1
+          fi
+          echo "PASS: source patch is 100% pure text."

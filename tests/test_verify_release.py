@@ -62,6 +62,9 @@ def build_synthetic_boot_bin(
             "wifi_qdss_sha256",
         ):
             parts.append(bytes.fromhex(fw[k]))
+    if prof.get("require_lenovo_video"):
+        parts.append(bytes.fromhex(fw["vpu35_mbn_sha256"]))
+        parts.append(fw["vpu35_mbn_name"].encode("ascii") + b"\x00")
 
     for b in extra_blobs or []:
         parts.append(b)
@@ -651,6 +654,49 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "}\n"
         )
         self.assertEqual(vr.check_aw99706_apply_clear_on_read(good_apply), [])
+
+    def test_patch_contains_no_binary_diff_placeholders(self) -> None:
+        """Catch: Binary diff placeholder stanzas ('Binary files ... differ') break plain `git apply`."""
+        bad_lines = [
+            line
+            for line in self.patch_text.splitlines()
+            if line.startswith("Binary files ") or line.startswith("GIT binary patch")
+        ]
+        self.assertEqual(
+            bad_lines,
+            [],
+            f"Source patch must be 100% pure text without binary placeholders: {bad_lines}",
+        )
+
+    def test_readme_reflects_current_profile_and_has_no_stale_counts(self) -> None:
+        """Catch: Keep README reproduction commands and counts aligned with the latest KNOWN_GOOD."""
+        readme = (REPO_ROOT / "README.md").read_text()
+        self.assertIn("gpu_touch_wifi_usb_s4b3b_safe", readme)
+        for stale in ("18 轮试验台账", "12 个真机踩坑复盘", "21 项门禁"):
+            self.assertNotIn(stale, readme, f"README.md still contains stale count marker: {stale}")
+
+    def test_quiet_graphics_boot_args_pass_gate_and_pack_script_defaults_quiet(self) -> None:
+        """Catch: Desktop profiles must default to graphics console (no -v) to avoid 22.1 MiB WC FB scroll stall."""
+        quiet_args = (
+            " ".join(self.cfg["modules"]["required_boot_args"])
+            + " "
+            + " ".join(self.cfg["profiles"]["gpu_touch_wifi_usb_s4b3b_safe"]["extra_boot_args"])
+            + " erhai-boot-guard=300"
+        )
+        self.assertNotIn("-v", quiet_args.split())
+        blob = build_synthetic_boot_bin(
+            self.cfg, "gpu_touch_wifi_usb_s4b3b_safe", boot_args_override=quiet_args
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(blob)
+            errs, _, info = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b3b_safe")
+            self.assertEqual(errs, [], f"Quiet boot-args must pass verify_release: {errs}")
+            self.assertNotIn("-v", info["boot_args_tokens"])
+
+        pack_script = (REPO_ROOT / "scripts/builder/elden-pack-boot.sh").read_text()
+        self.assertIn("VERBOSE_BOOT=0", pack_script)
+        self.assertIn('prof.get("verbose_boot", prof_name == "minimal_9")', pack_script)
 
 
 if __name__ == "__main__":

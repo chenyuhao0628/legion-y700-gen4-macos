@@ -29,7 +29,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
     ap.add_argument("--fw-root", type=Path, required=True,
-                    help="Directory containing elden_gpu_fw/, elden_touch_fw/, elden_wifi_fw/")
+                    help="Directory containing elden_gpu_fw/, elden_touch_fw/, elden_wifi_fw/ (and optional elden_video_fw/)")
+    ap.add_argument("--require-video", action="store_true",
+                    help="Fail if elden_video_fw/vpu35_4v.mbn is missing (required for sm8750-video>=3)")
     args = ap.parse_args()
 
     cfg = tomllib.loads(args.config.read_text())
@@ -47,6 +49,9 @@ def main() -> int:
         ("elden_wifi_fw/regdb.bin", fw["wifi_regdb_sha256"], None),
         ("elden_wifi_fw/qdss_trace_config_v2.cfg", fw["wifi_qdss_sha256"], None),
     ]
+    vpu_rel = "elden_video_fw/vpu35_4v.mbn"
+    if "vpu35_mbn_sha256" in fw and (args.require_video or (args.fw_root / vpu_rel).is_file()):
+        expected.append((vpu_rel, fw["vpu35_mbn_sha256"], None))
 
     failed = 0
     for rel, want, alt_ref in expected:

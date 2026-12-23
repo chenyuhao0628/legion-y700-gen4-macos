@@ -39,7 +39,7 @@
 
 ## 硬件支持矩阵
 
-> 当前已验证稳定基准：`KNOWN_GOOD` `dd833956`（profile `gpu_touch_wifi_usb_s4b3b_safe`，离线 20/20 + 实机 16/16 PASS + CI 33/33 回归测试全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
+> 当前已验证稳定基准：`KNOWN_GOOD` `dd833956`（profile `gpu_touch_wifi_usb_s4b3b_safe`，离线 20/20 + 实机 16/16 PASS + CI 35/35 回归测试全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
 
 | 子系统 | 状态 | 实测详情与备注 |
 | --- | :---: | --- |
@@ -67,7 +67,7 @@
 本项目将每一次真实踩坑都沉淀为**代码级硬门禁**，而非口头提醒：
 
 1. **单一事实配置源（[config/elden_config.toml](config/elden_config.toml)）**
-   - 统一锁定分区 LBA 白名单、`sda1..sda15` 保护区红线、AVB 绿锁参数、9 份联想固件 SHA-256 校验值、高危黑名单模块与 5 套分层构建 Profile。
+   - 统一锁定分区 LBA 白名单、`sda1..sda15` 保护区红线、AVB 绿锁参数、联想固件 SHA-256 校验值（GPU / 触控 / Wi-Fi 6 / VPU 3.5）、高危黑名单模块与全量分层构建 Profile。
 2. **链接期卫兵（[scripts/builder/patch_collection_guard.py](scripts/builder/patch_collection_guard.py)）**
    - 给上游 `collection.py` 注入 `ELDEN_SAFETY_GUARD_V1`：`ERHAI_BOARD=elden` 下若漏传 `ELDEN_MODULES` 或混入黑名单模块，链接器直接抛异常中止，杜绝静默回退到一加全量驱动。
 3. **刷前硬门禁（[scripts/verify_release.py](scripts/verify_release.py)）**
@@ -90,23 +90,25 @@ legion-y700-gen4-macos/
 ├── boards/elden/                 # TB322FC (elden) 板级配置、DTS 与 GOP 几何定义
 ├── config/elden_config.toml      # 单一事实配置源（分区/AVB/固件校验值/Profile/黑名单）
 ├── patches/
-│   └── onepluspad-2pro-macos-v0.14.0-elden.patch  # 基于上游 v0.14.0 的纯文本完整补丁（GPU/触控/Wi-Fi 11处/卫兵）
+│   └── onepluspad-2pro-macos-v0.14.0-elden.patch  # 基于上游 v0.14.0 的纯文本完整补丁（GPU/触控/Wi-Fi/蓝牙/背光/VPU/USB Host/卫兵，零二进制占位）
 ├── scripts/
 │   ├── verify_release.py         # 刷前硬门禁与二进制 diff 工具
 │   ├── tablet_selfcheck.py       # 离线 + 实机 USB 自检与快捷运维脚本
-│   ├── check_firmware_pins.py    # 本地提取固件 SHA-256 一键校验器
+│   ├── check_firmware_pins.py    # 本地提取固件 SHA-256 一键校验器（支持 --require-video）
 │   ├── elden-sign-boot.py        # 绿锁 Route 1 AVB boot_a 签名与防呆校验器
 │   ├── stage_esp.sh              # 拉取、归档、过门禁并写入 esp.fat
 │   ├── flash_esp.sh              # 仅刷 6 秒 macos_esp + macos_nvram 的门禁刷机脚本
 │   ├── restore_android_boot.sh   # 原厂 boot_a 无损恢复与读回校验脚本
 │   ├── watch_qdl.py              # 大镜像 9008 写入实时进度监控
 │   └── builder/                  # Linux 构建机防呆脚本（增量编译、打包、卫兵补丁）
+├── tools/
+│   └── EldenKeyboard/            # 独立 MacBook 6 行液态玻璃软键盘（Swift / AppKit）
 ├── templates/qdl/                # 通过门禁白名单校验的 qdl XML 模板
 ├── docs/
-│   ├── ARCHITECTURE.md           # 分区表、绿锁引导链、TB322FC 硬件差异与 Wi-Fi 11 处协议解析
-│   ├── EXPERIMENTS.md            # 实机从首亮到 Phase 3 跑通的 18 轮试验台账
-│   └── PITFALLS.md               # 12 个真机踩坑复盘（每一项均已固化为自动化回归测试）
-├── tests/                        # 21 项门禁与源码补丁回归单测（CI 持续验证）
+│   ├── ARCHITECTURE.md           # 分区表、绿锁引导链、TB322FC 硬件差异、充电与离线双系统架构分析
+│   ├── EXPERIMENTS.md            # 实机从首亮到 Stage 4 Batch 3B 的 35 轮试验台账
+│   └── PITFALLS.md               # 24 项真机踩坑复盘（核心项已固化为自动化回归测试）
+├── tests/                        # 35 项门禁与源码补丁回归单测（CI 持续验证）
 ├── LICENSE                       # BSD-2-Clause-Patent
 ├── NOTICE                        # 上游致谢与零专有二进制声明
 └── SECURITY.md                   # 硬件安全红线与救砖恢复指引
@@ -135,50 +137,51 @@ cp /path/to/legion-y700-gen4-macos/scripts/elden-sign-boot.py tools/
 
 ### 2. 从自己的真机提取并校验原厂固件
 
-从你自己的 `TB322FC` 设备的 `vendor_a` 和 `modem_a` 分区提取以下 11 个固件文件，放入本地工作目录后执行校验：
+从你自己的 `TB322FC` 设备的 `vendor_a` 和 `modem_a` 分区提取以下 12 个固件文件，放入本地工作目录后执行校验（WCN7861 蓝牙 5 份固件由内核开机时直接只读挂载本机 `bluetooth_a` + `modem_a` 加载，无需打进 `BOOT.BIN`）：
 
 ```bash
-python3 scripts/check_firmware_pins.py --fw-root /path/to/your_extracted_fw
+python3 scripts/check_firmware_pins.py --fw-root /path/to/your_extracted_fw --require-video
 ```
 
 覆盖范围：
 - **Adreno 830 GPU**（`vendor_a`）：`gen80000_zap.mbn`、`gen80000_gmu.bin`、`gen80000_sqe.fw`、`gen80000_aqe.fw`
 - **Novatek NT36536 触控**（`vendor_a`）：`novatek_ts_csot_3k_fw.bin`
 - **WCN7851 Wi-Fi 6**（`modem_a ::/image/peach/`）：`amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg`
+- **Iris VPU 3.5 视频硬编解码**（`vendor_a`）：`vpu35_4v.mbn`（部署于平板 `/Library/Firmware/Sm8750Video-elden/vpu35_4v.mbn`）
 
 ### 3. 构建、过门禁与安全刷写
 
 ```bash
-# 在 Linux 构建机打包（自动读取 config/elden_config.toml 并校验零黑名单泄露）
+# 在 Linux 构建机打包（默认推荐最新 KNOWN_GOOD profile：gpu_touch_wifi_usb_s4b3b_safe）
 ELDEN_REPO=/path/to/onepluspad-2pro-macos \
 ELDEN_OUT=/path/to/out-desktop \
 ELDEN_REL=/path/to/release \
-./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_safe --rebuild-project
+./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b3b_safe --rebuild-project
 
 # 在 Mac 侧校验 XML 与 BOOT.BIN（严禁跳过）
 python3 scripts/verify_release.py \
   --boot-bin /path/to/work/stage2b/BOOT.BIN \
-  --profile gpu_touch_wifi_usb_safe \
+  --profile gpu_touch_wifi_usb_s4b3b_safe \
   --xml templates/qdl/flash_esp.xml
 
-# 仅更新 1 GiB macos_esp + 8 MiB macos_nvram（~6 秒，不动 21 GiB 系统盘与保护分区）
-ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_safe --dry-run
-ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_safe
+# 仅更新 1 GiB macos_esp + 8 MiB macos_nvram（~6 秒，不动系统盘与保护分区）
+ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b3b_safe --dry-run
+ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b3b_safe
 ```
 
-### 4. 进入桌面后一键横屏、防息屏与自检
+### 4. 进入桌面后一键自检与运维
 
-插入**长边 USB-C 口**，开机约 50 秒后 Mac 端会自动枚举 `/dev/cu.usbmodemERHAIDBG3`：
+插入**长边 USB-C 口**，进入桌面后 Mac 端会自动枚举 `/dev/cu.usbmodemERHAIDBG3`（`gpu_touch_wifi_usb_s4b3b_safe` 已默认启用内核原生 `0°` 横屏与成对触控旋转，无需手动 `--rotate 90`；仅在竖屏基线 profile 下需要旋转）：
 
 ```bash
-# 旋转为横屏 90° 并同步触控坐标
-python3 scripts/tablet_selfcheck.py --rotate 90
-
-# 关闭闲置息屏（避免未适配按键唤醒前黑屏）
-python3 scripts/tablet_selfcheck.py --keep-awake
-
-# 运行离线 + 实机全套自检
+# 运行离线 + 实机全套自检（显示/触控/温控/Wi-Fi/蓝牙/背光/电池/黑匣子）
 python3 scripts/tablet_selfcheck.py --workdir /path/to/work --live
+
+# 关机/切 9008 前落盘 APFS 并清除自动登录锁屏标记
+python3 scripts/tablet_selfcheck.py --sync
+
+# 若使用早期竖屏 profile（未启用 native-gop-display-rotate=90），可手动切横屏：
+python3 scripts/tablet_selfcheck.py --rotate 90
 ```
 
 > **提示**：TB322FC 实测进入 9008 的正确手法是：**拔线 → 长按电源+音量减 10 秒彻底关机 → 松手后仅按住【音量+】插入长边 USB-C 口 3~5 秒**（双音量键在 TB322FC 上无效）。

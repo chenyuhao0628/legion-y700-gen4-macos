@@ -5,7 +5,7 @@
 # NEVER silently falls back to full erhai modules and NEVER modifies disk.img.
 #
 # Usage:
-#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_safe [--rebuild-project]
+#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_safe [--rebuild-project] [--verbose]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,6 +13,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 PROFILE="gpu_touch_wifi_usb_safe"
 REBUILD_PROJECT=0
+VERBOSE_BOOT=0
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 ENV_SCRIPT="${ELDEN_ENV_SCRIPT:-}"
 
@@ -21,6 +22,7 @@ while [[ $# -gt 0 ]]; do
     --profile) PROFILE="$2"; shift 2 ;;
     --config) CONFIG="$2"; shift 2 ;;
     --rebuild-project) REBUILD_PROJECT=1; shift ;;
+    --verbose) VERBOSE_BOOT=1; shift ;;
     -h|--help)
       sed -n '3,8p' "$0"
       exit 0
@@ -48,9 +50,9 @@ if [[ ! -f "$OUT/builder/out/k27/kernel.macho" ]]; then
   tar --zstd -xf "$INP/prebuilt/v0.14.0/erhai-prebuilt-kernel.tar.zst" -C "$OUT" builder/out/k27/kernel.macho
 fi
 
-eval "$(python3 - "$CONFIG" "$PROFILE" <<'PY'
+eval "$(python3 - "$CONFIG" "$PROFILE" "$VERBOSE_BOOT" <<'PY'
 import shlex, sys, tomllib
-cfg_path, prof_name = sys.argv[1], sys.argv[2]
+cfg_path, prof_name, verbose_cli = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 with open(cfg_path, "rb") as f:
     cfg = tomllib.load(f)
 if prof_name not in cfg["profiles"]:
@@ -62,8 +64,13 @@ hit = sorted(banned.intersection(mods))
 if hit:
     sys.exit(f"REFUSING TO BUILD: profile '{prof_name}' contains banned module(s): {hit}")
 builtin_val = "1" if prof.get("builtin_display", True) else "0"
-base_args = [
-    "-v", "sheng-smp=1", "pstore-console=0xc2000000", "pstore-console-size=0x200000",
+# Desktop profiles default to graphics console (no -v), matching upstream onepluspad-2pro-macos
+# tools/build desktop boot_arguments(): -v forces kPETextMode which scrolls the 22.1 MiB uncached
+# WC framebuffer (~0.6-0.7 s/line) on 1904x3040 panels while pstore-console + ERHAIDBG1 remain
+# active without -v. Pass --verbose (or set verbose_boot = true) only for early text debugging.
+use_verbose = verbose_cli or bool(prof.get("verbose_boot", prof_name == "minimal_9"))
+base_args = (["-v"] if use_verbose else []) + [
+    "sheng-smp=1", "pstore-console=0xc2000000", "pstore-console-size=0x200000",
     "vm_compressor=4", "droidvm-timebase-hz=24000000", "native-ufs-root=1",
     "offline-apfs-load=1", "rootauth=0", "panic_on_crash_disabled=1", "acm_fastsim=1",
     "data-persist=2", "stdio-log=apfs_boot_util", f"native-gop-display-builtin={builtin_val}",

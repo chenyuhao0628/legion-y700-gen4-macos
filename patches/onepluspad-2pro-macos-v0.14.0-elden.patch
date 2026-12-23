@@ -4936,27 +4936,6 @@ index b35d762..d8fe457 100644
    return wmiEnd(w);
  }
  
-diff --git a/firmware/vendor/erhai/Adreno830/gen80000_zap.mbn b/firmware/vendor/erhai/Adreno830/gen80000_zap.mbn
-index b203204..2aa17c0 100644
-Binary files a/firmware/vendor/erhai/Adreno830/gen80000_zap.mbn and b/firmware/vendor/erhai/Adreno830/gen80000_zap.mbn differ
-diff --git a/firmware/vendor/erhai/WCN7860/amss20.bin b/firmware/vendor/erhai/WCN7860/amss20.bin
-index 8423f67..ad7f972 100644
-Binary files a/firmware/vendor/erhai/WCN7860/amss20.bin and b/firmware/vendor/erhai/WCN7860/amss20.bin differ
-diff --git a/firmware/vendor/erhai/WCN7860/aux_ucode20.elf b/firmware/vendor/erhai/WCN7860/aux_ucode20.elf
-index 64edd6b..83891f6 100644
-Binary files a/firmware/vendor/erhai/WCN7860/aux_ucode20.elf and b/firmware/vendor/erhai/WCN7860/aux_ucode20.elf differ
-diff --git a/firmware/vendor/erhai/WCN7860/bdwlan.elf b/firmware/vendor/erhai/WCN7860/bdwlan.elf
-index db8f03f..0108881 100644
-Binary files a/firmware/vendor/erhai/WCN7860/bdwlan.elf and b/firmware/vendor/erhai/WCN7860/bdwlan.elf differ
-diff --git a/firmware/vendor/erhai/WCN7860/phy_ucode20.elf b/firmware/vendor/erhai/WCN7860/phy_ucode20.elf
-index b41fdcd..320ec5b 100644
-Binary files a/firmware/vendor/erhai/WCN7860/phy_ucode20.elf and b/firmware/vendor/erhai/WCN7860/phy_ucode20.elf differ
-diff --git a/firmware/vendor/erhai/WCN7860/qdss_trace_config_v2.cfg b/firmware/vendor/erhai/WCN7860/qdss_trace_config_v2.cfg
-index 8c9921a..388d925 100644
-Binary files a/firmware/vendor/erhai/WCN7860/qdss_trace_config_v2.cfg and b/firmware/vendor/erhai/WCN7860/qdss_trace_config_v2.cfg differ
-diff --git a/firmware/vendor/erhai/WCN7860/regdb.bin b/firmware/vendor/erhai/WCN7860/regdb.bin
-index 57d58ce..2dd9732 100644
-Binary files a/firmware/vendor/erhai/WCN7860/regdb.bin and b/firmware/vendor/erhai/WCN7860/regdb.bin differ
 diff --git a/pins/firmware.lock.toml b/pins/firmware.lock.toml
 index 60cc3e3..0896d43 100644
 --- a/pins/firmware.lock.toml

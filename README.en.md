@@ -39,7 +39,7 @@
 
 ## Hardware Status Matrix
 
-> Verified `KNOWN_GOOD` milestone: `dd833956` (profile `gpu_touch_wifi_usb_s4b3b_safe`, 20/20 offline + 16/16 live self-check + 33/33 CI regression tests passing; full bring-up log in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
+> Verified `KNOWN_GOOD` milestone: `dd833956` (profile `gpu_touch_wifi_usb_s4b3b_safe`, 20/20 offline + 16/16 live self-check + 35/35 CI regression tests passing; full bring-up log in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
 
 | Subsystem | Status | Verified Details |
 | --- | :---: | --- |
@@ -77,11 +77,11 @@ Every hard-won hardware lesson is codified into automated checks:
 ## Quick Reproduction Overview
 
 1. Clone upstream [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) at `v0.14.0` (`190aa67ffd30`), apply [patches/onepluspad-2pro-macos-v0.14.0-elden.patch](patches/onepluspad-2pro-macos-v0.14.0-elden.patch), and copy `boards/elden/` and `scripts/elden-sign-boot.py`.
-2. Extract stock GPU, Novatek touch, and 6 WCN7851 Wi-Fi firmware files from your own `TB322FC` `vendor_a` and `modem_a` partitions, then verify with:
+2. Extract stock GPU, Novatek touch, 6 WCN7851 Wi-Fi, and Iris VPU 3.5 (`vpu35_4v.mbn`) firmware files from your own `TB322FC` `vendor_a` and `modem_a` partitions (WCN7861 Bluetooth firmware is read directly from `bluetooth_a`/`modem_a` at boot), then verify with:
    ```bash
-   python3 scripts/check_firmware_pins.py --fw-root /path/to/your_extracted_fw
+   python3 scripts/check_firmware_pins.py --fw-root /path/to/your_extracted_fw --require-video
    ```
-3. Build on your Linux host with `scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_safe --rebuild-project`, validate via `scripts/verify_release.py`, and flash only `macos_esp` + `macos_nvram` via `scripts/flash_esp.sh`.
+3. Build on your Linux host with `scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b3b_safe --rebuild-project`, validate via `scripts/verify_release.py`, and flash only `macos_esp` + `macos_nvram` via `scripts/flash_esp.sh`.
 4. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PITFALLS.md](docs/PITFALLS.md) for full details (including the TB322FC EDL 9008 key sequence: **power off completely, hold ONLY Vol+, plug long-edge USB-C for 3–5s**).
 
 ---
