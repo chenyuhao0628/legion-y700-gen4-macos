@@ -164,9 +164,18 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
 - **Root Cause**:
   1. `sm8750-sleep-state=3 (ss3)` replays APPS RSC's RPMh sleep set, collapsing `CX` and `DDR`; additionally, `Sm8750Gpu.cpp` defaults `sm8750-gpu-suspend-rails` to `0` (dropping `CX/MX` during suspend).
   2. Until `Sm8750Dpu` is adapted to `elden`'s bonded dual-DSI + 3-trio C-PHY + DSC 1.2 panel cold-restart sequence (`sm8750-dpu-panel=1`), collapsing `CX/DDR` breaks the bootloader-initialized MDSS/DSI video-mode scanout link with nothing to rebuild it on wake.
-- **Fix & Guard (`6f175d5a` → `e66cdf08`)**:
-  1. Use **`sm8750-sleep-state=2` (`cl5` cluster retention)** + **`sm8750-gpu-suspend-rails=0x140`** (preserves live GOP panel `NOM_L1` CX/MX floor) + **`sm8750-sleep-wake=0x1`** (power key `PON 0x013` only; `elden` has no hall lid or pogo keyboard) + `sysadminctl -screenLock off`: achieves full power-key `s2idle` sleep (Wi-Fi powered down, GPU slumber, UFS sleep, 8 CPUs frozen in `cl5`) with instant bright desktop wake and 19/19 peripherals healthy.
-  2. Hard-enforced in `scripts/verify_release.py` and locked by `test_blocks_s2idle_ss3_or_zero_gpu_rails_without_dpu_panel` in `tests/test_verify_release.py`.
+- **Fix & Guard (`6f175d5a` → `e66cdf08` → `bc475ec5`)**:
+  1. Without `Sm8750Dpu` C-PHY cold restore, lock to `sm8750-sleep-state=2` + `sm8750-gpu-suspend-rails=0x140` + `sm8750-sleep-wake=0x1`; once `elden` `CSOT PP8807HB1-1` `Sm8750Dpu` Depth 3 cold restore is verified, upgrade to `sm8750-dpu=2 sm8750-dpu-cold=3` + `sm8750-sleep-state=3` + `sm8750-gpu-suspend-rails=0` (`bc475ec5`).
+  2. Hard-enforced in `scripts/verify_release.py` (requiring `org.erhai.driver.Sm8750Dpu` + `sm8750-dpu>=2` + `sm8750-dpu-cold>=3` before permitting `state>=3` or `gpu-suspend-rails=0`, and blocking hall/kbd wake bits) and locked by `test_blocks_s2idle_ss3_or_zero_gpu_rails_without_dpu_panel`.
+
+## 27. Portrait DPU SMMU `slot_bytes` Overflow & Dead Touch After `sm8750-dpu-cold` Power-Off
+- **Symptoms**:
+  1. Widening `max_render_w = max_render_h = 4096` for 90° portrait panels (`ph > pw`) in `drivers/soc/display/dpu/board-header.py` *before* computing `needed_bytes` inflated `slot_bytes` from `64 MiB` to `128 MiB`, tripping `DpuSmmu.h:92` `static_assert(805306368 <= 536870912)`. Meanwhile `drivers.py:205` hardcoded `boards/erhai/board.toml` (OnePlus `vsp=111/vsn=14`).
+  2. Bonded dual-DSI `NT36536` panels can suffer occasional first-DCS timeouts on cold wake (`elden-linux` Q28).
+  3. After verified Depth 1/2/3 cold wakes (`c3926ae0`), the screen lit up cleanly at 120 Hz, but touch was completely dead (`TouchWakeAliveSkips=3, TouchWakeReloads=0`) because `Nt36536.cpp` only forced reload when `sm8750-dpu-panel=1`, ignoring `sm8750-dpu-cold>=1` even though `ldob12`/`VSP`/`VSN` power-off wipes TDDI SRAM.
+- **Fix & Guard (`bc475ec5`)**:
+  1. Populate `boards/elden/board.toml` (`CSOT PP8807HB1-1`, `vddio="ldob12"`, `vsp_gpio=72`, `vsn_gpio=73`, `reset_gpio=98`, 37 DCS commands), compute `needed_bytes` before widening `max_render_w` in `board-header.py`, and add bounded 3-attempt reset+retry in `DpuCold.h::panelOn()` (`cold-path` 184/184 PASS on both `erhai` & `elden`).
+  2. Add `dpuColdEnabled = (sm8750-dpu>=2 && sm8750-dpu-cold>=1)` + `coldWakeReloadPending` in `Nt36536.cpp`, armed exclusively on `kIOMessageSystemHasPoweredOn` (preserving 1 ms alive-skip on shallow display-off while auto-reloading 254 KB TDDI FW in `2.31 s` after cold sleep). Locked by `test_dpu_cold_path_and_touch_cold_wake_reload_invariants`.
 
 ---
 

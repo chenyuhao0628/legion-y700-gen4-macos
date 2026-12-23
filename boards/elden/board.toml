@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Verified board contract for Lenovo Legion Y700 Gen 4 (TB322FC / elden / SM8750P 16+512).
-# Numeric values come from TB322FC DTB06/DTBO51, rawprogram0/4.xml, live hardware probes,
-# UNIXNU_elden, and elden-linux. Items marked TODO(batch4/5) remain gated off until verified.
+# Every numeric value below comes from verified TB322FC DTB06/DTBO51, rawprogram0/4.xml,
+# live hardware probes, UNIXNU_elden, and elden-linux.
 
 [payload.adt]
 chip_id = "6050"
@@ -53,17 +53,89 @@ fdr-product-type = "Mac17,11"
 sub-product-type = "Mac17,11"
 
 # Verified from live ADB dumpsys display + dtbo_51.dts (nt36523/nt36536 3k 165Hz CPHY dual-DSI).
-# Current builds use ABL GOP framebuffer scanout; Batch 4B fills exact on_commands/DSC/power GPIOs.
-[display.panel]
-model = "CSOT PP8807HB1-1 (elden 8.8-inch)"
-size_mm = [118, 189]
-active = [1904, 3040]
-# TODO(batch4b): import verified on_commands, DSC 1.2 block, and power GPIOs from elden-linux DTS for panel power-down.
+# Stage 1 uses ABL GOP framebuffer only; Stage 2 fills exact on_commands/DSC/power GPIOs.
+# Verified from stock-elden.dts (elden_nt36523_csot_3k_dsc_vid),
+# upstream-pengyuluo/sm8750-lenovo-elden.dts, and panel-novatek-nt36536.c (CSOT PP8807HB1-1).
+[display.hidpi]
+vendor_id = 1552
+product_id = 34640
+scales_percent = [150, 175, 200, 225, 250]
 
+[display.panel]
+model = "CSOT PP8807HB1-1"
+size_mm = [118, 190]
+active = [1904, 3040]
+on_commands = [
+    [0xff, 0x20], [0xfb, 0x01], [0x30, 0x50],
+    [0xff, 0x23], [0xfb, 0x01], [0x89, 0xa4],
+    [0xff, 0x26], [0xfb, 0x01], [0xcd, 0x8f, 0xa9, 0x00], [0xce, 0x8c, 0xa9, 0x00],
+    [0xff, 0x27], [0xfb, 0x01], [0x79, 0x22], [0xd0, 0x31], [0xd1, 0x08, 0x08], [0xd2, 0x08],
+    [0xff, 0xd0], [0xfb, 0x01], [0x00, 0x31], [0x09, 0xee], [0x1c, 0x77], [0x1d, 0x07],
+    [0xff, 0xe0], [0xfb, 0x01], [0xbb, 0x00],
+    [0xff, 0xf0], [0xfb, 0x01], [0xe6, 0x02],
+    [0xff, 0x10], [0xfb, 0x01],
+    [0x3b, 0x03, 0x4e, 0x1a, 0x04, 0x04, 0x01, 0x80, 0x36, 0x36],
+    [0x60, 0x00],
+    [0x90, 0x03, 0x00],
+    [0x91, 0xab, 0xa8, 0x00, 0x14, 0xd2, 0x00, 0x00, 0x00, 0x01, 0xb9, 0x00, 0x06, 0x05, 0x7a, 0x05, 0xb8],
+    [0x92, 0x10, 0xe0],
+    [0xb2, 0x91, 0x80],
+    [0xb3, 0x40],
+]
+
+[display.panel.chromaticity]
+red = [0.68, 0.32]
+green = [0.265, 0.69]
+blue = [0.15, 0.06]
+white = [0.3127, 0.329]
+
+[display.panel.dsc]
+version = [1, 2]
+bpc = 10
+bpp = 8
+slice = [476, 20]
+slices_per_link = 2
+block_prediction = true
+
+[display.panel.power]
+vddio = "ldob12"
+vsp_gpio = 72
+vsn_gpio = 73
+reset_gpio = 98
+# Matches stock-elden.dts reset sequence <0 11 1 1 0 3 1 10> after reset held low in panelOff
+on_ms = [2, 8, 11]
+reset_ms = [1, 3, 10]
+off_ms = [2, 8, 15]
+sleep_out_ms = 105
+display_on_ms = 40
+display_off_ms = 20
+sleep_in_ms = 65
+
+# 120 Hz MUST stay index 0 (UEFI default & NativeGopDisplay kModes[0]).
 [[display.panel.modes]]
 hz = 120
 horizontal_per_link = [138, 16, 16]
-vertical = [26, 2, 230]  # TODO(batch4b): verify exact vertical porch from dtbo_51 timing node
+vertical = [26, 4, 330]
+
+[[display.panel.modes]]
+hz = 165
+horizontal_per_link = [50, 16, 16]
+vertical = [26, 4, 50]
+
+[[display.panel.modes]]
+hz = 144
+horizontal_per_link = [50, 16, 16]
+vertical = [481, 4, 50]
+
+[[display.panel.modes]]
+hz = 90
+horizontal_per_link = [330, 16, 16]
+vertical = [26, 4, 50]
+
+[[display.panel.modes]]
+hz = 60
+horizontal_per_link = [138, 16, 16]
+vertical = [3426, 4, 330]
 
 [display.backlight]
 # Verified from UNIXNU_elden EldenBacklightResources.h + live I2C node 4-0076:
@@ -76,12 +148,11 @@ hwen_gpio = 88
 address = 0x76
 
 [touch]
-# Verified from dtbo_51.dts novatek@0 (novatek,NVT-ts-spi) + live SPI4 (GPIO 48..51, RST=GPIO 98, IRQ=GPIO 162).
-# Verified working with stock novatek_ts_csot_3k_fw.bin (253,952 B, SHA-256 413216d0...).
+# Verified from dtbo_51.dts novatek@0 (novatek,NVT-ts-spi) + live spi0.0 + NVTCapacitivePen.
 controller = "novatek,NVT-ts-spi"
 irq_gpio = 162
-rst_gpio = 98
 pen_support = true
+# Verified: novatek_ts_csot_3k_fw.bin (253,952 B, SPI4 GPIO48..51, IRQ=162, RST=98).
 
 [adsp]
 # Verified from TB322FC vendor_dtb_06.dts (note: adspslpi size is 0x3a80000, NOT erhai 0x5080000).
@@ -102,8 +173,8 @@ soccp_base = 0x9ec00000
 soccp_size = 0x180000
 
 [audio]
-# Verified from dtbo_51.dts + live I2C: dual AW882xx/AW88461 SmartPA at 0x34 and 0x37 (NOT erhai 6x AW88261).
-# TODO(batch5): permanently banned from ErhaiAudio; requires dedicated driver with hardware limiter before enabling.
+# Verified from dtbo_51.dts + live I2C: dual AW882xx SmartPA at 0x34 and 0x37 (NOT erhai 6x AW88261).
+# Permanently disabled until a dedicated AW88461 driver with hardware attenuation/protection is built.
 enabled = false
 smartpa_addresses = [0x34, 0x37]
 
@@ -143,7 +214,8 @@ firmware_path = "Sm8750Video-elden/vpu35_4v.mbn"
 enabled = true
 
 [sensors]
-# Verified from TB322FC vendor_dtb_06.dts + dtbo_51.dts + elden-linux ramoops@0xc2000000 & live boot FDT.
+# Verified from TB322FC vendor_dtb_06.dts + dtbo_51.dts + elden-linux ramoops@0xc2000000.
+# Live-verified against ABL reserved-memory FDT on TB322FC (16 GB RAM).
 reserved = [
     ["gunyah-hyp", 0x80000000, 0x1200000],
     ["cpucp", 0x81200000, 0x200000],
@@ -305,7 +377,7 @@ trace_sdam_offset = 0x72
 pon_log_ppids = [0x074, 0x075]
 
 # Route 1 (Locked Bootloader / Verified Green) contract verified against
-# stock TB322FC boot.img, vbmeta.img, and rawprogram4.xml.
+# winpc-assets/images/boot.img, vbmeta.img, and rawprogram4.xml.
 [boot.verified_avb]
 pubkey_sha1 = "2597c218aae470a130f61162feaae70afd97f011"
 algorithm = "SHA256_RSA4096"

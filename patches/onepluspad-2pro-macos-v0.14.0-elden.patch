@@ -1321,7 +1321,7 @@ index 25cac14..c8eda0a 100644
  };
  
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index d4ecfc9..96137aa 100644
+index d4ecfc9..cc14dd7 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
 @@ -34,18 +34,20 @@
@@ -1744,7 +1744,15 @@ index d4ecfc9..96137aa 100644
  class ErhaiTouchHID : public IOService {
      OSDeclareDefaultStructors(ErhaiTouchHID)
      Pin bus[4]{}, interrupt{};
-@@ -199,8 +527,10 @@ class ErhaiTouchHID : public IOService {
+@@ -193,14 +521,17 @@ class ErhaiTouchHID : public IOService {
+     IONotifier *sleepNotifier = nullptr;
+     void *pendingSleepRef = nullptr;
+     volatile uint32_t stopping = 0, running = 0;
+-    volatile uint32_t displayDark = 0, systemAsleep = 0;
++    volatile uint32_t displayDark = 0, systemAsleep = 0, coldWakeReloadPending = 0;
++    bool dpuColdEnabled = false;
+     bool configured = false, wide = false, recoveryPending = false;
+     uint8_t bootFwVer = 0;
      erhaitouch::TouchWakeMachine wakeState{};
      uint32_t publishedWakes = ~0u, publishedReloads = ~0u, publishedSkips = ~0u;
      bool publishedAsleep = false;
@@ -1756,7 +1764,7 @@ index d4ecfc9..96137aa 100644
      static IOReturn sleepWakeEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t);
      IOWorkLoop *pollLoop = nullptr;
      IOTimerEventSource *pollTimer = nullptr;
-@@ -221,6 +551,8 @@ class ErhaiTouchHID : public IOService {
+@@ -221,6 +552,8 @@ class ErhaiTouchHID : public IOService {
      PatRotation rotation{};
      bool contactsDown = false;
      ErhaiStylusHID *pen=nullptr;
@@ -1765,7 +1773,7 @@ index d4ecfc9..96137aa 100644
      erhaitouch::stylus::NtPen penCodec{};
      uint32_t penWanted=0;
      uint8_t penApplied=0;
-@@ -237,8 +569,10 @@ class ErhaiTouchHID : public IOService {
+@@ -237,8 +570,10 @@ class ErhaiTouchHID : public IOService {
      // Native multi-touch screen (TouchScreenHid.h, TouchNative.h) and dev-only injection
      // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311, 8 ms frame step).
      bool injectEnabled = false;
@@ -1776,7 +1784,7 @@ index d4ecfc9..96137aa 100644
      IONotifier *eventPublished = nullptr;
      IOLock *screenLock = nullptr;
      NativeRouter nativeRouter{};
-@@ -246,8 +580,7 @@ class ErhaiTouchHID : public IOService {
+@@ -246,8 +581,7 @@ class ErhaiTouchHID : public IOService {
      const char *volatile nativeDriver = "none";
      volatile int32_t nativeDispInt = -1, nativeBuiltIn = -1, nativeCollection = -1, nativeUuidOnService = -1;
      volatile uint32_t nativePage = 0, nativeUsage = 0;
@@ -1786,7 +1794,7 @@ index d4ecfc9..96137aa 100644
  
      // Dev-only touch frame injection (allocated dynamically when erhai-touch-inject=1).
      IOLock *injectLock = nullptr;
-@@ -293,7 +626,7 @@ class ErhaiTouchHID : public IOService {
+@@ -293,7 +627,7 @@ class ErhaiTouchHID : public IOService {
      }
      static bool eventServicePublished(void *target, void *, IOService *service, IONotifier *);
      bool publishNative();
@@ -1795,7 +1803,7 @@ index d4ecfc9..96137aa 100644
      void deliverNative(const NativeOut &o);
      void publishNativeProps();
      void processContacts(const InjectPoint *pts, unsigned count);
-@@ -444,7 +777,6 @@ OSDefineMetaClassAndStructors(ErhaiTouchHID, IOService)
+@@ -444,7 +778,6 @@ OSDefineMetaClassAndStructors(ErhaiTouchHID, IOService)
  
  namespace {
  ErhaiTouchHID *volatile gTouch = nullptr;
@@ -1803,7 +1811,7 @@ index d4ecfc9..96137aa 100644
  struct sysctl_oid gOidTouchNative{}, gOidTouchInject{};
  bool gRegisteredNative = false, gRegisteredInject = false;
  
-@@ -515,7 +847,7 @@ void ErhaiTouchHID::publishNativeProps() {
+@@ -515,7 +848,7 @@ void ErhaiTouchHID::publishNativeProps() {
      bool published = false;
      if (screenLock) {
          IOLockLock(screenLock);
@@ -1812,7 +1820,7 @@ index d4ecfc9..96137aa 100644
          published = screen != nullptr;
          IOLockUnlock(screenLock);
      }
-@@ -534,6 +866,7 @@ void ErhaiTouchHID::publishNativeProps() {
+@@ -534,6 +867,7 @@ void ErhaiTouchHID::publishNativeProps() {
      setProperty("ErhaiTouchNativeCancels", uint64_t(nativeRouter.cancels), 64);
      setProperty("ErhaiTouchNativePalms", uint64_t(nativeRouter.palms), 64);
      setProperty("ErhaiTouchNativeMaxFingers", uint64_t(nativeRouter.maxFingers), 64);
@@ -1820,7 +1828,7 @@ index d4ecfc9..96137aa 100644
      setProperty("ErhaiTouchInjectEnabled", injectEnabled);
      if (injectEnabled) {
          setProperty("ErhaiTouchInjectPlayed", uint64_t(injectPlayed), 64);
-@@ -560,6 +893,14 @@ bool ErhaiTouchHID::eventServicePublished(void *target, void *, IOService *servi
+@@ -560,6 +894,14 @@ bool ErhaiTouchHID::eventServicePublished(void *target, void *, IOService *servi
              const OSNumber *us = OSDynamicCast(OSNumber, service->getProperty("PrimaryUsage"));
              self->nativePage = pg ? pg->unsigned32BitValue() : 0;
              self->nativeUsage = us ? us->unsigned32BitValue() : 0;
@@ -1835,7 +1843,7 @@ index d4ecfc9..96137aa 100644
              // Attach displayUUID to the event service in first-publish, before WindowServer/BackBoard reads it.
              const char *loggedUuid = "none";
              if (OSString *uuid = OSDynamicCast(OSString, provider->getProperty("displayUUID"))) {
-@@ -586,9 +927,7 @@ bool ErhaiTouchHID::eventServicePublished(void *target, void *, IOService *servi
+@@ -586,9 +928,7 @@ bool ErhaiTouchHID::eventServicePublished(void *target, void *, IOService *servi
  
  bool ErhaiTouchHID::publishNative() {
      char uuid[40]{};
@@ -1846,7 +1854,7 @@ index d4ecfc9..96137aa 100644
  
      auto *s = new ErhaiTouchScreenHID;
      if (!s || !s->init()) {
-@@ -596,6 +935,7 @@ bool ErhaiTouchHID::publishNative() {
+@@ -596,6 +936,7 @@ bool ErhaiTouchHID::publishNative() {
          IOLog("ErhaiTouch: native screen init failed\n");
          return false;
      }
@@ -1854,7 +1862,7 @@ index d4ecfc9..96137aa 100644
      s->setProperty("Built-In", true);
      s->setProperty("DisplayIntegrated", true);
      s->setProperty("DigitizerCollectionDispatch", true);
-@@ -622,23 +962,36 @@ bool ErhaiTouchHID::publishNative() {
+@@ -622,23 +963,36 @@ bool ErhaiTouchHID::publishNative() {
      return true;
  }
  
@@ -1905,7 +1913,7 @@ index d4ecfc9..96137aa 100644
  }
  
  void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
-@@ -646,20 +999,20 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
+@@ -646,20 +1000,20 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
      bool published = false;
      if (screenLock) {
          IOLockLock(screenLock);
@@ -1929,7 +1937,7 @@ index d4ecfc9..96137aa 100644
               __atomic_load_n(&nativeSent, __ATOMIC_RELAXED), __atomic_load_n(&nativeErrors, __ATOMIC_RELAXED),
               __atomic_load_n(&nativeDropped, __ATOMIC_RELAXED), nativeRouter.downs, nativeRouter.ups,
               nativeRouter.cancels, nativeRouter.palms, nativeRouter.full, nativeRouter.maxFingers,
-@@ -740,17 +1093,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+@@ -740,17 +1094,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
      unsigned mask = 0;
      NativeContact nc[10];
      unsigned outCount = 0;
@@ -1960,7 +1968,7 @@ index d4ecfc9..96137aa 100644
      deliverNative(no);
  }
  
-@@ -875,7 +1239,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
+@@ -875,7 +1240,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
      end();
      IOLog("ErhaiTouch: trim %02x %02x %02x %02x %02x %02x\n", id[0],id[1],id[2],id[3],id[4],id[5]);
      // Byte two is unmasked in the silicon trim table.
@@ -1969,7 +1977,7 @@ index d4ecfc9..96137aa 100644
          IOLog("ErhaiTouch: trim prefix RX %02x %02x; GPIO48..51 high mask=%x low mask=%x output mismatch=%x\n",
                addressRx, dummyRx, seenHigh, seenLow, mismatched);
          return false;
-@@ -886,8 +1250,8 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
+@@ -886,8 +1251,8 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
      word(0x1fb43e, 0x69); IOSleep(5);
      struct Part { uint32_t addr, offset, size, crc; };
      constexpr Part parts[] = {
@@ -1980,7 +1988,7 @@ index d4ecfc9..96137aa 100644
      };
      for (unsigned i=0; i<2; ++i) {
          uint32_t reg = 0x1fcc30 + 16*i;
-@@ -917,7 +1281,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
+@@ -917,7 +1282,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
      IOSleep(35);
      word(0x130950,0x017b,2);
      for (unsigned n=0; n<10; ++n) { IOSleep(10); read(0x130950,&state,1); if (!state) {penKnown=false;applyPenScan();return true;} }
@@ -1989,7 +1997,7 @@ index d4ecfc9..96137aa 100644
  }
  
  bool ErhaiTouchHID::report() {
-@@ -980,15 +1344,15 @@ bool ErhaiTouchHID::report() {
+@@ -980,15 +1345,15 @@ bool ErhaiTouchHID::report() {
          int y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
          if (x >= width || y >= height) continue;
          mask |= 1u << (id - 1);
@@ -2008,7 +2016,20 @@ index d4ecfc9..96137aa 100644
      if (!t || __atomic_load_n(&t->stopping, __ATOMIC_ACQUIRE)) return;
      if (__atomic_exchange_n(&t->displayDark, dark, __ATOMIC_ACQ_REL) != dark)
          t->kickWorker();
-@@ -1055,6 +1419,7 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
+@@ -1013,7 +1378,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+         self->kickWorker();
+         break;
+     case kIOMessageSystemWillNotSleep:
++        __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
++        self->kickWorker();
++        break;
+     case kIOMessageSystemHasPoweredOn:
++        if (self->dpuColdEnabled)
++            __atomic_store_n(&self->coldWakeReloadPending, 1u, __ATOMIC_RELEASE);
+         __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
+         self->kickWorker();
+         break;
+@@ -1055,6 +1425,7 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
  
  // Both execution paths serialize SPI transfers on their sole worker through TouchWakeMachine.
  uint32_t ErhaiTouchHID::serviceStep() {
@@ -2016,7 +2037,7 @@ index d4ecfc9..96137aa 100644
      struct Ops {
          ErhaiTouchHID *self;
          void onSleep() {
-@@ -1063,8 +1428,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -1063,8 +1434,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
              self->cancelAllTouches();
              self->ackPendingSleep();
          }
@@ -2026,16 +2047,19 @@ index d4ecfc9..96137aa 100644
              uint32_t want = __atomic_load_n(&self->penWanted, __ATOMIC_ACQUIRE);
              const uint8_t applied = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
              if (!self->penKnown || want != applied) {
-@@ -1092,7 +1456,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -1091,8 +1461,10 @@ uint32_t ErhaiTouchHID::serviceStep() {
+         }
      } ops{this};
  
++    if (!shouldSleep() && __atomic_exchange_n(&coldWakeReloadPending, 0u, __ATOMIC_ACQ_REL))
++        wakeState.requestRecovery();
      if (recoveryPending) wakeState.requestRecovery();
 -    const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live(), nativeDeferredStartMs != 0);
 +    const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live());
      recoveryPending = wakeState.forceReload;
      const bool asleepNow = wakeState.asleep();
      if (asleepNow != publishedAsleep || wakeState.wakes != publishedWakes ||
-@@ -1124,6 +1488,7 @@ void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
+@@ -1124,6 +1496,7 @@ void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
  void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t waitMs) {
      if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
          sm8750irq::generation(event) != seen ||
@@ -2043,7 +2067,7 @@ index d4ecfc9..96137aa 100644
          (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
          (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE)))
          return;
-@@ -1139,6 +1504,7 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
+@@ -1139,6 +1512,7 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
                                       mach_absolute_time() + waitAbs, leewayAbs);
      if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
          sm8750irq::generation(event) != seen ||
@@ -2051,7 +2075,7 @@ index d4ecfc9..96137aa 100644
          (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
          (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE))) {
          clear_wait(current_thread(), THREAD_AWAKENED);
-@@ -1169,6 +1535,7 @@ void ErhaiTouchHID::irqThread(void *context, wait_result_t) {
+@@ -1169,6 +1543,7 @@ void ErhaiTouchHID::irqThread(void *context, wait_result_t) {
  void ErhaiTouchHID::releaseBus() {
      unregisterTouchSysctls();
      __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
@@ -2059,7 +2083,7 @@ index d4ecfc9..96137aa 100644
      if (sleepNotifier) {
          sleepNotifier->remove();
          sleepNotifier = nullptr;
-@@ -1191,6 +1558,13 @@ void ErhaiTouchHID::releaseBus() {
+@@ -1191,6 +1566,13 @@ void ErhaiTouchHID::releaseBus() {
      ackPendingSleep();
      OSSafeReleaseNULL(firmware);
      if (eventPublished) { eventPublished->remove(); eventPublished = nullptr; }
@@ -2073,7 +2097,7 @@ index d4ecfc9..96137aa 100644
      if (screen) {
          cancelAllTouches();
          IOLockLock(screenLock);
-@@ -1205,6 +1579,17 @@ void ErhaiTouchHID::releaseBus() {
+@@ -1205,6 +1587,17 @@ void ErhaiTouchHID::releaseBus() {
      if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
      if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
      if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
@@ -2091,16 +2115,17 @@ index d4ecfc9..96137aa 100644
      if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
      if (configured) {
          interrupt.regs[2]=interrupt.intr;
-@@ -1218,6 +1603,8 @@ void ErhaiTouchHID::releaseBus() {
+@@ -1218,6 +1611,9 @@ void ErhaiTouchHID::releaseBus() {
  
  bool ErhaiTouchHID::start(IOService *provider) {
      injectEnabled = bootArgU32("erhai-touch-inject", 0) != 0;
 +    fixedRotate = bootArgU32("erhai-touch-fixed-rotate", 0) == 90 ? 90 : 0;
 +    wakeState.reloadOnWake = (bootArgU32("sm8750-dpu-panel", 0) == 1);
++    dpuColdEnabled = (bootArgU32("sm8750-dpu", 0) >= 2 && bootArgU32("sm8750-dpu-cold", 3) >= 1);
      uint64_t cntfrq = 0;
      __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
      halfCycleTicks = spiHalfCycleTicks(cntfrq, spiMaxHz);
-@@ -1263,6 +1650,25 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1263,6 +1659,25 @@ bool ErhaiTouchHID::start(IOService *provider) {
      if(!pen->start(this)){pen->detach(this);OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
      pen->registerService();
  
@@ -2126,7 +2151,7 @@ index d4ecfc9..96137aa 100644
      screenLock = IOLockAlloc();
      if (!screenLock) { releaseBus(); IOService::stop(provider); return false; }
      if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
-@@ -1270,15 +1676,6 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1270,15 +1685,6 @@ bool ErhaiTouchHID::start(IOService *provider) {
                                                              eventServicePublished, this, nullptr);
          matching->release();
      }
@@ -2142,7 +2167,7 @@ index d4ecfc9..96137aa 100644
      if (injectEnabled) {
          injectLock = IOLockAlloc();
          injectNext = static_cast<InjectScript *>(IOMallocZeroData(sizeof(InjectScript)));
-@@ -1293,8 +1690,12 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1293,8 +1699,12 @@ bool ErhaiTouchHID::start(IOService *provider) {
      const bool irqOk = irqPin.open("ErhaiTouch", irq, reinterpret_cast<uintptr_t>(interrupt.regs),
                                     sm8750irq::tlmm::Trigger::falling, why, sizeof why, false);
      registerTouchSysctls(this, irqOk && injectEnabled);
@@ -4320,7 +4345,7 @@ index 0000000..ca54e2f
 +
 +}  // namespace goprotate
 diff --git a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-index 6cd6925..4c1f203 100644
+index 6cd6925..1c3af71 100644
 --- a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 @@ -49,6 +49,7 @@
@@ -4389,7 +4414,15 @@ index 6cd6925..4c1f203 100644
      }
  }
  
-@@ -854,8 +875,16 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -850,12 +871,23 @@ bool NativeGopDisplay::start(IOService *provider)
+     GOPLOG("start on %s (ADT %s)\n", provider->getName(), node ? node->getName() : "?");
+     uint64_t number = 0;
+     // Linux lists the panel's modes preferred first (panel-novatek-nt36536.c novatek_get_modes); the boot chain scans that one out.
+-    fRefreshHz = sm8750dpu::kModes[0].hz;
++    uint32_t dpuMode = 0;
++    PE_parse_boot_argn("sm8750-dpu-mode", &dpuMode, sizeof(dpuMode));
++    constexpr unsigned kDpuModeCount = sizeof(sm8750dpu::kModes) / sizeof(sm8750dpu::kModes[0]);
++    fRefreshHz = sm8750dpu::kModes[dpuMode < kDpuModeCount ? dpuMode : 0].hz;
      uint32_t builtin = 0;
      PE_parse_boot_argn("native-gop-display-builtin", &builtin, sizeof(builtin));
      fBuiltin = builtin == 1;
@@ -4406,7 +4439,7 @@ index 6cd6925..4c1f203 100644
      char mm[32] = {};
      if (PE_parse_boot_arg_str("native-gop-display-mm", mm, sizeof(mm))) {
          uint32_t w = 0, h = 0;
-@@ -984,7 +1013,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -984,7 +1016,7 @@ bool NativeGopDisplay::start(IOService *provider)
      PE_parse_boot_argn("sm8750-dpu-flip", &dpuFlip, sizeof(dpuFlip));
      unsigned flip = dpuLevel >= 2 && dpuFlip >= 4 ? 1 : 0;
      PE_parse_boot_argn("native-gop-display-flip", &flip, sizeof(flip));
@@ -4415,7 +4448,7 @@ index 6cd6925..4c1f203 100644
      unsigned hwCursor = 1;
      PE_parse_boot_argn("native-gop-display-hw-cursor", &hwCursor, sizeof(hwCursor));
      fHwCursor = false;
-@@ -1028,7 +1057,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -1028,7 +1060,7 @@ bool NativeGopDisplay::start(IOService *provider)
                 fVblIdleStop ? "stops while nothing moves (native-gop-display-vbl=2)" : "runs while the display is on");
      if (!readFramebuffer())
          return false;
@@ -4424,7 +4457,7 @@ index 6cd6925..4c1f203 100644
                                                                           kIODirectionInOut);
      if (memory) {
          fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-@@ -1039,7 +1068,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -1039,7 +1071,7 @@ bool NativeGopDisplay::start(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -4433,7 +4466,7 @@ index 6cd6925..4c1f203 100644
      // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
      // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
      // 2026-11-12), a graphics boot's is cleared to black; native-gop-display-fill=0xRRGGBB paints a colour, -bars=1 the colour bars.
-@@ -1057,9 +1086,9 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -1057,9 +1089,9 @@ bool NativeGopDisplay::start(IOService *provider)
      if (plan.kind == gopcompose::StartFill::Bars) {
          drawBars();
      } else if (plan.kind != gopcompose::StartFill::Keep) {
@@ -4446,7 +4479,7 @@ index 6cd6925..4c1f203 100644
                  row[x] = plan.pixel;
          }
      }
-@@ -1158,6 +1187,33 @@ void NativeGopDisplay::stop(IOService *provider)
+@@ -1158,6 +1190,33 @@ void NativeGopDisplay::stop(IOService *provider)
      fRow = nullptr;
      fLine = nullptr;
      fOverlayRow = nullptr;
@@ -4480,7 +4513,7 @@ index 6cd6925..4c1f203 100644
      if (fThumbLuma)
          IOFree(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
      if (fThumbCount)
-@@ -3101,11 +3157,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
+@@ -3101,11 +3160,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
              return ENOTSUP;
      } else {
          const auto *display = read->display;
@@ -4495,7 +4528,7 @@ index 6cd6925..4c1f203 100644
          width = GOP_SHOT_WIDTH;
          height = GOP_SHOT_HEIGHT;
      }
-@@ -3167,10 +3223,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
+@@ -3167,10 +3226,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
                                                            diagnose ? &dpuDiagnostics : nullptr, nullptr, nullptr)
                                  : kIOReturnNotFound;
      OSSafeReleaseNULL(dpu);
@@ -4507,7 +4540,7 @@ index 6cd6925..4c1f203 100644
      if (request.error)
          return request.error;
      if (!req->oldptr)
-@@ -3306,6 +3360,42 @@ bool NativeGopDisplay::ensureBuffers()
+@@ -3306,6 +3363,42 @@ bool NativeGopDisplay::ensureBuffers()
          GOPLOG("no memory for the row buffers\n");
          return false;
      }
@@ -4550,7 +4583,7 @@ index 6cd6925..4c1f203 100644
      fTables->init();
      fLine = line;
      return true;
-@@ -3369,19 +3459,20 @@ struct NativeGopDisplay::BandWork {
+@@ -3369,19 +3462,20 @@ struct NativeGopDisplay::BandWork {
      BandResult *result;
      IOLock *doneLock;
      uint32_t *pending;
@@ -4577,7 +4610,7 @@ index 6cd6925..4c1f203 100644
      const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
      const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
      auto *scaleRows = scaled ? static_cast<uint32_t *>(IOMalloc(scaleBytes)) : nullptr;
-@@ -3396,65 +3487,110 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
+@@ -3396,65 +3490,110 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
              if (x >= geometry.destination.x && x < geometry.destination.right())
                  xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
      }
@@ -4725,7 +4758,7 @@ index 6cd6925..4c1f203 100644
      IOLockLock(w->doneLock);
      if (*w->pending)
          --*w->pending;
-@@ -3547,7 +3683,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3547,7 +3686,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          bzero(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
          bzero(fThumbCount, kThumbCols * kThumbRows * sizeof(uint32_t));
      }
@@ -4734,7 +4767,7 @@ index 6cd6925..4c1f203 100644
      const uint64_t width = fVideo.v_width, height = fVideo.v_height;
      const bool halfFloat = haveBase && baseRows.format == gopcompose::kFormatRGhA;
      bool aborted = false;
-@@ -3559,9 +3695,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3559,9 +3698,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      unsigned bandCount = 0;
      for (unsigned i = 0; i < plan.count && bandCount < 16; i++) {
          const Rect &r = plan.rect[i];
@@ -4762,7 +4795,7 @@ index 6cd6925..4c1f203 100644
              works[bandCount].owner = this;
              works[bandCount].base = &baseRows;
              works[bandCount].cursor = &cursorRows;
-@@ -3575,6 +3727,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3575,6 +3730,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
              works[bandCount].rect = {r.x, slice.y0, r.w, slice.y1 - slice.y0};
              works[bandCount].job = job;
              works[bandCount].result = &results[bandCount];
@@ -4770,7 +4803,7 @@ index 6cd6925..4c1f203 100644
              ++bandCount;
          }
      }
-@@ -3596,13 +3749,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3596,13 +3752,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          if (started) {
              thread_deallocate(thread);
          } else {
@@ -4786,7 +4819,7 @@ index 6cd6925..4c1f203 100644
      }
      if (bandLock) {
          IOLockLock(bandLock);
-@@ -3632,8 +3785,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3632,8 +3788,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          // row partition and without concurrent writes to fThumbLuma/fThumbCount.
          __asm__ volatile("dsb sy" ::: "memory");
          for (uint64_t y = 0; y < height; y += kSampleStep) {
@@ -4803,7 +4836,7 @@ index 6cd6925..4c1f203 100644
          }
      }
      if (plan.damage && !refresh && !aborted && haveBase)   // a frame from its region: what it left out must still be on the panel
-@@ -3688,10 +3847,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3688,10 +3850,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      }
      if (refresh)
          return false;
@@ -4820,7 +4853,7 @@ index 6cd6925..4c1f203 100644
      if (!fFirstLitLogged && stats.samples && fLastLitPerMille >= 500) {   // the login window (or a desktop) reached the panel
          fFirstLitLogged = true;
          uint64_t nowNs = 0;
-@@ -3731,7 +3892,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
+@@ -3731,7 +3895,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
          const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
          gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables);
          const uint32_t wanted = fLine[x];
@@ -4831,6 +4864,945 @@ index 6cd6925..4c1f203 100644
          if (shown != wanted && !bad++) {
              fAuditX = x;
              fAuditY = y;
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuCold.h b/drivers/soc/display/Sm8750Dpu/DpuCold.h
+index 36d99c3..c0518f0 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuCold.h
++++ b/drivers/soc/display/Sm8750Dpu/DpuCold.h
+@@ -33,6 +33,7 @@
+ #include <stdint.h>
+ #include "DpuSurvey.h"
+ #include "DpuPanel.h"
++#include "DpuColdLink.h"
+ 
+ namespace sm8750dpu {
+ namespace cold {
+@@ -546,26 +547,42 @@ struct Run {
+     ms(kPanelOnMs[1]);
+     pin(kPanelVsnGpio, true);
+     ms(kPanelOnMs[2]);
+-    pin(kPanelResetGpio, true);
+-    ms(kPanelResetMs[0]);
+-    pin(kPanelResetGpio, false);
+-    ms(kPanelResetMs[1]);
+-    pin(kPanelResetGpio, true);
+-    ms(kPanelResetMs[2]);
+-    if (!r.ok) return false;
+-    commandMode();
+-    at("on-commands");
+-    const uint8_t *b = kPanelOn;
+-    for (unsigned c = 0; c < kPanelOnCount; ++c, b += 1 + b[0])
+-      if (!dcs(b + 1, b[0])) return fail("an on-command was not sent");
+-    at("sleep-out");
+-    if (!dcs1(panel::kDcsSleepOut)) return fail("sleep-out was not sent");
+-    ms(kPanelSleepOutMs);
+-    at("display-on");
+-    if (!dcs1(panel::kDcsDisplayOn)) return fail("display-on was not sent");
+-    ms(kPanelDisplayOnMs);
+-    videoMode();
+-    return r.ok;
++    // Bonded-DSI NT36536 (elden Q28) intermittently times out on the first DCS write after reset;
++    // retry reset + host reset + on-commands up to 3 attempts before failing.
++    for (unsigned attempt = 0; attempt < 3; ++attempt) {
++      pin(kPanelResetGpio, true);
++      ms(kPanelResetMs[0]);
++      pin(kPanelResetGpio, false);
++      ms(kPanelResetMs[1]);
++      pin(kPanelResetGpio, true);
++      ms(kPanelResetMs[2]);
++      if (!r.ok) return false;
++      commandMode();
++      at("on-commands");
++      bool cmdsOk = true;
++      const uint8_t *b = kPanelOn;
++      for (unsigned c = 0; c < kPanelOnCount; ++c, b += 1 + b[0]) {
++        if (!dcs(b + 1, b[0])) {
++          cmdsOk = false;
++          break;
++        }
++      }
++      if (cmdsOk) {
++        at("sleep-out");
++        if (!dcs1(panel::kDcsSleepOut)) return fail("sleep-out was not sent");
++        ms(kPanelSleepOutMs);
++        at("display-on");
++        if (!dcs1(panel::kDcsDisplayOn)) return fail("display-on was not sent");
++        ms(kPanelDisplayOnMs);
++        videoMode();
++        return r.ok;
++      }
++      if (attempt + 1 >= 3) return fail("an on-command was not sent");
++      resetHosts();
++      pin(kPanelResetGpio, false);
++      ms(kPanelOnMs[2]);
++    }
++    return false;
+   }
+ 
+   // The undo of a power-off that stopped before the panel lost power: whatever of display-off / sleep-in went out is taken back.
+@@ -944,5 +961,139 @@ void interruptsOn(Io &io, const Snapshot &s)
+   io.wr(kMdp + kTopIntrEn, s.intrEn);
+ }
+ 
++
++// Same-pixel-clock porch-only mode switch (e.g. elden CSOT PP8807HB1-1 120 <-> 165/144/90/60 Hz:
++// all modes share the exact 172.87 MHz compressed pclk / 758.65 MHz C-PHY PLL, differing only in
++// DSI/INTF porches and INTF_PROG_FETCH_START). Caller stops INTF1/2 timing engines before calling
++// and restarts them afterwards; ModeBackup enables instant rollback if engines fail to advance.
++inline bool samePixelClock(const Mode &a, const Mode &b)
++{
++  const LinkTiming ta = linkTiming(a), tb = linkTiming(b);
++  const uint64_t pa = uint64_t(ta.htotal) * ta.vtotal * a.hz;
++  const uint64_t pb = uint64_t(tb.htotal) * tb.vtotal * b.hz;
++  if (!pa || !pb) return false;
++  const uint64_t diff = pa > pb ? pa - pb : pb - pa;
++  return diff * 200 <= pa;   // <= 0.5%
++}
++
++struct ModeBackup {
++  bool valid = false;
++  uint32_t dsiCtrl[2] = {}, dsiTiming[2][5] = {};
++  uint32_t intfTiming[2][7] = {}, progFetch[2] = {}, intfCfg[2] = {};
++  uint32_t newProgFetch = 0;
++  uint32_t targetHz = 0;
++};
++
++template <class Io>
++bool applyModeTiming(Io &io, const Mode &target, ModeBackup *backup, const char **why)
++{
++  if (!samePixelClock(kModes[0], target)) {
++    if (why) *why = "target mode pixel clock differs from boot mode (>0.5%)";
++    return false;
++  }
++  Image im{};
++  if (!image(target, &im)) {
++    if (why) *why = "mode timing image calculation failed";
++    return false;
++  }
++  const uint32_t oldActiveH = io.rd(kDsi[0] + kDsiActiveH);
++  const uint32_t oldActive = ((oldActiveH >> 16) & 0xffffu) - (oldActiveH & 0xffffu);
++  if (oldActive != im.timing.active) {
++    if (why) *why = "live DSI active width does not match mode";
++    return false;
++  }
++  const uint32_t oldHsync = io.rd(slices::intfReg(1, kIntfHsyncCtl));
++  const uint32_t oldHtotal = (oldHsync >> 16) & 0xffffu;
++  const uint32_t oldPeriod = io.rd(slices::intfReg(1, kIntfVsyncPeriod));
++  if (!oldHtotal || !oldPeriod) {
++    if (why) *why = "live INTF1 timing unreadable";
++    return false;
++  }
++  constexpr uint32_t kDsiOffs[5] = {kDsiActiveH, kDsiActiveV, kDsiTotal, kDsiActiveHsync, kDsiVsyncVpos};
++  constexpr uint32_t kIntfOffs[7] = {kIntfHsyncCtl, kIntfVsyncPeriod, kIntfVsyncWidth, kIntfDispVStart,
++                                     kIntfDispVEnd, kIntfDispHctl, kIntfDataHctl};
++  const uint32_t dsiVals[5] = {im.dsi.activeH, im.dsi.activeV, im.dsi.total, im.dsi.activeHsync, im.dsi.vsyncVpos};
++  const uint32_t intfVals[7] = {im.intf.hsyncCtl, im.intf.vsyncPeriod, im.intf.vsyncWidth, im.intf.dispVStart,
++                                im.intf.dispVEnd, im.intf.dispHctl, im.intf.dataHctl};
++  ModeBackup b{};
++  b.valid = true;
++  b.targetHz = target.hz;
++  for (unsigned l = 0; l < 2; ++l) {
++    b.dsiCtrl[l] = io.rd(kDsi[l] + kDsiCtrl);
++    for (unsigned k = 0; k < 5; ++k) b.dsiTiming[l][k] = io.rd(kDsi[l] + kDsiOffs[k]);
++    b.intfCfg[l] = io.rd(slices::intfReg(l + 1, kIntfConfig));
++    b.progFetch[l] = io.rd(slices::intfReg(l + 1, kIntfProgFetch));
++    for (unsigned k = 0; k < 7; ++k) b.intfTiming[l][k] = io.rd(slices::intfReg(l + 1, kIntfOffs[k]));
++  }
++  uint32_t newFetch = b.progFetch[0];
++  if ((b.intfCfg[0] & panel::kIntfConfigProgFetch) && b.progFetch[0] > 0 && b.progFetch[0] < oldPeriod) {
++    uint32_t linesFromEnd = (oldPeriod - b.progFetch[0] + oldHtotal / 2u) / oldHtotal;
++    const uint32_t maxLines = im.timing.vfp > 1u ? im.timing.vfp - 1u : 1u;
++    if (linesFromEnd < 1u) linesFromEnd = 1u;
++    if (linesFromEnd > maxLines) linesFromEnd = maxLines;
++    newFetch = im.intf.vsyncPeriod - linesFromEnd * im.timing.htotal;
++    if (newFetch <= im.intf.dispVEnd || newFetch >= im.intf.vsyncPeriod) newFetch = im.intf.dispVEnd + 1u;
++  }
++  b.newProgFetch = newFetch;
++  if (backup) *backup = b;
++
++  bool ok = true;
++  auto wr = [&](uint64_t pa, uint32_t v) { if (!io.wr(pa, v)) ok = false; };
++  for (unsigned l = 0; l < 2; ++l) {
++    const uint64_t d = kDsi[l];
++    const uint32_t clk = io.rd(d + kDsiClkCtrl);
++    wr(d + kDsiCtrl, b.dsiCtrl[l] & ~panel::kCtrlRun);
++    for (unsigned k = 0; k < 5; ++k) wr(d + kDsiOffs[k], dsiVals[k]);
++    wr(kDsiPhy[l] + kPhyRbuf, 0);
++    wr(kDsiPhy[l] + kPhyRbuf, 1);
++    wr(d + kDsiClkCtrl, clk | slices::kDsiResetClocks);
++    wr(d + slices::kDsiSwReset, 1);
++    io.delayUs(1);
++    wr(d + slices::kDsiSwReset, 0);
++    wr(d + kDsiClkCtrl, clk);
++    wr(d + kDsiCtrl, b.dsiCtrl[l]);
++  }
++  for (unsigned l = 0; l < 2; ++l) {
++    for (unsigned k = 0; k < 7; ++k) wr(slices::intfReg(l + 1, kIntfOffs[k]), intfVals[k]);
++    if (b.intfCfg[l] & panel::kIntfConfigProgFetch) wr(slices::intfReg(l + 1, kIntfProgFetch), newFetch);
++  }
++  wr(slices::ctlReg(0, kCtlIntfFlush), slices::kIntfFlushDsi);
++  wr(slices::ctlReg(0, kCtlFlush), slices::kFlushIntf);
++  if (!ok && why) *why = "store refused during mode timing switch";
++  return ok;
++}
++
++template <class Io>
++bool restoreModeTiming(Io &io, const ModeBackup &b)
++{
++  if (!b.valid) return false;
++  constexpr uint32_t kDsiOffs[5] = {kDsiActiveH, kDsiActiveV, kDsiTotal, kDsiActiveHsync, kDsiVsyncVpos};
++  constexpr uint32_t kIntfOffs[7] = {kIntfHsyncCtl, kIntfVsyncPeriod, kIntfVsyncWidth, kIntfDispVStart,
++                                     kIntfDispVEnd, kIntfDispHctl, kIntfDataHctl};
++  bool ok = true;
++  auto wr = [&](uint64_t pa, uint32_t v) { if (!io.wr(pa, v)) ok = false; };
++  for (unsigned l = 0; l < 2; ++l) {
++    const uint64_t d = kDsi[l];
++    const uint32_t clk = io.rd(d + kDsiClkCtrl);
++    wr(d + kDsiCtrl, b.dsiCtrl[l] & ~panel::kCtrlRun);
++    for (unsigned k = 0; k < 5; ++k) wr(d + kDsiOffs[k], b.dsiTiming[l][k]);
++    wr(kDsiPhy[l] + kPhyRbuf, 0);
++    wr(kDsiPhy[l] + kPhyRbuf, 1);
++    wr(d + kDsiClkCtrl, clk | slices::kDsiResetClocks);
++    wr(d + slices::kDsiSwReset, 1);
++    io.delayUs(1);
++    wr(d + slices::kDsiSwReset, 0);
++    wr(d + kDsiClkCtrl, clk);
++    wr(d + kDsiCtrl, b.dsiCtrl[l]);
++  }
++  for (unsigned l = 0; l < 2; ++l) {
++    for (unsigned k = 0; k < 7; ++k) wr(slices::intfReg(l + 1, kIntfOffs[k]), b.intfTiming[l][k]);
++    if (b.intfCfg[l] & panel::kIntfConfigProgFetch) wr(slices::intfReg(l + 1, kIntfProgFetch), b.progFetch[l]);
++  }
++  wr(slices::ctlReg(0, kCtlIntfFlush), slices::kIntfFlushDsi);
++  wr(slices::ctlReg(0, kCtlFlush), slices::kFlushIntf);
++  return ok;
++}
++
+ }  // namespace cold
+ }  // namespace sm8750dpu
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuNightShift.h b/drivers/soc/display/Sm8750Dpu/DpuNightShift.h
+index bc39a35..ce1692a 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuNightShift.h
++++ b/drivers/soc/display/Sm8750Dpu/DpuNightShift.h
+@@ -1,12 +1,16 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // The composed location-9 white-point matrix and independent brightness correction on 27.3.
+-// This opt-in path retains only changes relative to the boot reference (docs/drivers/dpu-m4-pcc-colour.md).
++// This opt-in path retains only changes relative to the boot reference.
+ #pragma once
+ #include "DpuPcc.h"
+ 
+ namespace sm8750dpu::pcc {
+ 
+-constexpr unsigned kPanelDspps = 0x3;
++// SM8750 DPU 12.0 wires LM0..3 to DSPP0..3 and leaves LM4..7 without a DSPP
++// (linux-sm8750 erhai-v1.0.2 dpu_12_0_sm8750.h:142-224). Unlike Linux dpu_crtc.c:894-912,
++// which skips mixers without a DSPP, require every active LM on the panel path to have one
++// so Night Shift never tints only part of the panel.
++inline bool validPanelDspps(const LivePath &p) { return p.ok && p.dspps != 0 && p.dspps == p.lms; }
+ 
+ class NightShift {
+  public:
+@@ -92,12 +96,15 @@ class NightShift {
+ };
+ 
+ struct PanelPcc {
++  unsigned dspps = 0;
+   Program dspp[kDsppCount]{};
+ };
+ 
+ inline bool same(const PanelPcc &a, const PanelPcc &b)
+ {
+-  for (unsigned d = 0; d < 2; ++d) {
++  if (a.dspps != b.dspps) return false;
++  for (unsigned d = 0; d < kDsppCount; ++d) {
++    if (!((a.dspps >> d) & 1u)) continue;
+     if (a.dspp[d].enabled != b.dspp[d].enabled) return false;
+     for (unsigned o = 0; o < 3; ++o)
+       for (unsigned i = 0; i < 3; ++i)
+@@ -109,9 +116,12 @@ inline bool same(const PanelPcc &a, const PanelPcc &b)
+ template <class Io>
+ bool capturePanelPcc(Io &io, const LivePath &p, PanelPcc &base)
+ {
+-  if (!p.ok || p.dspps != kPanelDspps) return false;
+-  for (unsigned d = 0; d < 2; ++d) {
+-    Program &program = base.dspp[d];
++  if (!validPanelDspps(p)) return false;
++  PanelPcc captured{};
++  captured.dspps = p.dspps;
++  for (unsigned d = 0; d < kDsppCount; ++d) {
++    if (!((p.dspps >> d) & 1u)) continue;
++    Program &program = captured.dspp[d];
+     program.enabled = io.rd(pccReg(d, 0)) & 1u;
+     // Enabling PCC could activate offsets left in a bypassed block.
+     if (!program.enabled && (io.rd(pccReg(d, 4)) || io.rd(pccReg(d, 8)) || io.rd(pccReg(d, 12)))) return false;
+@@ -119,14 +129,17 @@ bool capturePanelPcc(Io &io, const LivePath &p, PanelPcc &base)
+       for (unsigned i = 0; i < 3; ++i)
+         program.words.w[o][i] = io.rd(pccReg(d, kPccCoef[o][i])) & kPccWordMask;
+   }
++  base = captured;
+   return true;
+ }
+ 
+ inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state)
+ {
+   if (state.neutral()) return base;
+-  PanelPcc result;
+-  for (unsigned d = 0; d < 2; ++d) {
++  PanelPcc result{};
++  result.dspps = base.dspps;
++  for (unsigned d = 0; d < kDsppCount; ++d) {
++    if (!((base.dspps >> d) & 1u)) continue;
+     Matrix baseMatrix = identity();
+     if (base.dspp[d].enabled) {
+       for (unsigned o = 0; o < 3; ++o)
+@@ -147,7 +160,7 @@ template <class Io>
+ NightShiftApply updateNightShift(Io &io, const LivePath &path, const PanelPcc &wanted, PanelPcc &last, bool replay)
+ {
+   NightShiftApply update;
+-  if (!path.ok || path.dspps != kPanelDspps || (!replay && same(wanted, last))) return update;
++  if (!validPanelDspps(path) || path.dspps != wanted.dspps || (!replay && same(wanted, last))) return update;
+   update.attempted = true;
+   update.result = applyPrograms(io, path, wanted.dspp);
+   if (update.result.ok) last = wanted;
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
+index 582c379..0c1e727 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
++++ b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
+@@ -9,7 +9,7 @@
+ //   sm8750-dpu-pcc-encode=0               a diagonal as macOS sends it (default: from linear light to the encoded values)
+ //   sm8750-dpu-pcc-negative=1             negative coefficients as two's complement S3.15 (default: clamped to 0)
+ //   sm8750-dpu-pcc-test=R,G,B             a diagonal in thousandths written as the PCC's values after the start (e.g. 1000,1000,500)
+-//   native-gop-display-night-shift=1      the location-9 matrix and correction through DSPP0/1
++//   native-gop-display-night-shift=1      the location-9 matrix and correction through the active DSPPs
+ //   sm8750-dpu-panel=1                    the panel's light sleep with display sleep (NativeGopDisplay calls Sm8750DpuPanel)
+ //   sm8750-dpu-panel-engines=0            DCS only: the timing engines keep running
+ //   sm8750-dpu-panel-hs=1                 DCS in high speed (default: low power, the panel's MIPI_DSI_MODE_LPM)
+@@ -24,7 +24,8 @@
+ //                           call's third argument (logged)
+ //   "Sm8750DpuGammaTable"    p1 = the table's 32-bit words, p2 = how many (fitted when sm8750-dpu-pcc=2 and 771 words)
+ //   "Sm8750DpuPanel"         p1 = on (0 / 1): with sm8750-dpu-panel=1 synchronous, from NativeGopDisplay's copy thread (M5a: display
+-//                           sleep, then the PCC / Night Shift replay inside the wake); Night Shift alone: a notify (M4)
++//                           sleep, then the PCC / Night Shift replay inside the wake); without it, Night Shift follows
++//                           NativeGopDisplay's sm8750-display-power notifications via gDisplayFollow
+ //   "Sm8750DpuNightShiftMatrix"     p1 = nine S31.32 matrix words copied synchronously
+ //   "Sm8750DpuNightShiftCorrection" p1 = the unsigned Q16.16 gain
+ //   "Sm8750DpuNightShiftModeSet"    replay the colour after a display mode change
+@@ -241,7 +242,7 @@ struct Shared {
+   pcc::State color;
+   bool colorDirty = false;
+   pcc::NightShift nightShift;
+-  bool nightShiftDirty = false, modeSet = false;
++  bool nightShiftDirty = false, modeSet = false, displayWake = false;
+   uint32_t nightMatrixCalls = 0, nightCorrectionCalls = 0;
+   uint32_t matrixCalls = 0, matrixRefused = 0, gammaCalls = 0, gammaFits = 0, panelCalls = 0;
+   uint64_t lastRaw[9] = {};
+@@ -422,10 +423,13 @@ void pccUpdate(bool force, const char *why)
+   pccApply(m, why);
+ }
+ 
++bool nightShiftDisplayOff();
++
+ // Caller holds the flip transaction lock through the PCC latch.
+ void nightShiftUpdateLocked(bool replay, const char *why)
+ {
+-  if (gPccBroken || gDisplayOff || gAsleep || gPanelUnsafe) return;
++  const bool displayOff = gA.panel ? gDisplayOff : nightShiftDisplayOff();
++  if (gPccBroken || displayOff || gAsleep || gPanelUnsafe) return;
+   IOLockLock(gLock);
+   const pcc::NightShift state = gS.nightShift;
+   IOLockUnlock(gLock);
+@@ -443,17 +447,21 @@ void nightShiftUpdateLocked(bool replay, const char *why)
+   const pcc::Apply &a = update.result;
+   ++gPccApplies;
+   if (a.ok) {
++    unsigned enMask = 0, first = 0;
++    for (unsigned d = 0; d < kDsppCount; ++d) {
++      if (!((a.dspps >> d) & 1u)) continue;
++      if (!((a.dspps >> first) & 1u)) first = d;
++      enMask |= (a.enable[d] & 1u) << d;
++    }
+     if (changed) {
+-      const auto &l = a.readback[0], &r = a.readback[1];
++      const auto &p = a.readback[first];
+       // Ascending offsets +0x10..+0x30, grouped by input R/G/B.
+-      note("night shift: PCC read back apply %u, %s, en %x/%x, %d us; DSPP0 %05x %05x %05x | %05x %05x %05x | %05x %05x %05x; "
+-           "DSPP1 %05x %05x %05x | %05x %05x %05x | %05x %05x %05x",
+-           gPccApplies, why, a.enable[0], a.enable[1], a.latchUs,
+-           l[0][0], l[1][0], l[2][0], l[0][1], l[1][1], l[2][1], l[0][2], l[1][2], l[2][2],
+-           r[0][0], r[1][0], r[2][0], r[0][1], r[1][1], r[2][1], r[0][2], r[1][2], r[2][2]);
++      note("night shift: PCC read back apply %u, %s, dspps %x, en %x, %d us; DSPP%u %05x %05x %05x | %05x %05x %05x | %05x %05x %05x",
++           gPccApplies, why, a.dspps, enMask, a.latchUs, first,
++           p[0][0], p[1][0], p[2][0], p[0][1], p[1][1], p[2][1], p[0][2], p[1][2], p[2][2]);
+     } else if (replay) {
+-      note("night shift: %s, %s; DSPP0/1 read back (enable %x/%x), one CTL flush latched in %d us, apply %u",
+-           why, state.neutral() ? "base" : "matrix and correction", a.enable[0], a.enable[1], a.latchUs, gPccApplies);
++      note("night shift: %s, %s; dspps %x read back (en %x), one CTL flush latched in %d us, apply %u",
++           why, state.neutral() ? "base" : "matrix and correction", a.dspps, enMask, a.latchUs, gPccApplies);
+     }
+   } else {
+     ++gPccFailures;
+@@ -683,9 +691,9 @@ void serve()
+     gS.wake = false;
+     const int want = gS.panelWant;
+     gS.panelWant = -1;
+-    const bool nightShiftDirty = gS.nightShiftDirty, modeSet = gS.modeSet;
++    const bool nightShiftDirty = gS.nightShiftDirty, modeSet = gS.modeSet, displayWake = gS.displayWake;
+     const uint32_t nightMatrices = gS.nightMatrixCalls, nightCorrections = gS.nightCorrectionCalls;
+-    gS.nightShiftDirty = gS.modeSet = false;
++    gS.nightShiftDirty = gS.modeSet = gS.displayWake = false;
+     const bool colorDirty = gS.colorDirty, matrixLog = gS.matrixLog;
+     uint64_t raw[9];
+     memcpy(raw, gS.lastRaw, sizeof raw);
+@@ -712,12 +720,13 @@ void serve()
+     if (want >= 0 && gA.panel) panelOk = want ? panelWake() : gAsleep || panelSleep();
+     if (colorDirty && gA.pcc) pccUpdate(false, "macOS's matrices");
+     if (gA.nightShift) {
+-      if (want >= 0) {
++      if (want >= 0 && gA.panel) {
+         gDisplayOff = !want;
+         updateSleepFlags();
+       }
+-      if ((want != 1 || panelOk) && (want == 1 || modeSet || nightShiftDirty))
+-        nightShiftUpdate(want == 1 || modeSet, want == 1 ? "display wake" : modeSet ? "display mode set" : "colour update");
++      const bool replayWake = (want == 1 && panelOk) || (!gA.panel && displayWake);
++      if (replayWake || modeSet || nightShiftDirty)
++        nightShiftUpdate(replayWake || modeSet, replayWake ? "display wake" : modeSet ? "display mode set" : "colour update");
+       if (nightMatrices != publishedMatrices) {
+         gService->setProperty("sm8750-dpu-night-shift-matrix-calls", nightMatrices, 32);
+         publishedMatrices = nightMatrices;
+@@ -804,7 +813,7 @@ void worker(void *, wait_result_t)
+     gNightShiftLast = gNightShiftBase;
+     gService->setProperty("sm8750-dpu-night-shift-matrix-calls", uint64_t(0), 32);
+     gService->setProperty("sm8750-dpu-night-shift-correction-calls", uint64_t(0), 32);
+-    note("night shift: %s", gPccBroken ? "PCC base unavailable for DSPP0/1" : "captured base PCC for DSPP0/1");
++    note("night shift: %s (dspps %x, lms %02x)", gPccBroken ? "PCC base unavailable" : "captured base PCC", gPath.dspps, gPath.lms);
+   }
+   if (gA.panel && !gPanelBroken) {
+     sm8750_dpu_slices_stage = 5;
+@@ -837,9 +846,12 @@ bool gSleepOn;
+ sleep_scanout::State gSleepState;
+ IOLock *gSleepProbeLock;
+ sm8750display::Follow gDisplayFollow;
++bool gDisplayFollowStarted, gDisplayFollowOk;
+ uint32_t gWakePending, gDispOnPending, gDispOffPending;
+ uint32_t gWakeSeq, gDispOnSeq, gDispOffSeq;
+ 
++bool nightShiftDisplayOff() { return gDisplayFollow.dark(); }
++
+ IOMemoryMap *sleepMap(uint64_t phys, uint32_t size, bool ro)
+ {
+   IODeviceMemory *m = IODeviceMemory::withRange(phys, size);
+@@ -1263,6 +1275,108 @@ bool coldWake(unsigned seq, bool *rebuilt)
+   return false;
+ }
+ 
++void onDisplayPower(void *, int st)
++{
++  if (st == sm8750display::kOn) sleepProbeEnqueue(&gDispOnPending);
++  else if (st == sm8750display::kOff) sleepProbeEnqueue(&gDispOffPending);
++  if (!gA.panel && gA.nightShift && st == sm8750display::kOn) {
++    if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
++      IOLockLock(lock);
++      gS.displayWake = gS.wake = true;
++      IOLockWakeup(lock, &gS, false);
++      IOLockUnlock(lock);
++    }
++  }
++}
++
++bool startDisplayFollow()
++{
++  if (!gDisplayFollowStarted) {
++    gDisplayFollowStarted = true;
++    gDisplayFollowOk = gDisplayFollow.start(onDisplayPower, nullptr);
++  }
++  return gDisplayFollowOk;
++}
++
++
++unsigned gDpuModeIndex = 0;
++
++bool coldSwitchMode(unsigned modeIdx)
++{
++  constexpr unsigned kModeCount = sizeof(kModes) / sizeof(kModes[0]);
++  if (modeIdx >= kModeCount || !gSleepIntf || !gColdConfigured) return false;
++  const char *why = "closed";
++  const bool open = sleepClockOpen(&why);
++  if (!open) {
++    note("mode: refused (%u Hz): clocks not open (%s)", kModes[modeIdx].hz, why);
++    return false;
++  }
++  auto *intf = reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress());
++  const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
++  const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
++  sleep_scanout::State st{};
++  flipPanelBegin();
++  const auto stopped = sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, true, "open", st);
++  if (!stopped.ok) {
++    flipPanelEnd(false);
++    note("mode: stop engines failed (%s)", stopped.why);
++    return false;
++  }
++  cold::ModeBackup backup{};
++  const char *applyWhy = "";
++  const bool applied = cold::applyModeTiming(gColdIo, kModes[modeIdx], &backup, &applyWhy);
++  auto started = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, st);
++  bool ok = applied && started.ok;
++  if (!ok && backup.valid) {
++    sleep_scanout::State rbSt{};
++    sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, true, "open", rbSt);
++    cold::restoreModeTiming(gColdIo, backup);
++    sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, rbSt);
++    note("mode: switch to %u Hz FAILED (applied=%u why=%s start=%s), rolled back cleanly",
++         kModes[modeIdx].hz, unsigned(applied), applyWhy, started.why);
++  }
++  flipPanelEnd(false);
++  if (!ok) return false;
++  const auto meas = sleep_scanout::measureRateGate(
++      rd, [](uint32_t ms) { IOSleep(ms); }, []() -> uint64_t { return ::nowUs(); },
++      [](const char **w) { return sleepClockOpen(w); }, 200u);
++  __atomic_store_n(&gDpuModeIndex, modeIdx, __ATOMIC_RELAXED);
++  if (gSleepSvc) {
++    gSleepSvc->setProperty("sm8750-dpu-mode", uint64_t(modeIdx), 32);
++    gSleepSvc->setProperty("sm8750-dpu-mode-hz", uint64_t(kModes[modeIdx].hz), 32);
++    if (meas.intf[0].hz) gSleepSvc->setProperty("sm8750-dpu-refresh-mhz", uint64_t(meas.intf[0].hz) * 1000u, 64);
++  }
++  note("mode: switched to mode %u (%u Hz, progFetch %#x): measured intf1=%u Hz (df=%u) intf2=%u Hz (df=%u) over %llu ms",
++       modeIdx, kModes[modeIdx].hz, backup.newProgFetch, meas.intf[0].hz, meas.intf[0].df, meas.intf[1].hz, meas.intf[1].df,
++       (unsigned long long)(meas.elapsedUs / 1000));
++  return true;
++}
++
++int dpuModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  constexpr unsigned kModeCount = sizeof(kModes) / sizeof(kModes[0]);
++  int value = int(__atomic_load_n(&gDpuModeIndex, __ATOMIC_RELAXED));
++  const int err = sysctl_handle_int(oidp, &value, 0, req);
++  if (err || !req->newptr) return err;
++  if (value < 0 || unsigned(value) >= kModeCount) return EINVAL;
++  if (unsigned(value) == __atomic_load_n(&gDpuModeIndex, __ATOMIC_RELAXED)) return 0;
++  return coldSwitchMode(unsigned(value)) ? 0 : EIO;
++}
++
++void registerDpuModeSysctl()
++{
++  static struct sysctl_oid oid;
++  oid.oid_parent = &sysctl__machdep_children;
++  oid.oid_number = OID_AUTO;
++  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  oid.oid_name = "sm8750_dpu_mode";
++  oid.oid_handler = dpuModeSysctl;
++  oid.oid_fmt = "I";
++  oid.oid_descr = "Sm8750Dpu active same-pclk panel mode index (0=120Hz, 1=165Hz, ...)";
++  oid.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid(&oid);
++}
++
+ void sleepScanoutInit(IOService *dpu)
+ {
+   if (!dpu || gSleepSvc || gA.level < 2) return;
+@@ -1274,16 +1388,19 @@ void sleepScanoutInit(IOService *dpu)
+   gSleepDispcc = sleepMap(sleep_scanout::kDispccPage, sleep_scanout::kDispccPageSize, true);
+   gSleepIntf = sleepMap(sleep_scanout::kIntfPage, sleep_scanout::kIntfPageSize, false);
+   if (gSleepOn) coldInit();
++  if (gColdConfigured) {
++    registerDpuModeSysctl();
++    uint32_t reqMode = 0;
++    PE_parse_boot_argn("sm8750-dpu-mode", &reqMode, sizeof reqMode);
++    if (reqMode > 0) coldSwitchMode(reqMode);
++  }
+   dpu->setProperty("IOPlatformSleepAction", sleep_scanout::kPlatformActionPriority, 32);
+   dpu->setProperty("IOPlatformWakeAction", sleep_scanout::kPlatformActionPriority, 32);
+   gSleepProbeLock = IOLockAlloc();
+   if (gSleepProbeLock) {
+     thread_t t = nullptr;
+     if (kernel_thread_start(sleepProbeLoop, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+-    gDisplayFollow.start([](void *, int st) {
+-      if (st == sm8750display::kOn) sleepProbeEnqueue(&gDispOnPending);
+-      else if (st == sm8750display::kOff) sleepProbeEnqueue(&gDispOffPending);
+-    }, nullptr);
++    startDisplayFollow();
+   }
+ }
+ 
+@@ -1345,20 +1462,25 @@ void sleepScanoutPostResume()
+ 
+ void dpuSlicesStart(IOService *dpu)
+ {
++  const bool wantSlices = dpuSlicesWanted() && gA.level && !gService;
++  if (wantSlices && !__atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
++    if (IOLock *lock = IOLockAlloc()) __atomic_store_n(&gLock, lock, __ATOMIC_RELEASE);
++  }
+   sleepScanoutInit(dpu);
+-  if (!dpuSlicesWanted() || gLock) return;
++  if (!dpuSlicesWanted() || gService) return;
+   note("slices: pcc=%u panel=%u (B1d/B1e: these write; the survey above stays read only)%s", gA.pcc,
+        gA.panel, gA.level ? "" : ": sm8750-dpu=0, not started");
+   if (!gA.level) return;
+   gService = dpu;
+   updateSleepFlags();
+-  gLock = IOLockAlloc();
+   thread_t t = nullptr;
+-  if (!gLock || kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
++  if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE) || kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
+     sm8750_dpu_slices_stage = -1;
+     note("slices: FAILED: no lock or no thread; nothing written");
+     return;
+   }
++  if (!gA.panel && gA.nightShift && !startDisplayFollow())
++    note("night shift: display-power follow unavailable; display-off gating and wake PCC replay off");
+   thread_deallocate(t);
+   if (gA.level < 2) dpu->registerService();   // level 2 publishes the shared service in Sm8750Dpu::start
+ }
+@@ -1475,13 +1597,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
+   }
+   if (gA.panel && name->isEqualTo("Sm8750DpuPanel")) {
+     IOLockLock(gLock);
+-    if (!gA.panel && gA.nightShift) {   // M4 without M5a: the display power for the PCC replay, a notify (the worker does the rest)
+-      ++gS.panelCalls;
+-      gS.panelWant = p1 ? 1 : 0;
+-      gS.wake = true;
+-      IOLockWakeup(gLock, &gS, false);
+-      *result = kIOReturnSuccess;
+-    } else if (!gS.panelGate.admit(p1 != nullptr, [](const char *line) { note("%s", line); })) {
++    if (!gS.panelGate.admit(p1 != nullptr, [](const char *line) { note("%s", line); })) {
+       *result = kIOReturnNotReady;
+     } else if (gS.panelBusy) {
+       *result = kIOReturnBusy;
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuSurvey.h b/drivers/soc/display/Sm8750Dpu/DpuSurvey.h
+index 6b52ab3..97d1dbb 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuSurvey.h
++++ b/drivers/soc/display/Sm8750Dpu/DpuSurvey.h
+@@ -158,14 +158,15 @@ ClockGate surveyClocks(Load load, unsigned *loads, bool hwGatedAhb = false)
+ }
+ 
+ // ------------------------------------------------------------------------------------------------------------ the blocks
+-template <class Load>
+-void surveyDpu(Survey &s, Load load)
++template <class Load, class Step>
++void surveyDpu(Survey &s, Load load, Step step)
+ {
+   unsigned n = 0;
+   auto rd = [&](uint64_t pa) {
+     ++n;
+     return load(pa);
+   };
++  step("mdss+top");
+   s.mdssVersion = rd(kMdss + kMdssHwVersion);
+   s.mdssIntr = rd(kMdss + kMdssIntrStatus);
+   TopRegs &t = s.top;
+@@ -182,6 +183,7 @@ void surveyDpu(Survey &s, Load load)
+   t.vsyncSel = rd(kMdp + kTopVsyncSel);
+   t.dceSel = rd(kMdp + kTopDceSel);
+   t.dpPhyIntfSel = rd(kMdp + kTopDpPhyIntfSel);
++  step("pipes");
+   for (unsigned i = 0; i < kPipeCount; ++i) {
+     const uint64_t b = kMdp + kPipes[i].base;
+     PipeRegs &p = s.pipes[i];
+@@ -210,6 +212,7 @@ void surveyDpu(Survey &s, Load load)
+     p.unpack1 = rd(b + kUnpackRec1);
+     p.opMode1 = rd(b + kOpModeRec1);
+   }
++  step("ctls");
+   for (unsigned i = 0; i < kCtlCount; ++i) {
+     const uint64_t b = kMdp + kCtlBase + kCtlStride * i;
+     CtlRegs &c = s.ctls[i];
+@@ -233,6 +236,7 @@ void surveyDpu(Survey &s, Load load)
+     c.intfMaster = rd(b + kCtlIntfMaster);
+     for (unsigned k = 0; k < 4; ++k) c.dsppFlush[k] = rd(b + kCtlDspp0Flush + 4 * k);
+   }
++  step("lms");
+   for (unsigned i = 0; i < kLmCount; ++i) {
+     const uint64_t b = kMdp + kLmBase + kLmStride * i;
+     LmRegs &l = s.lms[i];
+@@ -247,6 +251,7 @@ void surveyDpu(Survey &s, Load load)
+       l.alpha[st] = rd(b + lmStage(st) + kLmConstAlpha);
+     }
+   }
++  step("dspps");
+   for (unsigned i = 0; i < kDsppCount; ++i) {
+     const uint64_t b = kMdp + kDsppBase + kDsppStride * i;
+     for (unsigned k = 0; k < 13; ++k) s.dspps[i].pcc[k] = rd(b + kPcc + 4 * k);
+@@ -259,6 +264,7 @@ void surveyDpu(Survey &s, Load load)
+   }
+   // The DSC cores are MDP blocks like the pipes and mixers: the gate's MDSS GDSC, MDSS AHB and MDP core clock cover all of their
+   // words, the rate-control ones included.
++  step("dsc");
+   for (unsigned i = 0; i < kDscCount; ++i) {
+     const uint64_t b = kMdp + kDscBase + kDscStride * i;
+     DscRegs &d = s.dscs[i];
+@@ -274,6 +280,7 @@ void surveyDpu(Survey &s, Load load)
+       for (unsigned k = 0; k < 2; ++k) d.merge4hs[e][k] = rd(b + kDscCtl[e] + kDsc4hsMerge + 4 * k);
+     }
+   }
++  step("intf");
+   for (unsigned i = 0; i < kIntfCount; ++i) {
+     if (!intfSurveyed(i)) continue;
+     const uint64_t b = kMdp + kIntfBase + kIntfStride * i;
+@@ -290,6 +297,7 @@ void surveyDpu(Survey &s, Load load)
+     static_assert(sizeof at / sizeof at[0] == sizeof to / sizeof to[0], "INTF table");
+     for (unsigned k = 0; k < sizeof at / sizeof at[0]; ++k) *to[k] = rd(b + at[k]);
+   }
++  step("dsi");
+   for (unsigned i = 0; i < 2; ++i) {
+     // A DSI controller's registers are read only while its link clocks run (an unclocked DSI1 read hung an SM8650 under the same
+     // hypervisor: UniXNU-sm8750-common PeripheralIO.h).
+@@ -307,6 +315,7 @@ void surveyDpu(Survey &s, Load load)
+     for (unsigned k = 0; k < sizeof at / sizeof at[0]; ++k) *to[k] = rd(b + at[k]);
+     for (unsigned k = 0; k < 3; ++k) d.timing[k] = rd(b + kDsiTimingWords[k]);
+   }
++  step("phy+pll");
+   for (unsigned i = 0; i < 2; ++i) {
+     // A DSI PHY's common and lane words need the MDSS GDSC (the PHYs are MDSS children) and the MDSS AHB clock (the PHY's "iface"
+     // clock, Linux sm8750.dtsi phy@ae95000), both of which the gate just checked. No link clock is involved: Linux reads CLK_CFG0/1
+@@ -325,6 +334,12 @@ void surveyDpu(Survey &s, Load load)
+   s.loads += n;
+ }
+ 
++template <class Load>
++void surveyDpu(Survey &s, Load load)
++{
++  surveyDpu(s, load, [](const char *) {});
++}
++
+ template <class Load>
+ void survey(Survey &s, Load load)
+ {
+diff --git a/drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp b/drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp
+index a7c0c6e..3a2a90f 100644
+--- a/drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp
++++ b/drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp
+@@ -783,7 +783,7 @@ void Sm8750Dpu::run()
+   reportClocks(s.clocks);
+   if (s.clocks.readable) {
+     stage(2, "MDSS, DPU and DSI registers (read only)");
+-    surveyDpu(s, load);
++    surveyDpu(s, load, [](const char *blk) { note("survey step: %s", blk); });
+     reportTop(s);
+     reportPipes(s);
+     reportCtls(s);
+diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
+index ca75cf4..a0a8a14 100644
+--- a/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
++++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
+@@ -323,6 +323,105 @@ static void testNightShift()
+   CHECK(!updateNightShift(io, incomplete, wanted, last, true).attempted);
+ }
+ 
++static void testNightShiftQuadLm()
++{
++  const uint64_t warm[9] = {s3132(1), s3132(0.125), 0, s3132(-0.25), s3132(0.75), 0, 0, 0, s3132(0.5)};
++  const uint64_t unity[9] = {s3132(1), 0, 0, 0, s3132(1), 0, 0, 0, s3132(1)};
++  const uint64_t blank[9] = {};
++
++  // 4-LM quad-pipe panel path (LM0+LM1+LM2+LM3 -> DSPP0..DSPP3, mask 0xf).
++  model::Dpu io;
++  io.regs[ctlReg(0, kCtlLayerActive)] = 0xf;
++  const LivePath path = readPath(io);
++  CHECK(path.ok && path.lms == 0xf && path.dspps == 0xf);
++
++  // Distinct bypassed residues across all four DSPPs must survive capture and neutral restore.
++  for (unsigned d = 0; d < kDsppCount; ++d)
++    io.pccActive[d][4] = io.pccShadow[d][4] = 0x1111u * (d + 1);
++
++  // Non-zero constant offset in a bypassed high DSPP (DSPP3) must refuse capture without mutating an existing baseline.
++  io.pccActive[3][2] = io.pccShadow[3][2] = 0x42;
++  PanelPcc base;
++  base.dspps = 0x3;
++  base.dspp[0].enabled = true;
++  base.dspp[0].words.w[0][0] = 0x7777;
++  const PanelPcc sentinel = base;
++  CHECK(!capturePanelPcc(io, path, base) && same(base, sentinel));
++  io.pccActive[3][2] = io.pccShadow[3][2] = 0;
++
++  // An active LM without a DSPP (LM4..LM7, e.g. 0x1f -> dspps 0xf != lms 0x1f) must be refused without mutating base.
++  {
++    model::Dpu partial = io;
++    partial.regs[ctlReg(0, kCtlLayerActive)] = 0x1f;
++    const LivePath partialPath = readPath(partial);
++    CHECK(partialPath.ok && partialPath.lms == 0x1f && partialPath.dspps == 0xf);
++    CHECK(!capturePanelPcc(partial, partialPath, base) && same(base, sentinel));
++  }
++
++  CHECK(capturePanelPcc(io, path, base));
++  PanelPcc last = base;
++
++  NightShift state;
++  CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
++  CHECK(state.setMatrix(warm) == NightShift::Input::accepted && !state.neutral());
++  PanelPcc wanted = nightShiftPrograms(base, state);
++  const NightShiftApply first = updateNightShift(io, path, wanted, last, false);
++  CHECK(first.attempted && first.result.ok && first.result.dspps == 0xf && io.refused.empty());
++  for (unsigned d = 0; d < kDsppCount; ++d) {
++    CHECK(io.storesTo(ctlReg(0, kCtlDspp0Flush + 4 * d)) == 1);
++    const uint32_t *pcc = io.pccActive[d];
++    CHECK(pcc[0] == 1 && pcc[4] == 0x8000 && pcc[7] == 0x1000);
++    CHECK(pcc[5] == 0x3e000 && pcc[8] == 0x6000 && pcc[12] == 0x4000);
++  }
++
++  // Deduplication must detect changes that affect only high DSPPs (DSPP2/DSPP3).
++  PanelPcc highOnly = wanted;
++  highOnly.dspp[3].words.w[2][2] = 0x3000;
++  CHECK(!same(highOnly, last));
++  const NightShiftApply highUpdate = updateNightShift(io, path, highOnly, last, false);
++  CHECK(highUpdate.attempted && highUpdate.result.ok && io.pccActive[3][12] == 0x3000);
++
++  // Topology mismatch between two individually valid paths (0xf -> 0x3 via real readPath) writes nothing.
++  {
++    model::Dpu dual = io;
++    dual.regs[ctlReg(0, kCtlLayerActive)] = 0x3;
++    const LivePath dualPath = readPath(dual);
++    CHECK(dualPath.ok && dualPath.lms == 0x3 && dualPath.dspps == 0x3);
++    const size_t storesBefore = dual.stores.size();
++    CHECK(!updateNightShift(dual, dualPath, wanted, last, true).attempted);
++    CHECK(dual.stores.size() == storesBefore);
++  }
++
++  // Dropped store on DSPP3 must fail readback and restore all four DSPPs to the previous programmed state.
++  PanelPcc next = highOnly;
++  for (unsigned d = 0; d < kDsppCount; ++d) next.dspp[d].words.w[2][2] = 0x5000;
++  io.dropStore = pccReg(3, 0x30);
++  io.dropValue = 0x5000;
++  io.dropCount = 1;
++  const NightShiftApply fail = updateNightShift(io, path, next, last, false);
++  CHECK(fail.attempted && !fail.result.ok && fail.restored && same(last, highOnly));
++  CHECK(io.pccActive[0][12] == 0x4000 && io.pccActive[1][12] == 0x4000 && io.pccActive[2][12] == 0x4000 &&
++        io.pccActive[3][12] == 0x3000);
++
++  // Brightness correction, blanking, wake/mode replay across all four DSPPs, and neutral restore.
++  state.setCorrection(kOne / 2);
++  wanted = nightShiftPrograms(base, state);
++  CHECK(updateNightShift(io, path, wanted, last, false).result.ok);
++  for (unsigned d = 0; d < kDsppCount; ++d)
++    CHECK(io.pccActive[d][4] == 0x4000 && io.pccActive[d][5] == 0x3f000 && io.pccActive[d][12] == 0x2000);
++
++  CHECK(state.setMatrix(blank) == NightShift::Input::blank);
++  for (unsigned d = 0; d < kDsppCount; ++d) io.pccShadow[d][0] = io.pccActive[d][0] = 0;
++  CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, true).result.ok);
++  for (unsigned d = 0; d < kDsppCount; ++d)
++    CHECK(io.pccActive[d][0] == 1 && io.pccActive[d][12] == 0x2000);
++
++  CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
++  CHECK(updateNightShift(io, path, nightShiftPrograms(base, state), last, false).result.ok && same(last, base));
++  for (unsigned d = 0; d < kDsppCount; ++d)
++    CHECK(io.pccActive[d][0] == 0 && io.pccActive[d][4] == 0x1111u * (d + 1));
++}
++
+ static void testNightShiftRegisterWords()
+ {
+   // y12q qual2. #1 has seven intact S31.32 words. The last two use the exact
+@@ -596,6 +695,7 @@ int main(int argc, char **argv)
+   testWords();
+   testApply();
+   testNightShift();
++  testNightShiftQuadLm();
+   testNightShiftRegisterWords();
+   testNightShiftBootReference(argc == 2 ? argv[1] : nullptr);
+   testState();
+diff --git a/drivers/soc/display/dpu/board-header.py b/drivers/soc/display/dpu/board-header.py
+index caedb2a..447a7f3 100644
+--- a/drivers/soc/display/dpu/board-header.py
++++ b/drivers/soc/display/dpu/board-header.py
+@@ -29,7 +29,10 @@ def generate(board):
+     max_render_h = (max(h for _, h in backing) + 127) & ~127
+ 
+     # Four trailing guard pages plus one page of base-offset slack, rounded to a power-of-two >= 32 MiB.
++    # Portrait panels rotated 90 deg have identical pixel count (w*h == h*w), so compute slot bytes before widening.
+     needed_bytes = max_render_w * max_render_h * 4 + 5 * 4096
++    if ph > pw:
++        max_render_w = max_render_h = max(max_render_w, max_render_h)
+     slot_bytes = 32 << 20
+     while slot_bytes < needed_bytes:
+         slot_bytes <<= 1
+diff --git a/drivers/soc/display/tests/cold-path.cpp b/drivers/soc/display/tests/cold-path.cpp
+index af7da19..75c193c 100644
+--- a/drivers/soc/display/tests/cold-path.cpp
++++ b/drivers/soc/display/tests/cold-path.cpp
+@@ -491,8 +491,8 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
+   CHECK(up.size() == 6 && up[0].what == -1 && up[1].what == int(kPanelVspGpio) && up[2].what == int(kPanelVsnGpio));
+   if (up.size() == 6) {
+     CHECK(up[1].us - up[0].us >= 2000 && up[2].us - up[1].us >= 8000 && up[3].us - up[2].us >= 10000);
+-    CHECK(up[3].what == int(kPanelResetGpio) && up[3].on && !up[4].on && up[5].on && up[4].us - up[3].us >= 10000 &&
+-          up[5].us - up[4].us >= 5000);
++    CHECK(up[3].what == int(kPanelResetGpio) && up[3].on && !up[4].on && up[5].on && up[4].us - up[3].us >= kPanelResetMs[0] * 1000 &&
++          up[5].us - up[4].us >= kPanelResetMs[1] * 1000);
+   }
+   // The rebuilt hosts: the power-on's TEST_PATTERN_GEN_CTRL and the boot chain's words it changed reported, every configuration
+   // word back as the boot chain left it (the command engine's as the tablet's boot chain sets them), DMA_CMD_OFFSET left alone.
+@@ -660,6 +660,65 @@ static void refusals()
+   }
+ }
+ 
++
++static void testModeTimingSwitch()
++{
++  Model m;
++  boot(m);
++  if (sizeof(kModes) / sizeof(kModes[0]) >= 2) {
++    const Mode &m0 = kModes[0], &m1 = kModes[1];
++    const bool same = cold::samePixelClock(m0, m1);
++    if (kPanelWidth == 1904 && kPanelHeight == 3040 && m1.hz == 165) {
++      // elden CSOT PP8807HB1-1: 120 Hz and 165 Hz share the exact 172.87 MHz compressed pclk!
++      CHECK(same);
++      cold::Image im0{};
++      CHECK(cold::image(m0, &im0));
++      for (unsigned l = 0; l < 2; ++l) {
++        m.reg[kDsi[l] + kDsiActiveH] = im0.dsi.activeH;
++        m.reg[kDsi[l] + kDsiActiveV] = im0.dsi.activeV;
++        m.reg[kDsi[l] + kDsiTotal] = im0.dsi.total;
++        m.reg[kDsi[l] + kDsiActiveHsync] = im0.dsi.activeHsync;
++        m.reg[kDsi[l] + kDsiVsyncVpos] = im0.dsi.vsyncVpos;
++        m.reg[slices::intfReg(l + 1, kIntfConfig)] = 0x80800000u;
++        m.reg[slices::intfReg(l + 1, kIntfHsyncCtl)] = im0.intf.hsyncCtl;
++        m.reg[slices::intfReg(l + 1, kIntfVsyncPeriod)] = im0.intf.vsyncPeriod;
++        m.reg[slices::intfReg(l + 1, kIntfVsyncWidth)] = im0.intf.vsyncWidth;
++        m.reg[slices::intfReg(l + 1, kIntfDispVStart)] = im0.intf.dispVStart;
++        m.reg[slices::intfReg(l + 1, kIntfDispVEnd)] = im0.intf.dispVEnd;
++        m.reg[slices::intfReg(l + 1, kIntfDispHctl)] = im0.intf.dispHctl;
++        m.reg[slices::intfReg(l + 1, kIntfDataHctl)] = im0.intf.dataHctl;
++        m.reg[slices::intfReg(l + 1, kIntfProgFetch)] = im0.intf.vsyncPeriod - 20u * im0.timing.htotal;
++      }
++      cold::ModeBackup bk{};
++      const char *why = "";
++      CHECK(cold::applyModeTiming(m, m1, &bk, &why));
++      noViolations(m);
++      // Verify bit-exact 165 Hz DSI and INTF words on both links
++      CHECK(m.reg[kDsi[0] + kDsiActiveV] == 0x0c160036u && m.reg[kDsi[1] + kDsiActiveV] == 0x0c160036u);
++      CHECK(m.reg[kDsi[0] + kDsiTotal] == 0x0c2f014fu && m.reg[kDsi[1] + kDsiTotal] == 0x0c2f014fu);
++      CHECK(m.reg[slices::intfReg(1, kIntfHsyncCtl)] == 0x01500010u);
++      CHECK(m.reg[slices::intfReg(1, kIntfVsyncPeriod)] == 0x000fff00u);
++      CHECK(m.reg[slices::intfReg(1, kIntfVsyncWidth)] == 0x00000540u);
++      CHECK(m.reg[slices::intfReg(1, kIntfDispVStart)] == 0x000046e0u);
++      CHECK(m.reg[slices::intfReg(1, kIntfDispVEnd)] == 0x000fdcdfu);
++      const uint32_t pf = m.reg[slices::intfReg(1, kIntfProgFetch)];
++      CHECK(pf > 0x000fdcdfu && pf < 0x000fff00u);
++      // Rollback must restore 120 Hz bit-for-bit
++      CHECK(cold::restoreModeTiming(m, bk));
++      noViolations(m);
++      CHECK(m.reg[kDsi[0] + kDsiTotal] == im0.dsi.total);
++      CHECK(m.reg[slices::intfReg(1, kIntfVsyncPeriod)] == im0.intf.vsyncPeriod);
++      CHECK(m.reg[slices::intfReg(1, kIntfProgFetch)] == im0.intf.vsyncPeriod - 20u * im0.timing.htotal);
++    } else if (!same) {
++      // erhai 120 vs 90 Hz differ in pixel clock: applyModeTiming MUST refuse cleanly
++      cold::ModeBackup bk{};
++      const char *why = "";
++      CHECK(!cold::applyModeTiming(m, m1, &bk, &why));
++      CHECK(!bk.valid);
++      noViolations(m);
++    }
++  }
++}
+ int main()
+ {
+   packets();
+@@ -671,6 +730,7 @@ int main()
+   offFailsUndo();
+   dcsFailsUndo();
+   refusals();
++  testModeTimingSwitch();
+   std::printf("cold-path: %u checks, %u failures\n", gChecks, gFailures);
+   return gFailures ? 1 : 0;
+ }
 diff --git a/drivers/soc/display/tests/rotate-tile.cpp b/drivers/soc/display/tests/rotate-tile.cpp
 new file mode 100644
 index 0000000..e44a091
@@ -6250,10 +7222,10 @@ index cce3f9f..176f3cc 100644
  
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index cf57005..0987ae9 100644
+index cf57005..b5c2f77 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
-@@ -197,7 +197,7 @@ def compile_graphics(root):
+@@ -197,12 +197,12 @@ def compile_graphics(root):
  
  def backlight():
      panel = DRIVERS / 'board/erhai/backlight'
@@ -6262,6 +7234,12 @@ index cf57005..0987ae9 100644
      compile_driver('ErhaiBacklight', [panel / 'Backlight.cpp'], [INCLUDE],
                     descriptor=panel / 'ErhaiBacklight.json')
      display = DRIVERS / 'soc/display'
+     adapter = display / 'dpu'
+-    run(sys.executable, adapter / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiDpuBoard.h')
++    run(sys.executable, adapter / 'board-header.py', PROJECT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml", INCLUDE / 'ErhaiDpuBoard.h')
+     dpu = display / 'Sm8750Dpu'
+     compile_driver('Sm8750Dpu', [dpu / n for n in ('Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
+                    [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'Sm8750Dpu.json')
 @@ -225,7 +225,7 @@ def storage_driver(persistent=False):
  
  

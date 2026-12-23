@@ -5,7 +5,7 @@
 # buried in prose markdown. Validated by scripts/check_docs_and_pitfalls.py & CI.
 
 [meta]
-active_profile = "gpu_touch_wifi_usb_s4b4b3_safe"
+active_profile = "gpu_touch_wifi_usb_s4b5b_165hz"
 keyboard_version = "3.4"
 sip_expected_hex = "0x6f"
 
@@ -326,9 +326,20 @@ id = 26
 workspace_ids = [28]
 severity = "P0"
 subsystem = "s2idle_sleep"
-summary = "Without Sm8750Dpu C-PHY cold panel restore, s2idle must use state=2 (cl5) + gpu-suspend-rails=0x140 + wake=0x1 (ss3 CXSD/DDR collapse kills live GOP scanout -> black wake)"
+summary = "s2idle state>=3 (CXSD/DDR collapse) and gpu-suspend-rails=0 require verified Sm8750Dpu C-PHY cold depth=3 restore (otherwise use state=2 + rails=0x140 + wake=0x1)"
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_boot_bin",
   "test_verify_release.py::test_blocks_s2idle_ss3_or_zero_gpu_rails_without_dpu_panel",
+]
+
+[[pitfalls]]
+id = 27
+workspace_ids = [29]
+severity = "P0"
+subsystem = "dpu_cold_touch_wake"
+summary = "Portrait DPU board-header must size slot_bytes before widening max_render_w, DpuCold panelOn keeps bounded retries, and ErhaiTouch must auto-reload FW on kIOMessageSystemHasPoweredOn when sm8750-dpu-cold>=1"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_dpu_cold_path_and_touch_cold_wake_reload_invariants",
 ]

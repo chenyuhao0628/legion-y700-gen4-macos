@@ -211,35 +211,50 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
             except ValueError:
                 errors.append(f"Unparseable sm8750-video={vid_toks[0]}")
 
-        # Hard invariant (Stage 4 Batch 4B / Pitfall #28): when sm8750-sleep=1 is enabled without
-        # Sm8750Dpu cold panel restore (sm8750-dpu-panel=1), ss3 (state>=3) collapses CXSD/DDR and
-        # gpu-suspend-rails=0 drops CX/MX, killing UEFI video-mode GOP scanout (permanent black wake).
+        # Hard invariant (Stage 4 Batch 4B / Pitfall #26): when sm8750-sleep=1 is enabled without
+        # Sm8750Dpu cold panel/DSI/MDSS restore (org.erhai.driver.Sm8750Dpu + sm8750-dpu>=2 +
+        # sm8750-dpu-cold>=3), ss3 (state>=3) collapses CXSD/DDR and gpu-suspend-rails=0 drops
+        # CX/MX, killing UEFI video-mode GOP scanout (permanent black wake).
         # Also block nonexistent hall-lid (bit 1) / pogo-kbd (bit 4) wake bits when lid/kbd are disabled.
         sleep_on = any(t == "sm8750-sleep=1" for t in tokens)
-        dpu_panel_on = any(t == "sm8750-dpu-panel=1" for t in tokens)
+        dpu_lvl_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-dpu=")]
+        dpu_cold_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-dpu-cold=")]
+        try:
+            dpu_lvl = int(dpu_lvl_toks[0], 0) if dpu_lvl_toks else 0
+        except ValueError:
+            dpu_lvl = 0
+        try:
+            dpu_cold = int(dpu_cold_toks[0], 0) if dpu_cold_toks else 0
+        except ValueError:
+            dpu_cold = 0
+        dpu_cold_ready = (
+            "org.erhai.driver.Sm8750Dpu" in drivers_set
+            and dpu_lvl >= 2
+            and dpu_cold >= 3
+        )
         if sleep_on:
             state_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-sleep-state=")]
-            if state_toks and not dpu_panel_on:
+            if state_toks and not dpu_cold_ready:
                 try:
                     st_val = int(state_toks[0], 0)
                     if st_val >= 3:
                         errors.append(
                             f"FORBIDDEN: sm8750-sleep-state={st_val} (ss3 CXSD/DDR collapse) without "
-                            f"sm8750-dpu-panel=1 kills live UEFI GOP scanout on elden (use state=2 until "
-                            f"Sm8750Dpu C-PHY cold panel restore is verified)"
+                            f"Sm8750Dpu cold restore (sm8750-dpu>=2 + sm8750-dpu-cold>=3) kills live UEFI GOP "
+                            f"scanout on elden (use state=2 or enable verified Sm8750Dpu cold path)"
                         )
                 except ValueError:
                     errors.append(f"Unparseable sm8750-sleep-state={state_toks[0]}")
 
-            if "sm8750-gpu-suspend=1" in tokens and not dpu_panel_on:
+            if "sm8750-gpu-suspend=1" in tokens and not dpu_cold_ready:
                 rail_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-gpu-suspend-rails=")]
                 try:
                     rail_val = int(rail_toks[0], 0) if rail_toks else 0
                     if rail_val == 0:
                         errors.append(
                             "FORBIDDEN: sm8750-gpu-suspend=1 with sm8750-gpu-suspend-rails=0 (default) "
-                            "without sm8750-dpu-panel=1 drops CX/MX needed by live GOP scanout "
-                            "(pass sm8750-gpu-suspend-rails=0x140)"
+                            "without Sm8750Dpu cold restore (sm8750-dpu>=2 + sm8750-dpu-cold>=3) drops CX/MX "
+                            "needed by live GOP scanout (pass sm8750-gpu-suspend-rails=0x140)"
                         )
                 except ValueError:
                     errors.append(f"Unparseable sm8750-gpu-suspend-rails={rail_toks[0]}")

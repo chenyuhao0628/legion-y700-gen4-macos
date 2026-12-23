@@ -671,7 +671,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     def test_readme_reflects_current_profile_and_has_no_stale_counts(self) -> None:
         """Catch: Keep README reproduction commands and counts aligned with the latest KNOWN_GOOD."""
         readme = (REPO_ROOT / "README.md").read_text()
-        self.assertIn("gpu_touch_wifi_usb_s4b4b3_safe", readme)
+        self.assertIn("gpu_touch_wifi_usb_s4b5b_165hz", readme)
         for stale in ("18 轮试验台账", "12 个真机踩坑复盘", "21 项门禁"):
             self.assertNotIn(stale, readme, f"README.md still contains stale count marker: {stale}")
 
@@ -726,7 +726,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("erhai-ucsi-observe", ep_sec)
 
     def test_blocks_s2idle_ss3_or_zero_gpu_rails_without_dpu_panel(self) -> None:
-        """Pitfall #26 (Batch 4B): block ss3 CXSD/DDR collapse, default gpu-suspend-rails=0 without dpu-panel, and invalid hall/kbd wake bits."""
+        """Pitfall #26 (Batch 4B): block ss3 CXSD/DDR collapse & rails=0 without Sm8750Dpu cold=3, allow with verified cold=3, and block hall/kbd wake bits."""
         base_prefix = " ".join(self.cfg["modules"]["required_boot_args"]) + " "
         good_blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
         with tempfile.TemporaryDirectory() as td:
@@ -735,7 +735,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
             self.assertEqual(errs, [], f"Valid s4b4b3_safe must pass: {errs}")
 
-            # 2. state=3 (ss3) without sm8750-dpu-panel=1 MUST fail
+            # 2. state=3 (ss3) without Sm8750Dpu cold depth=3 MUST fail
             bad_ss3 = build_synthetic_boot_bin(
                 self.cfg,
                 "gpu_touch_wifi_usb_s4b4b3_safe",
@@ -749,7 +749,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
             self.assertTrue(any("sm8750-sleep-state=3" in e for e in errs), f"Expected ss3 block, got: {errs}")
 
-            # 3. sm8750-gpu-suspend=1 with missing/zero gpu-suspend-rails without dpu-panel MUST fail
+            # 3. sm8750-gpu-suspend=1 with missing/zero gpu-suspend-rails without cold depth=3 MUST fail
             bad_rails = build_synthetic_boot_bin(
                 self.cfg,
                 "gpu_touch_wifi_usb_s4b4b3_safe",
@@ -778,6 +778,77 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             p.write_bytes(bad_wake)
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
             self.assertTrue(any("lid wake" in e for e in errs), f"Expected lid wake block, got: {errs}")
+
+            # 5. state=3 + rails=0 WITH Sm8750Dpu bundle + sm8750-dpu=2 + sm8750-dpu-cold=3 MUST be allowed by the ss3 guard
+            ss3_args = (
+                base_prefix
+                + " ".join(self.cfg["profiles"]["gpu_touch_wifi_usb_s4b4b3_safe"]["extra_boot_args"])
+                .replace("sm8750-sleep-state=2", "sm8750-sleep-state=3")
+                .replace("sm8750-gpu-suspend-rails=0x140", "sm8750-gpu-suspend-rails=0")
+                .replace("sm8750-dpu=1", "sm8750-dpu=2 sm8750-dpu-cold=3")
+                + " erhai-boot-guard=300"
+            )
+            ok_ss3 = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_s4b4b3_safe",
+                extra_blobs=[b"org.erhai.driver.Sm8750Dpu\x00"],
+                boot_args_override=ss3_args,
+            )
+            p.write_bytes(ok_ss3)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            self.assertFalse(
+                any("FORBIDDEN:" in e for e in errs),
+                f"Expected ss3 + rails=0 allowed with Sm8750Dpu + dpu=2 + dpu-cold=3, got: {errs}",
+            )
+
+            # 6. Same args WITHOUT org.erhai.driver.Sm8750Dpu bundle MUST still fail
+            no_dpu_ss3 = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_s4b4b3_safe",
+                boot_args_override=ss3_args,
+            )
+            p.write_bytes(no_dpu_ss3)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            self.assertTrue(any("sm8750-sleep-state=3" in e for e in errs), f"Expected ss3 block without Sm8750Dpu bundle, got: {errs}")
+
+    def test_dpu_cold_path_and_touch_cold_wake_reload_invariants(self) -> None:
+        """Pitfall #27 (Batch 4B-4): enforce portrait DPU 64 MiB slot_bytes, DpuCold retry, elden panel GPIOs, and ErhaiTouch cold-wake FW auto-reload."""
+        board_toml = (REPO_ROOT / "boards/elden/board.toml").read_text()
+        self.assertIn('model = "CSOT PP8807HB1-1"', board_toml)
+        self.assertIn('vddio = "ldob12"', board_toml)
+        self.assertIn("vsp_gpio = 72", board_toml)
+        self.assertIn("vsn_gpio = 73", board_toml)
+        self.assertIn("reset_gpio = 98", board_toml)
+
+        bh_sec = self._file_section("drivers/soc/display/dpu/board-header.py")
+        self.assertIn("needed_bytes = max_render_w * max_render_h * 4", bh_sec)
+        self.assertIn("if ph > pw:", bh_sec)
+
+        cold_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuCold.h")
+        self.assertIn("attempt", cold_sec)
+
+        touch_sec = self._file_section("drivers/board/erhai/touch/Nt36536.cpp")
+        self.assertIn("dpuColdEnabled", touch_sec)
+        self.assertIn("coldWakeReloadPending", touch_sec)
+        self.assertIn("kIOMessageSystemHasPoweredOn", touch_sec)
+
+    def test_night_shift_and_165hz_mode_switch_invariants(self) -> None:
+        """Batch 5A/5B: enforce v0.14.1 4-DSPP Night Shift wake replay and same-pclk 165 Hz mode switch + rollback."""
+        ns_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuNightShift.h")
+        self.assertIn("validPanelDspps", ns_sec)
+
+        sl_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuSlices.cpp")
+        self.assertIn("startDisplayFollow()", sl_sec)
+        self.assertIn("sm8750-dpu-mode", sl_sec)
+        self.assertIn("coldSwitchMode", sl_sec)
+
+        cold_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuCold.h")
+        self.assertIn("samePixelClock", cold_sec)
+        self.assertIn("applyModeTiming", cold_sec)
+        self.assertIn("restoreModeTiming", cold_sec)
+
+        gop_sec = self._file_section("drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
+        self.assertIn("sm8750-dpu-mode", gop_sec)
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
