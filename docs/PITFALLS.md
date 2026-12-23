@@ -150,12 +150,14 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
   1. Add `Sm8750ContractDrainOther` in `ChargeContract.h` so multi-port PPMs (`cap_connectors > 1`) drain & ACK sibling connector notifications (`GET_CONNECTOR_STATUS(2)` + `ACK_CC_CI`) without invalidating Connector 1's snapshot (verified by `dualConnectorDrain()` host TDD and live dual-port dock + `+3.06 A` short-edge charging).
   2. Respect `ERHAI_BOARD=elden` in `drivers.py:usb_host()`, export `repeaterCount = 0` (`none-elden-ptn3222`) in `board-header.py`, guard `Sm8750Dwc3::repeaterMode()` behind `cold::kStepRepeater`, and keep `ErhaiPower` strictly read-only (`ELDEN_POWER_READONLY=1`, opt-in `erhai-ucsi-observe=1`, `erhai-port-events=0`).
 
-## 25. Verbose `-v` 22.1 MiB Uncached WC Framebuffer Scroll Stall (`5m 56s → 47.8s`) & `iSCPreboot` 30 s Wait
+## 25. Verbose `-v` 22.1 MiB Uncached WC Framebuffer Scroll Stall (`5m 56s → 15.96s`) & `iSCPreboot` 30 s Wait
 - **Symptom**: Desktop cold boot took 4.5–6 minutes (`356 s` `boottime -> Dock`, `WindowServer` delayed to `268 s`, single `posix_spawn(WindowServer)` stalled `21.6 s`, `erhai-boot-guard` timer gap `12.9 s`).
 - **Root Cause**:
   1. **Primary (`~308 s`)**: `elden-pack-boot.sh` hardcoded `-v`, whereas upstream `onepluspad-2pro-macos` omits `-v` on persistent desktop boots. With `-v`, XNU `PE_create_console()` selects `kPETextMode`, scrolling the uncached Write-Combining `1904×3040×4 = 22.1 MiB` framebuffer synchronously (~0.6–0.7 s/line) until `WindowServer`'s first frame. Removing `-v` switches to `kPEGraphicsMode` while `console_pstore_put()` and `ERHAIDBG1` continue capturing 100% of kernel logs.
   2. **Secondary (`30.07 s` / 63% of remaining boot)**: `apfs_boot_util: mount_phase_one` retries 10 × 3 s looking for role `0x10` (`iSCPreboot`) in `Apple_APFS_ISC` (`disk3`), which `mkapfs` created at 1 GiB with `nx_max_file_systems = 2` (`xART` + `Hardware`).
-- **Fix & Guard (`64ad04b7`)**: Default desktop profiles in `elden-pack-boot.sh` to quiet graphics boot (no `-v`, keeping `--verbose` and `minimal_9` opt-in) and enforce via `test_verify_release.py`. Verified live A/B speedup: **`356 s → 47.8 s` (7.4× faster)**, `WindowServer @ 41 s`, `17/17 PASS`. Offline verification also confirmed bumping `nx_max_file_systems` to `4` (or creating `ISC_BYTES = 1536 MiB` on fresh installs) allows native `diskutil apfs addVolume ... APFS Preboot -role B` (`fsck_apfs -n` 0 errors) for an optional future ~18 s boot.
+- **Fix & Guard (`64ad04b7` → `130ef481`)**:
+  1. Default desktop profiles in `elden-pack-boot.sh` to quiet graphics boot (no `-v`, keeping `--verbose` and `minimal_9` opt-in) and enforce via `test_verify_release.py` (`356 s → 47.8 s`, **7.4× faster**).
+  2. Raise `nx_max_file_systems: 2 -> 4` on `disk2s1`'s 11 `NXSB` blocks offline (or format with `ISC_BYTES = 1536 MiB`), then add `disk3s3` via native `diskutil apfs addVolume disk3 APFS Preboot -role B -nomount` (`fsck_apfs -n -l` 0 errors). Verified live: `mount-phase-1` dropped **`62.1 s → 0.034 s`**, `kern.boottime -> WindowServer` **`9.95 s`**, `kern.boottime -> Dock` **`15.96 s` (22.3× faster, full reboot 32.3 s)**, with `lp-sip0 = 0x6f` disabling all 7 SIP flags (`csr_get_active_config() = 0x86f`).
 
 ---
 

@@ -34,7 +34,8 @@ syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
 mac-address-wifi0 = "025049414e01"
 
 [adt.chosen.asmb.u64]
-lp-sip0 = 2
+# Full SIP disable (CSR_DISABLE_FLAGS & ~CSR_ALLOW_APPLE_INTERNAL = 0x6f; matches retail `csrutil disable`)
+lp-sip0 = 0x6f
 
 [adt.chosen.asmb.u32]
 lp-sip1 = 1
