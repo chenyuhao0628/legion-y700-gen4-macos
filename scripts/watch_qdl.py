@@ -8,7 +8,16 @@ import sys
 import time
 
 TOTAL = 22416002484
-libproc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+_LIBPROC = None
+
+
+def _get_libproc():
+    global _LIBPROC
+    if _LIBPROC is None:
+        if sys.platform != "darwin":
+            raise RuntimeError("watch_qdl.py requires macOS (proc_pidfdinfo in libSystem.B.dylib)")
+        _LIBPROC = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    return _LIBPROC
 
 
 def get_offset():
@@ -17,7 +26,7 @@ def get_offset():
         return None, None
     pid = int(out.splitlines()[0])
     buf = (ctypes.c_ubyte * 1200)()
-    ret = libproc.proc_pidfdinfo(pid, 6, 2, buf, len(buf))
+    ret = _get_libproc().proc_pidfdinfo(pid, 6, 2, buf, len(buf))
     if ret <= 0:
         return pid, None
     _, _, off = struct.unpack_from("<IIq", bytes(buf), 0)

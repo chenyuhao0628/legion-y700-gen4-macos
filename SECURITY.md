@@ -26,7 +26,7 @@ When using Route 1 (Locked Bootloader / Verified Green) with AOSP `testkey_rsa40
 ## 3. Protected Partition Redlines (LUN0 `sda1..sda15`)
 
 - **NEVER** write to LUN0 protected partitions `sda1..sda15` (LBA `6..5,972,391`).
-- During kernel/driver iteration, flash **only** `macos_esp` (`sda17`) and `macos_nvram` (`sda18`) via `templates/qdl/flash_esp.xml` (~6 seconds). Never touch `sda19` (21 GiB macOS disk) or `boot_a` unless intentionally re-installing or updating UEFI.
+- During kernel/driver iteration, flash **only** `macos_esp` (`sda17`) and `macos_nvram` (`sda18`) via `templates/qdl/flash_esp.xml` (~6 seconds). Never touch `sda19` (macOS system partition; ~140 GiB template / ~21 GiB initial image) or `boot_a` unless intentionally re-installing or updating UEFI.
 - Always run `verify_release.py --xml <xml>` and `qdl -n` dry-run before live writes.
 - Ensure tablet battery is ≥ 50% and connect directly to a native host USB-C port (avoid flaky USB hubs).
 

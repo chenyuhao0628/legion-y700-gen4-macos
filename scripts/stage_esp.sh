@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Stage a verified BOOT.BIN into <workdir>/stage2b/esp.fat with automatic archiving & pre-flash gate.
 # Usage:
-#   ELDEN_WORKDIR=/path/to/work ELDEN_BUILD_HOST=builder ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_safe
-#   ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_safe --from-local <file>
+#   ELDEN_WORKDIR=/path/to/work ELDEN_BUILD_HOST=builder ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
+#   ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --from-local <file>
 #   ./scripts/stage_esp.sh --mark-known-good <release_dir_or_boot_bin>
 set -euo pipefail
 
@@ -17,17 +17,19 @@ CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 BUILD_HOST="${ELDEN_BUILD_HOST:-builder}"
 REMOTE_RELEASE_DIR="${ELDEN_REMOTE_RELEASE_DIR:-/data/elden-macos/release}"
 
-PROFILE="gpu_touch_wifi_usb_safe"
+PROFILE="gpu_touch_wifi_usb_s4b5g_elden_clean"
 FROM_LOCAL=""
 MARK_GOOD=""
 SKIP_ESP_WRITE=0
 
+need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --profile) PROFILE="$2"; shift 2 ;;
-    --workdir) WORKDIR="$2"; STAGE2B="$WORKDIR/stage2b"; RELEASES="$STAGE2B/releases"; shift 2 ;;
-    --from-local) FROM_LOCAL="$2"; shift 2 ;;
-    --mark-known-good) MARK_GOOD="$2"; shift 2 ;;
+    --profile) need_arg "$@"; PROFILE="$2"; shift 2 ;;
+    --workdir) need_arg "$@"; WORKDIR="$2"; STAGE2B="$WORKDIR/stage2b"; RELEASES="$STAGE2B/releases"; shift 2 ;;
+    --from-local) need_arg "$@"; FROM_LOCAL="$2"; shift 2 ;;
+    --mark-known-good) need_arg "$@"; MARK_GOOD="$2"; shift 2 ;;
     --archive-only) SKIP_ESP_WRITE=1; shift ;;
     -h|--help)
       sed -n '3,7p' "$0"

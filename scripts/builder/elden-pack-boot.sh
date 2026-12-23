@@ -5,22 +5,24 @@
 # NEVER silently falls back to full erhai modules and NEVER modifies disk.img.
 #
 # Usage:
-#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_safe [--rebuild-project] [--verbose]
+#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean [--rebuild-project] [--verbose]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-PROFILE="gpu_touch_wifi_usb_safe"
+PROFILE="gpu_touch_wifi_usb_s4b5g_elden_clean"
 REBUILD_PROJECT=0
 VERBOSE_BOOT=0
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 ENV_SCRIPT="${ELDEN_ENV_SCRIPT:-}"
 
+need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --profile) PROFILE="$2"; shift 2 ;;
-    --config) CONFIG="$2"; shift 2 ;;
+    --profile) need_arg "$@"; PROFILE="$2"; shift 2 ;;
+    --config) need_arg "$@"; CONFIG="$2"; shift 2 ;;
     --rebuild-project) REBUILD_PROJECT=1; shift ;;
     --verbose) VERBOSE_BOOT=1; shift ;;
     -h|--help)

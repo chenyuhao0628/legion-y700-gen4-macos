@@ -9,21 +9,21 @@
 <table>
   <tr>
     <td align="center" width="58%">
-      <img src="docs/images/hero-handheld-landscape.png" alt="Lenovo Legion Y700 Gen 4 running native macOS 27.3 in landscape" width="100%" /><br/>
+      <img src="docs/images/hero-handheld-landscape.webp" alt="Lenovo Legion Y700 Gen 4 running native macOS 27.3 in landscape" width="100%" /><br/>
       <b>Landscape Productivity (3040×1904 · 60–165Hz Adaptive)</b><br/>
-      <sub>Lossless native framebuffer capture · <a href="docs/images/desktop-showcase.png">Full-res screenshot</a></sub>
+      <sub>Real native framebuffer capture · <a href="docs/images/desktop-showcase.png">Lossless PNG original</a></sub>
     </td>
     <td align="center" width="42%">
-      <img src="docs/images/hero-handheld-portrait.png" alt="Lenovo Legion Y700 Gen 4 portrait mode with liquid-glass keyboard" width="100%" /><br/>
+      <img src="docs/images/hero-handheld-portrait.webp" alt="Lenovo Legion Y700 Gen 4 portrait mode with liquid-glass keyboard" width="100%" /><br/>
       <b>Portrait Handheld (Direct Touch · Liquid-Glass Keyboard)</b><br/>
-      <sub>Lossless native framebuffer capture · <a href="docs/images/portrait-keyboard.png">Full-res screenshot</a></sub>
+      <sub>Real native framebuffer capture · <a href="docs/images/portrait-keyboard.png">Lossless PNG original</a></sub>
     </td>
   </tr>
 </table>
 
 <p>
-  <img src="docs/images/about-system-settings.png" alt="System Settings About This Mac lossless capture" width="88%" /><br/>
-  <sub><b>System Settings → About (Lossless Native Capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · 14.94 GB · 3040×1904 · 3.0 W idle at 60 Hz</sub>
+  <img src="docs/images/about-system-settings.webp" alt="System Settings About This Mac real device capture" width="88%" /><br/>
+  <sub><b>System Settings → About (Real Device Capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · 14.94 GB · 3040×1904 · 3.0 W idle at 60 Hz</sub>
 </p>
 
 </div>
@@ -67,13 +67,15 @@ See [docs/DEVELOPERS.md](docs/DEVELOPERS.md) for the complete technical layout a
 
 1. **Extract & verify your device's firmware**:
    ```bash
-   python3 scripts/check_firmware_pins.py --fw-dir <your-firmware-dir> --require-video
+   python3 scripts/check_firmware_pins.py --fw-root <your-firmware-dir> --require-video
    ```
-2. **Apply the `elden` patch onto upstream and build**:
+2. **Clone upstream (`v0.14.0`), apply the `elden` patch & board files, and build**:
    ```bash
-   git apply patches/onepluspad-2pro-macos-v0.14.0-elden.patch
-   cp boards/elden/board.toml <upstream-repo>/boards/elden/board.toml
-   scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --rebuild-project
+   git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
+   git checkout 190aa67ffd30
+   git apply <this-repo>/patches/onepluspad-2pro-macos-v0.14.0-elden.patch
+   cp -r <this-repo>/boards/elden boards/
+   <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --rebuild-project
    ```
 3. **Run the mandatory pre-flash gate & flash ESP (~6 s)**:
    ```bash
@@ -83,8 +85,9 @@ See [docs/DEVELOPERS.md](docs/DEVELOPERS.md) for the complete technical layout a
    > Entering EDL 9008 on `TB322FC`: power off completely, then **hold ONLY Vol+** while plugging the long-edge USB-C cable for 3–5 s.
 4. **Lossless restore back to stock Android anytime**:
    ```bash
-   scripts/restore_android_boot.sh --stock-boot <stock-boot_a.img> [--restore-gpt <stock-gpt_main0.bin>]
+   scripts/restore_android_boot.sh --boot-img <stock-boot_a.img> [--restore-gpt <stock-gpt_main0.bin>]
    ```
+   The script verifies AVB Green Lock metadata (96 MiB size, `rb=0`, pubkey SHA-1) before flashing and compares byte-for-byte SHA-256 readbacks (including optional GPT backups).
 
 ---
 

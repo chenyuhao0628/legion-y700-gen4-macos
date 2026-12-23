@@ -1,5 +1,5 @@
 <?xml version="1.0" ?>
-<!-- Full Stage 2B initial install (macOS ESP + NVRAM + 21 GiB macOS root disk + AVB-signed boot_a).
+<!-- Full Stage 2B initial install (macOS ESP + NVRAM + ~140 GiB macOS partition sda19 from ~21 GiB disk.sparse + AVB-signed boot_a).
      Requires prior GPT resize of sda16 (userdata) to carve sda17..sda19; NEVER touches sda1..sda15. -->
 <data>
   <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="esp.fat" label="macos_esp" num_partition_sectors="262144" physical_partition_number="0" sparse="false" start_sector="86835200"/>

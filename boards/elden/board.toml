@@ -52,10 +52,9 @@ product-soc-name = "Snapdragon 8 Elite"
 fdr-product-type = "Mac17,11"
 sub-product-type = "Mac17,11"
 
-# Verified from live ADB dumpsys display + dtbo_51.dts (nt36523/nt36536 3k 165Hz CPHY dual-DSI).
-# Stage 1 uses ABL GOP framebuffer only; Stage 2 fills exact on_commands/DSC/power GPIOs.
-# Verified from stock-elden.dts (elden_nt36523_csot_3k_dsc_vid),
-# upstream-pengyuluo/sm8750-lenovo-elden.dts, and panel-novatek-nt36536.c (CSOT PP8807HB1-1).
+# Verified from live ADB dumpsys display + dtbo_51.dts (nt36523/nt36536 3k 165Hz CPHY dual-DSI),
+# stock-elden.dts (elden_nt36523_csot_3k_dsc_vid), upstream-pengyuluo/sm8750-lenovo-elden.dts,
+# and panel-novatek-nt36536.c (CSOT PP8807HB1-1).
 [display.hidpi]
 vendor_id = 1552
 product_id = 34640
@@ -65,7 +64,7 @@ scales_percent = [150, 175, 200, 225, 250]
 
 [display.panel]
 model = "CSOT PP8807HB1-1"
-size_mm = [118, 190]
+size_mm = [118, 189]
 active = [1904, 3040]
 on_commands = [
     [0xff, 0x20], [0xfb, 0x01], [0x30, 0x50],

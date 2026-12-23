@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build EldenStatus.app (arm64 macOS 27.3) for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+# Build EldenStatus.app v2.2.0 + elden-refreshd (arm64 macOS 27.3) for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+#
+# Install on tablet:
+#   sudo cp build/elden-refreshd /usr/local/bin/elden-refreshd
+#   sudo cp org.elden.refreshd.plist /Library/LaunchDaemons/org.elden.refreshd.plist
+#   sudo launchctl bootstrap system /Library/LaunchDaemons/org.elden.refreshd.plist
+#   cp -R build/EldenStatus.app /Applications/ && open /Applications/EldenStatus.app
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -20,8 +26,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>EldenStatus</string>
   <key>CFBundleDisplayName</key><string>Legion Y700 状态中心</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>2.2.0</string>
+  <key>CFBundleVersion</key><string>220</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>

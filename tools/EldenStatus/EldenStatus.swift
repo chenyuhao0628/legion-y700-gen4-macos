@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v2.0 — Native macOS Control-Center style visual hardware monitor
+// EldenStatus.app v2.2.0 — Native macOS Control-Center style visual hardware monitor
 // tailored for Lenovo Legion Y700 Gen 4 (TB322FC / elden, SM8750P).
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Pure CoreGraphics vector gauges, live power sparkline, dual USB-C tablet topology,

@@ -13,6 +13,6 @@
   <key>KeepAlive</key>
   <true/>
   <key>StandardErrorPath</key>
-  <string>/tmp/elden-refreshd.err</string>
+  <string>/var/log/elden-refreshd.err</string>
 </dict>
 </plist>

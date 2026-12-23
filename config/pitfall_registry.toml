@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Machine-readable Pitfall-to-Guard Registry (Docs-as-Code).
-# Every real-hardware pitfall documented in docs/PITFALLS.md MUST be registered here
-# and mapped to concrete automated checks so AI agents & contributors never miss rules
-# buried in prose markdown. Validated by scripts/check_docs_and_pitfalls.py & CI.
+# Every real-hardware pitfall MUST be registered here and mapped to concrete
+# automated checks so AI agents & contributors never miss rules buried in prose.
+# Validated by scripts/check_docs_and_pitfalls.py & CI.
 
 [meta]
 active_profile = "gpu_touch_wifi_usb_s4b5g_elden_clean"

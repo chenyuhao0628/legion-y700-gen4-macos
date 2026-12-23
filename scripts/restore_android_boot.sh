@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Safely restore verified stock Android/ColorOS boot_a (LUN4: 113318+24576, rb=0) with post-flash readback check.
+# Safely restore verified stock Android/ZUI boot_a (LUN4: 113318+24576, rb=0) with post-flash readback check.
 # Optionally also restore your original LUN0 GPT backup (to reclaim macos_esp/macos_nvram/macos back into stock userdata).
 #
 # Usage:
-#   ELDEN_WORKDIR=/path/to/work ./scripts/restore_android_boot.sh --dry-run
-#   ELDEN_WORKDIR=/path/to/work ./scripts/restore_android_boot.sh
-#   ELDEN_WORKDIR=/path/to/work ./scripts/restore_android_boot.sh --restore-gpt /path/to/gpt_main0.bin [--gpt-backup /path/to/gpt_backup0.bin]
+#   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img --dry-run
+#   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img
+#   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img --restore-gpt /path/to/gpt_main0.bin [--gpt-backup /path/to/gpt_backup0.bin]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,14 +20,15 @@ GPT_MAIN=""
 GPT_BACKUP=""
 
 DRY_RUN=0
+need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
-    --workdir) WORKDIR="$2"; STOCK_BOOT="$WORKDIR/boot.img"; shift 2 ;;
-    --boot-img) STOCK_BOOT="$2"; shift 2 ;;
-    --restore-gpt) GPT_MAIN="$2"; shift 2 ;;
-    --gpt-backup) GPT_BACKUP="$2"; shift 2 ;;
-    --serial) EDL_SERIAL="$2"; shift 2 ;;
+    --workdir) need_arg "$@"; WORKDIR="$2"; STOCK_BOOT="$WORKDIR/boot.img"; shift 2 ;;
+    --boot-img) need_arg "$@"; STOCK_BOOT="$2"; shift 2 ;;
+    --restore-gpt) need_arg "$@"; GPT_MAIN="$2"; shift 2 ;;
+    --gpt-backup) need_arg "$@"; GPT_BACKUP="$2"; shift 2 ;;
+    --serial) need_arg "$@"; EDL_SERIAL="$2"; shift 2 ;;
     -h|--help)
       sed -n '3,9p' "$0"
       exit 0
@@ -98,7 +99,8 @@ PY
   GPT_MAIN_SHA="$(shasum -a 256 "$GPT_MAIN_SAFE" | awk '{print $1}')"
   echo "  Verified primary LUN0 GPT: ${GPT_MAIN_SECTORS} sectors (LBA 0..5, ${GPT_SLICED_NOTE}, SHA-256 ${GPT_MAIN_SHA:0:12}..., LBA 6+ untouched)"
   if [[ "$GPT_BACKUP_LBA" != "-" ]]; then
-    echo "  Verified backup  LUN0 GPT: ${GPT_BACKUP_SECTORS} sectors (LBA ${GPT_BACKUP_LBA}+${GPT_BACKUP_SECTORS})"
+    GPT_BACKUP_SHA="$(shasum -a 256 "$GPT_BACKUP" | awk '{print $1}')"
+    echo "  Verified backup  LUN0 GPT: ${GPT_BACKUP_SECTORS} sectors (LBA ${GPT_BACKUP_LBA}+${GPT_BACKUP_SECTORS}, SHA-256 ${GPT_BACKUP_SHA:0:12}...)"
   fi
 fi
 
@@ -117,13 +119,14 @@ echo "[2/3] Flashing stock boot_a (4/113318+24576)$( [[ -n "$GPT_MAIN" ]] && ech
 cd "$WORKDIR"
 TMP_READBACK="$WORKDIR/verify_restore_readback.img"
 TMP_GPT_RB="$WORKDIR/verify_restore_gpt_readback.bin"
-rm -f "$TMP_READBACK" "$TMP_GPT_RB"
+TMP_GPT_BAK_RB="$WORKDIR/verify_restore_gpt_backup_readback.bin"
+rm -f "$TMP_READBACK" "$TMP_GPT_RB" "$TMP_GPT_BAK_RB"
 
 QDL_OPS=(write 4/113318 "$STOCK_BOOT" read 4/113318+24576 "$TMP_READBACK")
 if [[ -n "$GPT_MAIN" ]]; then
   QDL_OPS+=(write 0/0 "$GPT_MAIN_SAFE" read "0/0+${GPT_MAIN_SECTORS}" "$TMP_GPT_RB")
   if [[ "$GPT_BACKUP_LBA" != "-" ]]; then
-    QDL_OPS+=(write "0/${GPT_BACKUP_LBA}" "$GPT_BACKUP")
+    QDL_OPS+=(write "0/${GPT_BACKUP_LBA}" "$GPT_BACKUP" read "0/${GPT_BACKUP_LBA}+${GPT_BACKUP_SECTORS}" "$TMP_GPT_BAK_RB")
   fi
 fi
 
@@ -139,10 +142,19 @@ fi
 if [[ -n "$GPT_MAIN" ]]; then
   GPT_RB_SHA="$(shasum -a 256 "$TMP_GPT_RB" | awk '{print $1}')"
   if [[ "$GPT_RB_SHA" != "$GPT_MAIN_SHA" ]]; then
-    echo "FAIL: LUN0 GPT readback SHA-256 mismatch! got=$GPT_RB_SHA expected=$GPT_MAIN_SHA" >&2
+    echo "FAIL: LUN0 primary GPT readback SHA-256 mismatch! got=$GPT_RB_SHA expected=$GPT_MAIN_SHA" >&2
     exit 1
   fi
-  echo "PASS ✅ Stock boot_a ($RB_SHA) + original LUN0 GPT ($GPT_RB_SHA) restored and verified byte-for-byte."
+  if [[ "$GPT_BACKUP_LBA" != "-" ]]; then
+    GPT_BAK_RB_SHA="$(shasum -a 256 "$TMP_GPT_BAK_RB" | awk '{print $1}')"
+    if [[ "$GPT_BAK_RB_SHA" != "$GPT_BACKUP_SHA" ]]; then
+      echo "FAIL: LUN0 backup GPT readback SHA-256 mismatch! got=$GPT_BAK_RB_SHA expected=$GPT_BACKUP_SHA" >&2
+      exit 1
+    fi
+    echo "PASS ✅ Stock boot_a ($RB_SHA) + LUN0 primary/backup GPT ($GPT_RB_SHA / $GPT_BAK_RB_SHA) restored and verified byte-for-byte."
+  else
+    echo "PASS ✅ Stock boot_a ($RB_SHA) + original LUN0 primary GPT ($GPT_RB_SHA) restored and verified byte-for-byte."
+  fi
 else
   echo "PASS ✅ Stock boot_a restored and verified byte-for-byte ($RB_SHA)."
   echo "Note: If you carved macos_esp/macos_nvram/macos in Stage 2B and want to reclaim full 512 GB Android userdata, re-run with --restore-gpt <your_original_gpt_main0.bin>."

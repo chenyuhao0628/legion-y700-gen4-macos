@@ -9,21 +9,21 @@
 <table>
   <tr>
     <td align="center" width="58%">
-      <img src="docs/images/hero-handheld-landscape.png" alt="联想拯救者 Y700 四代横屏原生 macOS 27.3" width="100%" /><br/>
+      <img src="docs/images/hero-handheld-landscape.webp" alt="联想拯救者 Y700 四代横屏原生 macOS 27.3" width="100%" /><br/>
       <b>横屏生产力形态（3040×1904 · 60–165Hz 自适应）</b><br/>
-      <sub>屏幕内为实机无损 PNG 直出 · <a href="docs/images/desktop-showcase.png">查看原图</a></sub>
+      <sub>屏幕内为实机直出截图 · <a href="docs/images/desktop-showcase.png">查看无损原图</a></sub>
     </td>
     <td align="center" width="42%">
-      <img src="docs/images/hero-handheld-portrait.png" alt="联想拯救者 Y700 四代竖屏掌持与液态玻璃软键盘" width="100%" /><br/>
+      <img src="docs/images/hero-handheld-portrait.webp" alt="联想拯救者 Y700 四代竖屏掌持与液态玻璃软键盘" width="100%" /><br/>
       <b>竖屏掌持形态（裸机触控 · 液态玻璃软键盘）</b><br/>
-      <sub>屏幕内为实机无损 PNG 直出 · <a href="docs/images/portrait-keyboard.png">查看原图</a></sub>
+      <sub>屏幕内为实机直出截图 · <a href="docs/images/portrait-keyboard.png">查看无损原图</a></sub>
     </td>
   </tr>
 </table>
 
 <p>
-  <img src="docs/images/about-system-settings.png" alt="系统设置关于本机实机无损截图" width="88%" /><br/>
-  <sub><b>系统设置 → 关于本机（实机无损直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · 14.94 GB · 9 英寸 3040×1904 · 60 Hz 静置 3.0 W</sub>
+  <img src="docs/images/about-system-settings.webp" alt="系统设置关于本机实机截图" width="88%" /><br/>
+  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · 14.94 GB · 9 英寸 3040×1904 · 60 Hz 静置 3.0 W</sub>
 </p>
 
 </div>
@@ -67,13 +67,15 @@
 
 1. **提取本机固件并校验**：从自己的 `TB322FC` 提取 GPU、触控、Wi-Fi、视频与传感器固件，运行校验器确认无误：
    ```bash
-   python3 scripts/check_firmware_pins.py --fw-dir <本地固件目录> --require-video
+   python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video
    ```
-2. **基于上游源码应用 `elden` 补丁并构建**：
+2. **拉取上游源码、应用 `elden` 补丁并构建**：
    ```bash
-   git apply patches/onepluspad-2pro-macos-v0.14.0-elden.patch
-   cp boards/elden/board.toml <上游源码目录>/boards/elden/board.toml
-   scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --rebuild-project
+   git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
+   git checkout 190aa67ffd30
+   git apply <本仓库>/patches/onepluspad-2pro-macos-v0.14.0-elden.patch
+   cp -r <本仓库>/boards/elden boards/
+   <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --rebuild-project
    ```
 3. **刷前自动体检并写入启动分区（约 6 秒）**：
    ```bash
@@ -83,9 +85,9 @@
    > 进入 9008 手法：彻底关机黑屏后，**仅按住音量+键**插入长边 USB-C 线 3～5 秒。
 4. **随时一键无损还原原厂安卓**：
    ```bash
-   scripts/restore_android_boot.sh --stock-boot <原厂boot_a.img> [--restore-gpt <原厂gpt_main0.bin>]
+   scripts/restore_android_boot.sh --boot-img <原厂boot_a.img> [--restore-gpt <原厂gpt_main0.bin>]
    ```
-   脚本会自动校验原厂签名并在刷写后逐字节回读核验。
+   脚本会自动校验原厂 AVB 绿锁参数（96 MiB 大小、`rb=0`、公钥指纹），并在刷写后逐字节回读核验（含可选 GPT 备份）。
 
 ---
 

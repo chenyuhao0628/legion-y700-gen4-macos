@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Gated qdl flasher for macos_esp + macos_nvram ONLY (never touches sda1..sda15, 21 GiB sda19, or boot_a).
+# Gated qdl flasher for macos_esp + macos_nvram ONLY (never touches sda1..sda15, macOS system partition sda19, or boot_a).
 # Usage:
-#   ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_safe --dry-run
-#   ELDEN_WORKDIR=/path/to/work [ELDEN_EDL_SERIAL=<serial>] ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_safe
+#   ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --dry-run
+#   ELDEN_WORKDIR=/path/to/work [ELDEN_EDL_SERIAL=<serial>] ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,21 +13,23 @@ STAGE2B="$WORKDIR/stage2b"
 VERIFY="$SCRIPT_DIR/verify_release.py"
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 
-PROFILE="gpu_touch_wifi_usb_safe"
+PROFILE="gpu_touch_wifi_usb_s4b5g_elden_clean"
 DRY_RUN=0
 XML="$REPO_ROOT/templates/qdl/flash_esp.xml"
 BOOT_BIN="$STAGE2B/BOOT.BIN"
 ESP_FAT="$STAGE2B/esp.fat"
 EDL_SERIAL="${ELDEN_EDL_SERIAL:-}"
 
+need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --profile) PROFILE="$2"; shift 2 ;;
-    --workdir) WORKDIR="$2"; STAGE2B="$WORKDIR/stage2b"; BOOT_BIN="$STAGE2B/BOOT.BIN"; ESP_FAT="$STAGE2B/esp.fat"; shift 2 ;;
-    --xml) XML="$2"; shift 2 ;;
-    --boot-bin) BOOT_BIN="$2"; shift 2 ;;
-    --esp-fat) ESP_FAT="$2"; shift 2 ;;
-    --serial) EDL_SERIAL="$2"; shift 2 ;;
+    --profile) need_arg "$@"; PROFILE="$2"; shift 2 ;;
+    --workdir) need_arg "$@"; WORKDIR="$2"; STAGE2B="$WORKDIR/stage2b"; BOOT_BIN="$STAGE2B/BOOT.BIN"; ESP_FAT="$STAGE2B/esp.fat"; shift 2 ;;
+    --xml) need_arg "$@"; XML="$2"; shift 2 ;;
+    --boot-bin) need_arg "$@"; BOOT_BIN="$2"; shift 2 ;;
+    --esp-fat) need_arg "$@"; ESP_FAT="$2"; shift 2 ;;
+    --serial) need_arg "$@"; EDL_SERIAL="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       sed -n '3,6p' "$0"

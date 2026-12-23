@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import re
 import sys
@@ -48,11 +49,23 @@ STALE_STATUS_PHRASES = (
     "冷开机 4-5 分钟耗时剖析",
 )
 
-PRIVACY_PATTERNS = (
-    (re.compile(r"/Users/(?!Shared\b|<)[A-Za-z0-9._-]+"), "personal macOS home path"),
-    (re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"), "private LAN IPv4"),
+# Generic privacy redline patterns (zero personal plaintext stored in public repo)
+PRIVACY_GENERIC_PATTERNS = (
+    (re.compile(r"/Users/(?!Shared\b|<)[A-Za-z0-9._-]+"), "personal macOS home path '/Users/<user>'"),
+    (re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"), "private LAN IPv4 '192.168.x.x'"),
     (re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b"), "hardware MAC address"),
 )
+
+# One-way SHA-256[:16] token redlines (prevents leaking personal paths/serials/SSIDs/IPs without storing plaintext)
+PRIVACY_TOKEN_SHA256_PREFIXES = frozenset({
+    "3f72dd5fd465acf5",
+    "543149e757b700e3",
+    "504b4a8826906b08",
+    "95a16753db1366bf",
+    "032592ba89cd18ab",
+    "6eb0e395a2eb11c2",
+})
+MAC_ALLOWLIST = frozenset({"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "02:50:49:41:4e:01"})
 
 
 def parse_ast_symbols(py_path: Path) -> tuple[set[str], set[str]]:
@@ -96,6 +109,11 @@ def parse_experiments_jsonl(path: Path) -> tuple[int, str, list[str]]:
             errs.append(f"experiments.jsonl:{lineno}: invalid status '{rec.get('status')}'")
         if not re.fullmatch(r"[0-9a-f]{8}", str(rec.get("sha8", ""))):
             errs.append(f"experiments.jsonl:{lineno}: invalid 8-hex sha8 '{rec.get('sha8')}'")
+        if str(rec.get("result", "")).endswith("..."):
+            errs.append(f"experiments.jsonl:{lineno}: truncated result ending with '...'")
+        t = str(rec.get("title", ""))
+        if t.count("(") != t.count(")") or t.count("（") != t.count("）"):
+            errs.append(f"experiments.jsonl:{lineno}: unclosed parenthesis in title '{t}'")
         rows.append(rec)
 
     if not rows:
@@ -148,13 +166,55 @@ def check_markdown_links(md_path: Path, repo_root: Path) -> list[str]:
     errors: list[str] = []
     txt = md_path.read_text(errors="replace")
     stripped = re.sub(r"```[\s\S]*?```", "", txt)
-    for m in re.finditer(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)", stripped):
-        href = m.group(1).strip()
-        if not href or href.startswith(("http://", "https://", "mailto:", "file://", "conversation://")):
+    patterns = (
+        re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)"),
+        re.compile(r'(?:src|href)="([^"#]+)(?:#[^"]*)?"'),
+    )
+    for pat in patterns:
+        for m in pat.finditer(stripped):
+            href = m.group(1).strip()
+            if not href or href.startswith(("http://", "https://", "mailto:", "file://", "conversation://")):
+                continue
+            target = (md_path.parent / href).resolve()
+            if not target.exists():
+                errors.append(f"{md_path.relative_to(repo_root)}: broken relative link/asset '{href}'")
+    return errors
+
+
+def collect_script_cli_flags(repo_root: Path) -> dict[str, set[str]]:
+    """Extract real CLI --flags from scripts/*.py (argparse) and scripts/*.sh (case options)."""
+    flags_map: dict[str, set[str]] = {}
+    scripts_dir = repo_root / "scripts"
+    if not scripts_dir.is_dir():
+        return flags_map
+    for p in scripts_dir.rglob("*"):
+        if not p.is_file() or p.suffix not in (".py", ".sh"):
             continue
-        target = (md_path.parent / href).resolve()
-        if not target.exists():
-            errors.append(f"{md_path.relative_to(repo_root)}: broken relative link '({href})'")
+        rel = str(p.relative_to(repo_root))
+        txt = p.read_text(errors="replace")
+        py_flags = set(re.findall(r'add_argument\([^)]*?["\'](--[a-zA-Z0-9_-]+)["\']', txt))
+        sh_flags = set(re.findall(r'(?:^|\||\s)(--[a-zA-Z0-9_-]+)\)', txt, re.M))
+        flags_map[rel] = py_flags | sh_flags | {"--help"}
+    return flags_map
+
+
+def check_markdown_cli_flags(md_path: Path, repo_root: Path, script_flags: dict[str, set[str]]) -> list[str]:
+    """Ensure every CLI --flag referenced for scripts/*.{py,sh} in docs actually exists in that script."""
+    errors: list[str] = []
+    txt = md_path.read_text(errors="replace")
+    for lineno, line in enumerate(txt.splitlines(), 1):
+        for m in re.finditer(r'(?:\./)?(scripts/[A-Za-z0-9_./-]+\.(?:py|sh))([^\n`|;&]*)', line):
+            sc, rest = m.group(1), m.group(2)
+            if sc not in script_flags:
+                errors.append(f"{md_path.relative_to(repo_root)}:{lineno}: references missing script '{sc}'")
+                continue
+            used = re.findall(r'--[a-zA-Z0-9_-]+', rest)
+            unknown = [f for f in used if f not in script_flags[sc]]
+            if unknown:
+                errors.append(
+                    f"{md_path.relative_to(repo_root)}:{lineno}: invalid CLI flag(s) {unknown} for {sc} "
+                    f"(valid: {sorted(script_flags[sc])})"
+                )
     return errors
 
 
@@ -227,7 +287,8 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     if "# DRAFT board contract" in board_toml or "TODO(stage1)" in board_toml or "TODO(stage2)" in board_toml:
         errors.append("boards/elden/board.toml still contains obsolete Stage 1/2 DRAFT/TODO markers")
 
-    # 4. Lean user-facing READMEs & DEVELOPERS.md: links, milestone sync, bloat caps, zero stale markers
+    # 4. Lean user-facing READMEs & DEVELOPERS.md: links, HTML assets, CLI flags, milestone sync, bloat caps
+    script_flags = collect_script_cli_flags(repo_root)
     size_caps = (
         ("README.md", MAX_README_ZH_BYTES),
         ("README.en.md", MAX_README_EN_BYTES),
@@ -239,6 +300,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             errors.append(f"Missing required doc: {rel}")
             continue
         errors.extend(check_markdown_links(p, repo_root))
+        errors.extend(check_markdown_cli_flags(p, repo_root, script_flags))
         sz = p.stat().st_size
         if sz > cap:
             errors.append(f"BLOAT CAP: {rel} is {sz:,} B (cap {cap:,} B); move technical prose to structured configs/tests")
@@ -246,6 +308,12 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
         for phrase in STALE_STATUS_PHRASES:
             if phrase in txt:
                 errors.append(f"{rel}: stale status marker '{phrase}'")
+
+    for extra_md in ("SECURITY.md", "CONTRIBUTING.md"):
+        ep = repo_root / extra_md
+        if ep.is_file():
+            errors.extend(check_markdown_links(ep, repo_root))
+            errors.extend(check_markdown_cli_flags(ep, repo_root, script_flags))
 
     for label in ("README.md", "README.en.md"):
         txt = (repo_root / label).read_text(errors="replace")
@@ -259,18 +327,26 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             if old_v in txt:
                 errors.append(f"{label}: stale EldenKeyboard version '{old_v}' (expected v{kb_ver})")
 
-    # 5. Public repo privacy scan (never leak personal serials/paths/SSIDs/IPs)
+    # 5. Public repo privacy scan (includes this script itself; zero personal paths/serials/SSIDs/IPs/MACs)
+    tok_re = re.compile(r"[A-Za-z0-9._/-]{4,}")
     for fpath in repo_root.rglob("*"):
         if ".git" in fpath.parts or "__pycache__" in fpath.parts or not fpath.is_file():
             continue
         if fpath.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf"}:
             continue
-        if fpath.resolve() == Path(__file__).resolve():
-            continue
         txt = fpath.read_text(errors="replace")
-        for pat, desc in PRIVACY_PATTERNS:
-            if pat.search(txt):
-                errors.append(f"PRIVACY REDLINE in {fpath.relative_to(repo_root)}: found {desc}")
+        rel_f = fpath.relative_to(repo_root)
+        for pat, desc in PRIVACY_GENERIC_PATTERNS:
+            for m in pat.finditer(txt):
+                val = m.group(0)
+                if desc == "hardware MAC address" and val.lower() in MAC_ALLOWLIST:
+                    continue
+                errors.append(f"PRIVACY REDLINE in {rel_f}: found {desc} ('{val}')")
+                break
+        for tok in set(tok_re.findall(txt)):
+            if hashlib.sha256(tok.encode()).hexdigest()[:16] in PRIVACY_TOKEN_SHA256_PREFIXES:
+                errors.append(f"PRIVACY REDLINE in {rel_f}: matched redacted personal identifier hash")
+                break
 
     # 6. Optional parent workspace checks (elden_state.toml, lean AGENTS.md, KNOWN_GOOD symlink, dual-repo parity)
     if workspace_root is not None:
