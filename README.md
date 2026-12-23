@@ -21,6 +21,11 @@
   </tr>
 </table>
 
+<p>
+  <img src="docs/images/about-system-settings.png" alt="系统设置关于本机实机无损截图" width="88%" /><br/>
+  <sub><b>系统设置 → 关于本机（实机无损直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · 14.94 GB · 9 英寸 3040×1904 · 60 Hz 静置 3.0 W</sub>
+</p>
+
 </div>
 
 > **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  

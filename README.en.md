@@ -21,6 +21,11 @@
   </tr>
 </table>
 
+<p>
+  <img src="docs/images/about-system-settings.png" alt="System Settings About This Mac lossless capture" width="88%" /><br/>
+  <sub><b>System Settings → About (Lossless Native Capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · 14.94 GB · 3040×1904 · 3.0 W idle at 60 Hz</sub>
+</p>
+
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
