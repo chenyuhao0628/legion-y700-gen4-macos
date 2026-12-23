@@ -59,6 +59,8 @@ sub-product-type = "Mac17,11"
 [display.hidpi]
 vendor_id = 1552
 product_id = 34640
+# Presented landscape 0-deg desktop geometry (with native-gop-display-rotate=90) so macOS DisplayProductID-8750 gets 16:10 Retina modes.
+native_active = [3040, 1904]
 scales_percent = [150, 175, 200, 225, 250]
 
 [display.panel]
@@ -173,6 +175,8 @@ soccp_base = 0x9ec00000
 soccp_size = 0x180000
 
 [audio]
+smmu = 0x15000000
+smmu_size = 0x100000
 # Verified from dtbo_51.dts + live I2C: dual AW882xx SmartPA at 0x34 and 0x37 (NOT erhai 6x AW88261).
 # Permanently disabled until a dedicated AW88461 driver with hardware attenuation/protection is built.
 enabled = false
@@ -190,8 +194,8 @@ pump_enabled = false
 # Verified from UNIXNU_elden EldenAdcResources.h:
 # USB1: SID 7, AMUX 0x47 (Gen4); USB2: SID 1, AMUX 0x47 (Gen3).
 connectors = [
-    { name = "usb1-connector", sid = 7, amux = 0x47, gen = 4 },
-    { name = "usb2-connector", sid = 1, amux = 0x47, gen = 3 },
+    { name = "usb1-connector", label = "usb1_con_therm_adc", reg = 0x747, sid = 7, amux = 0x47, gen = 4, decimation = 340, settle_us = 200 },
+    { name = "usb2-connector", label = "usb2_con_therm_adc", reg = 0x147, sid = 1, amux = 0x47, gen = 3, decimation = 1360, settle_us = 200 },
 ]
 
 [rtc]
@@ -214,6 +218,13 @@ firmware_path = "Sm8750Video-elden/vpu35_4v.mbn"
 enabled = true
 
 [sensors]
+# Verified from TB322FC vendor_dtb_06.dts (apps-smmu@15000000, compute-cb@1 CB3, stream_groups)
+# and 3-round hardware-verified ACCEL_MOUNT_MATRIX (det=+1).
+mount_matrix = [[0, -1, 0], [1, 0, 0], [0, 0, -1]]
+context_bank = 3
+stream_groups = [[0x1003, 0x80], [0x1043, 0x20]]
+esp_label = "macos_esp"
+esp_path = "EFI/DARWIN/erhai-sensors.pack"
 # Verified from TB322FC vendor_dtb_06.dts + dtbo_51.dts + elden-linux ramoops@0xc2000000.
 # Live-verified against ABL reserved-memory FDT on TB322FC (16 GB RAM).
 reserved = [

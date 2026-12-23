@@ -35,3 +35,10 @@ swiftc -O -target arm64-apple-macos15.0 \
 
 codesign --force --sign - "$APP"
 echo "[OK] Built $APP ($(ls -lh "$APP/Contents/MacOS/EldenStatus" | awk '{print $5}'))"
+
+DAEMON="$DIR/build/elden-refreshd"
+swiftc -O -target arm64-apple-macos15.0 \
+  -framework Foundation -framework IOKit \
+  "$DIR/elden-refreshd.swift" -o "$DAEMON"
+codesign --force --sign - "$DAEMON"
+echo "[OK] Built $DAEMON ($(ls -lh "$DAEMON" | awk '{print $5}'))"

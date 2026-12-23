@@ -1321,7 +1321,7 @@ index 25cac14..c8eda0a 100644
  };
  
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index d4ecfc9..cc14dd7 100644
+index d4ecfc9..e061076 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
 @@ -34,18 +34,20 @@
@@ -1375,7 +1375,7 @@ index d4ecfc9..cc14dd7 100644
  IOBufferMemoryDescriptor *loadImage() {
      auto ctx = vfs_context_kernel();
      vnode_t file = nullptr;
-@@ -165,12 +146,16 @@ public:
+@@ -165,18 +146,22 @@ public:
  OSDefineMetaClassAndStructors(ErhaiStylusHID,IOHIDDevice)
  
  // Standard HID Digitizer / Touch Screen (TouchScreenHid.h) for macOS 27.3's direct-touch stack.
@@ -1394,6 +1394,14 @@ index d4ecfc9..cc14dd7 100644
          return *d ? kIOReturnSuccess : kIOReturnNoMemory;
      }
      OSString *newTransportString() const override { return OSString::withCString("SPI"); }
+-    OSString *newManufacturerString() const override { return OSString::withCString("OnePlus"); }
++    OSString *newManufacturerString() const override { return OSString::withCString("Lenovo"); }
+     OSString *newProductString() const override { return OSString::withCString("NT36536 Touch Screen"); }
+-    OSString *newSerialNumberString() const override { return OSString::withCString("ErhaiTouchScreen"); }
++    OSString *newSerialNumberString() const override { return OSString::withCString("EldenTouchScreen"); }
+     OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(kScreenVendorId, 32); }
+     OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(kScreenProductId, 32); }
+     OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kScreenLocationId, 32); }
 @@ -185,6 +170,349 @@ public:
  };
  OSDefineMetaClassAndStructors(ErhaiTouchScreenHID, IOHIDDevice)
@@ -4345,7 +4353,7 @@ index 0000000..ca54e2f
 +
 +}  // namespace goprotate
 diff --git a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-index 6cd6925..1c3af71 100644
+index 6cd6925..afc2df3 100644
 --- a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 @@ -49,6 +49,7 @@
@@ -4383,7 +4391,15 @@ index 6cd6925..1c3af71 100644
      uint64_t fVideoPhys;
      IOMemoryMap *fScanoutMap;
      uint8_t *fScanout;
-@@ -825,6 +837,15 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -659,6 +671,7 @@ private:
+     IOInterruptEventSource *fVsyncEvent = nullptr;
+     bool fDpuVsyncRegistered = false;
+     bool fHwVsyncLive = false;
++    const volatile uint32_t *fDpuActiveHzPtr = nullptr;
+     volatile uint64_t fVsyncAbs = 0;
+     volatile uint64_t fVsyncPrevAbs = 0;
+     volatile uint64_t fVsyncSeq = 0;
+@@ -825,6 +838,15 @@ bool NativeGopDisplay::readFramebuffer()
      if (size && fVideo.v_rowBytes * fVideo.v_height > size)
          GOPLOG("the framebuffer (%lu bytes) is larger than the ADT's region (%llu bytes)\n",
                fVideo.v_rowBytes * fVideo.v_height, size);
@@ -4399,7 +4415,7 @@ index 6cd6925..1c3af71 100644
      return true;
  }
  
-@@ -832,10 +853,10 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -832,10 +854,10 @@ bool NativeGopDisplay::readFramebuffer()
  void NativeGopDisplay::drawBars()
  {
      static const uint32_t colors[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
@@ -4414,7 +4430,7 @@ index 6cd6925..1c3af71 100644
      }
  }
  
-@@ -850,12 +871,23 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -850,12 +872,23 @@ bool NativeGopDisplay::start(IOService *provider)
      GOPLOG("start on %s (ADT %s)\n", provider->getName(), node ? node->getName() : "?");
      uint64_t number = 0;
      // Linux lists the panel's modes preferred first (panel-novatek-nt36536.c novatek_get_modes); the boot chain scans that one out.
@@ -4439,7 +4455,7 @@ index 6cd6925..1c3af71 100644
      char mm[32] = {};
      if (PE_parse_boot_arg_str("native-gop-display-mm", mm, sizeof(mm))) {
          uint32_t w = 0, h = 0;
-@@ -984,7 +1016,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -984,7 +1017,7 @@ bool NativeGopDisplay::start(IOService *provider)
      PE_parse_boot_argn("sm8750-dpu-flip", &dpuFlip, sizeof(dpuFlip));
      unsigned flip = dpuLevel >= 2 && dpuFlip >= 4 ? 1 : 0;
      PE_parse_boot_argn("native-gop-display-flip", &flip, sizeof(flip));
@@ -4448,7 +4464,7 @@ index 6cd6925..1c3af71 100644
      unsigned hwCursor = 1;
      PE_parse_boot_argn("native-gop-display-hw-cursor", &hwCursor, sizeof(hwCursor));
      fHwCursor = false;
-@@ -1028,7 +1060,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -1028,7 +1061,7 @@ bool NativeGopDisplay::start(IOService *provider)
                 fVblIdleStop ? "stops while nothing moves (native-gop-display-vbl=2)" : "runs while the display is on");
      if (!readFramebuffer())
          return false;
@@ -4457,7 +4473,7 @@ index 6cd6925..1c3af71 100644
                                                                           kIODirectionInOut);
      if (memory) {
          fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-@@ -1039,7 +1071,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -1039,7 +1072,7 @@ bool NativeGopDisplay::start(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -4466,7 +4482,7 @@ index 6cd6925..1c3af71 100644
      // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
      // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
      // 2026-11-12), a graphics boot's is cleared to black; native-gop-display-fill=0xRRGGBB paints a colour, -bars=1 the colour bars.
-@@ -1057,9 +1089,9 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -1057,9 +1090,9 @@ bool NativeGopDisplay::start(IOService *provider)
      if (plan.kind == gopcompose::StartFill::Bars) {
          drawBars();
      } else if (plan.kind != gopcompose::StartFill::Keep) {
@@ -4479,7 +4495,7 @@ index 6cd6925..1c3af71 100644
                  row[x] = plan.pixel;
          }
      }
-@@ -1158,6 +1190,33 @@ void NativeGopDisplay::stop(IOService *provider)
+@@ -1158,6 +1191,33 @@ void NativeGopDisplay::stop(IOService *provider)
      fRow = nullptr;
      fLine = nullptr;
      fOverlayRow = nullptr;
@@ -4513,7 +4529,39 @@ index 6cd6925..1c3af71 100644
      if (fThumbLuma)
          IOFree(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
      if (fThumbCount)
-@@ -3101,11 +3160,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
+@@ -1256,6 +1316,7 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
+             }
+             fDpuVsyncRegistered = false;
+         }
++        fDpuActiveHzPtr = nullptr;
+         getWorkLoop()->removeEventSource(fVsyncEvent);
+     }
+     if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
+@@ -1623,6 +1684,7 @@ void NativeGopDisplay::ensureDpuVsync()
+             GOPLOG("hardware vsync subscribed via Sm8750Dpu (irqLive %u)\n", req.irqLive);
+         }
+         fHwVsyncLive = req.irqLive != 0;
++        if (req.activeHzPtr) fDpuActiveHzPtr = req.activeHzPtr;
+         if (req.timestampAbs && !__atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE)) {
+             __atomic_store_n(&fVsyncAbs, req.timestampAbs, __ATOMIC_RELEASE);
+             __atomic_store_n(&fVsyncSeq, req.seq, __ATOMIC_RELEASE);
+@@ -1681,6 +1743,15 @@ void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t
+ void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, int)
+ {
+     auto *display = static_cast<NativeGopDisplay *>(owner);
++    if (display->fDpuActiveHzPtr) {
++        const uint32_t hwHz = __atomic_load_n(display->fDpuActiveHzPtr, __ATOMIC_RELAXED);
++        if (hwHz >= 30u && hwHz <= 240u && hwHz != display->fRefreshHz) {
++            display->fRefreshHz = hwHz;
++            display->fPeriodTracker.reset();
++            __atomic_store_n(&display->fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
++            GOPLOG("refresh synced to %u Hz\n", hwHz);
++        }
++    }
+     const uint64_t edgeAbs = __atomic_load_n(&display->fVsyncAbs, __ATOMIC_ACQUIRE);
+     const uint64_t edgeSeq = __atomic_load_n(&display->fVsyncSeq, __ATOMIC_ACQUIRE);
+     uint64_t nominalAbs = 0;
+@@ -3101,11 +3172,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
              return ENOTSUP;
      } else {
          const auto *display = read->display;
@@ -4528,7 +4576,7 @@ index 6cd6925..1c3af71 100644
          width = GOP_SHOT_WIDTH;
          height = GOP_SHOT_HEIGHT;
      }
-@@ -3167,10 +3226,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
+@@ -3167,10 +3238,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
                                                            diagnose ? &dpuDiagnostics : nullptr, nullptr, nullptr)
                                  : kIOReturnNotFound;
      OSSafeReleaseNULL(dpu);
@@ -4540,7 +4588,7 @@ index 6cd6925..1c3af71 100644
      if (request.error)
          return request.error;
      if (!req->oldptr)
-@@ -3306,6 +3363,42 @@ bool NativeGopDisplay::ensureBuffers()
+@@ -3306,6 +3375,42 @@ bool NativeGopDisplay::ensureBuffers()
          GOPLOG("no memory for the row buffers\n");
          return false;
      }
@@ -4583,7 +4631,7 @@ index 6cd6925..1c3af71 100644
      fTables->init();
      fLine = line;
      return true;
-@@ -3369,19 +3462,20 @@ struct NativeGopDisplay::BandWork {
+@@ -3369,19 +3474,20 @@ struct NativeGopDisplay::BandWork {
      BandResult *result;
      IOLock *doneLock;
      uint32_t *pending;
@@ -4610,7 +4658,7 @@ index 6cd6925..1c3af71 100644
      const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
      const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
      auto *scaleRows = scaled ? static_cast<uint32_t *>(IOMalloc(scaleBytes)) : nullptr;
-@@ -3396,65 +3490,110 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
+@@ -3396,65 +3502,110 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
              if (x >= geometry.destination.x && x < geometry.destination.right())
                  xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
      }
@@ -4758,7 +4806,7 @@ index 6cd6925..1c3af71 100644
      IOLockLock(w->doneLock);
      if (*w->pending)
          --*w->pending;
-@@ -3547,7 +3686,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3547,7 +3698,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          bzero(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
          bzero(fThumbCount, kThumbCols * kThumbRows * sizeof(uint32_t));
      }
@@ -4767,7 +4815,7 @@ index 6cd6925..1c3af71 100644
      const uint64_t width = fVideo.v_width, height = fVideo.v_height;
      const bool halfFloat = haveBase && baseRows.format == gopcompose::kFormatRGhA;
      bool aborted = false;
-@@ -3559,9 +3698,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3559,9 +3710,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      unsigned bandCount = 0;
      for (unsigned i = 0; i < plan.count && bandCount < 16; i++) {
          const Rect &r = plan.rect[i];
@@ -4795,7 +4843,7 @@ index 6cd6925..1c3af71 100644
              works[bandCount].owner = this;
              works[bandCount].base = &baseRows;
              works[bandCount].cursor = &cursorRows;
-@@ -3575,6 +3730,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3575,6 +3742,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
              works[bandCount].rect = {r.x, slice.y0, r.w, slice.y1 - slice.y0};
              works[bandCount].job = job;
              works[bandCount].result = &results[bandCount];
@@ -4803,7 +4851,7 @@ index 6cd6925..1c3af71 100644
              ++bandCount;
          }
      }
-@@ -3596,13 +3752,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3596,13 +3764,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          if (started) {
              thread_deallocate(thread);
          } else {
@@ -4819,7 +4867,7 @@ index 6cd6925..1c3af71 100644
      }
      if (bandLock) {
          IOLockLock(bandLock);
-@@ -3632,8 +3788,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3632,8 +3800,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          // row partition and without concurrent writes to fThumbLuma/fThumbCount.
          __asm__ volatile("dsb sy" ::: "memory");
          for (uint64_t y = 0; y < height; y += kSampleStep) {
@@ -4836,7 +4884,7 @@ index 6cd6925..1c3af71 100644
          }
      }
      if (plan.damage && !refresh && !aborted && haveBase)   // a frame from its region: what it left out must still be on the panel
-@@ -3688,10 +3850,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3688,10 +3862,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      }
      if (refresh)
          return false;
@@ -4853,7 +4901,7 @@ index 6cd6925..1c3af71 100644
      if (!fFirstLitLogged && stats.samples && fLastLitPerMille >= 500) {   // the login window (or a desktop) reached the panel
          fFirstLitLogged = true;
          uint64_t nowNs = 0;
-@@ -3731,7 +3895,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
+@@ -3731,7 +3907,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
          const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
          gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables);
          const uint32_t wanted = fLine[x];
@@ -4864,6 +4912,19 @@ index 6cd6925..1c3af71 100644
          if (shown != wanted && !bad++) {
              fAuditX = x;
              fAuditY = y;
+@@ -3904,10 +4082,10 @@ bool NativeGopDisplay::createDisplayAttributes()
+         // numeric 0x8750 falls back ("Using Gestalt Model ID") to panel ID 0xa049 and skips DisplayProductID-8750.
+         // External displays keep their numeric EDID product ID.
+         const uint64_t productID = fBuiltin ? sm8750dpu::kBuiltinProductId : sm8750dpu::kProductId;
+-        if (!(appendString(product, "ManufacturerID", "OPL") && appendNumber(product, "LegacyManufacturerID", 0x3e0c) &&
++        if (!(appendString(product, "ManufacturerID", "LEN") && appendNumber(product, "LegacyManufacturerID", 0x30ae) &&
+               appendNumber(product, "ProductID", productID, fBuiltin ? 64 : 32) &&
+               appendNumber(product, "SerialNumber", width << 16 | height) &&
+-              appendString(product, "ProductName", "OnePlus Pad 2 Pro") &&
++              appendString(product, "ProductName", "Lenovo Legion Y700 Gen 4") &&
+               appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
+             break;
+         if (!(appendDictionary(chromaticity, "Red", point(sm8750dpu::kPanelRedX, sm8750dpu::kPanelRedY)) &&
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuCold.h b/drivers/soc/display/Sm8750Dpu/DpuCold.h
 index 36d99c3..c0518f0 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuCold.h
@@ -5079,6 +5140,36 @@ index 36d99c3..c0518f0 100644
 +
  }  // namespace cold
  }  // namespace sm8750dpu
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
+index bf426db..81e3b03 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
++++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
+@@ -50,6 +50,7 @@ extern "C" boolean_t pmap_valid_address(uint64_t);
+ extern "C" int arm_aperture_contains_pa(unsigned long long);
+ 
+ namespace sm8750dpu {
++extern volatile uint32_t gDpuActiveHz;
+ namespace smmu {
+ bool managedPage(uint64_t pa) { return pmap_valid_address(pa); }
+ uint64_t dramEnd() { return gPhysBase + gPhysSize; }
+@@ -710,7 +711,8 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+         }
+         break;
+       case kSm8750DpuVsyncActivity: {
+-        const uint32_t frames = r->idleFrames ? r->idleFrames : kSm8750DpuVsyncOffDelayMs * kModes[0].hz / 1000;   // the panel runs its first mode
++        const uint32_t curHz = __atomic_load_n(&::sm8750dpu::gDpuActiveHz, __ATOMIC_RELAXED);
++        const uint32_t frames = r->idleFrames ? r->idleFrames : kSm8750DpuVsyncOffDelayMs * (curHz ? curHz : kModes[0].hz) / 1000;
+         gFlipper.vblankKeepFrames = frames;
+         if (live && gFlipper.vblank.activity(frames)) {
+           wr32(gHw.mdss + uintptr_t(kMdp + flip::kTopIntrClear - kMdss), flip::kVsyncIntf1);
+@@ -740,6 +742,7 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+     r->seq = gVsyncSeq;
+     r->irqLive = live ? 1u : 0u;
+     r->active = gFlipper.vblank.enabled ? 1u : 0u;
++    r->activeHzPtr = &::sm8750dpu::gDpuActiveHz;
+   });
+   return true;
+ }
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuNightShift.h b/drivers/soc/display/Sm8750Dpu/DpuNightShift.h
 index bc39a35..ce1692a 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuNightShift.h
@@ -5165,7 +5256,7 @@ index bc39a35..ce1692a 100644
    update.result = applyPrograms(io, path, wanted.dspp);
    if (update.result.ok) last = wanted;
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
-index 582c379..0c1e727 100644
+index 582c379..c3d6c1e 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
 @@ -9,7 +9,7 @@
@@ -5187,7 +5278,18 @@ index 582c379..0c1e727 100644
  //   "Sm8750DpuNightShiftMatrix"     p1 = nine S31.32 matrix words copied synchronously
  //   "Sm8750DpuNightShiftCorrection" p1 = the unsigned Q16.16 gain
  //   "Sm8750DpuNightShiftModeSet"    replay the colour after a display mode change
-@@ -241,7 +242,7 @@ struct Shared {
+@@ -60,6 +61,10 @@
+ using namespace sm8750dpu;
+ using namespace sm8750dpu::slices;
+ 
++namespace sm8750dpu {
++volatile uint32_t gDpuActiveHz = kModes[0].hz;
++}
++
+ extern "C" {
+ // The kernel's RPMh transport (apps DRV-2: an ACTIVE write waits for its completion; a SLEEP write only updates the cache the
+ // suspend flushes) and Sm8750Gpu's shared multimedia vote words (Sm8750MmVotes.h).
+@@ -241,7 +246,7 @@ struct Shared {
    pcc::State color;
    bool colorDirty = false;
    pcc::NightShift nightShift;
@@ -5196,7 +5298,7 @@ index 582c379..0c1e727 100644
    uint32_t nightMatrixCalls = 0, nightCorrectionCalls = 0;
    uint32_t matrixCalls = 0, matrixRefused = 0, gammaCalls = 0, gammaFits = 0, panelCalls = 0;
    uint64_t lastRaw[9] = {};
-@@ -422,10 +423,13 @@ void pccUpdate(bool force, const char *why)
+@@ -422,10 +427,13 @@ void pccUpdate(bool force, const char *why)
    pccApply(m, why);
  }
  
@@ -5211,7 +5313,7 @@ index 582c379..0c1e727 100644
    IOLockLock(gLock);
    const pcc::NightShift state = gS.nightShift;
    IOLockUnlock(gLock);
-@@ -443,17 +447,21 @@ void nightShiftUpdateLocked(bool replay, const char *why)
+@@ -443,17 +451,21 @@ void nightShiftUpdateLocked(bool replay, const char *why)
    const pcc::Apply &a = update.result;
    ++gPccApplies;
    if (a.ok) {
@@ -5241,7 +5343,7 @@ index 582c379..0c1e727 100644
      }
    } else {
      ++gPccFailures;
-@@ -683,9 +691,9 @@ void serve()
+@@ -683,9 +695,9 @@ void serve()
      gS.wake = false;
      const int want = gS.panelWant;
      gS.panelWant = -1;
@@ -5253,7 +5355,7 @@ index 582c379..0c1e727 100644
      const bool colorDirty = gS.colorDirty, matrixLog = gS.matrixLog;
      uint64_t raw[9];
      memcpy(raw, gS.lastRaw, sizeof raw);
-@@ -712,12 +720,13 @@ void serve()
+@@ -712,12 +724,13 @@ void serve()
      if (want >= 0 && gA.panel) panelOk = want ? panelWake() : gAsleep || panelSleep();
      if (colorDirty && gA.pcc) pccUpdate(false, "macOS's matrices");
      if (gA.nightShift) {
@@ -5270,7 +5372,7 @@ index 582c379..0c1e727 100644
        if (nightMatrices != publishedMatrices) {
          gService->setProperty("sm8750-dpu-night-shift-matrix-calls", nightMatrices, 32);
          publishedMatrices = nightMatrices;
-@@ -804,7 +813,7 @@ void worker(void *, wait_result_t)
+@@ -804,7 +817,7 @@ void worker(void *, wait_result_t)
      gNightShiftLast = gNightShiftBase;
      gService->setProperty("sm8750-dpu-night-shift-matrix-calls", uint64_t(0), 32);
      gService->setProperty("sm8750-dpu-night-shift-correction-calls", uint64_t(0), 32);
@@ -5279,7 +5381,7 @@ index 582c379..0c1e727 100644
    }
    if (gA.panel && !gPanelBroken) {
      sm8750_dpu_slices_stage = 5;
-@@ -837,9 +846,12 @@ bool gSleepOn;
+@@ -837,9 +850,12 @@ bool gSleepOn;
  sleep_scanout::State gSleepState;
  IOLock *gSleepProbeLock;
  sm8750display::Follow gDisplayFollow;
@@ -5292,7 +5394,7 @@ index 582c379..0c1e727 100644
  IOMemoryMap *sleepMap(uint64_t phys, uint32_t size, bool ro)
  {
    IODeviceMemory *m = IODeviceMemory::withRange(phys, size);
-@@ -1263,6 +1275,108 @@ bool coldWake(unsigned seq, bool *rebuilt)
+@@ -1263,6 +1279,118 @@ bool coldWake(unsigned seq, bool *rebuilt)
    return false;
  }
  
@@ -5322,7 +5424,7 @@ index 582c379..0c1e727 100644
 +
 +unsigned gDpuModeIndex = 0;
 +
-+bool coldSwitchMode(unsigned modeIdx)
++bool coldSwitchMode(unsigned modeIdx, bool verifyRate = false)
 +{
 +  constexpr unsigned kModeCount = sizeof(kModes) / sizeof(kModes[0]);
 +  if (modeIdx >= kModeCount || !gSleepIntf || !gColdConfigured) return false;
@@ -5358,18 +5460,28 @@ index 582c379..0c1e727 100644
 +  }
 +  flipPanelEnd(false);
 +  if (!ok) return false;
-+  const auto meas = sleep_scanout::measureRateGate(
-+      rd, [](uint32_t ms) { IOSleep(ms); }, []() -> uint64_t { return ::nowUs(); },
-+      [](const char **w) { return sleepClockOpen(w); }, 200u);
 +  __atomic_store_n(&gDpuModeIndex, modeIdx, __ATOMIC_RELAXED);
-+  if (gSleepSvc) {
-+    gSleepSvc->setProperty("sm8750-dpu-mode", uint64_t(modeIdx), 32);
-+    gSleepSvc->setProperty("sm8750-dpu-mode-hz", uint64_t(kModes[modeIdx].hz), 32);
-+    if (meas.intf[0].hz) gSleepSvc->setProperty("sm8750-dpu-refresh-mhz", uint64_t(meas.intf[0].hz) * 1000u, 64);
++  __atomic_store_n(&gDpuActiveHz, kModes[modeIdx].hz, __ATOMIC_RELEASE);
++  if (verifyRate) {
++    const auto meas = sleep_scanout::measureRateGate(
++        rd, [](uint32_t ms) { IOSleep(ms); }, []() -> uint64_t { return ::nowUs(); },
++        [](const char **w) { return sleepClockOpen(w); }, 200u);
++    if (gSleepSvc) {
++      gSleepSvc->setProperty("sm8750-dpu-mode", uint64_t(modeIdx), 32);
++      gSleepSvc->setProperty("sm8750-dpu-mode-hz", uint64_t(kModes[modeIdx].hz), 32);
++      if (meas.intf[0].hz) gSleepSvc->setProperty("sm8750-dpu-refresh-mhz", uint64_t(meas.intf[0].hz) * 1000u, 64);
++    }
++    note("mode: switched to mode %u (%u Hz, progFetch %#x): measured intf1=%u Hz (df=%u) intf2=%u Hz (df=%u) over %llu ms",
++         modeIdx, kModes[modeIdx].hz, backup.newProgFetch, meas.intf[0].hz, meas.intf[0].df, meas.intf[1].hz, meas.intf[1].df,
++         (unsigned long long)(meas.elapsedUs / 1000));
++  } else {
++    if (gSleepSvc) {
++      gSleepSvc->setProperty("sm8750-dpu-mode", uint64_t(modeIdx), 32);
++      gSleepSvc->setProperty("sm8750-dpu-mode-hz", uint64_t(kModes[modeIdx].hz), 32);
++      gSleepSvc->setProperty("sm8750-dpu-refresh-mhz", uint64_t(kModes[modeIdx].hz) * 1000u, 64);
++    }
++    note("mode: fast-switched to mode %u (%u Hz, progFetch %#x)", modeIdx, kModes[modeIdx].hz, backup.newProgFetch);
 +  }
-+  note("mode: switched to mode %u (%u Hz, progFetch %#x): measured intf1=%u Hz (df=%u) intf2=%u Hz (df=%u) over %llu ms",
-+       modeIdx, kModes[modeIdx].hz, backup.newProgFetch, meas.intf[0].hz, meas.intf[0].df, meas.intf[1].hz, meas.intf[1].df,
-+       (unsigned long long)(meas.elapsedUs / 1000));
 +  return true;
 +}
 +
@@ -5401,7 +5513,7 @@ index 582c379..0c1e727 100644
  void sleepScanoutInit(IOService *dpu)
  {
    if (!dpu || gSleepSvc || gA.level < 2) return;
-@@ -1274,16 +1388,19 @@ void sleepScanoutInit(IOService *dpu)
+@@ -1274,16 +1402,19 @@ void sleepScanoutInit(IOService *dpu)
    gSleepDispcc = sleepMap(sleep_scanout::kDispccPage, sleep_scanout::kDispccPageSize, true);
    gSleepIntf = sleepMap(sleep_scanout::kIntfPage, sleep_scanout::kIntfPageSize, false);
    if (gSleepOn) coldInit();
@@ -5409,7 +5521,7 @@ index 582c379..0c1e727 100644
 +    registerDpuModeSysctl();
 +    uint32_t reqMode = 0;
 +    PE_parse_boot_argn("sm8750-dpu-mode", &reqMode, sizeof reqMode);
-+    if (reqMode > 0) coldSwitchMode(reqMode);
++    if (reqMode > 0) coldSwitchMode(reqMode, true);
 +  }
    dpu->setProperty("IOPlatformSleepAction", sleep_scanout::kPlatformActionPriority, 32);
    dpu->setProperty("IOPlatformWakeAction", sleep_scanout::kPlatformActionPriority, 32);
@@ -5425,7 +5537,7 @@ index 582c379..0c1e727 100644
    }
  }
  
-@@ -1345,20 +1462,25 @@ void sleepScanoutPostResume()
+@@ -1345,20 +1476,25 @@ void sleepScanoutPostResume()
  
  void dpuSlicesStart(IOService *dpu)
  {
@@ -5454,7 +5566,7 @@ index 582c379..0c1e727 100644
    thread_deallocate(t);
    if (gA.level < 2) dpu->registerService();   // level 2 publishes the shared service in Sm8750Dpu::start
  }
-@@ -1475,13 +1597,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
+@@ -1475,13 +1611,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
    }
    if (gA.panel && name->isEqualTo("Sm8750DpuPanel")) {
      IOLockLock(gLock);
@@ -5469,6 +5581,18 @@ index 582c379..0c1e727 100644
        *result = kIOReturnNotReady;
      } else if (gS.panelBusy) {
        *result = kIOReturnBusy;
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuSlices.h b/drivers/soc/display/Sm8750Dpu/DpuSlices.h
+index acb9c83..4ef89c9 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuSlices.h
++++ b/drivers/soc/display/Sm8750Dpu/DpuSlices.h
+@@ -21,6 +21,7 @@
+ #include "DpuSurvey.h"
+ 
+ namespace sm8750dpu {
++extern volatile uint32_t gDpuActiveHz;
+ namespace slices {
+ 
+ // ------------------------------------------------------------------------------------------------- facts the slices add
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuSurvey.h b/drivers/soc/display/Sm8750Dpu/DpuSurvey.h
 index 6b52ab3..97d1dbb 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuSurvey.h
@@ -5581,6 +5705,18 @@ index a7c0c6e..3a2a90f 100644
      reportTop(s);
      reportPipes(s);
      reportCtls(s);
+diff --git a/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h b/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
+index b45c87f..a060c59 100644
+--- a/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
++++ b/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
+@@ -52,6 +52,7 @@ struct Sm8750DpuVsyncRequest {
+   uint64_t seq;                 // monotonic hardware vsync sequence number
+   uint32_t irqLive;             // 1 if Sm8750Dpu is serving, not paused, and SPI 83 vsync IRQ is live
+   uint32_t active;              // 1 if INTF1 vsync IRQ is currently enabled
++  const volatile uint32_t *activeHzPtr;  // live Sm8750Dpu active refresh Hz (atomic)
+ };
+ 
+ // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
 index ca75cf4..a0a8a14 100644
 --- a/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
@@ -5921,6 +6057,19 @@ index a413e7c..29a9c1e 100644
                  return pagani_bm_receive(state, data, length);
              if ((op == PBM_OP_BATTERY_SET || op == PBM_OP_USB_SET) &&
                  state->set_in_flight && pbat_le32(data + 12) == state->flight.property)
+diff --git a/drivers/soc/power/ChargeCell.h b/drivers/soc/power/ChargeCell.h
+index 1667765..466b38a 100644
+--- a/drivers/soc/power/ChargeCell.h
++++ b/drivers/soc/power/ChargeCell.h
+@@ -263,7 +263,7 @@ struct Cell {
+     // It runs from plug-in, is not checked while full and restarts at each
+     // recharge. True once, when it runs out; charging then stays off until
+     // the cable is removed.
+-    static constexpr unsigned capacityMah = 12140;
++    static constexpr unsigned capacityMah = 7600;
+     static constexpr uint64_t maxChargeMs = uint64_t(capacityMah / 250 * 3600) * 1000;
+ 
+     bool chargeTime(uint64_t now) {
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
 index 1da6983..d5d3309 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
@@ -6173,6 +6322,19 @@ index 9da0fc9..8f98838 100644
      }
      p.batteryPowerMw = divRoundSigned(int64_t(p.voltageMv) * int64_t(p.amperageMa), 1000);
      const int64_t loadMw = int64_t(p.systemPowerInMw) - p.batteryPowerMw;
+diff --git a/drivers/soc/power/PowerValues.h b/drivers/soc/power/PowerValues.h
+index 9108915..87cc677 100644
+--- a/drivers/soc/power/PowerValues.h
++++ b/drivers/soc/power/PowerValues.h
+@@ -147,7 +147,7 @@ inline ReserveView reserve(Reserve &r, const PowerValues &p, uint64_t now) {
+ // serial number. powerd keeps one health history per serial and the tablet has one internal pack, so the serial is a
+ // constant: it is not derived from /chosen/unique-chip-id, the device's identity, which would then appear in every
+ // battery report a user pastes. 22 characters, so powerd's Apple manufacture-date decoder (17 or 18) returns nil.
+-constexpr char kPackSerial[] = "ERHAI-BATTERY-INTERNAL";
++constexpr char kPackSerial[] = "ELDEN-BATTERY-INTERNAL";
+ static_assert(sizeof(kPackSerial) - 1 == 22, "pack serial length");
+ 
+ // Retains the last valid cycle count across transient F_SLOW timeouts/errors and ADSP transport resets.
 diff --git a/drivers/soc/power/Sm8750Power/ChargeContract.h b/drivers/soc/power/Sm8750Power/ChargeContract.h
 index 40203f8..d29c782 100644
 --- a/drivers/soc/power/Sm8750Power/ChargeContract.h
@@ -6326,6 +6488,23 @@ index 7f482ec..a395220 100644
 +
 +int main() {
 +    dualConnectorDrain(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
+diff --git a/drivers/soc/power/compile.py b/drivers/soc/power/compile.py
+index 66dba9b..4480d5e 100644
+--- a/drivers/soc/power/compile.py
++++ b/drivers/soc/power/compile.py
+@@ -21,9 +21,12 @@ if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127
+     f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}\n'
+     f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}\n'
+     f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}\n')
++import os
++power_defs = ['ELDEN_POWER_READONLY=1'] if os.environ.get('ERHAI_BOARD') == 'elden' else []
+ drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
+ drivers['compile_driver']('ErhaiPower',
+     [here/'ErhaiPower.cpp', here/'AppleSMCBridge.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
+      here/'Sm8750Power/PortEvents.c'],
+     [here, here/'protocol', work, here/'Sm8750Power'],
++    defines=power_defs,
+     descriptor=here/'ErhaiPower.json')
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.c b/drivers/soc/power/protocol/BatteryBattmgr.c
 index f4b2352..a434def 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.c
@@ -6392,6 +6571,24 @@ index 57a98f6..c29aa84 100644
      PbmFields
  };
  
+diff --git a/drivers/soc/power/tests/reserve.cpp b/drivers/soc/power/tests/reserve.cpp
+index 942c499..51a505c 100644
+--- a/drivers/soc/power/tests/reserve.cpp
++++ b/drivers/soc/power/tests/reserve.cpp
+@@ -130,11 +130,11 @@ static void usbHvcMenu() {
+ 
+ static void packSerialAndCycles() {
+     // A constant, the same on every tablet: no device identity in a report users paste.
+-    assert(strcmp(kPackSerial, "ERHAI-BATTERY-INTERNAL") == 0);
++    assert(strcmp(kPackSerial, "ELDEN-BATTERY-INTERNAL") == 0);
+     // Non-empty, as powerd requires, and neither 17 nor 18 characters: no Apple manufacture date decoded from it.
+     assert(strlen(kPackSerial) == 22);
+     assert(strlen(kPackSerial) != 17 && strlen(kPackSerial) != 18);
+-    assert(strncmp(kPackSerial, "ERHAI-", 6) == 0);
++    assert(strncmp(kPackSerial, "ELDEN-", 6) == 0);
+ 
+     PackCycles c;
+     assert(!c.known && c.count == 0);
 diff --git a/drivers/soc/power/tests/telemetry.cpp b/drivers/soc/power/tests/telemetry.cpp
 index 750618d..52f07d8 100644
 --- a/drivers/soc/power/tests/telemetry.cpp
@@ -6452,6 +6649,19 @@ index d67be22..b40a54e 100644
 +    }
      return 0;
  }
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c b/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
+index ff1055d..300909e 100644
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
+@@ -57,7 +57,7 @@ uint32_t sl_contents(const SspPack *pack)
+ {
+     uint32_t bits = 0;
+     if (ssp_find(pack, "/vendor/etc/sensors/sns_reg_config") >= 0) bits |= SL_HAS_REG_CONFIG;
+-    if (ssp_find(pack, "/odm/etc/sensor/config/json_list") >= 0) bits |= SL_HAS_JSON_LIST;
++    if (ssp_find(pack, "/odm/etc/sensor/config/json_list") >= 0 || ssp_find(pack, "/vendor/etc/sensors/config/json.lst") >= 0) bits |= SL_HAS_JSON_LIST;
+     if (has_prefix(pack, "/mnt/vendor/persist/sensors/registry/registry/")) bits |= SL_HAS_REGISTRY;
+     if (ssp_find(pack, "/sys/devices/soc0/soc_id") >= 0) bits |= SL_HAS_SOC0;
+     return bits;
 diff --git a/drivers/soc/thermal/ErhaiThermalBoard.h b/drivers/soc/thermal/ErhaiThermalBoard.h
 index 5b42ea5..b36294a 100644
 --- a/drivers/soc/thermal/ErhaiThermalBoard.h
@@ -6749,6 +6959,204 @@ index 4d69f8e..4e0c226 100644
      ControllerLoan test;
      assert(!test.begin(0,0,true)); assert(test.begin(100,1000,true)); test.started();
      assert(test.end(1099,false,false,false)==LoanEnd::none);
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
+index aca6d67..df02c1d 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
+@@ -4007,9 +4007,6 @@ uint64_t gBgScanAt, gBgScanNext;
+ // with scanExpire; the access point of an association that ended by itself is its suspect, and until gBgScanQuickUntil the
+ // idle scans come every kBgScanQuickS s, so that a network back on the air is in the list (and airportd's next scan) soon.
+ constexpr uint32_t kBgScanQuickS = 30, kBgScanQuickMs = 600000, kScanExpireRounds = 2;
+-// Beside an association the channel is left only once the port has been open this long (the handshake's and DHCP's frames
+-// first: review of today's merges, #1); the menu's live scans wait for the same.
+-constexpr uint32_t kBgScanAfterOpenMs = 10000;
+ bool gBgScanIdle, gBgSuspectSet;
+ uint8_t gBgSuspect[6];
+ uint64_t gBgScanQuickUntil;
+@@ -4020,8 +4017,10 @@ bool bgScanEvent(uint32_t id, const uint8_t *payload, uint32_t length)
+   // both background ids are taken (a late event of a scan an earlier pass left behind ends nothing of this one: review #5)
+   if (!wmiParseScanEvent(ev, payload, length) || (ev.scanId != kBgScanId && ev.scanId != kBgScanId + 1)) return false;
+   if (gBgScan != kBgScanSent || ev.scanId != gBgScanIdNow) return true;
+-  if (ev.type & kWmiScanEvStartFailed) gBgScanRefused = true;
+-  if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed)) gBgScanDone = true;
++  if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed)) {
++    gBgScanRefused = !scanCompleted(ev);
++    gBgScanDone = true;
++  }
+   return true;
+ }
+ 
+@@ -4409,7 +4408,7 @@ struct Level8 {
+   uint16_t lastReason = 0;
+   KeyComplete key;
+   bool keyAnswered = false;
+-  int32_t rssiDbm = 0;   // this association's beacon signal from the device counters; the snapshot reads it
++  BeaconSignal beacon;
+ };
+ Level8 gL8;
+ uint8_t gL8Out[kStaOutBytes + 64];   // a command of level 8's own (a key is 25 words and its bytes)
+@@ -4516,7 +4515,7 @@ extern "C" int sm8750_wifi_assoc_snapshot(struct sm8750_wifi_assoc_snapshot *out
+   }
+   out->channel = uint16_t(gSta.choice.channel ? gSta.choice.channel : gSta.choice.net.channel);
+   out->frequency_mhz = gSta.choice.freq ? gSta.choice.freq : gSta.choice.net.freq;
+-  const int32_t beacons = __atomic_load_n(&gL8.rssiDbm, __ATOMIC_RELAXED);
++  const int32_t beacons = gL8.beacon.read();
+   out->rssi_dbm = beacons ? beacons : gSta.choice.rssi ? gSta.choice.rssi : gSta.choice.net.rssi;
+   const PhyMetrics metrics = phyMetrics(gSta.phy, gSta.choice.net);
+   out->rate_mbps = metrics.rateMbps;
+@@ -5749,8 +5748,12 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
+     if (wmiGet(r, 0) != gLink.options.vdevId) continue;
+     v.seen = true;
+     v.beaconSnr = wmiGet(r, 1);
+-    if (const int32_t snr = int32_t(v.beaconSnr))
+-      __atomic_store_n(&gL8.rssiDbm, gLink.caps.db2dbm ? snr : snr + kNoiseFloorDbm, __ATOMIC_RELAXED);
++    const int32_t snr = int32_t(v.beaconSnr);
++    if (gL8.live && snr && (gLink.caps.db2dbm || snr > 0)) {
++      const int32_t dbm = gLink.caps.db2dbm ? snr : snr + kNoiseFloorDbm;
++      if (gL8.beacon.update(dbm, gL8.linkUpTold && gSta.authorized) && gArgs.bgScanS && gBgScan == kBgScanOver)
++        gBgScan = kBgScanArmed;
++    }
+     v.dataSnr = wmiGet(r, 2);
+     v.txFrames = wmiGet(r, 3) + wmiGet(r, 4) + wmiGet(r, 5) + wmiGet(r, 6);
+     v.rxFrames = wmiGet(r, 7);
+@@ -6056,6 +6059,7 @@ void level8Follow(uint64_t now)
+   const bool up = live && gSta.vdevUp;
+   if (live && !gL8.live) {
+     gL8.earlyEap.clear();
++    gL8.beacon.reset();
+     gL8.live = true;
+     gL8.associatedAt = now;
+     const bool enterprise = staEnterpriseActive(gSta);
+@@ -6802,15 +6806,14 @@ void liveBgEnded(bool ran)
+   if (ended) note("level 7: Sm8750WifiLiveScanV1 asks up to %u end with the background scan (%s)", ended, ran ? "ran" : "did not run");
+ }
+ 
+-__attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64_t openedAt, bool stopping, bool idle = false)
++__attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool mayScan, bool stopping, bool idle = false)
+ {
+   if (gUserControl.radioStop() || (!idle && !gUserControl.allowed(gUserControl.read()))) return;
+   // (review of ee9980a, #3) with the menu binding on (sm8750-wifi-apple80211), a scan again every sm8750-wifi-bgscan s while
+   // associated, so that the menu's snapshot follows the networks around; without it only the fast pass's one
+   if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) gBgScan = kBgScanArmed;
+   // (one scan at a time: the menu's scan for a name first)
+-  if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) &&
+-      (idle || (gSta.step == kStaAssociated && now >= openedAt + kBgScanAfterOpenMs))) {
++  if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) && mayScan) {
+     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
+     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
+     gBgScanIdNow = kBgScanId + (gBgScanCount & 1u);   // the two ids in turn: a late event of the last one ends nothing
+@@ -6862,8 +6865,8 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
+                gBgSuspectSet ? (looked ? "; the lost access point looked for" : "; the lost access point kept: nothing heard") : "",
+                gLink.scan.count);
+         if (looked) gBgSuspectSet = false;
+-      } else if (gLink.scan.round) {
+-        --gLink.scan.round;
++      } else {
++        scanRoundAbort(gLink.scan);
+       }
+     }
+     // (review of ee9980a, #1 and #6) a list is published only from a scan that ran to its end and found more than it began
+@@ -6873,7 +6876,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
+     // entries' signals and ages are the scan's; and one that forgot a network is published, so that airportd stops seeing it)
+     const bool publish = gBgScanDone && !gBgScanRefused && (gLink.scan.count > gBgScanSeed || gBgScanSeed > 1 || expired);
+     note("level 7: the background scan %s after %llu ms: %u network(s) in the list (%u before it), %s",
+-         gBgScanRefused ? "was refused at its start" : gBgScanDone ? "ended" : stopping ? "was cut short by the stop" : "ran out of time",
++         gBgScanRefused ? "did not complete" : gBgScanDone ? "ended" : stopping ? "was cut short by the stop" : "ran out of time",
+          (unsigned long long)(now - gBgScanAt), gLink.scan.count, gBgScanSeed,
+          publish ? "published" : "not published: the list published before stays");
+     if (publish) publishScan(owner, gLink.scan, gArgs.bssid != 0);
+@@ -7294,7 +7297,7 @@ __attribute__((noinline)) void userStopScans()
+   }
+   nameScanStop(ECANCELED, "the radio's user control or a join");
+   // an idle round cut short counts for nothing (Sm8750WifiScanExpireV1)
+-  if (gBgScanIdle && gBgScan == kBgScanSent && gLink.scan.round) --gLink.scan.round;
++  if (gBgScanIdle && gBgScan == kBgScanSent) scanRoundAbort(gLink.scan);
+   gBgScanIdle = false;
+   // The background scans go on after the stop: the one cut short, or the next one, is armed and goes out at the next turn
+   // that may scan (with no station, or 10 s after the next association's port opened). Dropping them here left a join that
+@@ -7484,7 +7487,7 @@ int level7(IOService *owner)
+     linkRun(gLink, now);
+     countryTurn(owner, now, false);
+     if (gArgs.level >= 8) level8Turn(now);
+-    if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, 0, false, true);
++    if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, true, false, true);
+     liveScanTurn(owner, now, true);
+     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
+     // Preserve the 20 ms between-join idle cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
+@@ -7545,13 +7548,12 @@ int level7(IOService *owner)
+     // sm8750-wifi-droptest=S: once, S s after the port first opened, the station leaves (its own deauthentication) and the
+     // rejoin must bring it back without anybody
+     if (gArgs.level >= 8 && gSta.authorized && !firstOpenAt) firstOpenAt = now;
++    const bool mayScan = !stopping && stationMayScan(gSta, gL8.linkUpTold, gL8.authorizedAt, now);
+     if (firstOpenAt) {
+       restartTurn(owner, now, firstOpenAt, stopping);
+-      bgScanTurn(owner, now, firstOpenAt, stopping);
++      bgScanTurn(owner, now, mayScan, stopping);
+     }
+-    // (the channel is taken from an association only once its port has been open as long as a background scan waits)
+-    liveScanTurn(owner, now, !stopping && gSta.step == kStaAssociated && gSta.authorized && !gSta.disconnect && firstOpenAt &&
+-                                 now >= firstOpenAt + kBgScanAfterOpenMs);
++    liveScanTurn(owner, now, mayScan);
+     const uint32_t user = gUserControl.read();
+     const WifiJoinRequest request = joinRequest();
+     if (!stopping && (gUserControl.pending(user) || gUserControl.radioStop())) {
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
+index 5479cc5..e2c81c7 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
+@@ -723,8 +723,9 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+   uint32_t probes = 0;
+   bool live = false;
+   IOLockLock(fLock);
++  // A background publication needs no SCAN_DONE. Pick it up at the next list boundary.
++  if (scanSet || (!set && type == kScanResult && fScanEnds.refreshBeforeRead(*fState))) refreshScanLocked();
+   if (scanSet) {
+-    refreshScanLocked();
+     scanReqInfo(rq, io, ask, fScratch);
+     live = scanAskLive(*fState, ask);
+     probes = scanAskProbes(*fState, ask, probe);
+@@ -959,6 +960,7 @@ void Sm8750Wifi80211::refreshScanLocked()
+     ++snap.count;
+   }
+   OSSafeReleaseNULL(property);
++  fScanEnds.pendingList = false;
+   ++fListRefreshes;
+ }
+ 
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
+index dd5d717..d198968 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
+@@ -136,7 +136,7 @@ enum : int32_t { kLqmOff = -2, kLqmMinimallyViable = 20, kLqmPoor = 50, kLqmGood
+ inline int32_t linkQuality(bool authorized, int32_t rssiDbm)
+ {
+   if (!authorized) return kLqmOff;
+-  if (!rssiDbm || rssiDbm >= -75) return kLqmGood;
++  if (!rssiDbm || rssiDbm >= kMacRoamTriggerDbm) return kLqmGood;
+   return rssiDbm >= -82 ? kLqmPoor : kLqmMinimallyViable;
+ }
+ 
+@@ -1554,6 +1554,12 @@ struct ScanEnds {
+   uint32_t radioAsked = 0, radioDone = 0;  // the last serial asked of the radio, the last one whose end went out
+   uint32_t listSeen = 0;                   // the published lists counted at the last look
+   bool listKnown = false;
++  bool pendingList = false;
++
++  bool refreshBeforeRead(const State &s) const
++  {
++    return pendingList && s.power && !s.cacheCleared && !s.cursor;
++  }
+ };
+ 
+ inline ScanEndKind scanEndKind(uint32_t scanType, bool radioAsked)
+@@ -1585,6 +1591,7 @@ inline uint32_t scanEndsFromRadio(ScanEnds &e, uint32_t done)
+ inline bool scanListChanged(ScanEnds &e, uint32_t published)
+ {
+   const bool changed = e.listKnown && published != e.listSeen;
++  if (changed) e.pendingList = true;
+   e.listSeen = published;
+   e.listKnown = true;
+   return changed;
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
 index 444b2cc..17bce4c 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
@@ -7018,10 +7426,19 @@ index d7f437b..8239925 100644
    for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
    put32(at + 0, kHttMsgSrngSetup | (r.radio & 0xffu) << 8 | (r.htt & 0xffu) << 16 | (r.kind & 0xffu) << 24);
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
-index f113276..fef69ab 100644
+index f113276..8e4575f 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
-@@ -1076,7 +1076,8 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
+@@ -690,6 +690,8 @@ constexpr uint32_t kWmiRxStatusBad = kWmiRxStatusErrCrc | kWmiRxStatusErrDecrypt
+ // The signal strength of a received management frame is the signal-to-noise ratio the firmware reports plus the noise floor,
+ // which is what its own host uses when it has measured none of its own.
+ constexpr int32_t kNoiseFloorDbm = -95;
++// Apple Platform Deployment, Wi-Fi roaming support in Apple devices, Mac trigger threshold.
++constexpr int32_t kMacRoamTriggerDbm = -75;
+ // 802.11 management frames the scan delivers: the frame control's type and subtype, and where the addresses are.
+ constexpr uint32_t kDot11FcTypeMask = 0x0c, kDot11FcSubtypeMask = 0xf0, kDot11FcTypeManagement = 0x00;
+ constexpr uint32_t kDot11SubtypeProbeResponse = 0x50, kDot11SubtypeBeacon = 0x80;
+@@ -1076,7 +1078,8 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
  constexpr uint32_t kDpTclBankConfig = 0x00a4408c;
  constexpr uint32_t kDpBankEncapEthernet = 2u << 1, kDpBankIndexLookup = 1u << 9, kDpBankAddrY = 1u << 11,
                     kDpBankVdevCheck = 1u << 14;
@@ -7031,8 +7448,202 @@ index f113276..fef69ab 100644
  // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
  // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
  // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiNameScan.h b/drivers/soc/wifi/Sm8750Wifi/WifiNameScan.h
+index 4a4f1d1..63c349a 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiNameScan.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiNameScan.h
+@@ -16,6 +16,38 @@
+ 
+ namespace sm8750wifi {
+ 
++// Keep the DHCP grace from Sm8750Wifi.cpp (5b5d6019c) on every association, including rejoins.
++constexpr uint32_t kBgScanAfterOpenMs = 10000;
++inline bool stationMayScan(const Sta &sta, bool linkUp, uint64_t authorizedAt, uint64_t now)
++{
++  return linkUp && sta.step == kStaAssociated && sta.authorized && !sta.disconnect &&
++         now >= authorizedAt && now - authorizedAt >= kBgScanAfterOpenMs;
++}
++
++// The radio owns the edge. Only the current reading crosses to the Apple80211 snapshot.
++struct BeaconSignal {
++  int32_t dbm = 0;
++  bool weak = false;
++
++  int32_t read() const { return __atomic_load_n(&dbm, __ATOMIC_RELAXED); }
++  void reset()
++  {
++    __atomic_store_n(&dbm, 0, __ATOMIC_RELAXED);
++    weak = false;
++  }
++
++  bool update(int32_t sample, bool authorized)
++  {
++    // Ignore empty/full signed readings (ath12k/core.h ATH12K_INVALID_RSSI_EMPTY and FULL).
++    if (sample <= -128 || sample >= -1) return false;
++    __atomic_store_n(&dbm, sample, __ATOMIC_RELAXED);
++    if (!authorized) return false;
++    const bool wasWeak = weak;
++    weak = sample <= kMacRoamTriggerDbm;
++    return weak && !wasWeak;
++  }
++};
++
+ // The ends of an ask that did not scan (the errno the front end logs): the radio may not scan now, or no scan ran.
+ constexpr int kLiveBusyError = 16, kLiveNoScanError = 5;   // EBUSY, EIO (Darwin)
+ 
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
+index 2f9e49a..07387e2 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
+@@ -63,9 +63,8 @@ constexpr uint32_t kStaFlagNextAp = 1u << 10;     // an access point that does n
+ constexpr uint32_t kStaFlagsDefault = kStaFlagParams | kStaFlagPeerData | kStaFlagPeerMap | kStaFlagPrefer5 |
+                                       kStaFlagRadarOk | kStaFlagDeauth | kStaFlagTxPower | kStaFlagDirected | kStaFlagNextAp;
+ 
+-// The order the candidates are tried in, by their channel's class: a 5 GHz channel the station may transmit on at once, then a
+-// radar (passive) 5 GHz one, then 2.4 GHz, then a 5 GHz one weaker than minRssi5. Each try's class is logged, which separates
+-// "transmission on a passive or radar channel is blocked" from "our frame is wrong everywhere".
++// Keep radar distinct for diagnostics and passive operation. A permitted radar channel competes
++// on signal with other 5 GHz channels. Below minRssi5 both yield to 2.4 GHz.
+ enum StaClass : uint32_t { kStaClass5 = 0, kStaClassRadar = 1, kStaClass24 = 2, kStaClassWeak5 = 3 };
+ constexpr unsigned kStaCandidatesMax = 6;
+ 
+@@ -455,11 +454,30 @@ inline uint32_t classOf(const Sta &s, const StaChoice &c)
+   return c.radar ? kStaClassRadar : kStaClass5;
+ }
+ 
+-// Every access point of the profile's network out of the scan list (the names compared byte for byte), in the order they are
+-// tried: the profile's access point first when it names one in the list; then by class (with bit 3) — 5 GHz not radar, 5 GHz
+-// radar, 2.4 GHz, weak 5 GHz — and the strongest first inside a class; a radar channel only with bit 4. Returns how many were
+-// kept (at most `capacity`); `total` counts every entry of the name, `radar` those left out for their radar channel, `hidden`
+-// the list's entries that do not say their name (a directed probe is what can name them).
++struct SecurityChoice {
++  bool rsn = false, saeActive = false, saeH2e = false;
++  uint8_t groupCipher = 0, pairwise = 0, akm = 0;
++};
++inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice &s);
++
++struct CandidateRank {
++  bool compatible, preferred;
++  uint32_t band;
++  int32_t rssi;
++  bool radar;
++
++  bool before(const CandidateRank &other) const
++  {
++    if (compatible != other.compatible) return compatible;
++    if (preferred != other.preferred) return preferred;
++    if (band != other.band) return band < other.band;
++    if (rssi != other.rssi) return rssi > other.rssi;
++    return !radar && other.radar;
++  }
++};
++
++// Rank before limiting the list. Incompatible entries cannot crowd out a usable BSS, but remain
++// available to report a security error when no candidate matches the profile.
+ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint32_t &total, uint32_t &radar, uint32_t &hidden)
+ {
+   total = radar = hidden = 0;
+@@ -467,7 +485,8 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
+   if (!s.env.scan || !out || !capacity) return 0;
+   const ScanList &list = *s.env.scan;
+   uint32_t kept = 0;
+-  int32_t keys[kStaCandidatesMax + 1] = {};
++  CandidateRank keys[kStaCandidatesMax] = {};
++  if (capacity > kStaCandidatesMax) capacity = kStaCandidatesMax;
+   for (uint32_t i = 0; i < list.count; ++i) {
+     const ScanEntry &e = list.entries[i];
+     if (e.hidden) {
+@@ -494,11 +513,13 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
+       continue;
+     }
+     c.cls = classOf(s, c);
+-    // a smaller key is tried first
+-    int32_t key = ((s.options.flags & kStaFlagPrefer5) ? int32_t(c.cls) * 1000 : 0) - c.rssi;
+-    if (s.bssidGiven && sameMac(e.bssid, s.bssidPref)) key = -100000;
++    SecurityChoice selection;
++    const bool prefer5 = s.options.flags & kStaFlagPrefer5;
++    const uint32_t band = !prefer5 || c.cls == kStaClassRadar ? kStaClass5 : c.cls;
++    const CandidateRank key{selectSecurity(s.security, e, selection), s.bssidGiven && sameMac(e.bssid, s.bssidPref),
++                            band, c.rssi, prefer5 && c.radar};
+     uint32_t at = kept;
+-    while (at > 0 && keys[at - 1] > key) --at;
++    while (at > 0 && key.before(keys[at - 1])) --at;
+     if (at >= capacity) continue;
+     const uint32_t last = kept < capacity ? kept : capacity - 1;
+     for (uint32_t k = last; k > at; --k) {
+@@ -535,20 +556,19 @@ inline StaChoice choose(const Sta &s)
+ // and 802.1X (AKM 1), while WPA2-Enterprise-SHA256 requires AKM 5 + PMF without downgrade; WPA3-SAE
+ // requires AKM 8, CCMP pairwise & group, MFPC, BIP-CMAC-128, a valid RSNXE (if present), and an AP
+ // RSN[+RSNXE] that fits the 802.1X LINK buffer.
+-inline bool securityFits(Sta &s)
++inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice &s)
+ {
+-  const ScanEntry &n = s.choice.net;
+   const ScanSecurity &sec = n.security;
+   s.saeActive = false;
+   s.saeH2e = false;
+-  if (s.security == Sm8750WifiSecOpen) {   // open
++  if (security == Sm8750WifiSecOpen) {   // open
+     s.rsn = false;
+     s.groupCipher = s.pairwise = s.akm = 0;
+     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
+   }
+   if (!sec.rsn || sec.truncated) return false;
+   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
+-  if (s.security == Sm8750WifiSecSae) {   // WPA3-SAE
++  if (security == Sm8750WifiSecSae) {   // WPA3-SAE
+     if (!(sec.akm & (1u << kRsnAkmSae))) return false;
+     if (sec.groupCipher != kRsnCipherCcmp) return false;
+     if (!(sec.rsnCaps & kRsnCapMfpCapable) || sec.mgmtCipher != kRsnMgmtCipherBipCmac128) return false;
+@@ -565,7 +585,7 @@ inline bool securityFits(Sta &s)
+     s.akm = kRsnAkmSae;
+     return true;
+   }
+-  if (sm8750_wifi_security_is_enterprise(s.security)) {
++  if (sm8750_wifi_security_is_enterprise(security)) {
+     if (!n.rsnElementLength || n.rsnElementLength > sizeof(sm8750_wifi_8021x_link::ap_rsn)) return false;
+     if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
+     const bool canEntPmf = (sec.akm & (1u << kRsnAkm8021xSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
+@@ -577,7 +597,7 @@ inline bool securityFits(Sta &s)
+       s.akm = kRsnAkm8021xSha256;
+       return true;
+     }
+-    if (s.security == Sm8750WifiSecWpa2EnterpriseSha256) return false;
++    if (security == Sm8750WifiSecWpa2EnterpriseSha256) return false;
+     if (sec.rsnCaps & kRsnCapMfpRequired) return false;
+     if (!(sec.akm & (1u << kRsnAkm8021x))) return false;
+     s.rsn = true;
+@@ -586,7 +606,7 @@ inline bool securityFits(Sta &s)
+     s.akm = kRsnAkm8021x;
+     return true;
+   }
+-  if (s.security != Sm8750WifiSecWpa2Psk) return false;
++  if (security != Sm8750WifiSecWpa2Psk) return false;
+   if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
+   const bool canPmf = (sec.akm & (1u << kRsnAkmPskSha256)) != 0 && (sec.rsnCaps & kRsnCapMfpCapable) != 0 &&
+                       sec.mgmtCipher == kRsnMgmtCipherBipCmac128 && sec.groupCipher == kRsnCipherCcmp;
+@@ -606,6 +626,19 @@ inline bool securityFits(Sta &s)
+   return true;
+ }
+ 
++inline bool securityFits(Sta &s)
++{
++  SecurityChoice selected;
++  const bool fits = selectSecurity(s.security, s.choice.net, selected);
++  s.saeActive = selected.saeActive;
++  s.saeH2e = selected.saeH2e;
++  s.rsn = selected.rsn;
++  s.groupCipher = selected.groupCipher;
++  s.pairwise = selected.pairwise;
++  s.akm = selected.akm;
++  return fits;
++}
++
+ // The station's parameters, in the order this chip's own host sends them after a virtual device: the transmit
+ // encapsulation, the receive decapsulation, the stream count, the three power-save parameters, power save off — and (bit 8)
+ // the radio's transmit power limits for both bands, which that host sends right after them (its value for this chip: 30
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
-index b35d762..d8fe457 100644
+index b35d762..27750c6 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
 @@ -342,7 +342,9 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask)
@@ -7055,6 +7666,254 @@ index b35d762..d8fe457 100644
    return wmiEnd(w);
  }
  
+@@ -1054,9 +1058,26 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
+ inline void scanRoundBegin(ScanList &list)
+ {
+   ++list.round;
++  // A cancelled round can leave this number on its entries. Keep it distinct until now
++  // so a directed probe between full scans can also replace the discarded peak.
++  for (uint32_t i = 0; i < list.count; ++i)
++    if (list.entries[i].heardRound == list.round) --list.entries[i].heardRound;
+   list.roundFrames = 0;
+ }
+ 
++inline void scanRoundAbort(ScanList &list)
++{
++  if (!list.round) return;
++  --list.round;
++  list.roundFrames = 0;
++}
++
++inline bool scanCompleted(const WmiScanEvent &event)
++{
++  return (event.type & kWmiScanEvCompleted) && !(event.type & (kWmiScanEvDequeued | kWmiScanEvStartFailed)) &&
++         event.reason == kWmiScanReasonCompleted;
++}
++
+ inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect, const uint8_t *keepBssid)
+ {
+   if (!list.round || !list.roundFrames || !keep) return 0;
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/apple80211_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/apple80211_host.cpp
+index c816097..8dda00d 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/apple80211_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/apple80211_host.cpp
+@@ -1106,6 +1106,35 @@ int main()
+       CHECK(!scanListChanged(e, 7) && !scanListChanged(e, 7) && scanListChanged(e, 8) && !scanListChanged(e, 8));
+       CHECK(scanListChanged(e, 11) && !scanListChanged(e, 11));   // several lists between two looks: one event
+     }
++    {   // A background publication during GET11 must not replace the second record or consume a live scan.
++      Rig bg;
++      ScanEnds ends;
++      CHECK(!scanListChanged(ends, 3));
++      bg.st.scan.count = 2;
++      bg.st.scan.bss[0] = network(1, "campus", 5180, -73, true);
++      bg.st.scan.bss[1] = network(2, "campus", 5260, -77, true);
++      CHECK(!bg.ask(false, kScanResult, kScanResultBytes27).error);
++      CHECK(scanListChanged(ends, 4) && !ends.refreshBeforeRead(bg.st));
++      CHECK(!bg.ask(false, kScanResult, kScanResultBytes27).error);
++      ScanResult current;
++      std::memcpy(&current, bg.at(0), sizeof current);
++      CHECK(current.channel.channel == 52 && current.rssi == -77 && !ends.refreshBeforeRead(bg.st));
++      CHECK(bg.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
++      CHECK(!scanListChanged(ends, 4) && ends.refreshBeforeRead(bg.st));
++      if (ends.refreshBeforeRead(bg.st)) {
++        bg.st.scan.bss[0] = network(3, "campus", 5260, -33, true);
++        ends.pendingList = false;
++      }
++      CHECK(!bg.ask(false, kScanResult, kScanResultBytes27).error);
++      std::memcpy(&current, bg.at(0), sizeof current);
++      CHECK(current.rssi == -33 && current.bssid[5] == 3 && scanEndsFromRadio(ends, 1) == 0);
++      CHECK(!bg.ask(true, kScanCacheClear, 0, false).error);
++      CHECK(scanListChanged(ends, 5) && !ends.refreshBeforeRead(bg.st));
++      CHECK(bg.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
++      bg.st.cacheCleared = false;
++      bg.st.power = false;
++      CHECK(!ends.refreshBeforeRead(bg.st));
++    }
+     Answer a = r.ask(true, kScanReq, 5528);
+     CHECK(a.error == 0 && (a.effects & kDoScanStarted) && r.st.scanRequests == 1);
+     // The user-client/raw-get loop returns 0 for each complete record, then exactly 5 at the list end.  The tail after the
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp
+index cad3977..3f603b9 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp
+@@ -876,6 +876,83 @@ static StaOptions fastOptions()
+   return o;
+ }
+ 
++static void testFiveGhzCandidates()
++{
++  const uint16_t cap = kDot11CapEss | kDot11CapPrivacy;
++  const uint8_t radar[6] = {0x3c, 0x52, 0x10, 0x22, 0x1b, 0x51};
++  const std::vector<uint8_t> enterprise = {1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 1, 0, 0};
++  const auto direct = beacon(kAp5, kName, sizeof kName, true, true, cap, enterprise);
++  const auto passive = beacon(radar, kName, sizeof kName, true, true, cap, enterprise);
++  for (bool reversed : {false, true}) {
++    for (int signal : {-83, -82, -74, -73, -72, -33}) {
++      ScanListWith<> list;
++      if (reversed) addToList(list, passive, 5260, signal);
++      addToList(list, direct, 5180, -73);
++      if (!reversed) addToList(list, passive, 5260, signal);
++      Sta s = chooser(list, nullptr);
++      CHECK(staSetProfile(s, kName, sizeof kName, Sm8750WifiSecWpa2Enterprise, nullptr));
++      const auto c = stadetail::choose(s);
++      CHECK(c.found && c.freq == (signal > -73 ? 5260u : 5180u));
++      CHECK(c.passive == (signal > -73) && c.radar == c.passive);
++      s.options.flags &= ~kStaFlagRadarOk;
++      CHECK(stadetail::choose(s).freq == 5180);
++      s.options.flags |= kStaFlagRadarOk;
++      CHECK(staSetProfile(s, kName, sizeof kName, Sm8750WifiSecWpa2Enterprise, kAp5));
++      CHECK(stadetail::choose(s).freq == 5180);
++    }
++  }
++  for (bool wrongSecurity : {true, false}) {
++    Model m;
++    m.reg.seen = true;
++    m.reg.ruleCount = 2;
++    m.reg.rule[0] = RegRule{5170, 5250, 80, 23, 0};
++    m.reg.rule[1] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
++    chanListBuild(m.chanList, m.reg, true);
++    for (uint8_t i = 0; i < 4; ++i) {
++      const uint8_t other[6] = {0x3c, 0x52, 0x10, 0x22, 0x1b, i};
++      const auto psk = beacon(other, kName, sizeof kName, true, true, cap);
++      addToList(m.list, wrongSecurity ? psk : beacon(other, kName, sizeof kName, true, true, cap, enterprise),
++                wrongSecurity ? 5260 : 5180, wrongSecurity ? -30 - i : -73 - i);
++    }
++    addToList(m.list, wrongSecurity ? direct : passive, wrongSecurity ? 5180 : 5260, wrongSecurity ? -73 : -33);
++    m.deauthAfterUpMs = 1500;
++    m.begin(fastOptions(), true, Sm8750WifiSecWpa2Enterprise);
++    CHECK(m.run() == kStaDone && staEnterpriseActive(m.sta));
++    CHECK(m.sta.choice.candidates == 5 && m.sta.candCount == 4);
++    CHECK(m.startFreq == (wrongSecurity ? 5180u : 5260u));
++    CHECK(bool(m.startInfo & kWmiChanInfoPassive) == !wrongSecurity);
++    CHECK(m.authFreqs.size() == 1 && m.authFreqs[0] == m.startFreq);
++    CHECK(!m.sta.authorized);
++  }
++}
++
++static void testScanAfterRejoin()
++{
++  BeaconSignal signal;
++  CHECK(!signal.update(-74, true) && signal.read() == -74);
++  CHECK(signal.update(-75, true) && !signal.update(-76, true));
++  for (int bad : {0, -1, -128, 2, -129}) CHECK(!signal.update(bad, true) && signal.read() == -76);
++  CHECK(!signal.update(-79, true));
++  CHECK(!signal.update(-74, true) && signal.update(-75, true));
++  signal.reset();
++  CHECK(signal.read() == 0);
++  CHECK(!signal.update(-78, false) && signal.update(-78, true));
++  Sta station;
++  station.step = kStaAssociated;
++  const uint64_t now = 90000;
++  CHECK(!stationMayScan(station, true, 0, now));
++  station.authorized = true;
++  CHECK(!stationMayScan(station, false, 0, now));
++  CHECK(!stationMayScan(station, true, now + 1, now));
++  CHECK(!stationMayScan(station, true, now - 9999, now));
++  CHECK(stationMayScan(station, true, now - 10000, now));
++  station.disconnect = kStaDiscBeaconMiss;
++  CHECK(!stationMayScan(station, true, 0, now));
++  station.disconnect = 0;
++  station.step = kStaTeardown;
++  CHECK(!stationMayScan(station, true, 0, now));
++}
++
+ static void testJoinWpa2()
+ {
+   Model m;
+@@ -1075,7 +1152,7 @@ static void testFailures()
+     m.begin(fastOptions());
+     CHECK(m.run() == kStaDone && m.startFreq == 5200 && !(m.startInfo & kWmiChanInfoPassive) && m.sta.choice.cls == kStaClass5);
+   }
+-  {   // the order of the candidates: 5 GHz not radar, then radar, then 2.4 GHz, whatever their strength
++  {   // the stronger 5 GHz candidate first, then the other 5 GHz channel and finally 2.4 GHz
+     Model m;
+     m.reg.seen = true;
+     m.reg.ruleCount = 3;
+@@ -1093,8 +1170,8 @@ static void testFailures()
+     m.deauthAfterUpMs = 100;
+     m.begin(fastOptions());
+     CHECK(m.run() == kStaDone && m.sta.candCount == 3 && m.sta.candAt == 2);
+-    CHECK(m.sta.cand[0].cls == kStaClass5 && m.sta.cand[1].cls == kStaClassRadar && m.sta.cand[2].cls == kStaClass24);
+-    CHECK(m.authFreqs.size() == 7 && m.authFreqs[0] == 5200 && m.authFreqs[3] == 5260 && m.authFreqs[6] == 2437);
++    CHECK(m.sta.cand[0].cls == kStaClassRadar && m.sta.cand[1].cls == kStaClass5 && m.sta.cand[2].cls == kStaClass24);
++    CHECK(m.authFreqs.size() == 7 && m.authFreqs[0] == 5260 && m.authFreqs[3] == 5200 && m.authFreqs[6] == 2437);
+     CHECK(m.hasReport(kStaRepCandidate, 3));
+   }
+   {   // a network found by our scan (the beacon arrives while it runs; the first scan is the directed one on 5 GHz)
+@@ -1597,6 +1674,8 @@ int main()
+   testReorderQueues();
+   testPeerMap();
+   testChoice();
++  testFiveGhzCandidates();
++  testScanAfterRejoin();
+   testJoinWpa2();
+   testJoinOpen();
+   testFailures();
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/wmi_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/wmi_host.cpp
+index f465776..ba9468d 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/wmi_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/wmi_host.cpp
+@@ -2043,6 +2043,37 @@ static void testOffice()
+   CHECK(scanAdd(list, better.rx) && list.entries[0].rssi == -55);   // the same round: its strongest
+   CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -55);
+ 
++  WmiScanEvent event{};
++  event.type = kWmiScanEvCompleted;
++  event.reason = kWmiScanReasonCompleted;
++  CHECK(scanCompleted(event));
++  event.reason = kWmiScanReasonCancelled;
++  CHECK(!scanCompleted(event));
++  event.reason = kWmiScanReasonCompleted;
++  event.type = kWmiScanEvDequeued;
++  CHECK(!scanCompleted(event));
++  event.type = kWmiScanEvStartFailed;
++  CHECK(!scanCompleted(event));
++  scanRoundBegin(list);
++  CHECK(scanAdd(list, near.rx) && list.entries[0].rssi == -40);
++  scanRoundAbort(list);
++  CHECK(list.round == 1 && !list.roundFrames);
++  // A directed scan can hear the same BSS before another background scan begins.
++  CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -82);
++  scanRoundBegin(list);
++  CHECK(scanAdd(list, near.rx) && list.entries[0].rssi == -40);
++  scanRoundAbort(list);
++  scanRoundBegin(list);
++  CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -82);
++  scanRoundBegin(list);
++  CHECK(scanAdd(list, near.rx));
++  scanRoundAbort(list);
++  scanRoundBegin(list);
++  Beacon another(0, 2, -55);
++  CHECK(scanAdd(list, another.rx));
++  CHECK(scanExpire(list, 2, near.frame + 16, nullptr) == 1 && list.count == 1);
++  CHECK(list.entries[0].rssi == -55);
++
+   // a full list of entries from round 1 (the first is the network the station is on); round 2 hears a newcomer
+   ScanListWith<> full;
+   full.round = 1;
+diff --git a/image/erhai-persist.sh b/image/erhai-persist.sh
+index aae1a09..bf052ee 100644
+--- a/image/erhai-persist.sh
++++ b/image/erhai-persist.sh
+@@ -111,10 +111,14 @@ if [ ! -f "$dir/named" ]; then
+                 suffix=$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice |
+                     /usr/bin/sed -n 's/.*"IOPlatformUUID" = "\([0-9A-F]\{4\}\).*/\1/p' | /usr/bin/head -n 1)
+             fi
+-            if [ -n "$suffix" ] && /usr/sbin/scutil --set ComputerName "OnePlus Pad 2 Pro ($suffix)" &&
+-                /usr/sbin/scutil --set LocalHostName "OnePlus-Pad-2-Pro-$suffix"; then
++            pname=$(/usr/sbin/ioreg -p IODeviceTree -n product -r -d 1 |
++                /usr/bin/sed -n 's/.*"product-name" = <"\([^"]*\)">.*/\1/p' | /usr/bin/head -n 1)
++            [ -n "$pname" ] || pname="Lenovo Legion Y700 Gen 4"
++            hname=$(printf '%s' "$pname" | /usr/bin/tr ' ' '-')
++            if [ -n "$suffix" ] && /usr/sbin/scutil --set ComputerName "$pname ($suffix)" &&
++                /usr/sbin/scutil --set LocalHostName "$hname-$suffix"; then
+                 /usr/bin/touch "$dir/named"
+-                say "computer name OnePlus Pad 2 Pro ($suffix), local host name OnePlus-Pad-2-Pro-$suffix"
++                say "computer name $pname ($suffix), local host name $hname-$suffix"
+             fi
+         fi
+     fi
 diff --git a/pins/firmware.lock.toml b/pins/firmware.lock.toml
 index 60cc3e3..0896d43 100644
 --- a/pins/firmware.lock.toml
@@ -7221,8 +8080,43 @@ index cce3f9f..176f3cc 100644
  
  
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
+diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
+index f4f48ec..5c3649e 100644
+--- a/tools/build-support/desktop.py
++++ b/tools/build-support/desktop.py
+@@ -140,9 +140,10 @@ def video_firmware():
+ def display_override(work):
+     """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
+     driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
+-    display = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['display']
+-    width, height = display['panel']['active']
++    board_name = os.environ.get('ERHAI_BOARD', 'erhai')
++    display = tomllib.loads((PROJECT / f'boards/{board_name}/board.toml').read_text())['display']
+     hidpi = display['hidpi']
++    width, height = hidpi.get('native_active') or display['panel']['active']
+     vendor, product = hidpi['vendor_id'], hidpi['product_id']
+     modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
+              for pct in hidpi['scales_percent']]
+@@ -180,8 +181,16 @@ def desktop_recipe(output, recipe, work, development=False):
+     for file, mode in rot_entries:
+         add(file, str(file.relative_to(rot)), mode=mode)
+     utilities = output / 'utilities/install'
++    elden_skip = {
++        'Library/LaunchDaemons/org.erhai.camera.extension.plist',
++        'Library/LaunchAgents/org.erhai.osk.plist',
++        'Library/LaunchAgents/org.erhai.status.plist',
++    } if os.environ.get('ERHAI_BOARD') == 'elden' else set()
+     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
+-        add(file, str(file.relative_to(utilities)), mode=mode)
++        rel_util = str(file.relative_to(utilities))
++        if rel_util in elden_skip:
++            continue
++        add(file, rel_util, mode=mode)
+     for src, target in firmware_entries():
+         add(src, target)
+     add(*touch_firmware())
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index cf57005..b5c2f77 100644
+index cf57005..2998eb0 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
 @@ -197,12 +197,12 @@ def compile_graphics(root):
@@ -7267,6 +8161,58 @@ index cf57005..b5c2f77 100644
          PROJECT / 'pins/vendor-firmware.lock.toml', INCLUDE / 'ErhaiVideoBoard.h')
      sources = [video / name for name in ('Sm8750Video.cpp',
                 'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp',
+@@ -335,7 +336,8 @@ def sensors_driver():
+     sdk_headers()
+     folder = DRIVERS / 'soc/sensors'
+     sensors, auto = folder / 'Sm8750Sensors', folder / 'Sm8750Rotate'
+-    run(sys.executable, folder / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiSensorsBoard.h')
++    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
++    run(sys.executable, folder / 'board-header.py', board, INCLUDE / 'ErhaiSensorsBoard.h')
+     sources = [sensors / 'Sm8750Sensors.cpp', *sorted(sensors.glob('*.c')), auto / 'AutoStream.c',
+                DRIVERS / 'common/fat/FatVolume.c']
+     compile_driver('Sm8750Sensors', sources, [sensors, auto, INCLUDE],
+@@ -346,7 +348,8 @@ def touch_driver():
+     common = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1']
+     touch = DRIVERS / 'board/erhai/touch'
+     stage_common_headers()
+-    run(sys.executable, touch / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'TouchBoard.h')
++    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
++    run(sys.executable, touch / 'board-header.py', board, INCLUDE / 'TouchBoard.h')
+     compile_driver('ErhaiTouch', [touch / 'Nt36536.cpp'], [INCLUDE], common, touch / 'ErhaiTouch.json')
+ 
+ 
+@@ -370,7 +373,8 @@ def extra_driver(name):
+ def thermal_driver():
+     thermal = DRIVERS / 'soc/thermal'
+     stage_common_headers()
+-    run(sys.executable, thermal / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiThermalConnectors.h')
++    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
++    run(sys.executable, thermal / 'board-header.py', board, INCLUDE / 'ErhaiThermalConnectors.h')
+     compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], [INCLUDE], descriptor=thermal / 'Sm8750Thermal.json')
+ 
+ 
+diff --git a/tools/build-support/rotate.py b/tools/build-support/rotate.py
+index a889d62..f3d6b6f 100644
+--- a/tools/build-support/rotate.py
++++ b/tools/build-support/rotate.py
+@@ -36,7 +36,7 @@ def version():
+         'mac_sdk': pin['mac_sdk'],
+     }
+     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+-    board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['sensors']
++    board = tomllib.loads((PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml').read_text())['sensors']
+     state.update(json.dumps(board, sort_keys=True).encode())
+     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+     paths = [
+@@ -89,7 +89,7 @@ def artifacts(output, inputs, build):
+             return root
+         pc['evict'](cache_root, 'rotate', key)
+     shutil.rmtree(root, ignore_errors=True)
+-    subprocess.run([sys.executable, SENSORS / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
++    subprocess.run([sys.executable, SENSORS / 'board-header.py', PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml',
+                     work / 'ErhaiSensorsBoard.h'], check=True)
+     build['graphics_compile'](output, inputs, 'rotate.py', build['container_image'](inputs, output))
+     temp = work / 'install.tar.tmp'
 diff --git a/tools/erhai-memory.py b/tools/erhai-memory.py
 index 1d69a58..12c939c 100644
 --- a/tools/erhai-memory.py
@@ -7296,6 +8242,20 @@ index 1d69a58..12c939c 100644
      adsp = board_cfg['adsp']
      regions.append((adsp['image_base'], adsp['image_base'] + adsp['image_size']))
      match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>', dts)
+diff --git a/tools/project_identity.py b/tools/project_identity.py
+index b267f1c..222d479 100644
+--- a/tools/project_identity.py
++++ b/tools/project_identity.py
+@@ -55,7 +55,8 @@ def revision():
+ def firmware():
+     uefi = tomllib.loads((ROOT / 'pins/firmware.lock.toml').read_text())
+     loader = f"DarwinBoot {DARWINBOOT[:12]} / UEFI {uefi['tree'][0]['commit'][:12]}"
+-    values = {'system-firmware-version': f'{NAME} {version()} ({revision()})',
++    fw_name = 'legion-y700-gen4-macos' if os.environ.get('ERHAI_BOARD') == 'elden' else NAME
++    values = {'system-firmware-version': f'{fw_name} {version()} ({revision()})',
+               'firmware-version': loader}
+     if any(len(v.encode()) >= 128 for v in values.values()):
+         raise ValueError('Firmware identity exceeds the XNU 128-byte buffer')
 diff --git a/userland/gop-shot/GopShot.h b/userland/gop-shot/GopShot.h
 index e8aa32b..03011ff 100644
 --- a/userland/gop-shot/GopShot.h

@@ -100,7 +100,7 @@ if [[ "$REBUILD_PROJECT" -eq 1 ]]; then
   echo "[3/5] Rebuilding ONLY project.img + scratch-project.img + graphics.trustcache (disk.img locked)..."
   sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
   trap 'sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 >/dev/null 2>&1 || true' EXIT
-  APFS_PREBUILT_DIR="$OUT/prebuilt-host-tools" PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT" "$INP" <<'PY'
+  ERHAI_BOARD=elden APFS_PREBUILT_DIR="$OUT/prebuilt-host-tools" PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT" "$INP" <<'PY'
 import json, runpy, sys
 from pathlib import Path
 

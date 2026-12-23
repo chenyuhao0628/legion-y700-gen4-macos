@@ -172,11 +172,15 @@ struct EldenSnapshot {
     var gpuCoolingState: Int = 0
     var gpuMaxMhz: Int = 0
 
-    // Display / Backlight / VPU
+    // Display / Backlight / VPU / Refresh Rate
     var brightnessNits: Double = 0
     var backlightCode: Int = 0
     var backlightErr: Int = 0
     var vpuActive: Bool = false
+    var refreshHz: Int = 165
+    var refreshModeIdx: Int = 1
+    var refreshReason: String = ""
+    var refreshConfigMode: String = "auto"
 
     // Connectivity & Peripherals
     var wifiIP: String? = nil
@@ -297,6 +301,20 @@ struct EldenSnapshot {
         }
         if let vt = IOKitReader.sysctlUInt32("kern.sm8750_video_vt") {
             s.vpuActive = vt > 0
+        }
+        if let dpu = IOKitReader.properties(ofClass: "Sm8750Dpu") {
+            if let hz = IOKitReader.int64(dpu, "sm8750-dpu-mode-hz"), hz > 0 {
+                s.refreshHz = Int(hz)
+            }
+            if let idx = IOKitReader.int64(dpu, "sm8750-dpu-mode") {
+                s.refreshModeIdx = Int(idx)
+            }
+        }
+        if let stData = try? Data(contentsOf: URL(fileURLWithPath: "/Users/Shared/elden-refresh-state.json")),
+           let obj = try? JSONSerialization.jsonObject(with: stData) as? [String: Any] {
+            if let r = obj["reason"] as? String { s.refreshReason = r }
+            if let cm = obj["config_mode"] as? String { s.refreshConfigMode = cm }
+            if let ah = obj["active_hz"] as? Int, ah > 0 { s.refreshHz = ah }
         }
 
         s.wifiIP = IOKitReader.interfaceIPv4("en0")
@@ -583,7 +601,7 @@ final class DualPortDiagramView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
-        let t1 = "8.8\" 120Hz" as NSString
+        let t1 = "8.8\" \(snapshot.refreshHz)Hz" as NSString
         let t1Sz = t1.size(withAttributes: titleAttrs)
         t1.draw(at: NSPoint(x: screenRect.midX - t1Sz.width / 2, y: screenRect.midY + 8), withAttributes: titleAttrs)
 
@@ -1044,6 +1062,16 @@ final class StatusPopoverController: NSViewController {
     private let portDiagram = DualPortDiagramView()
     private let usbChipsRow = NSStackView()
 
+    // Card 2b: Adaptive Refresh Rate
+    private let refreshPillLbl = NSTextField(labelWithString: "165 Hz")
+    private let refreshSeg = NSSegmentedControl(labels: ["智能", "60", "90", "120", "144", "165"], trackingMode: .selectOne, target: nil, action: nil)
+    private let autoSubRow = NSStackView()
+    private let dailySeg = NSSegmentedControl(labels: ["日常 90Hz", "日常 120Hz"], trackingMode: .selectOne, target: nil, action: nil)
+    private let idleDropChk = NSButton(checkboxWithTitle: "静置自动落 60Hz", target: nil, action: nil)
+    private let refreshConfigPath = "/Users/Shared/elden-refresh.json"
+    private let refreshHintPath = "/Users/Shared/elden-refresh-hint.json"
+    private let modeValues = ["auto", "60", "90", "120", "144", "165"]
+
     // Card 3: Thermal & Clocks
     private let limitPillLbl = NSTextField(labelWithString: "85°C 限温 · 100%")
     private let thermCpu = ThermalCellView(title: "CPU", maxTemp: 95, limitTemp: 85)
@@ -1063,6 +1091,7 @@ final class StatusPopoverController: NSViewController {
     private let tileUcsi = SubsystemTileView(symbol: "cable.connector.horizontal", title: "UCSI")
 
     // Actions
+    private var rotLockTile: ControlTileButton?
     private var caffeinateTile: ControlTileButton?
     private var caffeinateProc: Process?
 
@@ -1088,6 +1117,7 @@ final class StatusPopoverController: NSViewController {
 
         buildHeader()
         buildPowerCard()
+        buildRefreshCard()
         buildDualPortCard()
         buildThermalCard()
         buildSubsystemsGrid()
@@ -1274,6 +1304,111 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
+    private func buildRefreshCard() {
+        _ = makeCard { box in
+            let innerW = panelWidth - 52
+            refreshPillLbl.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+            refreshPillLbl.textColor = .controlAccentColor
+            let hdr = makeHeaderRow("display", "屏幕刷新率 · 自适应", trailing: refreshPillLbl)
+            box.addArrangedSubview(hdr)
+            hdr.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+
+            refreshSeg.segmentStyle = .rounded
+            refreshSeg.controlSize = .small
+            refreshSeg.target = self
+            refreshSeg.action = #selector(refreshModeChanged(_:))
+            refreshSeg.translatesAutoresizingMaskIntoConstraints = false
+            box.addArrangedSubview(refreshSeg)
+            refreshSeg.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+
+            dailySeg.segmentStyle = .rounded
+            dailySeg.controlSize = .mini
+            dailySeg.target = self
+            dailySeg.action = #selector(refreshAutoOptionChanged(_:))
+
+            idleDropChk.controlSize = .small
+            idleDropChk.font = .systemFont(ofSize: 10, weight: .medium)
+            idleDropChk.target = self
+            idleDropChk.action = #selector(refreshAutoOptionChanged(_:))
+
+            autoSubRow.orientation = .horizontal
+            autoSubRow.alignment = .centerY
+            autoSubRow.spacing = 8
+            autoSubRow.addArrangedSubview(dailySeg)
+            let sp = NSView()
+            sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            autoSubRow.addArrangedSubview(sp)
+            autoSubRow.addArrangedSubview(idleDropChk)
+            autoSubRow.translatesAutoresizingMaskIntoConstraints = false
+            box.addArrangedSubview(autoSubRow)
+            autoSubRow.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+
+            syncRefreshControlsFromDisk()
+        }
+    }
+
+    private func loadRefreshConfigDict() -> [String: Any] {
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: refreshConfigPath)),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return dict
+        }
+        return [
+            "mode": "auto",
+            "daily_hz": 120,
+            "idle_drop": true,
+            "idle_sec": 4.0,
+            "game_hz": 165,
+            "low_power_hz": 60,
+            "game_apps": [
+                "steam", "moonlight", "dolphin", "ppsspp", "retroarch", "pcsx2",
+                "crossover", "whisky", "minecraft", "genshin", "starrail", "wuthering",
+                "ryujinx", "citra", "openemu", "geforcenow", "parsec", "chiaki", "rpcs3",
+                "xcode", "blender", "unity"
+            ]
+        ]
+    }
+
+    private func saveRefreshConfigDict(_ dict: [String: Any]) {
+        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
+            // Write directly (not .atomic rename) so sticky /Users/Shared never fails with EACCES
+            try? data.write(to: URL(fileURLWithPath: refreshConfigPath))
+            chmod(refreshConfigPath, 0o666)
+        }
+    }
+
+    private func syncRefreshControlsFromDisk() {
+        let dict = loadRefreshConfigDict()
+        let mode = (dict["mode"] as? String) ?? "auto"
+        let idx = modeValues.firstIndex(of: mode) ?? 0
+        refreshSeg.selectedSegment = idx
+        let daily = (dict["daily_hz"] as? Int) ?? 120
+        dailySeg.selectedSegment = (daily == 90) ? 0 : 1
+        let idleDrop = (dict["idle_drop"] as? Bool) ?? true
+        idleDropChk.state = idleDrop ? .on : .off
+        autoSubRow.isHidden = (mode != "auto")
+    }
+
+    @objc private func refreshModeChanged(_ sender: NSSegmentedControl) {
+        let idx = max(0, min(modeValues.count - 1, sender.selectedSegment))
+        var dict = loadRefreshConfigDict()
+        dict["mode"] = modeValues[idx]
+        saveRefreshConfigDict(dict)
+        autoSubRow.isHidden = (modeValues[idx] != "auto")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+    }
+
+    @objc private func refreshAutoOptionChanged(_ sender: Any?) {
+        var dict = loadRefreshConfigDict()
+        dict["daily_hz"] = (dailySeg.selectedSegment == 0) ? 90 : 120
+        dict["idle_drop"] = (idleDropChk.state == .on)
+        saveRefreshConfigDict(dict)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+    }
+
     private func buildDualPortCard() {
         _ = makeCard { box in
             let innerW = panelWidth - 52
@@ -1354,6 +1489,10 @@ final class StatusPopoverController: NSViewController {
         let kbd = ControlTileButton(symbol: "keyboard", title: "软键盘")
         kbd.onClick = { [weak self] in self?.toggleKeyboard() }
 
+        let rotLock = ControlTileButton(symbol: "lock.rotation", title: "自动旋转")
+        rotLock.onClick = { [weak self] in self?.toggleRotationLock() }
+        rotLockTile = rotLock
+
         let caff = ControlTileButton(symbol: "cup.and.saucer", title: "防息屏")
         caff.onClick = { [weak self] in self?.toggleCaffeinate() }
         caffeinateTile = caff
@@ -1364,7 +1503,7 @@ final class StatusPopoverController: NSViewController {
         let quit = ControlTileButton(symbol: "power", title: "退出")
         quit.onClick = { [weak self] in self?.quitApp() }
 
-        let row = NSStackView(views: [kbd, caff, settings, quit])
+        let row = NSStackView(views: [kbd, rotLock, caff, settings, quit])
         row.orientation = .horizontal
         row.distribution = .fillEqually
         row.spacing = 8
@@ -1402,6 +1541,14 @@ final class StatusPopoverController: NSViewController {
             s.cycleCount, s.fullCapacityMah, s.designCapacityMah, s.batteryErrors
         )
 
+        // Card 2b: Refresh Rate
+        if s.refreshReason.isEmpty {
+            refreshPillLbl.stringValue = "\(s.refreshHz) Hz"
+        } else {
+            refreshPillLbl.stringValue = "\(s.refreshHz) Hz · \(s.refreshReason)"
+        }
+        syncRefreshControlsFromDisk()
+
         // Card 2: Dual USB-C Diagram + USB device chips
         portDiagram.snapshot = s
         rebuildDeviceChips(s.usbDevices)
@@ -1437,6 +1584,9 @@ final class StatusPopoverController: NSViewController {
         tileUcsi.update(status: s.ucsiConnectors >= 2 ? "双口就绪" : "单口", ok: s.ucsiOk)
 
         // Actions
+        let rotLocked = isRotationLocked()
+        rotLockTile?.isToggled = rotLocked
+        rotLockTile?.setTitle(rotLocked ? "旋转已锁" : "自动旋转")
         let caffOn = (caffeinateProc?.isRunning == true)
         caffeinateTile?.isToggled = caffOn
         caffeinateTile?.setTitle(caffOn ? "防息屏 开" : "防息屏")
@@ -1492,6 +1642,22 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
+    private func isRotationLocked() -> Bool {
+        CFPreferencesAppSynchronize("org.erhai.sm8750-rotated" as CFString)
+        return CFPreferencesGetAppBooleanValue("Locked" as CFString, "org.erhai.sm8750-rotated" as CFString, nil)
+    }
+
+    private func toggleRotationLock() {
+        let next = !isRotationLocked()
+        CFPreferencesSetAppValue("Locked" as CFString, next as CFBoolean, "org.erhai.sm8750-rotated" as CFString)
+        CFPreferencesAppSynchronize("org.erhai.sm8750-rotated" as CFString)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/notifyutil")
+        p.arguments = ["-p", "org.erhai.sm8750-rotated.prefs"]
+        try? p.run()
+        update(with: EldenSnapshot.collect())
+    }
+
     private func toggleCaffeinate() {
         if let proc = caffeinateProc, proc.isRunning {
             proc.terminate()
@@ -1545,6 +1711,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(togglePopover(_:)),
             name: NSNotification.Name("org.elden.EldenStatus.toggle"), object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(frontAppChanged(_:)),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(powerStateChanged(_:)),
+            name: NSNotification.Name.NSProcessInfoPowerStateDidChange, object: nil
+        )
+        writeRefreshHint()
 
         refresh()
         scheduleTimer(interval: 3.0)
@@ -1572,11 +1747,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             btn.image = Theme.symbol(symName, size: 12, weight: .medium)
             let wStr = String(format: "%@%.1fW", s.isCharging ? "+" : "", s.activeDisplayPowerW)
-            btn.title = String(format: " %d%% · %@ · %.0f°", s.percent, wStr, s.cpuTempC)
+            btn.title = String(format: " %d%% · %@ · %dHz", s.percent, wStr, s.refreshHz)
             btn.toolTip = "Lenovo Legion Y700 Gen 4 状态监测"
         }
         if popover.isShown {
             panelVC.update(with: s)
+        }
+    }
+
+    @objc private func frontAppChanged(_ note: Notification) {
+        writeRefreshHint()
+    }
+
+    @objc private func powerStateChanged(_ note: Notification) {
+        writeRefreshHint()
+    }
+
+    private func writeRefreshHint() {
+        let front = NSWorkspace.shared.frontmostApplication
+        let hint: [String: Any] = [
+            "front_bundle": front?.bundleIdentifier ?? "",
+            "front_name": front?.localizedName ?? "",
+            "fullscreen": false,
+            "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "updated_at": Date().timeIntervalSince1970,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: hint) {
+            let path = "/Users/Shared/elden-refresh-hint.json"
+            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            chmod(path, 0o666)
         }
     }
 

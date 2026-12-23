@@ -179,6 +179,20 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
 
 ---
 
+## 28. `Sm8750Sensors` on `TB322FC`: `ERHAI_BOARD` Header, Lenovo `json.lst`, and Native Landscape `mount_matrix` (P1 — Fixed)
+- **Symptoms**: (1) Upstream `drivers.py` hardcoded `boards/erhai/board.toml` for `Sm8750Sensors`; (2) `SensorsLoad.c` only checked OnePlus's `/odm/etc/sensor/config/json_list`, rejecting Lenovo's `/vendor/etc/sensors/config/json.lst`; (3) `elden-linux`'s portrait `ACCEL_MOUNT_MATRIX = [[-1,0,0],[0,1,0],[0,0,-1]]` caused normal landscape (`native-gop-display-rotate=90`) to report `left` and rotate 90° sideways.
+- **Root Cause & Fix**: Respect `ERHAI_BOARD` in `sensors_driver()`, accept both `json_list` and `json.lst` in `SensorsLoad.c`, pack `EFI/DARWIN/erhai-sensors.pack` from stock `vendor_a` + read-only `persist` + `soc0`, and set landscape-calibrated `mount_matrix = [[0, -1, 0], [1, 0, 0], [0, 0, -1]]` (`PS_ACCEL_AXES="a-y-x-z"`). Verified live across all 4 orientations + native ALS (`Sm8750AlsService`) on `7cf1b355` / `e98d8860`.
+
+## 29. Adaptive Refresh Rate VSync Resync, Sticky `/Users/Shared` Permissions & Zero-Audio `NSBeep()` Flash (P1 — Fixed)
+- **Symptoms**: (1) `NativeGopDisplay`'s `VblankPeriodTracker` rejects VSync edges outside `±12.5%` of boot `fRefreshHz` during live `machdep.sm8750_dpu_mode` switches; (2) root-owned `/Users/Shared/elden-refresh.json` inside sticky (`1777`) `/Users/Shared` blocks non-root `.atomic` rename from `EldenStatus.app`; (3) with speaker kexts banned (0 audio outputs), pressing Accessibility Keyboard keys with no focused input triggers `NSBeep()` visual full-screen flash (confirmed independent of refresh switching via fixed-120 Hz A/B control).
+- **Root Cause & Fix**: Expose lock-free `Sm8750DpuVsyncRequest.activeHzPtr` (`gDpuActiveHz`) so `NativeGopDisplay::vsyncAction()` instantaneously resyncs `fRefreshHz` and resets `fPeriodTracker` with `<10 ms` runtime mode switching; write `/Users/Shared/elden-refresh.json` directly in-place (`chmod 666` / `chown erhai:staff`); disable `Assistive Control` autostart (`virtualKeyboardOnOff=0`, `virtualKeyboardEnabledByAccessibility=0`).
+
+## 30. Upstream OnePlus Leftovers: `erhai-osk` Respawn, 7:5 HiDPI Override, Unadapted Camera & `power/compile.py` Missing `ELDEN_POWER_READONLY` (P0 — Fixed & Guarded)
+- **Symptoms**: (1) `/System/Library/LaunchAgents/org.erhai.osk.plist` re-enables `Assistive Control` 1 s after login because `EldenVirtualKbdHID` is marked `external=no`; (2) `desktop.py`, `drivers.py`, and `rotate.py` hardcoded `boards/erhai/board.toml`, emitting 7:5 (`3392×2400`) `DisplayProductID-8750` HiDPI presets and reading OnePlus `0x74c` instead of Y700's second USB-C thermistor (`0x147 gen3`); (3) unadapted `Sm8750Camera` + `ErhaiCameraExtension` ran in the background exposing a bogus `OnePlus Pad 2 Pro` camera wired to OnePlus GPIO/LDO rails; (4) `drivers/soc/power/compile.py` omitted `-DELDEN_POWER_READONLY=1` under `ERHAI_BOARD=elden`, silently reverting `ErhaiPower` to `oplus-battmgr` with `BatteryErrors=114` (`cbe5cdf3`).
+- **Fix & Guard (`4d0e805d`)**: Honor `ERHAI_BOARD=elden` across `desktop.py`, `drivers.py`, `rotate.py`, `drivers/soc/power/compile.py` (passing `ELDEN_POWER_READONLY=1`), and `elden-pack-boot.sh`; add `native_active=[3040,1904]` + dual USB-C `[thermal]` connectors in `boards/elden/board.toml`; exclude `org.erhai.osk`/`org.erhai.camera.extension`/`org.erhai.status` from `Project` and remove unadapted `Sm8750Camera`/`Sm8750Torch`; update Display/Touch/Battery (`ELDEN-BATTERY-INTERNAL`, `7600 mAh`)/Firmware/`erhai-persist` identity to Lenovo. Locked by `test_batch5g_elden_localization_and_power_readonly_invariants`.
+
+---
+
 ## Bring-Up Debugging Methodology & Anti-Loop Playbook
 
 Lessons distilled from multi-hour live bring-up sessions on `TB322FC`:

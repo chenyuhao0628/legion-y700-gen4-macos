@@ -5,7 +5,7 @@
 # buried in prose markdown. Validated by scripts/check_docs_and_pitfalls.py & CI.
 
 [meta]
-active_profile = "gpu_touch_wifi_usb_s4b5b_165hz"
+active_profile = "gpu_touch_wifi_usb_s4b5g_elden_clean"
 keyboard_version = "3.4"
 sip_expected_hex = "0x6f"
 
@@ -342,4 +342,33 @@ summary = "Portrait DPU board-header must size slot_bytes before widening max_re
 enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_dpu_cold_path_and_touch_cold_wake_reload_invariants",
+]
+
+[[pitfalls]]
+id = 28
+workspace_ids = [30]
+severity = "P1"
+subsystem = "sensors_rotate"
+summary = "sensors_driver() must honor ERHAI_BOARD, SensorsLoad.c must accept Lenovo /vendor/etc/sensors/config/json.lst, and macOS native 0-deg landscape needs mount_matrix [[0,-1,0],[1,0,0],[0,0,-1]]"
+enforcement = "operational_manual"
+guards = []
+
+[[pitfalls]]
+id = 29
+workspace_ids = [31]
+severity = "P1"
+subsystem = "adaptive_refresh_audio"
+summary = "Sm8750Dpu live refresh switches must update NativeGopDisplay fRefreshHz & reset VblankPeriodTracker; sticky /Users/Shared config must avoid root-owned atomic rename; zero-audio NSBeep triggers screen flash"
+enforcement = "operational_manual"
+guards = []
+
+[[pitfalls]]
+id = 30
+workspace_ids = [32]
+severity = "P0"
+subsystem = "elden_localization_safety"
+summary = "Honor ERHAI_BOARD=elden across desktop.py (16:10 HiDPI + drop erhai-osk/camera-extension), drivers.py (dual USB-C thermistors 0x747/0x147), rotate.py, and power/compile.py (ELDEN_POWER_READONLY=1); remove unadapted Sm8750Camera/Torch"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_batch5g_elden_localization_and_power_readonly_invariants",
 ]

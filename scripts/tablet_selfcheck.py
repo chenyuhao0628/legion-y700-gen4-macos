@@ -177,11 +177,11 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
         else:
             proc = subprocess.run(
                 [sys.executable, str(VERIFY_SCRIPT), "--config", str(cfg_path),
-                 "--boot-bin", str(kg.resolve()), "--profile", "gpu_touch_wifi_usb_s4b5b_165hz", "--xml", str(xml)],
+                 "--boot-bin", str(kg.resolve()), "--profile", "gpu_touch_wifi_usb_s4b5g_elden_clean", "--xml", str(xml)],
                 capture_output=True, text=True,
             )
             if proc.returncode == 0:
-                rep.ok("KNOWN_GOOD hard gate", f"{kg.resolve().parent.name} PASS (s4b5b_165hz)")
+                rep.ok("KNOWN_GOOD hard gate", f"{kg.resolve().parent.name} PASS (s4b5g_elden_clean)")
             else:
                 rep.fail("KNOWN_GOOD hard gate", (proc.stdout + proc.stderr).strip().splitlines()[-1])
 

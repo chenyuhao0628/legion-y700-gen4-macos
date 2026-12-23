@@ -671,7 +671,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     def test_readme_reflects_current_profile_and_has_no_stale_counts(self) -> None:
         """Catch: Keep README reproduction commands and counts aligned with the latest KNOWN_GOOD."""
         readme = (REPO_ROOT / "README.md").read_text()
-        self.assertIn("gpu_touch_wifi_usb_s4b5b_165hz", readme)
+        self.assertIn("gpu_touch_wifi_usb_s4b5g_elden_clean", readme)
         for stale in ("18 轮试验台账", "12 个真机踩坑复盘", "21 项门禁"):
             self.assertNotIn(stale, readme, f"README.md still contains stale count marker: {stale}")
 
@@ -849,6 +849,40 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
         gop_sec = self._file_section("drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
         self.assertIn("sm8750-dpu-mode", gop_sec)
+
+    def test_batch5g_elden_localization_and_power_readonly_invariants(self) -> None:
+        """Pitfall #30 (Batch 5G): enforce 16:10 HiDPI, dual USB-C thermistors, ELDEN_POWER_READONLY in compile.py, and Lenovo identity."""
+        board_toml = (REPO_ROOT / "boards/elden/board.toml").read_text()
+        self.assertIn("native_active = [3040, 1904]", board_toml)
+        self.assertIn("usb1-connector", board_toml)
+        self.assertIn("usb2-connector", board_toml)
+        self.assertIn("reg = 0x747", board_toml)
+        self.assertIn("reg = 0x147", board_toml)
+
+        desk_sec = self._file_section("tools/build-support/desktop.py")
+        self.assertIn("os.environ.get('ERHAI_BOARD', 'erhai')", desk_sec)
+        self.assertIn("org.erhai.camera.extension.plist", desk_sec)
+        self.assertIn("org.erhai.osk.plist", desk_sec)
+
+        pwr_compile = self._file_section("drivers/soc/power/compile.py")
+        self.assertIn("ELDEN_POWER_READONLY=1", pwr_compile)
+        self.assertIn("os.environ.get('ERHAI_BOARD') == 'elden'", pwr_compile)
+
+        gop_sec = self._file_section("drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
+        self.assertIn('"Lenovo Legion Y700 Gen 4"', gop_sec)
+        self.assertIn('"LEN"', gop_sec)
+
+        touch_sec = self._file_section("drivers/board/erhai/touch/Nt36536.cpp")
+        self.assertIn('"EldenTouchScreen"', touch_sec)
+
+        pv_sec = self._file_section("drivers/soc/power/PowerValues.h")
+        self.assertIn('"ELDEN-BATTERY-INTERNAL"', pv_sec)
+        cc_sec = self._file_section("drivers/soc/power/ChargeCell.h")
+        self.assertIn("capacityMah = 7600", cc_sec)
+
+        prof = self.cfg["profiles"]["gpu_touch_wifi_usb_s4b5g_elden_clean"]
+        self.assertNotIn("Sm8750Camera", prof["modules"])
+        self.assertNotIn("Sm8750Torch", prof["modules"])
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

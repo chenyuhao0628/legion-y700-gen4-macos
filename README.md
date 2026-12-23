@@ -39,25 +39,25 @@
 
 ## 硬件支持矩阵
 
-> 当前已验证稳定基准：`KNOWN_GOOD` `8563b9c9`（profile `gpu_touch_wifi_usb_s4b5b_165hz`，内核冷开机 `15.96 s` / 全关 SIP `0x86f` / **原生 `3040×1904 @ 165 Hz`（实测 `164.9 Hz` / `158 FPS`）+ 硬件 Night Shift + `s2idle state=3` `CXSD 99.0% + DDR 99.0%` 深睡与冷唤醒自动重载** / 离线+实机全绿 / CI 42/42 回归与文档代码化门禁全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
+> 当前已验证稳定基准：`KNOWN_GOOD` `4d0e805d`（profile `gpu_touch_wifi_usb_s4b5g_elden_clean`，内核冷开机 `15.96 s` / 全关 SIP `0x86f` / **16:10 原比例 Retina HiDPI + 双 USB-C 热敏电阻 + 零未适配摄像头与自动黑框键盘 + 全链路 Lenovo 标识 + 原生 `3040×1904 @ 60–165 Hz` 准 ProMotion 无感自适应刷新率 + 四向重力自动旋转 & 原生 ALS 自动亮度 + `v0.14.1` Wi-Fi 5 GHz 漫游 & Metal Performance HUD + Finder 原生 SMB + 硬件 Night Shift + `s2idle state=3` `CXSD 99.0% + DDR 99.0%` 深睡** / 离线+实机全绿 / CI 43/43 回归与文档代码化门禁全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
 
 | 子系统 | 状态 | 实测详情与备注 |
 | --- | :---: | --- |
 | **绿锁引导 & UEFI (`boot_a` GKI v4)** | ✅ 已跑通 | `rb=0` / `flags=0` / AOSP `testkey_rsa4096`；原生 `1904×3040` 分辨率；音量键映射按 `dtbo_51.dts` 修正 |
 | **16 GB 内存 & 8 核 SMP** | ✅ 已跑通 | 动态 FDT 内存表 + `elden` 保留内存映射（[boards/elden/elden.dts](boards/elden/elden.dts)） |
 | **UFS & APFS 根系统盘 (`sda17..sda19`)** | ✅ 已跑通 | 无损从 `userdata` 末尾切出 `macos_esp` / `macos_nvram` / `macos`，保护分区 `sda1..sda15` 零触碰 |
-| **Adreno 830 Metal GPU (`Sm8750Gpu`)** | ✅ 已跑通 | 提取并替换为联想真机签名 `gen80000_zap.mbn`（`Elden Attestation CA1`）；Retina 完整桌面加速 |
+| **Adreno 830 Metal GPU (`Sm8750Gpu`)** | ✅ 已跑通 | 提取并替换为联想真机签名 `gen80000_zap.mbn`（`Elden Attestation CA1`）；已合入 **`v0.14.1` `NativeAdrenoMetal.bundle`**（支持 `MTL_HUD_ENABLED=1` Metal Performance HUD） |
 | **原生多点触控 (`ErhaiTouch` / NT36536)** | ✅ 已跑通 | SPI4 (`GPIO 48..51`) + `IRQ=GPIO 162` + `RST=GPIO 98`；联想 `novatek_ts_csot_3k_fw.bin`；移植 `v0.14.1` 事件驱动 `TouchDisplaySync` + `reloadOnWake` 校验，亮屏触控恢复从 2.8 秒提速至 **~1–2 ms** |
-| **原生 `0°` 横屏 `165 Hz` & 硬件 Night Shift** | ✅ 已跑通 | 成对启用 `native-gop-display-rotate=90` + `erhai-touch-fixed-rotate=90` + 同像素时钟 `172.87 MHz` porch 切频（`sm8750-dpu-mode=1`，支持 `machdep.sm8750_dpu_mode` 运行时切换）：双 DSI/INTF 实测锁步 **`164.901 Hz`**（`state=3` 深睡醒后自动维持 `165 Hz`）；全量预分配 64-bit 转置 + `copy=2` 实测端到端峰值 **`158 FPS`**（`mean copy 3.70 ms`, `0 dropped`）；硬件 `DSPP0+DSPP1` PCC **Night Shift**（770 次丝滑锁存，醒后自动保持）；配套 `EldenVirtualKbdHID` + `EldenKeyboard` v3.4 与 `gop-shot` 截屏 |
+| **原生 `0°` 横屏 `60–165 Hz` 自适应 & 硬件 Night Shift** | ✅ 已跑通 | `CSOT PP8807HB1-1` 同像素时钟 `172.87 MHz` porch 无感热切（`60/90/120/144/165 Hz` 零闪屏）+ `Sm8750Dpu ↔ NativeGopDisplay` `<10 ms` 原子 VSync 同步 + `elden-refreshd` & `EldenStatus v2.2`（静置落 `60 Hz` `3.02 W` / 日常 `90`/`120 Hz` / 低电量 `60 Hz` / 游戏白名单 `165 Hz` 峰值 `158 FPS` / 菜单栏五档手动切换）；硬件 `DSPP0+DSPP1` PCC **Night Shift**（醒后自动保持）；配套 `EldenVirtualKbdHID` + `EldenKeyboard` v3.4 与 `gop-shot` 截屏 |
 | **硬件视频编解码 (`Sm8750Video` / Iris VPU 3.5)** | ✅ 已跑通 | 联想 `vpu35_4v.mbn`（`a4ffc2ce...`）部署于 `/Library/Firmware/Sm8750Video-elden/`，`sm8750-video=6 sm8750-video-vt=1` 按需上电；实测 `avconvert` **1,436 帧硬解 + 1,434 帧硬编**零丢帧、`fault-bits=0`、空闲自动降频 `OPP 6→0` |
 | **USB-C Host 扩展坞 & 双口快充共生 (`Sm8750XhciHost` / `Sm8750Dwc3`)** | ✅ 已跑通 | `sm8750-usb-cold-steps=0x15` + `sm8750-usb-smmu=2` 共享 36-bit SMMU（`fault_bits=0`）+ `v0.14.1` role-swap 恢复 + 双口 UCSI `DrainOther` 防干扰：长边口 **+0.6s** 热切入苹果原生 xHCI（主动 OTG VBUS `5.9 V`），实测识别扩展坞 + 无线鼠标 + 读卡器 + **外置硬盘**；同时短边口 **`+3.06 A` 快充零干扰**；拔掉扩展坞插回 Mac 自动零重启恢复 `ERHAIDBG1`/`ERHAIDBG3` + CDC-NCM（实测 `3 to host, 3 to device, 0 failed`） |
-| **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ 已跑通 | 联想 `modem_a` 6 件套固件 + **11 处 `TB322FC` 协议补丁** + **`WifiDp.h` `decodeLinkCookie()` 4 处 paged cookie 越界根治**；实机 5GHz WPA3-SAE + `awdl0` 长稳 0% 丢包、0 崩溃 |
+| **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`) & Finder SMB** | ✅ 已跑通 | 联想 `modem_a` 6 件套固件 + **11 处 `TB322FC` 协议补丁** + **`WifiDp.h` `decodeLinkCookie()` 越界根治** + **`v0.14.1` 5 GHz 强信号优选 & `-75 dBm` 早期漫游**；实机 5 GHz WPA3-SAE + `awdl0` 长稳 0% 丢包；内核自带 `com.apple.filesystems.smbfs (7.0)`，Finder `⌘K` 原生 SMB 共享开箱即用 |
 | **8.8" 温控降频 (`Sm8750Thermal`)** | ✅ 已跑通 | 针对 8.8 寸机身将一加 13.2 寸 `cpuPassive=118°C` 下调为 **`85°C / 5°C`**、`xoPassive=52°C/56°C`，实测瞬峰自动压回 `56–76°C`，杜绝硬件过温硬复位 |
 | **电池电量、真深睡 `s2idle state=3` 与拔线续航 (`ErhaiAdsp` + `ErhaiPower` + `Sm8750Dpu` + `sm8750-sleep`)** | ✅ 已跑通 | `adspslpi=0x03a80000` + **`-DELDEN_POWER_READONLY=1` 严格纯只读模式**（零充电写命令、零 OPLUS 扩展，支持 `erhai-ucsi-observe=1` 双口安全观察）；已全量打通 **`sm8750-cpuidle=2`** + **`sm8750-gpu-idle=2`** + **`Sm8750Dpu` `CSOT PP8807HB1-1` 双 DSI 3-trio C-PHY Depth 3 冷重建（`225 ms`）** + **`ErhaiTouch` 冷唤醒自动重载（`2.31 s`）** + **全功能 `s2idle state=3`（`gpu-suspend-rails=0`）**：拔线纯电池实测 **`CXSD 99.0% + DDR 99.0% + APSS 99.9%`** 深睡驻留（`160.4 s` 含唤醒峰值仅掉 `4 mAh` / `< 0.39 W` 折算上限），亮屏 `98 nits` `3.96 W`（~6.8 h），醒后 19/19 外设全绿，`BatteryErrors=0, BatteryTimeouts=0` |
 | **实体三键 & 电源键息屏秒唤醒 (`ErhaiButtons` + `Sm8750Policy`)** | ✅ 已跑通 | SPMI 纯只读轮询（`Vol+`/`Vol-`/`Power` 按 `elden` 引脚互换适配）；短按电源键支持息屏（`pmset displaysleepnow`）与 **1.1 ms 唤醒亮屏** |
 | **蓝牙 6.0 (`Sm8750Bluetooth` / WCN7861)** | ✅ 已跑通 | Brahma v2 8 Mbps UART14 + 实时 H4 IBS `0xfd→0xfc`（`capturePeri=true`）+ 补齐 6 个 `_BCM_ByteStreamEventParser` VSC 防 15s `VSCommandStall`；实机 `State: On`，已成功配对并连接蓝牙耳机（`Redmi Buds 6 活力版`），零丢包 |
 | **屏幕背光调光 (`AW99706`)** | ✅ 已跑通 | I2C10 (`0x00888000`, `addr=0x76`, `HWEN=GPIO88`) 12-bit 硬件调光 + 寄存器写白名单 + 最低档钳位 `code=35` 防黑屏 + 唤醒单次 clear-on-read 重读根治 `err=-5`（连续 11+ 次休眠唤醒 0 错误） |
-| **重力感应自动旋转 (`Sm8750Sensors`)** | 🟡 摸底已通 | `sm8750-sensors=1` 已确认 `SNS 0x190`（`node 5 port 24`）与 SMMU/arena 就绪；待打包 `erhai-sensors.pack` 开启自动旋转 |
+| **重力感应自动旋转 & 环境光 (`Sm8750Sensors`)** | ✅ 已跑通 | `ERHAI_BOARD=elden` 编译 + `SensorsLoad.c` 兼容联想 `json.lst` + 本机 `vendor_a`/`persist` 打包 `EFI/DARWIN/erhai-sensors.pack`（511 条目）+ 横屏校准矩阵 `[[0,-1,0],[1,0,0],[0,0,-1]]`；实机全检出 `icm4x6xa`（accel/gyro）、`qmc6308`（mag）、`eminent mn`（ALS/prox），**ALS 已实时接入 `IOHIDEventService` 自动亮度**，`sm8750-rotate=2` 四向精准自动旋屏 + `EldenStatus v2.2` 一键旋转锁 |
 | **扬声器功放 / 充电泵 / 磁吸键盘** | 🔴 永久禁装 | `ErhaiPump` / `ErhaiAudio` / `ErhaiAudioOutput` / `ErhaiPenCharger` / `ErhaiKeyboard` 已列入永久黑名单，防异构板级芯片受损 |
 
 ---
@@ -111,9 +111,9 @@ legion-y700-gen4-macos/
 ├── templates/qdl/                # 通过门禁白名单校验的 qdl XML 模板
 ├── docs/
 │   ├── ARCHITECTURE.md           # 分区表、绿锁引导链、TB322FC 硬件差异、充电与离线双系统架构分析
-│   ├── EXPERIMENTS.md            # 实机从首亮到 165 Hz、Night Shift 与 s2idle state=3 深睡的 48 轮试验台账
-│   └── PITFALLS.md               # 27 项真机踩坑复盘（全部注册于 pitfall_registry.toml 并接入 CI 门禁）
-├── tests/                        # 42 项门禁与源码补丁回归单测（CI 持续验证）
+│   ├── EXPERIMENTS.md            # 实机从首亮到 16:10 HiDPI、60–165 Hz 自适应与全链路本地化的 53 轮试验台账
+│   └── PITFALLS.md               # 30 项真机踩坑复盘（全部注册于 pitfall_registry.toml 并接入 CI 门禁）
+├── tests/                        # 43 项门禁与源码补丁回归单测（CI 持续验证）
 ├── LICENSE                       # BSD-2-Clause-Patent
 ├── NOTICE                        # 上游致谢与零专有二进制声明
 └── SECURITY.md                   # 硬件安全红线与救砖恢复指引
