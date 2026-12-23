@@ -350,8 +350,10 @@ workspace_ids = [30]
 severity = "P1"
 subsystem = "sensors_rotate"
 summary = "sensors_driver() must honor ERHAI_BOARD, SensorsLoad.c must accept Lenovo /vendor/etc/sensors/config/json.lst, and macOS native 0-deg landscape needs mount_matrix [[0,-1,0],[1,0,0],[0,0,-1]]"
-enforcement = "operational_manual"
-guards = []
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_sensors_elden_json_lst_and_landscape_mount_matrix_invariants",
+]
 
 [[pitfalls]]
 id = 29
@@ -359,8 +361,10 @@ workspace_ids = [31]
 severity = "P1"
 subsystem = "adaptive_refresh_audio"
 summary = "Sm8750Dpu live refresh switches must update NativeGopDisplay fRefreshHz & reset VblankPeriodTracker; sticky /Users/Shared config must avoid root-owned atomic rename; zero-audio NSBeep triggers screen flash"
-enforcement = "operational_manual"
-guards = []
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_adaptive_refresh_vsync_sync_and_shared_config_invariants",
+]
 
 [[pitfalls]]
 id = 30

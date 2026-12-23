@@ -1,0 +1,46 @@
+# Developer & Agent Guide (`TB322FC` / `elden`)
+
+This repository enforces hardware invariants via **executable configs, pre-flash gates, and unit tests** rather than prose documentation. Read the structured truth files below directly instead of searching for narrative docs.
+
+## Single Source of Truth Map
+
+| File | Purpose |
+| --- | --- |
+| [`boards/elden/board.toml`](../boards/elden/board.toml) | Verified TB322FC hardware spec: panel (`CSOT PP8807HB1-1` `1904×3040` / 16:10 HiDPI `3040×1904`), dual USB-C thermistors (`0x747` gen4, `0x147` gen3), sensors (`CB3`, landscape `mount_matrix`), RTC (`0xb0`), SIP (`0x6f`), power/ADSP/video pins |
+| [`config/elden_config.toml`](../config/elden_config.toml) | Partition LBAs (`sda1..sda15` redlines, `sda17..sda19` macOS layout), AVB green-lock rules, Lenovo firmware SHA-256 pins, banned module list, and build profiles |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 30 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, and `tests/test_verify_release.py` |
+| [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
+| [`patches/onepluspad-2pro-macos-v0.14.0-elden.patch`](../patches/onepluspad-2pro-macos-v0.14.0-elden.patch) | Pure-text delta (zero binary placeholders) on top of upstream `v0.14.0` |
+| [`SECURITY.md`](../SECURITY.md) | Hardware safety redlines, banned modules, and lossless stock Android recovery |
+
+## Standard Build, Gate & Flash Workflow
+
+1. **Incremental driver compile (Linux builder)**:
+   ```bash
+   scripts/builder/elden-compile-driver.sh <Driver> <RelativeCpp> <DescriptorJson>
+   ```
+   Check `tools/build-support/drivers.py` and `drivers/soc/power/compile.py` for driver-specific flags (`ERHAI_BOARD=elden`, `ELDEN_POWER_READONLY=1`, `ELDEN_BT_WCN7861=1`, `NATIVE_GOP_IOMFB_ABI=2`).
+2. **Relink kernel & pack `BOOT.BIN`** (pass `--rebuild-project` only when `project.img` payload changes; `disk.img` inode/mtime is hard-locked):
+   ```bash
+   scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean [--rebuild-project]
+   ```
+3. **Pull, gate-check & stage `esp.fat` (host)**:
+   ```bash
+   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
+   ```
+4. **Pre-flash gate, `qdl -n` dry-run & 6-second ESP flash**:
+   ```bash
+   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
+   ```
+   (On `TB322FC`, enter EDL 9008 by powering off completely, then holding **ONLY Vol+** while plugging the long-edge USB-C cable.)
+5. **Run all CI & consistency gates**:
+   ```bash
+   python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests
+   ```
+
+## Adding a New Hardware Discovery or Fix
+
+1. Add an executable guard in `scripts/verify_release.py`, `scripts/tablet_selfcheck.py`, or `tests/test_verify_release.py`.
+2. Register it in `config/pitfall_registry.toml` (with `guards = [...]`).
+3. Append one JSON line to `config/experiments.jsonl` after real-hardware verification.
+4. Keep `boards/elden/board.toml`, `config/elden_config.toml`, and `patches/onepluspad-2pro-macos-v0.14.0-elden.patch` strictly free of personal paths, serials, SSIDs, or LAN IPs.

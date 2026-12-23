@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Executable Docs-as-Code & Pitfall-to-Guard Consistency Gate.
+"""Executable Structured-Spec & Pitfall-to-Guard Consistency Gate.
 
-Turns prose documentation & pitfall ledgers into machine-checked invariants so
-stale KNOWN_GOOD hashes, unindexed pitfalls, phantom test references, broken
-links, version drift, or workspace<->public sync gaps fail CI/unittest loudly.
+Validates the lean single-source-of-truth layout:
+- config/experiments.jsonl (machine-readable bring-up ledger)
+- config/pitfall_registry.toml (100% mapped to executable code guards/tests)
+- boards/elden/board.toml, config/elden_config.toml, tools/EldenKeyboard version parity
+- User-facing README.md / README.en.md + docs/DEVELOPERS.md links, active milestone, and bloat budget
+- Strict privacy redline scan (zero personal paths, serials, SSIDs, or LAN IPs)
+- Optional --workspace checks: elden_state.toml, lean AGENTS.md bloat cap, KNOWN_GOOD symlink, and dual-repo parity.
 
 Usage:
   python3 scripts/check_docs_and_pitfalls.py                 # public repo checks (CI)
-  python3 scripts/check_docs_and_pitfalls.py --workspace ..  # also audit parent workspace docs & sync
+  python3 scripts/check_docs_and_pitfalls.py --workspace ..  # also audit parent workspace state & sync
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import json
 import re
 import sys
 import tomllib
@@ -22,8 +27,14 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 REGISTRY_PATH = REPO_ROOT / "config/pitfall_registry.toml"
+EXPERIMENTS_PATH = REPO_ROOT / "config/experiments.jsonl"
 
-# Phrases that indicate forgotten stale TODOs / unresolved P0s in active status docs
+# Anti-bloat caps so prose never silently grows back into multi-10KB context bloat
+MAX_README_ZH_BYTES = 10_000
+MAX_README_EN_BYTES = 10_000
+MAX_DEVELOPERS_MD_BYTES = 6_000
+MAX_AGENTS_MD_BYTES = 4_000
+
 STALE_STATUS_PHRASES = (
     "当前 P0 阻塞",
     "尚未合入",
@@ -63,23 +74,43 @@ def parse_ast_symbols(py_path: Path) -> tuple[set[str], set[str]]:
     return names, chunks
 
 
-def extract_latest_experiment(exp_path: Path) -> tuple[int, str, list[str]]:
-    """Extract (latest_exp_num, latest_known_good_sha8, all_earlier_shas) from EXPERIMENTS.md."""
-    rows = []
-    for line in exp_path.read_text(errors="replace").splitlines():
-        m = re.match(r"^\|\s*(\d+)\s*\|", line)
-        if m:
-            num = int(m.group(1))
-            shas = re.findall(r"`([0-9a-f]{8})`", line)
-            is_latest_kg = ("最新 `KNOWN_GOOD`" in line) or ("Latest `KNOWN_GOOD`" in line)
-            rows.append((num, shas, is_latest_kg))
+def parse_experiments_jsonl(path: Path) -> tuple[int, str, list[str]]:
+    """Validate config/experiments.jsonl and return (latest_id, latest_known_good_sha8, schema_errors)."""
+    errs: list[str] = []
+    if not path.is_file():
+        return 0, "", [f"Missing structured experiment ledger: {path}"]
+    rows: list[dict] = []
+    valid_statuses = {"known_good", "prior_known_good", "pass", "warn", "fail"}
+    for lineno, raw in enumerate(path.read_text(errors="replace").splitlines(), 1):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            errs.append(f"experiments.jsonl:{lineno}: invalid JSON: {exc}")
+            continue
+        for req in ("id", "date", "artifact", "sha8", "status", "title", "result"):
+            if req not in rec:
+                errs.append(f"experiments.jsonl:{lineno}: missing required key '{req}'")
+        if rec.get("status") not in valid_statuses:
+            errs.append(f"experiments.jsonl:{lineno}: invalid status '{rec.get('status')}'")
+        if not re.fullmatch(r"[0-9a-f]{8}", str(rec.get("sha8", ""))):
+            errs.append(f"experiments.jsonl:{lineno}: invalid 8-hex sha8 '{rec.get('sha8')}'")
+        rows.append(rec)
+
     if not rows:
-        return 0, "", []
-    latest_num = max(r[0] for r in rows)
-    latest_kg_rows = [r for r in rows if r[2]]
-    latest_kg = latest_kg_rows[-1][1][0] if latest_kg_rows and latest_kg_rows[-1][1] else ""
-    earlier = sorted({s for r in rows if not r[2] for s in r[1]} - {latest_kg})
-    return latest_num, latest_kg, earlier
+        return 0, "", errs + ["experiments.jsonl: empty ledger"]
+
+    ids = [int(r["id"]) for r in rows]
+    expected_ids = list(range(1, len(rows) + 1))
+    if ids != expected_ids:
+        errs.append(f"experiments.jsonl: non-contiguous ids (got {ids[:3]}..{ids[-3:]}, expected 1..{len(rows)})")
+
+    kg_rows = [r for r in rows if r.get("status") == "known_good"]
+    if len(kg_rows) != 1:
+        errs.append(f"experiments.jsonl: expected exactly 1 status='known_good' row, found {len(kg_rows)}")
+    latest_kg = kg_rows[-1]["sha8"] if kg_rows else ""
+    return max(ids), latest_kg, errs
 
 
 def check_guard_ref(ref: str, repo_root: Path, sym_cache: dict[Path, tuple[set[str], set[str]]]) -> str | None:
@@ -116,7 +147,6 @@ def check_guard_ref(ref: str, repo_root: Path, sym_cache: dict[Path, tuple[set[s
 def check_markdown_links(md_path: Path, repo_root: Path) -> list[str]:
     errors: list[str] = []
     txt = md_path.read_text(errors="replace")
-    # Strip fenced code blocks so sample paths in bash snippets are ignored
     stripped = re.sub(r"```[\s\S]*?```", "", txt)
     for m in re.finditer(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)", stripped):
         href = m.group(1).strip()
@@ -139,48 +169,44 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     meta = reg.get("meta", {})
     pitfalls = reg.get("pitfalls", [])
 
-    # 1. Ground-truth repo metrics
-    exp_num, latest_kg, earlier_shas = extract_latest_experiment(repo_root / "docs/EXPERIMENTS.md")
-    pitfall_md = (repo_root / "docs/PITFALLS.md").read_text(errors="replace")
-    pitfall_ids_in_doc = [int(x) for x in re.findall(r"^## (\d+)\.\s+", pitfall_md, re.M)]
+    # 1. Structured experiment ledger (config/experiments.jsonl)
+    exp_num, latest_kg, exp_errs = parse_experiments_jsonl(repo_root / "config/experiments.jsonl")
+    errors.extend(exp_errs)
+
     test_names, _ = parse_ast_symbols(repo_root / "tests/test_verify_release.py")
     test_count = len([n for n in test_names if n.startswith("test_")])
 
-    stats.update({
-        "experiments": exp_num,
-        "latest_known_good": latest_kg,
-        "public_pitfalls": len(pitfall_ids_in_doc),
-        "registered_pitfalls": len(pitfalls),
-        "public_unit_tests": test_count,
-    })
-
-    if not latest_kg:
-        errors.append("docs/EXPERIMENTS.md: no row marked as 'Latest `KNOWN_GOOD`'")
-
-    # 2. Pitfall registry completeness & executable guard existence
-    reg_ids = [p["id"] for p in pitfalls]
-    if sorted(reg_ids) != sorted(pitfall_ids_in_doc):
-        missing_reg = sorted(set(pitfall_ids_in_doc) - set(reg_ids))
-        extra_reg = sorted(set(reg_ids) - set(pitfall_ids_in_doc))
-        errors.append(
-            f"pitfall_registry.toml out of sync with docs/PITFALLS.md: "
-            f"unregistered={missing_reg}, extra={extra_reg}"
-        )
+    # 2. Pitfall registry: contiguous IDs + 100% executable guard resolution
+    reg_ids = [int(p["id"]) for p in pitfalls]
+    if reg_ids != list(range(1, len(pitfalls) + 1)):
+        errors.append(f"pitfall_registry.toml: non-contiguous pitfall IDs ({reg_ids[:3]}..{reg_ids[-3:]})")
 
     sym_cache: dict[Path, tuple[set[str], set[str]]] = {}
+    code_guarded = 0
     for p in pitfalls:
         enf = p.get("enforcement")
         guards = p.get("guards", [])
         if enf not in ("automated_guard", "script_and_live", "operational_manual"):
             errors.append(f"pitfall #{p['id']}: invalid enforcement '{enf}'")
-        if enf in ("automated_guard", "script_and_live") and not guards:
-            errors.append(f"pitfall #{p['id']}: enforcement='{enf}' requires at least one executable guard ref")
+        if enf in ("automated_guard", "script_and_live"):
+            if not guards:
+                errors.append(f"pitfall #{p['id']}: enforcement='{enf}' requires at least one executable guard ref")
+            else:
+                code_guarded += 1
         for g in guards:
             err = check_guard_ref(g, repo_root, sym_cache)
             if err:
                 errors.append(f"pitfall #{p['id']}: {err}")
 
-    # 3. Single Source of Truth for EldenKeyboard version & board.toml SIP
+    stats.update({
+        "experiments": exp_num,
+        "latest_known_good": latest_kg,
+        "registered_pitfalls": len(pitfalls),
+        "code_guarded_pitfalls": code_guarded,
+        "public_unit_tests": test_count,
+    })
+
+    # 3. Single Source of Truth for EldenKeyboard version, active profile & board.toml SIP
     kb_ver = meta.get("keyboard_version", "")
     kb_swift = (repo_root / "tools/EldenKeyboard/EldenFullKeyboard.swift").read_text(errors="replace")
     kb_sh = (repo_root / "tools/EldenKeyboard/build_elden_keyboard.sh").read_text(errors="replace")
@@ -189,6 +215,11 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     if f"<string>{kb_ver}</string>" not in kb_sh:
         errors.append(f"tools/EldenKeyboard/build_elden_keyboard.sh Info.plist version != {kb_ver}")
 
+    cfg = tomllib.loads((repo_root / "config/elden_config.toml").read_text())
+    active_prof = meta.get("active_profile", "")
+    if active_prof not in cfg.get("profiles", {}):
+        errors.append(f"pitfall_registry.toml active_profile '{active_prof}' not found in config/elden_config.toml")
+
     board_toml = (repo_root / "boards/elden/board.toml").read_text(errors="replace")
     sip_hex = meta.get("sip_expected_hex", "0x6f")
     if f"lp-sip0 = {sip_hex}" not in board_toml:
@@ -196,16 +227,28 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     if "# DRAFT board contract" in board_toml or "TODO(stage1)" in board_toml or "TODO(stage2)" in board_toml:
         errors.append("boards/elden/board.toml still contains obsolete Stage 1/2 DRAFT/TODO markers")
 
-    # 4. README.md / README.en.md counts, profile, KNOWN_GOOD, and broken links
-    active_prof = meta.get("active_profile", "gpu_touch_wifi_usb_s4b3b_safe")
-    for rel in ("README.md", "README.en.md", "docs/ARCHITECTURE.md", "docs/PITFALLS.md"):
+    # 4. Lean user-facing READMEs & DEVELOPERS.md: links, milestone sync, bloat caps, zero stale markers
+    size_caps = (
+        ("README.md", MAX_README_ZH_BYTES),
+        ("README.en.md", MAX_README_EN_BYTES),
+        ("docs/DEVELOPERS.md", MAX_DEVELOPERS_MD_BYTES),
+    )
+    for rel, cap in size_caps:
         p = repo_root / rel
-        if p.is_file():
-            errors.extend(check_markdown_links(p, repo_root))
+        if not p.is_file():
+            errors.append(f"Missing required doc: {rel}")
+            continue
+        errors.extend(check_markdown_links(p, repo_root))
+        sz = p.stat().st_size
+        if sz > cap:
+            errors.append(f"BLOAT CAP: {rel} is {sz:,} B (cap {cap:,} B); move technical prose to structured configs/tests")
+        txt = p.read_text(errors="replace")
+        for phrase in STALE_STATUS_PHRASES:
+            if phrase in txt:
+                errors.append(f"{rel}: stale status marker '{phrase}'")
 
-    readme_zh = (repo_root / "README.md").read_text(errors="replace")
-    readme_en = (repo_root / "README.en.md").read_text(errors="replace")
-    for label, txt in (("README.md", readme_zh), ("README.en.md", readme_en)):
+    for label in ("README.md", "README.en.md"):
+        txt = (repo_root / label).read_text(errors="replace")
         if active_prof not in txt:
             errors.append(f"{label}: missing active profile '{active_prof}'")
         if latest_kg and latest_kg not in txt:
@@ -215,24 +258,6 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
         for old_v in ("v3.1", "v3.2"):
             if old_v in txt:
                 errors.append(f"{label}: stale EldenKeyboard version '{old_v}' (expected v{kb_ver})")
-
-    # Check exact numeric claims in README.md directory tree & header
-    m_exp = re.search(r"(\d+)\s*轮试验台账", readme_zh)
-    if m_exp and int(m_exp.group(1)) != exp_num:
-        errors.append(f"README.md claims {m_exp.group(1)} 轮试验台账, actual docs/EXPERIMENTS.md has {exp_num}")
-    m_pit = re.search(r"(\d+)\s*项真机踩坑复盘", readme_zh)
-    if m_pit and int(m_pit.group(1)) != len(pitfall_ids_in_doc):
-        errors.append(f"README.md claims {m_pit.group(1)} 项真机踩坑复盘, actual docs/PITFALLS.md has {len(pitfall_ids_in_doc)}")
-    m_tst = re.search(r"(\d+)\s*项门禁与源码补丁回归单测", readme_zh)
-    if m_tst and int(m_tst.group(1)) != test_count:
-        errors.append(f"README.md claims {m_tst.group(1)} 项门禁单测, actual tests/test_verify_release.py has {test_count}")
-
-    # Check stale phrases in public docs (excluding historical experiment rows)
-    for rel in ("README.md", "README.en.md", "docs/PITFALLS.md", "docs/ARCHITECTURE.md"):
-        txt = (repo_root / rel).read_text(errors="replace")
-        for phrase in STALE_STATUS_PHRASES:
-            if phrase in txt:
-                errors.append(f"{rel}: stale status marker '{phrase}'")
 
     # 5. Public repo privacy scan (never leak personal serials/paths/SSIDs/IPs)
     for fpath in repo_root.rglob("*"):
@@ -247,67 +272,38 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             if pat.search(txt):
                 errors.append(f"PRIVACY REDLINE in {fpath.relative_to(repo_root)}: found {desc}")
 
-    # 6. Optional parent workspace checks (HANDOVER / STAGE4 / PITFALLS_AND_LESSONS / dual-repo sync)
+    # 6. Optional parent workspace checks (elden_state.toml, lean AGENTS.md, KNOWN_GOOD symlink, dual-repo parity)
     if workspace_root is not None:
         ws_root = workspace_root.resolve()
-        ws_exp_num, ws_kg, ws_earlier = extract_latest_experiment(ws_root / "EXPERIMENTS.md")
-        if ws_kg != latest_kg or ws_exp_num != exp_num:
+
+        state_path = ws_root / "elden_state.toml"
+        if not state_path.is_file():
+            errors.append(f"Missing structured workspace state: {state_path}")
+        else:
+            st = tomllib.loads(state_path.read_text())
+            ms = st.get("milestone", {})
+            if latest_kg and ms.get("known_good_sha8") != latest_kg:
+                errors.append(
+                    f"elden_state.toml known_good_sha8='{ms.get('known_good_sha8')}' != experiments.jsonl '{latest_kg}'"
+                )
+            if ms.get("active_profile") != active_prof:
+                errors.append(
+                    f"elden_state.toml active_profile='{ms.get('active_profile')}' != pitfall_registry.toml '{active_prof}'"
+                )
+
+        agents_path = ws_root / "AGENTS.md"
+        if agents_path.is_file() and agents_path.stat().st_size > MAX_AGENTS_MD_BYTES:
             errors.append(
-                f"Workspace EXPERIMENTS.md (#{ws_exp_num}, {ws_kg}) drifted from public docs/EXPERIMENTS.md (#{exp_num}, {latest_kg})"
+                f"BLOAT CAP: AGENTS.md is {agents_path.stat().st_size:,} B (cap {MAX_AGENTS_MD_BYTES:,} B)"
             )
 
-        # Check KNOWN_GOOD symlink matches EXPERIMENTS.md latest KNOWN_GOOD
         kg_link = ws_root / "elden-9008/stage2b/releases/KNOWN_GOOD.BOOT.BIN"
         if kg_link.is_file():
             target_name = kg_link.resolve().parent.name
             if latest_kg and latest_kg not in target_name:
-                errors.append(f"KNOWN_GOOD.BOOT.BIN symlink ({target_name}) != EXPERIMENTS.md latest KNOWN_GOOD ({latest_kg})")
+                errors.append(f"KNOWN_GOOD.BOOT.BIN symlink ({target_name}) != experiments.jsonl latest KNOWN_GOOD ({latest_kg})")
 
-        # Check PITFALLS_AND_LESSONS.md index table completeness
-        ws_pit_path = ws_root / "PITFALLS_AND_LESSONS.md"
-        if ws_pit_path.is_file():
-            ws_pit = ws_pit_path.read_text(errors="replace")
-            idx_nums = [int(x) for x in re.findall(r"^\|\s*\*{0,2}(\d+)\*{0,2}\s*\|", ws_pit, re.M)]
-            detail_nums = [
-                int(x)
-                for x in re.findall(r"^###\s+(?:坑\s*#)?(\d+)[：:.]", ws_pit, re.M)
-            ]
-            # Also catch merged headers like "### 坑 #15 & #16：" and "### 坑 #20 & #21："
-            for m in re.finditer(r"^###\s+坑\s*#(\d+)\s*&\s*#(\d+)", ws_pit, re.M):
-                detail_nums.extend([int(m.group(1)), int(m.group(2))])
-            max_detail = max(detail_nums) if detail_nums else 0
-            if idx_nums and max(idx_nums) < max_detail:
-                errors.append(
-                    f"PITFALLS_AND_LESSONS.md index table stops at #{max(idx_nums)} but detail sections reach #{max_detail}"
-                )
-            m_hdr = re.search(r"全量踩坑索引总表（(\d+)\s*项", ws_pit)
-            if m_hdr and idx_nums and int(m_hdr.group(1)) != len(idx_nums):
-                errors.append(
-                    f"PITFALLS_AND_LESSONS.md header claims {m_hdr.group(1)} 项, but index table has {len(idx_nums)} rows"
-                )
-
-        # Check workspace active docs for stale status & contradictory "最新 KNOWN_GOOD"
-        for ws_doc_name in ("ELDEN_MACOS_HANDOVER.md", "STAGE4_PLAN_AND_GATES.md", "PITFALLS_AND_LESSONS.md"):
-            p = ws_root / ws_doc_name
-            if not p.is_file():
-                continue
-            txt = p.read_text(errors="replace")
-            for phrase in STALE_STATUS_PHRASES:
-                if phrase in txt:
-                    errors.append(f"{ws_doc_name}: stale status marker '{phrase}'")
-            # Check any "最新 KNOWN_GOOD ... <8-hex>" points to latest_kg
-            for m in re.finditer(r"最新[\s*`]*KNOWN_GOOD[\s*`:：]{0,20}`?([0-9a-f]{8})`?", txt):
-                found_sha = m.group(1)
-                if latest_kg and found_sha != latest_kg:
-                    errors.append(
-                        f"{ws_doc_name}: claims latest KNOWN_GOOD is '{found_sha}' (expected '{latest_kg}')"
-                    )
-            if ws_doc_name == "ELDEN_MACOS_HANDOVER.md" and "--restore-gpt" in txt:
-                ws_restore = (ws_root / "elden-9008/scripts/restore_android_boot.sh").read_text(errors="replace")
-                if "--restore-gpt" not in ws_restore:
-                    errors.append("ELDEN_MACOS_HANDOVER.md documents --restore-gpt, but elden-9008/scripts/restore_android_boot.sh lacks it")
-
-        # Dual-repo patch & EldenKeyboard parity
+        # Dual-repo patch & tool parity
         ws_patch = ws_root / "elden-9008/patches/z2_elden_v0.14.0.patch"
         pub_patch = repo_root / "patches/onepluspad-2pro-macos-v0.14.0-elden.patch"
         if ws_patch.is_file() and pub_patch.is_file():
@@ -318,6 +314,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             ("elden-9008/tools/EldenKeyboard/EldenFullKeyboard.swift", "tools/EldenKeyboard/EldenFullKeyboard.swift"),
             ("elden-9008/tools/EldenKeyboard/build_elden_keyboard.sh", "tools/EldenKeyboard/build_elden_keyboard.sh"),
             ("elden-9008/tools/EldenStatus/EldenStatus.swift", "tools/EldenStatus/EldenStatus.swift"),
+            ("elden-9008/tools/EldenStatus/elden-refreshd.swift", "tools/EldenStatus/elden-refreshd.swift"),
             ("elden-9008/scripts/elden_powerkey_sleep.c", "scripts/elden_powerkey_sleep.c"),
         ):
             pw, pp = ws_root / rel_ws, repo_root / rel_pub
@@ -330,23 +327,23 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Docs-as-Code & Pitfall-to-Guard Consistency Gate")
+    ap = argparse.ArgumentParser(description="Structured-Spec & Pitfall-to-Guard Consistency Gate")
     ap.add_argument("--repo", type=Path, default=REPO_ROOT, help="Path to public repo root")
     ap.add_argument("--workspace", type=Path, default=None, help="Optional parent workspace root for dual-repo checks")
     args = ap.parse_args()
 
     errors, stats = run_checks(args.repo.resolve(), args.workspace)
     print(
-        f"=== DOCS & PITFALL REGISTRY GATE ===\n"
+        f"=== STRUCTURED SPEC & PITFALL GUARD GATE ===\n"
         f"  Experiments: #{stats.get('experiments')} | Latest KNOWN_GOOD: {stats.get('latest_known_good')}\n"
-        f"  Pitfalls   : {stats.get('registered_pitfalls')}/{stats.get('public_pitfalls')} registered | Unit tests: {stats.get('public_unit_tests')}"
+        f"  Pitfalls   : {stats.get('code_guarded_pitfalls')}/{stats.get('registered_pitfalls')} code-guarded | Unit tests: {stats.get('public_unit_tests')}"
     )
     if errors:
         for e in errors:
             print(f"  [FAIL] {e}")
         print(f"RESULT: FAIL ❌ ({len(errors)} violation(s))")
         return 1
-    print("RESULT: PASS ✅ (all pitfall guards, doc facts, links, and sync invariants verified)")
+    print("RESULT: PASS ✅ (all structured specs, code guards, bloat caps, links, and privacy checks verified)")
     return 0
 
 

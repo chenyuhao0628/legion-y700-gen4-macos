@@ -884,6 +884,27 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertNotIn("Sm8750Camera", prof["modules"])
         self.assertNotIn("Sm8750Torch", prof["modules"])
 
+    def test_sensors_elden_json_lst_and_landscape_mount_matrix_invariants(self) -> None:
+        """Pitfall #28: enforce ERHAI_BOARD in sensors_driver(), Lenovo json.lst support, and landscape mount_matrix."""
+        board_toml = (REPO_ROOT / "boards/elden/board.toml").read_text()
+        self.assertIn("mount_matrix = [[0, -1, 0], [1, 0, 0], [0, 0, -1]]", board_toml)
+        drv_sec = self._file_section("tools/build-support/drivers.py")
+        self.assertIn("os.environ.get('ERHAI_BOARD', 'erhai')", drv_sec)
+        sl_sec = self._file_section("drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c")
+        self.assertIn("/vendor/etc/sensors/config/json.lst", sl_sec)
+
+    def test_adaptive_refresh_vsync_sync_and_shared_config_invariants(self) -> None:
+        """Pitfall #29: enforce lock-free gDpuActiveHz VSync resync and non-atomic sticky /Users/Shared config write."""
+        fc_sec = self._file_section("drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h")
+        self.assertIn("activeHzPtr", fc_sec)
+        sl_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuSlices.cpp")
+        self.assertIn("gDpuActiveHz", sl_sec)
+        gop_sec = self._file_section("drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
+        self.assertIn("fPeriodTracker.reset()", gop_sec)
+        status_swift = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text()
+        self.assertIn("/Users/Shared/elden-refresh.json", status_swift)
+        self.assertNotIn('write(to: url, options: .atomic)', status_swift)
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"
