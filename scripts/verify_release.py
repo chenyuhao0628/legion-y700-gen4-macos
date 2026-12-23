@@ -702,6 +702,60 @@ def check_aw99706_apply_clear_on_read(text: str) -> list[str]:
     return errors
 
 
+def check_virtual_kbd_hid_patch(patch_text: str) -> list[str]:
+    """Verify kernel Virtual HID keyboard (EldenVirtualKbdHID 0x1af4:0x4b42 + EldenKbdCtrlHID 0x1af4:0x4b43)
+    remains intact so userland EldenKeyboard works with zero TCC and inside Secure Event Input."""
+    errors: list[str] = []
+    hdr = _extract_patch_section(patch_text, "drivers/board/erhai/touch/VirtualKbdHid.h")
+    if not hdr:
+        return ["VIRTUAL KBD HID REDLINE: missing drivers/board/erhai/touch/VirtualKbdHid.h in source patch"]
+    for tok in (
+        "kKbdProductId   = 0x4b42u",
+        "kCtrlProductId  = 0x4b43u",
+        "kInjectReportId    = 0x07u",
+    ):
+        if tok not in hdr:
+            errors.append(f"VIRTUAL KBD HID REDLINE: VirtualKbdHid.h missing {tok}")
+    nt = _extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp")
+    for cls in ("EldenVirtualKbdHID", "EldenKbdCtrlHID"):
+        if cls not in nt:
+            errors.append(f"VIRTUAL KBD HID REDLINE: Nt36536.cpp missing {cls} service registration")
+    return errors
+
+
+def check_wls_rx_whitelist_patch(patch_text: str) -> list[str]:
+    """Verify short-edge WLS (0x34) RX whitelist & Lenovo battery identity in ErhaiPower/BatteryWire.h,
+    preventing the 1,968-timeout storm (BatteryTimeouts > 0) while preserving ELDEN_POWER_READONLY."""
+    errors: list[str] = []
+    bw = _extract_patch_section(patch_text, "drivers/soc/power/BatteryWire.h")
+    if not bw:
+        errors.append("POWER WLS REDLINE: missing drivers/soc/power/BatteryWire.h in source patch")
+    elif "PBM_OP_WLS_GET" not in bw:
+        errors.append("POWER WLS REDLINE: BatteryWire.h missing PBM_OP_WLS_GET (0x34) RX whitelist (causes BatteryTimeouts storm)")
+    ps = _extract_patch_section(patch_text, "drivers/soc/power/PowerSource.cpp")
+    if not ps or "lenovo-battmgr" not in ps:
+        errors.append("POWER IDENTITY REDLINE: PowerSource.cpp missing Lenovo 'lenovo-battmgr' battery identity")
+    return errors
+
+
+def check_policy_sleep_transition_guard(patch_text: str) -> list[str]:
+    """Verify Sm8750Policy/Policy.h wakes display on Screen::off with sm8750-sleep=0 AND cancels
+    in-flight display sleep transitions (kSleepTransitionMs) instead of double-sleeping."""
+    errors: list[str] = []
+    pol = _extract_patch_section(patch_text, "drivers/common/policy/Sm8750Policy/Policy.h")
+    if not pol:
+        return ["POLICY GUARD: missing drivers/common/policy/Sm8750Policy/Policy.h in source patch"]
+    idx_off = pol.find("if (in.screen == Screen::off)")
+    idx_sleep_added = pol.find("+    if (!in.sleepOn")
+    if idx_off == -1:
+        errors.append("POLICY GUARD: Policy.h missing Screen::off wake check")
+    if "kSleepTransitionMs" not in pol:
+        errors.append("POLICY GUARD: Policy.h missing kSleepTransitionMs pending-sleep cancellation guard")
+    if idx_off != -1 and idx_sleep_added != -1 and idx_off > idx_sleep_added:
+        errors.append("POLICY GUARD: Screen::off check must precede !in.sleepOn")
+    return errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Hard pre-flash safety gate for Lenovo Legion Y700 Gen 4 (elden) macOS 27.3")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")

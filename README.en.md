@@ -39,7 +39,7 @@
 
 ## Hardware Status Matrix
 
-> Verified `KNOWN_GOOD` milestone: `130ef481` (profile `gpu_touch_wifi_usb_s4b3b_safe`, `15.96 s` kernel-to-Desktop cold boot / full SIP off `0x86f` / 20/20 offline + 16/16 live self-check + 36/36 CI regression tests passing; full bring-up log in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
+> Verified `KNOWN_GOOD` milestone: `130ef481` (profile `gpu_touch_wifi_usb_s4b3b_safe`, `15.96 s` kernel-to-Desktop cold boot / full SIP off `0x86f` / full offline + live self-check + 39/39 CI regression & Docs-as-Code gate tests passing; full bring-up log in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
 
 | Subsystem | Status | Verified Details |
 | --- | :---: | --- |
@@ -48,7 +48,7 @@
 | **UFS & APFS Root (`sda17..sda19`)** | ✅ Working | Carved cleanly at the tail of `userdata`; protected `sda1..sda15` completely untouched |
 | **Adreno 830 Metal GPU (`Sm8750Gpu`)** | ✅ Working | Lenovo-signed `gen80000_zap.mbn` (`Elden Attestation CA1`); full Retina Metal desktop |
 | **Multi-Touch (`ErhaiTouch` / NT36536)** | ✅ Working | SPI4 (`GPIO 48..51`), `IRQ=GPIO 162`, `RST=GPIO 98`; Lenovo `novatek_ts_csot_3k_fw.bin`; ported `v0.14.1` event-driven `TouchDisplaySync` + `reloadOnWake` alive check (**~1–2 ms** instant wake instead of 2.8 s reload) |
-| **Native `0°` Landscape & 12.5× Display Speedup** | ✅ Working | Paired `native-gop-display-rotate=90` + `erhai-touch-fixed-rotate=90` + strict zero-alloc 64-bit tiled transpose + steady-state WC readback skip + `native-gop-display-copy=2` cached reads: **mean frame copy cut from 52.2 ms → 3.85–4.31 ms (84 FPS peak, 0 dropped)**; includes `tools/EldenKeyboard` v3.2 (monochrome SF Symbols, `F1`–`F12` + `fn`, multi-touch chords, zero stuck modifiers) & `gop-shot` |
+| **Native `0°` Landscape & 12.5× Display Speedup** | ✅ Working | Paired `native-gop-display-rotate=90` + `erhai-touch-fixed-rotate=90` + strict zero-alloc 64-bit tiled transpose + steady-state WC readback skip + `native-gop-display-copy=2` cached reads: **mean frame copy cut from 52.2 ms → 3.85–4.31 ms (84 FPS peak, 0 dropped)**; includes kernel virtual HID (`EldenVirtualKbdHID`) + `tools/EldenKeyboard` v3.4 (zero-TCC, Secure Input password ready, monochrome SF Symbols, `F1`–`F12` + `fn`, multi-touch chords) & `gop-shot` |
 | **HW Video Decode & Encode (`Sm8750Video` / Iris VPU 3.5)** | ✅ Working | Lenovo `vpu35_4v.mbn` (`a4ffc2ce...`) in `/Library/Firmware/Sm8750Video-elden/`, on-demand `sm8750-video=6 sm8750-video-vt=1`; verified **1,436-frame HW decode + 1,434-frame HW encode** (`fault-bits=0`, auto `OPP 6→0` collapse) |
 | **USB-C Host & Dual-Port Coexistence (`Sm8750XhciHost` / `Sm8750Dwc3`)** | ✅ Working | `sm8750-usb-cold-steps=0x15` + `sm8750-usb-smmu=2` shared 36-bit SMMU (`fault_bits=0`) + `v0.14.1` role-swap fix + dual-port UCSI `DrainOther`: long-edge switches into Apple xHCI in **+0.6 s** (OTG VBUS `5.9 V`), enumerating USB hub, wireless mouse, card reader & **external HDD**; simultaneous **`+3.06 A` short-edge fast charging** with zero disconnects; auto-returns to `ERHAIDBG1`/`ERHAIDBG3` + CDC-NCM on Mac replug (`3 to host, 3 to device, 0 failed`) |
 | **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ Working | 6 Lenovo `modem_a` firmware files + **11 TB322FC protocol patches** + **`WifiDp.h` `decodeLinkCookie()` 4-site paged cookie OOB fix**; 5 GHz WPA3-SAE + `awdl0` soak verified (0% loss, 0 faults) |
@@ -70,7 +70,8 @@ Every hard-won hardware lesson is codified into automated checks:
 - **[scripts/builder/patch_collection_guard.py](scripts/builder/patch_collection_guard.py)** — Refuses to link if `ERHAI_BOARD=elden` omits `ELDEN_MODULES` or includes any banned hardware-hazard driver.
 - **[scripts/verify_release.py](scripts/verify_release.py)** — Zero-dependency Python 3.11+ pre-flash gate that scans `BOOT.BIN`, `boot_a` AVB headers, and `qdl` XMLs in ~2 seconds and hard-blocks flashing on any violation (including `native-gop-display-builtin=0` with touch, `sm8750-usb-cold-steps` bit 1 `kStepRepeater`, short watchdog timers, leaked OnePlus firmware hashes, or protected LBA overlap).
 - **[scripts/tablet_selfcheck.py](scripts/tablet_selfcheck.py)** — Automated offline pin verification + live USB `DBG3` health audit + `--rotate 90` / `--keep-awake` / `--sync` helpers.
-- **[scripts/restore_android_boot.sh](scripts/restore_android_boot.sh)** — Restores stock `boot_a` with pre-flash AVB verification and post-flash byte-for-byte SHA-256 readback check.
+- **[config/pitfall_registry.toml](config/pitfall_registry.toml)** & **[scripts/check_docs_and_pitfalls.py](scripts/check_docs_and_pitfalls.py)** — Executable Docs-as-Code gate mapping every documented pitfall to verified AST/patch/live guards, catching stale counts, broken links, version drift, or privacy leaks in CI.
+- **[scripts/restore_android_boot.sh](scripts/restore_android_boot.sh)** — Restores stock `boot_a` (and optional validated LBA 0..5 LUN0 GPT metadata via `--restore-gpt`) with pre-flash AVB verification and post-flash byte-for-byte SHA-256 readback check.
 
 ---
 

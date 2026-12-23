@@ -1,0 +1,322 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Machine-readable Pitfall-to-Guard Registry (Docs-as-Code).
+# Every real-hardware pitfall documented in docs/PITFALLS.md MUST be registered here
+# and mapped to concrete automated checks so AI agents & contributors never miss rules
+# buried in prose markdown. Validated by scripts/check_docs_and_pitfalls.py & CI.
+
+[meta]
+active_profile = "gpu_touch_wifi_usb_s4b3b_safe"
+keyboard_version = "3.4"
+sip_expected_hex = "0x6f"
+
+[[pitfalls]]
+id = 1
+workspace_ids = [1]
+severity = "P0"
+subsystem = "display_touch"
+summary = "native-gop-display-builtin=0 breaks WindowServer direct-touch routing"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_builtin_zero_with_touch",
+]
+
+[[pitfalls]]
+id = 2
+workspace_ids = [2]
+severity = "P1"
+subsystem = "power_wake"
+summary = "Idle display sleep leaves black screen without wake driver or keep-awake"
+enforcement = "script_and_live"
+guards = [
+  "tablet_selfcheck.py::chunk:DISP_PWR",
+  "tablet_selfcheck.py::chunk:CAFF",
+  "verify_release.py::check_policy_sleep_transition_guard",
+]
+
+[[pitfalls]]
+id = 3
+workspace_ids = [3]
+severity = "P0"
+subsystem = "watchdog"
+summary = "erhai-boot-guard < 180 (or 180 during unclean fsck) trips hardware watchdog"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "tablet_selfcheck.py::token:--sync",
+]
+
+[[pitfalls]]
+id = 4
+workspace_ids = [4]
+severity = "P0"
+subsystem = "usb_enum"
+summary = "sm8750-usb-cold-steps must be 0x15 (enable rails, forbid bit 1 kStepRepeater)"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_usb_repeater_bit1",
+]
+
+[[pitfalls]]
+id = 5
+workspace_ids = [5]
+severity = "P0"
+subsystem = "wifi"
+summary = "WCN7851 Wi-Fi requires all 6 Lenovo firmware pins and 11 TB322FC protocol patches"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_leaked_oneplus_firmware",
+  "tablet_selfcheck.py::chunk:FAULTS",
+]
+
+[[pitfalls]]
+id = 6
+workspace_ids = [6]
+severity = "P1"
+subsystem = "edl_9008"
+summary = "TB322FC enters EDL 9008 by holding ONLY Vol+ on long-edge USB-C after full power-off"
+enforcement = "operational_manual"
+guards = []
+
+[[pitfalls]]
+id = 7
+workspace_ids = [7]
+severity = "P2"
+subsystem = "flashing"
+summary = "USB hubs cause bulk write I/O errors; verify esp.fat payload matches gated BOOT.BIN"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_esp_fat_boot_bin",
+  "test_verify_release.py::test_esp_fat_gate_matches_and_blocks_stale_boot_bin",
+  "test_verify_release.py::test_flash_and_restore_scripts_enforce_esp_fat_and_gpt_support",
+]
+
+[[pitfalls]]
+id = 8
+workspace_ids = [8]
+severity = "P0"
+subsystem = "touch_rotation"
+summary = "Never call pat_rotate()/pat_latch() on finger contacts in Nt36536.cpp (BackBoard already rotates)"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_nt36536_never_double_rotates_finger_touch",
+  "tablet_selfcheck.py::chunk:TOUCH_BB",
+]
+
+[[pitfalls]]
+id = 9
+workspace_ids = [9]
+severity = "P1"
+subsystem = "login_lock"
+summary = "autoLoginUserScreenLocked=1 traps boot behind LWDefaultScreenLockUI"
+enforcement = "script_and_live"
+guards = [
+  "tablet_selfcheck.py::chunk:LOCK",
+  "tablet_selfcheck.py::token:autoLoginUserScreenLocked",
+]
+
+[[pitfalls]]
+id = 10
+workspace_ids = [10]
+severity = "P2"
+subsystem = "gop_shot"
+summary = "GopShot.h must match elden 1904x3040 panel and fallback to GOP scanout"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_gop_shot_dimensions_match_elden_panel",
+]
+
+[[pitfalls]]
+id = 11
+workspace_ids = [11]
+severity = "P1"
+subsystem = "policy_wake"
+summary = "Policy.h must check Screen::off wake before !in.sleepOn and cancel in-flight sleep transitions"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_policy_sleep_transition_guard",
+  "test_verify_release.py::test_policy_screen_off_wakes_with_sleep_disabled",
+]
+
+[[pitfalls]]
+id = 12
+workspace_ids = [12]
+severity = "P1"
+subsystem = "boot_args"
+summary = "Boot-args > 896 B split into ADT /chosen/erhai-boot-args must be merged by gate"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_adt_split_boot_args_merging",
+]
+
+[[pitfalls]]
+id = 13
+workspace_ids = [13]
+severity = "P0"
+subsystem = "thermal"
+summary = "8.8-inch elden must lower ErhaiThermalBoard.h passive limits from 118C to 85C"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_thermal_board_source",
+  "test_verify_release.py::test_thermal_guard_blocks_erhai_118c_and_accepts_elden_85c",
+  "tablet_selfcheck.py::chunk:THERM",
+]
+
+[[pitfalls]]
+id = 14
+workspace_ids = [14]
+severity = "P0"
+subsystem = "display_alloc"
+summary = "NativeGopDisplay::composeBand() must do zero per-frame IOMalloc (194KB/24KB/12KB)"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_compose_band_zero_alloc",
+  "verify_release.py::check_compose_band_strict_zero_alloc",
+  "test_verify_release.py::test_compose_band_zero_alloc_guard_blocks_per_frame_194kb_iomalloc",
+  "test_verify_release.py::test_strict_compose_band_zero_alloc_catches_scratch_and_overlay_iomalloc",
+]
+
+[[pitfalls]]
+id = 15
+workspace_ids = [15]
+severity = "P0"
+subsystem = "landscape_osk"
+summary = "native-gop-display-rotate=90 and erhai-touch-fixed-rotate=90 must stay paired; VirtualKbdHid provides zero-TCC OSK"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_virtual_kbd_hid_patch",
+  "test_verify_release.py::test_blocks_unpaired_native_display_or_touch_fixed_rotate",
+  "test_verify_release.py::test_blocks_unsupported_rotate_boot_arg_values",
+  "test_verify_release.py::test_virtual_kbd_hid_and_wls_rx_whitelist_in_patch",
+  "tablet_selfcheck.py::chunk:VKBD",
+]
+
+[[pitfalls]]
+id = 16
+workspace_ids = [16]
+severity = "P2"
+subsystem = "assistive_prefs"
+summary = "Assistive Control domain uses capital K (virtualKeyboard) and writes back on SIGTERM"
+enforcement = "operational_manual"
+guards = []
+
+[[pitfalls]]
+id = 17
+workspace_ids = [17]
+severity = "P1"
+subsystem = "backlight"
+summary = "AW99706 requires writable whitelist, awake floor clamp code=35, and single clear-on-read re-read"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_aw99706_patch",
+  "verify_release.py::check_aw99706_apply_clear_on_read",
+  "test_verify_release.py::test_aw99706_backlight_guard_enforces_whitelist_clamp_and_inspect",
+  "test_verify_release.py::test_aw99706_apply_clear_on_read_enforces_reread_and_persistent_fault_abort",
+  "tablet_selfcheck.py::chunk:BL",
+]
+
+[[pitfalls]]
+id = 18
+workspace_ids = [18]
+severity = "P0"
+subsystem = "bluetooth"
+summary = "WCN7861 Brahma v2 needs live capturePeri=true IBS acks and >=2B replies for all 6 _BCM_ByteStreamEventParser VSCs"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_bt_vsc_and_ibs_patch",
+  "test_verify_release.py::test_bt_vsc_and_ibs_guard_enforces_all_6_vscs_and_capture_peri",
+  "tablet_selfcheck.py::chunk:BT",
+]
+
+[[pitfalls]]
+id = 19
+workspace_ids = [19]
+severity = "P1"
+subsystem = "powerkey_sleep"
+summary = "Apple Silicon display sleep requires userland pmset displaysleepnow via elden_powerkey_sleep.c"
+enforcement = "script_and_live"
+guards = [
+  "scripts/elden_powerkey_sleep.c::token:displaysleepnow",
+  "verify_release.py::check_policy_sleep_transition_guard",
+]
+
+[[pitfalls]]
+id = 20
+workspace_ids = [20, 21]
+severity = "P1"
+subsystem = "tooling_serial"
+summary = "Incremental driver compile flags must match drivers.py; DBG3 chunks must stay < 220 chars"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_selfcheck_dbg3_chunks_stay_under_serial_buffer_limit",
+]
+
+[[pitfalls]]
+id = 21
+workspace_ids = [22]
+severity = "P0"
+subsystem = "wifi_dp"
+summary = "WCN7861 paged link-descriptor cookies (>= 0x400) must decode via decodeLinkCookie() to prevent +64MiB OOB panic"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_wifi_link_cookie_patch",
+  "test_verify_release.py::test_wifi_link_cookie_guard_blocks_raw_cookie_pointer_math",
+  "tablet_selfcheck.py::chunk:RESET",
+]
+
+[[pitfalls]]
+id = 22
+workspace_ids = [23]
+severity = "P0"
+subsystem = "video_dpu"
+summary = "video_driver() must honor ERHAI_BOARD with Lenovo vpu35 pin; isolate single hardware subsystem per flash"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_sm8750_video_firmware_load_without_lenovo_vpu35_pin",
+  "tablet_selfcheck.py::chunk:VPU",
+]
+
+[[pitfalls]]
+id = 23
+workspace_ids = [24]
+severity = "P1"
+subsystem = "display_touch_perf"
+summary = "Skip steady-state WC fScanout readback + copy=2 (84 FPS) and guard ErhaiTouch reloadOnWake (1ms wake)"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_batch3a_and_3b_patch_invariants_present",
+]
+
+[[pitfalls]]
+id = 24
+workspace_ids = [25]
+severity = "P0"
+subsystem = "usb_host_power"
+summary = "Dual-port UCSI DrainOther + WLS 0x34 RX whitelist + kStepRepeater guard + ELDEN_POWER_READONLY"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_wls_rx_whitelist_patch",
+  "test_verify_release.py::test_batch3a_and_3b_patch_invariants_present",
+  "test_verify_release.py::test_virtual_kbd_hid_and_wls_rx_whitelist_in_patch",
+  "test_verify_release.py::test_blocks_dpu_flip_combined_with_rotate90_and_wcd9390_port_events",
+  "tablet_selfcheck.py::chunk:BATT",
+]
+
+[[pitfalls]]
+id = 25
+workspace_ids = [26, 27]
+severity = "P0"
+subsystem = "boot_speed_hygiene"
+summary = "Default quiet graphics boot (no -v, 22.3x faster with iSCPreboot), pure-text patch, and docs-as-code parity"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_quiet_graphics_boot_args_pass_gate_and_pack_script_defaults_quiet",
+  "test_verify_release.py::test_patch_contains_no_binary_diff_placeholders",
+  "test_verify_release.py::test_docs_and_pitfall_registry_gate_passes",
+  "tablet_selfcheck.py::chunk:ISC",
+  "tablet_selfcheck.py::chunk:SIP",
+]

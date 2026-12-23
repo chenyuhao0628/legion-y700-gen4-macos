@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenKeyboard.app v3.1 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
+// EldenKeyboard.app v3.4 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
 // Design rules:
 //   - STRICT ZERO EMOJI: every icon is a monochrome vector macOS SF Symbol tinted dynamically.
-//   - Isolated CGEventSource(stateID: .privateState): zero stuck modifiers, clean SCIM Pinyin.
+//   - Primary transport: Kernel Virtual Hardware HID (EldenVirtualKbdHID / EldenKbdCtrlHID, zero TCC, Secure Input ready).
+//   - Fallback transport: Isolated CGEventSource(stateID: .privateState): zero stuck modifiers, clean SCIM Pinyin.
 //   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
 //   - Full 6-row macOS layout with native Brightness / Mission Control / Spotlight / Media / Volume row.
+
+private let kEldenKeyboardVersion = "3.4"
 
 import AppKit
 import ApplicationServices
@@ -14,6 +17,8 @@ import AVFoundation
 import Carbon
 import CoreGraphics
 import Foundation
+import IOKit
+import IOKit.hid
 
 // MARK: - Key Specification
 
@@ -202,13 +207,201 @@ private final class InputSourceHelper {
     }
 }
 
-// MARK: - Zero-Stuck-Modifier Key & Media Injector (Isolated .privateState)
+// MARK: - Zero-TCC Kernel Virtual HID Bridge (EldenKbdCtrlHID 0x1af4:0x4b43)
+
+private final class KernelHidBridge: @unchecked Sendable {
+    static let shared = KernelHidBridge()
+
+    private let lock = NSLock()
+    private var mgr: IOHIDManager?
+    private var dev: IOHIDDevice?
+
+    private static let vendorId: Int = 0x1af4
+    private static let ctrlProductId: Int = 0x4b43
+    private static let reportId: UInt8 = 0x07
+    private static let reportLen: Int = 12
+    private static let version: UInt8 = 1
+    private static let checksumSeed: UInt8 = 0x5A
+
+    private static let opSetKeyState: UInt8 = 1
+    private static let opConsumerTap: UInt8 = 2
+    private static let opClearAll: UInt8 = 3
+    private static let opKeyTap: UInt8 = 4
+
+    var isConnected: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if dev != nil { return true }
+        return connectLocked()
+    }
+
+    private func closeLocked() {
+        if let d = dev {
+            IOHIDDeviceClose(d, IOOptionBits(kIOHIDOptionsTypeNone))
+            dev = nil
+        }
+        if let m = mgr {
+            IOHIDManagerClose(m, IOOptionBits(kIOHIDOptionsTypeNone))
+            mgr = nil
+        }
+    }
+
+    private func connectLocked() -> Bool {
+        closeLocked()
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        let matching: [String: Any] = [
+            kIOHIDVendorIDKey as String: Self.vendorId,
+            kIOHIDProductIDKey as String: Self.ctrlProductId,
+            kIOHIDPrimaryUsagePageKey as String: 0xff00,
+            kIOHIDPrimaryUsageKey as String: 0x01,
+        ]
+        IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
+        let rc = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        guard rc == kIOReturnSuccess else {
+            return false
+        }
+        guard let devs = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>,
+              let found = devs.first else {
+            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+            return false
+        }
+        let orc = IOHIDDeviceOpen(found, IOOptionBits(kIOHIDOptionsTypeNone))
+        if orc != kIOReturnSuccess && orc != kIOReturnExclusiveAccess {
+            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+            return false
+        }
+        mgr = manager
+        dev = found
+        return true
+    }
+
+    private func sendPacketLocked(_ packet: [UInt8]) -> Bool {
+        if dev == nil && !connectLocked() { return false }
+        guard let d = dev else { return false }
+        var buf = packet
+        var rc = IOHIDDeviceSetReport(d, kIOHIDReportTypeFeature, CFIndex(Self.reportId), &buf, buf.count)
+        if rc != kIOReturnSuccess {
+            rc = buf.withUnsafeMutableBufferPointer { ptr in
+                IOHIDDeviceSetReport(d, kIOHIDReportTypeFeature, CFIndex(Self.reportId), ptr.baseAddress! + 1, ptr.count - 1)
+            }
+        }
+        if rc == kIOReturnSuccess { return true }
+        // One reconnect retry if driver reloaded
+        if connectLocked(), let d2 = dev {
+            rc = IOHIDDeviceSetReport(d2, kIOHIDReportTypeFeature, CFIndex(Self.reportId), &buf, buf.count)
+            if rc != kIOReturnSuccess {
+                rc = buf.withUnsafeMutableBufferPointer { ptr in
+                    IOHIDDeviceSetReport(d2, kIOHIDReportTypeFeature, CFIndex(Self.reportId), ptr.baseAddress! + 1, ptr.count - 1)
+                }
+            }
+            return rc == kIOReturnSuccess
+        }
+        return false
+    }
+
+    private static func finalize(_ pkt: inout [UInt8]) {
+        var cs: UInt8 = checksumSeed
+        for i in 0..<(reportLen - 1) { cs ^= pkt[i] }
+        pkt[reportLen - 1] = cs
+    }
+
+    func sendKeyTap(mods: UInt8, usage: UInt8) -> Bool {
+        guard usage >= 0x04 && usage <= 0xDF else { return false }
+        var pkt = [UInt8](repeating: 0, count: Self.reportLen)
+        pkt[0] = Self.reportId
+        pkt[1] = (Self.version << 4) | Self.opKeyTap
+        pkt[2] = mods
+        pkt[3] = usage
+        Self.finalize(&pkt)
+        lock.lock()
+        defer { lock.unlock() }
+        return sendPacketLocked(pkt)
+    }
+
+    func sendConsumerTap(usage: UInt16) -> Bool {
+        guard usage > 0 && usage <= 0x03FF else { return false }
+        var pkt = [UInt8](repeating: 0, count: Self.reportLen)
+        pkt[0] = Self.reportId
+        pkt[1] = (Self.version << 4) | Self.opConsumerTap
+        pkt[9] = UInt8(usage & 0xff)
+        pkt[10] = UInt8((usage >> 8) & 0xff)
+        Self.finalize(&pkt)
+        lock.lock()
+        defer { lock.unlock() }
+        return sendPacketLocked(pkt)
+    }
+
+    func sendClearAll() -> Bool {
+        var pkt = [UInt8](repeating: 0, count: Self.reportLen)
+        pkt[0] = Self.reportId
+        pkt[1] = (Self.version << 4) | Self.opClearAll
+        Self.finalize(&pkt)
+        lock.lock()
+        defer { lock.unlock() }
+        return sendPacketLocked(pkt)
+    }
+
+    static func hidModifiers(from flags: CGEventFlags) -> UInt8 {
+        var m: UInt8 = 0
+        if flags.contains(.maskControl)   { m |= 0x01 }
+        if flags.contains(.maskShift)     { m |= 0x02 }
+        if flags.contains(.maskAlternate) { m |= 0x04 }
+        if flags.contains(.maskCommand)   { m |= 0x08 }
+        return m
+    }
+
+    static func hidUsage(from vk: CGKeyCode) -> UInt8? {
+        vkToHidTable[Int(vk)]
+    }
+
+    static func consumerUsage(from key: MediaKeyType) -> UInt16 {
+        switch key {
+        case .soundUp:        return 0x00E9
+        case .soundDown:      return 0x00EA
+        case .mute:           return 0x00E2
+        case .brightnessUp:   return 0x006F
+        case .brightnessDown: return 0x0070
+        case .play:           return 0x00CD
+        case .next:           return 0x00B5
+        case .previous:       return 0x00B6
+        }
+    }
+
+    private static let vkToHidTable: [Int: UInt8] = [
+        kVK_ANSI_A: 0x04, kVK_ANSI_B: 0x05, kVK_ANSI_C: 0x06, kVK_ANSI_D: 0x07,
+        kVK_ANSI_E: 0x08, kVK_ANSI_F: 0x09, kVK_ANSI_G: 0x0A, kVK_ANSI_H: 0x0B,
+        kVK_ANSI_I: 0x0C, kVK_ANSI_J: 0x0D, kVK_ANSI_K: 0x0E, kVK_ANSI_L: 0x0F,
+        kVK_ANSI_M: 0x10, kVK_ANSI_N: 0x11, kVK_ANSI_O: 0x12, kVK_ANSI_P: 0x13,
+        kVK_ANSI_Q: 0x14, kVK_ANSI_R: 0x15, kVK_ANSI_S: 0x16, kVK_ANSI_T: 0x17,
+        kVK_ANSI_U: 0x18, kVK_ANSI_V: 0x19, kVK_ANSI_W: 0x1A, kVK_ANSI_X: 0x1B,
+        kVK_ANSI_Y: 0x1C, kVK_ANSI_Z: 0x1D,
+        kVK_ANSI_1: 0x1E, kVK_ANSI_2: 0x1F, kVK_ANSI_3: 0x20, kVK_ANSI_4: 0x21,
+        kVK_ANSI_5: 0x22, kVK_ANSI_6: 0x23, kVK_ANSI_7: 0x24, kVK_ANSI_8: 0x25,
+        kVK_ANSI_9: 0x26, kVK_ANSI_0: 0x27,
+        kVK_Return: 0x28, kVK_Escape: 0x29, kVK_Delete: 0x2A, kVK_Tab: 0x2B, kVK_Space: 0x2C,
+        kVK_ANSI_Minus: 0x2D, kVK_ANSI_Equal: 0x2E,
+        kVK_ANSI_LeftBracket: 0x2F, kVK_ANSI_RightBracket: 0x30, kVK_ANSI_Backslash: 0x31,
+        kVK_ANSI_Semicolon: 0x33, kVK_ANSI_Quote: 0x34, kVK_ANSI_Grave: 0x35,
+        kVK_ANSI_Comma: 0x36, kVK_ANSI_Period: 0x37, kVK_ANSI_Slash: 0x38,
+        kVK_CapsLock: 0x39,
+        kVK_F1: 0x3A, kVK_F2: 0x3B, kVK_F3: 0x3C, kVK_F4: 0x3D,
+        kVK_F5: 0x3E, kVK_F6: 0x3F, kVK_F7: 0x40, kVK_F8: 0x41,
+        kVK_F9: 0x42, kVK_F10: 0x43, kVK_F11: 0x44, kVK_F12: 0x45,
+        kVK_ForwardDelete: 0x4C,
+        kVK_RightArrow: 0x4F, kVK_LeftArrow: 0x50, kVK_DownArrow: 0x51, kVK_UpArrow: 0x52,
+    ]
+}
+
+// MARK: - Key & Media Injector (Kernel Virtual HID first, CGEvent .privateState fallback)
 
 private final class KeyInjector {
     private let queue = DispatchQueue(label: "org.elden.keyboard.post", qos: .userInteractive)
 
     func releaseAllStuckModifiers() {
         queue.async {
+            if KernelHidBridge.shared.sendClearAll() {
+                return
+            }
             let src = CGEventSource(stateID: .privateState)
             let vks: [CGKeyCode] = [
                 CGKeyCode(kVK_Command), CGKeyCode(kVK_RightCommand),
@@ -227,6 +420,12 @@ private final class KeyInjector {
 
     func tapKey(_ vk: CGKeyCode, flags: CGEventFlags = []) {
         queue.async {
+            if let usage = KernelHidBridge.hidUsage(from: vk) {
+                let mods = KernelHidBridge.hidModifiers(from: flags)
+                if KernelHidBridge.shared.sendKeyTap(mods: mods, usage: usage) {
+                    return
+                }
+            }
             let src = CGEventSource(stateID: .privateState)
             src?.keyboardType = 40
             if let down = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: true) {
@@ -243,6 +442,10 @@ private final class KeyInjector {
 
     func tapMediaKey(_ key: MediaKeyType) {
         queue.async {
+            let cu = KernelHidBridge.consumerUsage(from: key)
+            if KernelHidBridge.shared.sendConsumerTap(usage: cu) {
+                return
+            }
             let postAux: (Int32) -> Void = { state in
                 let data1 = Int((key.rawValue << 16) | (state << 8))
                 if let ev = NSEvent.otherEvent(
@@ -463,7 +666,8 @@ private final class KeyCalloutPopup {
         p.backgroundColor = .clear
         p.hasShadow = true
         p.ignoresMouseEvents = true
-        p.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+        p.canBecomeVisibleWithoutLogin = true
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)) + 2)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         p.contentView = bubble
         self.panel = p
@@ -1192,7 +1396,20 @@ private final class HeaderBarView: NSView {
     }
 
     func refreshTrustState() {
-        trustBtn.isHidden = AXIsProcessTrusted()
+        if KernelHidBridge.shared.isConnected {
+            trustBtn.isHidden = false
+            trustBtn.title = "内核 HID"
+            trustBtn.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Kernel HID")
+            trustBtn.contentTintColor = .systemGreen
+            trustBtn.isEnabled = false
+            trustBtn.toolTip = "硬件级内核虚拟键盘已就绪（免辅助功能授权 · 支持密码框）"
+        } else {
+            trustBtn.isEnabled = true
+            trustBtn.title = "授权辅助功能"
+            trustBtn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Accessibility")
+            trustBtn.contentTintColor = nil
+            trustBtn.isHidden = AXIsProcessTrusted()
+        }
     }
 
     func setSizeTitle(_ label: String) {
@@ -1260,16 +1477,62 @@ private enum PanelSizePreset: Int, CaseIterable {
     }
 }
 
+// MARK: - Lock-Screen Floating Trigger Pill (Visible only on Lock Screen / LoginWindow)
+
+@MainActor
+private final class LockTriggerPillView: NSView {
+    var onTap: (() -> Void)?
+    private var hovered = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+    }
+    required init?(coder: NSCoder) { fatalError("unused") }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent)  { hovered = false; needsDisplay = true }
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onTap?() }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 1, dy: 1)
+        let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+        NSColor(white: hovered ? 0.24 : 0.14, alpha: 0.88).setFill()
+        path.fill()
+        NSColor.white.withAlphaComponent(0.28).setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+
+        let symRect = CGRect(x: 12, y: (bounds.height - 18) / 2, width: 22, height: 18)
+        renderSymbol("keyboard", in: symRect, pointSize: 14, weight: .medium, color: .white)
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+            .foregroundColor: NSColor.white,
+        ]
+        let txt = "键盘" as NSString
+        let sz = txt.size(withAttributes: attrs)
+        txt.draw(at: NSPoint(x: 38, y: (bounds.height - sz.height) / 2), withAttributes: attrs)
+    }
+}
+
 @main
 @MainActor
 final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingKeyboardPanel!
     private var headerBar: HeaderBarView!
     private var canvas: FullKeyboardCanvasView!
+    private var lockPillPanel: FloatingKeyboardPanel?
     private var statusItem: NSStatusItem?
     private let shortcutInjector = KeyInjector()
     private var sizePreset: PanelSizePreset = .standard
     private var trustPollTimer: Timer?
+    private var screenLocked: Bool = false
+    private var openedForLock: Bool = false
 
     static func main() {
         let app = NSApplication.shared
@@ -1279,10 +1542,94 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         app.run()
     }
 
+    private static func isLoginWindowOrLockedSession() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
+        let onConsole = (dict["kCGSessionOnConsoleKey"] as? Bool) ?? true
+        let loginDone = (dict["kCGSessionLoginDoneKey"] as? Bool) ?? true
+        let screenLocked = (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+        return (!loginDone) || screenLocked || (!onConsole)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildPanel()
+        buildLockPill()
         buildStatusItem()
-        NSLog("[EldenKeyboard] v3.1 Pure macOS SF Symbols Liquid Glass ready (AXTrusted=%d)", AXIsProcessTrusted() ? 1 : 0)
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(
+            self, selector: #selector(menuToggle),
+            name: NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil
+        )
+        dnc.addObserver(
+            self, selector: #selector(onScreenLocked),
+            name: NSNotification.Name("com.apple.screenIsLocked"), object: nil
+        )
+        dnc.addObserver(
+            self, selector: #selector(onScreenUnlocked),
+            name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil
+        )
+        if Self.isLoginWindowOrLockedSession() {
+            screenLocked = true
+            showLockPill()
+        }
+        NSLog("[EldenKeyboard] v%@ Kernel Virtual HID + LockScreen (level=1500, KernelHID=%d, locked=%d)",
+              kEldenKeyboardVersion,
+              KernelHidBridge.shared.isConnected ? 1 : 0, screenLocked ? 1 : 0)
+    }
+
+    private func buildLockPill() {
+        let screen = NSScreen.main ?? NSScreen.screens.first!
+        let w: CGFloat = 82
+        let h: CGFloat = 36
+        let origin = NSPoint(x: screen.frame.maxX - w - 24, y: screen.frame.minY + 24)
+        let p = FloatingKeyboardPanel(
+            contentRect: NSRect(origin: origin, size: NSSize(width: w, height: h)),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.canBecomeVisibleWithoutLogin = true
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)) + 1)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let view = LockTriggerPillView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        view.onTap = { [weak self] in
+            guard let self else { return }
+            self.openedForLock = true
+            self.togglePanel()
+        }
+        p.contentView = view
+        lockPillPanel = p
+    }
+
+    private func showLockPill() {
+        guard let p = lockPillPanel else { return }
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            p.setFrameOrigin(NSPoint(x: screen.frame.maxX - p.frame.width - 24, y: screen.frame.minY + 24))
+        }
+        p.orderFrontRegardless()
+    }
+
+    @objc private func onScreenLocked() {
+        screenLocked = true
+        showLockPill()
+        // Automatically bring up keyboard on lock screen so user can type password immediately
+        if !panel.isVisible {
+            openedForLock = true
+            showPanel()
+        }
+    }
+
+    @objc private func onScreenUnlocked() {
+        screenLocked = false
+        lockPillPanel?.orderOut(nil)
+        if openedForLock {
+            openedForLock = false
+            hidePanel()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1307,7 +1654,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         p.hasShadow = true
         p.isFloatingPanel = true
         p.hidesOnDeactivate = false
-        p.level = .floating
+        p.canBecomeVisibleWithoutLogin = true
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         let container: NSView
@@ -1382,12 +1730,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         headerBar.refreshTrustState()
         panel.orderFrontRegardless()
         updateIcon()
-        if !AXIsProcessTrusted() && trustPollTimer == nil {
+        if !KernelHidBridge.shared.isConnected && !AXIsProcessTrusted() && trustPollTimer == nil {
             trustPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
                     guard let self else { t.invalidate(); return }
                     self.headerBar.refreshTrustState()
-                    if AXIsProcessTrusted() {
+                    if KernelHidBridge.shared.isConnected || AXIsProcessTrusted() {
                         t.invalidate()
                         self.trustPollTimer = nil
                     }

@@ -39,7 +39,7 @@
 
 ## 硬件支持矩阵
 
-> 当前已验证稳定基准：`KNOWN_GOOD` `130ef481`（profile `gpu_touch_wifi_usb_s4b3b_safe`，内核冷开机 `15.96 s` / 全关 SIP `0x86f` / 离线 20/20 + 实机 16/16 PASS + CI 36/36 回归测试全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
+> 当前已验证稳定基准：`KNOWN_GOOD` `130ef481`（profile `gpu_touch_wifi_usb_s4b3b_safe`，内核冷开机 `15.96 s` / 全关 SIP `0x86f` / 离线+实机全绿 / CI 39/39 回归与文档代码化门禁全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
 
 | 子系统 | 状态 | 实测详情与备注 |
 | --- | :---: | --- |
@@ -48,7 +48,7 @@
 | **UFS & APFS 根系统盘 (`sda17..sda19`)** | ✅ 已跑通 | 无损从 `userdata` 末尾切出 `macos_esp` / `macos_nvram` / `macos`，保护分区 `sda1..sda15` 零触碰 |
 | **Adreno 830 Metal GPU (`Sm8750Gpu`)** | ✅ 已跑通 | 提取并替换为联想真机签名 `gen80000_zap.mbn`（`Elden Attestation CA1`）；Retina 完整桌面加速 |
 | **原生多点触控 (`ErhaiTouch` / NT36536)** | ✅ 已跑通 | SPI4 (`GPIO 48..51`) + `IRQ=GPIO 162` + `RST=GPIO 98`；联想 `novatek_ts_csot_3k_fw.bin`；移植 `v0.14.1` 事件驱动 `TouchDisplaySync` + `reloadOnWake` 校验，亮屏触控恢复从 2.8 秒提速至 **~1–2 ms** |
-| **原生 `0°` 横屏 & 12.5× 显示加速** | ✅ 已跑通 | 成对启用 `native-gop-display-rotate=90` + `erhai-touch-fixed-rotate=90` + 全量预分配 64-bit 分块转置 + 跳过稳态 36 万次 WC 显存回读 + `native-gop-display-copy=2` 缓存读：**整帧拷贝从 52.2 ms 骤降至 3.85–4.31 ms，实测峰值 84 FPS（0 dropped）**；配套 `EldenKeyboard` v3.2（纯 monochrome SF Symbols、MacBook `F1`–`F12` + `fn`、多点组合键、`CGEventSource(.privateState)` 零卡键支持简体拼音）与 `gop-shot` 截屏 |
+| **原生 `0°` 横屏 & 12.5× 显示加速** | ✅ 已跑通 | 成对启用 `native-gop-display-rotate=90` + `erhai-touch-fixed-rotate=90` + 全量预分配 64-bit 分块转置 + 跳过稳态 36 万次 WC 显存回读 + `native-gop-display-copy=2` 缓存读：**整帧拷贝从 52.2 ms 骤降至 3.85–4.31 ms，实测峰值 84 FPS（0 dropped）**；配套内核虚拟硬件 HID (`EldenVirtualKbdHID`) + `EldenKeyboard` v3.4（零 TCC、支持系统密码框、纯 monochrome SF Symbols、MacBook `F1`–`F12` + `fn`、多点组合键、`CGEventSource(.privateState)` 回退零卡键支持简体拼音）与 `gop-shot` 截屏 |
 | **硬件视频编解码 (`Sm8750Video` / Iris VPU 3.5)** | ✅ 已跑通 | 联想 `vpu35_4v.mbn`（`a4ffc2ce...`）部署于 `/Library/Firmware/Sm8750Video-elden/`，`sm8750-video=6 sm8750-video-vt=1` 按需上电；实测 `avconvert` **1,436 帧硬解 + 1,434 帧硬编**零丢帧、`fault-bits=0`、空闲自动降频 `OPP 6→0` |
 | **USB-C Host 扩展坞 & 双口快充共生 (`Sm8750XhciHost` / `Sm8750Dwc3`)** | ✅ 已跑通 | `sm8750-usb-cold-steps=0x15` + `sm8750-usb-smmu=2` 共享 36-bit SMMU（`fault_bits=0`）+ `v0.14.1` role-swap 恢复 + 双口 UCSI `DrainOther` 防干扰：长边口 **+0.6s** 热切入苹果原生 xHCI（主动 OTG VBUS `5.9 V`），实测识别扩展坞 + 无线鼠标 + 读卡器 + **外置硬盘**；同时短边口 **`+3.06 A` 快充零干扰**；拔掉扩展坞插回 Mac 自动零重启恢复 `ERHAIDBG1`/`ERHAIDBG3` + CDC-NCM（实测 `3 to host, 3 to device, 0 failed`） |
 | **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ 已跑通 | 联想 `modem_a` 6 件套固件 + **11 处 `TB322FC` 协议补丁** + **`WifiDp.h` `decodeLinkCookie()` 4 处 paged cookie 越界根治**；实机 5GHz WPA3-SAE + `awdl0` 长稳 0% 丢包、0 崩溃 |
@@ -88,27 +88,32 @@
 ```text
 legion-y700-gen4-macos/
 ├── boards/elden/                 # TB322FC (elden) 板级配置、DTS 与 GOP 几何定义
-├── config/elden_config.toml      # 单一事实配置源（分区/AVB/固件校验值/Profile/黑名单）
+├── config/
+│   ├── elden_config.toml         # 单一事实配置源（分区/AVB/固件校验值/Profile/黑名单）
+│   └── pitfall_registry.toml     # 可执行踩坑-门禁注册表（Docs-as-Code，由 CI 强制核验）
 ├── patches/
-│   └── onepluspad-2pro-macos-v0.14.0-elden.patch  # 基于上游 v0.14.0 的纯文本完整补丁（GPU/触控/Wi-Fi/蓝牙/背光/VPU/USB Host/卫兵，零二进制占位）
+│   └── onepluspad-2pro-macos-v0.14.0-elden.patch  # 基于上游 v0.14.0 的纯文本完整补丁（GPU/触控/虚拟HID/Wi-Fi/蓝牙/背光/VPU/USB Host/WLS/卫兵，零二进制占位）
 ├── scripts/
 │   ├── verify_release.py         # 刷前硬门禁与二进制 diff 工具
+│   ├── check_docs_and_pitfalls.py # 可执行文档一致性与踩坑门禁核验脚本（接入 CI）
 │   ├── tablet_selfcheck.py       # 离线 + 实机 USB 自检与快捷运维脚本
 │   ├── check_firmware_pins.py    # 本地提取固件 SHA-256 一键校验器（支持 --require-video）
 │   ├── elden-sign-boot.py        # 绿锁 Route 1 AVB boot_a 签名与防呆校验器
+│   ├── elden_powerkey_sleep.c    # 电源键短按息屏轻量守护进程（监听 Policy 序号调 pmset）
 │   ├── stage_esp.sh              # 拉取、归档、过门禁并写入 esp.fat
 │   ├── flash_esp.sh              # 仅刷 6 秒 macos_esp + macos_nvram 的门禁刷机脚本
-│   ├── restore_android_boot.sh   # 原厂 boot_a 无损恢复与读回校验脚本
+│   ├── restore_android_boot.sh   # 原厂 boot_a + LUN0 GPT (LBA 0..5) 无损恢复与读回校验脚本
 │   ├── watch_qdl.py              # 大镜像 9008 写入实时进度监控
 │   └── builder/                  # Linux 构建机防呆脚本（增量编译、打包、卫兵补丁）
 ├── tools/
-│   └── EldenKeyboard/            # 独立 MacBook 6 行液态玻璃软键盘（Swift / AppKit）
+│   ├── EldenKeyboard/            # 独立 MacBook 6 行液态玻璃软键盘 v3.4（直连内核虚拟 HID）
+│   └── EldenStatus/              # 菜单栏状态面板（Legion Y700 Gen 4 定制版）
 ├── templates/qdl/                # 通过门禁白名单校验的 qdl XML 模板
 ├── docs/
 │   ├── ARCHITECTURE.md           # 分区表、绿锁引导链、TB322FC 硬件差异、充电与离线双系统架构分析
-│   ├── EXPERIMENTS.md            # 实机从首亮到 Stage 4 Batch 3B 的 35 轮试验台账
-│   └── PITFALLS.md               # 24 项真机踩坑复盘（核心项已固化为自动化回归测试）
-├── tests/                        # 35 项门禁与源码补丁回归单测（CI 持续验证）
+│   ├── EXPERIMENTS.md            # 实机从首亮到 15.96s 极速冷启的 38 轮试验台账
+│   └── PITFALLS.md               # 25 项真机踩坑复盘（全部注册于 pitfall_registry.toml 并接入 CI 门禁）
+├── tests/                        # 39 项门禁与源码补丁回归单测（CI 持续验证）
 ├── LICENSE                       # BSD-2-Clause-Patent
 ├── NOTICE                        # 上游致谢与零专有二进制声明
 └── SECURITY.md                   # 硬件安全红线与救砖恢复指引

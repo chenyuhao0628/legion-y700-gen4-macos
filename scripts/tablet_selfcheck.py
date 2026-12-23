@@ -126,6 +126,21 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
                 rep.fail("WCN7861 WifiDp link-cookie decode", "; ".join(wf_errs))
             else:
                 rep.ok("WCN7861 WifiDp link-cookie decode", "decodeLinkCookie() guards all dp.linkVa derefs")
+        vk_errs = _vr.check_virtual_kbd_hid_patch(ptxt)
+        if vk_errs:
+            rep.fail("Kernel Virtual HID keyboard guards", "; ".join(vk_errs))
+        else:
+            rep.ok("Kernel Virtual HID keyboard guards", "EldenVirtualKbdHID (0x4b42) + EldenKbdCtrlHID (0x4b43) present")
+        wls_errs = _vr.check_wls_rx_whitelist_patch(ptxt)
+        if wls_errs:
+            rep.fail("Short-edge WLS 0x34 & Lenovo battery identity", "; ".join(wls_errs))
+        else:
+            rep.ok("Short-edge WLS 0x34 & Lenovo battery identity", "PBM_OP_WLS_GET RX whitelist + lenovo-battmgr present")
+        pol_errs = _vr.check_policy_sleep_transition_guard(ptxt)
+        if pol_errs:
+            rep.fail("Power-key wake & sleep-transition guard", "; ".join(pol_errs))
+        else:
+            rep.ok("Power-key wake & sleep-transition guard", "Screen::off wake + kSleepTransitionMs cancel guard present")
     else:
         rep.fail("source patch snapshot", f"missing or empty: {PATCH_PATH}")
 
@@ -162,11 +177,11 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
         else:
             proc = subprocess.run(
                 [sys.executable, str(VERIFY_SCRIPT), "--config", str(cfg_path),
-                 "--boot-bin", str(kg.resolve()), "--profile", "gpu_touch_wifi_usb_safe", "--xml", str(xml)],
+                 "--boot-bin", str(kg.resolve()), "--profile", "gpu_touch_wifi_usb_s4b3b_safe", "--xml", str(xml)],
                 capture_output=True, text=True,
             )
             if proc.returncode == 0:
-                rep.ok("KNOWN_GOOD hard gate", f"{kg.resolve().parent.name} PASS")
+                rep.ok("KNOWN_GOOD hard gate", f"{kg.resolve().parent.name} PASS (s4b3b_safe)")
             else:
                 rep.fail("KNOWN_GOOD hard gate", (proc.stdout + proc.stderr).strip().splitlines()[-1])
 
@@ -245,7 +260,11 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("ROT", "launchctl asuser $(id -u erhai) /opt/erhai/libexec/sm8750-rotated --probe 2>&1 | grep -E 'display 0x1:|ErhaiTouch:'"),
         ("TOUCH_BB", "ioreg -rc NativeGopDisplay -d 1 | grep IOMFBUUID | head -n 1; ioreg -rc ErhaiTouchHID -d 1 | grep -E 'DisplayIntegrated|DisplayUUID|NativeErrors'"),
         ("LOCK", "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>&1 || true"),
-        ("BATT", "ioreg -rc ErhaiPower -d 1 | grep -E 'Ready|BatteryErrors' | head -n 4"),
+        ("BATT", "ioreg -rc ErhaiPower -d 1 | grep -E 'Ready|BatteryErrors|BatteryTimeouts' | head -n 6"),
+        ("VKBD", "ioreg -rc EldenVirtualKbdHID -d 1 | grep -E 'HIDRMDeviceState|EldenKbdInjectCount' | head -n 4"),
+        ("VPU", "sysctl -n kern.sm8750_video_vt 2>/dev/null || true"),
+        ("ISC", "mount | grep -m1 iSCPreboot || true"),
+        ("SIP", "csrutil status 2>&1 | head -n 2"),
         ("THERM", "dmesg | grep 'Sm8750Thermal: thermal state' | tail -n 1; dmesg | grep 'Sm8750Thermal: XO ' | tail -n 1"),
         ("BT", "ioreg -rc Sm8750Bluetooth -d 1 | grep -E 'bt-state|ibs|resyncs' | head -n 6"),
         ("BL", "ioreg -rc ErhaiBacklight -d 1 | grep -E 'backlight-chip|aw99706-code|aw99706-error' | head -n 6"),
@@ -309,9 +328,32 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
 
     batt = section("BATT")
     if '"BatteryErrors" = 0' in batt:
-        rep.ok("Battery telemetry (P3)", "ErhaiPower ready, BatteryErrors=0")
+        m_to = re.search(r'"BatteryTimeouts"\s*=\s*(\d+)', batt)
+        if m_to and int(m_to.group(1)) > 0:
+            rep.fail("Battery telemetry (ErhaiPower)", f"BatteryErrors=0 but BatteryTimeouts={m_to.group(1)} (check WLS 0x34 RX whitelist!)")
+        else:
+            to_str = f", BatteryTimeouts={m_to.group(1)}" if m_to else ""
+            rep.ok("Battery telemetry (ErhaiPower)", f"ErhaiPower ready, BatteryErrors=0{to_str}")
     elif batt:
-        rep.warn("Battery telemetry (P3)", batt.replace("\n", " | ")[:120])
+        rep.warn("Battery telemetry (ErhaiPower)", batt.replace("\n", " | ")[:120])
+
+    vkbd = section("VKBD")
+    if "Allowed" in vkbd or "EldenKbdInjectCount" in vkbd:
+        rep.ok("Kernel Virtual HID (EldenVirtualKbdHID)", vkbd.replace("\n", " | ")[:120])
+    elif vkbd:
+        rep.warn("Kernel Virtual HID (EldenVirtualKbdHID)", vkbd.replace("\n", " | ")[:120])
+
+    vpu = section("VPU").strip()
+    if vpu and vpu.isdigit() and int(vpu) >= 1:
+        rep.ok("Iris VPU 3.5 (Sm8750VideoVT)", f"kern.sm8750_video_vt = {vpu}")
+
+    isc = section("ISC").strip()
+    if "iSCPreboot" in isc:
+        rep.ok("Fast-boot iSCPreboot volume", isc[:120])
+
+    sip = section("SIP").strip()
+    if sip:
+        rep.ok("SIP status (csrutil)", sip.replace("\n", " | ")[:120])
 
     therm = section("THERM")
     m_cpu = re.search(r"CPU\s+(\d+)/(\d+)\s+deci-C", therm)

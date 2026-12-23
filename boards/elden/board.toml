@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# DRAFT board contract for Lenovo Legion Y700 Gen 4 (TB322FC / elden / SM8750P 16+512).
-# Every numeric value below comes from verified TB322FC DTB06/DTBO51, rawprogram0/4.xml,
-# live ADB hardware probe, UNIXNU_elden, or elden-linux. Items marked TODO(stage2/3)
-# must NOT be enabled during Stage 1 diagnostic boot.
+# Verified board contract for Lenovo Legion Y700 Gen 4 (TB322FC / elden / SM8750P 16+512).
+# Numeric values come from TB322FC DTB06/DTBO51, rawprogram0/4.xml, live hardware probes,
+# UNIXNU_elden, and elden-linux. Items marked TODO(batch4/5) remain gated off until verified.
 
 [payload.adt]
 chip_id = "6050"
@@ -54,17 +53,17 @@ fdr-product-type = "Mac17,11"
 sub-product-type = "Mac17,11"
 
 # Verified from live ADB dumpsys display + dtbo_51.dts (nt36523/nt36536 3k 165Hz CPHY dual-DSI).
-# Stage 1 uses ABL GOP framebuffer only; Stage 2 fills exact on_commands/DSC/power GPIOs.
+# Current builds use ABL GOP framebuffer scanout; Batch 4B fills exact on_commands/DSC/power GPIOs.
 [display.panel]
 model = "CSOT PP8807HB1-1 (elden 8.8-inch)"
 size_mm = [118, 189]
 active = [1904, 3040]
-# TODO(stage2): import verified on_commands, DSC 1.2 block, and power GPIOs from elden-linux DTS.
+# TODO(batch4b): import verified on_commands, DSC 1.2 block, and power GPIOs from elden-linux DTS for panel power-down.
 
 [[display.panel.modes]]
 hz = 120
 horizontal_per_link = [138, 16, 16]
-vertical = [26, 2, 230]  # TODO(stage2): verify exact vertical porch from dtbo_51 timing node
+vertical = [26, 2, 230]  # TODO(batch4b): verify exact vertical porch from dtbo_51 timing node
 
 [display.backlight]
 # Verified from UNIXNU_elden EldenBacklightResources.h + live I2C node 4-0076:
@@ -77,11 +76,12 @@ hwen_gpio = 88
 address = 0x76
 
 [touch]
-# Verified from dtbo_51.dts novatek@0 (novatek,NVT-ts-spi) + live spi0.0 + NVTCapacitivePen.
+# Verified from dtbo_51.dts novatek@0 (novatek,NVT-ts-spi) + live SPI4 (GPIO 48..51, RST=GPIO 98, IRQ=GPIO 162).
+# Verified working with stock novatek_ts_csot_3k_fw.bin (253,952 B, SHA-256 413216d0...).
 controller = "novatek,NVT-ts-spi"
 irq_gpio = 162
+rst_gpio = 98
 pen_support = true
-# TODO(stage2): extract novatek_ts_csot_3k_fw.bin (253952 B) and verify SPI pins/reset GPIO.
 
 [adsp]
 # Verified from TB322FC vendor_dtb_06.dts (note: adspslpi size is 0x3a80000, NOT erhai 0x5080000).
@@ -102,8 +102,8 @@ soccp_base = 0x9ec00000
 soccp_size = 0x180000
 
 [audio]
-# Verified from dtbo_51.dts + live I2C: dual AW882xx SmartPA at 0x34 and 0x37 (NOT erhai 6x AW88261).
-# TODO(stage3): disabled in Stage 1/2; must add attenuation & speaker protection before enabling.
+# Verified from dtbo_51.dts + live I2C: dual AW882xx/AW88461 SmartPA at 0x34 and 0x37 (NOT erhai 6x AW88261).
+# TODO(batch5): permanently banned from ErhaiAudio; requires dedicated driver with hardware limiter before enabling.
 enabled = false
 smartpa_addresses = [0x34, 0x37]
 
@@ -143,8 +143,7 @@ firmware_path = "Sm8750Video-elden/vpu35_4v.mbn"
 enabled = true
 
 [sensors]
-# Verified from TB322FC vendor_dtb_06.dts + dtbo_51.dts + elden-linux ramoops@0xc2000000.
-# TODO(stage1): cross-check full live ABL reserved-memory once RAM FDT dump is collected.
+# Verified from TB322FC vendor_dtb_06.dts + dtbo_51.dts + elden-linux ramoops@0xc2000000 & live boot FDT.
 reserved = [
     ["gunyah-hyp", 0x80000000, 0x1200000],
     ["cpucp", 0x81200000, 0x200000],

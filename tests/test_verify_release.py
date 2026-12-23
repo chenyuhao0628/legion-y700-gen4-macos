@@ -371,7 +371,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                                         f"DBG3 chunk too long ({len(cmd_node.value)} chars): {cmd_node.value}",
                                     )
         self.assertTrue(found_chunks, "Expected chunked DBG3 commands in tablet_selfcheck.py")
-        for req_key in ("THERM", "BT", "BL", "LOCK", "TOUCH_BB", "RESET"):
+        for req_key in ("THERM", "BT", "BL", "LOCK", "TOUCH_BB", "RESET", "VKBD", "VPU", "ISC", "SIP"):
             self.assertIn(req_key, seen_keys, f"tablet_selfcheck.py missing live check chunk {req_key}")
 
     def test_sqe_aqe_pins_match_stock_firmware_header(self) -> None:
@@ -697,6 +697,43 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         pack_script = (REPO_ROOT / "scripts/builder/elden-pack-boot.sh").read_text()
         self.assertIn("VERBOSE_BOOT=0", pack_script)
         self.assertIn('prof.get("verbose_boot", prof_name == "minimal_9")', pack_script)
+
+    def test_virtual_kbd_hid_and_wls_rx_whitelist_in_patch(self) -> None:
+        """Pitfalls #15/#24: enforce Kernel Virtual HID keyboard, short-edge WLS 0x34 RX whitelist & Policy sleep-cancel guard."""
+        self.assertEqual(vr.check_virtual_kbd_hid_patch(self.patch_text), [])
+        self.assertEqual(vr.check_wls_rx_whitelist_patch(self.patch_text), [])
+        self.assertEqual(vr.check_policy_sleep_transition_guard(self.patch_text), [])
+
+        # Negative assertions: dropping WLS 0x34 or VirtualKbdHid MUST fail loudly
+        self.assertTrue(vr.check_wls_rx_whitelist_patch(self.patch_text.replace("PBM_OP_WLS_GET", "PBM_OP_REMOVED")))
+        self.assertTrue(vr.check_virtual_kbd_hid_patch(self.patch_text.replace("EldenVirtualKbdHID", "RemovedHID")))
+
+    def test_batch3a_and_3b_patch_invariants_present(self) -> None:
+        """Pitfalls #23/#24: enforce 84 FPS WC readback skip, 1ms touch reloadOnWake, dual-port UCSI DrainOther & kStepRepeater guard."""
+        ng_sec = self._file_section("drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
+        self.assertIn("const bool sample = full && (!fFirstLitLogged || thumb);", ng_sec)
+        wake_sec = self._file_section("drivers/board/erhai/touch/ErhaiTouchWake.h")
+        self.assertIn("if (reloadOnWake) forceReload = true;", wake_sec)
+        drv_sec = self._file_section("tools/build-support/drivers.py")
+        self.assertIn("os.environ.get('ERHAI_BOARD', 'erhai')", drv_sec)
+        bh_sec = self._file_section("drivers/soc/usb/host/board-header.py")
+        self.assertIn("repeaterCount", bh_sec)
+        dwc_sec = self._file_section("drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp")
+        self.assertIn("cold::kStepRepeater", dwc_sec)
+        cc_sec = self._file_section("drivers/soc/power/Sm8750Power/ChargeContract.h")
+        self.assertIn("Sm8750ContractDrainOther", cc_sec)
+        ep_sec = self._file_section("drivers/soc/power/ErhaiPower.cpp")
+        self.assertIn("erhai-ucsi-observe", ep_sec)
+
+    def test_docs_and_pitfall_registry_gate_passes(self) -> None:
+        """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
+        checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"
+        cspec = importlib.util.spec_from_file_location("check_docs_and_pitfalls", checker_path)
+        assert cspec and cspec.loader
+        checker = importlib.util.module_from_spec(cspec)
+        cspec.loader.exec_module(checker)
+        errs, _ = checker.run_checks(REPO_ROOT)
+        self.assertEqual(errs, [], f"Docs & pitfall registry gate failed:\n" + "\n".join(errs))
 
 
 if __name__ == "__main__":

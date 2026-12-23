@@ -105,7 +105,7 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
 ## 17. `AW99706` Backlight: Clear-On-Read Latched Faults, Zero-Slider Blackout & Wake Error
 - **Symptom 1**: UEFI leaves clear-on-read fault bits (`open=0x3c`, `flags=0x09`) latched on `AW99706`; failing on the first read aborts probe with `err=-5`. **Fix**: Clear-on-read then re-read live status before failing.
 - **Symptom 2**: Dragging Control Center brightness to 0% wrote `code=0`, turning the awake screen completely black. **Fix**: Clamp awake minimum to `code = 35` (`2.134 nits`) while still clearing `0x0d bit 7` (true dark) on display sleep.
-- **Symptom 3**: Occasional transient `elden-aw99706-error = -5` observed immediately after wake; track via `tablet_selfcheck.py --live` (`BL` check) and add bounded I2C retry on wake.
+- **Symptom 3**: Occasional transient `elden-aw99706-error = -5` observed immediately after wake when `applyAw99706()` failed on latched clear-on-read bits. **Fix**: Perform a single clear-on-read re-read inside `applyAw99706()` while still aborting with `-5` (zero I2C writes) on persistent faults — verified **0 errors across 11+ sleep/wake cycles** (`53530c9c`), guarded by `check_aw99706_apply_clear_on_read()` and `tablet_selfcheck.py --live` (`BL`).
 
 ## 18. `WCN7861` Bluetooth Brahma v2: IBS `0xfd → 0xfc`, `capturePeri`, and 6 `_BCM_ByteStreamEventParser` VSCs
 - **Symptom 1 & 2 (Bring-up steps 402 & 404)**: Both TME-L ready wait and the tail of `brhbtfw20.tlv` 903-segment download stall if the host fails to reply `0xfc` (WAKE_ACK) to controller IBS `0xfd` (WAKE_IND).

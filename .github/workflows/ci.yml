@@ -56,3 +56,6 @@ jobs:
             exit 1
           fi
           echo "PASS: source patch is 100% pure text."
+
+      - name: Run Docs-as-Code & Pitfall-to-Guard consistency gate
+        run: python3 scripts/check_docs_and_pitfalls.py

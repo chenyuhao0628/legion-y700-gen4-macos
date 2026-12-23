@@ -44,16 +44,19 @@ EXPECTED_SHA="$(shasum -a 256 "$STOCK_BOOT" | awk '{print $1}')"
 echo "  Verified stock boot.img SHA-256: $EXPECTED_SHA"
 
 GPT_MAIN_SECTORS=0
+GPT_MAIN_SAFE=""
 GPT_BACKUP_LBA=""
 GPT_BACKUP_SECTORS=0
 if [[ -n "$GPT_MAIN" ]]; then
   echo "[1b/3] Validating original LUN0 GPT backup ($GPT_MAIN)..."
-  GPT_INFO="$(python3 - "$GPT_MAIN" "$GPT_BACKUP" <<'PY'
+  GPT_MAIN_SAFE="$WORKDIR/.verified_gpt0_lba0_5.bin"
+  GPT_INFO="$(python3 - "$GPT_MAIN" "$GPT_BACKUP" "$GPT_MAIN_SAFE" <<'PY'
 import struct, sys, zlib
 from pathlib import Path
 
 main_p = Path(sys.argv[1])
 bak_p = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+safe_out = Path(sys.argv[3])
 if not main_p.is_file():
     sys.exit(f"ERROR: GPT primary backup not found: {main_p}")
 raw = main_p.read_bytes()
@@ -71,10 +74,11 @@ if calc_crc != orig_crc:
 cur_lba, bak_lba, first_lba, last_lba = struct.unpack("<QQQQ", raw[4096 + 24:4096 + 56])
 if cur_lba != 1 or first_lba != 6:
     sys.exit(f"ERROR: unexpected LUN0 GPT geometry (cur_lba={cur_lba}, first_usable_lba={first_lba}; expected 1 and 6)")
-# Ensure we only touch GPT metadata (LBAs 0..5), never protected partition data sda1..sda15 (LBA 6+)
-main_sectors = len(raw) // 4096
-if main_sectors > 6:
-    sys.exit(f"ERROR: {main_p} spans {main_sectors} sectors (> 6); refusing to overwrite beyond LBA 5!")
+# Strictly write ONLY GPT metadata sectors LBA 0..5 (24,576 B) so protected sda1..sda15 (LBA 6+) are NEVER touched.
+raw_sectors = len(raw) // 4096
+main_sectors = 6
+safe_out.write_bytes(raw[:24576])
+sliced_note = f"sliced-from-{raw_sectors}" if raw_sectors > 6 else "exact-6"
 bak_start = ""
 bak_sectors = 0
 if bak_p:
@@ -87,18 +91,19 @@ if bak_p:
         sys.exit(f"ERROR: {bak_p} missing 'EFI PART' signature in last 4K sector")
     bak_sectors = len(braw) // 4096
     bak_start = str(bak_lba - bak_sectors + 1)
-print(f"{main_sectors} {bak_start or '-'} {bak_sectors}")
+print(f"{main_sectors} {bak_start or '-'} {bak_sectors} {sliced_note}")
 PY
 )"
-  read -r GPT_MAIN_SECTORS GPT_BACKUP_LBA GPT_BACKUP_SECTORS <<< "$GPT_INFO"
-  GPT_MAIN_SHA="$(shasum -a 256 "$GPT_MAIN" | awk '{print $1}')"
-  echo "  Verified primary LUN0 GPT: ${GPT_MAIN_SECTORS} sectors (LBA 0..$((GPT_MAIN_SECTORS - 1)), SHA-256 ${GPT_MAIN_SHA:0:12}...)"
+  read -r GPT_MAIN_SECTORS GPT_BACKUP_LBA GPT_BACKUP_SECTORS GPT_SLICED_NOTE <<< "$GPT_INFO"
+  GPT_MAIN_SHA="$(shasum -a 256 "$GPT_MAIN_SAFE" | awk '{print $1}')"
+  echo "  Verified primary LUN0 GPT: ${GPT_MAIN_SECTORS} sectors (LBA 0..5, ${GPT_SLICED_NOTE}, SHA-256 ${GPT_MAIN_SHA:0:12}..., LBA 6+ untouched)"
   if [[ "$GPT_BACKUP_LBA" != "-" ]]; then
     echo "  Verified backup  LUN0 GPT: ${GPT_BACKUP_SECTORS} sectors (LBA ${GPT_BACKUP_LBA}+${GPT_BACKUP_SECTORS})"
   fi
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
+  rm -f "$GPT_MAIN_SAFE"
   echo "[DRY-RUN PASS] Stock boot.img$( [[ -n "$GPT_MAIN" ]] && echo " + LUN0 GPT backup" ) verified. No device write performed."
   exit 0
 fi
@@ -116,13 +121,14 @@ rm -f "$TMP_READBACK" "$TMP_GPT_RB"
 
 QDL_OPS=(write 4/113318 "$STOCK_BOOT" read 4/113318+24576 "$TMP_READBACK")
 if [[ -n "$GPT_MAIN" ]]; then
-  QDL_OPS+=(write 0/0 "$GPT_MAIN" read "0/0+${GPT_MAIN_SECTORS}" "$TMP_GPT_RB")
+  QDL_OPS+=(write 0/0 "$GPT_MAIN_SAFE" read "0/0+${GPT_MAIN_SECTORS}" "$TMP_GPT_RB")
   if [[ "$GPT_BACKUP_LBA" != "-" ]]; then
     QDL_OPS+=(write "0/${GPT_BACKUP_LBA}" "$GPT_BACKUP")
   fi
 fi
 
 qdl -s ufs "${SERIAL_ARGS[@]}" prog_firehose_ddr.elf "${QDL_OPS[@]}"
+rm -f "$GPT_MAIN_SAFE"
 
 echo "[3/3] Comparing readback SHA-256..."
 RB_SHA="$(shasum -a 256 "$TMP_READBACK" | awk '{print $1}')"
