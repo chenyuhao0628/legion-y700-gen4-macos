@@ -6,13 +6,12 @@ This project flashes low-level bootloaders and custom kernels onto real Snapdrag
 
 The Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`) does **not** share charging ICs, speaker amplifiers, stylus chargers, or pogo keyboards with the OnePlus Pad 2 Pro (`erhai`). Linking mismatched I2C/SPMI power or audio drivers can physically damage hardware.
 
-The following modules are **permanently banned** in `config/elden_config.toml`, enforced at link time (`ELDEN_SAFETY_GUARD_V1`), and hard-blocked before flashing (`verify_release.py`):
+The following modules are **permanently banned** in `config/elden_config.toml`, enforced at link time (`ELDEN_SAFETY_GUARD_V2`), and hard-blocked before flashing (`verify_release.py`):
 
 - `ErhaiPump` (`org.erhai.driver.ErhaiPump`)
-- `ErhaiAudio` (`org.erhai.driver.ErhaiAudio`)
-- `ErhaiAudioOutput` (`org.erhai.driver.ErhaiAudioOutput`)
 - `ErhaiPenCharger` (`org.erhai.driver.ErhaiPenCharger`)
 - `ErhaiKeyboard` (`org.erhai.driver.ErhaiKeyboard`)
+- Upstream OnePlus 6× `AW88261` amplifier code (`Aw88261.o` — its GPIO 72/73 I2C collides with `elden` LCD bias VSP/VSN). `ErhaiAudio` / `ErhaiAudioOutput` are strictly blocked on all non-AW88461 profiles and permitted **only** when built with `ERHAI_BOARD=elden`, `ELDEN_AUDIO_AW88461=1`, `Aw88461.o` (SE9 GPIO 4/5, Secondary MI2S SD1), pinned Lenovo `aw882xx_acf.bin` (`9f2a14b4...`), and hardware attenuation `elden-audio-atten >= 107`.
 
 ## 2. Green Lock (`flash_locked=1`) AVB Redlines
 

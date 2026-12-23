@@ -8,8 +8,9 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | --- | --- |
 | [`boards/elden/board.toml`](../boards/elden/board.toml) | Verified TB322FC hardware spec: panel (`CSOT PP8807HB1-1` `1904×3040` / 16:10 HiDPI `3040×1904`), dual USB-C thermistors (`0x747` gen4, `0x147` gen3), sensors (`CB3`, landscape `mount_matrix`), RTC (`0xb0`), SIP (`0x6f`), power/ADSP/video pins |
 | [`config/elden_config.toml`](../config/elden_config.toml) | Partition LBAs (`sda1..sda15` redlines, `sda17..sda19` macOS layout), AVB green-lock rules, Lenovo firmware SHA-256 pins, banned module list, and build profiles |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 30 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, and `tests/test_verify_release.py` |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 31 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, and `tests/test_verify_release.py` |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
+| [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
 | [`patches/onepluspad-2pro-macos-v0.14.0-elden.patch`](../patches/onepluspad-2pro-macos-v0.14.0-elden.patch) | Pure-text delta (zero binary placeholders) on top of upstream `v0.14.0` |
 | [`SECURITY.md`](../SECURITY.md) | Hardware safety redlines, banned modules, and lossless stock Android recovery |
 
@@ -22,15 +23,15 @@ This repository enforces hardware invariants via **executable configs, pre-flash
    Check `tools/build-support/drivers.py` and `drivers/soc/power/compile.py` for driver-specific flags (`ERHAI_BOARD=elden`, `ELDEN_POWER_READONLY=1`, `ELDEN_BT_WCN7861=1`, `NATIVE_GOP_IOMFB_ABI=2`).
 2. **Relink kernel & pack `BOOT.BIN`** (pass `--rebuild-project` only when `project.img` payload changes; `disk.img` inode/mtime is hard-locked):
    ```bash
-   scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean [--rebuild-project]
+   scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio [--rebuild-project]
    ```
 3. **Pull, gate-check & stage `esp.fat` (host)**:
    ```bash
-   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
+   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
    ```
 4. **Pre-flash gate, `qdl -n` dry-run & 6-second ESP flash**:
    ```bash
-   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
+   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
    ```
    (On `TB322FC`, enter EDL 9008 by powering off completely, then holding **ONLY Vol+** while plugging the long-edge USB-C cable.)
 5. **Run all CI & consistency gates**:

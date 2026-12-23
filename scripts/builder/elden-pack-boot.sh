@@ -62,6 +62,9 @@ if prof_name not in cfg["profiles"]:
 prof = cfg["profiles"][prof_name]
 mods = prof["modules"]
 banned = set(cfg["modules"]["banned_module_names"])
+allow_aw88461 = bool(prof.get("require_elden_aw88461", False))
+if not allow_aw88461:
+    banned |= set(cfg["modules"].get("audio_opt_in_modules", ["ErhaiAudio", "ErhaiAudioOutput"]))
 hit = sorted(banned.intersection(mods))
 if hit:
     sys.exit(f"REFUSING TO BUILD: profile '{prof_name}' contains banned module(s): {hit}")
@@ -84,12 +87,17 @@ tail = [f"erhai-boot-guard={guard_s}", "erhai-boot-guard-exec=WindowServer", "er
 boot_args = " ".join(base_args + extra + tail)
 print(f"ELDEN_MODULES_CSV={shlex.quote(','.join(mods))}")
 print(f"BOOT_ARGS={shlex.quote(boot_args)}")
-print(f"BANNED_BUNDLES_CSV={shlex.quote(','.join(cfg['modules']['banned_bundle_ids']))}")
+banned_bundles = list(cfg["modules"]["banned_bundle_ids"])
+if not allow_aw88461:
+    banned_bundles.extend(cfg["modules"].get("audio_opt_in_bundle_ids", ["org.erhai.driver.ErhaiAudio", "org.erhai.driver.ErhaiAudioOutput"]))
+print(f"BANNED_BUNDLES_CSV={shlex.quote(','.join(banned_bundles))}")
+print(f"ELDEN_AUDIO_AW88461={'1' if allow_aw88461 else '0'}")
 PY
 )"
 
 echo "[2/5] Linking kernelcollection-elden.bin (profile=$PROFILE)..."
 ERHAI_BOARD=elden \
+ELDEN_AUDIO_AW88461="$ELDEN_AUDIO_AW88461" \
 ELDEN_MODULES="$ELDEN_MODULES_CSV" \
 PYTHONDONTWRITEBYTECODE=1 \
 python3 tools/build-support/collection.py "$OUT" --persistent-data

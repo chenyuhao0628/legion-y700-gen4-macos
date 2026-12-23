@@ -5,7 +5,7 @@
 # Validated by scripts/check_docs_and_pitfalls.py & CI.
 
 [meta]
-active_profile = "gpu_touch_wifi_usb_s4b5g_elden_clean"
+active_profile = "gpu_touch_wifi_usb_s4b6b_audio"
 keyboard_version = "3.4"
 sip_expected_hex = "0x6f"
 
@@ -375,4 +375,17 @@ summary = "Honor ERHAI_BOARD=elden across desktop.py (16:10 HiDPI + drop erhai-o
 enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_batch5g_elden_localization_and_power_readonly_invariants",
+]
+
+[[pitfalls]]
+id = 31
+workspace_ids = [33]
+severity = "P0"
+subsystem = "audio_aw88461"
+summary = "Dual AW88461 speaker bring-up must compile Aw88461.o only (never OnePlus Aw88261.o whose GPIO 72/73 I2C collides with elden LCD bias VSP/VSN), route Secondary MI2S SD1 (0x0700100A / 0x08001019), pin Lenovo aw882xx_acf.bin (9f2a14b4), and clamp hardware attenuation >= 107"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_aw88461_audio_patch",
+  "test_verify_release.py::test_aw88461_audio_binary_safety_gates",
+  "tablet_selfcheck.py::chunk:AUDIO",
 ]

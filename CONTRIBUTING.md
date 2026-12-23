@@ -2,11 +2,13 @@
 
 Thank you for helping bring up native macOS 27.3 on the Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`)!
 
-## High-Priority Open Hardware Tracks
+## Chartered Development Tracks
 
-1. **USB-C PD/PPS Fast Charge & 80% Charge Limit / Bypass Power**: Verify safe Lenovo `battmgr` write opcodes before enabling any charge-control writes (`ChargeCell.h` is pre-sized for `7600 mAh`).
-2. **USB-C DisplayPort Alt-Mode (`Sm8750Dp`)**: External monitor bring-up over the USB-C DisplayPort lanes.
-3. **Built-in Speaker Amplifier**: Board-specific reverse engineering & safe bring-up for the TB322FC speaker amp (never re-enable banned `ErhaiAudio*` / `ErhaiPump` modules).
+All active and planned tracks—with reference sources, safety gates, and hardware acceptance criteria—live in the machine-readable spec [`config/roadmap.toml`](config/roadmap.toml):
+
+- **Near-term (`T1_near`)**: USB-C PD/PPS fast-charge survey & 80% charge limit / bypass power (`BATTMGR 0x31 prop=10`), 8.8-inch direct-touch ↔ virtual trackpad switch, Apple ID / iCloud / AirDrop verification, Liquid Glass touch lockscreen, Low Power Mode throttling, and upstream `v0.14.1+` baseline alignment.
+- **Mid-term (`T2_mid`)**: Clean-room dual `AW88461` speaker amplifier & built-in dual-mic driver (`IOAudio2Device`, never reusing banned `ErhaiAudio*`), Lenovo active stylus (`AP501U`), and clean-room USB-C DisplayPort Alt-Mode (`QMP DP PHY` + `FSA4480`).
+- **Long-term (`T3_long`)**: DPU zero-copy flip, GPU shader cache / `NativeMetal` tracking, front `GC08A8` / rear `S5KJNS` cameras, dual `AW86937` haptics, microSD/TF reader (read-only first), and seamless multi-boot / dual-slot `Boot Guard` / on-device OTA.
 
 ## Hard Rules for Every PR
 

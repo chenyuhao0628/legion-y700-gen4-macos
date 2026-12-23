@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`4d0e805d`** (`gpu_touch_wifi_usb_s4b5g_elden_clean` · 16 s cold boot · 60–165 Hz adaptive refresh · 4-way auto-rotation & auto-brightness · deep sleep)
+> Verified `KNOWN_GOOD` build: **`da5a478b`** (`gpu_touch_wifi_usb_s4b6b_audio` · 16 s cold boot · dual AW88461 stereo speakers · 60–165 Hz adaptive refresh · 4-way auto-rotation & auto-brightness · deep sleep)
 
 ---
 
@@ -44,7 +44,7 @@
 | **Wi-Fi 6 & Bluetooth Audio / Peripherals** | ✅ Works | 5 GHz WPA3 Wi-Fi 6 with 5 GHz roaming, built-in Finder SMB file sharing, and Bluetooth headphones/peripherals |
 | **USB-C Hubs & External Drives** | ✅ Works | Long-edge USB-C dynamically switches to USB Host for hubs, wireless mice, card readers, and external drives while charging simultaneously via the short-edge port |
 | **Deep Sleep & Physical Buttons** | ✅ Works | One-press power-button deep sleep & wake, live battery/power and dual USB-C temperature telemetry, 16 s cold boot |
-| **Built-in Speakers** | ❌ Not supported | Amplifier hardware differs from upstream; permanently blocked to prevent hardware damage — **use Bluetooth or USB-C audio** |
+| **Built-in Stereo Speakers (Dual AW88461)** | ✅ Works | Dual AW88461 SmartPAs over Secondary MI2S SD1 (48 kHz L/R stereo, hardware anti-burnout attenuation `atten=110 ≥ 107`, automatic `s2idle` wake recovery); built-in DMIC capture not yet enabled |
 | **Cameras** | ❌ Not supported | Unadapted camera drivers & background extension are completely removed from the image |
 | **Proprietary Fast-Charge Pump** | ❌ Not supported | Read-only battery telemetry only; standard USB PD power works safely |
 
@@ -75,12 +75,12 @@ See [docs/DEVELOPERS.md](docs/DEVELOPERS.md) for the complete technical layout a
    git checkout 190aa67ffd30
    git apply <this-repo>/patches/onepluspad-2pro-macos-v0.14.0-elden.patch
    cp -r <this-repo>/boards/elden boards/
-   <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --rebuild-project
+   <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio --rebuild-project
    ```
 3. **Run the mandatory pre-flash gate & flash ESP (~6 s)**:
    ```bash
-   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
-   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
+   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
+   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
    ```
    > Entering EDL 9008 on `TB322FC`: power off completely, then **hold ONLY Vol+** while plugging the long-edge USB-C cable for 3–5 s.
 4. **Lossless restore back to stock Android anytime**:

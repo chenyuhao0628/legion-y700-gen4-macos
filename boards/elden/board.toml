@@ -174,12 +174,25 @@ soccp_base = 0x9ec00000
 soccp_size = 0x180000
 
 [audio]
+# Verified from TB322FC dtbo_51.dts + vendor_a.img /firmware/aw882xx_acf.bin + QRD_sun_sku2_acdb_cal.acdb:
+# Dual AW88461 SmartPA (PID 0x2308) on SE9 I2C (GPIO 4/5) at 0x34 and 0x37,
+# Secondary MI2S SD1 (GPIO 121..124), 48 kHz 2x32-bit (BCLK 3.072 MHz).
+# Hardware attenuation floor >= 107 raw steps (~-9 dB below stock profile 11) enforced in Aw88461Logic.h.
+enabled = true
+amp = "aw88461"
+interface = "mi2s_sd1"
+tlmm = 0x0f100000
 smmu = 0x15000000
 smmu_size = 0x100000
-# Verified from dtbo_51.dts + live I2C: dual AW882xx SmartPA at 0x34 and 0x37 (NOT erhai 6x AW88261).
-# Permanently disabled until a dedicated AW88461 driver with hardware attenuation/protection is built.
-enabled = false
+pcm_stream_groups = [[0x1001, 0x80], [0x1041, 0x20]]
+i2c_pins = [[4, 5]]
 smartpa_addresses = [0x34, 0x37]
+amp_channels = [[0, 1]]
+tdm_pins = [121, 122, 123, 124]
+tdm_slots = 2
+slot_width = 32
+sample_rate = 48000
+speaker_mix = []
 
 [power]
 # Dual USB-C UCSI ports verified via /sys/class/power_supply/ucsi1 & ucsi2.

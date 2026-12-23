@@ -1,0 +1,359 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Structured Project Roadmap & Track Specs for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+# Docs-as-Code single source of truth for chartered tracks, reference sources, safety gates,
+# and verifiable hardware acceptance criteria. Validated by scripts/check_docs_and_pitfalls.py.
+
+[meta]
+schema_version = 1
+updated_at = "2026-12-23"
+baseline_profile = "gpu_touch_wifi_usb_s4b6b_audio"
+baseline_sha8 = "da5a478b"
+
+# ============================================================================
+# Tier 1: Near-Term High ROI / Low-to-Medium Risk
+# ============================================================================
+
+[[tracks]]
+id = "pd_pps_battery_limit"
+tier = "T1_near"
+priority = "P1"
+status = "planned"
+risk = "medium"
+scope = ["kernel", "userspace"]
+title = "USB-C PD/PPS Fast-Charge Survey + 80% Charge Limit & Bypass Power"
+summary = "Measure standalone short-edge PD charging power under macOS, then safely wire Lenovo BATTMGR charge-limit and bypass modes (bypass / 80% / 40-60% / stock) into ErhaiPower and EldenStatus."
+references = [
+  "upstream:drivers/soc/power/SmcChargeLimit.h",
+  "ref:unixnu-elden/docs/CHARGING-STATUS.md (BATTMGR_BAT_PROPERTY_SET 0x31 prop=10)",
+  "ref:elden-linux/device/docs/DEVICE/README.md (standalone short-edge PD ~46W, FSA4480 @0x42/0x43)",
+]
+safety_gates = [
+  "Keep ErhaiPump permanently banned (no OPlus SC8547A writes)",
+  "Read-only PD power survey on standalone short-edge port before enabling any SET opcode",
+  "Force restore FCC limit to 13000000 uA on unload, reboot, or PMIC-GLINK disconnect",
+  "Add host unit test + verify_release.py gate before hardware flash",
+]
+acceptance = [
+  "Standalone short-edge PD wattage & current baseline logged in experiments.jsonl",
+  "80% cap and bypass modes hold battery current near 0 mA without BatteryErrors or thermal runaway",
+  "Unload/reboot restores normal charging automatically",
+]
+
+[[tracks]]
+id = "touchpad_mode_switch"
+tier = "T1_near"
+priority = "P1"
+status = "planned"
+risk = "low"
+scope = ["kernel", "userspace"]
+title = "8.8-Inch Direct-Touch <-> Virtual Trackpad Instant Switch"
+summary = "Add gesture and menu-bar switching between native direct touch and a virtual MacBook multitouch trackpad mode (with cursor smoothing and anti-drift) for fine pointer control on 8.8-inch macOS."
+references = [
+  "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDTouchControl",
+  "repo:tools/EldenStatus/EldenStatus.swift",
+  "repo:tools/EldenKeyboard/EldenFullKeyboard.swift",
+]
+safety_gates = [
+  "Never break native direct-touch routing (preserve native-gop-display-builtin=1 and Pitfall #8)",
+  "Must work cleanly across all 4 auto-rotation orientations (0/90/180/270 deg)",
+]
+acceptance = [
+  "Instant toggle between direct touch and virtual trackpad via gesture and EldenStatus menu bar",
+  "Pointer hover, right-click, drag, and two-finger scroll verified across landscape & portrait",
+]
+
+[[tracks]]
+id = "apple_services_airdrop"
+tier = "T1_near"
+priority = "P1"
+status = "planned"
+risk = "low"
+scope = ["kernel", "userspace"]
+title = "Apple ID / iCloud / App Store & Native AirDrop (awdl0) Verification"
+summary = "Audit per-device hardware identity (ECID/Serial/MLB/Wi-Fi MAC) and validate Apple ID sign-in, App Store downloads, iCloud sync, and bidirectional awdl0 AirDrop."
+references = [
+  "upstream:tools/project_identity.py",
+  "ref:OPPO-Pad-Mini-macOS-Release/CHANGELOG.md (v0.3.0 per-device identity & AirDrop)",
+  "ref:UniXNU-drivers/AppleAuthStore",
+]
+safety_gates = [
+  "Never commit real device ECID, serial, MLB, or Wi-Fi/BT MAC addresses into the repository",
+  "Keep WCN7851 Wi-Fi 6 stability (0 Q6-SFR crashes, 0 SMMU bank 81 faults) under AWDL load",
+]
+acceptance = [
+  "Apple ID / App Store sign-in and app install verified on hardware",
+  "Bidirectional AirDrop file transfer verified with SHA-256 byte-for-byte match",
+]
+
+[[tracks]]
+id = "touch_lockscreen"
+tier = "T1_near"
+priority = "P2"
+status = "in_progress"
+risk = "low"
+scope = ["userspace"]
+title = "Liquid Glass Touch Lockscreen (PIN & 3x3 Gesture Pattern)"
+summary = "Implemented EldenUnlock suite (tools/EldenUnlock: EldenUnlockPlugin.bundle + elden-unlockd + elden-unlock-ctl + elden-unlock-preview + 1s restore_authdb.sh); ASan+UBSan unit tests pass, daemon/IPC/backups & live 3040x1904 Liquid Glass UI verified on hardware; awaiting user PIN/pattern enrollment and opt-in enable-authdb."
+references = [
+  "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDUnlock",
+  "ref:UniXNU-drivers/AppleKeyStoreState",
+]
+safety_gates = [
+  "Must never trap boot behind an unclickable LWDefaultScreenLockUI (Pitfall #9)",
+  "Keep SSH / ERHAIDBG3 fallback intact during development and testing",
+]
+acceptance = [
+  "Cold boot and power-key sleep wake both unlock reliably via touch PIN and 3x3 pattern",
+  "Login keychain unlocks automatically after touch authentication",
+]
+
+[[tracks]]
+id = "low_power_mode_sync"
+tier = "T1_near"
+priority = "P2"
+status = "planned"
+risk = "low"
+scope = ["kernel", "userspace"]
+title = "macOS Low Power Mode Throttling & EldenStatus Integration"
+summary = "Wire macOS Low Power Mode CPU/GPU frequency caps (2.4 GHz CPU / 342 MHz GPU) and expose quick toggles alongside adaptive refresh in EldenStatus."
+references = [
+  "upstream:README.md (Low Power Mode policy)",
+  "repo:tools/EldenStatus/EldenStatus.swift",
+  "repo:tools/EldenStatus/elden-refreshd.swift",
+]
+safety_gates = [
+  "Preserve 85C 8.8-inch Sm8750Thermal passive limits (Pitfall #13)",
+  "Do not regress s2idle state=3 residency or adaptive refresh sync",
+]
+acceptance = [
+  "Toggling macOS Low Power Mode caps CPU/GPU clocks and locks refresh to 60 Hz",
+  "Measured unplugged idle/workload power draw decreases cleanly with zero stability regression",
+]
+
+[[tracks]]
+id = "upstream_v0141_rebase"
+tier = "T1_near"
+priority = "P2"
+status = "in_progress"
+risk = "low"
+scope = ["infra"]
+title = "Upstream onepluspad-2pro-macos v0.14.1+ Patch Baseline Alignment"
+summary = "Generated clean 86-file patches/onepluspad-2pro-macos-v0.14.1-elden.patch (incl. dual AW88461 stereo speakers + ELDEN_SAFETY_GUARD_V2; 0-fuzz apply on upstream f28ed30, 11/11 verify_release invariants + host tests pass); ready for z2 builder switchover & live flash validation."
+references = [
+  "upstream:CHANGELOG.md (v0.14.1)",
+  "repo:patches/onepluspad-2pro-macos-v0.14.0-elden.patch",
+]
+safety_gates = [
+  "Zero binary diff placeholders; pure-text patch only (Pitfall #25)",
+  "All 4 mandatory gates and live 19/19 selfcheck pass after rebase",
+]
+acceptance = [
+  "Patch applies cleanly on pinned upstream v0.14.1+ commit without fuzz",
+  "No regression in GPU, Touch, Wi-Fi, BT, VPU, DPU 165 Hz, Sensors, or s2idle state=3",
+]
+
+# ============================================================================
+# Tier 2: Mid-Term Core Hardware Bring-Up
+# ============================================================================
+
+[[tracks]]
+id = "aw88461_speakers_dmic"
+tier = "T2_mid"
+priority = "P1"
+status = "in_progress"
+risk = "medium"
+scope = ["kernel"]
+title = "Native Dual AW88461 Speaker Amplifier & Built-In Dual-Mic Audio Driver"
+summary = "Dual AW88461 stereo speakers (@0x34/@0x37 SE9 I2C + Secondary MI2S SD1 + Lenovo aw882xx_acf.bin + hardware attenuation=110 floor>=107 + s2idle state=3 wake recovery) are complete and promoted to KNOWN_GOOD (da5a478b); WCD939x/VA-macro DMIC capture remains."
+references = [
+  "ref:elden-linux/kernel/audio (aw88461 codec, q6apm patches, Lenovo-Y700-Gen4-tplg.bin, WCD939x DMIC)",
+  "ref:miaoyu114514-coder/Y700-macOS (BSD-2-Clause-Patent; Secondary MI2S SD1 routing & attenuation protection concept)",
+  "ref:UniXNU-drivers/NativeIOA2Audio",
+  "upstream:drivers/soc/audio",
+]
+safety_gates = [
+  "NEVER link upstream OnePlus 6x AW88261 (Aw88261.o collides with elden LCD bias GPIO 72/73); enforced by ELDEN_SAFETY_GUARD_V2 & verify_release.py",
+  "Enforce hardware attenuation floor >= 107, sticky fault soft-reset recovery, and pop-free fade/mute on sleep/shutdown",
+  "Keep ERHAI_AUDIO_NO_CAPTURE=1 until WCD939x/VA-macro DMIC graph is independently verified",
+]
+acceptance = [
+  "Built-in Lenovo stereo speakers verified at 48 kHz with clear L/R separation, zero distortion, and s2idle wake recovery (DONE: da5a478b)",
+  "Built-in WCD939x/VA-macro 48 kHz microphone capture verified cleanly across sleep/wake (remaining)",
+]
+
+[[tracks]]
+id = "active_stylus_ap501u"
+tier = "T2_mid"
+priority = "P2"
+status = "planned"
+risk = "low"
+scope = ["kernel"]
+title = "Lenovo Active Stylus (NVTCapacitivePen / AP501U) Pressure & Tilt Support"
+summary = "Enable native active stylus HID reporting (pressure, tilt, hover) from the Novatek NT36536 / AP501U SPI protocol without enabling incompatible OnePlus pen-charger hardware."
+references = [
+  "ref:unixnu-elden/drivers/EldenPen (AP501U 109B SPI protocol & Stylus HID)",
+  "upstream:drivers/board/erhai/touch/StylusHid.h",
+  "repo:boards/elden/board.toml ([touch] pen_support = true)",
+]
+safety_gates = [
+  "Keep ErhaiPenCharger permanently banned",
+  "Zero regression in finger direct-touch routing, palm rejection, and cold-wake firmware reload",
+]
+acceptance = [
+  "Active pen draws smoothly in Notes/Freeform with verified pressure and tilt curves across rotations",
+]
+
+[[tracks]]
+id = "dp_alt_mode_external_display"
+tier = "T2_mid"
+priority = "P2"
+status = "in_progress"
+risk = "high"
+scope = ["kernel"]
+title = "USB-C DisplayPort Alt-Mode External Monitor Driver (Clean-Room Bring-Up)"
+summary = "Completed hardware & upstream survey (TB322FC long-edge FSA4480 @i2c5:0x43 + QMP DP PHY 0x88e8000 + MDSS DP0 0x0af54000 + INTF0 + PMIC-GLINK 0x800c/0x16) and 5-stage bring-up plan (DP-0..DP-4); ready to start DP-0 read-only port/FSA4480 survey."
+references = [
+  "upstream:drivers/soc/dp (DpEdid/DpLinkTrain/DpQmpPhy models; note Sm8750Dp.cpp has no MMIO writes yet)",
+  "ref:elden-linux/kernel/display & kernel/usb (long-edge USB3 + QMP DP PHY + FSA4480 @0x42/0x43)",
+]
+safety_gates = [
+  "Do not touch OnePlus WCD9390-USBSS registers (TB322FC uses FSA4480 + PTN3222)",
+  "Preserve long-edge USB-C xHCI host handoff and ERHAIDBG1/ERHAIDBG3 debug fallback",
+]
+acceptance = [
+  "HPD, EDID read, DP link training, and 1080p/4K external display output verified via long-edge USB-C",
+  "Hot-unplug cleanly restores internal display and USB device/host mode with zero panic",
+]
+
+# ============================================================================
+# Tier 3: Long-Term Architecture & Ecosystem Expansion
+# ============================================================================
+
+[[tracks]]
+id = "dpu_zero_copy_flip"
+tier = "T3_long"
+priority = "P2"
+status = "planned"
+risk = "medium"
+scope = ["kernel"]
+title = "DPU Hardware Zero-Copy Flip & Native Scanout"
+summary = "Move from CPU 64-bit tiled transpose copies in NativeGopDisplay to direct DPU hardware layer flip where safe, lowering CPU and memory bandwidth draw at 120-165 Hz and during video playback."
+references = [
+  "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.cpp",
+  "upstream:drivers/soc/display/SwapChainTimeline.h",
+  "repo:boards/elden/board.toml ([display.panel])",
+]
+safety_gates = [
+  "Keep rotate=90 / direct-touch / 60-165 Hz VRR / DSPP Night Shift / s2idle state=3 invariants intact",
+  "Maintain instant boot-arg fallback to NativeGopDisplay copy=2 path",
+]
+acceptance = [
+  "Lower measured WindowServer CPU and system power at 120/165 Hz with zero tearing or seam artifacts",
+]
+
+[[tracks]]
+id = "gpu_native_metal_perf"
+tier = "T3_long"
+priority = "P3"
+status = "planned"
+risk = "medium"
+scope = ["kernel", "userspace"]
+title = "GPU Shader Cache, Parallel Compilation, AMP Scheduling & NativeMetal Tracking"
+summary = "Adopt high-value GPU/scheduler optimizations (shared shader cache, parallel MTLCodeGen, ir3/Turnip fixes, AMP core scheduling) and track UniXNU NativeMetal evolution for Adreno 830."
+references = [
+  "ref:OPPO-Pad-Mini-macOS-Release/CHANGELOG.md (v0.3.0 Wave 1-4B & v0.5.2 AdrenoMetal fixes)",
+  "ref:UniXNU-drivers/NativeMetal",
+  "ref:UniXNU-drivers/LLM-Docs",
+]
+safety_gates = [
+  "Keep Lenovo gen80000_zap.mbn CA1 pin and 85C thermal cap intact",
+  "Benchmark A/B frame time, thermals, and Metal HUD before promoting",
+]
+acceptance = [
+  "Measurable reduction in shader stutter, frame time, and thermal throttling on real workloads",
+]
+
+[[tracks]]
+id = "camera_front_gc08a8"
+tier = "T3_long"
+priority = "P3"
+status = "planned"
+risk = "medium"
+scope = ["kernel", "userspace"]
+title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
+summary = "Adapt SM8750 CAMSS/CCI/WL2868C power sequencing for TB322FC cameras (prioritizing front GC08A8 on csiphy4 for FaceTime/video calls, followed by rear S5KJNS on csiphy3)."
+references = [
+  "ref:elden-linux/kernel/camera (GC08A8, S5KJNS, GT9764 VCM, WL2868C)",
+  "ref:unixnu-elden/drivers/EldenCamera",
+  "upstream:drivers/soc/camera (v0.14.1 30 FPS Sm8750Camera)",
+]
+safety_gates = [
+  "Never re-enable unadapted OnePlus camera sensors or leave phantom CMIO extensions loaded",
+  "Verify zero camera power-rail leak during s2idle state=3 deep sleep",
+]
+acceptance = [
+  "Front GC08A8 streams smoothly at 30 FPS in Photo Booth / browser with clean sleep/wake",
+]
+
+[[tracks]]
+id = "haptics_aw86937"
+tier = "T3_long"
+priority = "P3"
+status = "planned"
+risk = "low"
+scope = ["kernel", "userspace"]
+title = "Dual AW86937 Linear Haptics Driver"
+summary = "Bring up TB322FC dual Awinic AW86937 linear actuators for crisp tactile keystroke and virtual-trackpad click feedback."
+references = [
+  "ref:elden-linux/kernel/haptics (aw86927/aw86937 v4/v5 patches)",
+  "ref:unixnu-elden/drivers/EldenHaptics",
+]
+safety_gates = [
+  "Enforce safe boost-voltage reference and waveform duration limits from elden-linux",
+  "Ensure actuator powers down cleanly during s2idle sleep",
+]
+acceptance = [
+  "Sub-10 ms crisp haptic click verified on EldenKeyboard keypresses and trackpad taps",
+]
+
+[[tracks]]
+id = "microsd_tf_reader"
+tier = "T3_long"
+priority = "P3"
+status = "planned"
+risk = "medium"
+scope = ["kernel"]
+title = "Built-In microSD / TF Card Slot Bring-Up (Read-Only First)"
+summary = "Evaluate and bring up TB322FC built-in sdhci-msm microSD slot starting strictly in read-only mode until UHS/DMA write stability is proven."
+references = [
+  "ref:elden-linux/kernel/storage (sdhci-msm TF patches & write-loss diagnostics)",
+]
+safety_gates = [
+  "Gate write support behind explicit verification due to known sdhci-msm write-loss reports on TB322FC",
+  "Zero interference with UFS root LUN0 or sleep/wake",
+]
+acceptance = [
+  "Stable microSD card detection, exFAT/APFS read verification, and hot-plug with zero data corruption",
+]
+
+[[tracks]]
+id = "dualboot_ota_installer"
+tier = "T3_long"
+priority = "P2"
+status = "planned"
+risk = "medium"
+scope = ["firmware", "userspace", "infra"]
+title = "Seamless Multi-Boot, Dual-Slot Boot Guard & On-Device OTA/Installer"
+summary = "Explore lossless Android <-> macOS (and optional Linux) boot switching without needing 9008 every time, SDAM dual-slot auto-rollback Boot Guard, and an on-device updater/installer."
+references = [
+  "upstream:tools/installer & tools/boot-switch",
+  "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDUpdater & CHANGELOG.md (v0.3.2 SDAM Boot Guard)",
+  "ref:UniXNU",
+]
+safety_gates = [
+  "Absolute compliance with Route 1 Green Lock AVB (rb=0, flags=0, pubkey sha1 2597c218...) and sda1..sda15 protection",
+  "Verify automatic fallback to KNOWN_GOOD slot on simulated failed boot before release",
+]
+acceptance = [
+  "One-tap OS switch from macOS back to stock Android and safe ESP upgrade without data loss",
+]

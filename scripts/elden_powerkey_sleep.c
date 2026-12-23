@@ -6,9 +6,11 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -39,7 +41,36 @@ static bool read_seq(io_service_t svc, uint64_t *out) {
   return ok;
 }
 
+static bool lock_on_sleep_enabled(void) {
+  int fd = open("/Users/Shared/elden-lock-on-sleep", O_RDONLY);
+  if (fd < 0) return false;
+  char c = 0;
+  ssize_t n = read(fd, &c, 1);
+  close(fd);
+  return (n == 1 && c == '1');
+}
+
+static void lock_console_if_enabled(void) {
+  if (!lock_on_sleep_enabled()) return;
+  if (access("/usr/local/bin/elden-unlock-ctl", X_OK) != 0) return;
+  struct stat st = {0};
+  if (stat("/dev/console", &st) != 0 || st.st_uid < 500) return;
+  char uidBuf[32];
+  char userSpec[32];
+  snprintf(uidBuf, sizeof(uidBuf), "%u", (unsigned)st.st_uid);
+  snprintf(userSpec, sizeof(userSpec), "#%u", (unsigned)st.st_uid);
+  char *const argv[] = {"/bin/launchctl", "asuser", uidBuf, "/usr/bin/sudo", "-u", userSpec,
+                        "/usr/local/bin/elden-unlock-ctl", "lock", NULL};
+  pid_t pid = 0;
+  if (posix_spawn(&pid, "/bin/launchctl", NULL, NULL, argv, environ) == 0 && pid > 0) {
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    usleep(120000);
+  }
+}
+
 static void sleep_display_now(void) {
+  lock_console_if_enabled();
   char *const argv[] = {"/usr/bin/pmset", "displaysleepnow", NULL};
   pid_t pid = 0;
   if (posix_spawn(&pid, "/usr/bin/pmset", NULL, NULL, argv, environ) == 0 && pid > 0) {

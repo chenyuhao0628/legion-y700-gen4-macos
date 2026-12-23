@@ -29,7 +29,7 @@
 </div>
 
 > **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  
-> 当前已验证稳定版本：**`4d0e805d`**（`gpu_touch_wifi_usb_s4b5g_elden_clean` · 16 秒冷开机 · 60–165 Hz 智能省电高刷 · 四向自动旋屏与自动亮度 · 深度休眠）
+> 当前已验证稳定版本：**`da5a478b`**（`gpu_touch_wifi_usb_s4b6b_audio` · 16 秒冷开机 · 双 AW88461 立体声外放 · 60–165 Hz 智能省电高刷 · 四向旋屏与自动亮度 · 深度休眠）
 
 ---
 
@@ -44,7 +44,7 @@
 | **Wi-Fi 6 & 蓝牙耳机 / 外设** | ✅ 可用 | 支持 5 GHz WPA3 Wi-Fi 6、自动选优漫游、Finder 原生 SMB 局域网共享，以及蓝牙耳机/键鼠连接 |
 | **USB-C 扩展坞 & 外接存储** | ✅ 可用 | 长边口支持即插即用扩展坞、无线鼠标、读卡器与外置硬盘；支持同时用短边口供电，拔线自动回退调试口 |
 | **深度休眠 & 实体按键** | ✅ 可用 | 电源键一键深睡 / 秒唤醒，支持电池电量百分比、功率与双 USB-C 接口温度实时监控，16 秒极速冷开机 |
-| **内置扬声器** | ❌ 暂不支持 | 功放芯片与上游设备不同，已强制禁用防止烧毁，**请使用蓝牙耳机或 USB-C 音频设备** |
+| **内置双扬声器（AW88461 立体声）** | ✅ 可用 | 双 AW88461 独立功放（Secondary MI2S SD1 · 48 kHz 立体声左右分声道 · 硬件防烧毁衰减保护 `atten=110 ≥ 107` · 深睡唤醒自动恢复），内置麦克风暂未启用 |
 | **前后摄像头** | ❌ 暂不支持 | 未适配原厂摄像头模组，已从镜像彻底移除 |
 | **原厂超级快充协议** | ❌ 暂不支持 | 仅启用安全只读电量监控，支持标准 USB PD 供电 |
 
@@ -75,12 +75,12 @@
    git checkout 190aa67ffd30
    git apply <本仓库>/patches/onepluspad-2pro-macos-v0.14.0-elden.patch
    cp -r <本仓库>/boards/elden boards/
-   <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --rebuild-project
+   <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio --rebuild-project
    ```
 3. **刷前自动体检并写入启动分区（约 6 秒）**：
    ```bash
-   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
-   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
+   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
+   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
    ```
    > 进入 9008 手法：彻底关机黑屏后，**仅按住音量+键**插入长边 USB-C 线 3～5 秒。
 4. **随时一键无损还原原厂安卓**：

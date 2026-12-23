@@ -266,6 +266,51 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
         "public_unit_tests": test_count,
     })
 
+    # 2b. Structured roadmap spec (config/roadmap.toml)
+    roadmap_path = repo_root / "config/roadmap.toml"
+    if not roadmap_path.is_file():
+        errors.append(f"Missing structured roadmap spec: {roadmap_path}")
+        roadmap_ids: set[str] = set()
+    else:
+        rm = tomllib.loads(roadmap_path.read_text())
+        rm_meta = rm.get("meta", {})
+        if latest_kg and rm_meta.get("baseline_sha8") != latest_kg:
+            errors.append(
+                f"config/roadmap.toml baseline_sha8='{rm_meta.get('baseline_sha8')}' != experiments.jsonl '{latest_kg}'"
+            )
+        if rm_meta.get("baseline_profile") != meta.get("active_profile", ""):
+            errors.append(
+                f"config/roadmap.toml baseline_profile='{rm_meta.get('baseline_profile')}' != pitfall_registry.toml '{meta.get('active_profile', '')}'"
+            )
+        tracks = rm.get("tracks", [])
+        if not tracks:
+            errors.append("config/roadmap.toml: empty [[tracks]] list")
+        valid_tiers = {"T1_near", "T2_mid", "T3_long"}
+        valid_priorities = {"P0", "P1", "P2", "P3"}
+        valid_statuses = {"planned", "in_progress", "blocked", "done", "deferred"}
+        valid_risks = {"low", "medium", "high"}
+        roadmap_ids = set()
+        for idx, tr in enumerate(tracks, 1):
+            tid = tr.get("id", "")
+            if not tid or not re.fullmatch(r"[a-z0-9_]+", str(tid)):
+                errors.append(f"config/roadmap.toml track #{idx}: invalid id '{tid}'")
+            elif tid in roadmap_ids:
+                errors.append(f"config/roadmap.toml: duplicate track id '{tid}'")
+            else:
+                roadmap_ids.add(tid)
+            if tr.get("tier") not in valid_tiers:
+                errors.append(f"config/roadmap.toml track '{tid}': invalid tier '{tr.get('tier')}'")
+            if tr.get("priority") not in valid_priorities:
+                errors.append(f"config/roadmap.toml track '{tid}': invalid priority '{tr.get('priority')}'")
+            if tr.get("status") not in valid_statuses:
+                errors.append(f"config/roadmap.toml track '{tid}': invalid status '{tr.get('status')}'")
+            if tr.get("risk") not in valid_risks:
+                errors.append(f"config/roadmap.toml track '{tid}': invalid risk '{tr.get('risk')}'")
+            for req_field in ("title", "summary", "references", "safety_gates", "acceptance"):
+                if not tr.get(req_field):
+                    errors.append(f"config/roadmap.toml track '{tid}': missing/empty '{req_field}'")
+        stats["roadmap_tracks"] = len(tracks)
+
     # 3. Single Source of Truth for EldenKeyboard version, active profile & board.toml SIP
     kb_ver = meta.get("keyboard_version", "")
     kb_swift = (repo_root / "tools/EldenKeyboard/EldenFullKeyboard.swift").read_text(errors="replace")
@@ -366,6 +411,18 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                 errors.append(
                     f"elden_state.toml active_profile='{ms.get('active_profile')}' != pitfall_registry.toml '{active_prof}'"
                 )
+            if roadmap_ids:
+                ws_rm_ids = {
+                    r.get("id")
+                    for r in st.get("roadmap", [])
+                    if r.get("tier") != "workspace_only"
+                }
+                missing_in_ws = sorted(roadmap_ids - ws_rm_ids)
+                extra_in_ws = sorted(ws_rm_ids - roadmap_ids)
+                if missing_in_ws:
+                    errors.append(f"elden_state.toml missing roadmap track(s): {missing_in_ws}")
+                if extra_in_ws:
+                    errors.append(f"elden_state.toml has unknown roadmap track(s) not in config/roadmap.toml: {extra_in_ws}")
 
         agents_path = ws_root / "AGENTS.md"
         if agents_path.is_file() and agents_path.stat().st_size > MAX_AGENTS_MD_BYTES:
@@ -412,7 +469,7 @@ def main() -> int:
     print(
         f"=== STRUCTURED SPEC & PITFALL GUARD GATE ===\n"
         f"  Experiments: #{stats.get('experiments')} | Latest KNOWN_GOOD: {stats.get('latest_known_good')}\n"
-        f"  Pitfalls   : {stats.get('code_guarded_pitfalls')}/{stats.get('registered_pitfalls')} code-guarded | Unit tests: {stats.get('public_unit_tests')}"
+        f"  Pitfalls   : {stats.get('code_guarded_pitfalls')}/{stats.get('registered_pitfalls')} code-guarded | Roadmap tracks: {stats.get('roadmap_tracks', 0)} | Unit tests: {stats.get('public_unit_tests')}"
     )
     if errors:
         for e in errors:

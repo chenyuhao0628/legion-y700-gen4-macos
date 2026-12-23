@@ -103,8 +103,10 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
     data = info["raw"]
     drivers_set = set(info["drivers"])
 
-    # 1. Banned modules — absolute hard fail
-    banned = cfg["modules"]["banned_bundle_ids"]
+    # 1. Banned modules — absolute hard fail (plus audio opt-in ban on non-AW88461 profiles)
+    banned = list(cfg["modules"]["banned_bundle_ids"])
+    if not prof.get("require_elden_aw88461", False):
+        banned.extend(cfg["modules"].get("audio_opt_in_bundle_ids", ["org.erhai.driver.ErhaiAudio", "org.erhai.driver.ErhaiAudioOutput"]))
     leaked = [b for b in banned if b in drivers_set or b.encode("ascii") in data]
     if leaked:
         errors.append(f"BANNED module(s) leaked into {path.name}: {leaked}")
@@ -336,6 +338,36 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
         banned_vpu_hex = fw.get("oplus_vpu35_sha256_banned", "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65")
         if bytes.fromhex(banned_vpu_hex) in data:
             errors.append(f"BANNED OnePlus vpu35_4v.mbn SHA-256 ({banned_vpu_hex[:12]}...) still present in {path.name}!")
+
+    # Stage 4 Batch 6 binary safety gate: dual AW88461 audio must carry Lenovo ACF pin & zero AW88261
+    if prof.get("require_elden_aw88461", False):
+        if b"EldenAw88461:" not in data:
+            errors.append(f"AUDIO SAFETY REDLINE: 'EldenAw88461:' marker NOT found in {path.name} (refusing unadapted ErhaiAudio)")
+        if b"all six AW88261" in data or b"ErhaiAudio: amp probe bus" in data:
+            errors.append(f"AUDIO SAFETY REDLINE: BANNED OnePlus AW88261 strings leaked into {path.name}!")
+        acf_hex = fw.get("aw88461_acf_sha256")
+        if not acf_hex:
+            errors.append("Lenovo AW88461 ACF pin (firmware.aw88461_acf_sha256) missing in elden_config.toml")
+        elif bytes.fromhex(acf_hex) not in data:
+            errors.append(f"Lenovo AW88461 ACF SHA-256 ({acf_hex[:12]}...) NOT found in {path.name}")
+        banned_acf_hex = fw.get("oplus_aw88261_acf_sha256_banned", "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7")
+        if bytes.fromhex(banned_acf_hex) in data:
+            errors.append(f"BANNED OnePlus aw88261_acf.bin SHA-256 ({banned_acf_hex[:12]}...) still present in {path.name}!")
+        if info["boot_args"]:
+            tokens = set(info["boot_args_tokens"])
+            amode_vals = [t.split("=", 1)[1] for t in tokens if t.startswith("elden-audio=")]
+            if not amode_vals or amode_vals[0] not in ("1", "2"):
+                errors.append(f"AUDIO SAFETY REDLINE: require_elden_aw88461 profile must set elden-audio=1 or 2 (got {amode_vals})")
+            atten_vals = [t.split("=", 1)[1] for t in tokens if t.startswith("elden-audio-atten=")]
+            if atten_vals:
+                try:
+                    atten_n = int(atten_vals[0], 0)
+                    if atten_n < 107:
+                        errors.append(
+                            f"AUDIO SAFETY REDLINE: elden-audio-atten={atten_n} < 107 (~-9 dB anti-burnout floor)!"
+                        )
+                except ValueError:
+                    errors.append(f"Unparseable elden-audio-atten={atten_vals[0]}")
 
     summary = {k: v for k, v in info.items() if k != "raw"}
     summary["caution_drivers"] = caution
@@ -818,6 +850,32 @@ def check_policy_sleep_transition_guard(patch_text: str) -> list[str]:
         errors.append("POLICY GUARD: Policy.h missing kSleepTransitionMs pending-sleep cancellation guard")
     if idx_off != -1 and idx_sleep_added != -1 and idx_off > idx_sleep_added:
         errors.append("POLICY GUARD: Screen::off check must precede !in.sleepOn")
+    return errors
+
+
+def check_aw88461_audio_patch(patch_text: str) -> list[str]:
+    """Verify dual AW88461 + Secondary MI2S SD1 audio patch enforces anti-burnout attenuation >= 107,
+    sticky fault detection (0x080a), soft-reset recovery (0x55aa), and I2S Sink 0x0700100A / PRM 0x102."""
+    errors: list[str] = []
+    logic = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461Logic.h")
+    if not logic:
+        errors.append("AUDIO PATCH REDLINE: missing drivers/soc/audio/Aw88461Logic.h in source patch")
+    else:
+        for tok in (
+            "kChipId        = 0x2308u",
+            "kSoftResetVal  = 0x55aau",
+            "kSysstFaults     = 0x080au",
+            "kMinHardwareAtten     = 107u",
+            "clampAttenuation(",
+        ):
+            if tok not in logic:
+                errors.append(f"AUDIO PATCH REDLINE: Aw88461Logic.h missing {tok}")
+    ar_h = _extract_patch_section(patch_text, "drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h")
+    if not ar_h or "0x0700100Au" not in ar_h or "0x102u" not in ar_h:
+        errors.append("AUDIO PATCH REDLINE: Sm8750AudioReach.h missing I2S Sink 0x0700100A or PRM clock 0x102")
+    ar_c = _extract_patch_section(patch_text, "drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c")
+    if not ar_c or "0x08001019u" not in ar_c:
+        errors.append("AUDIO PATCH REDLINE: Sm8750AudioReach.c missing PARAM_I2S_INTF 0x08001019")
     return errors
 
 

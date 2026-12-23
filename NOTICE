@@ -31,14 +31,15 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750UsbHost, Sm8750XhciHost,
    Sm8750Wifi, etc.), Sm8750DisplayFollow.h / TouchDisplaySync.h / ControllerLoan.h,
    and build pipeline.
-   The patch in patches/onepluspad-2pro-macos-v0.14.0-elden.patch applies cleanly
-   on top of v0.14.0 and preserves all upstream SPDX headers and attribution.
+   The patches in patches/onepluspad-2pro-macos-v0.14.0-elden.patch and
+   patches/onepluspad-2pro-macos-v0.14.1-elden.patch apply cleanly on top of
+   v0.14.0 / v0.14.1 (f28ed30) and preserve all upstream SPDX headers and attribution.
 
 2. xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux
    Role: Mainline Linux device tree (DTS) and hardware bring-up reference for
    Lenovo Legion Y700 Gen 4 (TB322FC / elden), documenting dual USB-C muxing
-   (TLMM GPIO 29), external NXP PTN3222 eUSB2 repeater, display geometry, and
-   peripheral pinouts/rails.
+   (TLMM GPIO 29), external NXP PTN3222 eUSB2 repeater, FSA4480 SBU muxes,
+   display geometry, and peripheral pinouts/rails.
 
 3. jerry-2009/UNIXNU_elden
    Role: Board-specific UniXNU reference for TB322FC (elden), including WCN7851
@@ -46,5 +47,19 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    idle-link cookies, SW2WBM ringId=121, OEM-WIRE WMI extensions), AW99706
    backlight register details, and WCN7851 Bluetooth firmware conventions.
 
-4. Droid-VM/macOS-DroidVM, lenzhang/UniXNU-xiaomipad8pro, Mesa / Turnip
+4. GuangYiDing/OPPO-Pad-Mini-macOS-Release
+   License: BSD-2-Clause-Patent
+   Role: Original OPDUnlock Liquid Glass AuthorizationPlugin architecture
+   (PBKDF2+AES-256-GCM hardware-bound vault, PIN/3x3 pattern UI, audiomxd
+   UID-0 spin guard), adapted for Lenovo Legion Y700 Gen 4 in tools/EldenUnlock/.
+
+5. miaoyu114514-coder/Y700-macOS
+   License: BSD-2-Clause-Patent
+   Role: Reference for Lenovo Legion Y700 Gen 4 Secondary MI2S SD1 speaker
+   AudioReach routing (I2S Sink 0x0700100A / PARAM_I2S_INTF 0x08001019) and
+   AW88461 hardware volume attenuation protection concept, cleanly implemented
+   with Linux aw88461.c register semantics and ELDEN_SAFETY_GUARD_V2 pre-flash
+   gates in drivers/soc/audio/Aw88461*.
+
+6. Droid-VM/macOS-DroidVM, lenzhang/UniXNU-xiaomipad8pro, Mesa / Turnip
    (Freedreno), and the broader Qualcomm SM8750 mainline Linux community.

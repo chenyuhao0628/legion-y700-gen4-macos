@@ -65,6 +65,9 @@ def build_synthetic_boot_bin(
     if prof.get("require_lenovo_video"):
         parts.append(bytes.fromhex(fw["vpu35_mbn_sha256"]))
         parts.append(fw["vpu35_mbn_name"].encode("ascii") + b"\x00")
+    if prof.get("require_elden_aw88461"):
+        parts.append(b"EldenAw88461: stereo AW88461\x00")
+        parts.append(bytes.fromhex(fw["aw88461_acf_sha256"]))
 
     for b in extra_blobs or []:
         parts.append(b)
@@ -671,7 +674,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     def test_readme_reflects_current_profile_and_has_no_stale_counts(self) -> None:
         """Catch: Keep README reproduction commands and counts aligned with the latest KNOWN_GOOD."""
         readme = (REPO_ROOT / "README.md").read_text()
-        self.assertIn("gpu_touch_wifi_usb_s4b5g_elden_clean", readme)
+        self.assertIn("gpu_touch_wifi_usb_s4b6b_audio", readme)
         for stale in ("18 轮试验台账", "12 个真机踩坑复盘", "21 项门禁"):
             self.assertNotIn(stale, readme, f"README.md still contains stale count marker: {stale}")
 
@@ -904,6 +907,100 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         status_swift = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text()
         self.assertIn("/Users/Shared/elden-refresh.json", status_swift)
         self.assertNotIn('write(to: url, options: .atomic)', status_swift)
+
+    def test_v0141_rebased_patch_invariants_and_zero_binaries(self) -> None:
+        """Verify rebased v0.14.1 patch is pure-text and preserves all core elden hardware safety invariants."""
+        p141 = REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch"
+        self.assertTrue(p141.is_file(), "Missing rebased v0.14.1 elden patch")
+        txt = p141.read_text()
+        self.assertNotIn("Binary files ", txt)
+        self.assertNotIn("GIT binary patch", txt)
+        self.assertEqual(vr.check_bt_vsc_and_ibs_patch(txt), [])
+        self.assertEqual(vr.check_aw99706_patch(txt), [])
+        self.assertEqual(vr.check_aw88461_audio_patch(txt), [])
+        self.assertEqual(vr.check_virtual_kbd_hid_patch(txt), [])
+        self.assertEqual(vr.check_wls_rx_whitelist_patch(txt), [])
+        self.assertEqual(vr.check_policy_sleep_transition_guard(txt), [])
+        self.assertEqual(vr.check_thermal_board_source(vr._extract_patch_section(txt, "drivers/soc/thermal/ErhaiThermalBoard.h")), [])
+        self.assertEqual(vr.check_wifi_link_cookie_patch(vr._extract_patch_section(txt, "drivers/soc/wifi/Sm8750Wifi/WifiDp.h")), [])
+        ng = vr._extract_patch_section(txt, "drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
+        self.assertEqual(vr.check_compose_band_zero_alloc(ng), [])
+        self.assertEqual(vr.check_compose_band_strict_zero_alloc(ng), [])
+
+    def test_elden_unlock_suite_localization_and_safety(self) -> None:
+        """Verify EldenUnlock uses TB322FC 1904x3040 geometry, erhai defaults, zero Goodix HID leaks, and ships 1s AuthDB recovery."""
+        u_dir = REPO_ROOT / "tools/EldenUnlock"
+        for req in (
+            "EldenUnlockCore.h",
+            "EldenAudioSpinGuard.h",
+            "EldenUnlockSystem.h",
+            "elden-unlockd.mm",
+            "elden-unlock-ctl.mm",
+            "org.elden.unlockd.plist",
+            "restore_authdb.sh",
+            "build_elden_unlock.sh",
+            "Plugin/EldenUnlockBridge.h",
+            "Plugin/EldenUnlockMechanism.mm",
+            "Plugin/EldenPatternGridView.swift",
+            "Plugin/EldenPinPadView.swift",
+            "Preview/EldenUnlockPreview.mm",
+            "tests/test_elden_unlock_core.cpp",
+        ):
+            self.assertTrue((u_dir / req).is_file(), f"Missing EldenUnlock file: {req}")
+        core = (u_dir / "EldenUnlockCore.h").read_text()
+        self.assertIn("kEldenPanelShortPx       = 1904u", core)
+        self.assertIn("kEldenPanelLongPx        = 3040u", core)
+        self.assertIn('kDefaultUser          = "erhai"', core)
+        sys_h = (u_dir / "EldenUnlockSystem.h").read_text()
+        self.assertNotIn("0x27c6", sys_h)
+        self.assertNotIn("0x9969", sys_h)
+        self.assertIn("EldenUnlockPlugin:pin", sys_h)
+
+    def test_aw88461_audio_binary_safety_gates(self) -> None:
+        """Pitfall #31: Dual AW88461 source + binary gate: blocks AW88261/atten<107, enforces MI2S SD1 & Lenovo ACF."""
+        # 0. Source patch carries clean Aw88461 + MI2S SD1 + ELDEN_SAFETY_GUARD_V2 invariants
+        self.assertEqual(vr.check_aw88461_audio_patch(self.patch_text), [])
+
+        # 1. Non-AW88461 profile still strictly bans ErhaiAudio
+        leaked_audio = build_synthetic_boot_bin(
+            self.cfg, "gpu_touch_wifi_usb_s4b5g_elden_clean", extra_blobs=[b"org.erhai.driver.ErhaiAudio\x00"]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(leaked_audio)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b5g_elden_clean")
+            self.assertTrue(any("BANNED module" in e for e in errs))
+
+        # 2. Clean Stage-2 AW88461 profile passes
+        clean = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(clean)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertEqual(errs, [], f"Unexpected AW88461 gate errors: {errs}")
+
+        # 3. AW88461 profile blocks leaked OnePlus AW88261 string
+        bad_amp = build_synthetic_boot_bin(
+            self.cfg, "gpu_touch_wifi_usb_s4b6b_audio", extra_blobs=[b"all six AW88261 identified\x00"]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(bad_amp)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("AW88261" in e for e in errs))
+
+        # 4. AW88461 profile blocks dangerous hardware attenuation < 107
+        extra = [
+            "elden-audio-atten=50" if t.startswith("elden-audio-atten=") else t
+            for t in self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]["extra_boot_args"]
+        ]
+        bad_args = " ".join(self.cfg["modules"]["required_boot_args"] + extra + ["erhai-boot-guard=300"])
+        bad_atten = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio", boot_args_override=bad_args)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(bad_atten)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("elden-audio-atten=50 < 107" in e for e in errs))
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

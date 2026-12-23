@@ -141,6 +141,11 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
             rep.fail("Power-key wake & sleep-transition guard", "; ".join(pol_errs))
         else:
             rep.ok("Power-key wake & sleep-transition guard", "Screen::off wake + kSleepTransitionMs cancel guard present")
+        aw_errs = _vr.check_aw88461_audio_patch(ptxt)
+        if aw_errs:
+            rep.fail("Dual AW88461 audio & MI2S SD1 guards", "; ".join(aw_errs))
+        else:
+            rep.ok("Dual AW88461 audio & MI2S SD1 guards", "Aw88461.o only + SE9 GPIO 4/5 + MI2S SD1 + atten>=107 present")
     else:
         rep.fail("source patch snapshot", f"missing or empty: {PATCH_PATH}")
 
@@ -177,11 +182,11 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
         else:
             proc = subprocess.run(
                 [sys.executable, str(VERIFY_SCRIPT), "--config", str(cfg_path),
-                 "--boot-bin", str(kg.resolve()), "--profile", "gpu_touch_wifi_usb_s4b5g_elden_clean", "--xml", str(xml)],
+                 "--boot-bin", str(kg.resolve()), "--profile", "gpu_touch_wifi_usb_s4b6b_audio", "--xml", str(xml)],
                 capture_output=True, text=True,
             )
             if proc.returncode == 0:
-                rep.ok("KNOWN_GOOD hard gate", f"{kg.resolve().parent.name} PASS (s4b5g_elden_clean)")
+                rep.ok("KNOWN_GOOD hard gate", f"{kg.resolve().parent.name} PASS (s4b6b_audio)")
             else:
                 rep.fail("KNOWN_GOOD hard gate", (proc.stdout + proc.stderr).strip().splitlines()[-1])
 
@@ -194,7 +199,7 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
         docker_img = os.environ.get("ELDEN_DOCKER_IMG", hosts["docker_image"])
         cmd = (
             f"set -e; "
-            f"grep -q 'ELDEN_SAFETY_GUARD_V1' {repo_dir}/tools/build-support/collection.py && echo GUARD_OK; "
+            f"grep -Eq 'ELDEN_SAFETY_GUARD_V[12]' {repo_dir}/tools/build-support/collection.py && echo GUARD_OK; "
             f"test -f {out_dir}/desktop/volumes/disk.img && stat -c 'DISK_OK %s' {out_dir}/desktop/volumes/disk.img; "
             f"docker image inspect {docker_img} >/dev/null 2>&1 && echo DOCKER_OK"
         )
@@ -268,6 +273,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("THERM", "dmesg | grep 'Sm8750Thermal: thermal state' | tail -n 1; dmesg | grep 'Sm8750Thermal: XO ' | tail -n 1"),
         ("BT", "ioreg -rc Sm8750Bluetooth -d 1 | grep -E 'bt-state|ibs|resyncs' | head -n 6"),
         ("BL", "ioreg -rc ErhaiBacklight -d 1 | grep -E 'backlight-chip|aw99706-code|aw99706-error' | head -n 6"),
+        ("AUDIO", "ioreg -rc ErhaiAudio -d 1 | grep -E 'EldenAudio|PlaybackAmplifiers|PlaybackLastDroppedFrames' | head -n 6"),
         ("EN0", "ifconfig en0 2>&1 | grep -E 'inet |status:'"),
         ("EN1", "ifconfig en1 2>&1 | grep -E 'status:|ether '"),
         ("PING", f"ping -c 2 -W 2000 {ping_target} 2>&1 | tail -n 2"),
@@ -383,6 +389,15 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
             rep.ok("Backlight (AW99706)", "aw99706 active, err=0")
         else:
             rep.warn("Backlight (AW99706)", bl.replace("\n", " | ")[:120])
+
+    aud = section("AUDIO")
+    if '"EldenAudioAmp" = "AW88461"' in aud:
+        m_att = re.search(r'"EldenAudioAtten"\s*=\s*(\d+)', aud)
+        att_val = int(m_att.group(1)) if m_att else -1
+        if '"PlaybackAmplifiers" = "ready"' in aud and att_val >= 107:
+            rep.ok("Built-in Audio (AW88461)", f"AW88461 ready, atten={att_val} (>=107)")
+        else:
+            rep.fail("Built-in Audio (AW88461)", aud.replace("\n", " | ")[:140])
 
     en0 = section("EN0")
     m_ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", en0)

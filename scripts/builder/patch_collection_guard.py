@@ -12,9 +12,10 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-GUARD_MARKER = "# ELDEN_SAFETY_GUARD_V1"
-GUARD_BLOCK = """# ELDEN_SAFETY_GUARD_V1
-_ELDEN_BANNED = frozenset({'ErhaiPump', 'ErhaiAudio', 'ErhaiAudioOutput', 'ErhaiPenCharger', 'ErhaiKeyboard'})
+GUARD_MARKER = "# ELDEN_SAFETY_GUARD_V2"
+GUARD_BLOCK = """# ELDEN_SAFETY_GUARD_V2
+_ELDEN_BANNED = frozenset({'ErhaiPump', 'ErhaiPenCharger', 'ErhaiKeyboard'})
+_ELDEN_AUDIO_MODS = frozenset({'ErhaiAudio', 'ErhaiAudioOutput'})
 if os.environ.get('ERHAI_BOARD') == 'elden':
     _raw_mods = os.environ.get('ELDEN_MODULES', '').strip()
     if not _raw_mods:
@@ -27,6 +28,19 @@ if os.environ.get('ERHAI_BOARD') == 'elden':
         _leaked = sorted(_ELDEN_BANNED.intersection(MODULES))
         if _leaked:
             raise RuntimeError(f"REFUSING TO LINK: banned erhai hazard module(s) in ELDEN_MODULES: {_leaked}")
+        _audio_req = sorted(_ELDEN_AUDIO_MODS.intersection(MODULES))
+        if _audio_req:
+            if os.environ.get('ELDEN_AUDIO_AW88461') != '1':
+                raise RuntimeError(
+                    f"REFUSING TO LINK: {_audio_req} requires ELDEN_AUDIO_AW88461=1 (verified AW88461 build)"
+                )
+            _out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith('-') else None
+            if _out_dir is not None and _out_dir.is_dir():
+                _aud_dir = _out_dir / 'native-kexts/ErhaiAudio'
+                if not (_aud_dir / 'Aw88461.o').is_file() or (_aud_dir / 'Aw88261.o').exists():
+                    raise RuntimeError(
+                        f"REFUSING TO LINK: {_aud_dir} must contain Aw88461.o and ZERO Aw88261.o"
+                    )
 elif os.environ.get('ELDEN_MODULES'):
     MODULES = tuple(m.strip() for m in os.environ['ELDEN_MODULES'].split(',') if m.strip())
 """
