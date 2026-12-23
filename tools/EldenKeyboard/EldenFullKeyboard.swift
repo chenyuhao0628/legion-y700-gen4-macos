@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenKeyboard.app v2.1 — Standalone Full 6-Row Mac Liquid Glass Floating Virtual Keyboard
+// EldenKeyboard.app v3.1 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
-// Features:
-//   - Non-activating draggable floating NSPanel (never steals text focus; never auto-blocks on launch)
-//   - Big unmistakable top-right X close button, size presets, shortcut strip, mute toggle
-//   - Tactile visual feedback: guaranteed >=130 ms press highlight + floating enlarged keycap callout
-//     bubble above the tapped key + optional crisp click sound
-//   - Full 6-row ANSI Mac layout: Esc/F1..F12/Del, ` 1..0 - = Backspace, Tab Q..P [ ] \,
-//     Caps A..L ; ' Enter, Shift Z../ Shift, Globe(中/英) Ctrl Opt Cmd Space Cmd Opt Left Up Down Right
-//   - macOS SCIM Pinyin-safe CGEventPost (12 ms realistic key press pulse + ANSI keyboardType=40)
-//   - Carbon TIS direct input-source cycling for 🌐 中/英
+// Design rules:
+//   - STRICT ZERO EMOJI: every icon is a monochrome vector macOS SF Symbol tinted dynamically.
+//   - Isolated CGEventSource(stateID: .privateState): zero stuck modifiers, clean SCIM Pinyin.
+//   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
+//   - Full 6-row macOS layout with native Brightness / Mission Control / Spotlight / Media / Volume row.
 
 import AppKit
 import ApplicationServices
@@ -21,8 +17,21 @@ import Foundation
 
 // MARK: - Key Specification
 
+private enum MediaKeyType: Int32 {
+    case soundUp        = 0
+    case soundDown      = 1
+    case brightnessUp   = 2
+    case brightnessDown = 3
+    case mute           = 7
+    case play           = 16
+    case next           = 17
+    case previous       = 18
+}
+
 private enum KeyAction {
     case vk(CGKeyCode)
+    case combo(CGKeyCode, CGEventFlags)
+    case media(MediaKeyType)
     case modifier(ModKind)
     case capsLock
     case globe
@@ -53,6 +62,10 @@ private struct KeyDef {
     let label: String
     let shiftLabel: String?
     let secondaryTop: String?
+    let subLabel: String?
+    let fnVk: CGKeyCode?
+    let sfSymbol: String?
+    let activeSfSymbol: String?
     let weight: CGFloat
     let action: KeyAction
     let style: KeyStyle
@@ -60,9 +73,13 @@ private struct KeyDef {
 
     init(
         _ id: String,
-        _ label: String,
+        _ label: String = "",
         shift: String? = nil,
         top: String? = nil,
+        sub: String? = nil,
+        fnVk: CGKeyCode? = nil,
+        symbol: String? = nil,
+        activeSymbol: String? = nil,
         w: CGFloat = 1.0,
         action: KeyAction,
         style: KeyStyle = .normal,
@@ -72,6 +89,10 @@ private struct KeyDef {
         self.label = label
         self.shiftLabel = shift
         self.secondaryTop = top
+        self.subLabel = sub
+        self.fnVk = fnVk
+        self.sfSymbol = symbol
+        self.activeSfSymbol = activeSymbol
         self.weight = w
         self.action = action
         self.style = style
@@ -85,7 +106,7 @@ private enum StickyState {
     case locked
 }
 
-// MARK: - Lightweight Synthesized Key Click Sound (Zero External Audio Files)
+// MARK: - Synthesized 8 ms Mechanical Click Sound
 
 private final class KeyClickPlayer {
     var enabled: Bool = true
@@ -103,7 +124,7 @@ private final class KeyClickPlayer {
         let node = AVAudioPlayerNode()
         let sr: Double = 44100
         guard let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1) else { return }
-        let frames = AVAudioFrameCount(sr * 0.008) // 8 ms crisp damped mechanical click
+        let frames = AVAudioFrameCount(sr * 0.008)
         guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else { return }
         buf.frameLength = frames
         if let ch = buf.floatChannelData?[0] {
@@ -111,7 +132,7 @@ private final class KeyClickPlayer {
                 let t = Double(i) / sr
                 let env = exp(-t * 520.0)
                 let wave = sin(2.0 * .pi * 1650.0 * t) * 0.65 + sin(2.0 * .pi * 3400.0 * t) * 0.35
-                ch[i] = Float(wave * env * 0.22)
+                ch[i] = Float(wave * env * 0.20)
             }
         }
         eng.attach(node)
@@ -134,13 +155,13 @@ private final class KeyClickPlayer {
     }
 }
 
-// MARK: - Carbon Input Source Helper (🌐 中/英)
+// MARK: - Carbon Input Source Helper
 
 private final class InputSourceHelper {
     static func currentShortBadge() -> String {
         guard let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
               let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else {
-            return "🌐"
+            return ""
         }
         let sid = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
         let lower = sid.lowercased()
@@ -181,43 +202,22 @@ private final class InputSourceHelper {
     }
 }
 
-// MARK: - SCIM-Safe Key Event Injector (CGEventPost)
+// MARK: - Zero-Stuck-Modifier Key & Media Injector (Isolated .privateState)
 
 private final class KeyInjector {
     private let queue = DispatchQueue(label: "org.elden.keyboard.post", qos: .userInteractive)
 
-    func tapKey(_ vk: CGKeyCode, flags: CGEventFlags = []) {
+    func releaseAllStuckModifiers() {
         queue.async {
-            let src = CGEventSource(stateID: .hidSystemState)
-            // ANSI physical keyboard type (40) ensures HIToolbox & SCIM Pinyin resolve US ANSI layout cleanly.
-            src?.keyboardType = 40
-
-            let modVks: [(CGEventFlags, CGKeyCode)] = [
-                (.maskCommand, CGKeyCode(kVK_Command)),
-                (.maskShift, CGKeyCode(kVK_Shift)),
-                (.maskAlternate, CGKeyCode(kVK_Option)),
-                (.maskControl, CGKeyCode(kVK_Control)),
+            let src = CGEventSource(stateID: .privateState)
+            let vks: [CGKeyCode] = [
+                CGKeyCode(kVK_Command), CGKeyCode(kVK_RightCommand),
+                CGKeyCode(kVK_Control), CGKeyCode(kVK_RightControl),
+                CGKeyCode(kVK_Option),  CGKeyCode(kVK_RightOption),
+                CGKeyCode(kVK_Shift),   CGKeyCode(kVK_RightShift),
             ]
-            for (f, mvk) in modVks where flags.contains(f) {
-                if let e = CGEvent(keyboardEventSource: src, virtualKey: mvk, keyDown: true) {
-                    e.type = .flagsChanged
-                    e.flags = flags
-                    e.post(tap: .cghidEventTap)
-                }
-            }
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: true) {
-                if !flags.isEmpty { down.flags = flags }
-                down.post(tap: .cghidEventTap)
-            }
-            // 12 ms realistic key-down hold so HIToolbox / SCIM Pinyin never drops a 0-us pulse.
-            usleep(12_000)
-            if let up = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: false) {
-                if !flags.isEmpty { up.flags = flags }
-                up.post(tap: .cghidEventTap)
-            }
-            for (f, mvk) in modVks.reversed() where flags.contains(f) {
-                if let e = CGEvent(keyboardEventSource: src, virtualKey: mvk, keyDown: false) {
-                    e.type = .flagsChanged
+            for vk in vks {
+                if let e = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: false) {
                     e.flags = []
                     e.post(tap: .cghidEventTap)
                 }
@@ -225,31 +225,99 @@ private final class KeyInjector {
         }
     }
 
-    func toggleCapsLock() {
-        tapKey(CGKeyCode(kVK_CapsLock), flags: [])
+    func tapKey(_ vk: CGKeyCode, flags: CGEventFlags = []) {
+        queue.async {
+            let src = CGEventSource(stateID: .privateState)
+            src?.keyboardType = 40
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: true) {
+                down.flags = flags
+                down.post(tap: .cghidEventTap)
+            }
+            usleep(10_000)
+            if let up = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: false) {
+                up.flags = flags
+                up.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    func tapMediaKey(_ key: MediaKeyType) {
+        queue.async {
+            let postAux: (Int32) -> Void = { state in
+                let data1 = Int((key.rawValue << 16) | (state << 8))
+                if let ev = NSEvent.otherEvent(
+                    with: .systemDefined,
+                    location: .zero,
+                    modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state << 8)),
+                    timestamp: 0,
+                    windowNumber: 0,
+                    context: nil,
+                    subtype: 8,
+                    data1: data1,
+                    data2: -1
+                ), let cg = ev.cgEvent {
+                    cg.post(tap: .cghidEventTap)
+                }
+            }
+            postAux(0x0A)
+            usleep(10_000)
+            postAux(0x0B)
+        }
     }
 }
 
-// MARK: - Full 6-Row ANSI Mac Layout Builder
+// MARK: - SF Symbol Vector Drawing Helper (Monochrome, Zero Emoji)
+
+@MainActor
+private func renderSymbol(
+    _ name: String,
+    in rect: CGRect,
+    pointSize: CGFloat,
+    weight: NSFont.Weight = .medium,
+    color: NSColor
+) {
+    let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+    guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else {
+        return
+    }
+    let tinted = NSImage(size: base.size, flipped: false) { dst in
+        base.draw(in: dst)
+        color.set()
+        dst.fill(using: .sourceAtop)
+        return true
+    }
+    let sz = base.size
+    let drawRect = CGRect(
+        x: round(rect.midX - sz.width / 2),
+        y: round(rect.midY - sz.height / 2),
+        width: sz.width,
+        height: sz.height
+    )
+    tinted.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+}
+
+// MARK: - Full 6-Row Native macOS ANSI Layout (100% SF Symbols, Zero Emoji)
 
 private enum FullMacLayout {
     static let rows: [[KeyDef]] = [
+        // Row 1: Authentic MacBook Function Row (SF Symbol + F1..F12 sub-label; fn toggle sends raw F1..F12)
         [
-            KeyDef("esc", "esc", w: 1.25, action: .vk(CGKeyCode(kVK_Escape)), style: .function),
-            KeyDef("f1",  "F1",  w: 1.0, action: .vk(CGKeyCode(kVK_F1)),  style: .function),
-            KeyDef("f2",  "F2",  w: 1.0, action: .vk(CGKeyCode(kVK_F2)),  style: .function),
-            KeyDef("f3",  "F3",  w: 1.0, action: .vk(CGKeyCode(kVK_F3)),  style: .function),
-            KeyDef("f4",  "F4",  w: 1.0, action: .vk(CGKeyCode(kVK_F4)),  style: .function),
-            KeyDef("f5",  "F5",  w: 1.0, action: .vk(CGKeyCode(kVK_F5)),  style: .function),
-            KeyDef("f6",  "F6",  w: 1.0, action: .vk(CGKeyCode(kVK_F6)),  style: .function),
-            KeyDef("f7",  "F7",  w: 1.0, action: .vk(CGKeyCode(kVK_F7)),  style: .function),
-            KeyDef("f8",  "F8",  w: 1.0, action: .vk(CGKeyCode(kVK_F8)),  style: .function),
-            KeyDef("f9",  "F9",  w: 1.0, action: .vk(CGKeyCode(kVK_F9)),  style: .function),
-            KeyDef("f10", "F10", w: 1.0, action: .vk(CGKeyCode(kVK_F10)), style: .function),
-            KeyDef("f11", "F11", w: 1.0, action: .vk(CGKeyCode(kVK_F11)), style: .function),
-            KeyDef("f12", "F12", w: 1.0, action: .vk(CGKeyCode(kVK_F12)), style: .function),
-            KeyDef("del", "⌦",   w: 1.45, action: .vk(CGKeyCode(kVK_ForwardDelete)), style: .function, repeat: true),
+            KeyDef("esc",  "esc", w: 1.25, action: .vk(CGKeyCode(kVK_Escape)), style: .function),
+            KeyDef("brdn", sub: "F1",  fnVk: CGKeyCode(kVK_F1),  symbol: "sun.min",             w: 1.0, action: .media(.brightnessDown), style: .function, repeat: true),
+            KeyDef("brup", sub: "F2",  fnVk: CGKeyCode(kVK_F2),  symbol: "sun.max",             w: 1.0, action: .media(.brightnessUp),   style: .function, repeat: true),
+            KeyDef("mc",   sub: "F3",  fnVk: CGKeyCode(kVK_F3),  symbol: "rectangle.3.group",   w: 1.0, action: .combo(CGKeyCode(kVK_UpArrow), .maskControl), style: .function),
+            KeyDef("spot", sub: "F4",  fnVk: CGKeyCode(kVK_F4),  symbol: "magnifyingglass",     w: 1.0, action: .combo(CGKeyCode(kVK_Space), .maskCommand),   style: .function),
+            KeyDef("f5",   sub: "F5",  fnVk: CGKeyCode(kVK_F5),  symbol: "mic",                 w: 1.0, action: .vk(CGKeyCode(kVK_F5)),  style: .function),
+            KeyDef("f6",   sub: "F6",  fnVk: CGKeyCode(kVK_F6),  symbol: "moon",                w: 1.0, action: .vk(CGKeyCode(kVK_F6)),  style: .function),
+            KeyDef("prev", sub: "F7",  fnVk: CGKeyCode(kVK_F7),  symbol: "backward.fill",       w: 1.0, action: .media(.previous),       style: .function),
+            KeyDef("play", sub: "F8",  fnVk: CGKeyCode(kVK_F8),  symbol: "playpause.fill",      w: 1.0, action: .media(.play),           style: .function),
+            KeyDef("next", sub: "F9",  fnVk: CGKeyCode(kVK_F9),  symbol: "forward.fill",        w: 1.0, action: .media(.next),           style: .function),
+            KeyDef("mute", sub: "F10", fnVk: CGKeyCode(kVK_F10), symbol: "speaker.slash.fill",  w: 1.0, action: .media(.mute),           style: .function),
+            KeyDef("vold", sub: "F11", fnVk: CGKeyCode(kVK_F11), symbol: "speaker.wave.1.fill", w: 1.0, action: .media(.soundDown),      style: .function, repeat: true),
+            KeyDef("volu", sub: "F12", fnVk: CGKeyCode(kVK_F12), symbol: "speaker.wave.3.fill", w: 1.0, action: .media(.soundUp),        style: .function, repeat: true),
+            KeyDef("del",  symbol: "delete.right",               w: 1.45, action: .vk(CGKeyCode(kVK_ForwardDelete)), style: .function, repeat: true),
         ],
+        // Row 2: Number Row
         [
             KeyDef("grave", "`", shift: "~", top: "~", action: .vk(CGKeyCode(kVK_ANSI_Grave))),
             KeyDef("n1",    "1", shift: "!", top: "!", action: .vk(CGKeyCode(kVK_ANSI_1))),
@@ -264,10 +332,11 @@ private enum FullMacLayout {
             KeyDef("n0",    "0", shift: ")", top: ")", action: .vk(CGKeyCode(kVK_ANSI_0))),
             KeyDef("minus", "-", shift: "_", top: "_", action: .vk(CGKeyCode(kVK_ANSI_Minus))),
             KeyDef("equal", "=", shift: "+", top: "+", action: .vk(CGKeyCode(kVK_ANSI_Equal))),
-            KeyDef("bs",    "⌫", w: 1.7, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true),
+            KeyDef("bs",    symbol: "delete.left", w: 1.7, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true),
         ],
+        // Row 3: Tab + QWERTY + Brackets
         [
-            KeyDef("tab", "⇥", w: 1.5, action: .vk(CGKeyCode(kVK_Tab)), style: .function),
+            KeyDef("tab", symbol: "arrow.right.to.line", w: 1.5, action: .vk(CGKeyCode(kVK_Tab)), style: .function),
             KeyDef("q", "q", shift: "Q", action: .vk(CGKeyCode(kVK_ANSI_Q))),
             KeyDef("w", "w", shift: "W", action: .vk(CGKeyCode(kVK_ANSI_W))),
             KeyDef("e", "e", shift: "E", action: .vk(CGKeyCode(kVK_ANSI_E))),
@@ -282,8 +351,9 @@ private enum FullMacLayout {
             KeyDef("rb", "]", shift: "}", top: "}", action: .vk(CGKeyCode(kVK_ANSI_RightBracket))),
             KeyDef("bsl", "\\", shift: "|", top: "|", w: 1.2, action: .vk(CGKeyCode(kVK_ANSI_Backslash))),
         ],
+        // Row 4: Caps + ASDF + Punctuation + Return
         [
-            KeyDef("caps", "⇪", w: 1.75, action: .capsLock, style: .function),
+            KeyDef("caps", symbol: "capslock", activeSymbol: "capslock.fill", w: 1.75, action: .capsLock, style: .function),
             KeyDef("a", "a", shift: "A", action: .vk(CGKeyCode(kVK_ANSI_A))),
             KeyDef("s", "s", shift: "S", action: .vk(CGKeyCode(kVK_ANSI_S))),
             KeyDef("d", "d", shift: "D", action: .vk(CGKeyCode(kVK_ANSI_D))),
@@ -295,10 +365,11 @@ private enum FullMacLayout {
             KeyDef("l", "l", shift: "L", action: .vk(CGKeyCode(kVK_ANSI_L))),
             KeyDef("semi", ";", shift: ":", top: ":", action: .vk(CGKeyCode(kVK_ANSI_Semicolon))),
             KeyDef("quot", "'", shift: "\"", top: "\"", action: .vk(CGKeyCode(kVK_ANSI_Quote))),
-            KeyDef("ret", "⏎", w: 1.95, action: .vk(CGKeyCode(kVK_Return)), style: .accent),
+            KeyDef("ret", symbol: "return", w: 1.95, action: .vk(CGKeyCode(kVK_Return)), style: .accent),
         ],
+        // Row 5: Shift + ZXCV + Shift
         [
-            KeyDef("lshift", "⇧", w: 2.25, action: .modifier(.shift), style: .function),
+            KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 2.25, action: .modifier(.shift), style: .function),
             KeyDef("z", "z", shift: "Z", action: .vk(CGKeyCode(kVK_ANSI_Z))),
             KeyDef("x", "x", shift: "X", action: .vk(CGKeyCode(kVK_ANSI_X))),
             KeyDef("c", "c", shift: "C", action: .vk(CGKeyCode(kVK_ANSI_C))),
@@ -309,25 +380,26 @@ private enum FullMacLayout {
             KeyDef("comma", ",", shift: "<", top: "<", action: .vk(CGKeyCode(kVK_ANSI_Comma))),
             KeyDef("dot",   ".", shift: ">", top: ">", action: .vk(CGKeyCode(kVK_ANSI_Period))),
             KeyDef("slash", "/", shift: "?", top: "?", action: .vk(CGKeyCode(kVK_ANSI_Slash))),
-            KeyDef("rshift", "⇧", w: 2.45, action: .modifier(.shift), style: .function),
+            KeyDef("rshift", symbol: "shift", activeSymbol: "shift.fill", w: 2.45, action: .modifier(.shift), style: .function),
         ],
+        // Row 6: Globe + Modifiers + Space + Arrow Cluster
         [
-            KeyDef("globe", "🌐", w: 1.25, action: .globe, style: .function),
-            KeyDef("lctrl", "⌃",  w: 1.05, action: .modifier(.ctrl), style: .function),
-            KeyDef("lopt",  "⌥",  w: 1.05, action: .modifier(.opt),  style: .function),
-            KeyDef("lcmd",  "⌘",  w: 1.25, action: .modifier(.cmd),  style: .function),
-            KeyDef("space", "空格", w: 4.55, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true),
-            KeyDef("rcmd",  "⌘",  w: 1.15, action: .modifier(.cmd),  style: .function),
-            KeyDef("ropt",  "⌥",  w: 1.00, action: .modifier(.opt),  style: .function),
-            KeyDef("left",  "←",  w: 0.85, action: .vk(CGKeyCode(kVK_LeftArrow)),  style: .function, repeat: true),
-            KeyDef("up",    "↑",  w: 0.85, action: .vk(CGKeyCode(kVK_UpArrow)),    style: .function, repeat: true),
-            KeyDef("down",  "↓",  w: 0.85, action: .vk(CGKeyCode(kVK_DownArrow)),  style: .function, repeat: true),
-            KeyDef("right", "→",  w: 0.85, action: .vk(CGKeyCode(kVK_RightArrow)), style: .function, repeat: true),
+            KeyDef("globe", symbol: "globe",   w: 1.25, action: .globe, style: .function),
+            KeyDef("lctrl", symbol: "control", w: 1.05, action: .modifier(.ctrl), style: .function),
+            KeyDef("lopt",  symbol: "option",  w: 1.05, action: .modifier(.opt),  style: .function),
+            KeyDef("lcmd",  symbol: "command", w: 1.25, action: .modifier(.cmd),  style: .function),
+            KeyDef("space", "",                w: 4.55, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true),
+            KeyDef("rcmd",  symbol: "command", w: 1.15, action: .modifier(.cmd),  style: .function),
+            KeyDef("ropt",  symbol: "option",  w: 1.00, action: .modifier(.opt),  style: .function),
+            KeyDef("left",  symbol: "arrow.left",  w: 0.85, action: .vk(CGKeyCode(kVK_LeftArrow)),  style: .function, repeat: true),
+            KeyDef("up",    symbol: "arrow.up",    w: 0.85, action: .vk(CGKeyCode(kVK_UpArrow)),    style: .function, repeat: true),
+            KeyDef("down",  symbol: "arrow.down",  w: 0.85, action: .vk(CGKeyCode(kVK_DownArrow)),  style: .function, repeat: true),
+            KeyDef("right", symbol: "arrow.right", w: 0.85, action: .vk(CGKeyCode(kVK_RightArrow)), style: .function, repeat: true),
         ],
     ]
 }
 
-// MARK: - Non-Activating Floating Panel & Key Pop-Up Callout Overlay
+// MARK: - Non-Activating Floating Panel & Vector Callout Overlay
 
 private final class FloatingKeyboardPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -335,14 +407,54 @@ private final class FloatingKeyboardPanel: NSPanel {
 }
 
 @MainActor
+private final class CalloutBubbleView: NSView {
+    var text: String = ""
+    var symbolName: String? = nil
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 13, yRadius: 13)
+        let bg = isDark
+            ? NSColor(white: 0.22, alpha: 0.96)
+            : NSColor(white: 0.99, alpha: 0.97)
+        bg.setFill()
+        path.fill()
+
+        let stroke = isDark
+            ? NSColor.white.withAlphaComponent(0.24)
+            : NSColor.black.withAlphaComponent(0.14)
+        stroke.setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+
+        let fg = isDark ? NSColor.white : NSColor(white: 0.08, alpha: 1.0)
+        if let sym = symbolName {
+            renderSymbol(sym, in: bounds, pointSize: 22, weight: .medium, color: fg)
+        } else {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 24, weight: .medium),
+                .foregroundColor: fg,
+            ]
+            let sz = (text as NSString).size(withAttributes: attrs)
+            (text as NSString).draw(
+                at: NSPoint(x: bounds.midX - sz.width / 2, y: bounds.midY - sz.height / 2),
+                withAttributes: attrs
+            )
+        }
+    }
+}
+
+@MainActor
 private final class KeyCalloutPopup {
     private let panel: FloatingKeyboardPanel
-    private let label = NSTextField(labelWithString: "")
+    private let bubble = CalloutBubbleView(frame: NSRect(x: 0, y: 0, width: 54, height: 54))
     private var hideTimer: Timer?
 
     init() {
         let p = FloatingKeyboardPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 58, height: 58),
+            contentRect: NSRect(x: 0, y: 0, width: 54, height: 54),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -353,66 +465,130 @@ private final class KeyCalloutPopup {
         p.ignoresMouseEvents = true
         p.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-
-        let bg = NSView(frame: NSRect(x: 0, y: 0, width: 58, height: 58))
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = 14
-        bg.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.92).cgColor
-        bg.layer?.borderWidth = 1.0
-        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.45).cgColor
-
-        label.font = NSFont.systemFont(ofSize: 26, weight: .semibold)
-        label.textColor = .white
-        label.alignment = .center
-        label.frame = NSRect(x: 0, y: 12, width: 58, height: 34)
-        bg.addSubview(label)
-        p.contentView = bg
+        p.contentView = bubble
         self.panel = p
     }
 
-    func show(text: String, aboveScreenRect keyScreenRect: NSRect) {
+    func show(text: String, symbol: String?, aboveScreenRect keyScreenRect: NSRect) {
         hideTimer?.invalidate()
-        label.stringValue = text
-        let w: CGFloat = max(56, min(110, CGFloat(text.count) * 18 + 30))
-        let h: CGFloat = 56
-        let x = keyScreenRect.midX - w / 2
-        let y = keyScreenRect.maxY + 6
-        panel.setFrame(NSRect(x: x, y: y, width: w, height: h), display: true)
-        if let bg = panel.contentView {
-            bg.frame = NSRect(x: 0, y: 0, width: w, height: h)
-            label.frame = NSRect(x: 0, y: (h - 34) / 2, width: w, height: 34)
-        }
+        hideTimer = nil
+        bubble.text = text
+        bubble.symbolName = symbol
+        let w: CGFloat = symbol != nil ? 54 : max(52, min(96, CGFloat(text.count) * 16 + 26))
+        let h: CGFloat = 54
+        panel.setFrame(NSRect(x: keyScreenRect.midX - w / 2, y: keyScreenRect.maxY + 6, width: w, height: h), display: true)
+        bubble.frame = NSRect(x: 0, y: 0, width: w, height: h)
+        bubble.needsDisplay = true
         panel.orderFrontRegardless()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: false) { [weak self] _ in
+    }
+
+    func hideSoon(_ delay: TimeInterval = 0.08) {
+        hideTimer?.invalidate()
+        hideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in self?.panel.orderOut(nil) }
         }
     }
 
     func hideNow() {
         hideTimer?.invalidate()
+        hideTimer = nil
         panel.orderOut(nil)
     }
 }
 
-// MARK: - Interactive Key Grid Canvas (Instant 130ms Highlight + Pop-Up Bubble + Click Sound)
+// MARK: - Direct Multi-Touch Gesture Recognizer
+
+@MainActor
+private final class DirectMultiTouchGR: NSGestureRecognizer {
+    var onTouchesBegan: ((Set<NSTouch>, NSView) -> Void)?
+    var onTouchesMoved: ((Set<NSTouch>, NSView) -> Void)?
+    var onTouchesEnded: ((Set<NSTouch>, NSView, Bool) -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        allowedTouchTypes = [.direct]
+        delaysPrimaryMouseButtonEvents = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    override func touchesBegan(with event: NSEvent) {
+        guard let v = view else { return }
+        let ts = event.touches(matching: .began, in: v)
+        if !ts.isEmpty {
+            onTouchesBegan?(ts, v)
+            if state == .possible { state = .began }
+        }
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        guard let v = view else { return }
+        let ts = event.touches(matching: .moved, in: v)
+        if !ts.isEmpty {
+            onTouchesMoved?(ts, v)
+            if state == .began || state == .changed { state = .changed }
+        }
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        guard let v = view else { return }
+        let ts = event.touches(matching: .ended, in: v)
+        if !ts.isEmpty { onTouchesEnded?(ts, v, false) }
+        if event.touches(matching: .touching, in: v).isEmpty { state = .ended }
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        guard let v = view else { return }
+        let ts = event.touches(matching: .cancelled, in: v)
+        if !ts.isEmpty { onTouchesEnded?(ts, v, true) }
+        if event.touches(matching: .touching, in: v).isEmpty { state = .cancelled }
+    }
+}
+
+// MARK: - Multi-Touch Interactive Keyboard Canvas
+
+@MainActor
+private final class ActiveTouchSlot {
+    let token: Int
+    var key: KeyDef?
+    var rect: CGRect = .zero
+    var chordUsed: Bool = false
+    var didAutoRepeat: Bool = false
+    var repeatStartTimer: Timer?
+    var repeatTickTimer: Timer?
+
+    init(token: Int, key: KeyDef?, rect: CGRect) {
+        self.token = token
+        self.key = key
+        self.rect = rect
+    }
+
+    func stopRepeat() {
+        repeatStartTimer?.invalidate(); repeatStartTimer = nil
+        repeatTickTimer?.invalidate(); repeatTickTimer = nil
+    }
+}
 
 @MainActor
 private final class FullKeyboardCanvasView: NSView {
     private let injector = KeyInjector()
     private let sound = KeyClickPlayer()
     private let callout = KeyCalloutPopup()
-    private var modStates: [ModKind: StickyState] = [
+
+    private var stickyMods: [ModKind: StickyState] = [
         .shift: .off, .ctrl: .off, .opt: .off, .cmd: .off
     ]
     private var lastModTapTime: [ModKind: TimeInterval] = [:]
     private var capsOn: Bool = false
-    private var pressedKeyId: String? = nil
-    private var isMouseDown: Bool = false
-    private var pressFlashTimer: Timer?
+    var fnMode: Bool = false {
+        didSet { needsDisplay = true }
+    }
+
+    private var activeSlots: [Int: ActiveTouchSlot] = [:]
+    private var releaseFlashKeyIds: Set<String> = []
     private var keyRects: [(KeyDef, CGRect)] = []
-    private var repeatStartTimer: Timer?
-    private var repeatTickTimer: Timer?
     private var globeBadge: String = InputSourceHelper.currentShortBadge()
+    private var lastDirectTouchTime: TimeInterval = 0
 
     var soundEnabled: Bool {
         get { sound.enabled }
@@ -426,12 +602,42 @@ private final class FullKeyboardCanvasView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
+        allowedTouchTypes = [.direct]
+
+        let gr = DirectMultiTouchGR()
+        gr.onTouchesBegan = { [weak self] ts, v in
+            guard let self else { return }
+            self.lastDirectTouchTime = CACurrentMediaTime()
+            for t in ts {
+                let tok = ObjectIdentifier(t.identity as AnyObject).hashValue
+                self.pointerDown(token: tok, point: t.location(in: v))
+            }
+        }
+        gr.onTouchesMoved = { [weak self] ts, v in
+            guard let self else { return }
+            self.lastDirectTouchTime = CACurrentMediaTime()
+            for t in ts {
+                let tok = ObjectIdentifier(t.identity as AnyObject).hashValue
+                self.pointerMoved(token: tok, point: t.location(in: v))
+            }
+        }
+        gr.onTouchesEnded = { [weak self] ts, v, cancelled in
+            guard let self else { return }
+            self.lastDirectTouchTime = CACurrentMediaTime()
+            for t in ts {
+                let tok = ObjectIdentifier(t.identity as AnyObject).hashValue
+                self.pointerUp(token: tok, point: t.location(in: v), cancelled: cancelled)
+            }
+        }
+        addGestureRecognizer(gr)
+
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(inputSourceChanged),
             name: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
             object: nil
         )
+        injector.releaseAllStuckModifiers()
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
@@ -456,7 +662,7 @@ private final class FullKeyboardCanvasView: NSView {
         let availW = max(100, bounds.width - padX * 2)
         let availH = max(80, bounds.height - padY * 2)
 
-        let rowWeights: [CGFloat] = [0.74, 1.0, 1.0, 1.0, 1.0, 1.05]
+        let rowWeights: [CGFloat] = [0.76, 1.0, 1.0, 1.0, 1.0, 1.05]
         let totalRowW = rowWeights.reduce(0, +)
         let usableH = availH - gapY * CGFloat(rows.count - 1)
 
@@ -477,23 +683,38 @@ private final class FullKeyboardCanvasView: NSView {
         }
     }
 
-    private func isShiftVisual() -> Bool {
-        return (modStates[.shift] != .off) || capsOn
+    private func heldModifiers() -> Set<ModKind> {
+        var out: Set<ModKind> = []
+        for slot in activeSlots.values {
+            if let k = slot.key, case .modifier(let m) = k.action { out.insert(m) }
+        }
+        return out
     }
 
-    private func currentFlags() -> CGEventFlags {
+    private func effectiveFlags() -> CGEventFlags {
+        let held = heldModifiers()
         var f: CGEventFlags = []
         for m in ModKind.allCases {
-            if modStates[m] != .off { f.insert(m.flag) }
+            if held.contains(m) || (stickyMods[m] ?? .off) != .off { f.insert(m.flag) }
         }
         return f
     }
 
-    private func clearOneShotModifiers() {
+    private func isShiftEffective() -> Bool {
+        heldModifiers().contains(.shift) || (stickyMods[.shift] ?? .off) != .off
+    }
+
+    private func markHeldModifiersAsChordUsed() {
+        for slot in activeSlots.values {
+            if let k = slot.key, case .modifier = k.action { slot.chordUsed = true }
+        }
+    }
+
+    private func clearOneShotStickyModifiers() {
         var changed = false
         for m in ModKind.allCases {
-            if modStates[m] == .oneShot {
-                modStates[m] = .off
+            if stickyMods[m] == .oneShot {
+                stickyMods[m] = .off
                 changed = true
             }
         }
@@ -507,50 +728,61 @@ private final class FullKeyboardCanvasView: NSView {
         return nil
     }
 
-    private func stopRepeat() {
-        repeatStartTimer?.invalidate(); repeatStartTimer = nil
-        repeatTickTimer?.invalidate(); repeatTickTimer = nil
+    private func displayText(for key: KeyDef) -> String {
+        if let sl = key.shiftLabel {
+            let isLetter = key.label.count == 1 && key.label.first!.isLetter
+            let useShift = isLetter ? (isShiftEffective() || capsOn) : isShiftEffective()
+            return useShift ? sl : key.label
+        }
+        return key.label
     }
 
-    private func displayText(for key: KeyDef) -> String {
-        switch key.action {
-        case .globe:
-            return "🌐 \(globeBadge)"
-        default:
-            if let sl = key.shiftLabel {
-                let isLetter = key.label.count == 1 && key.label.first!.isLetter
-                let useShift = isLetter ? isShiftVisual() : (modStates[.shift] != .off)
-                return useShift ? sl : key.label
-            }
-            return key.label
+    private func showCallout(for key: KeyDef, rect: CGRect) {
+        guard key.style != .space, let w = window else { return }
+        let winRect = convert(rect, to: nil)
+        let screenRect = w.convertToScreen(winRect)
+        callout.show(text: displayText(for: key), symbol: key.sfSymbol, aboveScreenRect: screenRect)
+    }
+
+    private func flashKeyBriefly(_ keyId: String) {
+        releaseFlashKeyIds.insert(keyId)
+        needsDisplay = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) { [weak self] in
+            self?.releaseFlashKeyIds.remove(keyId)
+            self?.needsDisplay = true
         }
     }
 
-    private func triggerKey(_ key: KeyDef) {
+    private func emitKeyAction(_ key: KeyDef) {
+        let flags = effectiveFlags()
+        markHeldModifiersAsChordUsed()
+
+        if fnMode, let fvk = key.fnVk {
+            injector.tapKey(fvk, flags: flags)
+            clearOneShotStickyModifiers()
+            return
+        }
+
         switch key.action {
         case .vk(let vk):
-            let flags = currentFlags()
-            injector.tapKey(vk, flags: flags)
-            clearOneShotModifiers()
-
-        case .modifier(let m):
-            let now = CACurrentMediaTime()
-            let last = lastModTapTime[m] ?? 0
-            let cur = modStates[m] ?? .off
-            switch cur {
-            case .off:
-                modStates[m] = .oneShot
-            case .oneShot:
-                modStates[m] = ((now - last) < 0.40) ? .locked : .off
-            case .locked:
-                modStates[m] = .off
+            var finalFlags = flags
+            if capsOn && !finalFlags.contains(.maskShift) && !finalFlags.contains(.maskCommand) && !finalFlags.contains(.maskControl) {
+                if key.label.count == 1 && key.label.first!.isLetter {
+                    finalFlags.insert(.maskShift)
+                }
             }
-            lastModTapTime[m] = now
-            needsDisplay = true
+            injector.tapKey(vk, flags: finalFlags)
+            clearOneShotStickyModifiers()
+
+        case .combo(let vk, let presetFlags):
+            injector.tapKey(vk, flags: presetFlags.union(flags))
+            clearOneShotStickyModifiers()
+
+        case .media(let m):
+            injector.tapMediaKey(m)
 
         case .capsLock:
             capsOn.toggle()
-            injector.toggleCapsLock()
             needsDisplay = true
 
         case .globe:
@@ -559,143 +791,257 @@ private final class FullKeyboardCanvasView: NSView {
                 self?.globeBadge = InputSourceHelper.currentShortBadge()
                 self?.needsDisplay = true
             }
+
+        case .modifier:
+            break
         }
     }
 
-    override func mouseDown(with event: NSEvent) {
-        stopRepeat()
-        pressFlashTimer?.invalidate()
-        pressFlashTimer = nil
-        isMouseDown = true
-
-        let pt = convert(event.locationInWindow, from: nil)
-        guard let (key, rect) = hitKeyAndRect(at: pt) else { return }
-
-        pressedKeyId = key.id
-        sound.playClick()
-        // Immediate visual draw so the press highlight paints on the very next frame!
-        displayIfNeeded()
-        needsDisplay = true
-
-        // Pop-up magnified keycap bubble above the tapped key (like iPadOS)
-        if key.style != .space, let w = window {
-            let winRect = convert(rect, to: nil)
-            let screenRect = w.convertToScreen(winRect)
-            callout.show(text: displayText(for: key), aboveScreenRect: screenRect)
-        }
-
-        triggerKey(key)
-
-        if key.repeatable, case .vk(let vk) = key.action {
-            repeatStartTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isMouseDown, self.pressedKeyId == key.id else { return }
-                    self.repeatTickTimer = Timer.scheduledTimer(withTimeInterval: 0.055, repeats: true) { [weak self] _ in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.isMouseDown, self.pressedKeyId == key.id else { return }
-                            self.sound.playClick()
-                            self.injector.tapKey(vk, flags: self.currentFlags())
-                        }
+    private func startRepeatIfApplicable(token: Int) {
+        guard let slot = activeSlots[token] else { return }
+        slot.stopRepeat()
+        guard let key = slot.key, key.repeatable else { return }
+        let keyId = key.id
+        slot.repeatStartTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let cur = self.activeSlots[token], cur.key?.id == keyId else { return }
+                cur.didAutoRepeat = true
+                self.sound.playClick()
+                self.emitKeyAction(key)
+                cur.repeatTickTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, let cur2 = self.activeSlots[token], cur2.key?.id == keyId else { return }
+                        self.sound.playClick()
+                        self.emitKeyAction(key)
                     }
                 }
             }
         }
     }
 
-    override func mouseUp(with event: NSEvent) {
-        isMouseDown = false
-        stopRepeat()
-        // Hold the highlight for >=130 ms even on quick 20 ms finger taps so visual feedback is unmistakable!
-        pressFlashTimer?.invalidate()
-        let capturedId = pressedKeyId
-        pressFlashTimer = Timer.scheduledTimer(withTimeInterval: 0.13, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isMouseDown, self.pressedKeyId == capturedId else { return }
-                self.pressedKeyId = nil
-                self.needsDisplay = true
+    private func pointerDown(token: Int, point: CGPoint) {
+        if let prev = activeSlots.removeValue(forKey: token) { prev.stopRepeat() }
+        guard let (key, rect) = hitKeyAndRect(at: point) else { return }
+        activeSlots[token] = ActiveTouchSlot(token: token, key: key, rect: rect)
+        showCallout(for: key, rect: rect)
+        needsDisplay = true
+        startRepeatIfApplicable(token: token)
+    }
+
+    private func pointerMoved(token: Int, point: CGPoint) {
+        guard let slot = activeSlots[token] else { return }
+        if let cur = slot.key, case .modifier = cur.action { return }
+        if let (newKey, newRect) = hitKeyAndRect(at: point) {
+            if slot.key?.id != newKey.id {
+                slot.stopRepeat()
+                slot.key = newKey
+                slot.rect = newRect
+                slot.didAutoRepeat = false
+                showCallout(for: newKey, rect: newRect)
+                startRepeatIfApplicable(token: token)
+                needsDisplay = true
             }
+        } else {
+            slot.stopRepeat()
+            slot.key = nil
+            callout.hideNow()
+            needsDisplay = true
         }
     }
+
+    private func pointerUp(token: Int, point: CGPoint, cancelled: Bool) {
+        guard let slot = activeSlots.removeValue(forKey: token) else { return }
+        slot.stopRepeat()
+        callout.hideSoon(0.08)
+
+        guard !cancelled, let key = slot.key else {
+            needsDisplay = true
+            return
+        }
+
+        switch key.action {
+        case .modifier(let m):
+            if slot.chordUsed {
+                if stickyMods[m] == .oneShot { stickyMods[m] = .off }
+            } else {
+                let now = CACurrentMediaTime()
+                let last = lastModTapTime[m] ?? 0
+                let cur = stickyMods[m] ?? .off
+                switch cur {
+                case .off:     stickyMods[m] = .oneShot
+                case .oneShot: stickyMods[m] = ((now - last) < 0.40) ? .locked : .off
+                case .locked:  stickyMods[m] = .off
+                }
+                lastModTapTime[m] = now
+                sound.playClick()
+            }
+            needsDisplay = true
+
+        default:
+            if !slot.didAutoRepeat {
+                sound.playClick()
+                flashKeyBriefly(key.id)
+                emitKeyAction(key)
+            }
+            needsDisplay = true
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
+        pointerDown(token: -1, point: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
+        pointerMoved(token: -1, point: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
+        pointerUp(token: -1, point: convert(event.locationInWindow, from: nil), cancelled: false)
+    }
+
+    // MARK: - Native macOS Monochrome Liquid Glass Drawing
 
     override func draw(_ dirtyRect: NSRect) {
         if keyRects.isEmpty { recomputeRects() }
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let shiftActive = (modStates[.shift] != .off)
+        let shiftActive = isShiftEffective()
+        let heldMods = heldModifiers()
+        var pressedIds: Set<String> = releaseFlashKeyIds
+        for slot in activeSlots.values {
+            if let id = slot.key?.id { pressedIds.insert(id) }
+        }
 
         for (key, rect) in keyRects {
-            let pressed = (pressedKeyId == key.id)
+            let pressed = pressedIds.contains(key.id)
+            var modHeld = false
             var sticky: StickyState = .off
-            if case .modifier(let m) = key.action { sticky = modStates[m] ?? .off }
+            if case .modifier(let m) = key.action {
+                modHeld = heldMods.contains(m)
+                sticky = stickyMods[m] ?? .off
+            }
             if case .capsLock = key.action { sticky = capsOn ? .locked : .off }
 
-            let drawRect = pressed ? rect.insetBy(dx: 1.5, dy: 1.5) : rect
-            let radius: CGFloat = min(9.0, drawRect.height * 0.24)
+            let drawRect = pressed ? rect.insetBy(dx: 1.0, dy: 1.0) : rect
+            let radius: CGFloat = min(8.0, drawRect.height * 0.22)
             let path = NSBezierPath(roundedRect: drawRect, xRadius: radius, yRadius: radius)
 
+            // Restrained native macOS keycap fills
             let bg: NSColor
-            if pressed {
-                bg = NSColor.systemBlue.withAlphaComponent(0.95)
+            if pressed || modHeld {
+                bg = NSColor.controlAccentColor.withAlphaComponent(0.92)
             } else if sticky == .locked {
-                bg = NSColor.systemBlue.withAlphaComponent(0.88)
+                bg = NSColor.controlAccentColor.withAlphaComponent(0.84)
             } else if sticky == .oneShot {
-                bg = NSColor.systemBlue.withAlphaComponent(0.55)
+                bg = NSColor.controlAccentColor.withAlphaComponent(0.42)
             } else {
                 switch key.style {
                 case .accent:
-                    bg = NSColor.systemBlue.withAlphaComponent(isDark ? 0.78 : 0.85)
+                    bg = isDark
+                        ? NSColor(white: 0.34, alpha: 0.80)
+                        : NSColor(white: 0.90, alpha: 0.88)
                 case .function:
                     bg = isDark
-                        ? NSColor(white: 0.20, alpha: 0.72)
-                        : NSColor(white: 0.84, alpha: 0.78)
+                        ? NSColor(white: 0.19, alpha: 0.68)
+                        : NSColor(white: 0.85, alpha: 0.72)
                 case .normal, .space:
                     bg = isDark
-                        ? NSColor(white: 0.30, alpha: 0.76)
+                        ? NSColor(white: 0.28, alpha: 0.74)
                         : NSColor(white: 0.99, alpha: 0.86)
                 }
             }
             bg.setFill()
             path.fill()
 
-            let border = pressed
-                ? NSColor.white.withAlphaComponent(0.85)
-                : (isDark ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.14))
+            let border = (pressed || modHeld)
+                ? NSColor.white.withAlphaComponent(0.55)
+                : (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.12))
             border.setStroke()
-            path.lineWidth = pressed ? 1.5 : 0.75
+            path.lineWidth = (pressed || modHeld) ? 1.0 : 0.65
             path.stroke()
 
-            let textColor: NSColor
-            if pressed || sticky != .off || key.style == .accent {
-                textColor = .white
-            } else {
-                textColor = isDark ? NSColor(white: 0.96, alpha: 1.0) : NSColor(white: 0.08, alpha: 1.0)
-            }
+            let active = pressed || modHeld || sticky != .off
+            let fg: NSColor = active
+                ? .white
+                : (isDark ? NSColor(white: 0.95, alpha: 1.0) : NSColor(white: 0.10, alpha: 1.0))
 
-            let mainText = displayText(for: key)
-            let fontSize: CGFloat = min(17.0, max(11.0, drawRect.height * (key.style == .function ? 0.34 : 0.42)))
-            let font = NSFont.systemFont(ofSize: fontSize, weight: (pressed || key.style != .normal) ? .semibold : .regular)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: textColor,
-            ]
-            let sz = (mainText as NSString).size(withAttributes: attrs)
-            let yOffset: CGFloat = (key.secondaryTop != nil && !shiftActive) ? 3.5 : 0.0
-            let tx = drawRect.midX - sz.width / 2
-            let ty = drawRect.midY - sz.height / 2 + yOffset
-            (mainText as NSString).draw(at: NSPoint(x: tx, y: ty), withAttributes: attrs)
-
-            if let top = key.secondaryTop, !shiftActive {
-                let topAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: max(9.0, drawRect.height * 0.23), weight: .regular),
-                    .foregroundColor: textColor.withAlphaComponent(0.55),
+            if case .globe = key.action {
+                // Monochrome SF Symbol globe + compact EN/中 indicator
+                let iconRect = CGRect(x: drawRect.minX + 6, y: drawRect.minY, width: drawRect.width * 0.45, height: drawRect.height)
+                renderSymbol("globe", in: iconRect, pointSize: min(14.5, drawRect.height * 0.36), weight: .regular, color: fg)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: min(11.5, drawRect.height * 0.28), weight: .medium),
+                    .foregroundColor: fg.withAlphaComponent(0.85),
                 ]
-                (top as NSString).draw(
-                    at: NSPoint(x: drawRect.minX + 5, y: drawRect.minY + 3),
-                    withAttributes: topAttrs
+                let bsz = (globeBadge as NSString).size(withAttributes: attrs)
+                (globeBadge as NSString).draw(
+                    at: NSPoint(x: drawRect.midX + 2, y: drawRect.midY - bsz.height / 2),
+                    withAttributes: attrs
                 )
+            } else if let sym = (sticky == .locked ? (key.activeSfSymbol ?? key.sfSymbol) : key.sfSymbol) {
+                if let sub = key.subLabel {
+                    if fnMode {
+                        // In fn mode, emphasize F1..F12 in center
+                        let attrs: [NSAttributedString.Key: Any] = [
+                            .font: NSFont.systemFont(ofSize: min(13.5, drawRect.height * 0.36), weight: .medium),
+                            .foregroundColor: fg,
+                        ]
+                        let sz = (sub as NSString).size(withAttributes: attrs)
+                        (sub as NSString).draw(
+                            at: NSPoint(x: drawRect.midX - sz.width / 2, y: drawRect.midY - sz.height / 2),
+                            withAttributes: attrs
+                        )
+                    } else {
+                        // Authentic MacBook dual legend: SF Symbol on upper 62%, tiny F1..F12 on lower 38%
+                        let iconRect = CGRect(x: drawRect.minX, y: drawRect.minY + 1, width: drawRect.width, height: drawRect.height * 0.62)
+                        let pt = min(13.5, max(10.0, drawRect.height * 0.31))
+                        renderSymbol(sym, in: iconRect, pointSize: pt, weight: active ? .semibold : .regular, color: fg)
+                        let subAttrs: [NSAttributedString.Key: Any] = [
+                            .font: NSFont.systemFont(ofSize: max(8.0, drawRect.height * 0.21), weight: .regular),
+                            .foregroundColor: fg.withAlphaComponent(0.55),
+                        ]
+                        let ssz = (sub as NSString).size(withAttributes: subAttrs)
+                        (sub as NSString).draw(
+                            at: NSPoint(x: drawRect.midX - ssz.width / 2, y: drawRect.maxY - ssz.height - 2.5),
+                            withAttributes: subAttrs
+                        )
+                    }
+                } else {
+                    let pt = min(15.5, max(11.0, drawRect.height * 0.36))
+                    renderSymbol(sym, in: drawRect, pointSize: pt, weight: active ? .semibold : .regular, color: fg)
+                }
+            } else {
+                let mainText = displayText(for: key)
+                if !mainText.isEmpty {
+                    let fontSize: CGFloat = min(16.5, max(11.0, drawRect.height * (key.style == .function ? 0.33 : 0.41)))
+                    let font = NSFont.systemFont(ofSize: fontSize, weight: active ? .medium : .regular)
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: font,
+                        .foregroundColor: fg,
+                    ]
+                    let sz = (mainText as NSString).size(withAttributes: attrs)
+                    let yOffset: CGFloat = (key.secondaryTop != nil && !shiftActive) ? 3.5 : 0.0
+                    (mainText as NSString).draw(
+                        at: NSPoint(x: drawRect.midX - sz.width / 2, y: drawRect.midY - sz.height / 2 + yOffset),
+                        withAttributes: attrs
+                    )
+                }
+                if let top = key.secondaryTop, !shiftActive {
+                    let topAttrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: max(9.0, drawRect.height * 0.22), weight: .regular),
+                        .foregroundColor: fg.withAlphaComponent(0.48),
+                    ]
+                    (top as NSString).draw(
+                        at: NSPoint(x: drawRect.minX + 5, y: drawRect.minY + 3),
+                        withAttributes: topAttrs
+                    )
+                }
             }
 
             if sticky == .locked {
-                let dotRect = CGRect(x: drawRect.maxX - 9, y: drawRect.minY + 5, width: 4.5, height: 4.5)
+                let dotRect = CGRect(x: drawRect.maxX - 8.5, y: drawRect.minY + 5, width: 4, height: 4)
                 NSColor.white.setFill()
                 NSBezierPath(ovalIn: dotRect).fill()
             }
@@ -703,19 +1049,24 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     func cleanup() {
-        stopRepeat()
-        pressFlashTimer?.invalidate()
+        for slot in activeSlots.values { slot.stopRepeat() }
+        activeSlots.removeAll()
+        releaseFlashKeyIds.removeAll()
+        for m in ModKind.allCases { stickyMods[m] = .off }
         callout.hideNow()
+        injector.releaseAllStuckModifiers()
+        needsDisplay = true
     }
 }
 
-// MARK: - Top Draggable Title + Shortcut + Sound + Big Close Bar
+// MARK: - Minimalist macOS Top Header Bar (Pure SF Symbols, Zero Emoji)
 
 @MainActor
 private final class HeaderBarView: NSView {
     var onClose: (() -> Void)?
     var onCycleSize: (() -> Void)?
     var onToggleSound: (() -> Bool)?
+    var onToggleFn: (() -> Bool)?
     var onShortcut: ((CGKeyCode, CGEventFlags) -> Void)?
     var onOpenAccessibility: (() -> Void)?
 
@@ -724,6 +1075,7 @@ private final class HeaderBarView: NSView {
     private let trustBtn = NSButton()
     private let sizeBtn = NSButton()
     private let soundBtn = NSButton()
+    private let fnBtn = NSButton()
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -735,14 +1087,25 @@ private final class HeaderBarView: NSView {
 
     required init?(coder: NSCoder) { fatalError("unused") }
 
-    private func makePill(_ title: String, action: Selector, width: CGFloat? = nil, tint: NSColor? = nil) -> NSButton {
+    private func makeTextBtn(_ title: String, action: Selector) -> NSButton {
         let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .rounded
+        b.bezelStyle = .recessed
+        b.isBordered = true
         b.controlSize = .small
         b.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         b.translatesAutoresizingMaskIntoConstraints = false
-        if let tint { b.contentTintColor = tint }
-        if let w = width { b.widthAnchor.constraint(equalToConstant: w).isActive = true }
+        return b
+    }
+
+    private func makeSymbolBtn(_ symbol: String, tooltip: String, action: Selector) -> NSButton {
+        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        let b = NSButton(image: img ?? NSImage(), target: self, action: action)
+        b.bezelStyle = .recessed
+        b.isBordered = true
+        b.controlSize = .small
+        b.imagePosition = .imageOnly
+        b.toolTip = tooltip
+        b.translatesAutoresizingMaskIntoConstraints = false
         return b
     }
 
@@ -754,22 +1117,29 @@ private final class HeaderBarView: NSView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
 
-        let grip = NSTextField(labelWithString: "⠿ Elden 全键键盘")
-        grip.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        grip.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(grip)
+        let gripIcon = NSImageView()
+        gripIcon.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "Drag")
+        gripIcon.contentTintColor = .secondaryLabelColor
+        gripIcon.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(gripIcon)
 
-        stack.addArrangedSubview(makePill("⌘C", action: #selector(doCopy)))
-        stack.addArrangedSubview(makePill("⌘V", action: #selector(doPaste)))
-        stack.addArrangedSubview(makePill("⌘A", action: #selector(doAll)))
-        stack.addArrangedSubview(makePill("⌘Z", action: #selector(doUndo)))
-        stack.addArrangedSubview(makePill("⌘W", action: #selector(doCloseTab)))
+        let titleLbl = NSTextField(labelWithString: "键盘")
+        titleLbl.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        titleLbl.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(titleLbl)
 
-        trustBtn.title = "⚠ 点此开启辅助功能"
-        trustBtn.bezelStyle = .rounded
+        stack.addArrangedSubview(makeTextBtn("⌘C", action: #selector(doCopy)))
+        stack.addArrangedSubview(makeTextBtn("⌘V", action: #selector(doPaste)))
+        stack.addArrangedSubview(makeTextBtn("⌘A", action: #selector(doAll)))
+        stack.addArrangedSubview(makeTextBtn("⌘Z", action: #selector(doUndo)))
+        stack.addArrangedSubview(makeTextBtn("⌘W", action: #selector(doCloseTab)))
+
+        trustBtn.title = "授权辅助功能"
+        trustBtn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Accessibility")
+        trustBtn.imagePosition = .imageLeading
+        trustBtn.bezelStyle = .recessed
         trustBtn.controlSize = .small
-        trustBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        trustBtn.contentTintColor = .systemOrange
+        trustBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         trustBtn.target = self
         trustBtn.action = #selector(doOpenAX)
         trustBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -779,24 +1149,37 @@ private final class HeaderBarView: NSView {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         stack.addArrangedSubview(spacer)
 
-        soundBtn.title = "🔊"
-        soundBtn.bezelStyle = .rounded
+        fnBtn.title = "fn"
+        fnBtn.bezelStyle = .recessed
+        fnBtn.setButtonType(.pushOnPushOff)
+        fnBtn.controlSize = .small
+        fnBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        fnBtn.toolTip = "切换顶行：媒体功能 / F1–F12"
+        fnBtn.target = self
+        fnBtn.action = #selector(doToggleFn)
+        stack.addArrangedSubview(fnBtn)
+
+        soundBtn.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: "Sound")
+        soundBtn.imagePosition = .imageOnly
+        soundBtn.bezelStyle = .recessed
         soundBtn.controlSize = .small
-        soundBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        soundBtn.toolTip = "按键音开关"
         soundBtn.target = self
         soundBtn.action = #selector(doToggleSound)
         stack.addArrangedSubview(soundBtn)
 
-        sizeBtn.title = "尺寸: 标准"
-        sizeBtn.bezelStyle = .rounded
+        sizeBtn.title = "标准"
+        sizeBtn.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: "Resize")
+        sizeBtn.imagePosition = .imageLeading
+        sizeBtn.bezelStyle = .recessed
         sizeBtn.controlSize = .small
         sizeBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         sizeBtn.target = self
         sizeBtn.action = #selector(doCycleSize)
         stack.addArrangedSubview(sizeBtn)
 
-        let closeBtn = makePill("✕ 关闭", action: #selector(doClose), width: 64, tint: .systemRed)
-        closeBtn.font = NSFont.systemFont(ofSize: 12, weight: .bold)
+        let closeBtn = makeSymbolBtn("xmark", tooltip: "关闭键盘", action: #selector(doClose))
+        closeBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
         stack.addArrangedSubview(closeBtn)
 
         NSLayoutConstraint.activate([
@@ -813,7 +1196,7 @@ private final class HeaderBarView: NSView {
     }
 
     func setSizeTitle(_ label: String) {
-        sizeBtn.title = "尺寸: \(label)"
+        sizeBtn.title = label
     }
 
     @objc private func doCopy()        { onShortcut?(CGKeyCode(kVK_ANSI_C), .maskCommand) }
@@ -826,7 +1209,11 @@ private final class HeaderBarView: NSView {
     @objc private func doOpenAX()      { onOpenAccessibility?() }
     @objc private func doToggleSound() {
         let on = onToggleSound?() ?? true
-        soundBtn.title = on ? "🔊" : "🔇"
+        soundBtn.image = NSImage(systemSymbolName: on ? "speaker.wave.2" : "speaker.slash", accessibilityDescription: "Sound")
+    }
+    @objc private func doToggleFn() {
+        let on = onToggleFn?() ?? false
+        fnBtn.state = on ? .on : .off
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -864,11 +1251,11 @@ private enum PanelSizePreset: Int, CaseIterable {
         let vf = screen.visibleFrame
         switch self {
         case .compact:
-            return NSSize(width: min(vf.width - 32, 740), height: min(vf.height * 0.36, 295))
+            return NSSize(width: min(vf.width - 32, 740), height: min(vf.height * 0.36, 300))
         case .standard:
-            return NSSize(width: min(vf.width - 28, 920), height: min(vf.height * 0.40, 345))
+            return NSSize(width: min(vf.width - 28, 920), height: min(vf.height * 0.41, 350))
         case .wide:
-            return NSSize(width: min(vf.width - 20, 1140), height: min(vf.height * 0.44, 385))
+            return NSSize(width: min(vf.width - 20, 1140), height: min(vf.height * 0.45, 390))
         }
     }
 }
@@ -895,7 +1282,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildPanel()
         buildStatusItem()
-        NSLog("[EldenKeyboard] v2.1 Full 6-Row Mac Liquid Glass ready (AXTrusted=%d)", AXIsProcessTrusted() ? 1 : 0)
+        NSLog("[EldenKeyboard] v3.1 Pure macOS SF Symbols Liquid Glass ready (AXTrusted=%d)", AXIsProcessTrusted() ? 1 : 0)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -941,7 +1328,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             container = vfx
         }
 
-        let headerH: CGFloat = 36
+        let headerH: CGFloat = 34
         let hb = HeaderBarView(frame: NSRect(x: 0, y: sz.height - headerH, width: sz.width, height: headerH))
         hb.autoresizingMask = [.width, .minYMargin]
         hb.onClose = { [weak self] in self?.hidePanel() }
@@ -955,6 +1342,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             guard let cv else { return true }
             cv.soundEnabled.toggle()
             return cv.soundEnabled
+        }
+        hb.onToggleFn = { [weak cv] in
+            guard let cv else { return false }
+            cv.fnMode.toggle()
+            return cv.fnMode
         }
 
         container.addSubview(hb)
@@ -974,7 +1366,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             btn.target = self
             btn.action = #selector(statusClicked(_:))
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            btn.toolTip = "Elden 全键软键盘（左键显隐 / 右键菜单）"
+            btn.toolTip = "EldenKeyboard（左键显隐 / 右键菜单）"
         }
         statusItem = item
     }
@@ -1039,13 +1431,13 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         let ev = NSApp.currentEvent
         if ev?.type == .rightMouseUp || (ev?.modifierFlags.contains(.control) == true) {
             let menu = NSMenu()
-            let t = NSMenuItem(title: panel.isVisible ? "隐藏全键键盘" : "显示全键键盘", action: #selector(menuToggle), keyEquivalent: "")
+            let t = NSMenuItem(title: panel.isVisible ? "隐藏键盘" : "显示键盘", action: #selector(menuToggle), keyEquivalent: "")
             t.target = self; menu.addItem(t)
 
             let s = NSMenuItem(title: "切换尺寸（当前: \(sizePreset.title)）", action: #selector(menuSize), keyEquivalent: "")
             s.target = self; menu.addItem(s)
 
-            let ax = NSMenuItem(title: AXIsProcessTrusted() ? "✓ 辅助功能已授权" : "打开辅助功能授权页…", action: #selector(menuAX), keyEquivalent: "")
+            let ax = NSMenuItem(title: AXIsProcessTrusted() ? "辅助功能已授权" : "打开辅助功能授权页…", action: #selector(menuAX), keyEquivalent: "")
             ax.target = self; ax.isEnabled = !AXIsProcessTrusted(); menu.addItem(ax)
 
             menu.addItem(.separator())

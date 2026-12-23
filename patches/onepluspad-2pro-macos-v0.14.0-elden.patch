@@ -3996,10 +3996,42 @@ index d64d039..ff573e8 100644
 +    {"gen80000_zap.mbn", 12088, {0xfe, 0x46, 0x4b, 0x22, 0x49, 0xe0, 0x3f, 0xbe, 0x9a, 0x60, 0xe1, 0x4e, 0x5c, 0xc7, 0xf3, 0x74, 0x7c, 0xab, 0xce, 0xc3, 0x4d, 0x16, 0x6b, 0xda, 0x22, 0x97, 0x26, 0x78, 0xc7, 0xc2, 0xdb, 0x47}},
  };
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
-index 1da6983..24779f8 100644
+index 1da6983..b66c321 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
 +++ b/drivers/soc/power/ErhaiPower.cpp
-@@ -571,7 +571,7 @@ static void keepAwake(bool want) {
+@@ -41,6 +41,8 @@ struct Runtime {
+ };
+ static Runtime runtime;
+ static bool portEvents;
++static bool ucsiObserve;
++static uint8_t ucsiConnector = ERHAI_UCSI_CONNECTOR;
+ // Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
+ // keeps the SMC pair in one snapshot.
+ static uint64_t chargeState;
+@@ -271,9 +273,13 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
+     session.epoch = epoch; session.pd = pd; session.ready = ready;
+     erhai_battery_init(&session.battery);
+     sm8750_contract_init(&session.contract);
++#ifdef ELDEN_POWER_READONLY
++    sm8750_contract_allow_firmware_pdos(&session.contract, 0);
++#else
+     sm8750_contract_allow_firmware_pdos(&session.contract, 1);
++#endif
+     sm8750_contract_link(&session.contract, ready);
+-    session.contract.connector = ERHAI_UCSI_CONNECTOR;
++    session.contract.connector = ucsiConnector;
+     session.port.enable = ready && portEvents;
+     ++observationGeneration;
+     session.subscribe = ready; session.firstQuery = true;
+@@ -341,6 +347,7 @@ static void connector(uint64_t now) {
+     flag("ConnectorStatusKnown", status); flag("AdapterContractKnown", known);
+     number("SourcePDOOrigin", c.pdo_origin); number("UCSIStage", c.stage); number("UCSIError", (uint32_t)c.last_error);
+     number("UCSITimeouts", c.timeouts); number("UCSIReadReplies", c.read_replies);
++    number("UCSIVersion", c.version); number("UCSIConnectors", c.cap_connectors); number("UCSIConnector", c.connector);
+     number("UCSIStatusUptimeMS", c.updated_ms, 64);
+     if (status) {
+         flag("USBConnected", c.connected); flag("USBSink", c.connected && c.sink);
+@@ -571,7 +578,7 @@ static void keepAwake(bool want) {
  
  /* One decision per finished battery manager cycle, never with a write in
   * flight, and only on a cycle that started after the last write ended. */
@@ -4008,21 +4040,34 @@ index 1da6983..24779f8 100644
      Session &s = session;
      PbmState &b = s.battery;
      ChargeModel &m = s.model;
-@@ -663,6 +663,13 @@ static void pump(uint64_t now) {
+@@ -652,7 +659,7 @@ static void pump(uint64_t now) {
+         }
+         if (now >= relinkAt) {
+             sm8750_contract_link(&c, true);
+-            c.connector = ERHAI_UCSI_CONNECTOR;
++            c.connector = ucsiConnector;
+             ++relinks; relinkAt = 0;
+         }
+     } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
+@@ -663,6 +670,17 @@ static void pump(uint64_t now) {
      // Decide first, so what is published is what was decided on this cycle.
      const bool completed = b.cycles_done != s.completed;
      s.completed = b.cycles_done;
 +#ifdef ELDEN_POWER_READONLY
-+    /* Strict GET-only battery telemetry on elden: never emit ChargeModel SETs,
-+     * OPLUS ERHAI_READ_PDOS (0x10004), or UCSI PPM writes. */
++    /* Strict GET-only battery telemetry on elden: never emit ChargeModel SETs
++     * or OPLUS ERHAI_READ_PDOS (0x10004). Standard UCSI observation is opt-in
++     * via erhai-ucsi-observe=1 so Sm8750UsbHost can observe connector roles. */
 +    const bool verify = false;
-+    (void)c;
 +    if (completed) sample(now);
++    if (ucsiObserve && !s.readingPdos) {
++        unsigned n = sm8750_contract_next(&c, now, bytes);
++        if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
++    }
 +#else
      charge(now);
      if (completed) sample(now);
      /* If UCSI lacks GET_PDOS, read the board's source objects between two
-@@ -681,6 +688,7 @@ static void pump(uint64_t now) {
+@@ -681,6 +699,7 @@ static void pump(uint64_t now) {
          unsigned n = sm8750_contract_next(&c, now, bytes);
          if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
      }
@@ -4030,7 +4075,7 @@ index 1da6983..24779f8 100644
      if (!s.readingPdos && (!verify || s.attemptedPdos)) {
          unsigned n = pagani_bm_next(&b, bytes);
          if (n) {
-@@ -699,7 +707,7 @@ static void pump(uint64_t now) {
+@@ -699,7 +718,7 @@ static void pump(uint64_t now) {
   * percent, the temperature rounded to 0.1 C; no voltage, an impossible
   * capacity or the firmware's invalid current is no reading). A changed want
   * wakes the pump thread, outside the lock. */
@@ -4039,7 +4084,7 @@ index 1da6983..24779f8 100644
      const PbmState &b = session.battery;
      const int32_t *v = b.value;
      auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
-@@ -742,7 +750,7 @@ static void publishPresence() {
+@@ -742,7 +761,7 @@ static void publishPresence() {
      __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
  }
  
@@ -4048,7 +4093,7 @@ index 1da6983..24779f8 100644
      IOLockLock(runtime.lock);
      const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
      IOLockUnlock(runtime.lock);
-@@ -798,8 +806,10 @@ static void worker(void *, wait_result_t) {
+@@ -798,12 +817,14 @@ static void worker(void *, wait_result_t) {
          }
          uint64_t now = uptimeMs();
          if (ready) pump(now);
@@ -4059,7 +4104,34 @@ index 1da6983..24779f8 100644
          publishPresence();
          IOLockLock(runtime.lock);
          bool notifyUsbc = false;
-@@ -931,6 +941,10 @@ public:
+-        if (portEvents && runtime.epoch == session.epoch) {
++        if ((portEvents || ucsiObserve) && runtime.epoch == session.epoch) {
+             observation = sm8750_usbc_observe(&session.contract, true, ready, now);
+             observation.generation = observationGeneration;
+             observationPD = session.pd;
+@@ -862,7 +883,7 @@ static void worker(void *, wait_result_t) {
+                 if (c.reset_ms) c.reset_ms += slept;
+                 if (ready && c.quarantined) {
+                     sm8750_contract_link(&c, true);
+-                    c.connector = ERHAI_UCSI_CONNECTOR;
++                    c.connector = ucsiConnector;
+                 }
+                 session.refresh = 0;
+                 session.slowRefresh = 0;
+@@ -881,6 +902,12 @@ static bool start(IOService *service) {
+     uint32_t events = 1;
+     PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
+     portEvents = events != 0;
++    uint32_t ucsiObs = 0;
++    PE_parse_boot_argn("erhai-ucsi-observe", &ucsiObs, sizeof(ucsiObs));
++    ucsiObserve = ucsiObs != 0;
++    uint32_t ucsiConn = ERHAI_UCSI_CONNECTOR;
++    PE_parse_boot_argn("erhai-ucsi-connector", &ucsiConn, sizeof(ucsiConn));
++    if (ucsiConn >= 1 && ucsiConn <= 127) ucsiConnector = (uint8_t)ucsiConn;
+     unsigned bootLimit = 0;
+     PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
+     chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
+@@ -931,6 +958,10 @@ public:
          IOService::stop(provider);
      }
      IOReturn setProperties(OSObject *properties) override {
@@ -4070,6 +4142,159 @@ index 1da6983..24779f8 100644
          OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
          if (!dict) return kIOReturnBadArgument;
          OSObject *limitObj = dict->getObject("erhai-charge-limit");
+diff --git a/drivers/soc/power/Sm8750Power/ChargeContract.h b/drivers/soc/power/Sm8750Power/ChargeContract.h
+index 40203f8..d29c782 100644
+--- a/drivers/soc/power/Sm8750Power/ChargeContract.h
++++ b/drivers/soc/power/Sm8750Power/ChargeContract.h
+@@ -105,7 +105,7 @@ enum {
+     Sm8750ContractStatus, Sm8750ContractPdos0, Sm8750ContractPdos4,
+     Sm8750ContractVerify, Sm8750ContractAck, Sm8750ContractCommit, Sm8750ContractNotifyRead,
+     Sm8750ContractClearReset, Sm8750ContractReset, Sm8750ContractEnableBasic, Sm8750ContractEnableEvents,
+-    Sm8750ContractRejected
++    Sm8750ContractDrainOther, Sm8750ContractRejected
+ };
+ typedef struct {
+     /* Published snapshot. valid means PD sink + complete source list + decoded
+@@ -127,7 +127,7 @@ typedef struct {
+     uint8_t in_flight, linked, quarantined, stage, next_stage, wire, wanted, polls;
+     uint8_t notify_pending;          /* unknown notification; last snapshot cannot authorize more current */
+     uint8_t initialized, timeout_layer; /* 1 transport, 2 command, 3 notification, 4 reset */
+-    uint8_t connector_event, stage_connected, stage_sink, stage_pd, stage_pdos;
++    uint8_t connector_event, other_connector, ack_other, stage_connected, stage_sink, stage_pd, stage_pdos;
+     uint16_t stage_change, features;
+     uint32_t stage_flags, stage_rdo, stage_pdo[7];
+     uint32_t notifies, failures, timeouts, reads, writes, read_replies, write_replies, resets;
+@@ -201,6 +201,7 @@ static inline uint64_t sm8750_contract_stage_command(const Sm8750ChargeContract
+         }
+         case Sm8750ContractCapability: return 0x06u;
+         case Sm8750ContractStatus: case Sm8750ContractVerify: return 0x12u | con;
++        case Sm8750ContractDrainOther: return 0x12u | ((uint64_t)c->other_connector << 16);
+         case Sm8750ContractPdos0: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)3 << 32) | ((uint64_t)1 << 34);
+         case Sm8750ContractPdos4: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)4 << 24) | ((uint64_t)2 << 32) | ((uint64_t)1 << 34);
+         case Sm8750ContractAck: return c->command;
+@@ -237,10 +238,14 @@ static inline uint32_t sm8750_contract_next(Sm8750ChargeContract *c, uint64_t no
+         sm8750_contract_timeout(c, now_ms); return 0;
+     }
+     if (c->stage == Sm8750ContractIdle) {
+-        if (!c->wanted) return 0;
+-        c->wanted = 0; c->stage = c->last_error ? Sm8750ContractProbe : Sm8750ContractStatus;
+-        if (!c->version) c->stage = Sm8750ContractProbe;
+-        c->stage_pdos = 0; c->wire = 0;
++        if (c->other_connector) {
++            c->stage = Sm8750ContractDrainOther; c->wire = 0;
++        } else {
++            if (!c->wanted) return 0;
++            c->wanted = 0; c->stage = c->last_error ? Sm8750ContractProbe : Sm8750ContractStatus;
++            if (!c->version) c->stage = Sm8750ContractProbe;
++            c->stage_pdos = 0; c->wire = 0;
++        }
+     }
+     if (c->wire == 2 && now_ms < c->poll_ms) return 0;
+     opcode = c->stage == Sm8750ContractProbe || c->stage == Sm8750ContractNotifyRead || c->wire == 2 ? SM8750_CONTRACT_READ : SM8750_CONTRACT_WRITE;
+@@ -373,13 +378,21 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+         c->wire = 2; c->poll_ms = now_ms + 200; return 1;
+     }
+     payload = (cci >> 8) & 255u;
+-    /* This tablet has one connector. Never acknowledge an event for a
+-     * connector whose status/source PDOs we did not query. */
+-    if (((cci >> 1) & 127u) && ((cci >> 1) & 127u) != c->connector) {
+-        sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
+-    }
+-    if (((cci >> 1) & 127u) && !c->connector_event) {
+-        c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
++    /* On multi-connector PPMs (e.g. dual-port elden), drain & ACK valid
++     * sibling connector events via DrainOther without invalidating our
++     * primary connector snapshot. Out-of-range connector IDs still fail. */
++    {
++        uint8_t cci_con = (uint8_t)((cci >> 1) & 127u);
++        if (cci_con && cci_con != c->connector) {
++            if (c->cap_connectors > 1 && cci_con <= c->cap_connectors) {
++                c->other_connector = cci_con;
++            } else {
++                sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
++            }
++        }
++        if (cci_con == c->connector && !c->connector_event) {
++            c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
++        }
+     }
+     notify_resolved = c->notify_pending;
+     c->notify_pending = 0;
+@@ -387,11 +400,15 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+         if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
+             sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
+         }
+-        if (cci & (1u << 31)) {
+-            /* A command-complete indication left to drain. Connector change
+-             * is acknowledged only after its own status has been queried. */
+-            sm8750_contract_ack_stage(c, c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle, 0);
+-        } else { c->stage = c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle; c->wire = 0; }
++        {
++            unsigned next_n = c->connector_event ? Sm8750ContractStatus :
++                              c->other_connector ? Sm8750ContractDrainOther : Sm8750ContractIdle;
++            if (cci & (1u << 31)) {
++                /* A command-complete indication left to drain. Connector change
++                 * is acknowledged only after its own status has been queried. */
++                sm8750_contract_ack_stage(c, next_n, 0);
++            } else { c->stage = (uint8_t)next_n; c->wire = 0; }
++        }
+         return 2;   /* authorization changed; no new sample or freshness timestamp */
+     }
+     if (c->stage == Sm8750ContractProbe) {
+@@ -409,7 +426,10 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+     }
+     if (c->stage == Sm8750ContractAck) {
+         if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
+-        if (c->command & ((uint64_t)1 << 16)) c->connector_event = 0;
++        if (c->command & ((uint64_t)1 << 16)) {
++            if (c->ack_other) { c->other_connector = 0; c->ack_other = 0; }
++            else c->connector_event = 0;
++        }
+         c->stage = c->next_stage; c->wire = 0;
+         if (c->stage == Sm8750ContractRejected) {
+             sm8750_contract_fail(c, c->pending_error, 1); return -1;
+@@ -446,6 +466,11 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+         c->cap_connectors = message[4] & 127u;
+         if (c->cap_connectors < c->connector) { sm8750_contract_reject(c, SM8750_CONTRACT_CAPABILITY); return 1; }
+         next = c->initialized ? Sm8750ContractStatus : Sm8750ContractEnableEvents;
++    } else if (c->stage == Sm8750ContractDrainOther) {
++        if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
++        c->ack_other = 1;
++        sm8750_contract_ack_stage(c, c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle, 1);
++        return notify_resolved ? 2 : 1;
+     } else if (c->stage == Sm8750ContractStatus || c->stage == Sm8750ContractVerify) {
+         if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
+         flags = sm8750_contract_u32(message); rdo = sm8750_contract_u32(message + 4);
+diff --git a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
+index 7f482ec..a395220 100644
+--- a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
++++ b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
+@@ -306,4 +306,24 @@ static void asynchronousNonPd() {
+     uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
+     assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
+ }
+-int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
++static void dualConnectorDrain() {
++    Ppm p; p.connectorCount=2; for(int i=0;i<60 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
++    assert(p.c.valid && p.c.status_valid && p.c.cap_connectors==2 && p.c.last_error==SM8750_CONTRACT_OK);
++    auto gen=p.c.generation; auto seq=p.c.seq;
++    // Sibling port (connector 2) changes: must drain GET_CONNECTOR_STATUS(2) + ACK without breaking connector 1
++    uint8_t notify[24]={0}; sm8750_contract_put32(notify,SM8750_CONTRACT_OWNER);
++    sm8750_contract_put32(notify+4,1); sm8750_contract_put32(notify+8,SM8750_CONTRACT_NOTIFY);
++    p.cciConnector=2;
++    assert(sm8750_contract_receive(&p.c,p.now,notify,24)==1);
++    for(int i=0;i<30 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
++    assert(p.c.stage==Sm8750ContractIdle && p.cciConnector==0 && p.c.other_connector==0);
++    assert(p.c.valid && p.c.status_valid && p.c.connected && p.c.generation==gen && p.c.seq==seq);
++    assert(p.c.last_error==SM8750_CONTRACT_OK && p.c.failures==0 && p.connectorAcks>=1);
++    // Out-of-range connector 3 (> cap_connectors=2) must still fail with SM8750_CONTRACT_CCI
++    p.cciConnector=3;
++    assert(sm8750_contract_receive(&p.c,p.now,notify,24)==1);
++    assert(p.step()==-1 && p.c.last_error==SM8750_CONTRACT_CCI);
++}
++
++int main() {
++    dualConnectorDrain(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.c b/drivers/soc/power/protocol/BatteryBattmgr.c
 index f4b2352..fe2d73f 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.c
@@ -4124,6 +4349,287 @@ index 5b42ea5..b36294a 100644
  constexpr int criticalMilliC = 125000;
  // polling-delay-passive: sm8750-erhai.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
  constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;
+diff --git a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
+index e4bf435..a25641a 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
++++ b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
+@@ -2151,6 +2151,10 @@ bool repeaterTuning(bool host)
+ bool repeaterMode(bool host)
+ {
+   using namespace sm8750hw;
++  if (!(gArgs.coldSteps & cold::kStepRepeater)) {
++    note("hand-off: eUSB2 repeater %s mode skipped (cold-steps bit 1 off)", host ? "host" : "device");
++    return true;
++  }
+   const bool tuned = repeaterTuning(host);
+   const uint8_t value = host ? kRptClk19p2 : 0;
+   int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/ControllerLoan.h b/drivers/soc/usb/host/Sm8750UsbHost/ControllerLoan.h
+index 70cd211..0efe69c 100644
+--- a/drivers/soc/usb/host/Sm8750UsbHost/ControllerLoan.h
++++ b/drivers/soc/usb/host/Sm8750UsbHost/ControllerLoan.h
+@@ -8,20 +8,23 @@ enum class LoanEnd:uint8_t { none, timeout, unplug, role, failure };
+ struct ControllerLoan {
+   LoanPhase phase=LoanPhase::idle;
+   uint64_t deadline=0;
++  LoanEnd endReason=LoanEnd::none;
+   bool diagnostic=false,sawDevice=false,latched=false;
+   bool begin(uint64_t now,uint32_t budgetMs,bool test) {
+     if((test && (!budgetMs || budgetMs>3600000)) || latched || (phase!=LoanPhase::idle && phase!=LoanPhase::device))return false;
+-    diagnostic=test;deadline=test ? now+budgetMs : 0;sawDevice=false;latched=true;phase=LoanPhase::starting;return true;
++    diagnostic=test;deadline=test ? now+budgetMs : 0;endReason=LoanEnd::none;sawDevice=false;latched=true;phase=LoanPhase::starting;return true;
+   }
+   void started() {if(phase==LoanPhase::starting)phase=LoanPhase::host;}
+   // connected and hostRole: the port as the session holds it (PortRole.h PortSession), which a status in flight leaves standing.
+   LoanEnd end(uint64_t now,bool connected,bool hostRole,bool devicePresent) {
+     if(phase!=LoanPhase::starting && phase!=LoanPhase::host)return LoanEnd::none;
+-    if(deadline && now>=deadline)return LoanEnd::timeout;
+-    if(diagnostic) {if(devicePresent)sawDevice=true;return sawDevice&&!devicePresent?LoanEnd::unplug:LoanEnd::none;}
+-    if(!connected)return LoanEnd::unplug;
+-    if(!hostRole)return LoanEnd::role;
+-    return LoanEnd::none;
++    LoanEnd e=LoanEnd::none;
++    if(deadline && now>=deadline)e=LoanEnd::timeout;
++    else if(diagnostic) {if(devicePresent)sawDevice=true;e=sawDevice&&!devicePresent?LoanEnd::unplug:LoanEnd::none;}
++    else if(!connected)e=LoanEnd::unplug;
++    else if(!hostRole)e=LoanEnd::role;
++    if(e!=LoanEnd::none)endReason=e;
++    return e;
+   }
+   bool returning() {
+     if(phase!=LoanPhase::starting && phase!=LoanPhase::host)return false;
+@@ -29,6 +32,7 @@ struct ControllerLoan {
+   }
+   void returned(bool stopped,bool deviceRole,bool reclaimed) {
+     phase=stopped&&deviceRole&&reclaimed?LoanPhase::device:LoanPhase::held;deadline=0;
++    if(phase==LoanPhase::device && endReason==LoanEnd::role)latched=false;
+   }
+   void disconnected() {if(phase==LoanPhase::device || phase==LoanPhase::idle)latched=false;}
+ };
+@@ -37,6 +41,6 @@ inline const char *loanEndName(LoanEnd e) {
+     case LoanEnd::role:return "role";case LoanEnd::failure:return "failure";default:return "none";}
+ }
+ // Whether a loan's end bars its connection from another loan until the partner goes away (RoleSwitch::failedThisConnection): an
+-// unplug is the partner gone, the next connection a new one.
+-inline bool loanEndBars(LoanEnd e) { return e != LoanEnd::unplug; }
++// unplug is the partner gone, and a data-role swap may swap back on the same connection (ucsi.c ucsi_partner_change).
++inline bool loanEndBars(LoanEnd e) { return e != LoanEnd::unplug && e != LoanEnd::role; }
+ } // namespace sm8750usbhost
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
+index 87fd081..ceede23 100644
+--- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
++++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
+@@ -444,7 +444,8 @@ void reportRepeater()
+   uint8_t st = 0, en = 0, fe = 0, fv = 0;
+   const int a = gSpmi.repeaterApid;
+   bool ok = spmiByte(a, kRepStatus, st) && spmiByte(a, kRepEnable, en) && spmiByte(a, kRepForceEn5, fe) && spmiByte(a, kRepForceVal5, fv);
+-  for (const auto &setting : erhaiusb::repeater) {
++  for (unsigned ri = 0; ri < erhaiusb::repeaterCount; ++ri) {
++    const auto &setting = erhaiusb::repeater[ri];
+     uint8_t value;
+     if (!spmiByte(a, setting.reg, value)) { ok = false; break; }
+     note("repeater tuning [%02x] = %02x (board %02x)", setting.reg, value, setting.value);
+@@ -2038,6 +2039,8 @@ void portManager(IOService *self)
+           publishLoan(self, gLoan.phase == LoanPhase::device ? "device after a failed start" : "held for the boot guard");
+         }
+         rs.done(a, ok);
++      } else {
++        rs.done(a, false);
+       }
+     } else if (a == SwitchAction::toDevice && gLoan.returning()) {
+       const bool stopped = liveDown(gLive);
+@@ -2045,7 +2048,7 @@ void portManager(IOService *self)
+       gLoan.returned(stopped, stopped, reclaimed);
+       if (reclaimed) gTrace.end();
+       rs.done(a, reclaimed);
+-      if (loanEndBars(ended)) rs.failedThisConnection = true; // not again until the partner goes away
++      if (loanEndBars(ended) || !reclaimed) rs.failedThisConnection = true; // not again until the partner goes away
+       note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
+       publishLoan(self, reclaimed ? "device" : "held for the boot guard");
+     }
+diff --git a/drivers/soc/usb/host/board-header.py b/drivers/soc/usb/host/board-header.py
+index 3d9fdb2..b9d5bed 100644
+--- a/drivers/soc/usb/host/board-header.py
++++ b/drivers/soc/usb/host/board-header.py
+@@ -29,7 +29,8 @@ def main():
+     for name, (first, count) in taken.items():
+         if first < trace + 4 and trace < first + count:
+             raise SystemExit(f"trace_sdam_offset {trace:#x}..{trace + 3:#x} overlaps the {name} at {first:#x}")
+-    rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in usb["repeater"]["tuning"]]
++    tuning = usb["repeater"]["tuning"]
++    rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in tuning] or ["    {0x00, 0x00},"]
+     args.output.write_text("\n".join([
+         "// SPDX-License-Identifier: BSD-2-Clause-Patent",
+         "#pragma once",
+@@ -41,6 +42,7 @@ def main():
+         f"constexpr uint16_t traceSdamPpid = {stage0['sdam_ppid']:#x};",
+         f"constexpr uint8_t traceSdamOffset = {trace:#x};",
+         f"constexpr uint16_t ponLogPpids[] = {{{', '.join(f'{v:#x}' for v in mux['pon_log_ppids'])}}};",
++        f"constexpr unsigned repeaterCount = {len(tuning)};",
+         "constexpr struct { uint8_t reg, value; } repeater[] = {",
+         *rows, "};", "}", "",
+     ]))
+diff --git a/drivers/soc/usb/host/tests/host_session.cpp b/drivers/soc/usb/host/tests/host_session.cpp
+index 5a802ec..d01e95f 100644
+--- a/drivers/soc/usb/host/tests/host_session.cpp
++++ b/drivers/soc/usb/host/tests/host_session.cpp
+@@ -78,6 +78,8 @@ struct Manager {
+   ControllerLoan loan;
+   LoanEnd ended = LoanEnd::none;
+   bool fresh = false;
++  bool startOk = true;
++  bool returnOk = true;
+   Manager()
+   {
+     rs.enabled = true;
+@@ -98,13 +100,21 @@ struct Manager {
+     }
+     if (a == SwitchAction::toHost) {
+       if (loan.begin(now, 0, false)) {
+-        loan.started();
+-        rs.done(a, true);
++        if (startOk) {
++          loan.started();
++          rs.done(a, true);
++        } else {
++          loan.returning();
++          loan.returned(true, true, true);
++          rs.done(a, false);
++        }
++      } else {
++        rs.done(a, false);
+       }
+     } else if (a == SwitchAction::toDevice && loan.returning()) {
+-      loan.returned(true, true, true);
+-      rs.done(a, true);
+-      if (loanEndBars(ended)) rs.failedThisConnection = true;
++      loan.returned(returnOk, returnOk, returnOk);
++      rs.done(a, returnOk);
++      if (loanEndBars(ended) || !returnOk) rs.failedThisConnection = true;
+     }
+     if (!connected) loan.disconnected();
+     return a;
+@@ -200,20 +210,95 @@ void testRole()
+   p.link(true);
+   p.status(kUfp);
+   enter(p, m, "a UFP: host mode");
++
++  // Same connection: UFP -> DFP (LoanEnd::role) -> UFP resumes host mode after the debounce.
+   p.status(kDfp);
+-  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::role && m.rs.failedThisConnection,
+-        "the partner a DFP by a committed status: device mode, the connection done with host mode");
++  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::role && !m.rs.failedThisConnection &&
++            m.loan.phase == LoanPhase::device && !m.loan.latched,
++        "the partner a DFP by a committed status: device mode, clean return unlatches for the same connection");
++  p.status(kUfp);
++  check(m.pass(p) == SwitchAction::none && m.rs.deadline() == p.now + m.rs.debounceMs,
++        "swapped back to UFP on the same connection: waits the debounce");
++  p.now += m.rs.debounceMs;
++  check(m.pass(p) == SwitchAction::toHost && m.hosting() && m.rs.toHost == 2,
++        "after the debounce on the same connection: step() returns toHost and begin() succeeds");
++
++  // Timeout still bars another session until unplug.
++  m.loan.deadline = p.now + 500;
++  p.now += 500;
++  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::timeout && m.rs.failedThisConnection && m.loan.latched,
++        "a timed-out session bars the connection and stays latched");
++  p.now += m.rs.debounceMs;
++  check(m.pass(p) == SwitchAction::none && !m.hosting() && m.rs.deadline() == 0,
++        "after a timeout on the same connection: no new session and no past deadline");
++  p.status(0);
++  m.pass(p);
++  p.status(kUfp);
++  enter(p, m, "after detach following a timeout, the next plug: host mode");
++
++  // Startup failure still bars another session until unplug.
++  p.status(0);
++  m.pass(p);
++  m.startOk = false;
+   p.status(kUfp);
+   m.pass(p);
+   p.now += m.rs.debounceMs;
+-  check(m.pass(p) == SwitchAction::none && m.rs.current == Role::device, "the same connection a UFP again: device mode stays");
++  check(m.pass(p) == SwitchAction::toHost && !m.hosting() && m.rs.failedThisConnection && m.rs.deadline() == 0,
++        "a failed host start bars the connection and leaves no past deadline");
++  p.now += m.rs.debounceMs;
++  check(m.pass(p) == SwitchAction::none && !m.hosting() && m.rs.deadline() == 0,
++        "after a failed start on the same connection: stays in device mode");
+   p.status(0);
+   m.pass(p);
++  m.startOk = true;
+   p.status(kUfp);
+-  enter(p, m, "after the detach, the next plug: host mode");
++  enter(p, m, "after detach following a failure, the next plug: host mode");
++
++  // When begin() refuses, RoleSwitch::deadline() must not return a timestamp in the past (no 1 ms spin).
++  {
++    Power rp;
++    Manager rm;
++    rp.link(true);
++    rp.status(kUfp);
++    rm.loan.latched = true;
++    check(rm.pass(rp) == SwitchAction::none && rm.rs.deadline() == rp.now + rm.rs.debounceMs,
++          "before debounce with a latched loan: normal debounce deadline");
++    rp.now += rm.rs.debounceMs;
++    check(rm.pass(rp) == SwitchAction::toHost && !rm.hosting() && rm.rs.failedThisConnection && rm.rs.deadline() == 0,
++          "when begin() refuses: connection barred and deadline is 0 (not in the past)");
++    rp.now += 1;
++    check(rm.pass(rp) == SwitchAction::none && rm.rs.deadline() == 0,
++          "next pass after begin() refusal: no retry and no 1 ms spin");
++  }
++
++  // Failed reclaim after a role swap holds the controller and bars the connection without a past deadline.
++  {
++    Power fp;
++    Manager fm;
++    fp.link(true);
++    fp.status(kUfp);
++    enter(fp, fm, "a UFP before a failed role return: host mode");
++    fm.returnOk = false;
++    fp.status(kDfp);
++    check(fm.pass(fp) == SwitchAction::toDevice && fm.ended == LoanEnd::role && fm.loan.phase == LoanPhase::held &&
++              fm.loan.latched && fm.rs.failedThisConnection && fm.rs.deadline() == 0,
++          "role swap with failed reclaim: controller held, connection barred, deadline 0");
++    fp.status(kUfp);
++    fp.now += fm.rs.debounceMs;
++    check(fm.pass(fp) == SwitchAction::none && !fm.hosting() && fm.rs.deadline() == 0,
++          "same connection after failed role return: no host retry and no past deadline");
++    fp.status(0);
++    fm.pass(fp);
++    fp.status(kUfp);
++    fm.pass(fp);
++    fp.now += fm.rs.debounceMs;
++    check(fm.pass(fp) == SwitchAction::toHost && !fm.hosting() && fm.loan.phase == LoanPhase::held &&
++              fm.rs.failedThisConnection && fm.rs.deadline() == 0,
++          "next plug while controller stays held: begin() refuses and deadline is 0");
++  }
+ 
+-  check(loanEndBars(LoanEnd::timeout) && loanEndBars(LoanEnd::role) && !loanEndBars(LoanEnd::unplug),
+-        "an expired budget or a role bars the connection, an unplug does not");
++  check(loanEndBars(LoanEnd::timeout) && loanEndBars(LoanEnd::failure) && !loanEndBars(LoanEnd::unplug) && !loanEndBars(LoanEnd::role),
++        "timeout and failure bar the connection; unplug and data-role swap do not");
+ }
+ 
+ void testNoUcsi()
+diff --git a/drivers/soc/usb/host/tests/lifecycle.cpp b/drivers/soc/usb/host/tests/lifecycle.cpp
+index 4d69f8e..4e0c226 100644
+--- a/drivers/soc/usb/host/tests/lifecycle.cpp
++++ b/drivers/soc/usb/host/tests/lifecycle.cpp
+@@ -13,7 +13,13 @@ int main() {
+     assert(c.begin(0,3600000,false)); c.started();
+     assert(c.end(3600001,true,true,true)==LoanEnd::none);
+     assert(c.end(3600001,true,false,true)==LoanEnd::role);
+-    assert(!loanEndBars(LoanEnd::unplug) && loanEndBars(LoanEnd::role)); // a detach frees the next connection
++    assert(c.returning()); c.returned(true,true,true);
++    assert(c.begin(3600002,0,false)); c.started(); // a role swap that returned cleanly allows another loan on the same connection
++    assert(c.end(3600003,true,false,true)==LoanEnd::role);
++    assert(c.returning()); c.returned(false,true,true); // failed return stays held even after a role swap
++    assert(c.phase==LoanPhase::held && !c.begin(3600004,0,false));
++    c.disconnected(); assert(!c.begin(3600005,0,false));
++    assert(!loanEndBars(LoanEnd::unplug) && !loanEndBars(LoanEnd::role) && loanEndBars(LoanEnd::timeout) && loanEndBars(LoanEnd::failure));
+     ControllerLoan test;
+     assert(!test.begin(0,0,true)); assert(test.begin(100,1000,true)); test.started();
+     assert(test.end(1099,false,false,false)==LoanEnd::none);
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
 index 444b2cc..17bce4c 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
@@ -4618,7 +5124,7 @@ index cce3f9f..176f3cc 100644
  
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index cf57005..137db3f 100644
+index cf57005..0987ae9 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
 @@ -197,7 +197,7 @@ def compile_graphics(root):
@@ -4630,6 +5136,15 @@ index cf57005..137db3f 100644
      compile_driver('ErhaiBacklight', [panel / 'Backlight.cpp'], [INCLUDE],
                     descriptor=panel / 'ErhaiBacklight.json')
      display = DRIVERS / 'soc/display'
+@@ -225,7 +225,7 @@ def storage_driver(persistent=False):
+ 
+ 
+ def usb_host():
+-    board = PROJECT / 'boards/erhai/board.toml'
++    board = PROJECT / 'boards' / os.environ.get('ERHAI_BOARD', 'erhai') / 'board.toml'
+     host = DRIVERS / 'soc/usb/host'
+     power = DRIVERS / 'soc/power'
+     run(sys.executable, host / 'board-header.py', board, INCLUDE / 'ErhaiUsbHostBoard.h')
 @@ -314,14 +314,15 @@ def bluetooth_driver():
      includes = [work, bt, DRIVERS / 'soc/power/Sm8750Power', INCLUDE]
      sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
@@ -4727,875 +5242,3 @@ index 703262d..da6181d 100644
  // sm8750-rotated's rotation lock: the preference Locked of its domain, which it reads again on this notification
  // (drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m reloadPrefs).
  #define ROTATION_DOMAIN CFSTR("org.erhai.sm8750-rotated")
-diff --git adrivers/board/erhai/touch/TouchDisplaySync.h bdrivers/board/erhai/touch/TouchDisplaySync.h
-new file mode 100644
-index 0000000..8a9c960
---- /dev/null
-+++ bdrivers/board/erhai/touch/TouchDisplaySync.h
-@@ -0,0 +1,81 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// NativeGopDisplay IOMFBUUID reader and ErhaiTouchScreenHID / IOHIDEventService displayUUID sync helper.
-+#ifndef ERHAI_TOUCH_DISPLAY_SYNC_H
-+#define ERHAI_TOUCH_DISPLAY_SYNC_H
-+
-+#include <IOKit/IOLib.h>
-+#include <IOKit/IOLocks.h>
-+#include <IOKit/IOService.h>
-+#include <libkern/c++/OSString.h>
-+#include <string.h>
-+#include "TouchScreenHid.h"
-+
-+namespace erhaitouch {
-+
-+inline bool readDisplayUuid(IOService *display, char *out, size_t size) {
-+    if (!display || !out || !size) return false;
-+    OSObject *obj = display->copyProperty("IOMFBUUID");
-+    const OSString *u = OSDynamicCast(OSString, obj);
-+    const bool ok = u && screenUuidValid(u->getCStringNoCopy());
-+    if (ok) snprintf(out, size, "%s", u->getCStringNoCopy());
-+    OSSafeReleaseNULL(obj);
-+    return ok;
-+}
-+
-+// Updates displayUUID on an already-published ErhaiTouchScreenHID and (if attached) its child IOHIDEventService.
-+// Returns 1 if the child event service holds an OSString displayUUID after the update, 0 if setting it failed,
-+// or -1 if no event service is attached yet.
-+inline int updateScreenDisplayUuid(IOService *screen, IOService *eventService, const char *uuid) {
-+    if (!screen || !uuid || !screenUuidValid(uuid)) return -1;
-+    screen->setProperty("displayUUID", uuid);
-+    if (!eventService) return -1;
-+    eventService->setProperty("displayUUID", uuid);
-+    OSObject *check = eventService->copyProperty("displayUUID");
-+    const bool ok = OSDynamicCast(OSString, check) != nullptr;
-+    OSSafeReleaseNULL(check);
-+    return ok ? 1 : 0;
-+}
-+
-+// Lock-serialized displayUUID latch between Follow's notification callback and the touch worker.
-+struct DisplayUuidLatch {
-+    char uuid[40]{};
-+    volatile uint32_t pending = 0;
-+
-+    // Called from Follow::PublishedCallback; records a valid IOMFBUUID and reports whether the worker should run.
-+    template <class ScreenPtr>
-+    bool record(IOService *display, IOLock *lock, ScreenPtr const *screenSlot) {
-+        char next[40]{};
-+        if (!readDisplayUuid(display, next, sizeof(next))) return false;
-+        IOLockLock(lock);
-+        const bool changed = strcmp(uuid, next) != 0;
-+        if (changed) snprintf(uuid, sizeof(uuid), "%s", next);
-+        const bool needWork = changed || !screenSlot || *screenSlot == nullptr;
-+        IOLockUnlock(lock);
-+        if (needWork) __atomic_store_n(&pending, 1u, __ATOMIC_RELEASE);
-+        return needWork;
-+    }
-+
-+    bool hasPending() const { return __atomic_load_n(&pending, __ATOMIC_ACQUIRE) != 0; }
-+
-+    // Called on the worker/start thread to consume a pending UUID publication or update.
-+    bool takePending(IOLock *lock, char *out, size_t size) {
-+        if (!__atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL)) return false;
-+        IOLockLock(lock);
-+        snprintf(out, size, "%s", uuid);
-+        IOLockUnlock(lock);
-+        return out[0] != '\0';
-+    }
-+
-+    void copyUuid(IOLock *lock, char *out, size_t size) const {
-+        if (!out || !size) return;
-+        out[0] = '\0';
-+        if (!lock) return;
-+        IOLockLock(lock);
-+        snprintf(out, size, "%s", uuid);
-+        IOLockUnlock(lock);
-+    }
-+};
-+
-+}  // namespace erhaitouch
-+
-+#endif
-diff --git adrivers/board/erhai/touch/tests/display-sync.cpp bdrivers/board/erhai/touch/tests/display-sync.cpp
-new file mode 100644
-index 0000000..21df56f
---- /dev/null
-+++ bdrivers/board/erhai/touch/tests/display-sync.cpp
-@@ -0,0 +1,155 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// Host unit tests for TouchDisplaySync.h + sm8750display::Follow:
-+// verifies late NativeGopDisplay publication, invalid UUID rejection, and synchronized
-+// displayUUID updates on both ErhaiTouchScreenHID and its child IOHIDEventService.
-+#include <Sm8750DisplayFollow.h>
-+#include "TouchDisplaySync.h"
-+#include <assert.h>
-+#include <cstdio>
-+#include <string>
-+
-+namespace {
-+
-+std::string
-+readPropString(IOService *svc, const char *key)
-+{
-+    OSObject *o = svc ? svc->copyProperty(key) : nullptr;
-+    const OSString *s = OSDynamicCast(OSString, o);
-+    std::string out = s ? s->getCStringNoCopy() : "";
-+    OSSafeReleaseNULL(o);
-+    return out;
-+}
-+
-+struct TouchHarness {
-+    IOLock *lock = nullptr;
-+    IOService *screen = nullptr;
-+    IOService *eventService = nullptr;
-+    erhaitouch::DisplayUuidLatch latch{};
-+    sm8750display::Follow follow{};
-+    int kicks = 0;
-+    int screenUpdates = 0;
-+    int uuidOnService = -1;
-+
-+    static void onPower(void *, int) {}
-+
-+    static void onDisplayPublished(void *ctx, IOService *display)
-+    {
-+        auto *self = static_cast<TouchHarness *>(ctx);
-+        if (self->latch.record(display, self->lock, &self->screen)) {
-+            ++self->kicks;
-+        }
-+    }
-+
-+    void sync()
-+    {
-+        char uuid[40]{};
-+        if (!latch.takePending(lock, uuid, sizeof(uuid))) return;
-+        if (!screen) {
-+            screen = new IOService("ErhaiTouchScreenHID");
-+            screen->setProperty("displayUUID", uuid);
-+            eventService = new IOService("IOHIDEventDriver");
-+            eventService->setProperty("displayUUID", uuid);
-+            uuidOnService = 1;
-+            return;
-+        }
-+        const int st = erhaitouch::updateScreenDisplayUuid(screen, eventService, uuid);
-+        if (st >= 0) uuidOnService = st;
-+        ++screenUpdates;
-+    }
-+
-+    void teardown()
-+    {
-+        follow.stop();
-+        OSSafeReleaseNULL(eventService);
-+        OSSafeReleaseNULL(screen);
-+        if (lock) {
-+            IOLockFree(lock);
-+            lock = nullptr;
-+        }
-+    }
-+};
-+
-+void
-+testLatePublishAndInvalidUuidRejection()
-+{
-+    host_iokit::reset();
-+    TouchHarness th;
-+    th.lock = IOLockAlloc();
-+    assert(th.follow.start(&TouchHarness::onPower, &th, &TouchHarness::onDisplayPublished));
-+
-+    // Before NativeGopDisplay publishes, no screen is published (no 60 s fallback without displayUUID).
-+    th.sync();
-+    assert(!th.screen && th.kicks == 0 && !th.latch.hasPending());
-+
-+    // An unmarked NativeGopDisplay with an invalid IOMFBUUID is rejected.
-+    auto *bad = new IOService("NativeGopDisplay");
-+    bad->setProperty("IOMFBUUID", "<main>");
-+    host_iokit::publishService(bad);
-+    th.sync();
-+    assert(!th.screen && th.kicks == 0);
-+
-+    // Marked panel arrives late with valid IOMFBUUID -> wakes worker and publishes screen + eventService.
-+    auto *panel = new IOService("NativeGopDisplay");
-+    panel->setProp(sm8750display::kMessagesKey, new OSBoolean(true));
-+    panel->setProperty("IOMFBUUID", "4E474F50-4449-5350-0000-000000008750");
-+    host_iokit::publishService(panel);
-+    assert(th.kicks == 1 && th.latch.hasPending());
-+    th.sync();
-+    assert(th.screen != nullptr && th.eventService != nullptr);
-+    assert(readPropString(th.screen, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
-+    assert(readPropString(th.eventService, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
-+    assert(th.uuidOnService == 1 && !th.latch.hasPending());
-+
-+    th.teardown();
-+    bad->release();
-+    panel->release();
-+    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
-+}
-+
-+void
-+testPanelReplacementUpdatesScreenAndEventService()
-+{
-+    host_iokit::reset();
-+    TouchHarness th;
-+    th.lock = IOLockAlloc();
-+    assert(th.follow.start(&TouchHarness::onPower, &th, &TouchHarness::onDisplayPublished));
-+
-+    // Unmarked instance publishes first with uuid1 -> screen & IOHIDEventService bind to uuid1.
-+    auto *unmarked = new IOService("NativeGopDisplay");
-+    unmarked->setProperty("IOMFBUUID", "00000000-0000-0000-0000-000000000001");
-+    host_iokit::publishService(unmarked);
-+    th.sync();
-+    assert(readPropString(th.screen, "displayUUID") == "00000000-0000-0000-0000-000000000001");
-+    assert(readPropString(th.eventService, "displayUUID") == "00000000-0000-0000-0000-000000000001");
-+
-+    // Marked panel replaces unmarked with panel UUID -> BOTH ErhaiTouchScreenHID and child IOHIDEventService update.
-+    auto *panel = new IOService("NativeGopDisplay");
-+    panel->setProp(sm8750display::kMessagesKey, new OSBoolean(true));
-+    panel->setProperty("IOMFBUUID", "4E474F50-4449-5350-0000-000000008750");
-+    host_iokit::publishService(panel);
-+    assert(th.kicks == 2 && th.latch.hasPending());
-+    th.sync();
-+    assert(th.screenUpdates == 1);
-+    assert(readPropString(th.screen, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
-+    assert(readPropString(th.eventService, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
-+    assert(th.uuidOnService == 1);
-+
-+    // Repeating same UUID does not trigger redundant work.
-+    assert(!th.latch.record(panel, th.lock, &th.screen));
-+
-+    th.teardown();
-+    unmarked->release();
-+    panel->release();
-+    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
-+}
-+
-+}  // namespace
-+
-+int
-+main()
-+{
-+    testLatePublishAndInvalidUuidRejection();
-+    testPanelReplacementUpdatesScreenAndEventService();
-+    std::printf("PASS touch display-sync host\n");
-+    return 0;
-+}
-diff --git adrivers/common/include/tests/display_follow_fixture.h bdrivers/common/include/tests/display_follow_fixture.h
-new file mode 100644
-index 0000000..260f8f5
---- /dev/null
-+++ bdrivers/common/include/tests/display_follow_fixture.h
-@@ -0,0 +1,364 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// Minimal host fixture for Sm8750DisplayFollow.h unit tests (IOKit publish/interest + locks).
-+#ifndef DISPLAY_FOLLOW_HOST_FIXTURE_H
-+#define DISPLAY_FOLLOW_HOST_FIXTURE_H
-+
-+#include <assert.h>
-+#include <stddef.h>
-+#include <stdint.h>
-+#include <stdio.h>
-+#include <string.h>
-+#include <map>
-+#include <string>
-+#include <vector>
-+
-+using IOReturn = int;
-+using UInt32 = uint32_t;
-+using vm_size_t = size_t;
-+
-+// XNU IOKit/IOReturn.h (iokit_common_err(0x2c7)) and IOKit/IOMessage.h (iokit_common_msg(0x130)).
-+constexpr IOReturn kIOReturnSuccess = 0;
-+constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7u);
-+constexpr UInt32 kIOMessageServicePropertyChange = 0xe0000130u;
-+
-+class OSSymbol {};
-+inline OSSymbol gIOPublishNotificationObj;
-+inline OSSymbol gIOFirstPublishNotificationObj;
-+inline OSSymbol gIOGeneralInterestObj;
-+inline const OSSymbol *gIOPublishNotification = &gIOPublishNotificationObj;
-+inline const OSSymbol *gIOFirstPublishNotification = &gIOFirstPublishNotificationObj;
-+inline const OSSymbol *gIOGeneralInterest = &gIOGeneralInterestObj;
-+
-+struct IOLock {
-+	int held = 0;
-+	bool freed = false;
-+};
-+
-+namespace host_iokit {
-+inline int liveLocks = 0;
-+inline int liveObjects = 0;
-+inline int liveNotifiers = 0;
-+inline bool failMatching = false;
-+inline bool failInterest = false;
-+inline void (*onInterestRemove)() = nullptr;
-+inline void (*onPowerCopy)() = nullptr;
-+}
-+
-+inline IOLock *
-+IOLockAlloc()
-+{
-+	++host_iokit::liveLocks;
-+	return new IOLock{};
-+}
-+
-+inline void
-+IOLockFree(IOLock *lock)
-+{
-+	assert(lock != nullptr && !lock->freed && lock->held == 0);
-+	lock->freed = true;
-+	--host_iokit::liveLocks;
-+	delete lock;
-+}
-+
-+inline void
-+IOLockLock(IOLock *lock)
-+{
-+	assert(lock != nullptr && !lock->freed && lock->held == 0);
-+	lock->held = 1;
-+}
-+
-+inline void
-+IOLockUnlock(IOLock *lock)
-+{
-+	assert(lock != nullptr && !lock->freed && lock->held == 1);
-+	lock->held = 0;
-+}
-+
-+class OSObject {
-+public:
-+	OSObject() { ++host_iokit::liveObjects; }
-+	virtual ~OSObject() { --host_iokit::liveObjects; }
-+	void retain() { ++refs_; }
-+	void release()
-+	{
-+		assert(refs_ > 0);
-+		if (--refs_ == 0) {
-+			delete this;
-+		}
-+	}
-+	int retainCount() const { return refs_; }
-+
-+private:
-+	int refs_ = 1;
-+};
-+
-+#define OSDynamicCast(type, inst) dynamic_cast<type *>(inst)
-+#define OSSafeReleaseNULL(inst) \
-+	do { \
-+		if ((inst) != nullptr) { \
-+			(inst)->release(); \
-+			(inst) = nullptr; \
-+		} \
-+	} while (0)
-+
-+class OSBoolean : public OSObject {
-+public:
-+	explicit OSBoolean(bool v) : value_(v) {}
-+	bool isTrue() const { return value_; }
-+
-+private:
-+	bool value_;
-+};
-+
-+class OSNumber : public OSObject {
-+public:
-+	explicit OSNumber(uint32_t v) : value_(v) {}
-+	uint32_t unsigned32BitValue() const { return value_; }
-+
-+private:
-+	uint32_t value_;
-+};
-+
-+class OSString : public OSObject {
-+public:
-+	explicit OSString(const char *s) : value_(s ? s : "") {}
-+	const char *getCStringNoCopy() const { return value_.c_str(); }
-+
-+private:
-+	std::string value_;
-+};
-+
-+class OSDictionary : public OSObject {
-+public:
-+	explicit OSDictionary(std::string cls) : cls_(std::move(cls)) {}
-+	const std::string &matchedClass() const { return cls_; }
-+
-+private:
-+	std::string cls_;
-+};
-+
-+class IOService;
-+class IONotifier;
-+
-+using MatchingFn = bool (*)(void *target, void *refCon, IOService *newService, IONotifier *notifier);
-+using InterestFn = IOReturn (*)(void *target, void *refCon, UInt32 messageType, IOService *provider,
-+                                void *messageArgument, vm_size_t argSize);
-+
-+class IONotifier {
-+public:
-+	IONotifier() { ++host_iokit::liveNotifiers; }
-+	virtual ~IONotifier() { --host_iokit::liveNotifiers; }
-+	virtual void remove() = 0;
-+};
-+
-+namespace host_iokit {
-+
-+struct MatchReg : public IONotifier {
-+	std::string cls;
-+	MatchingFn fn = nullptr;
-+	void *target = nullptr;
-+	void *ref = nullptr;
-+	bool active = true;
-+	void remove() override;
-+};
-+
-+struct InterestReg : public IONotifier {
-+	IOService *service = nullptr;
-+	InterestFn fn = nullptr;
-+	void *target = nullptr;
-+	void *ref = nullptr;
-+	bool active = true;
-+	void remove() override;
-+};
-+
-+inline std::vector<IOService *> publishedServices;
-+inline std::vector<MatchReg *> matchRegs;
-+
-+inline void
-+reset()
-+{
-+	publishedServices.clear();
-+	matchRegs.clear();
-+	failMatching = false;
-+	failInterest = false;
-+	onInterestRemove = nullptr;
-+	onPowerCopy = nullptr;
-+}
-+
-+} // namespace host_iokit
-+
-+class IOService : public OSObject {
-+public:
-+	explicit IOService(std::string cls) : cls_(std::move(cls)) {}
-+	~IOService() override
-+	{
-+		for (auto &kv : props_) {
-+			kv.second->release();
-+		}
-+	}
-+
-+	const std::string &className() const { return cls_; }
-+
-+	void setProp(const char *key, OSObject *obj)
-+	{
-+		auto it = props_.find(key);
-+		if (it != props_.end()) {
-+			it->second->release();
-+			props_.erase(it);
-+		}
-+		if (obj != nullptr) {
-+			props_[key] = obj;
-+		}
-+	}
-+
-+	bool setProperty(const char *key, const char *value)
-+	{
-+		setProp(key, new OSString(value));
-+		return true;
-+	}
-+
-+	bool setProperty(const char *key, OSObject *obj)
-+	{
-+		if (obj != nullptr) {
-+			obj->retain();
-+		}
-+		setProp(key, obj);
-+		return true;
-+	}
-+
-+	OSObject *getProperty(const char *key) const
-+	{
-+		auto it = props_.find(key);
-+		return it == props_.end() ? nullptr : it->second;
-+	}
-+
-+	OSObject *copyProperty(const char *key) const
-+	{
-+		if (key != nullptr && strcmp(key, "sm8750-display-power") == 0 && host_iokit::onPowerCopy != nullptr) {
-+			void (*hook)() = host_iokit::onPowerCopy;
-+			host_iokit::onPowerCopy = nullptr;
-+			hook();
-+		}
-+		auto it = props_.find(key);
-+		if (it == props_.end()) {
-+			return nullptr;
-+		}
-+		it->second->retain();
-+		return it->second;
-+	}
-+
-+	IONotifier *registerInterest(const OSSymbol *type, InterestFn fn, void *target, void *ref)
-+	{
-+		assert(type == gIOGeneralInterest);
-+		if (host_iokit::failInterest) {
-+			return nullptr;
-+		}
-+		auto *reg = new host_iokit::InterestReg{};
-+		reg->service = this;
-+		reg->fn = fn;
-+		reg->target = target;
-+		reg->ref = ref;
-+		interests_.push_back(reg);
-+		return reg;
-+	}
-+
-+	void removeInterest(host_iokit::InterestReg *reg)
-+	{
-+		for (auto it = interests_.begin(); it != interests_.end(); ++it) {
-+			if (*it == reg) {
-+				interests_.erase(it);
-+				break;
-+			}
-+		}
-+	}
-+
-+	IOReturn message(UInt32 type, const char *key)
-+	{
-+		IOReturn last = kIOReturnSuccess;
-+		auto copy = interests_;
-+		for (auto *reg : copy) {
-+			if (reg->active) {
-+				last = reg->fn(reg->target, reg->ref, type, this, const_cast<char *>(key), 0);
-+			}
-+		}
-+		return last;
-+	}
-+
-+	void messagePropertyChange(const char *key) { (void)message(kIOMessageServicePropertyChange, key); }
-+
-+	size_t interestCount() const { return interests_.size(); }
-+
-+	static OSDictionary *serviceMatching(const char *name) { return new OSDictionary(name); }
-+
-+	static IONotifier *addMatchingNotification(const OSSymbol *type, OSDictionary *matching,
-+	                                           MatchingFn fn, void *target, void *ref)
-+	{
-+		assert(type == gIOPublishNotification || type == gIOFirstPublishNotification);
-+		if (host_iokit::failMatching) {
-+			return nullptr;
-+		}
-+		auto *reg = new host_iokit::MatchReg{};
-+		reg->cls = matching->matchedClass();
-+		reg->fn = fn;
-+		reg->target = target;
-+		reg->ref = ref;
-+		host_iokit::matchRegs.push_back(reg);
-+		for (IOService *svc : host_iokit::publishedServices) {
-+			if (svc->className() == reg->cls && reg->active) {
-+				reg->fn(reg->target, reg->ref, svc, reg);
-+			}
-+		}
-+		return reg;
-+	}
-+
-+private:
-+	std::string cls_;
-+	std::map<std::string, OSObject *> props_;
-+	std::vector<host_iokit::InterestReg *> interests_;
-+};
-+
-+namespace host_iokit {
-+
-+inline void
-+MatchReg::remove()
-+{
-+	active = false;
-+	for (auto it = matchRegs.begin(); it != matchRegs.end(); ++it) {
-+		if (*it == this) {
-+			matchRegs.erase(it);
-+			break;
-+		}
-+	}
-+	delete this;
-+}
-+
-+inline void
-+InterestReg::remove()
-+{
-+	active = false;
-+	if (service != nullptr) {
-+		service->removeInterest(this);
-+	}
-+	void (*hook)() = onInterestRemove;
-+	onInterestRemove = nullptr;
-+	if (hook != nullptr) {
-+		hook();
-+	}
-+	delete this;
-+}
-+
-+inline void
-+publishService(IOService *svc)
-+{
-+	publishedServices.push_back(svc);
-+	auto copy = matchRegs;
-+	for (auto *reg : copy) {
-+		if (reg->active && svc->className() == reg->cls) {
-+			reg->fn(reg->target, reg->ref, svc, reg);
-+		}
-+	}
-+}
-+
-+} // namespace host_iokit
-+
-+#endif
-diff --git adrivers/common/include/tests/display_follow_host.cpp bdrivers/common/include/tests/display_follow_host.cpp
-new file mode 100644
-index 0000000..267fd04
---- /dev/null
-+++ bdrivers/common/include/tests/display_follow_host.cpp
-@@ -0,0 +1,248 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// Host unit tests for sm8750display::Follow: publish notification callback, panel preference,
-+// power-state delivery, interest reporting, and stop()/cleanup without leaks.
-+#include "Sm8750DisplayFollow.h"
-+#include <cstdio>
-+
-+namespace {
-+
-+struct Harness {
-+	sm8750display::Follow *follow = nullptr;
-+	int powerCalls = 0;
-+	int lastState = sm8750display::kUnknown;
-+	int publishCalls = 0;
-+	int stateAtPublish = sm8750display::kUnknown;
-+	IOService *lastDisplay = nullptr;
-+	std::string lastUuid;
-+
-+	static void onPower(void *ctx, int state)
-+	{
-+		auto *h = static_cast<Harness *>(ctx);
-+		++h->powerCalls;
-+		h->lastState = state;
-+	}
-+
-+	static void onPublish(void *ctx, IOService *display)
-+	{
-+		auto *h = static_cast<Harness *>(ctx);
-+		++h->publishCalls;
-+		h->lastDisplay = display;
-+		h->stateAtPublish = h->follow ? h->follow->state() : sm8750display::kUnknown;
-+		OSObject *o = display ? display->copyProperty("IOMFBUUID") : nullptr;
-+		if (OSString *s = OSDynamicCast(OSString, o)) {
-+			h->lastUuid = s->getCStringNoCopy();
-+		} else {
-+			h->lastUuid.clear();
-+		}
-+		OSSafeReleaseNULL(o);
-+	}
-+};
-+
-+IOService *
-+makeDisplay(bool marked, const char *uuid, int initialPower)
-+{
-+	auto *d = new IOService("NativeGopDisplay");
-+	if (marked) {
-+		d->setProp(sm8750display::kMessagesKey, new OSBoolean(true));
-+	}
-+	if (uuid != nullptr) {
-+		d->setProp("IOMFBUUID", new OSString(uuid));
-+	}
-+	if (initialPower >= 0) {
-+		d->setProp(sm8750display::kPowerKey, new OSBoolean(initialPower != 0));
-+	}
-+	return d;
-+}
-+
-+void
-+testAlreadyPublishedBeforePower()
-+{
-+	host_iokit::reset();
-+	IOService *panel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", -1);
-+	host_iokit::publishService(panel);
-+
-+	Harness h;
-+	sm8750display::Follow follow;
-+	h.follow = &follow;
-+	assert(follow.start(&Harness::onPower, &h, &Harness::onPublish));
-+	assert(follow.found());
-+	assert(follow.interested());
-+	assert(follow.evented());
-+	assert(follow.state() == sm8750display::kUnknown);
-+	// Publish callback fires synchronously even before sm8750-display-power is set.
-+	assert(h.publishCalls == 1);
-+	assert(h.lastDisplay == panel);
-+	assert(h.lastUuid == "4E474F50-4449-5350-0000-000000008750");
-+	assert(h.stateAtPublish == sm8750display::kUnknown);
-+	assert(h.powerCalls == 0);
-+
-+	// Unrelated property changes and non-property-change messages do not alter state.
-+	panel->messagePropertyChange("other-key");
-+	assert(h.powerCalls == 0 && follow.changes() == 0);
-+	assert(panel->message(0xe0000001u, sm8750display::kPowerKey) == kIOReturnUnsupported);
-+	assert(h.powerCalls == 0 && follow.changes() == 0);
-+
-+	panel->setProp(sm8750display::kPowerKey, new OSBoolean(true));
-+	panel->messagePropertyChange(sm8750display::kPowerKey);
-+	assert(follow.state() == sm8750display::kOn && !follow.dark());
-+	assert(h.powerCalls == 1 && h.lastState == sm8750display::kOn && follow.changes() == 1);
-+
-+	panel->setProp(sm8750display::kPowerKey, new OSBoolean(false));
-+	panel->messagePropertyChange(sm8750display::kPowerKey);
-+	assert(follow.state() == sm8750display::kOff && follow.dark());
-+	assert(h.powerCalls == 2 && h.lastState == sm8750display::kOff && follow.changes() == 2);
-+
-+	follow.stop();
-+	follow.stop(); // idempotent
-+	assert(panel->interestCount() == 0);
-+	assert(panel->retainCount() == 1);
-+	panel->release();
-+	assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
-+}
-+
-+void
-+testLatePublishAndPanelPreference()
-+{
-+	host_iokit::reset();
-+	Harness h;
-+	sm8750display::Follow follow;
-+	h.follow = &follow;
-+	assert(follow.start(&Harness::onPower, &h, &Harness::onPublish));
-+	assert(!follow.found() && !follow.interested() && h.publishCalls == 0);
-+
-+	// Unmarked instance arrives first without UUID.
-+	IOService *unmarked = makeDisplay(false, nullptr, -1);
-+	host_iokit::publishService(unmarked);
-+	assert(follow.found() && follow.interested() && !follow.evented());
-+	assert(h.publishCalls == 1 && h.lastDisplay == unmarked && h.lastUuid.empty());
-+	assert(unmarked->interestCount() == 1 && unmarked->retainCount() == 2);
-+
-+	// Marked panel instance replaces the unmarked one, releases its interest and ref, updates state BEFORE onPublish, and delivers IOMFBUUID.
-+	IOService *panel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", 0);
-+	host_iokit::publishService(panel);
-+	assert(unmarked->interestCount() == 0 && unmarked->retainCount() == 1);
-+	assert(panel->interestCount() == 1 && panel->retainCount() == 2);
-+	assert(h.publishCalls == 2 && h.lastDisplay == panel);
-+	assert(h.lastUuid == "4E474F50-4449-5350-0000-000000008750");
-+	assert(h.stateAtPublish == sm8750display::kOff);
-+	assert(h.powerCalls == 1 && h.lastState == sm8750display::kOff);
-+
-+	// Subsequent NativeGopDisplay instances (marked or unmarked) do not replace the panel or re-fire publish.
-+	IOService *extra = makeDisplay(true, "00000000-0000-0000-0000-000000000002", 1);
-+	host_iokit::publishService(extra);
-+	assert(extra->interestCount() == 0 && extra->retainCount() == 1);
-+	assert(h.publishCalls == 2 && h.lastDisplay == panel && follow.state() == sm8750display::kOff);
-+
-+	follow.stop();
-+	assert(panel->interestCount() == 0 && panel->retainCount() == 1);
-+	unmarked->release();
-+	panel->release();
-+	extra->release();
-+	assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
-+}
-+
-+void
-+testSupersededAdoptAndStopRace()
-+{
-+	// 1. Concurrent adopt(panel) overtakes adopt(unmarked) before unmarked finishes readState():
-+	//    unmarked must see gen_ advanced and must not overwrite panel's state or publish callback.
-+	{
-+		host_iokit::reset();
-+		Harness h;
-+		sm8750display::Follow follow;
-+		h.follow = &follow;
-+		assert(follow.start(&Harness::onPower, &h, &Harness::onPublish));
-+
-+		IOService *unmarked = makeDisplay(false, "00000000-0000-0000-0000-000000000001", 1);
-+		static IOService *panel = nullptr;
-+		panel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", 0);
-+		host_iokit::onPowerCopy = []() { host_iokit::publishService(panel); };
-+		host_iokit::publishService(unmarked);
-+
-+		assert(h.publishCalls == 1 && h.lastDisplay == panel);
-+		assert(h.lastUuid == "4E474F50-4449-5350-0000-000000008750");
-+		assert(h.stateAtPublish == sm8750display::kOff);
-+		assert(follow.state() == sm8750display::kOff && follow.dark());
-+		assert(unmarked->interestCount() == 0 && unmarked->retainCount() == 1);
-+		assert(panel->interestCount() == 1 && panel->retainCount() == 2);
-+
-+		follow.stop();
-+		unmarked->release();
-+		panel->release();
-+		panel = nullptr;
-+		assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
-+	}
-+
-+	// 2. stop() races during oldInterest->remove() on replacement: no callbacks fire after stop().
-+	{
-+		host_iokit::reset();
-+		Harness h;
-+		sm8750display::Follow follow;
-+		h.follow = &follow;
-+		assert(follow.start(&Harness::onPower, &h, &Harness::onPublish));
-+
-+		IOService *firstUnmarked = makeDisplay(false, "00000000-0000-0000-0000-000000000001", 1);
-+		host_iokit::publishService(firstUnmarked);
-+		assert(h.publishCalls == 1 && follow.state() == sm8750display::kOn);
-+
-+		IOService *secondPanel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", 0);
-+		static sm8750display::Follow *racingFollow = nullptr;
-+		racingFollow = &follow;
-+		host_iokit::onInterestRemove = []() { racingFollow->stop(); };
-+		host_iokit::publishService(secondPanel);
-+
-+		assert(h.publishCalls == 1);
-+		assert(!follow.found() && follow.state() == sm8750display::kUnknown);
-+		firstUnmarked->release();
-+		secondPanel->release();
-+		assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
-+	}
-+}
-+
-+void
-+testTwoArgCompatibilityAndFailureCleanup()
-+{
-+	host_iokit::reset();
-+	Harness h;
-+	sm8750display::Follow follow;
-+	h.follow = &follow;
-+
-+	// If addMatchingNotification fails, start() cleans up its lock and can be retried cleanly.
-+	host_iokit::failMatching = true;
-+	assert(!follow.start(&Harness::onPower, &h));
-+	assert(host_iokit::liveLocks == 0);
-+	host_iokit::failMatching = false;
-+
-+	// Two-argument callers (DpuSlices, Sm8750Gpu) keep working unchanged even when registerInterest fails.
-+	host_iokit::failInterest = true;
-+	IOService *panel = makeDisplay(true, "4E474F50-4449-5350-0000-000000008750", 0);
-+	host_iokit::publishService(panel);
-+	assert(follow.start(&Harness::onPower, &h));
-+	assert(follow.found() && !follow.interested() && follow.dark());
-+	assert(h.powerCalls == 1 && h.lastState == sm8750display::kOff);
-+
-+	follow.stop();
-+
-+	// Three-argument caller also receives onPublish when registerInterest fails, with interested() == false.
-+	Harness h2;
-+	h2.follow = &follow;
-+	assert(follow.start(&Harness::onPower, &h2, &Harness::onPublish));
-+	assert(follow.found() && !follow.interested() && h2.publishCalls == 1 && h2.stateAtPublish == sm8750display::kOff);
-+
-+	follow.stop();
-+	panel->release();
-+	assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
-+}
-+
-+} // namespace
-+
-+int
-+main()
-+{
-+	testAlreadyPublishedBeforePower();
-+	testLatePublishAndPanelPreference();
-+	testSupersededAdoptAndStopRace();
-+	testTwoArgCompatibilityAndFailureCleanup();
-+	std::printf("PASS display_follow_host\n");
-+	return 0;
-+}

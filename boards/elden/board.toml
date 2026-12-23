@@ -285,6 +285,24 @@ name = "pstoredump"
 [boot.stage0]
 mailbox_base = 0x9cb00000
 boot_bytes = 0x6000000
+sdam_ppid = 0x071
+sdam_offset = 0x50
+sdam_stage_offset = 0x70
+
+[sleep]
+sdam_poll_offset = 0x68
+
+[usb.repeater]
+# elden uses external I2C5 NXP PTN3222 (@0x4f), NOT PMIC @0xfd00 eUSB2 repeater.
+tuning = []
+
+[usb.host]
+# elden has NO WCD9395 SBU switch; dual Type-C ports share usb@a600000 via TLMM GPIO29 mux.
+sbu_mux = "none-elden-ptn3222"
+sbu_i2c_bus = 0
+sbu_i2c_address = 0x0
+trace_sdam_offset = 0x72
+pon_log_ppids = [0x074, 0x075]
 
 # Route 1 (Locked Bootloader / Verified Green) contract verified against
 # stock TB322FC boot.img, vbmeta.img, and rawprogram4.xml.

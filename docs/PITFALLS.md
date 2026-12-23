@@ -142,6 +142,14 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
 - **Symptom 2 (Touch dead for 2.8 s after screen wake)**: `ErhaiTouchWake.h` unconditionally set `forceReload = true` on `Asleep → Wake`, re-downloading 254 KB SPI firmware (`500 ms + 2,269 ms`) even though TDDI SRAM never lost power under `sm8750-dpu-panel=0`.
 - **Fix & Guard (`d13439ec`)**: Gate `sample` on `full && (!fFirstLitLogged || thumb)` + enable `native-gop-display-copy=2` (cuts mean copy from **52.2 ms → 3.85–4.31 ms**, **84 FPS peak**, 0 drops); add `TouchWakeMachine::reloadOnWake = (sm8750-dpu-panel == 1)` so alive SRAM skips reload via `checkFirmwareAlive()` in **~1–2 ms** while still falling back automatically if SRAM resets. Covered by host `wake.cpp` tests and workspace regression guards.
 
+## 24. Dual-Port USB-C UCSI `UCSIError = 4`, `drivers.py:usb_host()` Hardcoding, `repeaterMode()` & Short-Edge Input Power Telemetry
+- **Symptom 1 (Short-edge plug breaks long-edge UCSI with `UCSIError = 4`)**: `TB322FC` ADSP exposes **2 UCSI connectors** (`Connector 1` = long-edge full USB 3.x/DP port, `Connector 2` = short-edge USB 2.0/charging port). Upstream `ChargeContract.h:378` assumes a single-port tablet and immediately fails with `SM8750_CONTRACT_CCI (4)` whenever `CCI[7:1] == 2`, dropping `ConnectorStatusKnown` to `No`.
+- **Symptom 2 (OnePlus board leak & PMIC repeater writes)**: `drivers.py:usb_host()` hardcoded `boards/erhai/board.toml` (leaking `wcd9395-usbss` and PMIC repeater tuning), and `Sm8750Dwc3::repeaterMode()` unconditionally attempted SPMI writes to nonexistent PMIC `0x7fd` during role handoff.
+- **Symptom 3 (Short-edge charger shows ~0.1 W `SystemPowerIn` while actually fast-charging)**: Qualcomm's `PBM_USB_VOLTAGE`/`PBM_USB_CURRENT` fields report the primary long-edge USB1 path (`5.9 V × 0.012 A ≈ 0.07 W` when long-edge is in OTG host mode), whereas short-edge charging routes via the secondary `WLS` input path — the battery fuel gauge still shows real net pack charging (`NetChargeCurrentUA = +3.06 A`, ~12 W+ into pack).
+- **Fix & Guard (`dd833956`)**:
+  1. Add `Sm8750ContractDrainOther` in `ChargeContract.h` so multi-port PPMs (`cap_connectors > 1`) drain & ACK sibling connector notifications (`GET_CONNECTOR_STATUS(2)` + `ACK_CC_CI`) without invalidating Connector 1's snapshot (verified by `dualConnectorDrain()` host TDD and live dual-port dock + `+3.06 A` short-edge charging).
+  2. Respect `ERHAI_BOARD=elden` in `drivers.py:usb_host()`, export `repeaterCount = 0` (`none-elden-ptn3222`) in `board-header.py`, guard `Sm8750Dwc3::repeaterMode()` behind `cold::kStepRepeater`, and keep `ErhaiPower` strictly read-only (`ELDEN_POWER_READONLY=1`, opt-in `erhai-ucsi-observe=1`, `erhai-port-events=0`).
+
 ---
 
 ## Bring-Up Debugging Methodology & Anti-Loop Playbook
