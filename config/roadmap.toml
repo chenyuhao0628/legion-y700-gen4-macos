@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-23"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_audio"
-baseline_sha8 = "5894cbaf"
+baseline_sha8 = "969fa513"
 
 # ============================================================================
 # Tier 1: Near-Term High ROI / Low-to-Medium Risk
@@ -43,11 +43,11 @@ acceptance = [
 id = "touchpad_mode_switch"
 tier = "T1_near"
 priority = "P1"
-status = "planned"
+status = "deferred"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "8.8-Inch Direct-Touch <-> Virtual Trackpad Instant Switch"
-summary = "Add gesture and menu-bar switching between native direct touch and a virtual MacBook multitouch trackpad mode (with cursor smoothing and anti-drift) for fine pointer control on 8.8-inch macOS."
+summary = "Deferred by user preference: native Mac17,11 macOS 27.3 direct multi-touch routing (TouchNative.h) already fits daily handheld use without adding custom trackpad emulation."
 references = [
   "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDTouchControl",
   "repo:tools/EldenStatus/EldenStatus.swift",
@@ -66,11 +66,11 @@ acceptance = [
 id = "apple_services_airdrop"
 tier = "T1_near"
 priority = "P1"
-status = "planned"
+status = "in_progress"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "Apple ID / iCloud / App Store & Native AirDrop (awdl0) Verification"
-summary = "Audit per-device hardware identity (ECID/Serial/MLB/Wi-Fi MAC) and validate Apple ID sign-in, App Store downloads, iCloud sync, and bidirectional awdl0 AirDrop."
+summary = "Per-device DRID v2 IDENTITY.BIN persistence (scripts/elden_identity.py + stage_esp.sh) verified 7/7 in IODeviceTree/NVRAM (unique ECID/Serial/MLB/Wi-Fi MAC/ROM) and native bidirectional AirDrop (awdl0 ch 149/6 Everyone mode) confirmed working on hardware; optional secondary Apple ID / App Store sign-in left to user discretion."
 references = [
   "upstream:tools/project_identity.py",
   "ref:OPPO-Pad-Mini-macOS-Release/CHANGELOG.md (v0.3.0 per-device identity & AirDrop)",
@@ -89,11 +89,11 @@ acceptance = [
 id = "touch_lockscreen"
 tier = "T1_near"
 priority = "P2"
-status = "in_progress"
+status = "done"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "Liquid Glass Touch Lockscreen (PIN & 3x3 Gesture Pattern)"
-summary = "EldenUnlock suite + Plan A power-key pre-lock defer/ack (Sm8750Policy 5 s watchdog + elden-powerkey-sleep OFFCONSOLE handshake + EldenStatus Liquid Glass locking HUD pill) verified on hardware across 24 s & 41 s s2idle state=3 deep-sleep cycles with 0 ms desktop flash and promoted to KNOWN_GOOD (5894cbaf); awaiting final personal PIN/pattern enrollment."
+summary = "DONE (969fa513): EldenUnlock suite + Plan A power-key pre-lock defer/ack (0 ms desktop flash across s2idle state=3) + full-screen Liquid Glass blur transition verified on hardware, with personal PIN-only vault bound to permanent per-device IOPlatformUUID."
 references = [
   "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDUnlock",
   "ref:UniXNU-drivers/AppleKeyStoreState",
@@ -111,11 +111,11 @@ acceptance = [
 id = "low_power_mode_sync"
 tier = "T1_near"
 priority = "P2"
-status = "planned"
+status = "done"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "macOS Low Power Mode Throttling & EldenStatus Integration"
-summary = "Wire macOS Low Power Mode CPU/GPU frequency caps (2.4 GHz CPU / 342 MHz GPU) and expose quick toggles alongside adaptive refresh in EldenStatus."
+summary = "DONE (e2c5c2a4 / 969fa513): Verified native macOS Low Power Mode A/B on hardware — Sm8750Thermal low-power-mode=Yes caps CPU0=2.40 GHz / CPU1=2.25 GHz under 8-thread load, elden-refreshd auto-locks 60 Hz, and disabling restores 3.53/4.32 GHz immediately."
 references = [
   "upstream:README.md (Low Power Mode policy)",
   "repo:tools/EldenStatus/EldenStatus.swift",
@@ -134,11 +134,11 @@ acceptance = [
 id = "touch_wake_reload_speedup"
 tier = "T1_near"
 priority = "P2"
-status = "planned"
+status = "done"
 risk = "low"
 scope = ["kernel"]
 title = "ErhaiTouch Deep-Sleep Cold-Wake SPI Firmware Reload Speedup"
-summary = "Reduce Novatek NT36536 TDDI cold-wake SPI firmware reload latency after s2idle state=3 + Sm8750Dpu Depth 3 panel power-off (currently measured ~2.16 s from wake to first touch) by tuning SPI clock/chunking and overlapping reload readiness with DPU restore."
+summary = "DONE (969fa513): Cut Novatek NT36536 cold-wake SPI firmware reload from ~2.16 s to 357 ms (6.05x faster, -83.5%) via dynamic pollTrimReady(), BulkTxSpiOps fast pure-TX with hardware dual-partition CRC-32 automatic safe fallback, and skipping idle pen mailbox handshake."
 references = [
   "upstream:drivers/board/erhai/touch/Nt36536.cpp",
   "upstream:drivers/board/erhai/touch/ErhaiTouchWake.h",
@@ -156,11 +156,11 @@ acceptance = [
 id = "upstream_v0141_rebase"
 tier = "T1_near"
 priority = "P2"
-status = "in_progress"
+status = "done"
 risk = "low"
 scope = ["infra"]
 title = "Upstream onepluspad-2pro-macos v0.14.1+ Patch Baseline Alignment"
-summary = "Generated clean 86-file patches/onepluspad-2pro-macos-v0.14.1-elden.patch (incl. dual AW88461 stereo speakers + ELDEN_SAFETY_GUARD_V2; 0-fuzz apply on upstream f28ed30, 11/11 verify_release invariants + host tests pass); ready for z2 builder switchover & live flash validation."
+summary = "DONE (e2c5c2a4 -> 969fa513): Isolated z2 v0.14.1 build tree established, all 18 elden drivers compiled cleanly with ERHAI_BOARD=elden + ELDEN_SAFETY_GUARD_V2, 0-fuzz patch verified on upstream f28ed30, and live 20/20 selfcheck promoted to KNOWN_GOOD."
 references = [
   "upstream:CHANGELOG.md (v0.14.1)",
   "repo:patches/onepluspad-2pro-macos-v0.14.0-elden.patch",

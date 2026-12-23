@@ -21,6 +21,9 @@ PROFILE="gpu_touch_wifi_usb_s4b6b_audio"
 FROM_LOCAL=""
 MARK_GOOD=""
 SKIP_ESP_WRITE=0
+IDENTITY_FILE="${ELDEN_IDENTITY_FILE:-}"
+SKIP_IDENTITY=0
+IDENTITY_TOOL="$SCRIPT_DIR/elden_identity.py"
 
 need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
 
@@ -29,6 +32,9 @@ while [[ $# -gt 0 ]]; do
     --profile) need_arg "$@"; PROFILE="$2"; shift 2 ;;
     --workdir) need_arg "$@"; WORKDIR="$2"; STAGE2B="$WORKDIR/stage2b"; RELEASES="$STAGE2B/releases"; shift 2 ;;
     --from-local) need_arg "$@"; FROM_LOCAL="$2"; shift 2 ;;
+    --remote-release-dir) need_arg "$@"; REMOTE_RELEASE_DIR="$2"; shift 2 ;;
+    --identity) need_arg "$@"; IDENTITY_FILE="$2"; shift 2 ;;
+    --skip-identity) SKIP_IDENTITY=1; shift ;;
     --mark-known-good) need_arg "$@"; MARK_GOOD="$2"; shift 2 ;;
     --archive-only) SKIP_ESP_WRITE=1; shift ;;
     -h|--help)
@@ -96,6 +102,10 @@ echo "[3/4] Copying verified BOOT.BIN into stage2b/BOOT.BIN and stage2b/esp.fat.
 cp "$REL_DIR/BOOT.BIN" "$STAGE2B/BOOT.BIN"
 mcopy -o -i "$STAGE2B/esp.fat" "$STAGE2B/BOOT.BIN" ::/EFI/DARWIN/BOOT.BIN
 mcopy -o -i "$STAGE2B/esp.fat" "$STAGE2B/BOOT.BIN" ::/EFI/UNIXNU/BOOT.BIN
+if [[ "$SKIP_IDENTITY" -eq 0 && -f "$IDENTITY_TOOL" ]]; then
+  _id_file="${IDENTITY_FILE:-$STAGE2B/IDENTITY.BIN}"
+  python3 "$IDENTITY_TOOL" ensure --file "$_id_file" --esp-fat "$STAGE2B/esp.fat"
+fi
 mdir -i "$STAGE2B/esp.fat" ::/EFI/DARWIN/
 
 echo "[4/4] Staged successfully!"
