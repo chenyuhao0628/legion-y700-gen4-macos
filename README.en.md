@@ -39,7 +39,7 @@
 
 ## Hardware Status Matrix
 
-> Verified `KNOWN_GOOD` milestone: `130ef481` (profile `gpu_touch_wifi_usb_s4b3b_safe`, `15.96 s` kernel-to-Desktop cold boot / full SIP off `0x86f` / full offline + live self-check + 39/39 CI regression & Docs-as-Code gate tests passing; full bring-up log in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
+> Verified `KNOWN_GOOD` milestone: `e66cdf08` (profile `gpu_touch_wifi_usb_s4b4b3_safe`, `15.96 s` kernel-to-Desktop cold boot / full SIP off `0x86f` / `cpuidle=2` + GPU slumber + unlimited power-key `s2idle state=2` / full offline + live self-check + 40/40 CI regression & Docs-as-Code gate tests passing; full bring-up log in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)).
 
 | Subsystem | Status | Verified Details |
 | --- | :---: | --- |
@@ -53,7 +53,7 @@
 | **USB-C Host & Dual-Port Coexistence (`Sm8750XhciHost` / `Sm8750Dwc3`)** | ✅ Working | `sm8750-usb-cold-steps=0x15` + `sm8750-usb-smmu=2` shared 36-bit SMMU (`fault_bits=0`) + `v0.14.1` role-swap fix + dual-port UCSI `DrainOther`: long-edge switches into Apple xHCI in **+0.6 s** (OTG VBUS `5.9 V`), enumerating USB hub, wireless mouse, card reader & **external HDD**; simultaneous **`+3.06 A` short-edge fast charging** with zero disconnects; auto-returns to `ERHAIDBG1`/`ERHAIDBG3` + CDC-NCM on Mac replug (`3 to host, 3 to device, 0 failed`) |
 | **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ Working | 6 Lenovo `modem_a` firmware files + **11 TB322FC protocol patches** + **`WifiDp.h` `decodeLinkCookie()` 4-site paged cookie OOB fix**; 5 GHz WPA3-SAE + `awdl0` soak verified (0% loss, 0 faults) |
 | **8.8" Thermal (`Sm8750Thermal`)** | ✅ Working | Tuned passive trips for the 8.8" chassis (`cpuPassive=85°C/5°C`, `gpuPassive=85°C/5°C`, `xoPassive=52°C/56°C`), eliminating HW over-temp resets and holding steady `56–76°C` |
-| **Battery, PD Telemetry & Unplugged Runtime (`ErhaiAdsp` + `ErhaiPower`)** | ✅ Working | `adspslpi=0x03a80000` + **`-DELDEN_POWER_READONLY=1`** (zero charger `SET` writes, zero OPLUS vendor GETs, opt-in `erhai-ucsi-observe=1` dual-port observer); unplugged Wi-Fi SSH measurements (`7,015 mAh` ≈ `27.0 Wh`): **`4.11 W` screen-on idle (`98 nits`, ~6.5 h, CPU `39–50°C`)** / **`3.16 W` shallow screen-off (~8.6 h)**, `BatteryErrors=0` |
+| **Battery, `s2idle` Sleep & Unplugged Runtime (`ErhaiAdsp` + `ErhaiPower` + `sm8750-sleep`)** | ✅ Working | `adspslpi=0x03a80000` + **`-DELDEN_POWER_READONLY=1`** (zero charger `SET` writes, zero OPLUS vendor GETs, opt-in `erhai-ucsi-observe=1` dual-port observer); **`sm8750-cpuidle=2`** (PSCI 1.1 OSI, 8-core `ret` `44.5%–54.0%` + `cl5` `15.2%–15.8%`) + **`sm8750-gpu-idle=2`** (Adreno 830 auto-slumber) + **unlimited power-key `s2idle state=2`** (Wi-Fi power-down & auto-rejoin + GPU/UFS suspend + instant bright desktop wake); unplugged Wi-Fi SSH measurements (`7,015 mAh` ≈ `27.0 Wh`): **`3.96 W` screen-on idle (`98 nits`, ~6.8 h)** / **`2.39 W` shallow screen-off (~11.3 h, -24% vs `3.16 W`)**, `BatteryErrors=0, BatteryTimeouts=0` |
 | **Physical Buttons & Power-Key Sleep/Wake** | ✅ Working | Read-only SPMI polling (`Vol+`/`Vol-`/`Power` remapped for `elden`); supports power-key display sleep (`pmset displaysleepnow`) and **1.1 ms** wake |
 | **Bluetooth 6.0 (`Sm8750Bluetooth` / WCN7861)** | ✅ Working | Brahma v2 8 Mbps UART14 + live H4 IBS `0xfd→0xfc` (`capturePeri=true`) + 6 `_BCM_ByteStreamEventParser` VSC shims; `State: On`, live BLE scan & headset pairing verified (`Redmi Buds 6`), 0 drops |
 | **Backlight (`AW99706`)** | ✅ Working | I2C10 (`0x00888000`, `0x76`, `HWEN=GPIO 88`) 12-bit hardware dimming + writable register whitelist + awake floor clamp (`code=35`) + single clear-on-read wake retry (**0 errors across 11+ sleep/wake cycles**) |
@@ -82,7 +82,7 @@ Every hard-won hardware lesson is codified into automated checks:
    ```bash
    python3 scripts/check_firmware_pins.py --fw-root /path/to/your_extracted_fw --require-video
    ```
-3. Build on your Linux host with `scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b3b_safe --rebuild-project`, validate via `scripts/verify_release.py`, and flash only `macos_esp` + `macos_nvram` via `scripts/flash_esp.sh`.
+3. Build on your Linux host with `scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b4b3_safe --rebuild-project`, validate via `scripts/verify_release.py`, and flash only `macos_esp` + `macos_nvram` via `scripts/flash_esp.sh`.
 4. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PITFALLS.md](docs/PITFALLS.md) for full details (including the TB322FC EDL 9008 key sequence: **power off completely, hold ONLY Vol+, plug long-edge USB-C for 3–5s**).
 
 ---

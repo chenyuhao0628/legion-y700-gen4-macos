@@ -159,6 +159,15 @@ Every item below was hit on real `TB322FC` (`elden`) hardware during bring-up an
   1. Default desktop profiles in `elden-pack-boot.sh` to quiet graphics boot (no `-v`, keeping `--verbose` and `minimal_9` opt-in) and enforce via `test_verify_release.py` (`356 s → 47.8 s`, **7.4× faster**).
   2. Raise `nx_max_file_systems: 2 -> 4` on `disk2s1`'s 11 `NXSB` blocks offline (or format with `ISC_BYTES = 1536 MiB`), then add `disk3s3` via native `diskutil apfs addVolume disk3 APFS Preboot -role B -nomount` (`fsck_apfs -n -l` 0 errors). Verified live: `mount-phase-1` dropped **`62.1 s → 0.034 s`**, `kern.boottime -> WindowServer` **`9.95 s`**, `kern.boottime -> Dock` **`15.96 s` (22.3× faster, full reboot 32.3 s)**, with `lp-sip0 = 0x6f` disabling all 7 SIP flags (`csr_get_active_config() = 0x86f`).
 
+## 26. `s2idle` `state=3 (ss3)` / Default `gpu-suspend-rails=0` Black-Wake Without DPU C-PHY Cold Panel Restore
+- **Symptom**: Enabling `sm8750-sleep=1 sm8750-sleep-state=3` on `TB322FC` cleanly reserves `LLCC ISLAND1 (0x7fffffff/0)` at EARLY_BOOT and hits **96.5% `CXSD` + 96.6% `DDR` collapse** (`28.97 s / 28.99 s` out of `30.00 s` asleep, `aborted=0`), and software resumes 100% cleanly (`AW99706 code=1539 err=0`, `NativeGopDisplay` 100 FPS non-black swaps, `SystemPowerIn 1.85 W → 9.28 W`), yet the physical LCD remains completely black until reboot.
+- **Root Cause**:
+  1. `sm8750-sleep-state=3 (ss3)` replays APPS RSC's RPMh sleep set, collapsing `CX` and `DDR`; additionally, `Sm8750Gpu.cpp` defaults `sm8750-gpu-suspend-rails` to `0` (dropping `CX/MX` during suspend).
+  2. Until `Sm8750Dpu` is adapted to `elden`'s bonded dual-DSI + 3-trio C-PHY + DSC 1.2 panel cold-restart sequence (`sm8750-dpu-panel=1`), collapsing `CX/DDR` breaks the bootloader-initialized MDSS/DSI video-mode scanout link with nothing to rebuild it on wake.
+- **Fix & Guard (`6f175d5a` → `e66cdf08`)**:
+  1. Use **`sm8750-sleep-state=2` (`cl5` cluster retention)** + **`sm8750-gpu-suspend-rails=0x140`** (preserves live GOP panel `NOM_L1` CX/MX floor) + **`sm8750-sleep-wake=0x1`** (power key `PON 0x013` only; `elden` has no hall lid or pogo keyboard) + `sysadminctl -screenLock off`: achieves full power-key `s2idle` sleep (Wi-Fi powered down, GPU slumber, UFS sleep, 8 CPUs frozen in `cl5`) with instant bright desktop wake and 19/19 peripherals healthy.
+  2. Hard-enforced in `scripts/verify_release.py` and locked by `test_blocks_s2idle_ss3_or_zero_gpu_rails_without_dpu_panel` in `tests/test_verify_release.py`.
+
 ---
 
 ## Bring-Up Debugging Methodology & Anti-Loop Playbook

@@ -39,7 +39,7 @@
 
 ## 硬件支持矩阵
 
-> 当前已验证稳定基准：`KNOWN_GOOD` `130ef481`（profile `gpu_touch_wifi_usb_s4b3b_safe`，内核冷开机 `15.96 s` / 全关 SIP `0x86f` / 离线+实机全绿 / CI 39/39 回归与文档代码化门禁全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
+> 当前已验证稳定基准：`KNOWN_GOOD` `e66cdf08`（profile `gpu_touch_wifi_usb_s4b4b3_safe`，内核冷开机 `15.96 s` / 全关 SIP `0x86f` / `cpuidle=2` + GPU slumber + 电源键不限时 `s2idle state=2` / 离线+实机全绿 / CI 40/40 回归与文档代码化门禁全绿，完整台账见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)）
 
 | 子系统 | 状态 | 实测详情与备注 |
 | --- | :---: | --- |
@@ -53,7 +53,7 @@
 | **USB-C Host 扩展坞 & 双口快充共生 (`Sm8750XhciHost` / `Sm8750Dwc3`)** | ✅ 已跑通 | `sm8750-usb-cold-steps=0x15` + `sm8750-usb-smmu=2` 共享 36-bit SMMU（`fault_bits=0`）+ `v0.14.1` role-swap 恢复 + 双口 UCSI `DrainOther` 防干扰：长边口 **+0.6s** 热切入苹果原生 xHCI（主动 OTG VBUS `5.9 V`），实测识别扩展坞 + 无线鼠标 + 读卡器 + **外置硬盘**；同时短边口 **`+3.06 A` 快充零干扰**；拔掉扩展坞插回 Mac 自动零重启恢复 `ERHAIDBG1`/`ERHAIDBG3` + CDC-NCM（实测 `3 to host, 3 to device, 0 failed`） |
 | **Wi-Fi 6 (`Sm8750Wifi` / WCN7851 `peach`)** | ✅ 已跑通 | 联想 `modem_a` 6 件套固件 + **11 处 `TB322FC` 协议补丁** + **`WifiDp.h` `decodeLinkCookie()` 4 处 paged cookie 越界根治**；实机 5GHz WPA3-SAE + `awdl0` 长稳 0% 丢包、0 崩溃 |
 | **8.8" 温控降频 (`Sm8750Thermal`)** | ✅ 已跑通 | 针对 8.8 寸机身将一加 13.2 寸 `cpuPassive=118°C` 下调为 **`85°C / 5°C`**、`xoPassive=52°C/56°C`，实测瞬峰自动压回 `56–76°C`，杜绝硬件过温硬复位 |
-| **电池电量、PD 遥测与拔线续航 (`ErhaiAdsp` + `ErhaiPower`)** | ✅ 已跑通 | `adspslpi=0x03a80000` + **`-DELDEN_POWER_READONLY=1` 严格纯只读模式**（零充电写命令、零 OPLUS 扩展，支持 `erhai-ucsi-observe=1` 双口安全观察）；拔线 Wi-Fi 实测（`7,015 mAh` ≈ `27.0 Wh`）：**`98 nits` 亮屏静置 `4.11 W`（~6.5 h，CPU `39–50°C`）** / 浅息屏 **`3.16 W`（~8.6 h，待 Batch 4 面板下电与深睡压降）**，`BatteryErrors=0` |
+| **电池电量、休眠 `s2idle` 与拔线续航 (`ErhaiAdsp` + `ErhaiPower` + `sm8750-sleep`)** | ✅ 已跑通 | `adspslpi=0x03a80000` + **`-DELDEN_POWER_READONLY=1` 严格纯只读模式**（零充电写命令、零 OPLUS 扩展，支持 `erhai-ucsi-observe=1` 双口安全观察）；已开启 **`sm8750-cpuidle=2`**（PSCI 1.1 OSI，8 核 `ret` `44.5%–54.0%` + `cl5` `15.2%–15.8%`）+ **`sm8750-gpu-idle=2`**（Adreno 830 自动 slumber）+ **实体电源键不限时真 `s2idle state=2`**（Wi-Fi 断电自动重连 + GPU/UFS 休眠 + 电源键秒亮直回桌面）；拔线 Wi-Fi 实测（`7,015 mAh` ≈ `27.0 Wh`）：**`98 nits` 亮屏静置 `3.96 W`（~6.8 h）** / 浅息屏 **`2.39 W`（~11.3 h，较优化前 `3.16 W` 降 24%）**，`BatteryErrors=0, BatteryTimeouts=0` |
 | **实体三键 & 电源键息屏秒唤醒 (`ErhaiButtons` + `Sm8750Policy`)** | ✅ 已跑通 | SPMI 纯只读轮询（`Vol+`/`Vol-`/`Power` 按 `elden` 引脚互换适配）；短按电源键支持息屏（`pmset displaysleepnow`）与 **1.1 ms 唤醒亮屏** |
 | **蓝牙 6.0 (`Sm8750Bluetooth` / WCN7861)** | ✅ 已跑通 | Brahma v2 8 Mbps UART14 + 实时 H4 IBS `0xfd→0xfc`（`capturePeri=true`）+ 补齐 6 个 `_BCM_ByteStreamEventParser` VSC 防 15s `VSCommandStall`；实机 `State: On`，已成功配对并连接蓝牙耳机（`Redmi Buds 6 活力版`），零丢包 |
 | **屏幕背光调光 (`AW99706`)** | ✅ 已跑通 | I2C10 (`0x00888000`, `addr=0x76`, `HWEN=GPIO88`) 12-bit 硬件调光 + 寄存器写白名单 + 最低档钳位 `code=35` 防黑屏 + 唤醒单次 clear-on-read 重读根治 `err=-5`（连续 11+ 次休眠唤醒 0 错误） |
@@ -111,9 +111,9 @@ legion-y700-gen4-macos/
 ├── templates/qdl/                # 通过门禁白名单校验的 qdl XML 模板
 ├── docs/
 │   ├── ARCHITECTURE.md           # 分区表、绿锁引导链、TB322FC 硬件差异、充电与离线双系统架构分析
-│   ├── EXPERIMENTS.md            # 实机从首亮到 15.96s 极速冷启的 38 轮试验台账
-│   └── PITFALLS.md               # 25 项真机踩坑复盘（全部注册于 pitfall_registry.toml 并接入 CI 门禁）
-├── tests/                        # 39 项门禁与源码补丁回归单测（CI 持续验证）
+│   ├── EXPERIMENTS.md            # 实机从首亮到 15.96s 极速冷启与 s2idle 的 43 轮试验台账
+│   └── PITFALLS.md               # 26 项真机踩坑复盘（全部注册于 pitfall_registry.toml 并接入 CI 门禁）
+├── tests/                        # 40 项门禁与源码补丁回归单测（CI 持续验证）
 ├── LICENSE                       # BSD-2-Clause-Patent
 ├── NOTICE                        # 上游致谢与零专有二进制声明
 └── SECURITY.md                   # 硬件安全红线与救砖恢复指引
@@ -157,26 +157,26 @@ python3 scripts/check_firmware_pins.py --fw-root /path/to/your_extracted_fw --re
 ### 3. 构建、过门禁与安全刷写
 
 ```bash
-# 在 Linux 构建机打包（默认推荐最新 KNOWN_GOOD profile：gpu_touch_wifi_usb_s4b3b_safe）
+# 在 Linux 构建机打包（默认推荐最新 KNOWN_GOOD profile：gpu_touch_wifi_usb_s4b4b3_safe）
 ELDEN_REPO=/path/to/onepluspad-2pro-macos \
 ELDEN_OUT=/path/to/out-desktop \
 ELDEN_REL=/path/to/release \
-./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b3b_safe --rebuild-project
+./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b4b3_safe --rebuild-project
 
 # 在 Mac 侧校验 XML 与 BOOT.BIN（严禁跳过）
 python3 scripts/verify_release.py \
   --boot-bin /path/to/work/stage2b/BOOT.BIN \
-  --profile gpu_touch_wifi_usb_s4b3b_safe \
+  --profile gpu_touch_wifi_usb_s4b4b3_safe \
   --xml templates/qdl/flash_esp.xml
 
 # 仅更新 1 GiB macos_esp + 8 MiB macos_nvram（~6 秒，不动系统盘与保护分区）
-ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b3b_safe --dry-run
-ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b3b_safe
+ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b4b3_safe --dry-run
+ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b4b3_safe
 ```
 
 ### 4. 进入桌面后一键自检与运维
 
-插入**长边 USB-C 口**，进入桌面后 Mac 端会自动枚举 `/dev/cu.usbmodemERHAIDBG3`（`gpu_touch_wifi_usb_s4b3b_safe` 已默认启用内核原生 `0°` 横屏与成对触控旋转，无需手动 `--rotate 90`；仅在竖屏基线 profile 下需要旋转）：
+插入**长边 USB-C 口**，进入桌面后 Mac 端会自动枚举 `/dev/cu.usbmodemERHAIDBG3`（`gpu_touch_wifi_usb_s4b4b3_safe` 已默认启用内核原生 `0°` 横屏、成对触控旋转与电源键 `s2idle` 休眠，无需手动 `--rotate 90`；仅在竖屏基线 profile 下需要旋转）：
 
 ```bash
 # 运行离线 + 实机全套自检（显示/触控/温控/Wi-Fi/蓝牙/背光/电池/黑匣子）

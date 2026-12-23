@@ -211,6 +211,56 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
             except ValueError:
                 errors.append(f"Unparseable sm8750-video={vid_toks[0]}")
 
+        # Hard invariant (Stage 4 Batch 4B / Pitfall #28): when sm8750-sleep=1 is enabled without
+        # Sm8750Dpu cold panel restore (sm8750-dpu-panel=1), ss3 (state>=3) collapses CXSD/DDR and
+        # gpu-suspend-rails=0 drops CX/MX, killing UEFI video-mode GOP scanout (permanent black wake).
+        # Also block nonexistent hall-lid (bit 1) / pogo-kbd (bit 4) wake bits when lid/kbd are disabled.
+        sleep_on = any(t == "sm8750-sleep=1" for t in tokens)
+        dpu_panel_on = any(t == "sm8750-dpu-panel=1" for t in tokens)
+        if sleep_on:
+            state_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-sleep-state=")]
+            if state_toks and not dpu_panel_on:
+                try:
+                    st_val = int(state_toks[0], 0)
+                    if st_val >= 3:
+                        errors.append(
+                            f"FORBIDDEN: sm8750-sleep-state={st_val} (ss3 CXSD/DDR collapse) without "
+                            f"sm8750-dpu-panel=1 kills live UEFI GOP scanout on elden (use state=2 until "
+                            f"Sm8750Dpu C-PHY cold panel restore is verified)"
+                        )
+                except ValueError:
+                    errors.append(f"Unparseable sm8750-sleep-state={state_toks[0]}")
+
+            if "sm8750-gpu-suspend=1" in tokens and not dpu_panel_on:
+                rail_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-gpu-suspend-rails=")]
+                try:
+                    rail_val = int(rail_toks[0], 0) if rail_toks else 0
+                    if rail_val == 0:
+                        errors.append(
+                            "FORBIDDEN: sm8750-gpu-suspend=1 with sm8750-gpu-suspend-rails=0 (default) "
+                            "without sm8750-dpu-panel=1 drops CX/MX needed by live GOP scanout "
+                            "(pass sm8750-gpu-suspend-rails=0x140)"
+                        )
+                except ValueError:
+                    errors.append(f"Unparseable sm8750-gpu-suspend-rails={rail_toks[0]}")
+
+            wake_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-sleep-wake=")]
+            if wake_toks:
+                try:
+                    wake_mask = int(wake_toks[0], 0)
+                    if (wake_mask & 0x02) and "sm8750-policy-lid=0" in tokens:
+                        errors.append(
+                            f"FORBIDDEN: sm8750-sleep-wake={wake_toks[0]} arms lid wake (bit 1) on elden "
+                            f"with sm8750-policy-lid=0 (use 0x1 power key)"
+                        )
+                    if (wake_mask & 0x10) and "sm8750-policy-kbd=0" in tokens:
+                        errors.append(
+                            f"FORBIDDEN: sm8750-sleep-wake={wake_toks[0]} arms pogo-kbd wake (bit 4) on elden "
+                            f"with sm8750-policy-kbd=0 (use 0x1 power key)"
+                        )
+                except ValueError:
+                    errors.append(f"Unparseable sm8750-sleep-wake={wake_toks[0]}")
+
     # 5. Firmware digest checks
     fw = cfg["firmware"]
     if prof.get("require_lenovo_zap", False):

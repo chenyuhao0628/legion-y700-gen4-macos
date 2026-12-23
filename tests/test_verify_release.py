@@ -671,7 +671,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     def test_readme_reflects_current_profile_and_has_no_stale_counts(self) -> None:
         """Catch: Keep README reproduction commands and counts aligned with the latest KNOWN_GOOD."""
         readme = (REPO_ROOT / "README.md").read_text()
-        self.assertIn("gpu_touch_wifi_usb_s4b3b_safe", readme)
+        self.assertIn("gpu_touch_wifi_usb_s4b4b3_safe", readme)
         for stale in ("18 轮试验台账", "12 个真机踩坑复盘", "21 项门禁"):
             self.assertNotIn(stale, readme, f"README.md still contains stale count marker: {stale}")
 
@@ -724,6 +724,60 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("Sm8750ContractDrainOther", cc_sec)
         ep_sec = self._file_section("drivers/soc/power/ErhaiPower.cpp")
         self.assertIn("erhai-ucsi-observe", ep_sec)
+
+    def test_blocks_s2idle_ss3_or_zero_gpu_rails_without_dpu_panel(self) -> None:
+        """Pitfall #26 (Batch 4B): block ss3 CXSD/DDR collapse, default gpu-suspend-rails=0 without dpu-panel, and invalid hall/kbd wake bits."""
+        base_prefix = " ".join(self.cfg["modules"]["required_boot_args"]) + " "
+        good_blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(good_blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            self.assertEqual(errs, [], f"Valid s4b4b3_safe must pass: {errs}")
+
+            # 2. state=3 (ss3) without sm8750-dpu-panel=1 MUST fail
+            bad_ss3 = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_s4b4b3_safe",
+                boot_args_override=base_prefix
+                + " ".join(
+                    self.cfg["profiles"]["gpu_touch_wifi_usb_s4b4b3_safe"]["extra_boot_args"]
+                ).replace("sm8750-sleep-state=2", "sm8750-sleep-state=3")
+                + " erhai-boot-guard=300",
+            )
+            p.write_bytes(bad_ss3)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            self.assertTrue(any("sm8750-sleep-state=3" in e for e in errs), f"Expected ss3 block, got: {errs}")
+
+            # 3. sm8750-gpu-suspend=1 with missing/zero gpu-suspend-rails without dpu-panel MUST fail
+            bad_rails = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_s4b4b3_safe",
+                boot_args_override=base_prefix
+                + " ".join(
+                    t
+                    for t in self.cfg["profiles"]["gpu_touch_wifi_usb_s4b4b3_safe"]["extra_boot_args"]
+                    if not t.startswith("sm8750-gpu-suspend-rails=")
+                )
+                + " erhai-boot-guard=300",
+            )
+            p.write_bytes(bad_rails)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            self.assertTrue(any("sm8750-gpu-suspend-rails=0" in e for e in errs), f"Expected rails=0 block, got: {errs}")
+
+            # 4. Hall lid wake bit 0x2 with sm8750-policy-lid=0 MUST fail
+            bad_wake = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_s4b4b3_safe",
+                boot_args_override=base_prefix
+                + " ".join(
+                    self.cfg["profiles"]["gpu_touch_wifi_usb_s4b4b3_safe"]["extra_boot_args"]
+                ).replace("sm8750-sleep-wake=0x1", "sm8750-sleep-wake=0x3")
+                + " erhai-boot-guard=300",
+            )
+            p.write_bytes(bad_wake)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            self.assertTrue(any("lid wake" in e for e in errs), f"Expected lid wake block, got: {errs}")
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

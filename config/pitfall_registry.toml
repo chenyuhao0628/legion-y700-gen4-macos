@@ -5,7 +5,7 @@
 # buried in prose markdown. Validated by scripts/check_docs_and_pitfalls.py & CI.
 
 [meta]
-active_profile = "gpu_touch_wifi_usb_s4b3b_safe"
+active_profile = "gpu_touch_wifi_usb_s4b4b3_safe"
 keyboard_version = "3.4"
 sip_expected_hex = "0x6f"
 
@@ -319,4 +319,16 @@ guards = [
   "test_verify_release.py::test_docs_and_pitfall_registry_gate_passes",
   "tablet_selfcheck.py::chunk:ISC",
   "tablet_selfcheck.py::chunk:SIP",
+]
+
+[[pitfalls]]
+id = 26
+workspace_ids = [28]
+severity = "P0"
+subsystem = "s2idle_sleep"
+summary = "Without Sm8750Dpu C-PHY cold panel restore, s2idle must use state=2 (cl5) + gpu-suspend-rails=0x140 + wake=0x1 (ss3 CXSD/DDR collapse kills live GOP scanout -> black wake)"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_s2idle_ss3_or_zero_gpu_rails_without_dpu_panel",
 ]
