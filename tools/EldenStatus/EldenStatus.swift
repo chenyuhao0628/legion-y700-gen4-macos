@@ -8,7 +8,9 @@ import AppKit
 import Darwin
 import Foundation
 import IOKit
+import QuartzCore
 import SystemConfiguration
+import notify
 
 // MARK: - Direct IOKit Reader (zero fork overhead)
 
@@ -1214,21 +1216,31 @@ final class StatusPopoverController: NSViewController {
     }
 }
 
-// MARK: - EldenUnlock Safe Lock Manager (Aqua Session Path 2B)
-// IMPORTANT (TB322FC / macOS 27.3 invariant):
-// NEVER invoke SACSwitchToLoginWindow() while WindowServer is mid display-sleep fade
-// (screensDidSleep or kIOMessageSystemWillSleep). Doing so switches off-console before
-// WindowServer tears down its layer=2147483646 black sleep shield, leaving the desktop
-// session permanently black after unlock until WindowServer restarts.
-// Safe triggers: manual button, Ctrl+Cmd+Q, com.apple.screenIsLocked, or screensDidWake
-// AFTER WindowServer has finished tearing down the sleep shield.
+// MARK: - EldenUnlock Safe Lock Manager (Plan A: Lock-First -> Smooth Sleep + Bug-Fixed Fallback)
+//
+// Invariants (TB322FC / macOS 27.3):
+// 1. NEVER invoke SACSwitchToLoginWindow() while WindowServer is mid display-sleep fade
+//    (screensDidSleep / willSleep / macOS T+6.15 s LWScreenLock preheat). Doing so either
+//    traps WindowServer's layer=2147483646 black sleep shield on the desktop or freezes
+//    FUSServer mid-switch into s2idle (waking to desktop for ~9 s before jumping to lockscreen).
+// 2. Power-key press (Plan A): elden-powerkey-sleep holds Sm8750Policy kIOPMSleepNow via a
+//    5 s kernel watchdog and posts Darwin "org.elden.powerkey.prelock". We immediately invoke
+//    SACSwitchToLoginWindow() while awake so macOS smoothly transitions to the Liquid Glass
+//    EldenUnlock lockscreen, then write "OFFCONSOLE <seq>" inside sessionDidResignActiveNotification
+//    (exact FUSServer sessionWentOffConsole completion) so kernel proceeds cleanly into s2idle state=3.
+// 3. Fallback (non-power-key idle sleep): tracks both screensDidSleep & willSleep and NEVER lets
+//    macOS's com.apple.screenIsUnlocked preheat teardown wipe pendingLockAfterSleep.
 
 @MainActor
 final class EldenLockManager: NSObject {
     static let shared = EldenLockManager()
 
     private static let flagPath = "/Users/Shared/elden-lock-on-sleep"
+    private static let reqPath = "/Users/Shared/elden-powerkey-req"
+    private static let ackPath = "/Users/Shared/elden-powerkey-ack"
     private nonisolated static let sockPath = "/var/run/org.elden.unlock.sock"
+    private static let notifyPrelock = "org.elden.powerkey.prelock"
+    private static let notifyCancel = "org.elden.powerkey.cancel"
 
     private typealias SACVoidFn = @convention(c) () -> Void
     private static let loginHandle: UnsafeMutableRawPointer? =
@@ -1245,7 +1257,16 @@ final class EldenLockManager: NSObject {
     private var cachedAuthDBEnabled: Bool?
     private var switchedForCurrentLock = false
     private var pendingLockAfterSleep = false
+    private var isDisplaySleeping = false
+    private var prelockInFlight = false
+    private var activePrelockSeq: UInt64 = 0
 
+    // Lightweight translucent Liquid Glass HUD pill ("🔒 正在锁屏…") for instant tactile feedback
+    private var hudWindow: NSWindow?
+    private var hudTimeoutWork: DispatchWorkItem?
+
+    private var prelockNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
+    private var cancelNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
     private var lockKeyMonitor: Any?
     private var workspaceObservers: [NSObjectProtocol] = []
 
@@ -1255,22 +1276,67 @@ final class EldenLockManager: NSObject {
         let wsnc = NSWorkspace.shared.notificationCenter
         workspaceObservers.append(
             wsnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.handleScreensDidSleep() }
+                Task { @MainActor in self?.handleSleepBegan() }
+            }
+        )
+        workspaceObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.handleSleepBegan() }
             }
         )
         workspaceObservers.append(
             wsnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.handleScreensDidWake() }
+                Task { @MainActor in self?.handleWakeCompleted() }
+            }
+        )
+        workspaceObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.handleWakeCompleted() }
+            }
+        )
+        workspaceObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    // Desktop has cleanly moved off-console to UID 0 lockscreen (FUSServer sessionWentOffConsole):
+                    // immediately signal elden-powerkey-sleep to proceed with kIOPMSleepNow, and dismiss the
+                    // full-screen blur overlay 250 ms later in the background so UID 501 never flickers sharp
+                    // on the final compositing frame yet is 100% crisp upon next unlock.
+                    if self.activePrelockSeq != 0 {
+                        Self.writeSharedState(Self.ackPath, "OFFCONSOLE \(self.activePrelockSeq)\n")
+                        self.activePrelockSeq = 0
+                    }
+                    self.prelockInFlight = false
+                    self.pendingLockAfterSleep = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        self?.dismissLockingHud(animated: false)
+                    }
+                }
             }
         )
         workspaceObservers.append(
             wsnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.resetLatch()
+                    self?.dismissLockingHud(animated: false)
+                    self?.resetAllStateOnSessionReturn()
                     self?.primeCacheAsync()
                 }
             }
         )
+
+        var tok1: Int32 = NOTIFY_TOKEN_INVALID
+        if notify_register_dispatch(Self.notifyPrelock, &tok1, DispatchQueue.main, { [weak self] _ in
+            Task { @MainActor in self?.handlePowerKeyPrelock() }
+        }) == NOTIFY_STATUS_OK {
+            prelockNotifyToken = tok1
+        }
+
+        var tok2: Int32 = NOTIFY_TOKEN_INVALID
+        if notify_register_dispatch(Self.notifyCancel, &tok2, DispatchQueue.main, { [weak self] _ in
+            Task { @MainActor in self?.handlePowerKeyCancel() }
+        }) == NOTIFY_STATUS_OK {
+            cancelNotifyToken = tok2
+        }
 
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(
@@ -1299,6 +1365,15 @@ final class EldenLockManager: NSObject {
     }
 
     func stop() {
+        dismissLockingHud(animated: false)
+        if prelockNotifyToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(prelockNotifyToken)
+            prelockNotifyToken = NOTIFY_TOKEN_INVALID
+        }
+        if cancelNotifyToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(cancelNotifyToken)
+            cancelNotifyToken = NOTIFY_TOKEN_INVALID
+        }
         DistributedNotificationCenter.default().removeObserver(self)
         let wsnc = NSWorkspace.shared.notificationCenter
         for obs in workspaceObservers { wsnc.removeObserver(obs) }
@@ -1401,22 +1476,27 @@ final class EldenLockManager: NSObject {
         return enabled
     }
 
-    private func resetLatch() {
+    private func resetAllStateOnSessionReturn() {
         switchedForCurrentLock = false
         pendingLockAfterSleep = false
+        isDisplaySleeping = false
+        prelockInFlight = false
+        activePrelockSeq = 0
+    }
+
+    private func resolveAuthDBEnabled() -> Bool {
+        if let cached = cachedAuthDBEnabled {
+            return cached
+        }
+        let probed = Self.queryAuthDBEnabledSync() ?? false
+        cachedAuthDBEnabled = probed
+        return probed
     }
 
     @discardableResult
     private func switchToLockScreen(allowNativeFallback: Bool) -> Bool {
         guard Self.isSessionOnConsole() else { return false }
-        let authdbEnabled: Bool
-        if let cached = cachedAuthDBEnabled {
-            authdbEnabled = cached
-        } else {
-            let probed = Self.queryAuthDBEnabledSync() ?? false
-            cachedAuthDBEnabled = probed
-            authdbEnabled = probed
-        }
+        let authdbEnabled = resolveAuthDBEnabled()
         if authdbEnabled {
             guard !switchedForCurrentLock else { return false }
             switchedForCurrentLock = true
@@ -1431,30 +1511,212 @@ final class EldenLockManager: NSObject {
         return false
     }
 
-    private func handleScreensDidSleep() {
-        // Only arm flag while display is sleeping; NEVER call SACSwitchToLoginWindow() mid-fade.
+    private static func writeSharedState(_ path: String, _ text: String) {
+        // Non-atomic POSIX write avoids sticky /Users/Shared rename EPERM (Pitfall #29).
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o666)
+        if fd >= 0 {
+            _ = text.withCString { ptr in write(fd, ptr, strlen(ptr)) }
+            close(fd)
+            chmod(path, 0o666)
+        }
+    }
+
+    private func showLockingHud() {
+        hudTimeoutWork?.cancel()
+        hudTimeoutWork = nil
+        dismissLockingHud(animated: false)
+
+        let frame: NSRect
+        if let union = NSScreen.screens.map(\.frame).reduce(nil as NSRect?, { acc, r in
+            acc.map { $0.union(r) } ?? r
+        }), union.width > 1, union.height > 1 {
+            frame = union
+        } else {
+            frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1520, height: 952)
+        }
+
+        let panel = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 50)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+
+        // Full-screen progressive frosted-glass blur (blends seamlessly into Liquid Glass lockscreen)
+        let blur = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
+        blur.material = .fullScreenUI
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+        blur.autoresizingMask = [.width, .height]
+
+        // Soft progressive dim veil that deepens smoothly toward lockscreen & sleep black
+        let dimView = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        dimView.wantsLayer = true
+        dimView.layer?.backgroundColor = NSColor.black.cgColor
+        dimView.alphaValue = 0.0
+        dimView.autoresizingMask = [.width, .height]
+        blur.addSubview(dimView)
+
+        // Centered floating Liquid Glass capsule ("🔒 正在锁屏…")
+        let pillW: CGFloat = 176
+        let pillH: CGFloat = 46
+        let pill = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: pillW, height: pillH))
+        pill.material = .hudWindow
+        pill.blendingMode = .withinWindow
+        pill.state = .active
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = pillH / 2
+        pill.layer?.cornerCurve = .continuous
+        pill.layer?.masksToBounds = true
+        pill.layer?.borderWidth = 0.75
+        pill.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+        pill.translatesAutoresizingMaskIntoConstraints = false
+
+        let iv = NSImageView()
+        iv.image = Theme.symbol("lock.fill", size: 14, weight: .semibold)
+        iv.contentTintColor = .white
+        iv.translatesAutoresizingMaskIntoConstraints = false
+
+        let lbl = NSTextField(labelWithString: "正在锁屏…")
+        lbl.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        lbl.textColor = .white
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+
+        let row = NSStackView(views: [iv, lbl])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(row)
+        blur.addSubview(pill)
+
+        NSLayoutConstraint.activate([
+            pill.centerXAnchor.constraint(equalTo: blur.centerXAnchor),
+            pill.centerYAnchor.constraint(equalTo: blur.centerYAnchor),
+            pill.widthAnchor.constraint(equalToConstant: pillW),
+            pill.heightAnchor.constraint(equalToConstant: pillH),
+            row.centerXAnchor.constraint(equalTo: pill.centerXAnchor),
+            row.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+        ])
+
+        panel.contentView = blur
+        hudWindow = panel
+
+        // Stage 1 (0 -> 0.42 s): smooth ease-out full-screen frosted blur bloom
+        panel.alphaValue = 0.0
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.42
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 1.0
+        }
+        // Stage 2 (0.25 -> 1.85 s): gradual velvet dim deepening smoothly toward lockscreen & sleep black
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak panel, weak dimView] in
+            guard panel != nil, let dimView else { return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 1.6
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                dimView.animator().alphaValue = 0.55
+            }
+        }
+        CATransaction.flush()
+
+        let timeout = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.dismissLockingHud(animated: true)
+                self?.prelockInFlight = false
+                self?.activePrelockSeq = 0
+            }
+        }
+        hudTimeoutWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.2, execute: timeout)
+    }
+
+    private func dismissLockingHud(animated: Bool = false) {
+        hudTimeoutWork?.cancel()
+        hudTimeoutWork = nil
+        guard let w = hudWindow else { return }
+        hudWindow = nil
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                w.animator().alphaValue = 0.0
+            }, completionHandler: {
+                Task { @MainActor in
+                    w.orderOut(nil)
+                    w.close()
+                }
+            })
+        } else {
+            w.orderOut(nil)
+            w.close()
+        }
+    }
+
+    private func handlePowerKeyPrelock() {
+        let seqStr = (try? String(contentsOfFile: Self.reqPath, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
+        let seq = UInt64(seqStr) ?? 0
+
         guard isLockOnSleepEnabled(), Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
+        guard resolveAuthDBEnabled() else { return }
+
+        // Acknowledge immediately so elden-powerkey-sleep does NOT spawn a duplicate elden-unlock-ctl.
+        if seq != 0 {
+            activePrelockSeq = seq
+            Self.writeSharedState(Self.ackPath, "PRELOCK \(seq)\n")
+        }
+
+        prelockInFlight = true
+        pendingLockAfterSleep = false
+        showLockingHud()
+        _ = switchToLockScreen(allowNativeFallback: false)
+    }
+
+    private func handlePowerKeyCancel() {
+        dismissLockingHud(animated: true)
+        prelockInFlight = false
+        activePrelockSeq = 0
+    }
+
+    private func handleSleepBegan() {
+        isDisplaySleeping = true
+        // Only arm wake-fallback for non-power-key sleeps (e.g. idle display sleep) when still on desktop.
+        guard isLockOnSleepEnabled(), Self.isSessionOnConsole(), !switchedForCurrentLock, !prelockInFlight else { return }
         pendingLockAfterSleep = true
         primeCacheAsync()
     }
 
-    private func handleScreensDidWake() {
+    private func handleWakeCompleted() {
+        dismissLockingHud(animated: false)
+        isDisplaySleeping = false
+        prelockInFlight = false
         guard pendingLockAfterSleep else { return }
         pendingLockAfterSleep = false
         guard isLockOnSleepEnabled(), Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
         // Brief 150 ms settle guarantees WindowServer has removed its layer=2147483646 sleep shield.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            _ = self?.switchToLockScreen(allowNativeFallback: false)
+            guard let self, !self.isDisplaySleeping else { return }
+            _ = self.switchToLockScreen(allowNativeFallback: false)
         }
     }
 
     @objc private func handleScreenIsLocked(_ note: Notification) {
+        // CRITICAL (macOS 27.3 ARM): loginwindow always broadcasts com.apple.screenIsLocked ~6.15 s
+        // into display-sleep even when sysadminctl -screenLock is off. NEVER invoke SACSwitchToLoginWindow()
+        // during sleep transition (causes mid-s2idle frozen FUS switch or stuck black shield).
+        guard !isDisplaySleeping, !prelockInFlight, Self.isSessionOnConsole() else { return }
         _ = switchToLockScreen(allowNativeFallback: false)
     }
 
     @objc private func handleScreenIsUnlocked(_ note: Notification) {
-        if Self.isSessionOnConsole() {
-            resetLatch()
+        // NEVER clear pendingLockAfterSleep here! On wake from s2idle, macOS tears down its preheated
+        // screen-lock shield and emits com.apple.screenIsUnlocked right before/during screensDidWake.
+        if !isDisplaySleeping && !prelockInFlight && Self.isSessionOnConsole() {
+            switchedForCurrentLock = false
         }
     }
 }

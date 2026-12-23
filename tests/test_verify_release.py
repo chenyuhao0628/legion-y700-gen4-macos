@@ -1002,6 +1002,49 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
             self.assertTrue(any("elden-audio-atten=50 < 107" in e for e in errs))
 
+    def test_powerkey_prelock_defer_and_offconsole_invariants(self) -> None:
+        """Pitfall #32: Plan A lock-first power-key defer/ack + OFFCONSOLE sync + mid-sleep screenIsLocked guard."""
+        for label, ptext in (
+            ("v0.14.0", self.patch_text),
+            ("v0.14.1", (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text()),
+        ):
+            for marker in (
+                "sm8750_policy_sleep_defer",
+                "sm8750_policy_sleep_ack",
+                "Kind::deferSleep",
+                "ackDeferredSleep",
+                "kSleepDeferMaxMs",
+                "sm8750-policy-power-sleep-pending",
+            ):
+                self.assertIn(marker, ptext, f"{label} patch missing Sm8750Policy defer marker: {marker}")
+
+        pk = (REPO_ROOT / "scripts/elden_powerkey_sleep.c").read_text()
+        for marker in (
+            "machdep.sm8750_policy_sleep_defer",
+            "machdep.sm8750_policy_sleep_ack",
+            "st->havePowerSeq = true;",
+            'ack_matches("OFFCONSOLE"',
+            "set_kernel_defer_ms(0);",
+        ):
+            self.assertIn(marker, pk, f"elden_powerkey_sleep.c missing Plan A guard: {marker}")
+
+        es = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text()
+        for marker in (
+            "OFFCONSOLE ",
+            "PRELOCK ",
+            "sessionDidResignActiveNotification",
+            "willSleepNotification",
+            "didWakeNotification",
+            "guard !isDisplaySleeping, !prelockInFlight, Self.isSessionOnConsole()",
+            "showLockingHud()",
+        ):
+            self.assertIn(marker, es, f"EldenStatus.swift missing Plan A / Pitfall #32 guard: {marker}")
+        # Ensure handleScreenIsUnlocked never calls resetAllStateOnSessionReturn / clears pendingLockAfterSleep
+        unlock_idx = es.index("func handleScreenIsUnlocked(")
+        unlock_body = es[unlock_idx : unlock_idx + 400]
+        self.assertNotIn("pendingLockAfterSleep = false", unlock_body)
+        self.assertNotIn("resetAllStateOnSessionReturn", unlock_body)
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

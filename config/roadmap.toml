@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-23"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_audio"
-baseline_sha8 = "da5a478b"
+baseline_sha8 = "5894cbaf"
 
 # ============================================================================
 # Tier 1: Near-Term High ROI / Low-to-Medium Risk
@@ -91,9 +91,9 @@ tier = "T1_near"
 priority = "P2"
 status = "in_progress"
 risk = "low"
-scope = ["userspace"]
+scope = ["kernel", "userspace"]
 title = "Liquid Glass Touch Lockscreen (PIN & 3x3 Gesture Pattern)"
-summary = "Implemented EldenUnlock suite (tools/EldenUnlock: EldenUnlockPlugin.bundle + elden-unlockd + elden-unlock-ctl + elden-unlock-preview + 1s restore_authdb.sh); ASan+UBSan unit tests pass, daemon/IPC/backups & live 3040x1904 Liquid Glass UI verified on hardware; awaiting user PIN/pattern enrollment and opt-in enable-authdb."
+summary = "EldenUnlock suite + Plan A power-key pre-lock defer/ack (Sm8750Policy 5 s watchdog + elden-powerkey-sleep OFFCONSOLE handshake + EldenStatus Liquid Glass locking HUD pill) verified on hardware across 24 s & 41 s s2idle state=3 deep-sleep cycles with 0 ms desktop flash and promoted to KNOWN_GOOD (5894cbaf); awaiting final personal PIN/pattern enrollment."
 references = [
   "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDUnlock",
   "ref:UniXNU-drivers/AppleKeyStoreState",
@@ -128,6 +128,28 @@ safety_gates = [
 acceptance = [
   "Toggling macOS Low Power Mode caps CPU/GPU clocks and locks refresh to 60 Hz",
   "Measured unplugged idle/workload power draw decreases cleanly with zero stability regression",
+]
+
+[[tracks]]
+id = "touch_wake_reload_speedup"
+tier = "T1_near"
+priority = "P2"
+status = "planned"
+risk = "low"
+scope = ["kernel"]
+title = "ErhaiTouch Deep-Sleep Cold-Wake SPI Firmware Reload Speedup"
+summary = "Reduce Novatek NT36536 TDDI cold-wake SPI firmware reload latency after s2idle state=3 + Sm8750Dpu Depth 3 panel power-off (currently measured ~2.16 s from wake to first touch) by tuning SPI clock/chunking and overlapping reload readiness with DPU restore."
+references = [
+  "upstream:drivers/board/erhai/touch/Nt36536.cpp",
+  "upstream:drivers/board/erhai/touch/ErhaiTouchWake.h",
+  "upstream:drivers/soc/display/Sm8750Dpu/DpuCold.h",
+]
+safety_gates = [
+  "Preserve 100% NT36536 firmware CRC/boot verification and bounded retries (Pitfall #27)",
+  "Keep 1 ms skip path on shallow display-off and zero SPI bus errors across repeated s2idle cycles",
+]
+acceptance = [
+  "Deep-sleep s2idle state=3 wake-to-first-touch latency cut from ~2.16 s to < 0.8 s across 10 consecutive sleep/wake cycles with 0 firmware reload failures",
 ]
 
 [[tracks]]

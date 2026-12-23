@@ -389,3 +389,14 @@ guards = [
   "test_verify_release.py::test_aw88461_audio_binary_safety_gates",
   "tablet_selfcheck.py::chunk:AUDIO",
 ]
+
+[[pitfalls]]
+id = 32
+workspace_ids = [34]
+severity = "P1"
+subsystem = "powerkey_lock_sleep"
+summary = "macOS 27.3 ARM loginwindow always broadcasts com.apple.screenIsLocked ~6.15 s into display-sleep even with screenLock off, and SCDynamicStoreCopyConsoleUser flips before FUSServer sessionWentOffConsole; defer power-key kIOPMSleepNow via Sm8750Policy watchdog until EldenStatus sessionDidResignActiveNotification (OFFCONSOLE), ignore mid-sleep screenIsLocked, never let screenIsUnlocked clear pendingLockAfterSleep, and initialize havePowerSeq=true on attach"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_powerkey_prelock_defer_and_offconsole_invariants",
+]

@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`da5a478b`** (`gpu_touch_wifi_usb_s4b6b_audio` · 16 s cold boot · dual AW88461 stereo speakers · 60–165 Hz adaptive refresh · 4-way auto-rotation & auto-brightness · deep sleep)
+> Verified `KNOWN_GOOD` build: **`5894cbaf`** (`gpu_touch_wifi_usb_s4b6b_audio` · 16 s cold boot · dual AW88461 stereo speakers · 60–165 Hz adaptive refresh · 4-way auto-rotation & auto-brightness · zero-flash lockscreen & deep sleep)
 
 ---
 
