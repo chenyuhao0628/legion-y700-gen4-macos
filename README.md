@@ -1,12 +1,30 @@
+<div align="center">
+
 # 联想拯救者 Y700 四代原生 macOS
+
+**把满血桌面级原生 macOS 27.3，塞进 8.8 英寸 · 3K 165Hz 骁龙 8 至尊版旗舰小平板**
 
 [English](README.en.md) · [安全红线](SECURITY.md) · [开发者与结构化架构索引](docs/DEVELOPERS.md)
 
-在 **联想拯救者 Y700 四代（`TB322FC` / 骁龙 8 至尊版 16 GB + 512 GB）** 上**裸机运行原生 macOS 27.3**——无需解锁 Bootloader（保持原厂绿锁），不修改原厂系统保护分区，随时可以一键无损还原回原厂安卓。
+<table>
+  <tr>
+    <td align="center" width="58%">
+      <img src="docs/images/hero-handheld-landscape.png" alt="联想拯救者 Y700 四代横屏原生 macOS 27.3" width="100%" /><br/>
+      <b>横屏生产力形态（3040×1904 · 60–165Hz 自适应）</b><br/>
+      <sub>屏幕内为实机无损 PNG 直出 · <a href="docs/images/desktop-showcase.png">查看原图</a></sub>
+    </td>
+    <td align="center" width="42%">
+      <img src="docs/images/hero-handheld-portrait.png" alt="联想拯救者 Y700 四代竖屏掌持与液态玻璃软键盘" width="100%" /><br/>
+      <b>竖屏掌持形态（裸机触控 · 液态玻璃软键盘）</b><br/>
+      <sub>屏幕内为实机无损 PNG 直出 · <a href="docs/images/portrait-keyboard.png">查看原图</a></sub>
+    </td>
+  </tr>
+</table>
 
+</div>
+
+> **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  
 > 当前已验证稳定版本：**`4d0e805d`**（`gpu_touch_wifi_usb_s4b5g_elden_clean` · 16 秒冷开机 · 60–165 Hz 智能省电高刷 · 四向自动旋屏与自动亮度 · 深度休眠）
-
-![联想拯救者 Y700 四代运行原生 macOS 27.3 桌面](docs/images/desktop-showcase.png)
 
 ---
 

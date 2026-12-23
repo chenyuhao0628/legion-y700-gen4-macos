@@ -1,12 +1,30 @@
+<div align="center">
+
 # Native macOS on Lenovo Legion Y700 Gen 4
+
+**Full bare-metal desktop macOS 27.3 on an 8.8-inch · 3K 165Hz Snapdragon 8 Elite compact tablet**
 
 [中文](README.md) · [Safety Redlines](SECURITY.md) · [Developer & Structured Spec Guide](docs/DEVELOPERS.md)
 
-Run **bare-metal native macOS 27.3** on the **Lenovo Legion Y700 Gen 4 (`TB322FC` / Snapdragon 8 Elite, 16 GB + 512 GB)** — keeping the stock **Green Bootloader Lock** intact, leaving all factory protected partitions untouched, and remaining 100% reversible back to stock Android at any time.
+<table>
+  <tr>
+    <td align="center" width="58%">
+      <img src="docs/images/hero-handheld-landscape.png" alt="Lenovo Legion Y700 Gen 4 running native macOS 27.3 in landscape" width="100%" /><br/>
+      <b>Landscape Productivity (3040×1904 · 60–165Hz Adaptive)</b><br/>
+      <sub>Lossless native framebuffer capture · <a href="docs/images/desktop-showcase.png">Full-res screenshot</a></sub>
+    </td>
+    <td align="center" width="42%">
+      <img src="docs/images/hero-handheld-portrait.png" alt="Lenovo Legion Y700 Gen 4 portrait mode with liquid-glass keyboard" width="100%" /><br/>
+      <b>Portrait Handheld (Direct Touch · Liquid-Glass Keyboard)</b><br/>
+      <sub>Lossless native framebuffer capture · <a href="docs/images/portrait-keyboard.png">Full-res screenshot</a></sub>
+    </td>
+  </tr>
+</table>
 
+</div>
+
+> **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
 > Verified `KNOWN_GOOD` build: **`4d0e805d`** (`gpu_touch_wifi_usb_s4b5g_elden_clean` · 16 s cold boot · 60–165 Hz adaptive refresh · 4-way auto-rotation & auto-brightness · deep sleep)
-
-![Native macOS 27.3 desktop on Lenovo Legion Y700 Gen 4](docs/images/desktop-showcase.png)
 
 ---
 
