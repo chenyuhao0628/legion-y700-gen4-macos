@@ -67,7 +67,7 @@ See [docs/DEVELOPERS.md](docs/DEVELOPERS.md) for the complete technical layout a
 
 1. **Extract & verify your device's firmware**:
    ```bash
-   python3 scripts/check_firmware_pins.py --fw-root <your-firmware-dir> --require-video
+   python3 scripts/check_firmware_pins.py --fw-root <your-firmware-dir> --require-video --require-audio
    ```
 2. **Clone upstream (`v0.14.0`), apply the `elden` patch & board files, and build**:
    ```bash

@@ -5,13 +5,13 @@
 # NEVER silently falls back to full erhai modules and NEVER modifies disk.img.
 #
 # Usage:
-#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean [--rebuild-project] [--verbose]
+#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio [--rebuild-project] [--verbose]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-PROFILE="gpu_touch_wifi_usb_s4b5g_elden_clean"
+PROFILE="gpu_touch_wifi_usb_s4b6b_audio"
 REBUILD_PROJECT=0
 VERBOSE_BOOT=0
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"

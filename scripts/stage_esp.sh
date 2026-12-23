@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Stage a verified BOOT.BIN into <workdir>/stage2b/esp.fat with automatic archiving & pre-flash gate.
 # Usage:
-#   ELDEN_WORKDIR=/path/to/work ELDEN_BUILD_HOST=builder ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
-#   ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --from-local <file>
+#   ELDEN_WORKDIR=/path/to/work ELDEN_BUILD_HOST=builder ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
+#   ./scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio --from-local <file>
 #   ./scripts/stage_esp.sh --mark-known-good <release_dir_or_boot_bin>
 set -euo pipefail
 
@@ -17,7 +17,7 @@ CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 BUILD_HOST="${ELDEN_BUILD_HOST:-builder}"
 REMOTE_RELEASE_DIR="${ELDEN_REMOTE_RELEASE_DIR:-/data/elden-macos/release}"
 
-PROFILE="gpu_touch_wifi_usb_s4b5g_elden_clean"
+PROFILE="gpu_touch_wifi_usb_s4b6b_audio"
 FROM_LOCAL=""
 MARK_GOOD=""
 SKIP_ESP_WRITE=0

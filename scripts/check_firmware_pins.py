@@ -29,9 +29,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
     ap.add_argument("--fw-root", type=Path, required=True,
-                    help="Directory containing elden_gpu_fw/, elden_touch_fw/, elden_wifi_fw/ (and optional elden_video_fw/)")
+                    help="Directory containing elden_gpu_fw/, elden_touch_fw/, elden_wifi_fw/ (and optional elden_video_fw/, elden_audio_fw/)")
     ap.add_argument("--require-video", action="store_true",
                     help="Fail if elden_video_fw/vpu35_4v.mbn is missing (required for sm8750-video>=3)")
+    ap.add_argument("--require-audio", action="store_true",
+                    help="Fail if elden_audio_fw/aw882xx_acf.bin is missing (required for dual AW88461 speaker profiles)")
     args = ap.parse_args()
 
     cfg = tomllib.loads(args.config.read_text())
@@ -52,6 +54,9 @@ def main() -> int:
     vpu_rel = "elden_video_fw/vpu35_4v.mbn"
     if "vpu35_mbn_sha256" in fw and (args.require_video or (args.fw_root / vpu_rel).is_file()):
         expected.append((vpu_rel, fw["vpu35_mbn_sha256"], None))
+    aud_rel = "elden_audio_fw/aw882xx_acf.bin"
+    if "aw88461_acf_sha256" in fw and (args.require_audio or (args.fw_root / aud_rel).is_file()):
+        expected.append((aud_rel, fw["aw88461_acf_sha256"], None))
 
     failed = 0
     for rel, want, alt_ref in expected:

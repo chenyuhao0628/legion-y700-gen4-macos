@@ -5,7 +5,7 @@
 Zero external dependencies (Python 3.11+ stdlib only).
 Checks:
   1. BOOT.BIN / kernelcollection binary scan:
-     - ZERO banned hardware-hazard modules (ErhaiPump, ErhaiAudio, ErhaiAudioOutput, ErhaiPenCharger, ErhaiKeyboard)
+     - ZERO banned hardware-hazard modules (ErhaiPump, ErhaiPenCharger, ErhaiKeyboard; and ErhaiAudio/ErhaiAudioOutput unless built with verified elden AW88461 guards)
      - Required profile modules present
      - Required boot-args present (watchdog guard >= 180s, RTC offset 0xb0, builtin=1 for touch, USB cold-steps != bit 1)
      - Lenovo-signed gen80000_zap.mbn SHA-256 & cert marker present (and OPLUS zap absent)
@@ -883,7 +883,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Hard pre-flash safety gate for Lenovo Legion Y700 Gen 4 (elden) macOS 27.3")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
     ap.add_argument("--boot-bin", type=Path, help="Path to BOOT.BIN (or kernelcollection) to verify")
-    ap.add_argument("--profile", default="gpu_touch_wifi_usb_s4b5g_elden_clean", help="Profile name in elden_config.toml")
+    ap.add_argument("--profile", default="gpu_touch_wifi_usb_s4b6b_audio", help="Profile name in elden_config.toml")
     ap.add_argument("--diff-against", type=Path, help="Optional baseline BOOT.BIN for module/boot-arg diff")
     ap.add_argument("--boot-a", type=Path, help="Optional boot_a image to verify AVB Green Lock invariants")
     ap.add_argument("--esp-fat", type=Path, help="Optional esp.fat image to verify ::/EFI/DARWIN/BOOT.BIN matches --boot-bin byte-for-byte")

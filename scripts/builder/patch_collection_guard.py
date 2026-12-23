@@ -3,8 +3,9 @@
 
 Guarantees:
   1. When ERHAI_BOARD=elden, ELDEN_MODULES MUST be explicitly provided — never silently fall back to full erhai MODULES.
-  2. Regardless of env var, banned hardware-hazard modules (ErhaiPump, ErhaiAudio, ErhaiAudioOutput,
-     ErhaiPenCharger, ErhaiKeyboard) are rejected with a hard RuntimeError unless ELDEN_ALLOW_HAZARD=1.
+  2. Regardless of env var, banned hardware-hazard modules (ErhaiPump, ErhaiPenCharger,
+     ErhaiKeyboard) are rejected with a hard RuntimeError unless ELDEN_ALLOW_HAZARD=1;
+     ErhaiAudio/ErhaiAudioOutput require ELDEN_AUDIO_AW88461=1 with Aw88461.o present and Aw88261.o absent.
 """
 
 from __future__ import annotations

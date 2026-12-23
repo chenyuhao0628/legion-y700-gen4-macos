@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Gated qdl flasher for macos_esp + macos_nvram ONLY (never touches sda1..sda15, macOS system partition sda19, or boot_a).
 # Usage:
-#   ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean --dry-run
-#   ELDEN_WORKDIR=/path/to/work [ELDEN_EDL_SERIAL=<serial>] ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b5g_elden_clean
+#   ELDEN_WORKDIR=/path/to/work ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio --dry-run
+#   ELDEN_WORKDIR=/path/to/work [ELDEN_EDL_SERIAL=<serial>] ./scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,7 +13,7 @@ STAGE2B="$WORKDIR/stage2b"
 VERIFY="$SCRIPT_DIR/verify_release.py"
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 
-PROFILE="gpu_touch_wifi_usb_s4b5g_elden_clean"
+PROFILE="gpu_touch_wifi_usb_s4b6b_audio"
 DRY_RUN=0
 XML="$REPO_ROOT/templates/qdl/flash_esp.xml"
 BOOT_BIN="$STAGE2B/BOOT.BIN"

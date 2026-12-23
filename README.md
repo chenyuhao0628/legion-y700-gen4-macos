@@ -65,9 +65,9 @@
 
 完整构建与分区细节请参阅 [docs/DEVELOPERS.md](docs/DEVELOPERS.md)。
 
-1. **提取本机固件并校验**：从自己的 `TB322FC` 提取 GPU、触控、Wi-Fi、视频与传感器固件，运行校验器确认无误：
+1. **提取本机固件并校验**：从自己的 `TB322FC` 提取 GPU、触控、Wi-Fi、视频、音频功放（`aw882xx_acf.bin`）与传感器固件，运行校验器确认无误：
    ```bash
-   python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video
+   python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video --require-audio
    ```
 2. **拉取上游源码、应用 `elden` 补丁并构建**：
    ```bash
