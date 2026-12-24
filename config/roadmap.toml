@@ -725,15 +725,16 @@ acceptance = [
 id = "perf_dpu_ubwc_overlay"
 tier = "T3_long"
 priority = "P3"
-status = "planned"
+status = "in_progress"
 risk = "high"
 scope = ["kernel"]
 title = "P9: DPU UBWC 5.0 Compressed Zero-Copy Scanout & Multi-Plane YUV Overlay"
-summary = "Prototype DPU SSPP UBWC 5.0 compressed framebuffer scanout (cutting ~3.8 GB/s 165 Hz linear DDR scanout bandwidth) and multi-plane VIG YUV NV12 hardware video overlay for low-power 4K VideoToolbox playback."
+summary = "Prototype DPU SSPP UBWC 5.0 compressed framebuffer scanout (cutting ~3.8 GB/s 165 Hz linear DDR scanout bandwidth) and multi-plane VIG YUV NV12 hardware video overlay; upstream v0.15.0 introduces TurnipMetal + DpuUbwc.h compressed scanout (tracked via upstream_v0150_turnipmetal_rebase)."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P9)",
   "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.h",
   "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.cpp",
+  "upstream:drivers/soc/display/Sm8750Dpu/DpuUbwc.h (v0.15.0)",
 ]
 safety_gates = [
   "Zero DPU underruns, zero LM0/LM1 seam artifacts, and intact 2-LM singlePair HW cursor",
@@ -741,4 +742,29 @@ safety_gates = [
 ]
 acceptance = [
   "Verified UBWC compressed flip or hardware YUV overlay with lower measured 120/165 Hz display/video SystemLoad (W)",
+]
+
+[[tracks]]
+id = "upstream_v0150_turnipmetal_rebase"
+tier = "T1_near"
+priority = "P0"
+status = "in_progress"
+risk = "medium"
+scope = ["kernel", "userland", "build", "docs"]
+title = "Upstream v0.15.0 (TurnipMetal) Rebase & TB322FC Verification"
+summary = "Rebase elden 138-file patch series onto upstream onepluspad-2pro-macos v0.15.0 (c5dee36, 34 overlapping files, 0 deleted/new collisions) in an isolated prebuilt-backed workspace: adopts native TurnipMetal (3.4x MotionMark, -88% GPU submit latency, -96% cold GPU open, -30 MB BOOT.BIN), DPU UBWC 5.0 compressed scanout (DpuUbwc.h), interrupt-driven Wi-Fi/USB/Buttons (WifiIrq.h), dynamic CPU/GPU/DDR DVFS, XNU shared-cache retry & log-string fixes, USB audio/HID, and rotation-following stereo while preserving all 45 TB322FC hardware redlines and OTA-only sda19-safe upgrades."
+references = [
+  "upstream:docs/METAL.md (v0.15.0 TurnipMetal)",
+  "upstream:CHANGELOG.md (v0.15.0 c5dee36)",
+  "upstream:drivers/soc/display/Sm8750Dpu/DpuUbwc.h",
+  "upstream:drivers/soc/wifi/Sm8750Wifi/WifiIrq.h",
+]
+safety_gates = [
+  "Isolated v0.15.0 z2 build tree (never overwrite working v0.14.1 tree or touch sda19/boot_a)",
+  "Preserve all 45 Pitfall guards: 85C ErhaiThermalBoard, Aw88461-only/zero Aw88261, WL2868C/GC08A8/S5KJNS zero-SmartSens, 2-LM singlePair cursor + C-PHY cold depth=3, Lenovo ZAP/Wi-Fi/VPU/Touch pins, GPU LLCC+ISLAND1+power-delay>=20",
+  "Pass all 4 offline gates + elden-ota --dbg3 live 30/30 selfcheck + physical s2idle state=3 wake/unlock before promoting KNOWN_GOOD",
+]
+acceptance = [
+  "Zero-fuzz patches/v0.15.0-elden series applies cleanly on upstream c5dee36",
+  "TurnipMetal.bundle + DpuUbwc + WifiIrq verified on live TB322FC with 0 DPU underruns, 0 GPU/SMMU/Q6-SFR faults, measurable FPS/latency/power gain, and clean s2idle state=3 wake/unlock",
 ]
