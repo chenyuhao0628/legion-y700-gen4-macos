@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`386d7802`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · TB322FC 2-ch `0x09` 500 mA rear torch with zero-sudo menu control · source-level RO-first SDCC2 microSD controller · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C over-temp charge protection · 1.76 TFLOPS Adreno 830 Metal + parallel BO wiring · live-verified AP501U stylus SPI HID · Front GC08A8 Camera Phase C3 30 fps live streaming & Lenovo-branded CMIO extension verified with zero rail leak)
+> Verified `KNOWN_GOOD` build: **`6f08843a`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · TB322FC 2-ch `0x09` 500 mA rear torch with zero-sudo menu control · source-level RO-first SDCC2 microSD controller · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C over-temp charge protection · 1.76 TFLOPS Adreno 830 Metal + parallel BO wiring · live-verified AP501U stylus SPI HID · Front GC08A8 Camera Phase C3 30 fps live streaming, highlight-clip recovery & Lenovo-branded CMIO extension verified with zero rail leak)
 
 ---
 

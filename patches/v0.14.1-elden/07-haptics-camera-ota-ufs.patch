@@ -5106,6 +5106,118 @@ index 0000000..1316dfb
 +}
 +
 +}  // namespace eldencamc2
+diff --git a/drivers/soc/camera/ErhaiCameraIsp.h b/drivers/soc/camera/ErhaiCameraIsp.h
+index 6210d4c..0219dff 100644
+--- a/drivers/soc/camera/ErhaiCameraIsp.h
++++ b/drivers/soc/camera/ErhaiCameraIsp.h
+@@ -503,12 +503,14 @@ static inline void erhaiIspSampleRgb(const uint16_t *lin, uint32_t srcW, uint32_
+   *outB = erhaiIspClampU32(bv, 0u, 1023u);
+ }
+ 
+-// Apply AWB scaling, highlight pre-clamp (prevents magenta clipping under high R/B gains),
++// Apply AWB scaling, per-channel sensor-clip highlight recovery (prevents magenta/pink
++// highlights when G clips at full-scale below R/B under ERHAI_ISP_LUT_HEADROOM > 1.0),
+ // row-normalized 3x3 linear CCM, and tone/OETF LUT lookup.
+-static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+-                                         uint32_t mulR, uint32_t mulG, uint32_t mulB,
+-                                         const ErhaiIspCcm *ccm, const uint8_t *lut,
+-                                         uint8_t *r8, uint8_t *g8, uint8_t *b8)
++static inline void erhaiIspShadePixelCcmFull(uint32_t lr, uint32_t lg, uint32_t lb,
++                                             uint32_t mulR, uint32_t mulG, uint32_t mulB,
++                                             uint32_t full,
++                                             const ErhaiIspCcm *ccm, const uint8_t *lut,
++                                             uint8_t *r8, uint8_t *g8, uint8_t *b8)
+ {
+   int32_t ar = (int32_t)((lr * mulR) >> 10);
+   int32_t ag = (int32_t)((lg * mulG) >> 10);
+@@ -517,6 +519,30 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+   if (ag > 4095) ag = 4095;
+   if (ab > 4095) ab = 4095;
+ 
++  // Lift any sensor-saturated channel smoothly toward max(ar, ag, ab) so clipped white
++  // light sources and their demosaiced edges roll off to neutral white instead of magenta.
++  const uint32_t effFull = full ? full : 959u;
++  const uint32_t clipLo = (effFull * 13u) >> 4; // 81.25% of full-scale
++  const uint32_t clipSpan = effFull > clipLo ? (effFull - clipLo) : 1u;
++  if (lr > clipLo || lg > clipLo || lb > clipLo) {
++    const int32_t hi = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
++    if (lr > clipLo && ar < hi) {
++      int32_t t = (int32_t)(((lr - clipLo) * 256u) / clipSpan);
++      if (t > 256) t = 256;
++      ar += ((hi - ar) * t) >> 8;
++    }
++    if (lg > clipLo && ag < hi) {
++      int32_t t = (int32_t)(((lg - clipLo) * 256u) / clipSpan);
++      if (t > 256) t = 256;
++      ag += ((hi - ag) * t) >> 8;
++    }
++    if (lb > clipLo && ab < hi) {
++      int32_t t = (int32_t)(((lb - clipLo) * 256u) / clipSpan);
++      if (t > 256) t = 256;
++      ab += ((hi - ab) * t) >> 8;
++    }
++  }
++
+   const int32_t cr = erhaiIspClampI32((ccm->rr * ar + ccm->rg * ag + ccm->rb * ab + 128) >> 8, 0, 4095);
+   const int32_t cg = erhaiIspClampI32((ccm->gr * ar + ccm->gg * ag + ccm->gb * ab + 128) >> 8, 0, 4095);
+   const int32_t cb = erhaiIspClampI32((ccm->br * ar + ccm->bg * ag + ccm->bb * ab + 128) >> 8, 0, 4095);
+@@ -525,6 +551,14 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+   *b8 = lut[cb];
+ }
+ 
++static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
++                                         uint32_t mulR, uint32_t mulG, uint32_t mulB,
++                                         const ErhaiIspCcm *ccm, const uint8_t *lut,
++                                         uint8_t *r8, uint8_t *g8, uint8_t *b8)
++{
++  erhaiIspShadePixelCcmFull(lr, lg, lb, mulR, mulG, mulB, 959u, ccm, lut, r8, g8, b8);
++}
++
+ static inline void erhaiIspShadePixel(uint32_t lr, uint32_t lg, uint32_t lb,
+                                       uint32_t mulR, uint32_t mulG, uint32_t mulB,
+                                       const uint8_t *lut,
+@@ -557,6 +591,7 @@ typedef struct {
+   uint32_t strips;
+   int is420v;
+   int useBilinear;
++  uint32_t full;
+ } ErhaiIspRenderJob;
+ 
+ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t by0, uint32_t by1)
+@@ -570,6 +605,7 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+   const uint32_t mulR = job->mulR, mulG = job->mulG, mulB = job->mulB;
+   const ErhaiIspCcm ccm = job->ccm;
+   const int useBilinear = job->useBilinear;
++  const uint32_t full = job->full ? job->full : 959u;
+   const uint64_t stepX = ((uint64_t)job->cropW << 20) / dstW;
+   const uint64_t stepY = ((uint64_t)job->cropH << 20) / dstH;
+   const uint64_t baseX = (uint64_t)job->cropX << 20;
+@@ -613,7 +649,7 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+             erhaiIspSampleRgbBilinear(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
+           else
+             erhaiIspSampleRgb(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
+-          erhaiIspShadePixelCcm(lr, lg, lb, mulR, mulG, mulB, &ccm, lut, &r8, &g8, &b8);
++          erhaiIspShadePixelCcmFull(lr, lg, lb, mulR, mulG, mulB, full, &ccm, lut, &r8, &g8, &b8);
+           rSum += r8;
+           gSum += g8;
+           bSum += b8;
+@@ -659,7 +695,7 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+             erhaiIspSampleRgbBilinear(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
+           else
+             erhaiIspSampleRgb(job->lin, job->srcW, sxs[k], sys[k], job->effBayer, &lr, &lg, &lb);
+-          erhaiIspShadePixelCcm(lr, lg, lb, mulR, mulG, mulB, &ccm, lut, &r8, &g8, &b8);
++          erhaiIspShadePixelCcmFull(lr, lg, lb, mulR, mulG, mulB, full, &ccm, lut, &r8, &g8, &b8);
+           dsts[k][0] = b8;
+           dsts[k][1] = g8;
+           dsts[k][2] = r8;
+@@ -986,6 +1022,7 @@ static inline int erhaiIspRenderEx(const uint8_t *raw, size_t rawBytes,
+       dstW,   dstH,                  effBayer,
+       mulR,   mulG,                  mulB,    erhaiIspBuildCcm(noiseLevel),
+       strips, is420v,                noiseLevel >= 96u ? 1 : 0,
++      1023u - black,
+   };
+ #ifdef __APPLE__
+   const uint32_t totalBlocks = dstH / 2u;
 diff --git a/drivers/soc/camera/Gc08a8.h b/drivers/soc/camera/Gc08a8.h
 new file mode 100644
 index 0000000..be89e4b
@@ -6234,3 +6346,43 @@ index b19e836..834853e 100644
          'CMIOExtension': {
              'CMIOExtensionMachServiceName': BUNDLE_ID,
          },
+diff --git a/userland/camera-extension/tests/isp_host.c b/userland/camera-extension/tests/isp_host.c
+index 07874be..b2ba5ae 100644
+--- a/userland/camera-extension/tests/isp_host.c
++++ b/userland/camera-extension/tests/isp_host.c
+@@ -78,7 +78,7 @@ static void test_ccm_and_tone_lut_invariants(void)
+         16u, 16u, 0u, 0u, 16u, 16u,
+         8u, 8u, 3u,
+         3215u, 3215u, 3215u, erhaiIspBuildCcm(0u),
+-        1u, 1, 0,
++        1u, 1, 0, 959u,
+     };
+     erhaiIspRenderBlocks(&job, 0u, 4u);
+     assert(uvBuf[0] == 128u && uvBuf[1] == 128u);
+@@ -93,10 +93,24 @@ static void test_ccm_and_tone_lut_invariants(void)
+   }
+ 
+   // Highlight clip protection: saturated sensor white under strong indoor AWB gains
+-  // must stay near-white (no magenta dip on G).
++  // (including low digital=0.85..1.0 where mulG < 4095/full) must stay pure neutral white
++  // with zero magenta dip on G, while unclipped/single-channel red/magenta objects stay vivid.
+   uint8_t hr = 0, hg = 0, hb = 0;
+   erhaiIspShadePixel(959u, 959u, 959u, 5200u, 3900u, 7800u, lut, &hr, &hg, &hb);
+-  assert(hr == 255u && hb == 255u && hg >= 245u);
++  assert(hr == 255u && hg == 255u && hb == 255u);
++  // GC08A8 indoor AWB (gainR=1.88, gainB=1.37) at digital=0.85 & 1.00 (previously RGB 255,210..216,255):
++  erhaiIspShadePixel(959u, 959u, 959u, 5138u, 2733u, 3744u, lut, &hr, &hg, &hb);
++  assert(hr == 255u && hg == 255u && hb == 255u);
++  erhaiIspShadePixel(959u, 959u, 959u, 6044u, 3215u, 4405u, lut, &hr, &hg, &hb);
++  assert(hr == 255u && hg == 255u && hb == 255u);
++  // G-only saturated halo around ceiling light (I=1.35x full): must remain neutral gray/white.
++  erhaiIspShadePixel(689u, 959u, 945u, 5138u, 2733u, 3744u, lut, &hr, &hg, &hb);
++  assert(hr >= 250u && hg >= 250u && hb >= 250u && abs((int)hr - (int)hg) <= 1 && abs((int)hb - (int)hg) <= 1);
++  // Saturated pure red LED & real magenta neon (G unclipped) must NOT be washed out to white.
++  erhaiIspShadePixel(959u, 150u, 100u, 6044u, 3215u, 4405u, lut, &hr, &hg, &hb);
++  assert(hr == 255u && hg == 0u && hb < 60u);
++  erhaiIspShadePixel(800u, 180u, 750u, 6044u, 3215u, 4405u, lut, &hr, &hg, &hb);
++  assert(hr == 255u && hg == 0u && hb == 255u);
+ 
+   // CCM improves channel separation for a desaturated raw skin/red tone (R=500, G=350, B=260).
+   uint8_t sr = 0, sg = 0, sb = 0;

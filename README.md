@@ -29,7 +29,7 @@
 </div>
 
 > **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  
-> 当前已验证稳定版本：**`386d7802`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` 基线 · 全屏零拷贝 DPU Flip + 2-LM 单配对硬件光标零欠载 · 原子级 `elden-ota` + UEFI `BOOT.PREV.BIN` 自动回滚 · 双 AW86937 线性马达 · 后置手电筒 2 路 `0x09` 500 mA 免 sudo 开关 · 源码级 SDCC2 microSD 只读优先控制器 · 双 AW88461 外放 + WCD9395 双麦 · 80%/40–60%/旁路+45°C过温充放保护 · Adreno 830 1.76 TFLOPS Metal + 并行 BO 锁页 · AP501U 主动笔实机落屏可用 · 前摄 GC08A8 阶段 C3 30 fps 实时流与联想品牌 CMIO 相机扩展可用且零漏电）
+> 当前已验证稳定版本：**`6f08843a`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` 基线 · 全屏零拷贝 DPU Flip + 2-LM 单配对硬件光标零欠载 · 原子级 `elden-ota` + UEFI `BOOT.PREV.BIN` 自动回滚 · 双 AW86937 线性马达 · 后置手电筒 2 路 `0x09` 500 mA 免 sudo 开关 · 源码级 SDCC2 microSD 只读优先控制器 · 双 AW88461 外放 + WCD9395 双麦 · 80%/40–60%/旁路+45°C过温充放保护 · Adreno 830 1.76 TFLOPS Metal + 并行 BO 锁页 · AP501U 主动笔实机落屏可用 · 前摄 GC08A8 阶段 C3 30 fps 实时流与联想品牌 CMIO 相机扩展可用且高光防粉偏与零漏电已验证）
 
 ---
 

@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "386d7802"
+baseline_sha8 = "6f08843a"
 
 # ============================================================================
 # Tier 1: Near-Term High ROI / Low-to-Medium Risk
@@ -303,7 +303,7 @@ status = "in_progress"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
-summary = "Front GC08A8 Phase C0 (c7af8daa), C1 (be3245ca), C2 (8c301986), & C3 (386d7802) DONE & verified on hardware: clean-room EldenWl2868c.h + Gc08a8.h / Gc08a8Regs.h / EldenCamssC2.h / EldenCamera.cpp (Sm8750Camera with ABI v2 Sm8750CameraUserClient, 24 MiB SMMU dual-target ping-pong DMA, smooth AE + 50/60 Hz anti-banding, non-spinning msleep(1) loop, sleep-safe gSequenceLock teardown, 0 SmartSens markers) + Lenovo-branded signed arm64e ErhaiCameraExtension.systemextension in project.img/graphics.trustcache (SIP enabled). Verified live: system_profiler SPCameraDataType natively lists Front Camera (Lenovo Legion Y700 Gen 4), _cmiodalassistants handshake clean, 8 MP (3264x2448) right-side-up true-color capture + 30 fps live stream (exp=2292, gain=2062, clean=1, guard=0, smmu=00000000, end=0x80, leak=1, 0 XNU spin fail-safe warnings, AW99706 err=0). Remaining in track: Rear S5KJNS (50 MP) + GT9764 VCM."
+summary = "Front GC08A8 Phase C0 (c7af8daa), C1 (be3245ca), C2 (8c301986), & C3/C3.1 (386d7802 -> 6f08843a) DONE & verified on hardware: clean-room EldenWl2868c.h + Gc08a8.h / Gc08a8Regs.h / EldenCamssC2.h / EldenCamera.cpp (Sm8750Camera with ABI v2 Sm8750CameraUserClient, 24 MiB SMMU dual-target ping-pong DMA, smooth AE + 50/60 Hz anti-banding, non-spinning msleep(1) loop, sleep-safe gSequenceLock teardown, 0 SmartSens markers) + ErhaiCameraIsp.h per-channel saturated highlight recovery (eliminates magenta ceiling-light clipping at digital=0.85..1.0) + Lenovo-branded signed arm64e ErhaiCameraExtension.systemextension in project.img/graphics.trustcache (SIP enabled). Verified live: system_profiler SPCameraDataType natively lists Front Camera (Lenovo Legion Y700 Gen 4), crisp pure-white highlights & natural skin/color, clean=1 guard=0 smmu=00000000 end=0x80 leak=1, 0 XNU spin warnings, AW99706 err=0. Remaining in track: Rear S5KJNS (50 MP) + GT9764 VCM."
 references = [
   "ref:elden-linux/kernel/camera (GC08A8, S5KJNS, GT9764 VCM, WL2868C)",
   "ref:unixnu-elden/drivers/EldenCamera",
