@@ -37,7 +37,12 @@ mac-address-wifi0 = "025049414e01"
 lp-sip0 = 0x6f
 
 [adt.chosen.asmb.u32]
+# Unauthenticated root (0x800) + CTRR off + boot-arg filtering off + Permissive Security
+# so userland `csrutil status` agrees with kernel csr_get_active_config() = 0x86f ("disabled.")
 lp-sip1 = 1
+lp-sip2 = 1
+lp-sip3 = 1
+lp-smb1 = 1
 
 [adt.defaults.u32]
 sleep-disabled = 1

@@ -337,6 +337,9 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     sip_hex = meta.get("sip_expected_hex", "0x6f")
     if f"lp-sip0 = {sip_hex}" not in board_toml:
         errors.append(f"boards/elden/board.toml missing expected lp-sip0 = {sip_hex}")
+    for asmb_key in ("lp-sip1 = 1", "lp-sip2 = 1", "lp-sip3 = 1", "lp-smb1 = 1"):
+        if asmb_key not in board_toml:
+            errors.append(f"boards/elden/board.toml missing expected [adt.chosen.asmb.u32] {asmb_key} (Pitfall #41)")
     if "# DRAFT board contract" in board_toml or "TODO(stage1)" in board_toml or "TODO(stage2)" in board_toml:
         errors.append("boards/elden/board.toml still contains obsolete Stage 1/2 DRAFT/TODO markers")
 

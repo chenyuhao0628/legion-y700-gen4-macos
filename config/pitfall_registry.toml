@@ -504,3 +504,16 @@ guards = [
   "tablet_selfcheck.py::chunk:HAPTICS",
   "tablet_selfcheck.py::chunk:PEN",
 ]
+
+[[pitfalls]]
+id = 41
+workspace_ids = [43]
+severity = "P1"
+subsystem = "sip_asmb_csrutil_parity"
+summary = "On Apple Silicon macOS, userland /usr/bin/csrutil computes firmwareSecurityLevel from IODeviceTree:/chosen/asmb (lp-smb1=Permissive, lp-smb0=Reduced, missing=Full) and short-circuits to 'enabled.' if firmwareSecurityLevel != 0 even when kernel csr_get_active_config() is 0x86f; boards/elden/board.toml must set lp-sip1=1, lp-sip2=1, lp-sip3=1, and lp-smb1=1 alongside lp-sip0=0x6f so csrutil status truthfully reports disabled."
+enforcement = "automated_guard"
+guards = [
+  "check_docs_and_pitfalls.py::run_checks",
+  "test_verify_release.py::test_board_asmb_sip_parity_with_csrutil_disabled",
+  "tablet_selfcheck.py::chunk:SIP",
+]

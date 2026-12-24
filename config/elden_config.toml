@@ -589,7 +589,7 @@ extra_boot_args = [
 
 
 [profiles.gpu_touch_wifi_usb_pa_land_safe]
-description = "Phase A + Native 0-deg landscape scanout (native-gop-display-rotate=90) paired with erhai-touch-fixed-rotate=90 so Apple Assistive Control works natively at 0-deg landscape with SIP enabled"
+description = "Phase A + Native 0-deg landscape scanout (native-gop-display-rotate=90) paired with erhai-touch-fixed-rotate=90 so Apple Assistive Control works natively at 0-deg landscape without modifying system binaries"
 builtin_display = true
 modules = [
   "ARMPlatformStandIn",

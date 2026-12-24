@@ -1,9 +1,9 @@
 diff --git a/boards/elden/board.toml b/boards/elden/board.toml
 new file mode 100644
-index 0000000..5590ba8
+index 0000000..c44366c
 --- /dev/null
 +++ b/boards/elden/board.toml
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,480 @@
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +# Verified board contract for Lenovo Legion Y700 Gen 4 (TB322FC / elden / SM8750P 16+512).
 +# Every numeric value below comes from verified TB322FC DTB06/DTBO51, rawprogram0/4.xml,
@@ -43,7 +43,12 @@ index 0000000..5590ba8
 +lp-sip0 = 0x6f
 +
 +[adt.chosen.asmb.u32]
++# Unauthenticated root (0x800) + CTRR off + boot-arg filtering off + Permissive Security
++# so userland `csrutil status` agrees with kernel csr_get_active_config() = 0x86f ("disabled.")
 +lp-sip1 = 1
++lp-sip2 = 1
++lp-sip3 = 1
++lp-smb1 = 1
 +
 +[adt.defaults.u32]
 +sleep-disabled = 1

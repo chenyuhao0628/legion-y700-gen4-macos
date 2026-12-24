@@ -7,11 +7,140 @@
 schema_version = 1
 updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "2241dacd"
+baseline_sha8 = "062b5775"
 
 # ============================================================================
-# Tier 1: Near-Term High ROI / Low-to-Medium Risk
+# Tier 1: Completed Foundation & Near-Term High ROI Tracks
 # ============================================================================
+
+[[tracks]]
+id = "display_vrr_nightshift"
+tier = "T1_near"
+priority = "P0"
+status = "done"
+risk = "medium"
+scope = ["kernel", "userspace"]
+title = "8.8-Inch 3K 16:10 Retina Display, 60-165 Hz Adaptive VRR & Hardware Night Shift"
+summary = "DONE (64ad04b7 -> ee5d8b62): CSOT PP8807HB1-1 (1904x3040 DSC 1.2 dual-DSI C-PHY) native 3040x1904 16:10 Retina HiDPI, AW99706 12-bit I2C10 backlight, 60/90/120/144/165 Hz adaptive VRR (elden-refreshd idle drop to 60 Hz), hardware DSPP0/DSPP1 Night Shift (persists across s2idle), ALS auto-brightness, and 4-way IMU auto-rotation (right-handed a-x+y-z)."
+references = [
+  "repo:boards/elden/board.toml ([display.panel], [display.hidpi], [display.backlight])",
+  "upstream:drivers/soc/display/Sm8750Dpu",
+  "repo:tools/EldenStatus/elden-refreshd.swift",
+]
+safety_gates = [
+  "Keep 120 Hz as mode index 0 (UEFI default & NativeGopDisplay kModes[0])",
+  "Preserve AW99706 shared-i2c10 hwLock serialization with WL2868C camera PMIC",
+]
+acceptance = [
+  "3040x1904 16:10 Retina modes, 60-165 Hz switching, DSPP Night Shift, and 4-way auto-rotation verified across sleep/wake cycles",
+]
+
+[[tracks]]
+id = "wireless_wifi6_bt6"
+tier = "T1_near"
+priority = "P0"
+status = "done"
+risk = "medium"
+scope = ["kernel", "firmware"]
+title = "WCN7851 Wi-Fi 6 (WPA3 / Roaming / SMB) & WCN7861 Bluetooth 6 Bring-Up"
+summary = "DONE (e2c5c2a4 -> 062b5775): WCN7851 5 GHz WPA3 Wi-Fi 6 with Lenovo TB322FC bdwlan.elf (125,420 B, opd2415 variant stripped), native 5 GHz roaming, Finder SMB sharing, and WCN7861 Bluetooth 6 (H4 active, audio & peripherals) verified with 0 firmware crashes and 0 SMMU bank 81 faults."
+references = [
+  "upstream:drivers/soc/wifi (Sm8750Wifi + Sm8750WifiEthernet + SoftwareAES)",
+  "upstream:drivers/soc/bluetooth (Sm8750Bluetooth, ELDEN_BT_WCN7861=1)",
+  "repo:config/pitfall_registry.toml (Pitfall #39)",
+]
+safety_gates = [
+  "Pin Lenovo TB322FC bdwlan.elf (125,420 B) and keep OnePlus opd2415 bdwlan.elf removed",
+  "Retain Sm8750WifiEthernet + SoftwareAES dependency closure in every Wi-Fi profile and keep shared PCIe0/CSIPHY3 ldof1 ON-only",
+]
+acceptance = [
+  "Stable 5 GHz WPA3 Wi-Fi 6, SMB transfer, and Bluetooth audio/HID peripherals with 0 Q6-SFR crashes and 0 SMMU bank 81 faults",
+]
+
+[[tracks]]
+id = "video_iris_vpu35"
+tier = "T1_near"
+priority = "P1"
+status = "done"
+risk = "low"
+scope = ["kernel", "firmware"]
+title = "Iris VPU 3.5 Hardware Video Decode & Encode (VideoToolbox)"
+summary = "DONE (64ad04b7 -> 062b5775): SM8750 Iris VPU 3.5 (TB322FC vpu35_4v.mbn pinned at carveout 0x9c300000/8 MiB) wired into macOS VideoToolbox (kern.sm8750_video_vt=2) for hardware 4K decode/encode with zero memory overlap."
+references = [
+  "repo:boards/elden/board.toml ([video])",
+  "upstream:drivers/soc/video (Sm8750Video)",
+]
+safety_gates = [
+  "Pin Lenovo vpu35_4v.mbn SHA-256 and preserve 0x9c300000/0x800000 carveout contract",
+]
+acceptance = [
+  "kern.sm8750_video_vt >= 1 reported live and hardware VideoToolbox decode/encode verified on hardware",
+]
+
+[[tracks]]
+id = "usbc_xhci_dual_port"
+tier = "T1_near"
+priority = "P1"
+status = "done"
+risk = "medium"
+scope = ["kernel"]
+title = "Long-Edge USB-C xHCI Host & Dual-Port Coexistence (with DBG1/DBG3 Fallback)"
+summary = "DONE (64ad04b7 -> 062b5775): External NXP PTN3222 (@0x4f) + TLMM GPIO29 mux on usb@a600000 supports dynamic long-edge USB-C xHCI host mode (hubs, wireless mice, card readers, external storage) coexisting with simultaneous short-edge USB-C charging, and auto-reverts to USB CDC-ACM/CDC-NCM (ERHAIDBG1/ERHAIDBG3/en1) on unplug."
+references = [
+  "repo:boards/elden/board.toml ([usb.repeater], [usb.host])",
+  "upstream:drivers/soc/usb",
+]
+safety_gates = [
+  "Never touch OnePlus WCD9395 SBU switch or PMIC @0xfd00 eUSB2 repeater registers",
+  "Preserve automatic fallback to ERHAIDBG1/ERHAIDBG3 USB debug consoles after host disconnect",
+]
+acceptance = [
+  "Long-edge USB-C hub/storage enumeration verified alongside short-edge charging with clean unplug fallback",
+]
+
+[[tracks]]
+id = "thermal_85c_dual_ntc"
+tier = "T1_near"
+priority = "P0"
+status = "done"
+risk = "medium"
+scope = ["kernel"]
+title = "8.8-Inch 85C Thermal Envelope, Dual USB-C NTC Telemetry & s2idle State 3 Sleep"
+summary = "DONE (bc475ec5 -> 062b5775): Calibrated 8.8-inch Sm8750Thermal 85C passive ceiling with dual USB-C connector NTC channels (usb1=0x747 Gen4, usb2=0x147 Gen3), PMK8550 RTC (sdam_offset=0xb0), and s2idle state=3 CXSD/DDR collapse (measured ~3% drain over 7h49m overnight, 87% deep-sleep residency, 15.96 s cold boot via iSCPreboot)."
+references = [
+  "repo:boards/elden/board.toml ([thermal], [rtc], [sleep])",
+  "repo:config/pitfall_registry.toml (Pitfalls #13, #25, #26)",
+]
+safety_gates = [
+  "Maintain 85C passive thermal limit and monitor CPU < 95C hard-reset threshold in tablet_selfcheck.py",
+  "Require verified Sm8750Dpu C-PHY cold depth=3 restore before enabling s2idle state=3 or gpu-suspend-rails=0",
+]
+acceptance = [
+  "Sustained multi-core load stays below thermal hard-reset and overnight s2idle state=3 achieves < 0.5%/hr drain with reliable wake",
+]
+
+[[tracks]]
+id = "toolkit_release_ci"
+tier = "T1_near"
+priority = "P2"
+status = "done"
+risk = "low"
+scope = ["userspace", "infra"]
+title = "Zero-Proprietary-Firmware Toolkit Release, Subsystem Patch Split & macOS CI"
+summary = "DONE (75dc877 -> 062b5775): Split monolithic elden patch into 8 subsystem-ordered pure-text patches (133 files, 100% byte-identical parity check), added GitHub Actions macos-latest arm64 build+test CI job for all companion Swift/C tools, and published first zero-proprietary-firmware GitHub Release v0.14.1-elden-toolkit2 (5 arm64 tools + pre-flight diagnostic suite + SHA256SUMS)."
+references = [
+  "repo:patches/v0.14.1-elden/series",
+  "repo:scripts/split_elden_patch.py",
+  "repo:scripts/package_toolkit_release.sh",
+  "repo:.github/workflows/ci.yml",
+]
+safety_gates = [
+  "Ship zero Apple macOS binaries and zero Lenovo/Qualcomm proprietary firmware in git or release tarballs",
+  "Pass check_docs_and_pitfalls.py privacy scan and 4 mandatory gates before tagging or pushing",
+]
+acceptance = [
+  "Subsystem patch series applies cleanly on upstream f28ed30, CI verify + macos-tools pass, and Release tarball passes zero-firmware/zero-privacy audit",
+]
 
 [[tracks]]
 id = "pd_pps_battery_limit"
@@ -226,6 +355,28 @@ acceptance = [
 ]
 
 [[tracks]]
+id = "rear_torch_pm8550"
+tier = "T2_mid"
+priority = "P2"
+status = "done"
+risk = "low"
+scope = ["kernel", "userspace"]
+title = "Rear PM8550 2-Channel Flash/Torch Driver & Zero-Sudo EldenStatus Control"
+summary = "DONE (4817cbc5 -> 062b5775): Configured TB322FC rear_flash (led-sources=<1 4> -> PM8550 ch0+ch3 mask 0x09, hard cap 500 mA / 250 mA per channel, SPMI base 0xee00) in FlashHw.h/Sm8750Torch.cpp with kIOClientPrivilegeLocalUser and integrated 4-level zero-sudo torch switching directly into EldenStatus.app."
+references = [
+  "repo:boards/elden/board.toml ([adt.chosen.erhai-torch.u64])",
+  "ref:miaoyu114514-coder/Y700-macOS (BSD-2-Clause-Patent; torch_priv.cpp concept)",
+  "repo:tools/EldenStatus/EldenStatus.swift",
+]
+safety_gates = [
+  "Enforce TB322FC 2-channel mask 0x09 and 500 mA factory hard cap in both board.toml and FlashHw.h",
+  "Ensure torch shuts off cleanly on sleep/shutdown",
+]
+acceptance = [
+  "Rear LED torch toggles cleanly across 4 brightness levels from EldenStatus without sudo and turns off reliably on sleep",
+]
+
+[[tracks]]
 id = "dp_alt_mode_external_display"
 tier = "T2_mid"
 priority = "P2"
@@ -303,7 +454,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
-summary = "DONE & verified on hardware (2241dacd, 27/27 live selfcheck PASS): BOTH Front GC08A8 (8 MP 3264x2448 RGGB10, CSIPHY4 336 MHz, MCLK4, 0x31 -> 0x08a8) AND Rear S5KJNS (50 MP / 12.5 MP 4-in-1 4080x3072 GRBG10 stride=5104, CSIPHY3 672 MHz, MCLK3, 0x56 -> 0x38ee, ldof1 ON-only PCIe0-safe) stream at 30 fps via unified Sm8750Camera ABI v2 (36 MiB SMMU dual-target ping-pong DMA, smooth AE + 50/60 Hz anti-banding, non-spinning msleep(1), sleep-safe gSequenceLock, 0 SmartSens markers) + ErhaiCameraIsp.h per-channel saturated highlight recovery + signed arm64e Lenovo-branded ErhaiCameraExtension.systemextension (Front Camera + Rear Camera under full SIP). Verified live back-to-back Rear->Front switch with clean=1 guard=0 smmu=00000000 end=0x80 leak=1, AW99706 err=0, Wi-Fi 0 faults."
+summary = "DONE & verified on hardware (2241dacd -> 062b5775, 27/27 live selfcheck PASS): BOTH Front GC08A8 (8 MP 3264x2448 RGGB10, CSIPHY4 336 MHz, MCLK4, 0x31 -> 0x08a8) AND Rear S5KJNS (50 MP / 12.5 MP 4-in-1 4080x3072 GRBG10 stride=5104, CSIPHY3 672 MHz, MCLK3, 0x56 -> 0x38ee, ldof1 ON-only PCIe0-safe) stream at 30 fps via unified Sm8750Camera ABI v2 (36 MiB SMMU dual-target ping-pong DMA, smooth AE + 50/60 Hz anti-banding, non-spinning msleep(1), sleep-safe gSequenceLock, 0 SmartSens markers) + ErhaiCameraIsp.h per-channel saturated highlight recovery + Apple-signed arm64e Lenovo-branded ErhaiCameraExtension.systemextension in graphics.trustcache (Front Camera + Rear Camera under AMFI; kernel SIP 0x86f / csrutil disabled). Verified live back-to-back Rear->Front switch with clean=1 guard=0 smmu=00000000 end=0x80 leak=1, AW99706 err=0, Wi-Fi 0 faults."
 references = [
   "ref:elden-linux/kernel/camera (GC08A8, S5KJNS, GT9764 VCM, WL2868C)",
   "ref:unixnu-elden/drivers/EldenCamera",

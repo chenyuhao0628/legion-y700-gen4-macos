@@ -1602,6 +1602,18 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertNotIn(bad, s5k_h)
             self.assertNotIn(bad, s5k_regs)
 
+    def test_board_asmb_sip_parity_with_csrutil_disabled(self) -> None:
+        """Pitfall #41 guard: boards/elden/board.toml & 01-board-and-pins.patch must set lp-sip1/2/3 + lp-smb1 for csrutil parity."""
+        bt = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+        asmb = bt["adt"]["chosen"]["asmb"]
+        self.assertEqual(asmb["u64"]["lp-sip0"], 0x6F)
+        for key in ("lp-sip1", "lp-sip2", "lp-sip3", "lp-smb1"):
+            self.assertEqual(asmb["u32"].get(key), 1, f"boards/elden/board.toml [adt.chosen.asmb.u32] missing {key} = 1")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        b_sec = vr._extract_patch_section(patch_text, "boards/elden/board.toml") or ""
+        for tok in ("lp-sip0 = 0x6f", "lp-sip1 = 1", "lp-sip2 = 1", "lp-sip3 = 1", "lp-smb1 = 1"):
+            self.assertIn(tok, b_sec, f"01-board-and-pins.patch missing asmb SIP parity token: {tok}")
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"
