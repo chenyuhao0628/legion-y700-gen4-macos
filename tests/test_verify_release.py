@@ -873,8 +873,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
         desk_sec = self._file_section("tools/build-support/desktop.py")
         self.assertIn("os.environ.get('ERHAI_BOARD', 'erhai')", desk_sec)
-        self.assertIn("org.erhai.camera.extension.plist", desk_sec)
         self.assertIn("org.erhai.osk.plist", desk_sec)
+        self.assertIn("org.erhai.status.plist", desk_sec)
 
         pwr_compile = self._file_section("drivers/soc/power/compile.py")
         self.assertIn("ELDEN_POWER_READONLY=1", pwr_compile)
@@ -1560,6 +1560,30 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertNotIn(bad, cam_cpp, f"EldenCamera.cpp must not reference {bad}")
             self.assertNotIn(bad, cam_c2, f"EldenCamssC2.h must not reference {bad}")
             self.assertNotIn(bad, cam_regs, f"Gc08a8Regs.h must not reference {bad}")
+
+    def test_elden_camera_c3_cmio_invariants(self) -> None:
+        """Verify GC08A8 Phase C3 ABI v2 live streaming + Lenovo-branded CMIO extension invariants."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        cam_cpp = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamera.cpp") or ""
+        cam_c2 = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamssC2.h") or ""
+        ext_m = vr._extract_patch_section(patch_text, "userland/camera-extension/ErhaiCameraExtension.m") or ""
+        ext_build = vr._extract_patch_section(patch_text, "userland/camera-extension/build.py") or ""
+        for tok in (
+            "Sm8750CameraUserClient",
+            "kSm8750CameraRGGB",
+            "org.erhai.camera.client",
+            "EldenCamLiveReady",
+            "EldenCamLive:",
+            "kSm8750CameraFront",
+            "gSequenceLock",
+        ):
+            self.assertIn(tok, cam_cpp, f"EldenCamera.cpp missing C3 live ABI v2 invariant: {tok}")
+        for tok in ("runLiveC2", "aeComputeNext", "aeBandLines", "ops.msleep(1u)", "kMaxArenaBytes  = 24u << 20"):
+            self.assertIn(tok, cam_c2, f"EldenCamssC2.h missing C3 live/AE invariant: {tok}")
+        for tok in ("ERHAI_BOARD_ELDEN", "Lenovo Legion Y700 Gen 4", "Legion Y700 Camera"):
+            self.assertIn(tok, ext_m, f"ErhaiCameraExtension.m missing Lenovo branding: {tok}")
+        self.assertIn("ERHAI_BOARD_ELDEN=1", ext_build)
+        self.assertIn("Lenovo Legion Y700 Gen 4", ext_build)
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

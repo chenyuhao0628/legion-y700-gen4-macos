@@ -72,7 +72,7 @@ index cce3f9f..4729411 100644
  
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
 diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
-index ab4e253..ee1b018 100644
+index ab4e253..7549b18 100644
 --- a/tools/build-support/desktop.py
 +++ b/tools/build-support/desktop.py
 @@ -23,7 +23,7 @@ BUNDLE = 'NativeAdrenoMetal.bundle'
@@ -97,12 +97,11 @@ index ab4e253..ee1b018 100644
      vendor, product = hidpi['vendor_id'], hidpi['product_id']
      modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
               for pct in hidpi['scales_percent']]
-@@ -180,8 +181,16 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -180,8 +181,15 @@ def desktop_recipe(output, recipe, work, development=False):
      for file, mode in rot_entries:
          add(file, str(file.relative_to(rot)), mode=mode)
      utilities = output / 'utilities/install'
 +    elden_skip = {
-+        'Library/LaunchDaemons/org.erhai.camera.extension.plist',
 +        'Library/LaunchAgents/org.erhai.osk.plist',
 +        'Library/LaunchAgents/org.erhai.status.plist',
 +    } if os.environ.get('ERHAI_BOARD') == 'elden' else set()
@@ -115,7 +114,7 @@ index ab4e253..ee1b018 100644
      for src, target in firmware_entries():
          add(src, target)
      add(*touch_firmware())
-@@ -199,9 +208,10 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -199,9 +207,10 @@ def desktop_recipe(output, recipe, work, development=False):
      add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
      add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
      add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
