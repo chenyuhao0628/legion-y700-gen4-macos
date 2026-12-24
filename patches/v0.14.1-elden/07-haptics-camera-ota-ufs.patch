@@ -2137,10 +2137,10 @@ index 0000000..6b94e7d
 +}
 diff --git a/drivers/soc/camera/EldenCamera.cpp b/drivers/soc/camera/EldenCamera.cpp
 new file mode 100644
-index 0000000..a4a45a6
+index 0000000..99f91ea
 --- /dev/null
 +++ b/drivers/soc/camera/EldenCamera.cpp
-@@ -0,0 +1,1379 @@
+@@ -0,0 +1,1456 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room SM8750 front camera driver (Phase C1 probe + Phase C2 RAW10 DMA + Phase C3 ABI v2 live 30 fps)
 +// for Lenovo Legion Y700 Gen 4 (TB322FC / elden, GalaxyCore GC08A8).
@@ -2165,6 +2165,8 @@ index 0000000..a4a45a6
 +#include "Sm8750CameraABI.h"
 +#include "Gc08a8.h"
 +#include "Gc08a8Regs.h"
++#include "S5kjns.h"
++#include "S5kjnsRegs.h"
 +#include "EldenCamssC2.h"
 +#include <CmdDb.h>
 +#include <Sm8750SmmuLock.h>
@@ -2226,6 +2228,7 @@ index 0000000..a4a45a6
 +IOLock *gSequenceLock = nullptr;
 +IOLock *gServeLock = nullptr;
 +bool gServing = false;
++bool gRearReady = false;
 +bool gLiveActive = false;
 +bool gLiveStop = false;
 +bool gSuspended = false;
@@ -2331,6 +2334,7 @@ index 0000000..a4a45a6
 +    Sm8750MmArc arc[2]{};  // 0=mxc.lvl, 1=mmcx.lvl
 +    uint32_t mm1Addr = 0;
 +    uint32_t ldoi3Addr = 0;
++    uint32_t ldof1Addr = 0;
 +    uint32_t ldog3Addr = 0;
 +    bool lookedUp = false;
 +    bool active = false;
@@ -2379,6 +2383,7 @@ index 0000000..a4a45a6
 +        if (!rc) rc = sm8750_mm_cmd_db_arc(copy, kCmdDbBytes, "mmcx.lvl", &arc[1]);
 +        if (!rc) rc = sm8750_mm_cmd_db(copy, kCmdDbBytes, "MM1", SM8750_MM_SLAVE_BCM, &mm1Addr, nullptr, nullptr);
 +        (void)sm8750_rpmh::cmdDbFind(copy, kCmdDbBytes, "ldoi3", &ldoi3Addr);
++        (void)sm8750_rpmh::cmdDbFind(copy, kCmdDbBytes, "ldof1", &ldof1Addr);
 +        (void)sm8750_rpmh::cmdDbFind(copy, kCmdDbBytes, "ldog3", &ldog3Addr);
 +        IOFreeData(copy, kCmdDbBytes);
 +        if (rc || arc[0].addr == arc[1].addr || !mm1Addr) {
@@ -2421,10 +2426,11 @@ index 0000000..a4a45a6
 +        return lastRc == 0;
 +    }
 +
-+    // Shared CSIPHY4 rails: vote ON only, NEVER disable (shared with other SM8750 PHYs).
-+    bool voteCsiphyRailsOn() {
++    // Shared CSIPHY rails: vote ON only, NEVER disable (ldoi3 shared w/ DSI, ldof1 shared w/ PCIe0 Wi-Fi).
++    bool voteCsiphyRailsOn(bool isRear) {
 +        if (!ensureLookup()) return false;
-+        if (!ldoi3Addr || !ldog3Addr) { lastRc = -19; return false; }
++        const uint32_t rail0p9 = isRear ? ldof1Addr : ldoi3Addr;
++        if (!rail0p9 || !ldog3Addr) { lastRc = -19; return false; }
 +        auto enableOne = [&](uint32_t base, uint32_t mv) -> bool {
 +            const sm8750_rpmh_cmd cmds[3] = {
 +                {base + kVrmModeOff, kVrmModeHpm, 1u},
@@ -2435,7 +2441,7 @@ index 0000000..a4a45a6
 +            lastRc = kr;
 +            return kr == 0;
 +        };
-+        return enableOne(ldoi3Addr, 880u) && enableOne(ldog3Addr, 1200u);
++        return enableOne(rail0p9, 880u) && enableOne(ldog3Addr, 1200u);
 +    }
 +};
 +
@@ -2501,6 +2507,10 @@ index 0000000..a4a45a6
 +    TlmmPin pinSda;
 +    TlmmPin pinScl;
 +    BitI2c i2c;
++    bool isRear = false;
++    uint32_t mclkRcgCmd = kMclk4RcgCmd;
++    uint32_t mclkRcgCfg = kMclk4RcgCfg;
++    uint32_t mclkBranch = kMclk4Branch;
 +    bool acquired = false;
 +    bool c2Mapped = false;
 +    bool smmuHeld = false;
@@ -2521,17 +2531,22 @@ index 0000000..a4a45a6
 +    unsigned mclkFailSub = 0;
 +    uint32_t diagXo = 0, diagAhb = 0, diagCmd = 0, diagCfg = 0, diagBr = 0;
 +
-+    bool acquire(IOService *bl) {
++    bool acquire(IOService *bl, bool rear = false) {
 +        backlight = bl;
++        isRear = rear;
++        const unsigned mclkIdx = rear ? 3u : eldengc08a8::kMclkIndex;
++        mclkRcgCmd = 0x4000u + 0x1cu * mclkIdx;
++        mclkRcgCfg = mclkRcgCmd + 4u;
++        mclkBranch = 0x4018u + 0x1cu * mclkIdx;
 +        if (!backlight) return false;
 +        if (!gccXo.acquire(kGccCamPage, 4096u) ||
 +            !gccMclkAhb.acquire(kGccMclkAhbPage, 4096u) ||
 +            !camCc.acquire(kCamCcBase, kCamCcSize) ||
 +            !mclkCc.acquire(kMclkCcBase, kMclkCcSize) ||
-+            !pinReset.acquire(eldengc08a8::kResetGpio) ||
-+            !pinMclk.acquire(eldengc08a8::kMclkGpio) ||
-+            !pinSda.acquire(eldengc08a8::kSdaGpio) ||
-+            !pinScl.acquire(eldengc08a8::kSclGpio)) {
++            !pinReset.acquire(rear ? eldens5kjns::kResetGpio : eldengc08a8::kResetGpio) ||
++            !pinMclk.acquire(rear ? eldens5kjns::kMclkGpio : eldengc08a8::kMclkGpio) ||
++            !pinSda.acquire(rear ? eldens5kjns::kSdaGpio : eldengc08a8::kSdaGpio) ||
++            !pinScl.acquire(rear ? eldens5kjns::kSclGpio : eldengc08a8::kSclGpio)) {
 +            close();
 +            return false;
 +        }
@@ -2547,7 +2562,7 @@ index 0000000..a4a45a6
 +
 +    bool acquireC2() {
 +        if (c2Mapped) return true;
-+        if (!csiphy4.acquire(eldencamc2::kCsiphy4Base, eldencamc2::kCsiphyBytes) ||
++        if (!csiphy4.acquire(isRear ? eldencamc2::kCsiphy3Base : eldencamc2::kCsiphy4Base, eldencamc2::kCsiphyBytes) ||
 +            !csidLite0.acquire(eldencamc2::kCsidLite0Base, eldencamc2::kCsidLiteBytes) ||
 +            !tfeLite0.acquire(eldencamc2::kTfeLite0Base, eldencamc2::kTfeLiteBytes) ||
 +            !appsSmmu.acquire(eldencamc2::kSmmuBase, eldencamc2::kSmmuBytes)) {
@@ -2605,14 +2620,16 @@ index 0000000..a4a45a6
 +        OSSymbol *sym = const_cast<OSSymbol *>(OSSymbol::withCString("EldenCameraPower"));
 +        if (!sym) return false;
 +        uint32_t en32 = 0xffu;
++        const uint32_t mode = on ? (isRear ? 2u : 1u) : 0u;
 +        const IOReturn kr = backlight->callPlatformFunction(
-+            sym, true, reinterpret_cast<void *>(uintptr_t(on ? 1u : 0u)), &en32, nullptr, nullptr);
++            sym, true, reinterpret_cast<void *>(uintptr_t(mode)), &en32, nullptr, nullptr);
 +        sym->release();
 +        if (outEn) *outEn = uint8_t(en32 & 0xffu);
 +        return kr == kIOReturnSuccess;
 +    }
++    bool readRailsEnable(uint8_t &outEn) { return setRails(false, &outEn); }
 +
-+    bool voteCsiphyRailsOn() { return mmVoter.voteCsiphyRailsOn(); }
++    bool voteCsiphyRailsOn() { return mmVoter.voteCsiphyRailsOn(isRear); }
 +    bool voteMm1(bool on)    { return mmVoter.voteMm1(on); }
 +
 +    bool setHfAxi(bool on) {
@@ -2667,15 +2684,15 @@ index 0000000..a4a45a6
 +        constexpr uint32_t kRcgRootOff = 1u << 31;
 +        constexpr uint32_t kRcgUpdate = 1u << 0;
 +        constexpr uint32_t kRcgCfgMask = 0x1fu | (7u << 8) | (3u << 12) | (1u << 20);
-+        mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) | kRcgRootEn);
-+        bool ok = pollCleared(mclkCc, kMclk4RcgCmd, kRcgRootOff, 500u);
++        mclkCc.wr(mclkRcgCmd, mclkCc.rd(mclkRcgCmd) | kRcgRootEn);
++        bool ok = pollCleared(mclkCc, mclkRcgCmd, kRcgRootOff, 500u);
 +        if (ok) {
-+            const uint32_t oldCfg = mclkCc.rd(kMclk4RcgCfg);
-+            mclkCc.wr(kMclk4RcgCfg, (oldCfg & ~kRcgCfgMask) | (cfg & kRcgCfgMask));
-+            mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) | kRcgUpdate);
-+            ok = pollCleared(mclkCc, kMclk4RcgCmd, kRcgUpdate, 500u);
++            const uint32_t oldCfg = mclkCc.rd(mclkRcgCfg);
++            mclkCc.wr(mclkRcgCfg, (oldCfg & ~kRcgCfgMask) | (cfg & kRcgCfgMask));
++            mclkCc.wr(mclkRcgCmd, mclkCc.rd(mclkRcgCmd) | kRcgUpdate);
++            ok = pollCleared(mclkCc, mclkRcgCmd, kRcgUpdate, 500u);
 +        }
-+        mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) & ~kRcgRootEn);
++        mclkCc.wr(mclkRcgCmd, mclkCc.rd(mclkRcgCmd) & ~kRcgRootEn);
 +        return ok;
 +    }
 +
@@ -2684,9 +2701,9 @@ index 0000000..a4a45a6
 +        diagXo = gccXo.rd(kGccCamXoOff);
 +        diagAhb = gccMclkAhb.rd(kGccMclkAhbOff);
 +        if (sub >= 3u) {
-+            diagCmd = mclkCc.rd(kMclk4RcgCmd);
-+            diagCfg = mclkCc.rd(kMclk4RcgCfg);
-+            diagBr = mclkCc.rd(kMclk4Branch);
++            diagCmd = mclkCc.rd(mclkRcgCmd);
++            diagCfg = mclkCc.rd(mclkRcgCfg);
++            diagBr = mclkCc.rd(mclkBranch);
 +        }
 +    }
 +
@@ -2765,14 +2782,14 @@ index 0000000..a4a45a6
 +                mclkCc.wr(kMclkSleep, slp | kCbcrEnable);
 +                (void)pollCleared(mclkCc, kMclkSleep, kCbcrClkOff, 500u);
 +            }
-+            origMclkCfg = mclkCc.rd(kMclk4RcgCfg);
-+            origMclkBranch = mclkCc.rd(kMclk4Branch);
++            origMclkCfg = mclkCc.rd(mclkRcgCfg);
++            origMclkBranch = mclkCc.rd(mclkBranch);
 +            if (!rcgSwitch(1u)) { snapshotMclk(4u); (void)setMclk(false); return false; }
-+            mclkCc.wr(kMclk4Branch, origMclkBranch | kCbcrEnable);
-+            if (!pollCleared(mclkCc, kMclk4Branch, kCbcrClkOff, 500u)) {
-+                mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) | (1u << 1));
++            mclkCc.wr(mclkBranch, origMclkBranch | kCbcrEnable);
++            if (!pollCleared(mclkCc, mclkBranch, kCbcrClkOff, 500u)) {
++                mclkCc.wr(mclkRcgCmd, mclkCc.rd(mclkRcgCmd) | (1u << 1));
 +                mclkRootForced = true;
-+                if (!pollCleared(mclkCc, kMclk4Branch, kCbcrClkOff, 500u)) {
++                if (!pollCleared(mclkCc, mclkBranch, kCbcrClkOff, 500u)) {
 +                    snapshotMclk(5u); (void)setMclk(false); return false;
 +                }
 +            }
@@ -2783,10 +2800,10 @@ index 0000000..a4a45a6
 +        }
 +        pinMclk.restore();
 +        if (mclkActive || mclkRootForced) {
-+            mclkCc.wr(kMclk4Branch, origMclkBranch & ~kCbcrEnable);
++            mclkCc.wr(mclkBranch, origMclkBranch & ~kCbcrEnable);
 +            spinDelayUs(nullptr, 50u);
 +            if (mclkRootForced) {
-+                mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) & ~(1u << 1));
++                mclkCc.wr(mclkRcgCmd, mclkCc.rd(mclkRcgCmd) & ~(1u << 1));
 +                mclkRootForced = false;
 +            }
 +            (void)rcgSwitch(origMclkCfg);
@@ -2826,6 +2843,32 @@ index 0000000..a4a45a6
 +            if (lastI2c != I2c::ok) {
 +                spinDelayUs(nullptr, 50u);
 +                lastI2c = i2c.write(addr, tx, 3u);
++            }
++            if (lastI2c != I2c::ok) {
++                ok = false;
++                break;
++            }
++        }
++        pinSda.restore();
++        pinScl.restore();
++        return ok;
++    }
++
++    bool writeReg16Batch(uint8_t addr, const eldens5kjns::Reg16 *regs, size_t count) {
++        if (!regs || !count) return true;
++        pinSda.setOpenDrainMux();
++        pinScl.setOpenDrainMux();
++        spinDelayUs(nullptr, 15u);
++        bool ok = true;
++        for (size_t i = 0; i < count; ++i) {
++            const uint8_t tx[4] = {
++                uint8_t(regs[i].reg >> 8), uint8_t(regs[i].reg & 0xffu),
++                uint8_t(regs[i].val >> 8), uint8_t(regs[i].val & 0xffu),
++            };
++            lastI2c = i2c.write(addr, tx, 4u);
++            if (lastI2c != I2c::ok) {
++                spinDelayUs(nullptr, 50u);
++                lastI2c = i2c.write(addr, tx, 4u);
 +            }
 +            if (lastI2c != I2c::ok) {
 +                ok = false;
@@ -2974,18 +3017,19 @@ index 0000000..a4a45a6
 +        if (gLiveStop || gSuspended) {
 +            gSlotState[slot] = kSlotFree;
 +        } else {
++            const bool rear = (gLiveSensor == kSm8750CameraRear);
 +            gSlots[slot] = {
 +                kSm8750CameraLiveVersion,
 +                gLiveSensor,
 +                slot,
-+                eldengc08a8::kWidth,
-+                eldengc08a8::kHeight,
-+                eldengc08a8::kRaw10Stride,
-+                kSm8750CameraRGGB,
-+                eldencamc2::kGc08a8Black,
++                rear ? eldens5kjns::kWidth : eldengc08a8::kWidth,
++                rear ? eldens5kjns::kHeight : eldengc08a8::kHeight,
++                rear ? eldens5kjns::kRaw10Stride : eldengc08a8::kRaw10Stride,
++                rear ? uint32_t(kSm8750CameraGRBG) : uint32_t(kSm8750CameraRGGB),
++                rear ? eldens5kjns::kBlack : eldencamc2::kGc08a8Black,
 +                exposure,
 +                gain,
-+                eldencamc2::kGc08a8GainMin,
++                rear ? eldens5kjns::kGainMin : eldencamc2::kGc08a8GainMin,
 +                bytes,
 +                sequence,
 +                sofTicks,
@@ -3042,9 +3086,11 @@ index 0000000..a4a45a6
 +        if (hw) {
 +            memset(hw, 0, sizeof(EldenCamHwOps));
 +            hw->lastI2c = I2c::ok;
-+            if (hw->acquire(backlightRef) && hw->acquireC2()) {
++            const bool rear = (sensor == kSm8750CameraRear);
++            if (hw->acquire(backlightRef, rear) && hw->acquireC2()) {
 +                IOLog("EldenCamLive: session start sensor=%u antiBandingHz=%u\n", sensor, antiBandingHz);
-+                res = eldencamc2::runLiveC2(*hw, antiBandingHz);
++                const auto spec = rear ? eldencamc2::rearSpec() : eldencamc2::frontSpec();
++                res = eldencamc2::runLiveSensor(*hw, spec, antiBandingHz);
 +                ran = true;
 +            } else {
 +                res.failedStepCode = 99u;
@@ -3189,6 +3235,33 @@ index 0000000..a4a45a6
 +                    }
 +                }
 +                hw->close();
++            }
++            // Rear S5KJNS Phase R1 probe (3 cycles -> 0x38ee + zero-leak); non-fatal to front camera
++            if (c2Passed) {
++                memset(hw, 0, sizeof(EldenCamHwOps));
++                hw->lastI2c = I2c::ok;
++                if (hw->acquire(bl, true)) {
++                    const auto r1 = eldens5kjns::probeRear(*hw, 3u);
++                    setProperty("EldenCamRearSensor", "S5KJNS");
++                    setProperty("EldenCamRearAddr", uint64_t(eldens5kjns::kI2cAddr), 32);
++                    setProperty("EldenCamRearProbeOk", r1.ok ? kOSBooleanTrue : kOSBooleanFalse);
++                    setProperty("EldenCamRearChipId", uint64_t(r1.chipId), 32);
++                    setProperty("EldenCamRearCyclesPass", uint64_t(r1.cyclesPassed), 32);
++                    setProperty("EldenCamRearWl2868cEndEnable", uint64_t(r1.wl2868cEndEnable), 32);
++                    setProperty("EldenCamRearZeroLeak", r1.zeroLeak ? kOSBooleanTrue : kOSBooleanFalse);
++                    setProperty("EldenCamRearError", r1.error);
++                    IOLog("EldenCameraS5KJNS: R1 probe ok=%u id=0x%04x cycles=%u/%u end=0x%02x leak=%u err=%s\n",
++                          r1.ok ? 1u : 0u, r1.chipId, r1.cyclesPassed, r1.cyclesAttempted,
++                          r1.wl2868cEndEnable, r1.zeroLeak ? 1u : 0u, r1.error);
++                    if (r1.ok && r1.zeroLeak) {
++                        IOLockLock(gServeLock);
++                        gRearReady = true;
++                        IOLockUnlock(gServeLock);
++                    }
++                    hw->close();
++                } else {
++                    setProperty("EldenCamRearError", "mmio_acquire");
++                }
 +            }
 +            IOFreeData(hw, sizeof(EldenCamHwOps));
 +        }
@@ -3390,9 +3463,13 @@ index 0000000..a4a45a6
 +
 +IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args) {
 +    if (args.version != kSm8750CameraLiveVersion) return kIOReturnBadArgument;
-+    if (args.sensor != kSm8750CameraFront) return kIOReturnUnsupported;
++    if (args.sensor != kSm8750CameraFront && args.sensor != kSm8750CameraRear) return kIOReturnUnsupported;
 +
 +    IOLockLock(gServeLock);
++    if (args.sensor == kSm8750CameraRear && !gRearReady) {
++        IOLockUnlock(gServeLock);
++        return kIOReturnNotReady;
++    }
 +    if (closed_ || token_ || gLiveActive || !gServing || gSuspended || gHardwareUnsafe) {
 +        IOLockUnlock(gServeLock);
 +        return kIOReturnBusy;
@@ -3522,10 +3599,10 @@ index 0000000..a4a45a6
 +}
 diff --git a/drivers/soc/camera/EldenCamssC2.h b/drivers/soc/camera/EldenCamssC2.h
 new file mode 100644
-index 0000000..1316dfb
+index 0000000..32de83d
 --- /dev/null
 +++ b/drivers/soc/camera/EldenCamssC2.h
-@@ -0,0 +1,1580 @@
+@@ -0,0 +1,1724 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Clean-room SM8750 CAMSS Phase C2/C3 RAW10 DMA capture & live 30 fps ping-pong engine for
 +// Lenovo Legion Y700 Gen 4 (TB322FC / elden) front camera (GC08A8 on CSIPHY4).
@@ -3536,11 +3613,14 @@ index 0000000..1316dfb
 +#include <string.h>
 +#include "Gc08a8.h"
 +#include "Gc08a8Regs.h"
++#include "S5kjns.h"
++#include "S5kjnsRegs.h"
 +
 +namespace eldencamc2 {
 +
 +// --- Hardware blocks (SM8750 / sm8750-lenovo-elden.dts) ---
 +constexpr uint64_t kCamCcBase     = 0x0ade0000ULL;
++constexpr uint64_t kCsiphy3Base   = 0x0adaf000ULL;  // 0x0ada9000 + 3 * 0x2000
 +constexpr uint64_t kCsiphy4Base   = 0x0adb1000ULL;  // 0x0ada9000 + 4 * 0x2000
 +constexpr uint32_t kCsiphyBytes   = 0x2000u;
 +constexpr uint64_t kCsidLite0Base = 0x0ad6d000ULL;
@@ -3763,9 +3843,9 @@ index 0000000..1316dfb
 +constexpr uint32_t kIovaWindowBase = 0x20000000u;
 +constexpr uint32_t kIovaBlockBytes = 2u << 20;
 +constexpr uint32_t kIovaPageBytes  = 4096u;
-+constexpr uint32_t kMaxArenaBytes  = 24u << 20;
++constexpr uint32_t kMaxArenaBytes  = 36u << 20;
 +constexpr uint32_t kGuardBytes     = 65536u;
-+constexpr unsigned kMaxTablePages  = 2u + (kMaxArenaBytes / kIovaBlockBytes);  // 14 pages max
++constexpr unsigned kMaxTablePages  = 2u + (kMaxArenaBytes / kIovaBlockBytes);  // 20 pages max
 +constexpr uint32_t kWindowEnd      = 512u * kIovaBlockBytes;
 +
 +constexpr uint32_t frameArenaBytes(uint32_t frameBytes) {
@@ -4133,20 +4213,65 @@ index 0000000..1316dfb
 +constexpr uint32_t kGc08a8Black = 64u;
 +constexpr uint32_t kGc08a8SatLevel = 1000u;
 +
-+inline uint32_t aeBandLines(uint32_t mainsHz) {
-+    if (mainsHz != 50u && mainsHz != 60u) return 0u;
-+    // 30.0 fps => 33,333 us per frame, VTS = 2548 lines; half-cycle = 1e6 / (2 * mainsHz) us.
-+    return uint32_t((uint64_t(kGc08a8Vts) * 500000ULL + 16666ULL) / (uint64_t(mainsHz) * 33333ULL));
++struct SensorSpec {
++    bool isRear;
++    uint8_t i2cAddr;
++    uint8_t phyIndex;
++    uint8_t lanes;
++    uint16_t chipIdReg;
++    uint16_t expectedId;
++    uint64_t linkHz;
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t frameBytes;
++    uint32_t vts;
++    uint32_t expMin;
++    uint32_t expMax;
++    uint32_t defaultExp;
++    uint32_t gainMin;
++    uint32_t gainMax;
++    uint32_t defaultGain;
++    uint32_t black;
++};
++
++constexpr SensorSpec frontSpec() {
++    return {
++        false, eldengc08a8::kI2cAddr, eldengc08a8::kPhyIndex, eldengc08a8::kLanes,
++        eldengc08a8::kRegChipIdHi, eldengc08a8::kExpectedChipId, eldengc08a8::kLinkHz,
++        eldengc08a8::kWidth, eldengc08a8::kHeight, eldengc08a8::kRaw10Stride, eldengc08a8::kRaw10FrameBytes,
++        kGc08a8Vts, kGc08a8ExpMin, kGc08a8ExpMax, eldengc08a8::kDefaultExposure,
++        kGc08a8GainMin, kGc08a8GainMax, eldengc08a8::kDefaultGain, kGc08a8Black,
++    };
 +}
 +
-+inline void aeSplitEv(uint64_t ev, uint32_t band, uint32_t &outExp, uint32_t &outGain) {
-+    const uint64_t evMin = uint64_t(kGc08a8ExpMin) * kGc08a8GainMin;
-+    const uint64_t evMax = uint64_t(kGc08a8ExpMax) * kGc08a8GainMax;
++constexpr SensorSpec rearSpec() {
++    return {
++        true, eldens5kjns::kI2cAddr, eldens5kjns::kPhyIndex, eldens5kjns::kLanes,
++        eldens5kjns::kRegChipId, eldens5kjns::kExpectedChipId, eldens5kjns::kLinkHz,
++        eldens5kjns::kWidth, eldens5kjns::kHeight, eldens5kjns::kRaw10Stride, eldens5kjns::kRaw10FrameBytes,
++        eldens5kjns::kVts, eldens5kjns::kExpMin, eldens5kjns::kExpMax, eldens5kjns::kDefaultExp,
++        eldens5kjns::kGainMin, eldens5kjns::kGainMax, eldens5kjns::kDefaultGain, eldens5kjns::kBlack,
++    };
++}
++
++inline uint32_t aeBandLinesFor(uint32_t vts, uint32_t mainsHz) {
++    if (mainsHz != 50u && mainsHz != 60u) return 0u;
++    return uint32_t((uint64_t(vts) * 500000ULL + 16666ULL) / (uint64_t(mainsHz) * 33333ULL));
++}
++
++inline uint32_t aeBandLines(uint32_t mainsHz) {
++    return aeBandLinesFor(kGc08a8Vts, mainsHz);
++}
++
++inline void aeSplitEvSpec(const SensorSpec &spec, uint64_t ev, uint32_t band, uint32_t &outExp, uint32_t &outGain) {
++    const uint64_t evMin = uint64_t(spec.expMin) * spec.gainMin;
++    const uint64_t evMax = uint64_t(spec.expMax) * spec.gainMax;
 +    if (ev < evMin) ev = evMin;
 +    if (ev > evMax) ev = evMax;
-+    const uint32_t eCap = (band && kGc08a8ExpMax >= band) ? (kGc08a8ExpMax / band) * band : kGc08a8ExpMax;
-+    uint32_t e = uint32_t((ev + kGc08a8GainMin / 2u) / kGc08a8GainMin);
-+    if (e < kGc08a8ExpMin) e = kGc08a8ExpMin;
++    const uint32_t eCap = (band && spec.expMax >= band) ? (spec.expMax / band) * band : spec.expMax;
++    uint32_t e = uint32_t((ev + spec.gainMin / 2u) / spec.gainMin);
++    if (e < spec.expMin) e = spec.expMin;
 +    if (e > eCap) e = eCap;
 +    if (band && e >= band) {
 +        uint32_t snapped = (e / band) * band;
@@ -4155,21 +4280,24 @@ index 0000000..1316dfb
 +        e = snapped;
 +    }
 +    uint32_t g = uint32_t((ev + e / 2u) / e);
-+    if (g < kGc08a8GainMin) g = kGc08a8GainMin;
-+    if (g > kGc08a8GainMax) g = kGc08a8GainMax;
++    if (g < spec.gainMin) g = spec.gainMin;
++    if (g > spec.gainMax) g = spec.gainMax;
 +    outExp = e;
 +    outGain = g;
 +}
 +
-+inline void aeComputeNext(const uint8_t *raw, uint32_t curExp, uint32_t curGain, uint32_t mainsHz,
-+                          uint32_t &nextExp, uint32_t &nextGain) {
++inline void aeSplitEv(uint64_t ev, uint32_t band, uint32_t &outExp, uint32_t &outGain) {
++    aeSplitEvSpec(frontSpec(), ev, band, outExp, outGain);
++}
++
++inline void aeComputeNextSpec(const SensorSpec &spec, const uint8_t *raw, uint32_t curExp, uint32_t curGain,
++                              uint32_t mainsHz, uint32_t &nextExp, uint32_t &nextGain) {
 +    uint64_t sum = 0;
 +    uint32_t samples = 0, sat = 0;
-+    const uint32_t stride = eldengc08a8::kRaw10Stride;
 +    for (unsigned k = 0; k < 32u; ++k) {
-+        const uint32_t y = ((k * (eldengc08a8::kHeight / 2u)) / 32u) * 2u;
-+        const uint8_t *row = raw + uint64_t(y) * stride;
-+        for (uint32_t x = 0; x + 3u < eldengc08a8::kWidth; x += 16u) {
++        const uint32_t y = ((k * (spec.height / 2u)) / 32u) * 2u;
++        const uint8_t *row = raw + uint64_t(y) * spec.stride;
++        for (uint32_t x = 0; x + 3u < spec.width; x += 16u) {
 +            const uint8_t *g = row + (x / 4u) * 5u;
 +            const uint32_t p0 = (uint32_t(g[0]) << 2) | (g[4] & 3u);
 +            const uint32_t p1 = (uint32_t(g[1]) << 2) | ((g[4] >> 2) & 3u);
@@ -4178,8 +4306,8 @@ index 0000000..1316dfb
 +            samples += 2u;
 +        }
 +    }
-+    const uint32_t mean = samples ? uint32_t(sum / samples) : kGc08a8Black;
-+    const uint32_t above = mean > kGc08a8Black ? mean - kGc08a8Black : 0u;
++    const uint32_t mean = samples ? uint32_t(sum / samples) : spec.black;
++    const uint32_t above = mean > spec.black ? mean - spec.black : 0u;
 +    const uint32_t satPermille = samples ? uint32_t((uint64_t(sat) * 1000ULL) / samples) : 0u;
 +
 +    const uint64_t curEv = uint64_t(curExp) * curGain;
@@ -4190,12 +4318,16 @@ index 0000000..1316dfb
 +    } else if (above < 145u || above > 240u) {
 +        const uint32_t denom = above < 12u ? 12u : above;
 +        uint64_t ratio = (uint64_t(kTargetAbove) * 256ULL) / denom;
-+        // Damp step to [0.65x, 1.50x] so live preview converges smoothly without hunting.
 +        if (ratio < 166ULL) ratio = 166ULL;
 +        if (ratio > 384ULL) ratio = 384ULL;
 +        targetEv = (curEv * ratio) >> 8;
 +    }
-+    aeSplitEv(targetEv, aeBandLines(mainsHz), nextExp, nextGain);
++    aeSplitEvSpec(spec, targetEv, aeBandLinesFor(spec.vts, mainsHz), nextExp, nextGain);
++}
++
++inline void aeComputeNext(const uint8_t *raw, uint32_t curExp, uint32_t curGain, uint32_t mainsHz,
++                          uint32_t &nextExp, uint32_t &nextGain) {
++    aeComputeNextSpec(frontSpec(), raw, curExp, curGain, mainsHz, nextExp, nextGain);
 +}
 +
 +inline bool checkGuardRange(const uint8_t *buf, uint32_t from, uint32_t to, uint32_t &firstBad, uint8_t &badVal) {
@@ -4318,7 +4450,7 @@ index 0000000..1316dfb
 +// - liveMode == true : continuous Phase C3 ping-pong dual-target 30 fps stream with AE + liveFrame callback
 +//                      until ops.liveCancelled() returns true (or fault/timeout).
 +template <class Ops>
-+inline CaptureResult runEngine(Ops &ops, bool liveMode, uint8_t *thumbRgb,
++inline CaptureResult runEngine(Ops &ops, const SensorSpec &spec, bool liveMode, uint8_t *thumbRgb,
 +                               unsigned targetFrames, uint32_t antiBandingHz) {
 +    CaptureResult r{};
 +    if (!liveMode && targetFrames < 1u) targetFrames = 1u;
@@ -4348,10 +4480,33 @@ index 0000000..1316dfb
 +    smmu::RoutePlan plan{};
 +    smmu::Window win{};
 +
-+    const uint32_t frameBytes = eldengc08a8::kRaw10FrameBytes;
++    const uint32_t frameBytes = spec.frameBytes;
 +    const uint32_t slotArena = frameArenaBytes(frameBytes);
 +    const unsigned numTargets = liveMode ? 2u : 1u;
 +    const uint32_t totalArena = slotArena * numTargets;
++
++    const C2Rcg rcgs[6] = {
++        kC2Rcgs[0],
++        kC2Rcgs[1],
++        {spec.isRear ? "csi3-timer" : "csi4-timer", phyTimerRcg(spec.phyIndex), kRcgCfg400, 400000000ULL},
++        kC2Rcgs[3],
++        kC2Rcgs[4],
++        kC2Rcgs[5],
++    };
++    const C2Branch branches[12] = {
++        kC2Branches[0],
++        kC2Branches[1],
++        {spec.isRear ? "csiphy3" : "csiphy4", phyBranch(spec.phyIndex), true},
++        {spec.isRear ? "csi3-timer" : "csi4-timer", phyTimerBranch(spec.phyIndex), true},
++        kC2Branches[4],
++        kC2Branches[5],
++        kC2Branches[6],
++        kC2Branches[7],
++        kC2Branches[8],
++        kC2Branches[9],
++        kC2Branches[10],
++        kC2Branches[11],
++    };
 +
 +    struct Target {
 +        uint8_t *cpu = nullptr;
@@ -4363,8 +4518,37 @@ index 0000000..1316dfb
 +    unsigned doneIdx = 0u;
 +    bool targetPending = false;
 +
-+    uint32_t curExp = eldengc08a8::kDefaultExposure;
-+    uint32_t curGain = eldengc08a8::kDefaultGain;
++    uint32_t curExp = spec.defaultExp;
++    uint32_t curGain = spec.defaultGain;
++
++    auto applySensorAe = [&](uint32_t exp, uint32_t gain) -> bool {
++        if (!spec.isRear) {
++            const eldengc08a8::Reg8 aeWr[6] = {
++                {eldengc08a8::kRegGroupHold,  0x01u},
++                {eldengc08a8::kRegExposureHi, uint8_t(exp >> 8)},
++                {eldengc08a8::kRegExposureLo, uint8_t(exp & 0xffu)},
++                {eldengc08a8::kRegGainHi,     uint8_t(gain >> 8)},
++                {eldengc08a8::kRegGainLo,     uint8_t(gain & 0xffu)},
++                {eldengc08a8::kRegGroupHold,  0x00u},
++            };
++            if (!ops.writeReg8Batch(spec.i2cAddr, aeWr, 6u)) return false;
++            r.regWriteCount += 6u;
++            return true;
++        }
++        const eldens5kjns::Reg16 page[1] = {{eldens5kjns::kRegPage, eldens5kjns::kPageDirect}};
++        const eldengc08a8::Reg8 holdOn[1] = {{eldens5kjns::kRegGroupHold, 0x01u}};
++        const eldens5kjns::Reg16 vals[2] = {
++            {eldens5kjns::kRegExposureHi, uint16_t(exp)},
++            {eldens5kjns::kRegGainHi,     uint16_t(gain)},
++        };
++        const eldengc08a8::Reg8 holdOff[1] = {{eldens5kjns::kRegGroupHold, 0x00u}};
++        bool ok = ops.writeReg16Batch(spec.i2cAddr, page, 1u) &&
++                  ops.writeReg8Batch(spec.i2cAddr, holdOn, 1u) &&
++                  ops.writeReg16Batch(spec.i2cAddr, vals, 2u);
++        const bool relOk = ops.writeReg8Batch(spec.i2cAddr, holdOff, 1u);
++        if (ok && relOk) r.regWriteCount += 5u;
++        return ok && relOk;
++    };
 +
 +    auto fail = [&](uint32_t code, const char *step, const char *err) {
 +        if (strcmp(r.error, "none") == 0) {
@@ -4473,28 +4657,35 @@ index 0000000..1316dfb
 +        uint8_t onEn = 0xffu;
 +        if (!ops.setRails(true, &onEn)) { fail(2u, "sensor_up", "wl2868c_on"); break; }
 +        wlRailsOn = true;
-+        ops.delayUs(2000u);
++        ops.delayUs(spec.isRear ? 1000u : 2000u);
 +
 +        if (!ops.voteCsiphyRailsOn()) { fail(3u, "sensor_up", "csiphy_rails"); break; }
 +        ops.delayUs(1000u);
 +
-+        if (!ops.setMclk(true)) { fail(4u, "sensor_up", "mclk4_on"); break; }
-+        mclkOn = true;
-+        ops.delayUs(2000u);
-+
-+        if (!ops.setReset(true)) { fail(5u, "sensor_up", "reset_deassert"); break; }
-+        ops.delayUs(6000u);
++        if (spec.isRear) {
++            if (!ops.setReset(true)) { fail(5u, "sensor_up", "reset_deassert"); break; }
++            ops.delayUs(1000u);
++            if (!ops.setMclk(true)) { fail(4u, "sensor_up", "mclk3_on"); break; }
++            mclkOn = true;
++            ops.msleep(15u);
++        } else {
++            if (!ops.setMclk(true)) { fail(4u, "sensor_up", "mclk4_on"); break; }
++            mclkOn = true;
++            ops.delayUs(2000u);
++            if (!ops.setReset(true)) { fail(5u, "sensor_up", "reset_deassert"); break; }
++            ops.delayUs(6000u);
++        }
 +
 +        uint16_t id = 0;
-+        if (!ops.readReg16(eldengc08a8::kI2cAddr, eldengc08a8::kRegChipIdHi, id)) {
++        if (!ops.readReg16(spec.i2cAddr, spec.chipIdReg, id)) {
 +            ops.delayUs(5000u);
-+            if (!ops.readReg16(eldengc08a8::kI2cAddr, eldengc08a8::kRegChipIdHi, id)) {
++            if (!ops.readReg16(spec.i2cAddr, spec.chipIdReg, id)) {
 +                fail(6u, "sensor_up", "chip_id_read");
 +                break;
 +            }
 +        }
 +        r.chipId = id;
-+        if (id != eldengc08a8::kExpectedChipId) { fail(7u, "sensor_up", "chip_id_mismatch"); break; }
++        if (id != spec.expectedId) { fail(7u, "sensor_up", "chip_id_mismatch"); break; }
 +        if (liveMode && ops.liveCancelled()) break;
 +
 +        // 2. MM1 bus vote + GCC_CAMERA_HF_AXI
@@ -4553,24 +4744,24 @@ index 0000000..1316dfb
 +        }
 +        bool clkFail = false;
 +        for (unsigned i = 0; i < 6u; ++i) {
-+            const uint32_t cur = ops.rdCamCc(kC2Rcgs[i].off + kRcgCfgOff);
-+            if ((cur & kRcgCfgMask) == kC2Rcgs[i].cfg) continue;
++            const uint32_t cur = ops.rdCamCc(rcgs[i].off + kRcgCfgOff);
++            if ((cur & kRcgCfgMask) == rcgs[i].cfg) continue;
 +            rcgChanged[i] = true;
 +            rcgOrig[i] = cur;
-+            if (!rcgSet(kC2Rcgs[i].off, kC2Rcgs[i].cfg)) {
-+                fail(12u, "pll0_clks", kC2Rcgs[i].name);
++            if (!rcgSet(rcgs[i].off, rcgs[i].cfg)) {
++                fail(12u, "pll0_clks", rcgs[i].name);
 +                clkFail = true;
 +                break;
 +            }
 +        }
 +        if (clkFail) break;
 +        for (unsigned i = 0; i < 12u; ++i) {
-+            const uint32_t v = ops.rdCamCc(kC2Branches[i].off);
-+            if ((v & kCbcrEnable) && (!(v & kCbcrClkOff) || !kC2Branches[i].halt)) continue;
++            const uint32_t v = ops.rdCamCc(branches[i].off);
++            if ((v & kCbcrEnable) && (!(v & kCbcrClkOff) || !branches[i].halt)) continue;
 +            brChanged[i] = true;
-+            ops.wrCamCc(kC2Branches[i].off, v | kCbcrEnable);
-+            if (kC2Branches[i].halt && !pollCamCc(kC2Branches[i].off, kCbcrClkOff, 0u, 500u)) {
-+                fail(13u, "pll0_clks", kC2Branches[i].name);
++            ops.wrCamCc(branches[i].off, v | kCbcrEnable);
++            if (branches[i].halt && !pollCamCc(branches[i].off, kCbcrClkOff, 0u, 500u)) {
++                fail(13u, "pll0_clks", branches[i].name);
 +                clkFail = true;
 +                break;
 +            }
@@ -4666,7 +4857,7 @@ index 0000000..1316dfb
 +        ops.wrTfe(kWm0 + kWmImageAddr, target[0].bus >> 8);
 +
 +        csidActive = true;
-+        ops.wrCsid(kCsidRxCfg0, csidRxCfg0(eldengc08a8::kLanes, eldengc08a8::kPhyIndex));
++        ops.wrCsid(kCsidRxCfg0, csidRxCfg0(spec.lanes, spec.phyIndex));
 +        ops.wrCsid(kCsidRxCfg1, 1u);
 +        ops.wrCsid(kCsidRdiCfg0, kRdiCfg0Base);
 +        ops.wrCsid(kCsidRdiCfg1, kRdiCfg1Mipi);
@@ -4699,8 +4890,8 @@ index 0000000..1316dfb
 +                       ((ops.rdPhy(csiphyStatus(13u)) & 0xffu) << 8) |
 +                       ((ops.rdPhy(csiphyStatus(14u)) & 0xffu) << 16) |
 +                       ((ops.rdPhy(csiphyStatus(15u)) & 0xffu) << 24);
-+        r.settle = csiphySettle(eldengc08a8::kLinkHz, kC2Rcgs[2].hz);
-+        ops.wrPhy(csiphyCtrl(5u), csiphyLaneMask(eldengc08a8::kLanes));
++        r.settle = csiphySettle(spec.linkHz, rcgs[2].hz);
++        ops.wrPhy(csiphyCtrl(5u), csiphyLaneMask(spec.lanes));
 +        ops.wrPhy(csiphyCtrl(6u), kCsiphyPwrdnB);
 +        ops.wrPhy(csiphyCtrl(7u), kCsiphyCtrl7Val);
 +        ops.wrPhy(csiphyCtrl(0u), 0u);
@@ -4711,36 +4902,49 @@ index 0000000..1316dfb
 +        }
 +        for (unsigned n = 11u; n <= 21u; ++n) ops.wrPhy(csiphyCtrl(n), 0u);
 +
-+        // 6. GC08A8 register configuration + stream ON
-+        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, eldengc08a8::kGc08a8InitRegs,
-+                                sizeof(eldengc08a8::kGc08a8InitRegs) / sizeof(eldengc08a8::Reg8))) {
-+            fail(22u, "sensor_stream", "i2c_init_regs");
-+            break;
++        // 6. Sensor register configuration + stream ON
++        if (!spec.isRear) {
++            constexpr size_t nInit = sizeof(eldengc08a8::kGc08a8InitRegs) / sizeof(eldengc08a8::Reg8);
++            constexpr size_t nMode = sizeof(eldengc08a8::kGc08a8Mode3264x2448Regs) / sizeof(eldengc08a8::Reg8);
++            if (!ops.writeReg8Batch(spec.i2cAddr, eldengc08a8::kGc08a8InitRegs, nInit)) {
++                fail(22u, "sensor_stream", "i2c_init_regs");
++                break;
++            }
++            r.regWriteCount += uint32_t(nInit);
++            if (!ops.writeReg8Batch(spec.i2cAddr, eldengc08a8::kGc08a8Mode3264x2448Regs, nMode)) {
++                fail(23u, "sensor_stream", "i2c_mode_regs");
++                break;
++            }
++            r.regWriteCount += uint32_t(nMode);
++        } else {
++            constexpr size_t nRst  = sizeof(eldens5kjns::kS5kjnsResetRegs) / sizeof(eldens5kjns::Reg16);
++            constexpr size_t nInit = sizeof(eldens5kjns::kS5kjnsInitRegs) / sizeof(eldens5kjns::Reg16);
++            constexpr size_t nMode = sizeof(eldens5kjns::kS5kjnsMode4080x3072Regs) / sizeof(eldens5kjns::Reg16);
++            if (!ops.writeReg16Batch(spec.i2cAddr, eldens5kjns::kS5kjnsResetRegs, nRst)) {
++                fail(22u, "sensor_stream", "i2c_reset_regs");
++                break;
++            }
++            r.regWriteCount += uint32_t(nRst);
++            ops.msleep(13u);
++            if (!ops.writeReg16Batch(spec.i2cAddr, eldens5kjns::kS5kjnsInitRegs, nInit)) {
++                fail(22u, "sensor_stream", "i2c_init_regs");
++                break;
++            }
++            r.regWriteCount += uint32_t(nInit);
++            if (!ops.writeReg16Batch(spec.i2cAddr, eldens5kjns::kS5kjnsMode4080x3072Regs, nMode)) {
++                fail(23u, "sensor_stream", "i2c_mode_regs");
++                break;
++            }
++            r.regWriteCount += uint32_t(nMode);
 +        }
-+        r.regWriteCount += uint32_t(sizeof(eldengc08a8::kGc08a8InitRegs) / sizeof(eldengc08a8::Reg8));
-+        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, eldengc08a8::kGc08a8Mode3264x2448Regs,
-+                                sizeof(eldengc08a8::kGc08a8Mode3264x2448Regs) / sizeof(eldengc08a8::Reg8))) {
-+            fail(23u, "sensor_stream", "i2c_mode_regs");
-+            break;
-+        }
-+        r.regWriteCount += uint32_t(sizeof(eldengc08a8::kGc08a8Mode3264x2448Regs) / sizeof(eldengc08a8::Reg8));
 +
 +        if (liveMode && antiBandingHz) {
-+            aeSplitEv(uint64_t(curExp) * curGain, aeBandLines(antiBandingHz), curExp, curGain);
++            aeSplitEvSpec(spec, uint64_t(curExp) * curGain, aeBandLinesFor(spec.vts, antiBandingHz), curExp, curGain);
 +        }
-+        const eldengc08a8::Reg8 expGain[6] = {
-+            {eldengc08a8::kRegGroupHold,  0x01u},
-+            {eldengc08a8::kRegExposureHi, uint8_t(curExp >> 8)},
-+            {eldengc08a8::kRegExposureLo, uint8_t(curExp & 0xffu)},
-+            {eldengc08a8::kRegGainHi,     uint8_t(curGain >> 8)},
-+            {eldengc08a8::kRegGainLo,     uint8_t(curGain & 0xffu)},
-+            {eldengc08a8::kRegGroupHold,  0x00u},
-+        };
-+        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, expGain, 6u)) {
++        if (!applySensorAe(curExp, curGain)) {
 +            fail(24u, "sensor_stream", "i2c_exp_gain");
 +            break;
 +        }
-+        r.regWriteCount += 6u;
 +
 +        // Clear any pre-stream CSID status bits before sensor starts emitting MIPI packets
 +        {
@@ -4757,13 +4961,25 @@ index 0000000..1316dfb
 +            }
 +        }
 +
-+        const eldengc08a8::Reg8 streamOn[1] = {{eldengc08a8::kRegStreamCtrl, 0x01u}};
-+        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, streamOn, 1u)) {
-+            fail(25u, "sensor_stream", "i2c_stream_on");
-+            break;
++        if (!spec.isRear) {
++            const eldengc08a8::Reg8 streamOn[1] = {{eldengc08a8::kRegStreamCtrl, 0x01u}};
++            if (!ops.writeReg8Batch(spec.i2cAddr, streamOn, 1u)) {
++                fail(25u, "sensor_stream", "i2c_stream_on");
++                break;
++            }
++            ++r.regWriteCount;
++        } else {
++            const eldens5kjns::Reg16 streamOn[2] = {
++                {eldens5kjns::kRegPage,       eldens5kjns::kPageDirect},
++                {eldens5kjns::kRegStreamCtrl, 0x0100u},
++            };
++            if (!ops.writeReg16Batch(spec.i2cAddr, streamOn, 2u)) {
++                fail(25u, "sensor_stream", "i2c_stream_on");
++                break;
++            }
++            r.regWriteCount += 2u;
 +        }
 +        sensorStreaming = true;
-+        ++r.regWriteCount;
 +
 +        // 7. Poll loop (bounded Phase C2 OR continuous ping-pong Phase C3 live stream)
 +        const uint64_t t0 = ops.nowUs();
@@ -4893,21 +5109,12 @@ index 0000000..1316dfb
 +
 +                if (r.frames >= nextAeFrame && !ops.liveCancelled()) {
 +                    uint32_t nextExp = curExp, nextGain = curGain;
-+                    aeComputeNext(target[doneIdx].cpu, curExp, curGain, antiBandingHz, nextExp, nextGain);
++                    aeComputeNextSpec(spec, target[doneIdx].cpu, curExp, curGain, antiBandingHz, nextExp, nextGain);
 +                    ++r.aeSamples;
 +                    if (nextExp != curExp || nextGain != curGain) {
-+                        const eldengc08a8::Reg8 aeWr[6] = {
-+                            {eldengc08a8::kRegGroupHold,  0x01u},
-+                            {eldengc08a8::kRegExposureHi, uint8_t(nextExp >> 8)},
-+                            {eldengc08a8::kRegExposureLo, uint8_t(nextExp & 0xffu)},
-+                            {eldengc08a8::kRegGainHi,     uint8_t(nextGain >> 8)},
-+                            {eldengc08a8::kRegGainLo,     uint8_t(nextGain & 0xffu)},
-+                            {eldengc08a8::kRegGroupHold,  0x00u},
-+                        };
-+                        if (ops.writeReg8Batch(eldengc08a8::kI2cAddr, aeWr, 6u)) {
++                        if (applySensorAe(nextExp, nextGain)) {
 +                            curExp = nextExp;
 +                            curGain = nextGain;
-+                            r.regWriteCount += 6u;
 +                        }
 +                    }
 +                    nextAeFrame = r.frames + 6u;
@@ -4944,8 +5151,17 @@ index 0000000..1316dfb
 +        ops.wrCsid(kCsidRdiCfg0, ops.rdCsid(kCsidRdiCfg0) & ~kRdiCfg0Enable);
 +    }
 +    if (sensorStreaming) {
-+        const eldengc08a8::Reg8 streamOff[1] = {{eldengc08a8::kRegStreamCtrl, 0x00u}};
-+        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, streamOff, 1u)) {
++        bool offOk = false;
++        if (!spec.isRear) {
++            const eldengc08a8::Reg8 streamOff[1] = {{eldengc08a8::kRegStreamCtrl, 0x00u}};
++            offOk = ops.writeReg8Batch(spec.i2cAddr, streamOff, 1u);
++        } else {
++            const eldens5kjns::Reg16 page[1] = {{eldens5kjns::kRegPage, eldens5kjns::kPageDirect}};
++            const eldengc08a8::Reg8 streamOff[1] = {{eldens5kjns::kRegStreamCtrl, 0x00u}};
++            offOk = ops.writeReg16Batch(spec.i2cAddr, page, 1u) &&
++                    ops.writeReg8Batch(spec.i2cAddr, streamOff, 1u);
++        }
++        if (!offOk) {
 +            ++r.offWarnings;
 +            (void)ops.setReset(false);
 +        }
@@ -5034,16 +5250,16 @@ index 0000000..1316dfb
 +        bool ifeLiteOff = true;
 +        for (unsigned i = 12u; i-- > 0u;) {
 +            if (!brChanged[i]) continue;
-+            ops.wrCamCc(kC2Branches[i].off, ops.rdCamCc(kC2Branches[i].off) & ~kCbcrEnable);
-+            if (kC2Branches[i].halt && !pollCamCc(kC2Branches[i].off, kCbcrClkOff, kCbcrClkOff, 500u)) {
++            ops.wrCamCc(branches[i].off, ops.rdCamCc(branches[i].off) & ~kCbcrEnable);
++            if (branches[i].halt && !pollCamCc(branches[i].off, kCbcrClkOff, kCbcrClkOff, 500u)) {
 +                ++r.offWarnings;
-+                if (kC2Branches[i].off == 0x11168u) ifeLiteOff = false;
++                if (branches[i].off == 0x11168u) ifeLiteOff = false;
 +            }
 +            brChanged[i] = false;
 +        }
 +        for (unsigned i = 6u; i-- > 0u;) {
 +            if (!rcgChanged[i]) continue;
-+            if (!rcgSet(kC2Rcgs[i].off, rcgOrig[i])) ++r.offWarnings;
++            if (!rcgSet(rcgs[i].off, rcgOrig[i])) ++r.offWarnings;
 +            rcgChanged[i] = false;
 +        }
 +        if (pll0Started) {
@@ -5097,12 +5313,17 @@ index 0000000..1316dfb
 +
 +template <class Ops>
 +inline CaptureResult runCaptureC2(Ops &ops, uint8_t *thumbRgb, unsigned targetFrames = 3u) {
-+    return runEngine(ops, false, thumbRgb, targetFrames, 0u);
++    return runEngine(ops, frontSpec(), false, thumbRgb, targetFrames, 0u);
 +}
 +
 +template <class Ops>
 +inline CaptureResult runLiveC2(Ops &ops, uint32_t antiBandingHz = 50u) {
-+    return runEngine(ops, true, nullptr, 0u, antiBandingHz);
++    return runEngine(ops, frontSpec(), true, nullptr, 0u, antiBandingHz);
++}
++
++template <class Ops>
++inline CaptureResult runLiveSensor(Ops &ops, const SensorSpec &spec, uint32_t antiBandingHz = 50u) {
++    return runEngine(ops, spec, true, nullptr, 0u, antiBandingHz);
 +}
 +
 +}  // namespace eldencamc2
@@ -5494,6 +5715,251 @@ index 0000000..0757e00
 +};
 +
 +}  // namespace eldengc08a8
+diff --git a/drivers/soc/camera/S5kjns.h b/drivers/soc/camera/S5kjns.h
+new file mode 100644
+index 0000000..f064766
+--- /dev/null
++++ b/drivers/soc/camera/S5kjns.h
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room Samsung S5KJNS (rear 50 MP / 12.5 MP 4-in-1) sensor contract & Phase R1 probe
++// for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++#pragma once
++#include <stdint.h>
++
++namespace eldens5kjns {
++
++constexpr uint8_t  kI2cAddr        = 0x56u;
++constexpr uint16_t kRegChipId      = 0x0000u;
++constexpr uint16_t kExpectedChipId = 0x38eeu;
++constexpr uint16_t kRegPage        = 0x6028u;
++constexpr uint16_t kPageDirect     = 0x4000u;
++constexpr uint16_t kRegStreamCtrl  = 0x0100u;
++constexpr uint16_t kRegGroupHold   = 0x0104u;
++constexpr uint16_t kRegExposureHi  = 0x0202u;
++constexpr uint16_t kRegExposureLo  = 0x0203u;
++constexpr uint16_t kRegGainHi      = 0x0204u;
++constexpr uint16_t kRegGainLo      = 0x0205u;
++
++constexpr unsigned kResetGpio      = 11u;
++constexpr unsigned kMclkGpio       = 92u;
++constexpr uint32_t kMclkHz         = 19200000u;
++constexpr unsigned kSdaGpio        = 113u;
++constexpr unsigned kSclGpio        = 114u;
++constexpr unsigned kPhyIndex       = 3u;
++constexpr unsigned kLanes          = 4u;
++constexpr uint64_t kLinkHz         = 672000000ULL;
++
++constexpr uint32_t kWidth          = 4080u;
++constexpr uint32_t kHeight         = 3072u;
++constexpr uint32_t kRaw10Stride    = 5104u;  // ALIGN(4080 * 10 / 8, 16)
++constexpr uint32_t kRaw10FrameBytes = kRaw10Stride * kHeight;  // 15,679,488 B (< 16 MiB)
++
++constexpr uint32_t kVts            = 3184u;
++constexpr uint32_t kExpMin         = 2u;
++constexpr uint32_t kExpMax         = 3174u;
++constexpr uint32_t kDefaultExp     = 1200u;
++constexpr uint32_t kGainMin        = 32u;    // 1.0x (gainUnit = 32)
++constexpr uint32_t kGainMax        = 2048u;  // 64.0x
++constexpr uint32_t kDefaultGain    = 64u;    // 2.0x
++constexpr uint32_t kBlack          = 64u;    // 0xb134 = 0x0040
++
++struct ProbeResult {
++    bool ok = false;
++    bool zeroLeak = false;
++    uint16_t chipId = 0;
++    uint8_t wl2868cEndEnable = 0xffu;
++    unsigned cyclesPassed = 0;
++    unsigned cyclesAttempted = 0;
++    const char *error = "none";
++};
++
++// Matches Linux s5kjns_power_on/off: reset LOW -> 1 ms -> WL2868C rear rails ON ->
++// reset HIGH -> 1 ms -> MCLK3 19.2 MHz ON -> 15 ms -> read 0x0000 == 0x38ee ->
++// MCLK3 OFF -> 10 ms -> reset LOW -> 1 ms -> WL2868C all OFF (0x80).
++template <class Ops>
++inline ProbeResult probeRear(Ops &ops, unsigned cycles = 3u) {
++    ProbeResult res{};
++    if (cycles < 1u) cycles = 1u;
++    res.cyclesAttempted = cycles;
++
++    for (unsigned c = 0; c < cycles; ++c) {
++        bool railsOn = false;
++        bool mclkOn = false;
++        bool resetOwned = false;
++        bool cycleOk = false;
++        const char *err = "none";
++
++        do {
++            if (!ops.setReset(false)) { err = "reset_assert"; break; }
++            resetOwned = true;
++            ops.delayUs(1000u);
++
++            uint8_t onEn = 0xffu;
++            if (!ops.setRails(true, &onEn)) { err = "wl2868c_rear_on"; break; }
++            railsOn = true;
++            ops.delayUs(1000u);
++
++            if (!ops.setReset(true)) { err = "reset_deassert"; break; }
++            ops.delayUs(1000u);
++
++            if (!ops.setMclk(true)) { err = "mclk3_on"; break; }
++            mclkOn = true;
++            ops.delayUs(15000u);
++
++            uint16_t id = 0;
++            if (!ops.readReg16(kI2cAddr, kRegChipId, id)) {
++                ops.delayUs(5000u);
++                if (!ops.readReg16(kI2cAddr, kRegChipId, id)) {
++                    err = "i2c_id_read";
++                    break;
++                }
++            }
++            res.chipId = id;
++            if (id != kExpectedChipId) { err = "chip_id_mismatch"; break; }
++            cycleOk = true;
++        } while (false);
++
++        if (mclkOn) {
++            (void)ops.setMclk(false);
++            ops.delayUs(10000u);
++        }
++        if (resetOwned) {
++            (void)ops.setReset(false);
++            ops.delayUs(1000u);
++        }
++        uint8_t offEn = 0xffu;
++        const bool offOk = railsOn ? ops.setRails(false, &offEn) : ops.readRailsEnable(offEn);
++        if (resetOwned) ops.releaseReset();
++
++        res.wl2868cEndEnable = offEn;
++        res.zeroLeak = offOk && ((offEn & 0x7fu) == 0u);
++        if (!cycleOk || !res.zeroLeak) {
++            res.error = !cycleOk ? err : "wl2868c_leak";
++            res.ok = false;
++            return res;
++        }
++        ++res.cyclesPassed;
++        if (c + 1u < cycles) ops.delayUs(3000u);
++    }
++
++    res.ok = (res.cyclesPassed == cycles) && res.zeroLeak;
++    return res;
++}
++
++}  // namespace eldens5kjns
+diff --git a/drivers/soc/camera/S5kjnsRegs.h b/drivers/soc/camera/S5kjnsRegs.h
+new file mode 100644
+index 0000000..d4c01ac
+--- /dev/null
++++ b/drivers/soc/camera/S5kjnsRegs.h
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Samsung S5KJNS 4080x3072 SGRBG10 4-lane 672 MHz register tables.
++// Derived from elden-linux drivers/media/i2c/s5kjns.c (GPL-2.0-only).
++#pragma once
++#include <stdint.h>
++
++namespace eldens5kjns {
++
++struct Reg16 {
++    uint16_t reg;
++    uint16_t val;
++};
++
++constexpr Reg16 kS5kjnsResetRegs[6] = {
++    {0x6028u, 0x4000u}, {0x0000u, 0x0001u}, {0x0000u, 0x38eeu}, {0x001eu, 0x000bu},
++    {0x6028u, 0x4000u}, {0x6010u, 0x0001u},
++};
++
++constexpr Reg16 kS5kjnsInitRegs[42] = {
++    {0x6226u, 0x0001u}, {0x6028u, 0x2400u}, {0x602au, 0x35ccu}, {0x6f12u, 0x1c80u},
++    {0x6f12u, 0x0024u}, {0x6f12u, 0xa88cu}, {0x6f12u, 0x0024u}, {0x602au, 0x1354u},
++    {0x6f12u, 0x0100u}, {0x6f12u, 0x7017u}, {0x602au, 0x13b2u}, {0x6f12u, 0x0000u},
++    {0x602au, 0x1236u}, {0x6f12u, 0x0000u}, {0x602au, 0x1a0au}, {0x6f12u, 0x4c0au},
++    {0x602au, 0x2210u}, {0x6f12u, 0x3401u}, {0x602au, 0x2176u}, {0x6f12u, 0x6400u},
++    {0x602au, 0x222eu}, {0x6f12u, 0x0001u}, {0x602au, 0x06b6u}, {0x6f12u, 0x0a00u},
++    {0x602au, 0x06bcu}, {0x6f12u, 0x1001u}, {0x602au, 0x2140u}, {0x6f12u, 0x0101u},
++    {0x602au, 0x1a0eu}, {0x6f12u, 0x9600u}, {0x602au, 0x19fcu}, {0x6f12u, 0x0b00u},
++    {0x6028u, 0x4000u}, {0xf44eu, 0x0011u}, {0xf44cu, 0x0b0bu}, {0xf44au, 0x0006u},
++    {0x0118u, 0x0002u}, {0x011au, 0x0001u}, {0x0feau, 0x1940u}, {0x6028u, 0x4000u},
++    {0xb13au, 0x4000u}, {0xb134u, 0x0040u},
++};
++
++constexpr Reg16 kS5kjnsMode4080x3072Regs[277] = {
++    {0x6028u, 0x2400u}, {0x602au, 0x1a28u}, {0x6f12u, 0x4c00u}, {0x602au, 0x065au},
++    {0x6f12u, 0x0000u}, {0x602au, 0x139eu}, {0x6f12u, 0x0100u}, {0x602au, 0x139cu},
++    {0x6f12u, 0x0000u}, {0x602au, 0x13a0u}, {0x6f12u, 0x0a00u}, {0x6f12u, 0x0120u},
++    {0x602au, 0x2072u}, {0x6f12u, 0x0000u}, {0x602au, 0x1a64u}, {0x6f12u, 0x0301u},
++    {0x6f12u, 0xff00u}, {0x602au, 0x19e6u}, {0x6f12u, 0x0200u}, {0x602au, 0x1a30u},
++    {0x6f12u, 0x3401u}, {0x602au, 0x19f4u}, {0x6f12u, 0x0606u}, {0x602au, 0x19f8u},
++    {0x6f12u, 0x1010u}, {0x602au, 0x1b26u}, {0x6f12u, 0x6f80u}, {0x6f12u, 0xa060u},
++    {0x602au, 0x1a3cu}, {0x6f12u, 0x6207u}, {0x602au, 0x1a48u}, {0x6f12u, 0x6207u},
++    {0x602au, 0x1444u}, {0x6f12u, 0x2000u}, {0x6f12u, 0x2000u}, {0x602au, 0x144cu},
++    {0x6f12u, 0x3f00u}, {0x6f12u, 0x3f00u}, {0x602au, 0x7f6cu}, {0x6f12u, 0x0100u},
++    {0x6f12u, 0x2f00u}, {0x6f12u, 0xfa00u}, {0x6f12u, 0x2400u}, {0x6f12u, 0xe500u},
++    {0x602au, 0x0650u}, {0x6f12u, 0x0600u}, {0x602au, 0x0654u}, {0x6f12u, 0x0000u},
++    {0x602au, 0x1a46u}, {0x6f12u, 0x8a00u}, {0x602au, 0x1a52u}, {0x6f12u, 0xbf00u},
++    {0x602au, 0x0674u}, {0x6f12u, 0x0500u}, {0x6f12u, 0x0500u}, {0x6f12u, 0x0500u},
++    {0x6f12u, 0x0500u}, {0x602au, 0x0668u}, {0x6f12u, 0x0800u}, {0x6f12u, 0x0800u},
++    {0x6f12u, 0x0800u}, {0x6f12u, 0x0800u}, {0x602au, 0x0684u}, {0x6f12u, 0x4001u},
++    {0x602au, 0x0688u}, {0x6f12u, 0x4001u}, {0x602au, 0x147cu}, {0x6f12u, 0x1000u},
++    {0x602au, 0x1480u}, {0x6f12u, 0x1000u}, {0x602au, 0x19f6u}, {0x6f12u, 0x0904u},
++    {0x602au, 0x0812u}, {0x6f12u, 0x0000u}, {0x602au, 0x1a02u}, {0x6f12u, 0x1800u},
++    {0x602au, 0x2104u}, {0x6f12u, 0x0018u}, {0x602au, 0x2148u}, {0x6f12u, 0x0100u},
++    {0x602au, 0x2042u}, {0x6f12u, 0x1a00u}, {0x602au, 0x0874u}, {0x6f12u, 0x0100u},
++    {0x602au, 0x09c0u}, {0x6f12u, 0x2008u}, {0x602au, 0x09c4u}, {0x6f12u, 0x2000u},
++    {0x602au, 0x19feu}, {0x6f12u, 0x0e1cu}, {0x602au, 0x4d92u}, {0x6f12u, 0x0100u},
++    {0x602au, 0x8a88u}, {0x6f12u, 0x0100u}, {0x602au, 0x4d94u}, {0x6f12u, 0x0005u},
++    {0x6f12u, 0x000au}, {0x6f12u, 0x0010u}, {0x6f12u, 0x0810u}, {0x6f12u, 0x000au},
++    {0x6f12u, 0x0040u}, {0x6f12u, 0x0810u}, {0x6f12u, 0x0810u}, {0x6f12u, 0x8002u},
++    {0x6f12u, 0xfd03u}, {0x6f12u, 0x0010u}, {0x6f12u, 0x1510u}, {0x602au, 0x3570u},
++    {0x6f12u, 0x0000u}, {0x602au, 0x3574u}, {0x6f12u, 0x0000u}, {0x602au, 0x21e4u},
++    {0x6f12u, 0x0400u}, {0x602au, 0x21ecu}, {0x6f12u, 0x5000u}, {0x602au, 0x2080u},
++    {0x6f12u, 0x0101u}, {0x6f12u, 0xff00u}, {0x6f12u, 0x7f01u}, {0x6f12u, 0x0001u},
++    {0x6f12u, 0x8001u}, {0x6f12u, 0xd244u}, {0x6f12u, 0xd244u}, {0x6f12u, 0x14f4u},
++    {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x602au, 0x20bau},
++    {0x6f12u, 0x121cu}, {0x6f12u, 0x111cu}, {0x6f12u, 0x54f4u}, {0x602au, 0x120eu},
++    {0x6f12u, 0x1000u}, {0x602au, 0x212eu}, {0x6f12u, 0x0200u}, {0x602au, 0x13aeu},
++    {0x6f12u, 0x0101u}, {0x602au, 0x0718u}, {0x6f12u, 0x0001u}, {0x602au, 0x0710u},
++    {0x6f12u, 0x0002u}, {0x6f12u, 0x0804u}, {0x6f12u, 0x0100u}, {0x602au, 0x1b5cu},
++    {0x6f12u, 0x0000u}, {0x602au, 0x0786u}, {0x6f12u, 0x7701u}, {0x602au, 0x2022u},
++    {0x6f12u, 0x0500u}, {0x6f12u, 0x0500u}, {0x602au, 0x1360u}, {0x6f12u, 0x0100u},
++    {0x602au, 0x1376u}, {0x6f12u, 0x0100u}, {0x6f12u, 0x6038u}, {0x6f12u, 0x7038u},
++    {0x6f12u, 0x8038u}, {0x602au, 0x1386u}, {0x6f12u, 0x0b00u}, {0x602au, 0x06fau},
++    {0x6f12u, 0x0000u}, {0x602au, 0x4a94u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u},
++    {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u},
++    {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u},
++    {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u},
++    {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x602au, 0x0a76u}, {0x6f12u, 0x1000u},
++    {0x602au, 0x0aeeu}, {0x6f12u, 0x1000u}, {0x602au, 0x0b66u}, {0x6f12u, 0x1000u},
++    {0x602au, 0x0bdeu}, {0x6f12u, 0x1000u}, {0x602au, 0x0be8u}, {0x6f12u, 0x3000u},
++    {0x6f12u, 0x3000u}, {0x602au, 0x0c56u}, {0x6f12u, 0x1000u}, {0x602au, 0x0c60u},
++    {0x6f12u, 0x3000u}, {0x6f12u, 0x3000u}, {0x602au, 0x0cb6u}, {0x6f12u, 0x0100u},
++    {0x602au, 0x0cf2u}, {0x6f12u, 0x0001u}, {0x602au, 0x0cf0u}, {0x6f12u, 0x0101u},
++    {0x602au, 0x11b8u}, {0x6f12u, 0x0100u}, {0x602au, 0x11f6u}, {0x6f12u, 0x0020u},
++    {0x602au, 0x4a74u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u},
++    {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u},
++    {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u},
++    {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u},
++    {0x6f12u, 0x0000u}, {0x602au, 0x218eu}, {0x6f12u, 0x0000u}, {0x602au, 0x2268u},
++    {0x6f12u, 0xf279u}, {0x602au, 0x5006u}, {0x6f12u, 0x0000u}, {0x602au, 0x500eu},
++    {0x6f12u, 0x0100u}, {0x602au, 0x4e70u}, {0x6f12u, 0x2062u}, {0x6f12u, 0x5501u},
++    {0x602au, 0x06dcu}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u}, {0x6f12u, 0x0000u},
++    {0x6f12u, 0x0000u}, {0x6028u, 0x4000u}, {0xf46au, 0xae80u}, {0x0344u, 0x0000u},
++    {0x0346u, 0x0000u}, {0x0348u, 0x1fffu}, {0x034au, 0x181fu}, {0x034cu, 0x0ff0u},
++    {0x034eu, 0x0c00u}, {0x0350u, 0x0008u}, {0x0352u, 0x0008u}, {0x0900u, 0x0122u},
++    {0x0380u, 0x0002u}, {0x0382u, 0x0002u}, {0x0384u, 0x0002u}, {0x0386u, 0x0002u},
++    {0x0110u, 0x1002u}, {0x0114u, 0x0301u}, {0x0116u, 0x3000u}, {0x0136u, 0x1300u},
++    {0x013eu, 0x00c8u}, {0x0300u, 0x0006u}, {0x0302u, 0x0001u}, {0x0304u, 0x0003u},
++    {0x0306u, 0x0083u}, {0x0308u, 0x0008u}, {0x030au, 0x0001u}, {0x030cu, 0x0000u},
++    {0x030eu, 0x0003u}, {0x0310u, 0x0069u}, {0x0312u, 0x0000u}, {0x080eu, 0x0000u},
++    {0x0340u, 0x0c70u}, {0x0342u, 0x16d0u}, {0x0702u, 0x0000u}, {0x0202u, 0x0100u},
++    {0x0200u, 0x0100u}, {0x0d00u, 0x0101u}, {0x0d02u, 0x0101u}, {0x0d04u, 0x0102u},
++    {0x6226u, 0x0000u},
++};
++
++}  // namespace eldens5kjns
 diff --git a/drivers/soc/camera/build-kext.py b/drivers/soc/camera/build-kext.py
 index f1a9bc7..af542bd 100644
 --- a/drivers/soc/camera/build-kext.py
@@ -5653,10 +6119,10 @@ index 0000000..137be20
 +}
 diff --git a/drivers/soc/camera/tests/elden_camera_c2_host.cpp b/drivers/soc/camera/tests/elden_camera_c2_host.cpp
 new file mode 100644
-index 0000000..f7cba89
+index 0000000..cda1d46
 --- /dev/null
 +++ b/drivers/soc/camera/tests/elden_camera_c2_host.cpp
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,324 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for TB322FC GC08A8 Phase C2/C3 CAMSS + SMMU + ping-pong 30 fps live capture & AE.
 +#include <assert.h>
@@ -5703,8 +6169,10 @@ index 0000000..f7cba89
 +    uint32_t armedTargetHits[2] = {};
 +    uint32_t lastExpDelivered = 0;
 +    uint32_t lastGainDelivered = 0;
++    SensorSpec spec = frontSpec();
++    uint32_t reg16Writes = 0;
 +
-+    FakeC2Hw() {
++    explicit FakeC2Hw(SensorSpec s = frontSpec()) : spec(s) {
 +        smmu[smmu::kIdr0] = smmu::kIdr0S1ts | 128u;
 +        smmu[smmu::kIdr1] = (3u << 28) | 64u;
 +        smmu[smmu::kIdr2] = smmu::kIdr2Ptfs4k | (2u << 4);
@@ -5715,16 +6183,20 @@ index 0000000..f7cba89
 +        phy[csiphyStatus(14u)] = 0x01u;
 +        phy[csiphyStatus(15u)] = 0x40u;
 +        for (const auto &b : kC2Branches) camCc[b.off] = kCbcrClkOff;
++        camCc[phyBranch(3u)] = kCbcrClkOff;
++        camCc[phyTimerBranch(3u)] = kCbcrClkOff;
 +        for (const auto &r : kC2Rcgs) camCc[r.off + kRcgCfgOff] = 0u;
++        camCc[phyTimerRcg(3u) + kRcgCfgOff] = 0u;
 +    }
 +
 +    bool setReset(bool high) { resetOwned = true; resetHigh = high; return true; }
 +    void releaseReset() { resetOwned = false; }
 +    bool setRails(bool on, uint8_t *outEn) {
 +        railsOn = on;
-+        if (outEn) *outEn = on ? 0xd5u : 0x80u;
++        if (outEn) *outEn = on ? (spec.isRear ? 0xc9u : 0xc6u) : 0x80u;
 +        return true;
 +    }
++    bool readRailsEnable(uint8_t &outEn) { outEn = railsOn ? (spec.isRear ? 0xc9u : 0xc6u) : 0x80u; return true; }
 +    bool voteCsiphyRailsOn() { csiphyRailsVoted = true; return true; }
 +    bool setMclk(bool on) { mclkOn = on; return true; }
 +    bool voteMm1(bool on) { mm1On = on; return true; }
@@ -5732,17 +6204,17 @@ index 0000000..f7cba89
 +    bool smmuLock(bool take) { smmuLocked = take; return true; }
 +
 +    bool readReg16(uint8_t addr, uint16_t reg, uint16_t &outVal) {
-+        assert(addr == eldengc08a8::kI2cAddr);
++        assert(addr == spec.i2cAddr);
 +        assert(railsOn && mclkOn && resetHigh);
-+        if (reg == eldengc08a8::kRegChipIdHi) {
-+            outVal = eldengc08a8::kExpectedChipId;
++        if (reg == spec.chipIdReg) {
++            outVal = spec.expectedId;
 +            return true;
 +        }
 +        return false;
 +    }
 +
 +    bool writeReg8Batch(uint8_t addr, const eldengc08a8::Reg8 *regs, size_t count) {
-+        assert(addr == eldengc08a8::kI2cAddr);
++        assert(addr == spec.i2cAddr);
 +        for (size_t i = 0; i < count; ++i) {
 +            ++regWrites;
 +            if (regs[i].reg == eldengc08a8::kRegStreamCtrl) {
@@ -5752,9 +6224,24 @@ index 0000000..f7cba89
 +        return true;
 +    }
 +
++    bool writeReg16Batch(uint8_t addr, const eldens5kjns::Reg16 *regs, size_t count) {
++        assert(addr == spec.i2cAddr);
++        for (size_t i = 0; i < count; ++i) {
++            ++reg16Writes;
++            if (regs[i].reg == eldens5kjns::kRegStreamCtrl) {
++                sensorStreaming = (regs[i].val == 0x0100u);
++            }
++        }
++        return true;
++    }
++
 +    uint32_t rdCamCc(uint32_t off) const { auto it = camCc.find(off); return it == camCc.end() ? 0u : it->second; }
 +    void wrCamCc(uint32_t off, uint32_t v) {
 +        if (off == kCcPll0 + kPllOpmode && (v & 1u)) camCc[kCcPll0] |= kPllLockDet;
++        if (off == phyTimerRcg(3u)) { camCc[off] = v & ~(kRcgUpdate | kRcgRootOff); return; }
++        if (off == phyBranch(3u) || off == phyTimerBranch(3u)) {
++            camCc[off] = (v & kCbcrEnable) ? (v & ~kCbcrClkOff) : (v | kCbcrClkOff); return;
++        }
 +        for (const auto &r : kC2Rcgs) {
 +            if (off == r.off) { camCc[off] = v & ~(kRcgUpdate | kRcgRootOff); return; }
 +        }
@@ -5768,12 +6255,12 @@ index 0000000..f7cba89
 +    void wrPhy(uint32_t off, uint32_t v) { phy[off] = v; }
 +
 +    void writeSyntheticRaw10(uint8_t *buf) {
-+        const uint32_t stride = eldengc08a8::kRaw10Stride;
-+        for (uint32_t y = 0; y < eldengc08a8::kHeight; ++y) {
++        const uint32_t stride = spec.stride;
++        for (uint32_t y = 0; y < spec.height; ++y) {
 +            uint8_t *row = buf + uint64_t(y) * stride;
 +            const uint16_t p0 = (y & 1u) ? synthGb : synthR;
 +            const uint16_t p1 = (y & 1u) ? synthB  : synthGr;
-+            for (uint32_t x = 0; x < eldengc08a8::kWidth; x += 4u) {
++            for (uint32_t x = 0; x < spec.width; x += 4u) {
 +                uint8_t *g = row + (x / 4u) * 5u;
 +                g[0] = uint8_t(p0 >> 2);
 +                g[1] = uint8_t(p1 >> 2);
@@ -5783,7 +6270,7 @@ index 0000000..f7cba89
 +            }
 +        }
 +        if (corruptGuardOnFrame) {
-+            buf[eldengc08a8::kRaw10FrameBytes + 123u] = 0x5au;
++            buf[spec.frameBytes + 123u] = 0x5au;
 +        }
 +    }
 +
@@ -5791,11 +6278,11 @@ index 0000000..f7cba89
 +        if (off == kCsidBufStatus && sensorStreaming && (tfe[kWm0 + kWmCfg] & kWmEnable) && framesEmitted < maxFramesToEmit) {
 +            if (clockUs >= 100000ULL + uint64_t(framesEmitted + 1u) * 33000ULL) {
 +                ++framesEmitted;
-+                const uint32_t slotArena = frameArenaBytes(eldengc08a8::kRaw10FrameBytes);
++                const uint32_t slotArena = frameArenaBytes(spec.frameBytes);
 +                const uint32_t rel = lastArmedBus >= kIovaWindowBase ? (lastArmedBus - kIovaWindowBase) : 0u;
 +                const unsigned tIdx = (rel >= slotArena) ? 1u : 0u;
 +                ++armedTargetHits[tIdx];
-+                if (lastDmaCpu && rel + eldengc08a8::kRaw10FrameBytes <= lastDmaBytes) {
++                if (lastDmaCpu && rel + spec.frameBytes <= lastDmaBytes) {
 +                    writeSyntheticRaw10(lastDmaCpu + rel);
 +                }
 +                csid[kCsidBufStatus] |= kCsidBufRdi0;
@@ -5862,7 +6349,7 @@ index 0000000..f7cba89
 +    bool liveCancelled() const { return liveCancelAfter > 0u && liveDelivered >= liveCancelAfter; }
 +    void liveFrame(const uint8_t *buf, uint32_t bytes, uint32_t exposure, uint32_t gain,
 +                   uint64_t sequence, uint64_t sofTicks, uint64_t) {
-+        assert(buf && bytes == eldengc08a8::kRaw10FrameBytes);
++        assert(buf && bytes == spec.frameBytes);
 +        assert(sequence >= 1u && sofTicks > 0u);
 +        ++liveDelivered;
 +        lastExpDelivered = exposure;
@@ -5933,7 +6420,31 @@ index 0000000..f7cba89
 +        assert(hw.dmaFreeCount == 0u);
 +    }
 +
-+    puts("elden_camera_c2_host: ALL PASS (C2 bounded, C3 ping-pong 12-frame live + AE, quarantine fence)");
++    // 5. Rear S5KJNS Phase R1 3-cycle probe + Phase R2/R3 12-frame 4080x3072 ping-pong live + 50 Hz AE + 36 MiB SMMU
++    {
++        FakeC2Hw hw(rearSpec());
++        const auto pr = eldens5kjns::probeRear(hw, 3u);
++        assert(pr.ok && pr.zeroLeak && pr.chipId == 0x38eeu && pr.cyclesPassed == 3u && pr.wl2868cEndEnable == 0x80u);
++        assert(!hw.railsOn && !hw.mclkOn && !hw.resetOwned);
++    }
++    {
++        FakeC2Hw hw(rearSpec());
++        hw.maxFramesToEmit = 14u;
++        hw.liveCancelAfter = 12u;
++        hw.synthR = 100u; hw.synthGr = 100u; hw.synthGb = 100u; hw.synthB = 100u;
++        const CaptureResult r = runLiveSensor(hw, rearSpec(), 50u);
++        assert(r.ok && r.cleanOff && !r.quarantined && r.zeroLeak && r.wl2868cEndEnable == 0x80u);
++        assert(r.chipId == 0x38eeu && r.settle == 29u);
++        assert(hw.liveDelivered == 12u);
++        assert(hw.armedTargetHits[0] >= 5u && hw.armedTargetHits[1] >= 5u);
++        assert(r.aeSamples >= 2u);
++        assert(hw.lastGainDelivered > eldens5kjns::kDefaultGain || hw.lastExpDelivered > eldens5kjns::kDefaultExp);
++        assert(hw.reg16Writes >= 325u);
++        assert(hw.dmaAllocCount == 1u && hw.dmaFreeCount == 1u);
++        assert(!hw.railsOn && !hw.mclkOn && !hw.mm1On && !hw.hfAxiOn && !hw.sensorStreaming);
++    }
++
++    puts("elden_camera_c2_host: ALL PASS (Front GC08A8 C2/C3 + Rear S5KJNS R1/R2/R3 4080x3072 ping-pong live + AE, quarantine fence)");
 +    return 0;
 +}
 diff --git a/drivers/soc/torch/FlashHw.h b/drivers/soc/torch/FlashHw.h
@@ -6286,10 +6797,25 @@ index 59020c8..8a2a138 100644
    gRootDiagnostic.last = layout->macos.last;
    return true;
 diff --git a/userland/camera-extension/ErhaiCameraExtension.m b/userland/camera-extension/ErhaiCameraExtension.m
-index 3a52023..5406fdf 100644
+index 3a52023..55300d8 100644
 --- a/userland/camera-extension/ErhaiCameraExtension.m
 +++ b/userland/camera-extension/ErhaiCameraExtension.m
-@@ -688,7 +688,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -504,8 +504,13 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+ 
+               const uint8_t *rawPtr = (const uint8_t *)(uintptr_t)(ringAddr + offset);
+               const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
++#ifdef ERHAI_BOARD_ELDEN
++              const int rot180 = (_sensor == kSm8750CameraRear) ? 0 : 1;
++#else
++              const int rot180 = 1;
++#endif
+               int ispRc = erhaiIspRenderEx(rawPtr, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
+-                                           1 /* rotate180 */, linBuf, linCap, &awb, sensorGain, &denoiseBuf,
++                                           rot180, linBuf, linCap, &awb, sensorGain, &denoiseBuf,
+                                            spec->is420v, p0, s0, p1, s1, spec->width, spec->height);
+               CVPixelBufferUnlockBaseAddress(pb, 0);
+ 
+@@ -688,7 +693,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
  {
    (void)outError;
    CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
@@ -6301,7 +6827,37 @@ index 3a52023..5406fdf 100644
    if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
      p.transportType = @((uint32_t)kErhaiTransportBuiltIn);
    if ([properties containsObject:CMIOExtensionPropertyDeviceIsSuspended]) p.suspended = @NO;
-@@ -761,8 +765,13 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -709,6 +718,9 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+ @interface ErhaiCameraProviderSource : NSObject <CMIOExtensionProviderSource>
+ @property(nonatomic, strong) CMIOExtensionProvider *provider;
+ @property(nonatomic, strong) ErhaiCameraDeviceSource *frontDevice;
++#ifdef ERHAI_BOARD_ELDEN
++@property(nonatomic, strong) ErhaiCameraDeviceSource *rearDevice;
++#endif
+ - (instancetype)initWithClientQueue:(dispatch_queue_t)clientQueue;
+ @end
+ 
+@@ -733,6 +745,19 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+     os_log_error(gLog, "addDevice(front) failed: %{public}@", err);
+     return nil;
+   }
++#ifdef ERHAI_BOARD_ELDEN
++  NSUUID *rearDevId = [[NSUUID alloc] initWithUUIDString:@"E4A10001-5C82-40C5-9001-000000000002"];
++  NSUUID *rearStrId = [[NSUUID alloc] initWithUUIDString:@"E4A10001-5C82-40C5-9002-000000000002"];
++  _rearDevice = [[ErhaiCameraDeviceSource alloc] initWithLocalizedName:@"Rear Camera"
++                                                              deviceID:rearDevId
++                                                              streamID:rearStrId
++                                                                sensor:kSm8750CameraRear];
++  if (!_rearDevice) return nil;
++  if (![_provider addDevice:_rearDevice.device error:&err]) {
++    os_log_error(gLog, "addDevice(rear) failed: %{public}@", err);
++    return nil;
++  }
++#endif
+   return self;
+ }
+ 
+@@ -761,8 +786,13 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
  {
    (void)outError;
    CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
@@ -6316,7 +6872,7 @@ index 3a52023..5406fdf 100644
  }
  
 diff --git a/userland/camera-extension/build.py b/userland/camera-extension/build.py
-index b19e836..834853e 100644
+index b19e836..15de86f 100644
 --- a/userland/camera-extension/build.py
 +++ b/userland/camera-extension/build.py
 @@ -25,7 +25,7 @@ def build(work):
@@ -6342,7 +6898,7 @@ index b19e836..834853e 100644
          'CFBundleSupportedPlatforms': ['MacOSX'],
          'LSMinimumSystemVersion': '14.0',
 -        'NSSystemExtensionUsageDescription': 'Provides the built-in front camera on OnePlus Pad 2 Pro.',
-+        'NSSystemExtensionUsageDescription': 'Provides the built-in front camera on Lenovo Legion Y700 Gen 4.' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Provides the built-in front camera on OnePlus Pad 2 Pro.',
++        'NSSystemExtensionUsageDescription': 'Provides the built-in front and rear cameras on Lenovo Legion Y700 Gen 4.' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Provides the built-in front camera on OnePlus Pad 2 Pro.',
          'CMIOExtension': {
              'CMIOExtensionMachServiceName': BUNDLE_ID,
          },
@@ -6386,3 +6942,34 @@ index 07874be..b2ba5ae 100644
  
    // CCM improves channel separation for a desaturated raw skin/red tone (R=500, G=350, B=260).
    uint8_t sr = 0, sg = 0, sb = 0;
+diff --git a/userland/camera/CameraFrame.h b/userland/camera/CameraFrame.h
+index fced0f8..2f63534 100644
+--- a/userland/camera/CameraFrame.h
++++ b/userland/camera/CameraFrame.h
+@@ -45,7 +45,12 @@ static inline int erhaiCameraRenderBgra(const Sm8750CameraLiveFrame *f,
+   if (dstW < 4u || dstH < 4u || (dstW & 1u) != 0u || (dstH & 1u) != 0u) return -1;
+   if (bgraStride < (uint64_t)dstW * 4u) return -1;
+   const float sensorGain = erhaiIspSensorGain(f->gain, f->gainUnit);
++#ifdef ERHAI_BOARD_ELDEN
++  const int rot180 = (f->sensor == kSm8750CameraRear) ? 0 : 1;
++#else
++  const int rot180 = 1;
++#endif
+   return erhaiIspRenderEx(raw, f->bytes, f->width, f->height, f->stride, f->bayer, f->black,
+-                          1 /* rotate180 */, lin, linCap, awb, sensorGain, NULL,
++                          rot180, lin, linCap, awb, sensorGain, NULL,
+                           0 /* BGRA */, bgra, bgraStride, NULL, 0, dstW, dstH);
+ }
+diff --git a/userland/camera/build.py b/userland/camera/build.py
+index f192228..8fafbe0 100644
+--- a/userland/camera/build.py
++++ b/userland/camera/build.py
+@@ -19,7 +19,7 @@ def build(output):
+     output.mkdir(parents=True, exist_ok=True)
+     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
+     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O3', '-Wall', '-Wextra', '-Werror',
+-             '-fobjc-arc', '-fblocks', '-I', str(driver)]
++             '-fobjc-arc', '-fblocks', '-I', str(driver)] + (['-DERHAI_BOARD_ELDEN=1'] if os.environ.get('ERHAI_BOARD') == 'elden' else [])
+     for name in ('CameraClient', 'main', 'App'):
+         subprocess.run([cc, *flags, '-c', str(source / (name + '.m')), '-o', str(output / (name + '.o'))], check=True)
+     app = output / 'install/Applications/ErhaiCamera.app/Contents'

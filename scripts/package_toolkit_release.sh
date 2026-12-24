@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.14.1-elden-toolkit1"
+VERSION="v0.14.1-elden-toolkit2"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -98,7 +98,7 @@ python3 scripts/check_firmware_pins.py --fw-root <your-extracted-fw-dir> --requi
 
 ## Included macOS arm64 Utilities (\`tools/\`)
 
-- \`tools/EldenStatus/EldenStatus.app\` + \`elden-refreshd\`: Menu bar control center (60–165 Hz, 80%/40–60%/bypass charge limit, rotation lock, dual USB-C & thermal telemetry)
+- \`tools/EldenStatus/EldenStatus.app\` + \`elden-refreshd\`: Menu bar control center (60–165 Hz, 80%/40–60%/bypass charge limit, 4-level rear torch, rotation lock, dual USB-C & thermal telemetry)
 - \`tools/EldenKeyboard/EldenKeyboard.app\`: 6-row Liquid Glass floating keyboard (Kernel Virtual HID, zero TCC prompts)
 - \`tools/EldenOta/elden-ota\` + \`org.elden.boot-healthy.plist\`: Atomic on-device \`BOOT.BIN\` updater & UEFI \`BOOT.PREV.BIN\` auto-rollback helper
 - \`tools/EldenHaptics/elden-haptic\`: Zero-sudo dual AW86937 linear haptics CLI
@@ -157,21 +157,29 @@ COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
   shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
 )
 
+PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.14.1-elden/*.patch | awk -F: '{s+=$2} END{print s}')"
+
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
 
-First zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.14.1\` (\`f28ed30\`)** and verified against hardware baseline **\`ee5d8b62\`**.
+Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.14.1\` (\`f28ed30\`)** and verified against hardware baseline **\`2241dacd\`** (**27/27 live selfcheck PASS, 0 FAIL, SIP enabled**).
 
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, and pure-text subsystem patches. It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
+### Highlights Since \`toolkit1\`
+- **Dual Cameras Full Bring-Up (Front GC08A8 8 MP + Rear S5KJNS 12.5 MP 4-in-1)**:
+  - Native macOS CoreMediaIO system extension (\`Front Camera\` & \`Rear Camera\` · \`Lenovo Legion Y700 Gen 4\`) under full SIP, 30 fps ping-pong DMA (36 MiB SMMU window), smooth AE + 50/60 Hz anti-banding, non-spinning poll loop (0 XNU spin warnings), per-channel saturated highlight recovery (eliminates pink/magenta ceiling lights), and verified zero-leak teardown (\`WL2868C EndEnable=0x80\`, \`AW99706 err=0\`, \`ldof1\` ON-only Wi-Fi safe).
+- **TB322FC 2-Channel Rear Torch (\`0x09\`, 500 mA hard cap)** with zero-sudo 4-level control integrated directly in \`EldenStatus.app\`.
+- **Source-Level RO-First SDCC2 microSD Controller** (\`EldenSdhcDisk\`, dual-edge hotplug + 0-power empty-slot latch).
+
 ### What's Included
 - **5 Pre-built macOS arm64 Companion Utilities** (ad-hoc signed):
-  - \`EldenStatus.app\` + \`elden-refreshd\` (60–165 Hz adaptive refresh, 80%/40–60%/bypass charge limit, rotation lock, dual USB-C & thermal monitor)
+  - \`EldenStatus.app\` + \`elden-refreshd\` (60–165 Hz adaptive refresh, 80%/40–60%/bypass charge limit, 4-level rear torch, rotation lock, dual USB-C & thermal monitor)
   - \`EldenKeyboard.app\` v3.4 (6-row Liquid Glass floating keyboard via Kernel Virtual HID)
   - \`elden-ota\` + \`org.elden.boot-healthy.plist\` (atomic on-device ESP updater with UEFI \`BOOT.PREV.BIN\` auto-rollback)
   - \`elden-haptic\` (zero-sudo dual AW86937 linear haptics CLI)
   - \`EldenUnlockPlugin.bundle\` + \`elden-unlockd\` + \`elden-unlock-ctl\` + \`restore_authdb.sh\`
-- **Subsystem-Split \`v0.14.1\` Patch Series** (\`patches/v0.14.1-elden/01..08\`, 116 files, pure text, 0 binary placeholders)
+- **Subsystem-Split \`v0.14.1\` Patch Series** (\`patches/v0.14.1-elden/01..08\`, ${PATCH_FILE_COUNT} files, pure text, 0 binary placeholders)
 - **Read-Only Pre-Flight Diagnostic Suite** (\`elden-sign-boot.py\`, \`check_firmware_pins.py\`, \`verify_release.py\`, \`restore_android_boot.sh\`)
 
 ### Call for \`TB322FC 12+256\` & External Verification Data (Issue #1)

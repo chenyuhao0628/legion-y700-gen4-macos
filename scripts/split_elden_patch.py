@@ -49,6 +49,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "drivers/board/erhai/input/",
             "drivers/soc/camera/",
+            "userland/camera/",
             "userland/camera-extension/",
             "drivers/soc/torch/",
             "drivers/common/ramblock/",

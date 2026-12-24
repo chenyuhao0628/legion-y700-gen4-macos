@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "6f08843a"
+baseline_sha8 = "2241dacd"
 
 # ============================================================================
 # Tier 1: Near-Term High ROI / Low-to-Medium Risk
@@ -299,11 +299,11 @@ acceptance = [
 id = "camera_front_gc08a8"
 tier = "T3_long"
 priority = "P3"
-status = "in_progress"
+status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
-summary = "Front GC08A8 Phase C0 (c7af8daa), C1 (be3245ca), C2 (8c301986), & C3/C3.1 (386d7802 -> 6f08843a) DONE & verified on hardware: clean-room EldenWl2868c.h + Gc08a8.h / Gc08a8Regs.h / EldenCamssC2.h / EldenCamera.cpp (Sm8750Camera with ABI v2 Sm8750CameraUserClient, 24 MiB SMMU dual-target ping-pong DMA, smooth AE + 50/60 Hz anti-banding, non-spinning msleep(1) loop, sleep-safe gSequenceLock teardown, 0 SmartSens markers) + ErhaiCameraIsp.h per-channel saturated highlight recovery (eliminates magenta ceiling-light clipping at digital=0.85..1.0) + Lenovo-branded signed arm64e ErhaiCameraExtension.systemextension in project.img/graphics.trustcache (SIP enabled). Verified live: system_profiler SPCameraDataType natively lists Front Camera (Lenovo Legion Y700 Gen 4), crisp pure-white highlights & natural skin/color, clean=1 guard=0 smmu=00000000 end=0x80 leak=1, 0 XNU spin warnings, AW99706 err=0. Remaining in track: Rear S5KJNS (50 MP) + GT9764 VCM."
+summary = "DONE & verified on hardware (2241dacd, 27/27 live selfcheck PASS): BOTH Front GC08A8 (8 MP 3264x2448 RGGB10, CSIPHY4 336 MHz, MCLK4, 0x31 -> 0x08a8) AND Rear S5KJNS (50 MP / 12.5 MP 4-in-1 4080x3072 GRBG10 stride=5104, CSIPHY3 672 MHz, MCLK3, 0x56 -> 0x38ee, ldof1 ON-only PCIe0-safe) stream at 30 fps via unified Sm8750Camera ABI v2 (36 MiB SMMU dual-target ping-pong DMA, smooth AE + 50/60 Hz anti-banding, non-spinning msleep(1), sleep-safe gSequenceLock, 0 SmartSens markers) + ErhaiCameraIsp.h per-channel saturated highlight recovery + signed arm64e Lenovo-branded ErhaiCameraExtension.systemextension (Front Camera + Rear Camera under full SIP). Verified live back-to-back Rear->Front switch with clean=1 guard=0 smmu=00000000 end=0x80 leak=1, AW99706 err=0, Wi-Fi 0 faults."
 references = [
   "ref:elden-linux/kernel/camera (GC08A8, S5KJNS, GT9764 VCM, WL2868C)",
   "ref:unixnu-elden/drivers/EldenCamera",

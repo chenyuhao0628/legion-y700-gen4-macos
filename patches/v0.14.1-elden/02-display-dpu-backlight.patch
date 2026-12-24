@@ -1,5 +1,5 @@
 diff --git a/drivers/board/erhai/backlight/Backlight.cpp b/drivers/board/erhai/backlight/Backlight.cpp
-index baa9126..d81b983 100644
+index baa9126..4492d7b 100644
 --- a/drivers/board/erhai/backlight/Backlight.cpp
 +++ b/drivers/board/erhai/backlight/Backlight.cpp
 @@ -1,8 +1,8 @@
@@ -13,7 +13,7 @@ index baa9126..d81b983 100644
  #include <IOKit/IOService.h>
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/IODeviceMemory.h>
-@@ -18,6 +18,619 @@
+@@ -18,6 +18,623 @@
  #include "Sm8750BitI2c.h"
  #include "BacklightLogic.h"
  #include "ErhaiBacklightBoard.h"
@@ -250,7 +250,7 @@ index baa9126..d81b983 100644
 +    bool syncNow(erhaibacklight::Aw99706State &outState, bool *okOut = nullptr, bool onlyIfPending = false);
 +    IOReturn request(bool powerRequest, int64_t value, bool sync);
 +    IOReturn stepRequest(intptr_t delta);
-+    IOReturn cameraPowerRequest(bool enable, uint32_t *outEn);
++    IOReturn cameraPowerRequest(uint32_t mode, uint32_t *outEn);
 +    void forceCameraPowerOffLocked(const char *why);
 +    void shutdown();
 +public:
@@ -451,8 +451,10 @@ index baa9126..d81b983 100644
 +          why, ok ? 1u : 0u, rb, eldenwl2868c::isZeroLeakEnable(rb) ? 1u : 0u);
 +}
 +
-+IOReturn ErhaiBacklight::cameraPowerRequest(bool enable, uint32_t *outEn) {
++IOReturn ErhaiBacklight::cameraPowerRequest(uint32_t mode, uint32_t *outEn) {
++    if (mode > 2u) return kIOReturnBadArgument;
 +    if (!hwLock || !stateLock || readOnlyMode) return kIOReturnNotReady;
++    const bool enable = (mode != 0u);
 +    IOLockLock(stateLock);
 +    const bool readyAwake = policy.ready && policy.systemAwake;
 +    IOLockUnlock(stateLock);
@@ -467,7 +469,9 @@ index baa9126..d81b983 100644
 +
 +    IOLockLock(hwLock);
 +    uint8_t rb = 0xffu;
-+    const bool ok = enable ? eldenwl2868c::powerOnFront(io, &rb) : eldenwl2868c::powerOffAll(io, &rb);
++    const bool ok = (mode == 1u) ? eldenwl2868c::powerOnFront(io, &rb)
++                  : (mode == 2u) ? eldenwl2868c::powerOnRear(io, &rb)
++                                 : eldenwl2868c::powerOffAll(io, &rb);
 +    camPowerDirty = enable && ok;
 +    IOLockUnlock(hwLock);
 +
@@ -482,7 +486,7 @@ index baa9126..d81b983 100644
 +    if (name && name->isEqualTo("ErhaiBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
 +    if (name && name->isEqualTo("ErhaiBacklightStep")) return stepRequest(intptr_t(p1));
 +    if (name && name->isEqualTo("EldenCameraPower")) {
-+        return cameraPowerRequest(uintptr_t(p1) != 0, reinterpret_cast<uint32_t *>(p2));
++        return cameraPowerRequest(uint32_t(uintptr_t(p1)), reinterpret_cast<uint32_t *>(p2));
 +    }
 +    return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 +}
@@ -633,7 +637,7 @@ index baa9126..d81b983 100644
  
  namespace {
  using sm8750i2c::BitI2c;
-@@ -457,3 +1070,5 @@ void ErhaiBacklight::free() {
+@@ -457,3 +1074,5 @@ void ErhaiBacklight::free() {
      if (hwLock) { IOLockFree(hwLock); hwLock = nullptr; }
      IOService::free();
  }
@@ -874,10 +878,10 @@ index d223545..388de8a 100644
  }  // namespace erhaibacklight
 diff --git a/drivers/board/erhai/backlight/EldenWl2868c.h b/drivers/board/erhai/backlight/EldenWl2868c.h
 new file mode 100644
-index 0000000..4ead02d
+index 0000000..3595115
 --- /dev/null
 +++ b/drivers/board/erhai/backlight/EldenWl2868c.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,144 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room WL2868C (@0x2f on shared i2c10/SE2) camera PMIC sequencer for
 +// Lenovo Legion Y700 Gen 4 (TB322FC / elden).
@@ -891,25 +895,36 @@ index 0000000..4ead02d
 +constexpr uint8_t kAddr = 0x2fu;
 +constexpr uint8_t kRegChipId = 0x00u;
 +constexpr uint8_t kChipId = 0x82u;
++constexpr uint8_t kRegLdo1Dvdd = 0x03u;
 +constexpr uint8_t kRegLdo2Dvdd = 0x04u;
 +constexpr uint8_t kRegLdo3Avdd = 0x05u;
++constexpr uint8_t kRegLdo4Avdd = 0x06u;
 +constexpr uint8_t kRegLdo7Dovdd = 0x09u;
 +constexpr uint8_t kRegLdoEnable = 0x0eu;
 +
 +// Verified selectors from TB322FC elden-linux wl2868c regulator contract:
-+//   LDO7 (DOVDD): 1.80 V -> sel 37  (0x25)
-+//   LDO2 (DVDD) : 1.20 V -> sel 99  (0x63)
-+//   LDO3 (AVDD) : 2.80 V -> sel 164 (0xa4)
++//   LDO7 (shared DOVDD): 1.800 V -> sel 37  (0x25)
++//   LDO2 (front DVDD)  : 1.288 V -> sel 99  (0x63)
++//   LDO3 (front AVDD)  : 2.816 V -> sel 164 (0xa4)
++//   LDO1 (rear DVDD)   : 1.128 V -> sel 79  (0x4f)
++//   LDO4 (rear AVDD)   : 2.816 V -> sel 165 (0xa5)
 +constexpr uint8_t kSelFrontDovdd = 37u;
 +constexpr uint8_t kSelFrontDvdd = 99u;
 +constexpr uint8_t kSelFrontAvdd = 164u;
++constexpr uint8_t kSelRearDovdd = 37u;
++constexpr uint8_t kSelRearDvdd = 79u;
++constexpr uint8_t kSelRearAvdd = 165u;
 +
 +constexpr uint8_t kSysEnableBit = 0x80u;
-+constexpr uint8_t kMaskLdo2 = 1u << 1;  // DVDD
-+constexpr uint8_t kMaskLdo3 = 1u << 2;  // AVDD
-+constexpr uint8_t kMaskLdo7 = 1u << 6;  // DOVDD
++constexpr uint8_t kMaskLdo1 = 1u << 0;  // Rear DVDD
++constexpr uint8_t kMaskLdo2 = 1u << 1;  // Front DVDD
++constexpr uint8_t kMaskLdo3 = 1u << 2;  // Front AVDD
++constexpr uint8_t kMaskLdo4 = 1u << 3;  // Rear AVDD
++constexpr uint8_t kMaskLdo7 = 1u << 6;  // Shared DOVDD
 +constexpr uint8_t kMaskFrontAll = kMaskLdo7 | kMaskLdo2 | kMaskLdo3;  // 0x46
 +constexpr uint8_t kEnableFrontAll = kSysEnableBit | kMaskFrontAll;    // 0xc6
++constexpr uint8_t kMaskRearAll = kMaskLdo7 | kMaskLdo1 | kMaskLdo4;   // 0x49
++constexpr uint8_t kEnableRearAll = kSysEnableBit | kMaskRearAll;      // 0xc9
 +
 +// C-NEG-8: Writable register allowlist {0x03..0x09, 0x0e} ONLY.
 +constexpr bool isAllowedWriteReg(uint8_t reg) {
@@ -967,6 +982,40 @@ index 0000000..4ead02d
 +    uint8_t rb = 0xffu;
 +    if (ok) {
 +        ok = io.readReg(kAddr, kRegLdoEnable, rb) && ((rb & kEnableFrontAll) == kEnableFrontAll);
++    }
++    if (!ok) {
++        (void)powerOffAll(io, outEn);
++        return false;
++    }
++    if (outEn) *outEn = rb;
++    return true;
++}
++
++template <class Io>
++inline bool powerOnRear(Io &io, uint8_t *outEn = nullptr) {
++    uint8_t id = 0xffu;
++    if (!io.readReg(kAddr, kRegChipId, id) || id != kChipId) {
++        if (outEn) *outEn = 0xffu;
++        return false;
++    }
++    bool ok = safeWrite(io, kRegLdo7Dovdd, kSelRearDovdd) &&
++              safeWrite(io, kRegLdo1Dvdd, kSelRearDvdd) &&
++              safeWrite(io, kRegLdo4Avdd, kSelRearAvdd);
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, uint8_t(kSysEnableBit | kMaskLdo7));
++        io.delayUs(1500u);
++    }
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, uint8_t(kSysEnableBit | kMaskLdo7 | kMaskLdo1));
++        io.delayUs(1500u);
++    }
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, kEnableRearAll);
++        io.delayUs(2000u);
++    }
++    uint8_t rb = 0xffu;
++    if (ok) {
++        ok = io.readReg(kAddr, kRegLdoEnable, rb) && ((rb & kEnableRearAll) == kEnableRearAll);
 +    }
 +    if (!ok) {
 +        (void)powerOffAll(io, outEn);

@@ -1562,28 +1562,45 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertNotIn(bad, cam_regs, f"Gc08a8Regs.h must not reference {bad}")
 
     def test_elden_camera_c3_cmio_invariants(self) -> None:
-        """Verify GC08A8 Phase C3 ABI v2 live streaming + Lenovo-branded CMIO extension invariants."""
+        """Verify Front GC08A8 + Rear S5KJNS ABI v2 live streaming, ISP highlight recovery & Lenovo CMIO invariants."""
         patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
         cam_cpp = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamera.cpp") or ""
         cam_c2 = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamssC2.h") or ""
+        s5k_h = vr._extract_patch_section(patch_text, "drivers/soc/camera/S5kjns.h") or ""
+        s5k_regs = vr._extract_patch_section(patch_text, "drivers/soc/camera/S5kjnsRegs.h") or ""
+        isp_h = vr._extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraIsp.h") or ""
+        wl_h = vr._extract_patch_section(patch_text, "drivers/board/erhai/backlight/EldenWl2868c.h") or ""
         ext_m = vr._extract_patch_section(patch_text, "userland/camera-extension/ErhaiCameraExtension.m") or ""
         ext_build = vr._extract_patch_section(patch_text, "userland/camera-extension/build.py") or ""
         for tok in (
             "Sm8750CameraUserClient",
             "kSm8750CameraRGGB",
+            "kSm8750CameraGRBG",
             "org.erhai.camera.client",
             "EldenCamLiveReady",
             "EldenCamLive:",
+            "EldenCameraS5KJNS:",
             "kSm8750CameraFront",
+            "kSm8750CameraRear",
+            "ldof1",
             "gSequenceLock",
         ):
-            self.assertIn(tok, cam_cpp, f"EldenCamera.cpp missing C3 live ABI v2 invariant: {tok}")
-        for tok in ("runLiveC2", "aeComputeNext", "aeBandLines", "ops.msleep(1u)", "kMaxArenaBytes  = 24u << 20"):
-            self.assertIn(tok, cam_c2, f"EldenCamssC2.h missing C3 live/AE invariant: {tok}")
-        for tok in ("ERHAI_BOARD_ELDEN", "Lenovo Legion Y700 Gen 4", "Legion Y700 Camera"):
-            self.assertIn(tok, ext_m, f"ErhaiCameraExtension.m missing Lenovo branding: {tok}")
+            self.assertIn(tok, cam_cpp, f"EldenCamera.cpp missing dual-cam live ABI v2 invariant: {tok}")
+        for tok in ("runLiveC2", "runLiveSensor", "rearSpec", "aeComputeNext", "aeBandLines", "ops.msleep(1u)", "kMaxArenaBytes  = 36u << 20", "kCsiphy3Base"):
+            self.assertIn(tok, cam_c2, f"EldenCamssC2.h missing dual-cam live/AE invariant: {tok}")
+        for tok in ("kExpectedChipId = 0x38eeu", "kI2cAddr        = 0x56u", "kRaw10Stride    = 5104u", "probeRear"):
+            self.assertIn(tok, s5k_h, f"S5kjns.h missing rear sensor invariant: {tok}")
+        for tok in ("kS5kjnsResetRegs", "kS5kjnsInitRegs", "kS5kjnsMode4080x3072Regs"):
+            self.assertIn(tok, s5k_regs, f"S5kjnsRegs.h missing register table: {tok}")
+        self.assertIn("erhaiIspShadePixelCcmFull", isp_h, "ErhaiCameraIsp.h missing highlight-clip recovery")
+        self.assertIn("powerOnRear", wl_h, "EldenWl2868c.h missing rear rail sequencer")
+        for tok in ("ERHAI_BOARD_ELDEN", "Lenovo Legion Y700 Gen 4", "Legion Y700 Camera", "Rear Camera", "addDevice(front)"):
+            self.assertIn(tok, ext_m, f"ErhaiCameraExtension.m missing dual-cam Lenovo branding: {tok}")
         self.assertIn("ERHAI_BOARD_ELDEN=1", ext_build)
         self.assertIn("Lenovo Legion Y700 Gen 4", ext_build)
+        for bad in ("SC820CS", "sc820cs", "SC1300CS", "sc1300cs", "SmartSens"):
+            self.assertNotIn(bad, s5k_h)
+            self.assertNotIn(bad, s5k_regs)
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

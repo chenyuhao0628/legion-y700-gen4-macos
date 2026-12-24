@@ -496,6 +496,9 @@ writable_regs = [0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0e]
 front_dovdd = [7, 0x09, 37, 1800]
 front_dvdd  = [2, 0x04, 99, 1200]
 front_avdd  = [3, 0x05, 164, 2800]
+rear_dovdd  = [7, 0x09, 37, 1800]
+rear_dvdd   = [1, 0x03, 79, 1128]
+rear_avdd   = [4, 0x06, 165, 2816]
 
 [camera.front]
 sensor = "GC08A8"
@@ -517,3 +520,23 @@ bayer = "RGGB"
 rotation_deg = 270
 active_full = [3264, 2448]
 active_bin2 = [1632, 1224]
+
+[camera.rear]
+sensor = "S5KJNS"
+cci_bus = 0
+cci_master = 0
+cci_gpios = [113, 114]
+address = 0x56
+chip_id_reg = 0x0000
+chip_id = 0x38ee
+reset_gpio = 11
+mclk = 3
+mclk_gpio = 92
+mclk_hz = 19200000
+phy = 3
+lanes = 4
+link_hz = 672000000
+raw_bits = 10
+bayer = "GRBG"
+rotation_deg = 90
+active_4in1 = [4080, 3072]
