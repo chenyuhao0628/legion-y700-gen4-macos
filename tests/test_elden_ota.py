@@ -129,7 +129,7 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
         assert _spec and _spec.loader
         _vr = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(_vr)
-        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         self.assertNotIn(
             "const_cast<uint64_t *> (&dl)",
             patch_text,
@@ -144,7 +144,7 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
         assert _spec and _spec.loader
         _vr = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(_vr)
-        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         self.assertIn("singlePair", patch_text, "DpuCursor must support 2-LM source-split singlePair mode")
         self.assertIn("lms[1].opMode", patch_text, "DpuCursor must detect LM1 source-split bit 31 via lms[1].opMode")
         import tomllib
@@ -152,6 +152,14 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
         dpu_args = cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_dpuflip"]["extra_boot_args"]
         self.assertIn("sm8750-sensors-axes=a-x+y-z", dpu_args)
         self.assertNotIn("sm8750-sensors-axes=a+x-y-z", dpu_args)
+
+    def test_ota_push_dbg3_reboot_handles_enxio_cleanly(self) -> None:
+        """Pitfall #48 guard: ota_push.sh --dbg3 --reboot must catch ENXIO OSError on reboot disconnect without hiding non-reboot errors."""
+        src = (REPO_ROOT / "scripts/ota_push.sh").read_text()
+        self.assertIn("except OSError as exc:", src)
+        self.assertIn('if rflag == "--reboot":', src)
+        self.assertIn("sys.exit(0)", src)
+        self.assertIn("raise", src)
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "macOS swiftc required for live binary tests")

@@ -343,6 +343,28 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     if "# DRAFT board contract" in board_toml or "TODO(stage1)" in board_toml or "TODO(stage2)" in board_toml:
         errors.append("boards/elden/board.toml still contains obsolete Stage 1/2 DRAFT/TODO markers")
 
+    # 3c. v0.15.0 boards/elden/gop.toml exact TB322FC panel geometry invariant (Pitfall #47)
+    gop_path = repo_root / "boards/elden/gop.toml"
+    if not gop_path.is_file():
+        errors.append("Missing required v0.15.0 panel descriptor: boards/elden/gop.toml (Pitfall #47)")
+    else:
+        gop_cfg = tomllib.loads(gop_path.read_text())
+        gop_u32 = gop_cfg.get("arm-io", {}).get("gop-display", {}).get("u32", {})
+        gop_u64 = gop_cfg.get("arm-io", {}).get("gop-display", {}).get("u64", {})
+        expected_u32 = {
+            "native-gop-display": 1,
+            "framebuffer-width": 1904,
+            "framebuffer-height": 3040,
+            "framebuffer-stride": 7616,
+            "panel-width-mm": 118,
+            "panel-height-mm": 189,
+        }
+        for k, v in expected_u32.items():
+            if gop_u32.get(k) != v:
+                errors.append(f"boards/elden/gop.toml u32.{k}={gop_u32.get(k)!r} != {v!r} (Pitfall #47)")
+        if gop_u64.get("framebuffer-base") != 0xFC800000 or gop_u64.get("framebuffer-size") != 0x2B00000:
+            errors.append("boards/elden/gop.toml u64 framebuffer-base/size mismatch (expected 0xfc800000 / 0x2b00000)")
+
     # 4. Lean user-facing READMEs & DEVELOPERS.md: links, HTML assets, CLI flags, milestone sync, bloat caps
     script_flags = collect_script_cli_flags(repo_root)
     size_caps = (
@@ -469,8 +491,8 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                 errors.append(f"KNOWN_GOOD.BOOT.BIN symlink ({target_name}) != experiments.jsonl latest KNOWN_GOOD ({latest_kg})")
 
         # Dual-repo patch & tool parity (subsystem patch series vs monolithic z2 snapshot)
-        ws_patch = ws_root / "elden-9008/patches/z2_elden_v0.14.1.patch"
-        pub_patch_dir = repo_root / "patches/v0.14.1-elden"
+        ws_patch = ws_root / "elden-9008/patches/z2_elden_v0.15.0.patch"
+        pub_patch_dir = repo_root / "patches/v0.15.0-elden"
         if ws_patch.is_file() and pub_patch_dir.is_dir():
             import importlib.util
             _sp_path = repo_root / "scripts/split_elden_patch.py"
@@ -481,9 +503,9 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             try:
                 _sp.check_parity(ws_patch, pub_patch_dir)
             except (AssertionError, ValueError, FileNotFoundError) as exc:
-                errors.append(f"DRIFT: elden-9008/patches/z2_elden_v0.14.1.patch != public patches/v0.14.1-elden/: {exc}")
+                errors.append(f"DRIFT: elden-9008/patches/z2_elden_v0.15.0.patch != public patches/v0.15.0-elden/: {exc}")
         elif ws_patch.is_file():
-            errors.append("DRIFT: missing public subsystem patch directory patches/v0.14.1-elden/")
+            errors.append("DRIFT: missing public subsystem patch directory patches/v0.15.0-elden/")
 
         for rel_ws, rel_pub in (
             ("elden-9008/scripts/verify_release.py", "scripts/verify_release.py"),

@@ -564,3 +564,42 @@ enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_perf_wifi_adapt_isp_neon_and_sdhc_no_1v8_invariants",
 ]
+
+[[pitfalls]]
+id = 46
+workspace_ids = [48]
+severity = "P0"
+subsystem = "v0150_prebuilt_userland_board_mismatch"
+summary = "Upstream v0.15.0 erhai-prebuilt-userland.tar.zst embeds OnePlus-compiled wcn7860-firmware (ERHAI_WIFI_AMSS_SIZE=6,840,384 B vs Lenovo 6,959,168 B, causing RC=1 loop and inactive en0) and OnePlus sm8750-rotated (ErhaiSensorsBoard.h); board-dependent userland tools must be recompiled with ERHAI_BOARD=elden (copying rotate/sm8750-rotated into rotate/install/usr/local/libexec/), enforced before packing by elden-pack-boot.sh."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-pack-boot.sh::token:oplus_amss_bytes_banned",
+  "scripts/builder/elden-pack-boot.sh::token:ErhaiSensorsBoard.h",
+  "test_verify_release.py::test_v0150_prebuilt_userland_board_guards_and_gop_toml",
+]
+
+[[pitfalls]]
+id = 47
+workspace_ids = [49]
+severity = "P0"
+subsystem = "v0150_gop_toml_ubwc_wifi_irq_and_ufs_rebuild"
+summary = "Upstream v0.15.0 requires boards/elden/gop.toml (1904x3040, stride 7616, 118x189 mm, 0xfc800000, 0x2b00000) for DPU/ADT; hydrating from erhai-prebuilt-kernel.tar.zst must recompile NativeUfs (persistent=False/True) to export _native_ufs_esp_rw_active for NativeRamBlock; WifiDp.h must retain Lenovo kDpBlockIdle-before-kDpBlockTcl order with WifiIrq PCIe0 MSI (irq_lost=0) alongside DpuUbwc compressed scanout + 2-LM singlePair cursor."
+enforcement = "automated_guard"
+guards = [
+  "check_docs_and_pitfalls.py::run_checks",
+  "test_verify_release.py::test_v0150_prebuilt_userland_board_guards_and_gop_toml",
+  "tablet_selfcheck.py::chunk:WIFI_MSI",
+  "tablet_selfcheck.py::chunk:DPU_FLIP",
+]
+
+[[pitfalls]]
+id = 48
+workspace_ids = [50]
+severity = "P2"
+subsystem = "ota_dbg3_reboot_enxio_handling"
+summary = "Running ota_push.sh --dbg3 --reboot drops the USB CDC-ACM device immediately when elden-ota triggers reboot, raising OSError ENXIO; ota_push.sh must catch OSError cleanly only when --reboot is set and exit 0 while still failing on non-reboot errors."
+enforcement = "automated_guard"
+guards = [
+  "scripts/ota_push.sh::token:except OSError",
+  "test_elden_ota.py::test_ota_push_dbg3_reboot_handles_enxio_cleanly",
+]

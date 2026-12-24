@@ -28,7 +28,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
 VERIFY_SCRIPT = SCRIPT_DIR / "verify_release.py"
-PATCH_PATH = REPO_ROOT / "patches/v0.14.1-elden"
+PATCH_PATH = REPO_ROOT / "patches/v0.15.0-elden"
 DEFAULT_DBG3_DEV = os.environ.get("ELDEN_DBG3_DEV", "/dev/cu.usbmodemERHAIDBG3")
 
 
@@ -285,7 +285,8 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("BT", "ioreg -rc Sm8750Bluetooth -d 1 | grep -E 'bt-state|ibs|resyncs' | head -n 6"),
         ("BL", "ioreg -rc ErhaiBacklight -d 1 | grep -E 'backlight-chip|aw99706-code|aw99706-error' | head -n 6"),
         ("AUDIO", "ioreg -rc ErhaiAudio -d 1 | grep -E 'EldenAudio|PlaybackAmplifiers|PlaybackLastDroppedFrames' | head -n 6"),
-        ("DPU_FLIP", "ioreg -rc Sm8750Dpu -d 1 | grep -E 'dpu-underruns|cursor-ready|frames-flipped' | head -n 6"),
+        ("DPU_FLIP", "ioreg -rc Sm8750Dpu -d 1 | grep -E 'dpu-underruns|cursor-ready|compressed-flips|dpu-flips' | head -n 6"),
+        ("WIFI_MSI", "sysctl -n machdep.sm8750_wifi_datapath 2>/dev/null || true"),
         ("CAM_C1", "ioreg -rc Sm8750Camera -d 1 | grep -E 'EldenCamC1|ZeroLeak|EndEnable' | head -n 6"),
         ("HAPTICS", "ioreg -rc ErhaiButtons -d 1 | grep -E 'EldenHapticsReadyMask|EldenHapticsErrors' | head -n 4"),
         ("PEN", "ioreg -rc ErhaiTouch -d 1 | grep -E 'EldenPenEnabled|EldenPenRangeDrops' | head -n 4"),
@@ -422,11 +423,26 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
     if dpu:
         m_ur = re.search(r'"sm8750-dpu-underruns"\s*=\s*(\d+)', dpu)
         m_cr = re.search(r'"sm8750-dpu-cursor-ready"\s*=\s*(Yes|No)', dpu)
+        m_cf = re.search(r'"sm8750-dpu-compressed-flips"\s*=\s*(\d+)', dpu)
         if m_ur and int(m_ur.group(1)) > 0:
             rep.fail("DPU Zero-Copy Flip & 2-LM Cursor", f"sm8750-dpu-underruns={m_ur.group(1)} (>0! check singlePair cursor)")
         elif m_ur:
             cr_str = f", cursor-ready={m_cr.group(1)}" if m_cr else ""
-            rep.ok("DPU Zero-Copy Flip & 2-LM Cursor", f"underruns=0{cr_str}")
+            ubwc_str = f", ubwc-flips={m_cf.group(1)}" if m_cf else ""
+            rep.ok("DPU Zero-Copy Flip & 2-LM Cursor", f"underruns=0{cr_str}{ubwc_str}")
+
+    wmsi = section("WIFI_MSI")
+    if wmsi:
+        m_irq = re.search(r"\birq=(\d+)\b", wmsi)
+        m_lost = re.search(r"\birq_lost=(\d+)\b", wmsi)
+        if m_irq and m_lost:
+            irq_n, lost_n = int(m_irq.group(1)), int(m_lost.group(1))
+            if lost_n > 0:
+                rep.fail("Wi-Fi PCIe0 MSI (WifiIrq)", f"irq={irq_n}, irq_lost={lost_n} (>0!)")
+            elif irq_n > 0:
+                rep.ok("Wi-Fi PCIe0 MSI (WifiIrq)", f"irq={irq_n}, irq_lost=0")
+            else:
+                rep.warn("Wi-Fi PCIe0 MSI (WifiIrq)", f"irq=0 (polling fallback? {wmsi[:100]})")
 
     cam = section("CAM_C1")
     if cam:

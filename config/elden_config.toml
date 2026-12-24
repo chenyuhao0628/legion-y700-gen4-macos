@@ -15,11 +15,11 @@ display_stride = 7616
 [hosts]
 # Override via environment variables (ELDEN_BUILD_HOST, ELDEN_REPO, ELDEN_OUT, etc.)
 build_ssh = "builder"
-repo_dir = "/data/elden-macos/onepluspad-2pro-macos-v0.14.1"
-out_dir = "/data/elden-macos/out-desktop"
-release_dir = "/data/elden-macos/release"
+repo_dir = "/data/elden-macos/onepluspad-2pro-macos-v0.15.0"
+out_dir = "/data/elden-macos/out-v0.15.0"
+release_dir = "/data/elden-macos/elden-v0.15.0-release"
 inputs_dir = "/data/elden-macos/inputs"
-docker_image = "gunyahvm-macos-kit-build:1a685a24600754c0"
+docker_image = "erhai-macos-build:72bd104aabefd5bd"
 
 [avb_redlines]
 # Route 1 Green Lock (flash_locked=1) absolute invariants — NEVER violate
@@ -90,6 +90,7 @@ vpu35_mbn_bytes = 2392776
 vpu35_mbn_name = "Sm8750Video-elden/vpu35_4v.mbn"
 oplus_zap_sha256_banned = "06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7f75cc6b3746"
 oplus_amss_sha256_banned = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
+oplus_amss_bytes_banned = 6840384
 oplus_vpu35_sha256_banned = "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65"
 aw88461_acf_name = "aw882xx_acf.bin"
 aw88461_acf_bytes = 1792

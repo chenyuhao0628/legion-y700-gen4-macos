@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`923cbc89`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · 6 MiB Adreno 830 GPU LLCC + IFPC -28.2% idle power · zero-delay DPU readiness · traffic-adaptive Wi-Fi polling (-20% RTT / +23% UL) · -20.7% touch SPI read latency · 2× ARM NEON camera ISP · zero-churn `elden-refreshd` with dynamic lockscreen display sync · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · 2-ch `0x09` 500 mA rear torch · RO-first SDCC2 microSD · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C charge protection · AP501U stylus · Dual Cameras GC08A8 + S5KJNS 30 fps CMIO · `asmb` SIP parity with kernel `0x86f` / `csrutil disabled`)
+> Verified `KNOWN_GOOD` build: **`d05d2671`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.15.0` TurnipMetal · 100% DPU UBWC 5.0 compressed flip + 2-LM singlePair HW cursor with 0 underruns · 6 MiB Adreno 830 LLCC + IFPC · Wi-Fi PCIe0 MSI zero-loss IRQs · -20.7% touch SPI latency · 2× ARM NEON camera ISP · zero-churn `elden-refreshd` lockscreen sync · atomic `elden-ota` + UEFI rollback · dual AW86937 haptics · 2-ch `0x09` 500 mA rear torch · RO SDCC2 microSD · dual AW88461 speakers + WCD9395 mics · 80%/40–60%/bypass + 45°C charge protection · AP501U stylus · Dual Cameras GC08A8 + S5KJNS 30 fps CMIO · `asmb` SIP `0x86f` / `csrutil disabled`)
 
 ---
 
@@ -39,7 +39,7 @@
 | --- | :---: | --- |
 | **3K 16:10 Retina Display & 60–165 Hz Adaptive Refresh** | ✅ Works | Native `3040×1904` 16:10 Retina + full-screen DPU hardware zero-copy flip + 2-LM `singlePair` HW cursor (0 underruns across LM0/seam/LM1); menu-bar switching across 60–165 Hz + automatic idle drop to 60 Hz |
 | **Night Shift, Auto-Brightness & Auto-Rotation** | ✅ Works | Hardware Night Shift (persists across sleep), ambient light sensor auto-brightness, and 4-way IMU auto-rotation (right-handed `a-x+y-z` verified across all 4 edges) with one-click rotation lock |
-| **GPU Acceleration & 4K Hardware Video** | ✅ Works | Adreno 830 Metal (measured 1.76 TFLOPS FP32 FMA, 45.3 GB/s Triad, 717× shader cache speedup, `sm8750-gpu-wire-workers=4`) and hardware video decode/encode |
+| **GPU Acceleration & 4K Hardware Video** | ✅ Works | Adreno 830 native **TurnipMetal** (45 ms cold open, 21.9 µs submit -88.7%, measured 1.88 TFLOPS FP32 FMA +75.1%, 6 MiB LLCC + IFPC) and Iris VPU 3.5 hardware video decode/encode |
 | **Direct Multi-Touch, OSK & Active Stylus** | ✅ Works | Native multi-touch, **EldenKeyboard `v3.4`**, and **EldenStatus**; clean-room **AP501U** SPI HID (`19040×30400`, 4095 pressure, ±60° tilt; live pen-on-glass drawing verified without Bluetooth pairing) |
 | **Dual Linear Haptics, Rear Torch & On-Device OTA** | ✅ Works | Dual AW86937 actuators (`0x5A/0x5B`, `0x9370`, 7.0 V boost cap, zero-sudo `elden-haptic`); PM8550 rear torch (TB322FC `led-sources=<1 4>` 2-ch `0x09`, 500 mA cap, zero-sudo 4-level control in `EldenStatus`); hardware-fenced `EldenEspDisk` & atomic `elden-ota` (UEFI `BOOT.PREV.BIN` auto-rollback) |
 | **Built-In microSD / TF Reader (SDCC2)** | 🚧 RO Ready | Source-level `EldenSdhcDisk` (`ldob9`/`ldob8`, SDHCI-MSM v5 `0x7202`, RO-first `elden-sdhc=1`, dual-edge hotplug + 0-power empty-slot latch) verified online; pending physical TF card mount test |
@@ -71,11 +71,11 @@ See [docs/DEVELOPERS.md](docs/DEVELOPERS.md) for the complete technical layout a
    ```bash
    python3 scripts/check_firmware_pins.py --fw-root <your-firmware-dir> --require-video --require-audio
    ```
-2. **Clone upstream (`v0.14.1`), apply the `elden` patch & board files, and build**:
+2. **Clone upstream (`v0.15.0`), apply the `elden` patch & board files, and build**:
    ```bash
    git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-   git checkout f28ed30
-   git apply <this-repo>/patches/v0.14.1-elden/*.patch
+   git checkout c5dee36
+   git apply <this-repo>/patches/v0.15.0-elden/*.patch
    cp -r <this-repo>/boards/elden boards/
    <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project
    ```

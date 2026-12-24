@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "923cbc89"
+baseline_sha8 = "d05d2671"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -129,7 +129,7 @@ scope = ["userspace", "infra"]
 title = "Zero-Proprietary-Firmware Toolkit Release, Subsystem Patch Split & macOS CI"
 summary = "DONE (75dc877 -> 062b5775): Split monolithic elden patch into 8 subsystem-ordered pure-text patches (133 files, 100% byte-identical parity check), added GitHub Actions macos-latest arm64 build+test CI job for all companion Swift/C tools, and published first zero-proprietary-firmware GitHub Release v0.14.1-elden-toolkit2 (5 arm64 tools + pre-flight diagnostic suite + SHA256SUMS)."
 references = [
-  "repo:patches/v0.14.1-elden/series",
+  "repo:patches/v0.15.0-elden/series",
   "repo:scripts/split_elden_patch.py",
   "repo:scripts/package_toolkit_release.sh",
   "repo:.github/workflows/ci.yml",
@@ -292,7 +292,7 @@ title = "Upstream onepluspad-2pro-macos v0.14.1+ Patch Baseline Alignment"
 summary = "DONE (e2c5c2a4 -> 969fa513): Isolated z2 v0.14.1 build tree established, all 18 elden drivers compiled cleanly with ERHAI_BOARD=elden + ELDEN_SAFETY_GUARD_V2, 0-fuzz patch verified on upstream f28ed30, and live 20/20 selfcheck promoted to KNOWN_GOOD."
 references = [
   "upstream:CHANGELOG.md (v0.14.1)",
-  "repo:patches/v0.14.1-elden/series",
+  "repo:patches/v0.15.0-elden/series",
 ]
 safety_gates = [
   "Zero binary diff placeholders; pure-text patch only (Pitfall #25)",
@@ -640,7 +640,7 @@ status = "in_progress"
 risk = "medium"
 scope = ["kernel"]
 title = "P5: WCN7851 Wi-Fi Data Path GIC MSI Interrupts, TSO & 802.11be (EHT)"
-summary = "Migrate Sm8750Wifi WBM/RX/TX data path from fixed 2 ms single-thread polling to true GIC PCIe0 MSI interrupt-driven wakeup with bounded NAPI-style batching; evaluate TSO/LRO offload and 802.11be (EHT / Wi-Fi 7) support."
+summary = "P5a+P5b DONE (97a08524 -> d05d2671 #88): Traffic-adaptive WBM/RX polling + upstream v0.15.0 WifiIrq PCIe0 MSI interrupt datapath verified live on TB322FC (57,331 IRQs, irq_lost=0, 1.361 ms min gateway RTT, 0 Q6-SFR/SMMU bank 81 faults); TSO/LRO offload and 802.11be (EHT) remain future work."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P5)",
   "upstream:drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp",
@@ -666,7 +666,7 @@ title = "P6: NT36536 / AP501U Hardware QUPv3 GENI SE4 SPI Migration"
 summary = "Migrate NT36536 touch and AP501U stylus SPI4 (GPIO 48..51) from CPU GPIO bit-bang (~1008 us/80B read, 357-451 ms cold-wake FW reload) to SM8750 hardware QUPv3 GENI SE4 SPI (FIFO/DMA) with automatic GPIO bit-bang fallback."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P6)",
-  "repo:patches/v0.14.1-elden/03-touch-pen-vkbd.patch",
+  "repo:patches/v0.15.0-elden/03-touch-pen-vkbd.patch",
   "upstream:drivers/board/erhai/touch/Nt36536.cpp",
 ]
 safety_gates = [
@@ -710,7 +710,7 @@ title = "P8: Dual-Stage Thermal Curve, Sustained GPU/CPU Profiling & Turnip/HWSC
 summary = "Profile synchronized GPU MHz, CPU MHz, TSENS0/1/2, and XO NTC traces to separate thermal throttling from Turnip ir3 limits behind 1,757 GFLOPS; refine 85C step-wise passive ceiling into dual-stage die-transient + XO skin-temp control while tracking Turnip ir3 and GMU hwsched."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P8)",
-  "repo:patches/v0.14.1-elden/05-power-charge-thermal.patch",
+  "repo:patches/v0.15.0-elden/05-power-charge-thermal.patch",
   "upstream:drivers/soc/thermal/ThermalEnvelope.h",
 ]
 safety_gates = [
@@ -729,7 +729,7 @@ status = "in_progress"
 risk = "high"
 scope = ["kernel"]
 title = "P9: DPU UBWC 5.0 Compressed Zero-Copy Scanout & Multi-Plane YUV Overlay"
-summary = "Prototype DPU SSPP UBWC 5.0 compressed framebuffer scanout (cutting ~3.8 GB/s 165 Hz linear DDR scanout bandwidth) and multi-plane VIG YUV NV12 hardware video overlay; upstream v0.15.0 introduces TurnipMetal + DpuUbwc.h compressed scanout (tracked via upstream_v0150_turnipmetal_rebase)."
+summary = "P9a UBWC 5.0 DONE (d05d2671 #88): Upstream v0.15.0 DpuUbwc.h compressed zero-copy scanout verified live on TB322FC (5,046/5,046 = 100% compressed flips, 0 underruns, 2-LM singlePair cursor-ready=Yes, pixel-perfect gop-shot, s2idle state=3 PASS); multi-plane VIG YUV NV12 hardware video overlay remains future ABI work."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P9)",
   "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.h",
@@ -748,11 +748,11 @@ acceptance = [
 id = "upstream_v0150_turnipmetal_rebase"
 tier = "T1_near"
 priority = "P0"
-status = "in_progress"
+status = "done"
 risk = "medium"
 scope = ["kernel", "userland", "build", "docs"]
 title = "Upstream v0.15.0 (TurnipMetal) Rebase & TB322FC Verification"
-summary = "Rebase elden 138-file patch series onto upstream onepluspad-2pro-macos v0.15.0 (c5dee36, 34 overlapping files, 0 deleted/new collisions) in an isolated prebuilt-backed workspace: adopts native TurnipMetal (3.4x MotionMark, -88% GPU submit latency, -96% cold GPU open, -30 MB BOOT.BIN), DPU UBWC 5.0 compressed scanout (DpuUbwc.h), interrupt-driven Wi-Fi/USB/Buttons (WifiIrq.h), dynamic CPU/GPU/DDR DVFS, XNU shared-cache retry & log-string fixes, USB audio/HID, and rotation-following stereo while preserving all 45 TB322FC hardware redlines and OTA-only sda19-safe upgrades."
+summary = "DONE (d05d2671 #88 -> KNOWN_GOOD): Rebased all 138 elden patched files onto upstream v0.15.0 (c5dee36, 0-fuzz patches/v0.15.0-elden/) in isolated prebuilt-backed z2 tree: TurnipMetal (45.08 ms cold open -90.6%, 21.9 us submit -88.7%, 1,879.9 GFLOPS FP32 FMA +75.1%, 137.9 MB BOOT.BIN -30 MB), 100% DpuUbwc compressed flips (5,046/5,046, 0 underruns), WifiIrq PCIe0 MSI (57,331 IRQs, 0 lost, 1.361 ms min RTT), dual cameras GC08A8+S5KJNS PASS, physical s2idle state=3 wake/unlock PASS (7.68 ms GPU resume, 3.13 W idle), and Pitfalls #46-#48 encoded."
 references = [
   "upstream:docs/METAL.md (v0.15.0 TurnipMetal)",
   "upstream:CHANGELOG.md (v0.15.0 c5dee36)",

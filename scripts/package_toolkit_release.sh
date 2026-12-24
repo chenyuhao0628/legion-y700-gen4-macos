@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.14.1-elden-toolkit2"
+VERSION="v0.15.0-elden-toolkit3"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -72,7 +72,8 @@ done
 
 cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
 cp "$REPO_ROOT/boards/elden/board.toml" "$STAGE/boards/elden/"
-cp -R "$REPO_ROOT/patches/v0.14.1-elden" "$STAGE/patches/"
+cp "$REPO_ROOT/boards/elden/gop.toml" "$STAGE/boards/elden/"
+cp -R "$REPO_ROOT/patches/v0.15.0-elden" "$STAGE/patches/"
 cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/SECURITY.md" "$STAGE/"
 
 cat > "$STAGE/README-TOOLKIT.md" <<EOF
@@ -81,7 +82,7 @@ cat > "$STAGE/README-TOOLKIT.md" <<EOF
 **Zero proprietary binaries included**: This archive contains ONLY open-source
 (\`BSD-2-Clause-Patent\`) macOS arm64 companion utilities, read-only pre-flight
 verification scripts, board metadata, and pure-text subsystem patches on top of
-upstream \`onepluspad-2pro-macos\` \`v0.14.1\` (\`f28ed30\`).
+upstream \`onepluspad-2pro-macos\` \`v0.15.0\` (\`c5dee36\`).
 
 It contains **NO** Apple macOS images/kernels/frameworks, **NO** Lenovo/Qualcomm
 firmware blobs, and **NO** Firehose programmers.
@@ -108,8 +109,8 @@ python3 scripts/check_firmware_pins.py --fw-root <your-extracted-fw-dir> --requi
 
 \`\`\`bash
 git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-git checkout f28ed30
-git apply <this-bundle>/patches/v0.14.1-elden/*.patch
+git checkout c5dee36
+git apply <this-bundle>/patches/v0.15.0-elden/*.patch
 cp -r <this-bundle>/boards/elden boards/
 \`\`\`
 EOF
@@ -157,12 +158,12 @@ COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
   shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
 )
 
-PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.14.1-elden/*.patch | awk -F: '{s+=$2} END{print s}')"
+PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.15.0-elden/*.patch | awk -F: '{s+=$2} END{print s}')"
 
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
 
-Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.14.1\` (\`f28ed30\`)** and verified against hardware baseline **\`062b5775\`** (**27/27 live selfcheck PASS, 0 FAIL, kernel SIP \`0x86f\` / \`csrutil disabled\`**).
+Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal)** and verified against hardware baseline **\`d05d2671\`** (**29/29 live selfcheck PASS, 0 FAIL, kernel SIP \`0x86f\` / \`csrutil disabled\`**).
 
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, and pure-text subsystem patches. It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
@@ -179,7 +180,7 @@ Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-
   - \`elden-ota\` + \`org.elden.boot-healthy.plist\` (atomic on-device ESP updater with UEFI \`BOOT.PREV.BIN\` auto-rollback)
   - \`elden-haptic\` (zero-sudo dual AW86937 linear haptics CLI)
   - \`EldenUnlockPlugin.bundle\` + \`elden-unlockd\` + \`elden-unlock-ctl\` + \`restore_authdb.sh\`
-- **Subsystem-Split \`v0.14.1\` Patch Series** (\`patches/v0.14.1-elden/01..08\`, ${PATCH_FILE_COUNT} files, pure text, 0 binary placeholders)
+- **Subsystem-Split \`v0.15.0\` Patch Series** (\`patches/v0.15.0-elden/01..08\`, ${PATCH_FILE_COUNT} files, pure text, 0 binary placeholders)
 - **Read-Only Pre-Flight Diagnostic Suite** (\`elden-sign-boot.py\`, \`check_firmware_pins.py\`, \`verify_release.py\`, \`restore_android_boot.sh\`)
 
 ### Call for \`TB322FC 12+256\` & External Verification Data (Issue #1)

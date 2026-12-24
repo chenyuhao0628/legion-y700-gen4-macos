@@ -35,10 +35,10 @@ done
 
 [[ -f "$CONFIG" ]] || { echo "ERROR: config not found: $CONFIG" >&2; exit 1; }
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.14.1}"
-OUT="${ELDEN_OUT:-/data/elden-macos/out-desktop}"
+REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.15.0}"
+OUT="${ELDEN_OUT:-/data/elden-macos/out-v0.15.0}"
 INP="${ELDEN_INP:-/data/elden-macos/inputs}"
-REL="${ELDEN_REL:-/data/elden-macos/release}"
+REL="${ELDEN_REL:-/data/elden-macos/elden-v0.15.0-release}"
 ROOT_UUID="${ELDEN_ROOT_UUID:-A1F403C5-3F35-493E-9265-223E2549ECF9}"
 
 if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
@@ -47,11 +47,43 @@ if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
 fi
 cd "$REPO"
 
-# Prebuilt XNU 27.3 kernel.macho & UEFI FD remain pinned to the shared v0.14.0 archive layout.
+# Prebuilt XNU 27.3 kernel.macho from upstream v0.15.0 archive layout.
 if [[ ! -f "$OUT/builder/out/k27/kernel.macho" ]]; then
-  echo "[1/5] Restoring prebuilt kernel.macho from erhai-prebuilt-kernel.tar.zst..."
-  tar --zstd -xf "$INP/prebuilt/v0.14.0/erhai-prebuilt-kernel.tar.zst" -C "$OUT" builder/out/k27/kernel.macho
+  echo "[1/5] Restoring prebuilt kernel.macho from v0.15.0 erhai-prebuilt-kernel.tar.zst..."
+  tar --zstd -xf "$INP/prebuilt/v0.15.0/erhai-prebuilt-kernel.tar.zst" -C "$OUT" builder/out/k27/kernel.macho
 fi
+
+# Pitfall #46 & #47 guard: block missing boards/elden/gop.toml and unadapted OnePlus prebuilt userland binaries
+python3 - "$CONFIG" "$OUT" <<'PY'
+import struct, sys, tomllib
+from pathlib import Path
+cfg = tomllib.loads(Path(sys.argv[1]).read_text())
+out = Path(sys.argv[2])
+if not Path("boards/elden/gop.toml").is_file():
+    sys.exit("ABORT (Pitfall #47): missing boards/elden/gop.toml required by v0.15.0 DPU/ADT")
+wf = out / "wifi/install/usr/local/libexec/wcn7860-firmware"
+if wf.is_file():
+    data = wf.read_bytes()
+    lenovo_sz = struct.pack("<Q", int(cfg["firmware"]["wifi_amss_bytes"]))
+    oplus_sz = struct.pack("<Q", int(cfg["firmware"].get("oplus_amss_bytes_banned", 6840384)))
+    if oplus_sz in data or lenovo_sz not in data:
+        sys.exit(
+            "ABORT (Pitfall #46): wcn7860-firmware embeds OnePlus amss20.bin size instead of Lenovo 6959168 B; "
+            "rebuild wifi.py services with ERHAI_BOARD=elden before packing!"
+        )
+rot_inst = out / "rotate/install/usr/local/libexec/sm8750-rotated"
+rot_built = out / "rotate/sm8750-rotated"
+if rot_inst.is_file():
+    if not (out / "rotate/ErhaiSensorsBoard.h").is_file():
+        sys.exit(
+            "ABORT (Pitfall #46): missing $OUT/rotate/ErhaiSensorsBoard.h; "
+            "rebuild sm8750-rotated with ERHAI_BOARD=elden (never ship OnePlus prebuilt sm8750-rotated)!"
+        )
+    if rot_built.is_file() and rot_inst.read_bytes() != rot_built.read_bytes():
+        sys.exit(
+            "ABORT (Pitfall #46): $OUT/rotate/install/usr/local/libexec/sm8750-rotated is stale vs $OUT/rotate/sm8750-rotated!"
+        )
+PY
 
 eval "$(python3 - "$CONFIG" "$PROFILE" "$VERBOSE_BOOT" <<'PY'
 import shlex, sys, tomllib

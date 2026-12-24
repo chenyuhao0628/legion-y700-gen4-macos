@@ -1,5 +1,5 @@
 diff --git a/tools/boot-build-kc.py b/tools/boot-build-kc.py
-index 43a93e1..ecae73f 100644
+index a838400..df87924 100644
 --- a/tools/boot-build-kc.py
 +++ b/tools/boot-build-kc.py
 @@ -16,7 +16,8 @@ import tomllib
@@ -12,7 +12,7 @@ index 43a93e1..ecae73f 100644
  ADT = ROOT / "boot/adt"
  BASE_ARGS = "-v pstore-console=0xAFFFA0000 pstore-console-size=0x40000"
  # The build carries no tablet's identity. XNU derives the hardware UUID (and the Bluetooth address) from
-@@ -39,7 +40,7 @@ def abl_dtb(path, work, splash_region):
+@@ -40,7 +41,7 @@ def abl_dtb(path, work, splash_region):
  def board_dts():
      """The board DTS with a placeholder memory node: DarwinLoader sets the RAM properties of /chosen from ABL's live
      device tree at boot."""
@@ -21,7 +21,7 @@ index 43a93e1..ecae73f 100644
      marker = "/* XNU_RAM_REG */"
      node = re.search(r'\bmemory@([\da-fA-F]+)\s*\{[^}]*?' + re.escape(marker), template)
      if node is None or template.count(marker) != 1:
-@@ -59,7 +60,7 @@ def board_dtb(work, output):
+@@ -60,7 +61,7 @@ def board_dtb(work, output):
  def loader_shim(work, fd_size, appended_bytes):
      """The loader that starts the FD; it encodes the FD's size and that of a payload appended to it."""
      tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
@@ -72,10 +72,10 @@ index cce3f9f..4729411 100644
  
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
 diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
-index ab4e253..7549b18 100644
+index 7bd8339..3af4d13 100644
 --- a/tools/build-support/desktop.py
 +++ b/tools/build-support/desktop.py
-@@ -23,7 +23,7 @@ BUNDLE = 'NativeAdrenoMetal.bundle'
+@@ -23,7 +23,7 @@ BUNDLE = 'TurnipMetal.bundle'
  # Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
  # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed.
  PROJECT_MOUNTS = (
@@ -129,7 +129,7 @@ index ab4e253..7549b18 100644
      add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
      add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index cf57005..62a2bd9 100644
+index 0d6c6fd..969dfc1 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
 @@ -197,12 +197,12 @@ def compile_graphics(root):

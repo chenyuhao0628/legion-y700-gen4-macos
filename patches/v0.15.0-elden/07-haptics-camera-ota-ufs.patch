@@ -278,19 +278,19 @@ index 0000000..041106c
 +
 +} // namespace eldenhaptics
 diff --git a/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp b/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp
-index ac341be..d057bc1 100644
+index 88cc39c..d30a064 100644
 --- a/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp
 +++ b/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp
-@@ -29,6 +29,8 @@
- #include "HidReports.h"
+@@ -31,6 +31,8 @@
  #include "PowerKey.h"
+ #include "Sm8750PmicIrq.h"
  #include <Sm8750PowerContract.h>
 +#include <Sm8750BitI2c.h>
 +#include "EldenHaptics.h"
  
  using namespace erhaibuttons;
  using namespace sm8750spmi;
-@@ -40,6 +42,93 @@ volatile int32_t erhai_buttons_stage = 0;
+@@ -42,6 +44,93 @@ volatile int32_t erhai_buttons_stage = 0;
  
  namespace {
  
@@ -384,7 +384,7 @@ index ac341be..d057bc1 100644
  struct Args {
    uint32_t level;   // erhai-buttons
  };
-@@ -162,6 +251,15 @@ class ErhaiButtons : public IOService {
+@@ -210,6 +299,15 @@ class ErhaiButtons : public IOService {
    IOLock *fLock = nullptr;
    bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
    uint32_t fSleeps = 0;
@@ -400,7 +400,7 @@ index ac341be..d057bc1 100644
  
    bool probeKeys();
    bool publishButtons();
-@@ -178,6 +276,7 @@ public:
+@@ -229,6 +327,7 @@ public:
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
    IOReturn setPowerState(unsigned long state, IOService *device) override;
@@ -408,7 +408,7 @@ index ac341be..d057bc1 100644
  };
  
  OSDefineMetaClassAndStructors(ErhaiButtons, IOService)
-@@ -209,6 +308,7 @@ bool ErhaiButtons::start(IOService *provider)
+@@ -259,6 +358,7 @@ bool ErhaiButtons::start(IOService *provider)
    }
    thread_deallocate(thread);
    fRunning = true;
@@ -416,15 +416,15 @@ index ac341be..d057bc1 100644
    registerService();
    stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
    setProperty("erhai-buttons-stage", uint64_t(uint32_t(erhai_buttons_stage)), 32);
-@@ -495,6 +595,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+@@ -587,6 +687,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
      }
      const bool parked = fParked;
      IOLockUnlock(fLock);
 +    standbyHaptics();
      fWentOff = true;
      note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
-          parked ? "the poll thread is parked (the kernel reads the power key while suspended)"
-@@ -508,6 +609,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+          parked ? "the key thread is parked (the kernel reads the power key while suspended)"
+@@ -600,6 +701,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
    __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
    IOLockWakeup(fLock, &fSleepWanted, false);
    IOLockUnlock(fLock);
@@ -432,7 +432,7 @@ index ac341be..d057bc1 100644
    return sm8750power::kAckNow;
  }
  
-@@ -554,3 +656,74 @@ void ErhaiButtons::describe(uint64_t seconds)
+@@ -646,3 +748,74 @@ void ErhaiButtons::describe(uint64_t seconds)
    }
    OSSafeReleaseNULL(interfaces);
  }
@@ -5328,10 +5328,10 @@ index 0000000..32de83d
 +
 +}  // namespace eldencamc2
 diff --git a/drivers/soc/camera/ErhaiCameraIsp.h b/drivers/soc/camera/ErhaiCameraIsp.h
-index 6210d4c..f628504 100644
+index a1a6e06..4f54e16 100644
 --- a/drivers/soc/camera/ErhaiCameraIsp.h
 +++ b/drivers/soc/camera/ErhaiCameraIsp.h
-@@ -19,6 +19,10 @@
+@@ -20,6 +20,10 @@
  #include <dispatch/dispatch.h>
  #endif
  
@@ -5342,7 +5342,19 @@ index 6210d4c..f628504 100644
  typedef struct {
    float gainR;
    float gainB;
-@@ -258,12 +262,36 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
+@@ -176,7 +180,11 @@ static inline const ErhaiIspSensorParams *erhaiIspSensorParams(uint32_t sensor)
+ {
+   static const ErhaiIspSensorParams kParams[3] = {
+       {0, {0, 0, 0, 0, 0, 0, 0, 0, 0}},
++#ifdef ERHAI_BOARD_ELDEN
++      {0, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraRear (1): TB322FC S5KJNS native 0-deg */
++#else
+       {1, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraRear (1) */
++#endif
+       {1, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraFront (2) */
+   };
+   if (sensor != kSm8750CameraRear && sensor != kSm8750CameraFront) return NULL;
+@@ -295,12 +303,36 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
    const uint32_t h = job->srcH;
    const uint32_t groups = w >> 2;
    const uint32_t blk = job->black;
@@ -5380,7 +5392,7 @@ index 6210d4c..f628504 100644
          uint32_t v[4];
          sm8750Raw10Group(line + (size_t)g * 5u, v);
          dst[g * 4u + 0u] = (uint16_t)(v[0] > blk ? v[0] - blk : 0u);
-@@ -272,7 +300,23 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
+@@ -309,7 +341,23 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
          dst[g * 4u + 3u] = (uint16_t)(v[3] > blk ? v[3] - blk : 0u);
        }
      } else {
@@ -5405,7 +5417,7 @@ index 6210d4c..f628504 100644
          uint32_t v[4];
          sm8750Raw10Group(line + (size_t)g * 5u, v);
          const uint32_t rx = w - 1u - g * 4u;
-@@ -503,12 +547,14 @@ static inline void erhaiIspSampleRgb(const uint16_t *lin, uint32_t srcW, uint32_
+@@ -540,12 +588,14 @@ static inline void erhaiIspSampleRgb(const uint16_t *lin, uint32_t srcW, uint32_
    *outB = erhaiIspClampU32(bv, 0u, 1023u);
  }
  
@@ -5425,7 +5437,7 @@ index 6210d4c..f628504 100644
  {
    int32_t ar = (int32_t)((lr * mulR) >> 10);
    int32_t ag = (int32_t)((lg * mulG) >> 10);
-@@ -517,6 +563,30 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+@@ -554,6 +604,30 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
    if (ag > 4095) ag = 4095;
    if (ab > 4095) ab = 4095;
  
@@ -5456,7 +5468,7 @@ index 6210d4c..f628504 100644
    const int32_t cr = erhaiIspClampI32((ccm->rr * ar + ccm->rg * ag + ccm->rb * ab + 128) >> 8, 0, 4095);
    const int32_t cg = erhaiIspClampI32((ccm->gr * ar + ccm->gg * ag + ccm->gb * ab + 128) >> 8, 0, 4095);
    const int32_t cb = erhaiIspClampI32((ccm->br * ar + ccm->bg * ag + ccm->bb * ab + 128) >> 8, 0, 4095);
-@@ -525,6 +595,14 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+@@ -562,6 +636,14 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
    *b8 = lut[cb];
  }
  
@@ -5471,7 +5483,7 @@ index 6210d4c..f628504 100644
  static inline void erhaiIspShadePixel(uint32_t lr, uint32_t lg, uint32_t lb,
                                        uint32_t mulR, uint32_t mulG, uint32_t mulB,
                                        const uint8_t *lut,
-@@ -557,8 +635,124 @@ typedef struct {
+@@ -594,8 +676,124 @@ typedef struct {
    uint32_t strips;
    int is420v;
    int useBilinear;
@@ -5596,7 +5608,7 @@ index 6210d4c..f628504 100644
  static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t by0, uint32_t by1)
  {
    const uint32_t dstW = job->dstW;
-@@ -570,11 +764,36 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -607,11 +805,36 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
    const uint32_t mulR = job->mulR, mulG = job->mulG, mulB = job->mulB;
    const ErhaiIspCcm ccm = job->ccm;
    const int useBilinear = job->useBilinear;
@@ -5633,7 +5645,7 @@ index 6210d4c..f628504 100644
    for (uint32_t by = by0; by < by1; ++by) {
      const uint32_t oy0 = by * 2u;
      const uint32_t oy1 = oy0 + 1u;
-@@ -585,6 +804,18 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -622,6 +845,18 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
      if (sy0 < minS) sy0 = minS; else if (sy0 > maxSy) sy0 = maxSy;
      if (sy1 < minS) sy1 = minS; else if (sy1 > maxSy) sy1 = maxSy;
  
@@ -5652,7 +5664,7 @@ index 6210d4c..f628504 100644
      uint64_t xPos = baseX;
      if (job->is420v) {
        uint8_t *yRow0 = job->plane0 + (size_t)oy0 * job->stride0;
-@@ -594,43 +825,45 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -631,43 +866,45 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
        for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
          const uint32_t ox0 = bx * 2u;
          const uint32_t ox1 = ox0 + 1u;
@@ -5732,7 +5744,7 @@ index 6210d4c..f628504 100644
          const int32_t cb = ((-26 * ra - 86 * ga + 112 * ba + 128) >> 8) + 128;
          const int32_t cr = ((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128;
          uvRow[ox0] = erhaiIspClampU8(cb, 16, 240);
-@@ -642,27 +875,40 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -679,27 +916,40 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
        for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
          const uint32_t ox0 = bx * 2u;
          const uint32_t ox1 = ox0 + 1u;
@@ -5792,7 +5804,7 @@ index 6210d4c..f628504 100644
            dsts[k][3] = 255u;
          }
        }
-@@ -740,6 +986,224 @@ static inline int32_t erhaiIspSigmaY5(const uint8_t *srcM2, const uint8_t *srcM1
+@@ -777,6 +1027,224 @@ static inline int32_t erhaiIspSigmaY5(const uint8_t *srcM2, const uint8_t *srcM1
    return (sum * (int32_t)recip[wSum] + 16384) >> 15;
  }
  
@@ -6017,7 +6029,7 @@ index 6210d4c..f628504 100644
  static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t by0, uint32_t by1)
  {
    // Q15 reciprocals for 13-tap 5x5 diamond weight sums in [1..20].
-@@ -764,6 +1228,10 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
+@@ -801,6 +1269,10 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
    const int32_t ySlope = job->yBlkSlope;
    const int32_t uvSlope = job->uvBlkSlope;
    const int prevValid = job->prevValid;
@@ -6028,7 +6040,7 @@ index 6210d4c..f628504 100644
  
    for (uint32_t by = by0; by < by1; ++by) {
      const uint32_t oy0 = by * 2u;
-@@ -795,6 +1263,96 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
+@@ -832,6 +1304,96 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
      const int innerY1 = (oy1 >= 2u && oy1 + 2u < h);
      const int innerUvY = (by >= 2u && by + 2u < uvH);
  
@@ -6125,9 +6137,9 @@ index 6210d4c..f628504 100644
      for (uint32_t bx = 0; bx < uvW; ++bx) {
        const uint32_t ox0 = bx * 2u;
        const uint32_t ox1 = ox0 + 1u;
-@@ -986,6 +1544,7 @@ static inline int erhaiIspRenderEx(const uint8_t *raw, size_t rawBytes,
+@@ -1024,6 +1586,7 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
        dstW,   dstH,                  effBayer,
-       mulR,   mulG,                  mulB,    erhaiIspBuildCcm(noiseLevel),
+       mulR,   mulG,                  mulB,    erhaiIspAdaptCcm(baseCcm, noiseLevel),
        strips, is420v,                noiseLevel >= 96u ? 1 : 0,
 +      1023u - black,
    };
@@ -7142,7 +7154,7 @@ index 0000000..cda1d46
 +    return 0;
 +}
 diff --git a/drivers/soc/torch/FlashHw.h b/drivers/soc/torch/FlashHw.h
-index 1f9bc47..64ade13 100644
+index 6c99c1f..d499b4c 100644
 --- a/drivers/soc/torch/FlashHw.h
 +++ b/drivers/soc/torch/FlashHw.h
 @@ -57,13 +57,24 @@ constexpr uint8_t kSts2Thermal = kSts2Otst1 | kSts2Otst2 | kSts2BobThermOverload
@@ -7168,7 +7180,7 @@ index 1f9bc47..64ade13 100644
  constexpr unsigned kUbuntuTorchMaxMa = 1000;          // led-max-microamp 100000 for the lamp (both channels)
  constexpr unsigned kFactoryTorchMaxMa = 1000;         // Two LED pairs, each rated 500 mA in torch mode.
 +#endif
- constexpr unsigned kTorchMinMa = kSm8750Channels * kTorchStepUa / 1000;   // 10: one step on each channel
+ constexpr unsigned kTorchMinMa = kSm8750Channels * kTorchStepUa / 1000;   // 20: one step on each channel
  
  // The two other channels' bits of a register that holds one bit per channel.
 @@ -138,5 +149,10 @@ inline Faults decodeFaults(uint8_t status1, uint8_t status2, uint8_t status3, ui
@@ -7183,10 +7195,10 @@ index 1f9bc47..64ade13 100644
  static_assert(sm8750torch::clampForMa(1000) == 49, "four 250 mA channels");
 +#endif
 diff --git a/drivers/soc/torch/Sm8750Torch.cpp b/drivers/soc/torch/Sm8750Torch.cpp
-index fefc6ea..da40939 100644
+index 112b93a..3776e18 100644
 --- a/drivers/soc/torch/Sm8750Torch.cpp
 +++ b/drivers/soc/torch/Sm8750Torch.cpp
-@@ -197,8 +197,8 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
+@@ -199,8 +199,8 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
      return;
    }
    if (o.lit) {
@@ -7197,7 +7209,7 @@ index fefc6ea..da40939 100644
           o.live.status2, o.live.status3, o.live.rt, o.live.moduleEn, o.live.chanEn);
      if (askedMa && askedMa != o.ma)
        note("on: %u mA asked, %u mA set (the limit is %u mA%s, 5 mA steps a channel)", askedMa, o.ma, o.ceilingMa,
-@@ -286,6 +286,9 @@ bool Sm8750Torch::start(IOService *provider)
+@@ -291,6 +291,9 @@ bool Sm8750Torch::start(IOService *provider)
    if (!valid || sid > 15 || base > 0xffff || (base & 255) || mask != kSm8750ChannelMask || maxMa != kHardMaxMa) return false;
    kSid = uint32_t(sid); kBase = uint32_t(base); kPpid = uint16_t(sid << 8 | base >> 8);
    note("start: sm8750-torch=%u (PM8550 SID %u flash %#x, PPID %#x)", gArgs.level, kSid, kBase, kPpid);
@@ -7207,16 +7219,6 @@ index fefc6ea..da40939 100644
    if (gArgs.level > 2) {
      note("sm8750-torch=%u: only levels 1 and 2 exist; running 2", gArgs.level);
      gArgs.level = 2;
-@@ -499,7 +502,8 @@ IOReturn Sm8750Torch::setProperties(OSObject *properties)
-   OSObject *set = d->getObject(kPropertySet);
-   if (!set) return kIOReturnUnsupported;
-   if (gArgs.level < 2 || !gLock) return kIOReturnUnsupported;
--  if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
-+  if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
-+      IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeLocalUser) != kIOReturnSuccess) return kIOReturnNotPrivileged;
-   unsigned ma;
-   if (OSNumber *n = OSDynamicCast(OSNumber, set)) ma = boundedRequest(n->unsigned64BitValue(), kHardMaxMa);
-   else if (OSBoolean *b = OSDynamicCast(OSBoolean, set)) ma = b->isTrue() ? kOnMa : 0;
 diff --git a/drivers/soc/torch/TorchCore.h b/drivers/soc/torch/TorchCore.h
 index 0eceb50..0c5b66e 100644
 --- a/drivers/soc/torch/TorchCore.h
@@ -7491,25 +7493,10 @@ index 59020c8..8a2a138 100644
    gRootDiagnostic.last = layout->macos.last;
    return true;
 diff --git a/userland/camera-extension/ErhaiCameraExtension.m b/userland/camera-extension/ErhaiCameraExtension.m
-index 3a52023..55300d8 100644
+index 5e8dc02..89ceda6 100644
 --- a/userland/camera-extension/ErhaiCameraExtension.m
 +++ b/userland/camera-extension/ErhaiCameraExtension.m
-@@ -504,8 +504,13 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
- 
-               const uint8_t *rawPtr = (const uint8_t *)(uintptr_t)(ringAddr + offset);
-               const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
-+#ifdef ERHAI_BOARD_ELDEN
-+              const int rot180 = (_sensor == kSm8750CameraRear) ? 0 : 1;
-+#else
-+              const int rot180 = 1;
-+#endif
-               int ispRc = erhaiIspRenderEx(rawPtr, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
--                                           1 /* rotate180 */, linBuf, linCap, &awb, sensorGain, &denoiseBuf,
-+                                           rot180, linBuf, linCap, &awb, sensorGain, &denoiseBuf,
-                                            spec->is420v, p0, s0, p1, s1, spec->width, spec->height);
-               CVPixelBufferUnlockBaseAddress(pb, 0);
- 
-@@ -688,7 +693,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -758,7 +758,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
  {
    (void)outError;
    CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
@@ -7519,39 +7506,9 @@ index 3a52023..55300d8 100644
    if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"OnePlus Pad 2 Pro";
 +#endif
    if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
-     p.transportType = @((uint32_t)kErhaiTransportBuiltIn);
+     p.transportType = @(_transportType);
    if ([properties containsObject:CMIOExtensionPropertyDeviceIsSuspended]) p.suspended = @NO;
-@@ -709,6 +718,9 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
- @interface ErhaiCameraProviderSource : NSObject <CMIOExtensionProviderSource>
- @property(nonatomic, strong) CMIOExtensionProvider *provider;
- @property(nonatomic, strong) ErhaiCameraDeviceSource *frontDevice;
-+#ifdef ERHAI_BOARD_ELDEN
-+@property(nonatomic, strong) ErhaiCameraDeviceSource *rearDevice;
-+#endif
- - (instancetype)initWithClientQueue:(dispatch_queue_t)clientQueue;
- @end
- 
-@@ -733,6 +745,19 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
-     os_log_error(gLog, "addDevice(front) failed: %{public}@", err);
-     return nil;
-   }
-+#ifdef ERHAI_BOARD_ELDEN
-+  NSUUID *rearDevId = [[NSUUID alloc] initWithUUIDString:@"E4A10001-5C82-40C5-9001-000000000002"];
-+  NSUUID *rearStrId = [[NSUUID alloc] initWithUUIDString:@"E4A10001-5C82-40C5-9002-000000000002"];
-+  _rearDevice = [[ErhaiCameraDeviceSource alloc] initWithLocalizedName:@"Rear Camera"
-+                                                              deviceID:rearDevId
-+                                                              streamID:rearStrId
-+                                                                sensor:kSm8750CameraRear];
-+  if (!_rearDevice) return nil;
-+  if (![_provider addDevice:_rearDevice.device error:&err]) {
-+    os_log_error(gLog, "addDevice(rear) failed: %{public}@", err);
-+    return nil;
-+  }
-+#endif
-   return self;
- }
- 
-@@ -761,8 +786,13 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -868,8 +872,13 @@ static const ErhaiDeviceSpec kDevices[] = {
  {
    (void)outError;
    CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
@@ -7566,7 +7523,7 @@ index 3a52023..55300d8 100644
  }
  
 diff --git a/userland/camera-extension/build.py b/userland/camera-extension/build.py
-index b19e836..15de86f 100644
+index ee9b2c7..169927b 100644
 --- a/userland/camera-extension/build.py
 +++ b/userland/camera-extension/build.py
 @@ -25,7 +25,7 @@ def build(work):
@@ -7591,13 +7548,13 @@ index b19e836..15de86f 100644
          'CFBundlePackageType': 'SYSX',
          'CFBundleSupportedPlatforms': ['MacOSX'],
          'LSMinimumSystemVersion': '14.0',
--        'NSSystemExtensionUsageDescription': 'Provides the built-in front camera on OnePlus Pad 2 Pro.',
-+        'NSSystemExtensionUsageDescription': 'Provides the built-in front and rear cameras on Lenovo Legion Y700 Gen 4.' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Provides the built-in front camera on OnePlus Pad 2 Pro.',
+-        'NSSystemExtensionUsageDescription': 'Provides the built-in front and back cameras on OnePlus Pad 2 Pro.',
++        'NSSystemExtensionUsageDescription': 'Provides the built-in front and rear cameras on Lenovo Legion Y700 Gen 4.' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Provides the built-in front and back cameras on OnePlus Pad 2 Pro.',
          'CMIOExtension': {
              'CMIOExtensionMachServiceName': BUNDLE_ID,
          },
 diff --git a/userland/camera-extension/tests/isp_host.c b/userland/camera-extension/tests/isp_host.c
-index 07874be..b2ba5ae 100644
+index 83a696b..9f8e0c8 100644
 --- a/userland/camera-extension/tests/isp_host.c
 +++ b/userland/camera-extension/tests/isp_host.c
 @@ -78,7 +78,7 @@ static void test_ccm_and_tone_lut_invariants(void)
@@ -7636,24 +7593,6 @@ index 07874be..b2ba5ae 100644
  
    // CCM improves channel separation for a desaturated raw skin/red tone (R=500, G=350, B=260).
    uint8_t sr = 0, sg = 0, sb = 0;
-diff --git a/userland/camera/CameraFrame.h b/userland/camera/CameraFrame.h
-index fced0f8..2f63534 100644
---- a/userland/camera/CameraFrame.h
-+++ b/userland/camera/CameraFrame.h
-@@ -45,7 +45,12 @@ static inline int erhaiCameraRenderBgra(const Sm8750CameraLiveFrame *f,
-   if (dstW < 4u || dstH < 4u || (dstW & 1u) != 0u || (dstH & 1u) != 0u) return -1;
-   if (bgraStride < (uint64_t)dstW * 4u) return -1;
-   const float sensorGain = erhaiIspSensorGain(f->gain, f->gainUnit);
-+#ifdef ERHAI_BOARD_ELDEN
-+  const int rot180 = (f->sensor == kSm8750CameraRear) ? 0 : 1;
-+#else
-+  const int rot180 = 1;
-+#endif
-   return erhaiIspRenderEx(raw, f->bytes, f->width, f->height, f->stride, f->bayer, f->black,
--                          1 /* rotate180 */, lin, linCap, awb, sensorGain, NULL,
-+                          rot180, lin, linCap, awb, sensorGain, NULL,
-                           0 /* BGRA */, bgra, bgraStride, NULL, 0, dstW, dstH);
- }
 diff --git a/userland/camera/build.py b/userland/camera/build.py
 index f192228..8fafbe0 100644
 --- a/userland/camera/build.py

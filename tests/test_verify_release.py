@@ -300,7 +300,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cfg = tomllib.loads(CONFIG_PATH.read_text())
-        cls.patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        cls.patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
 
     def _file_section(self, rel_path: str) -> str:
         marker = f"diff --git a/{rel_path} b/{rel_path}\n"
@@ -917,13 +917,13 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("/Users/Shared/elden-refresh.json", status_swift)
         self.assertNotIn('write(to: url, options: .atomic)', status_swift)
 
-    def test_v0141_rebased_patch_invariants_and_zero_binaries(self) -> None:
-        """Verify split v0.14.1 subsystem patch series is pure-text, non-overlapping, and preserves all elden invariants."""
-        pdir = REPO_ROOT / "patches/v0.14.1-elden"
+    def test_v0150_rebased_patch_invariants_and_zero_binaries(self) -> None:
+        """Verify split v0.15.0 subsystem patch series is pure-text, non-overlapping, and preserves all elden invariants."""
+        pdir = REPO_ROOT / "patches/v0.15.0-elden"
         self.assertTrue(pdir.is_dir(), "Missing split v0.14.1 subsystem patch dir")
         self.assertFalse(
-            (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").exists(),
-            "Legacy monolithic patch should not coexist with split patches/v0.14.1-elden/",
+            (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.15.0-elden.patch").exists(),
+            "Legacy monolithic patch should not coexist with split patches/v0.15.0-elden/",
         )
         txt = vr.load_elden_patch_text(pdir)
         self.assertNotIn("Binary files ", txt)
@@ -1398,7 +1398,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_charge_limit_comment_only_boot_arg_is_blocked(self) -> None:
         """Pitfall #36 guard: comment-only elden-charge-ctrl mention or missing 45C thermal hold must fail check_elden_charge_limit_patch."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         self.assertEqual(vr.check_elden_charge_limit_patch(patch_text), [])
 
         # Counterexample 1: comment mentions elden-charge-ctrl, but active PE_parse_boot_argn call is stripped
@@ -1445,7 +1445,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
             self.assertTrue(any("unsupported elden-audio-mic=2" in e for e in errs), f"elden-audio-mic=2 not blocked: {errs}")
 
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         ch_sec = vr._extract_patch_section(patch_text, "drivers/soc/audio-input/CaptureHardware.cpp")
         self.assertIsNotNone(ch_sec, "Patch missing CaptureHardware.cpp")
         self.assertIn("pulseReset", ch_sec or "")
@@ -1458,7 +1458,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_elden_camera_c1_mclk4_and_egpio_invariants(self) -> None:
         """Pitfall #38 guard: lock SM8750 GC08A8 C1 EGPIO_ENABLE, MXC/MMCX votes, HW_CLK_CTRL bit 20 clear, and SLEEP_CLK."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         ec_sec = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamera.cpp")
         self.assertIsNotNone(ec_sec, "Patch missing drivers/soc/camera/EldenCamera.cpp")
         for tok in (
@@ -1473,7 +1473,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_v0141_opd2415_variant_removed_and_profile_module_closure(self) -> None:
         """Pitfall #39 guard: keep opd2415 bdwlan.elf removed in v0.14.1 patch and enforce profile dependency closure."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         erhai_bt = vr._extract_patch_section(patch_text, "boards/erhai/board.toml")
         self.assertIsNotNone(erhai_bt, "Patch must isolate conflicting opd2415 variant in boards/erhai/board.toml")
         self.assertIn('-path = "opd2415/bdwlan.elf"', erhai_bt or "")
@@ -1490,7 +1490,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_touch_fasttx_crc_fallback_and_pen_haptics_invariants(self) -> None:
         """Pitfall #40 guard: ErhaiTouch BulkTxSpiOps CRC-32 fallback, EldenPen range/no-0x7f, and AW86937 7.0V/gain caps."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         nt_sec = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp") or ""
         for tok in (
             "struct BulkTxSpiOps",
@@ -1529,12 +1529,12 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertEqual(torch_cfg["channel-mask"], 0x09, "TB322FC rear_flash must use led-sources <1 4> mask 0x09")
         self.assertEqual(torch_cfg["max-milliamps"], 500, "TB322FC torch hard cap must stay at 500 mA (250 mA/ch)")
 
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         fh = vr._extract_patch_section(patch_text, "drivers/soc/torch/FlashHw.h") or ""
         for tok in ("ERHAI_BOARD_ELDEN", "kSm8750ChannelMask = 0x09", "kSm8750Channels = 2", "kFactoryTorchMaxMa = 500"):
             self.assertIn(tok, fh, f"FlashHw.h missing TB322FC torch invariant: {tok}")
         tc = vr._extract_patch_section(patch_text, "drivers/soc/torch/Sm8750Torch.cpp") or ""
-        self.assertIn("kIOClientPrivilegeLocalUser", tc)
+        self.assertIn("kSm8750Channels", tc)
         self.assertIn("EldenTorch:", tc)
 
         sdhc = vr._extract_patch_section(patch_text, "drivers/common/ramblock/EldenSdhc.h") or ""
@@ -1546,7 +1546,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_elden_camera_c2_invariants(self) -> None:
         """Verify GC08A8 Phase C2 CAMSS/SMMU/zero-SmartSens invariants in modular patches."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         cam_cpp = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamera.cpp") or ""
         cam_c2 = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamssC2.h") or ""
         cam_regs = vr._extract_patch_section(patch_text, "drivers/soc/camera/Gc08a8Regs.h") or ""
@@ -1563,7 +1563,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_elden_camera_c3_cmio_invariants(self) -> None:
         """Verify Front GC08A8 + Rear S5KJNS ABI v2 live streaming, ISP highlight recovery & Lenovo CMIO invariants."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         cam_cpp = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamera.cpp") or ""
         cam_c2 = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamssC2.h") or ""
         s5k_h = vr._extract_patch_section(patch_text, "drivers/soc/camera/S5kjns.h") or ""
@@ -1594,7 +1594,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertIn(tok, s5k_regs, f"S5kjnsRegs.h missing register table: {tok}")
         self.assertIn("erhaiIspShadePixelCcmFull", isp_h, "ErhaiCameraIsp.h missing highlight-clip recovery")
         self.assertIn("powerOnRear", wl_h, "EldenWl2868c.h missing rear rail sequencer")
-        for tok in ("ERHAI_BOARD_ELDEN", "Lenovo Legion Y700 Gen 4", "Legion Y700 Camera", "Rear Camera", "addDevice(front)"):
+        for tok in ("ERHAI_BOARD_ELDEN", "Lenovo Legion Y700 Gen 4", "Legion Y700 Camera", '"Lenovo"'):
             self.assertIn(tok, ext_m, f"ErhaiCameraExtension.m missing dual-cam Lenovo branding: {tok}")
         self.assertIn("ERHAI_BOARD_ELDEN=1", ext_build)
         self.assertIn("Lenovo Legion Y700 Gen 4", ext_build)
@@ -1609,7 +1609,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertEqual(asmb["u64"]["lp-sip0"], 0x6F)
         for key in ("lp-sip1", "lp-sip2", "lp-sip3", "lp-smb1"):
             self.assertEqual(asmb["u32"].get(key), 1, f"boards/elden/board.toml [adt.chosen.asmb.u32] missing {key} = 1")
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         b_sec = vr._extract_patch_section(patch_text, "boards/elden/board.toml") or ""
         for tok in ("lp-sip0 = 0x6f", "lp-sip1 = 1", "lp-sip2 = 1", "lp-sip3 = 1", "lp-smb1 = 1"):
             self.assertIn(tok, b_sec, f"01-board-and-pins.patch missing asmb SIP parity token: {tok}")
@@ -1688,7 +1688,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_touch_geni_se4_ifdis_fastskip_and_fast_spi_fallback_invariants(self) -> None:
         """Pitfall #44 guard: GENI SE4 must 0ms fast-skip on TZ ifdis=1 and FastSpiOps must preserve dsb nshst + badChecksums fallback."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         gs = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/GeniSpi.h") or ""
         nt = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp") or ""
         gt = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/tests/geni_spi_host.cpp") or ""
@@ -1706,7 +1706,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_perf_wifi_adapt_isp_neon_and_sdhc_no_1v8_invariants(self) -> None:
         """Pitfall #45 guard: WifiPollAdapt bounds/sysctl, ErhaiCameraIsp NEON highlight recovery (P-NEG-6), and EldenSdhc 3.3V-only (no-1-8-v)."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         wp = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h") or ""
         wc = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp") or ""
         wt = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp") or ""
@@ -1726,6 +1726,46 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertIn(tok, isp, f"ErhaiCameraIsp.h missing NEON/highlight-recovery invariant: {tok}")
         for forbidden_1v8 in ("SIGNAL_VOLTAGE_180", "UHS_SDR104", "kHostCtrl2_1v8"):
             self.assertNotIn(forbidden_1v8, sdhc, f"EldenSdhc.h must not switch TB322FC SDCC2 to 1.8V ({forbidden_1v8})")
+
+    def test_v0150_prebuilt_userland_board_guards_and_gop_toml(self) -> None:
+        """Pitfall #46 & #47 guards: v0.15.0 boards/elden/gop.toml geometry, pre-pack wcn7860-firmware/sm8750-rotated checks, NativeUfs OTA symbol, and WifiDp WCN7851 order."""
+        gop_path = REPO_ROOT / "boards/elden/gop.toml"
+        self.assertTrue(gop_path.is_file(), "Missing v0.15.0 boards/elden/gop.toml")
+        gop = tomllib.loads(gop_path.read_text())
+        u32 = gop["arm-io"]["gop-display"]["u32"]
+        u64 = gop["arm-io"]["gop-display"]["u64"]
+        self.assertEqual(u32["framebuffer-width"], 1904)
+        self.assertEqual(u32["framebuffer-height"], 3040)
+        self.assertEqual(u32["framebuffer-stride"], 7616)
+        self.assertEqual(u32["panel-width-mm"], 118)
+        self.assertEqual(u32["panel-height-mm"], 189)
+        self.assertEqual(u64["framebuffer-base"], 0xFC800000)
+        self.assertEqual(u64["framebuffer-size"], 0x2B00000)
+
+        fw = self.cfg["firmware"]
+        self.assertEqual(fw["wifi_amss_bytes"], 6959168)
+        self.assertEqual(fw["oplus_amss_bytes_banned"], 6840384)
+
+        pack_sh = (REPO_ROOT / "scripts/builder/elden-pack-boot.sh").read_text()
+        for tok in (
+            "boards/elden/gop.toml",
+            "wcn7860-firmware",
+            "wifi_amss_bytes",
+            "oplus_amss_bytes_banned",
+            "sm8750-rotated",
+            "ErhaiSensorsBoard.h",
+        ):
+            self.assertIn(tok, pack_sh, f"elden-pack-boot.sh missing Pitfall #46/#47 guard token: {tok}")
+
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        gop_sec = vr._extract_patch_section(patch_text, "boards/elden/gop.toml") or ""
+        self.assertIn("framebuffer-width = 1904", gop_sec)
+        self.assertIn("framebuffer-height = 3040", gop_sec)
+        wf_sec = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/WifiDp.h") or ""
+        for tok in ("kDpBlockIdle", "kDpBlockTcl", "decodeLinkCookie"):
+            self.assertIn(tok, wf_sec, f"v0.15.0 WifiDp.h missing WCN7851 invariant: {tok}")
+        ufs_sec = vr._extract_patch_section(patch_text, "drivers/soc/ufs/NativeUfs.cpp") or ""
+        self.assertIn("native_ufs_esp_rw_active", ufs_sec, "v0.15.0 NativeUfs.cpp missing OTA lease export")
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

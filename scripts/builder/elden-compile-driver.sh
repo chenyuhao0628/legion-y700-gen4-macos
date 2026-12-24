@@ -18,10 +18,10 @@ DESC_REL="$3"
 shift 3
 EXTRA_CPPS=("$@")
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.14.1}"
-OUT="${ELDEN_OUT:-/data/elden-macos/out-desktop}"
+REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.15.0}"
+OUT="${ELDEN_OUT:-/data/elden-macos/out-v0.15.0}"
 INP="${ELDEN_INP:-/data/elden-macos/inputs}"
-DOCKER_IMG="${ELDEN_DOCKER_IMG:-gunyahvm-macos-kit-build:1a685a24600754c0}"
+DOCKER_IMG="${ELDEN_DOCKER_IMG:-erhai-macos-build:72bd104aabefd5bd}"
 
 [[ -d "$REPO" ]] || { echo "ERROR: repo not found: $REPO" >&2; exit 1; }
 [[ -d "$OUT/builder" ]] || { echo "ERROR: $OUT/builder missing (refusing to invoke tools/build)" >&2; exit 1; }

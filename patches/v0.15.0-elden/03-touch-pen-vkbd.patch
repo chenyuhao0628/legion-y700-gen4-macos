@@ -626,7 +626,7 @@ index 0000000..3eef19f
 +
 +}  // namespace erhaitouch::genispi
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index 1c7569d..eeadab2 100644
+index 1288c84..d60b39f 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
 @@ -38,15 +38,19 @@
@@ -1125,9 +1125,9 @@ index 1c7569d..eeadab2 100644
      static constexpr uint32_t injectPeriodMs = 8;
      ErhaiTouchScreenHID *screen = nullptr;
      IOService *eventService = nullptr;
-@@ -313,21 +699,246 @@ class ErhaiTouchHID : public IOService {
-         const uint64_t start = readCntvct();
-         while (readCntvct() - start < halfCycleTicks) {}
+@@ -319,25 +705,250 @@ class ErhaiTouchHID : public IOService {
+         __builtin_arm_dsb(0xf);
+         waitHalfCycleQueued();
      }
 +    void waitHalfCycleFastTx() const {
 +        const uint64_t start = readCntvct();
@@ -1164,6 +1164,10 @@ index 1c7569d..eeadab2 100644
 +            if (self->badChecksums == 0 && highStart && (now - highStart >= self->halfCycleTicks)) return;
 +            while (readCntvct() - now < self->halfCycleTicks) {}
 +        }
+     };
+     struct FastSpiTxOps : FastSpiOps {
+         void paceLow() const { self->waitHalfCycleQueued(); }
+         void paceHigh() const { self->waitHalfCycleQueued(); }
      };
 -    void begin() { bus[cs-miso].set(false); IODelay(2); }
 -    void end() { waitHalfCycle(); bus[cs-miso].set(true); IODelay(2); }
@@ -1377,7 +1381,7 @@ index 1c7569d..eeadab2 100644
  
      // Physical input samples during the trim address byte, including idle CS.
      // Each bit corresponds to MISO, MOSI, CLK or CS in ascending pin order.
-@@ -355,6 +966,13 @@ class ErhaiTouchHID : public IOService {
+@@ -365,6 +976,13 @@ class ErhaiTouchHID : public IOService {
          return rx;
      }
      void selectPage(uint32_t address) {
@@ -1389,9 +1393,9 @@ index 1c7569d..eeadab2 100644
 +            return;
 +        }
          begin();
-         FastSpiOps ops{this};
+         FastSpiTxOps ops{{this}};
          bool mosiHigh = true;
-@@ -366,6 +984,13 @@ class ErhaiTouchHID : public IOService {
+@@ -376,6 +994,13 @@ class ErhaiTouchHID : public IOService {
      }
      void write(uint32_t addr, const uint8_t *data, unsigned size) {
          selectPage(addr);
@@ -1403,9 +1407,9 @@ index 1c7569d..eeadab2 100644
 +            return;
 +        }
          begin();
-         FastSpiOps ops{this};
+         FastSpiTxOps ops{{this}};
          bool mosiHigh = true;
-@@ -374,6 +999,20 @@ class ErhaiTouchHID : public IOService {
+@@ -384,6 +1009,20 @@ class ErhaiTouchHID : public IOService {
          for (unsigned n = 0; n < size; ++n) spiWriteByte(ops, data[n], mosiHigh);
          end();
      }
@@ -1426,7 +1430,7 @@ index 1c7569d..eeadab2 100644
      void word(uint32_t addr, uint32_t value, unsigned size = 1) {
          uint8_t data[4];
          for (unsigned i = 0; i < size; ++i) data[i] = value >> (8*i);
-@@ -381,6 +1020,13 @@ class ErhaiTouchHID : public IOService {
+@@ -391,6 +1030,13 @@ class ErhaiTouchHID : public IOService {
      }
      void read(uint32_t addr, uint8_t *data, unsigned size) {
          selectPage(addr);
@@ -1440,7 +1444,7 @@ index 1c7569d..eeadab2 100644
          begin();
          FastSpiOps ops{this};
          bool mosiHigh = false;
-@@ -515,6 +1161,7 @@ void ErhaiTouchHID::publishNativeProps() {
+@@ -525,6 +1171,7 @@ void ErhaiTouchHID::publishNativeProps() {
      setProperty("ErhaiTouchNativeCancels", uint64_t(nativeRouter.cancels), 64);
      setProperty("ErhaiTouchNativePalms", uint64_t(nativeRouter.palms), 64);
      setProperty("ErhaiTouchNativeMaxFingers", uint64_t(nativeRouter.maxFingers), 64);
@@ -1448,7 +1452,7 @@ index 1c7569d..eeadab2 100644
      setProperty("ErhaiTouchInjectEnabled", injectEnabled);
      if (injectEnabled) {
          setProperty("ErhaiTouchInjectPlayed", uint64_t(injectPlayed), 64);
-@@ -583,6 +1230,7 @@ bool ErhaiTouchHID::publishNative() {
+@@ -593,6 +1240,7 @@ bool ErhaiTouchHID::publishNative() {
          IOLog("ErhaiTouch: native screen init failed\n");
          return false;
      }
@@ -1456,7 +1460,7 @@ index 1c7569d..eeadab2 100644
      s->setProperty("Built-In", true);
      s->setProperty("DisplayIntegrated", true);
      s->setProperty("DigitizerCollectionDispatch", true);
-@@ -740,17 +1388,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+@@ -750,17 +1398,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
      unsigned mask = 0;
      NativeContact nc[10];
      unsigned outCount = 0;
@@ -1487,7 +1491,7 @@ index 1c7569d..eeadab2 100644
      deliverNative(no);
  }
  
-@@ -858,73 +1517,147 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
+@@ -868,73 +1527,147 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
  }
  
  bool ErhaiTouchHID::download(const uint8_t *image) {
@@ -1565,7 +1569,15 @@ index 1c7569d..eeadab2 100644
 -        {0x1159f8,0,0x100,0}, {0x115af8,0x100,0x100,0}
 +        {0,0x250,0x1fc2c,0xc9bbe411}, {0x100000,0x22000,0x158c0,0x47059e2f},
 +        {0x1158c0,0,0x100,0}, {0x1159c0,0x100,0x100,0}
-+    };
+     };
+-    for (unsigned i=0; i<2; ++i) {
+-        uint32_t reg = 0x1fcc30 + 16*i;
+-        word(reg, parts[i].addr, 3); word(reg+4, parts[i].size-1, 3); word(reg+8, parts[i].crc, 4);
+-    }
+-    word(0x1fc825, 0x56);
+-    for (const auto &part : parts)
+-        for (unsigned n=0; n<part.size; n+=1024)
+-            write(part.addr+n, image+part.offset+n, MIN(1024u,part.size-n));
 +    auto uploadAndVerifyCrc = [&](bool fastTx, uint64_t &txMsOut, uint64_t &sramMsOut, uint8_t &stateOut) -> bool {
 +        word(0x1fb43e, 0x69);
 +        IOSleep(5);
@@ -1593,15 +1605,7 @@ index 1c7569d..eeadab2 100644
 +        }
 +        sramMsOut = nowMs() - sramStart;
 +        return stateOut == 0;
-     };
--    for (unsigned i=0; i<2; ++i) {
--        uint32_t reg = 0x1fcc30 + 16*i;
--        word(reg, parts[i].addr, 3); word(reg+4, parts[i].size-1, 3); word(reg+8, parts[i].crc, 4);
--    }
--    word(0x1fc825, 0x56);
--    for (const auto &part : parts)
--        for (unsigned n=0; n<part.size; n+=1024)
--            write(part.addr+n, image+part.offset+n, MIN(1024u,part.size-n));
++    };
 +
 +    uint64_t txMs = 0, sramMs = 0;
      uint8_t state = 0xff;
@@ -1682,7 +1686,7 @@ index 1c7569d..eeadab2 100644
      const uint64_t t0 = mach_absolute_time();
      read(0x130900, frame, frameBytes);
      uint64_t ns = 0;
-@@ -952,7 +1685,32 @@ bool ErhaiTouchHID::report() {
+@@ -962,7 +1695,32 @@ bool ErhaiTouchHID::report() {
          ++badChecksums;
          return true;
      }
@@ -1716,7 +1720,7 @@ index 1c7569d..eeadab2 100644
          const uint8_t penId = frame[65];
          erhaitouch::stylus::PenSample sample;
          const auto kind = penCodec.decodeFrame(frame, sizeof(frame), sample);
-@@ -980,7 +1738,7 @@ bool ErhaiTouchHID::report() {
+@@ -990,7 +1748,7 @@ bool ErhaiTouchHID::report() {
          int y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
          if (x >= width || y >= height) continue;
          mask |= 1u << (id - 1);
@@ -1725,7 +1729,7 @@ index 1c7569d..eeadab2 100644
      }
      processContacts(pts, count);
      return true;
-@@ -1013,7 +1771,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -1023,7 +1781,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
          self->kickWorker();
          break;
      case kIOMessageSystemWillNotSleep:
@@ -1738,7 +1742,7 @@ index 1c7569d..eeadab2 100644
          __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
          self->kickWorker();
          break;
-@@ -1044,7 +1807,25 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
+@@ -1054,7 +1817,25 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
      IOBufferMemoryDescriptor *owned = nullptr;
      IOBufferMemoryDescriptor *img = firmware;
      if (!img) img = owned = loadImage();
@@ -1765,7 +1769,7 @@ index 1c7569d..eeadab2 100644
      OSSafeReleaseNULL(owned);
      if (ok && irqPin.ok) irqPin.clear();
      recoveryPending = !ok;
-@@ -1091,6 +1872,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -1101,6 +1882,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
          }
      } ops{this};
  
@@ -1774,7 +1778,7 @@ index 1c7569d..eeadab2 100644
      if (recoveryPending) wakeState.requestRecovery();
      const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live());
      recoveryPending = wakeState.forceReload;
-@@ -1215,6 +1998,17 @@ void ErhaiTouchHID::releaseBus() {
+@@ -1226,6 +2009,17 @@ void ErhaiTouchHID::releaseBus() {
      if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
      if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
      if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
@@ -1791,8 +1795,8 @@ index 1c7569d..eeadab2 100644
 +    }
      if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
      if (configured) {
-         interrupt.regs[2]=interrupt.intr;
-@@ -1223,14 +2017,22 @@ void ErhaiTouchHID::releaseBus() {
+         // INTR_CFG stays masked: an enabled pin without a slot would hold the line that the other drivers share.
+@@ -1234,14 +2028,22 @@ void ErhaiTouchHID::releaseBus() {
          configured=false;
      }
      OSSafeReleaseNULL(interrupt.map);
@@ -1815,7 +1819,7 @@ index 1c7569d..eeadab2 100644
      screenReportBuf = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone);
      if (screenReportBuf) screenReportBuf->setLength(kScreenReportBytes);
      penReportBuf = IOBufferMemoryDescriptor::withCapacity(sizeof(penReport), kIODirectionNone);
-@@ -1242,23 +2044,28 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1253,17 +2055,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
      for (unsigned i=0; ready && i<4; ++i) ready=bus[i].open(miso+i);
      if (ready) {
          configured=true;
@@ -1833,10 +1837,13 @@ index 1c7569d..eeadab2 100644
 +        geniRequested = bootArgU32("erhai-touch-geni-spi", 1) != 0;
          interrupt.configure(3,false);
          __builtin_arm_dsb(0xf);
+         // This publishes the interrupt table that the keyboard, the charge pump and the pen charger match on. They must not go
+@@ -1271,10 +2063,25 @@ bool ErhaiTouchHID::start(IOService *provider) {
+         irqOk = irqPin.open("ErhaiTouch", irq, reinterpret_cast<uintptr_t>(interrupt.regs),
+                             sm8750irq::tlmm::Trigger::falling, why, sizeof why, false);
          ready = interrupt.hasDirection(false);
 -        for (unsigned i=0; i<4; ++i) ready &= bus[i].hasDirection(i!=0);
--        if (ready) ready=download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
--        else IOLog("ErhaiTouch: GPIO mux/direction readback failed\n");
+-        if (!ready) IOLog("ErhaiTouch: GPIO mux/direction readback failed\n");
 +        if (ready && geniRequested && geniInit()) {
 +            geniActive = true;
 +            configureGeniPins();
@@ -1852,13 +1859,15 @@ index 1c7569d..eeadab2 100644
 +        if (ready && !geniActive) {
 +            configureBitbangPins();
 +            for (unsigned i=0; i<4; ++i) ready &= bus[i].hasDirection(i!=0);
-+            if (ready) ready=download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
-+            else IOLog("ErhaiTouch: GPIO mux/direction readback failed\n");
++            if (!ready) IOLog("ErhaiTouch: GPIO mux/direction readback failed\n");
 +        }
      }
-     if (!ready) { dumpPins(); releaseBus(); IOLog("ErhaiTouch: controller startup failed\n"); return false; }
-     interrupt.regs[2]=(interrupt.intr & ~0x1fu) | 0x1a;
-@@ -1266,12 +2073,47 @@ bool ErhaiTouchHID::start(IOService *provider) {
+-    if (ready) {
++    if (ready && !geniActive) {
+         firmware = loadImage();
+         if (!firmware) IOLog("ErhaiTouch: missing or invalid %s\n", firmwarePath);
+         ready = firmware && download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
+@@ -1284,12 +2091,47 @@ bool ErhaiTouchHID::start(IOService *provider) {
      nativeReset(nativeRouter);
      setProperty(PAT_PROPERTY, 0ULL, 32);
      setProperty("Built-In",true);

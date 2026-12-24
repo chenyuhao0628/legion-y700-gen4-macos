@@ -29,7 +29,7 @@
 </div>
 
 > **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  
-> 当前已验证稳定版本：**`923cbc89`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` · DPU 零拷贝与零欠载光标 · 6 MiB GPU LLCC+IFPC 待机降耗 28.2% · Wi-Fi 自适应轮询 · 触控 SPI 提速 20.7% · 相机 ISP NEON 2× · `elden-refreshd` 0 写盘与锁屏分辨率同步 · 原子级 `elden-ota` · 双马达/后置手电/SDCC2 只读 · 双外放+双麦 · 充放保护 · AP501U 主动笔 · 前后双摄 30 fps CMIO · `asmb` SIP `0x86f` 一致）
+> 当前已验证稳定版本：**`d05d2671`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.15.0` TurnipMetal · 100% DPU UBWC 5.0 压缩零拷贝与零欠载光标 · 6 MiB GPU LLCC+IFPC · Wi-Fi PCIe0 MSI 中断零丢包 · 触控 SPI -20.7% · 相机 ISP NEON 2× · `elden-refreshd` 0 写盘与锁屏分辨率同步 · 原子级 `elden-ota` · 双马达/手电/SDCC2 · 双外放+双麦 · 充放保护 · AP501U 主动笔 · 前后双摄 30 fps CMIO · `asmb` SIP `0x86f` 一致）
 
 ---
 
@@ -39,7 +39,7 @@
 | --- | :---: | --- |
 | **3K 16:10 视网膜屏幕 & 60–165 Hz 自适应高刷** | ✅ 可用 | 原生 `3040×1904` 16:10 Retina + 全屏 DPU 硬件零拷贝 Flip + 2-LM `singlePair` 硬件光标（零欠载、零闪屏），支持 60–165 Hz 切换及静置自动降 60 Hz 省电 |
 | **夜览护眼 & 自动亮度 & 四向自动旋屏** | ✅ 可用 | 硬件级夜览暖色温（休眠唤醒保持）、环境光自动调节亮度、四向重力自动旋转（右手系 `a-x+y-z` 全方向正向，状态栏支持一键旋转锁） |
-| **GPU 硬件加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 Metal 图形加速（实测 1.76 TFLOPS FP32 FMA、45.3 GB/s 内存带宽、跨进程着色器缓存提速 717×、`sm8750-gpu-wire-workers=4` 并行锁页）与硬件视频编解码 |
+| **GPU 硬件加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 原生 **TurnipMetal**（冷启动 45 ms、提交延迟 21.9 µs -88.7%、实测 1.88 TFLOPS FP32 FMA +75.1%、6 MiB LLCC + IFPC）与 Iris VPU 3.5 视频硬编解码 |
 | **原生多点触控、软键盘 & 手写笔** | ✅ 可用 | 支持原生手指直触、内置 **EldenKeyboard `v3.4`** 与 **EldenStatus**；**AP501U** 主动笔 SPI HID（`19040×30400` / 4095 级压感 / ±60° 倾角，免蓝牙配对实笔落屏书写验证通过） |
 | **双线性马达、后置手电筒 & 机内安全更新** | ✅ 可用 | 双 AW86937 线性马达（`0x5A/0x5B`、`0x9370`、7.0V 升压上限、`elden-haptic` 免 sudo 触发）；后置 PM8550 手电筒（TB322FC `led-sources=<1 4>` 2 路 `0x09`、500 mA 硬顶、`EldenStatus` 四档免 sudo 开关）；硬件围栏 `EldenEspDisk` + 原子级 `elden-ota`（UEFI `BOOT.PREV.BIN` 自动回滚） |
 | **microSD / TF 读卡器（SDCC2）** | 🚧 只读就绪 | 源码级 `EldenSdhcDisk`（`ldob9`/`ldob8`、SDHCI-MSM v5 `0x7202`、默认只读 `elden-sdhc=1`、双边缘热插拔 + 空槽零空转锁存）已实机上线，待实体 TF 卡插卡验读盘 |
@@ -71,11 +71,11 @@
    ```bash
    python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video --require-audio
    ```
-2. **拉取上游源码（`v0.14.1`）、应用 `elden` 补丁并构建**：
+2. **拉取上游源码（`v0.15.0`）、应用 `elden` 补丁并构建**：
    ```bash
    git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-   git checkout f28ed30
-   git apply <本仓库>/patches/v0.14.1-elden/*.patch
+   git checkout c5dee36
+   git apply <本仓库>/patches/v0.15.0-elden/*.patch
    cp -r <本仓库>/boards/elden boards/
    <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project
    ```

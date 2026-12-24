@@ -502,10 +502,10 @@ index a413e7c..29a9c1e 100644
              if ((op == PBM_OP_BATTERY_SET || op == PBM_OP_USB_SET) &&
                  state->set_in_flight && pbat_le32(data + 12) == state->flight.property)
 diff --git a/drivers/soc/power/ChargeCell.h b/drivers/soc/power/ChargeCell.h
-index 1667765..466b38a 100644
+index 52222b5..463d9a1 100644
 --- a/drivers/soc/power/ChargeCell.h
 +++ b/drivers/soc/power/ChargeCell.h
-@@ -263,7 +263,7 @@ struct Cell {
+@@ -265,7 +265,7 @@ struct Cell {
      // It runs from plug-in, is not checked while full and restarts at each
      // recharge. True once, when it runs out; charging then stays off until
      // the cable is removed.
@@ -810,7 +810,7 @@ index 0000000..2998b3e
 +
 +} // namespace erhaipower
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
-index 1da6983..e989688 100644
+index 1287eca..95dc630 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
 +++ b/drivers/soc/power/ErhaiPower.cpp
 @@ -14,6 +14,8 @@
@@ -834,7 +834,7 @@ index 1da6983..e989688 100644
  // Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
  // keeps the SMC pair in one snapshot.
  static uint64_t chargeState;
-@@ -246,6 +253,7 @@ struct Session {
+@@ -248,6 +255,7 @@ struct Session {
      Sm8750ChargeContract contract;
      UsbcPanState port;
      ChargeModel model;
@@ -842,7 +842,7 @@ index 1da6983..e989688 100644
  };
  static Session session;
  static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
-@@ -261,19 +269,28 @@ static void connector(uint64_t now);
+@@ -263,19 +271,28 @@ static void connector(uint64_t now);
  static Facts facts(uint64_t now);
  static void reset(uint32_t epoch, uint32_t pd, bool ready) {
      ChargeModel model = session.model;
@@ -874,7 +874,7 @@ index 1da6983..e989688 100644
      session.port.enable = ready && portEvents;
      ++observationGeneration;
      session.subscribe = ready; session.firstQuery = true;
-@@ -318,6 +335,10 @@ static const struct { const char *name; int id; bool signedValue; } measurements
+@@ -321,6 +338,10 @@ static const struct { const char *name; int id; bool signedValue; } measurements
      {"FirmwareChargeLimitUA", PbmChargeLimit, false},
      {"PPSStatusRaw", PbmUsbPpsStatus, false},
      {"PPSGrantMA", PbmUsbPpsMax, false},
@@ -885,7 +885,7 @@ index 1da6983..e989688 100644
  };
  static void clearMeasurements() {
      for (const auto &f : measurements) runtime.service->removeProperty(f.name);
-@@ -341,6 +362,7 @@ static void connector(uint64_t now) {
+@@ -344,6 +365,7 @@ static void connector(uint64_t now) {
      flag("ConnectorStatusKnown", status); flag("AdapterContractKnown", known);
      number("SourcePDOOrigin", c.pdo_origin); number("UCSIStage", c.stage); number("UCSIError", (uint32_t)c.last_error);
      number("UCSITimeouts", c.timeouts); number("UCSIReadReplies", c.read_replies);
@@ -893,10 +893,10 @@ index 1da6983..e989688 100644
      number("UCSIStatusUptimeMS", c.updated_ms, 64);
      if (status) {
          flag("USBConnected", c.connected); flag("USBSink", c.connected && c.sink);
-@@ -381,7 +403,11 @@ static void sample(uint64_t now) {
+@@ -383,7 +405,11 @@ static void sample(uint64_t now) {
      view.modelKnown = usbDecided;
-     view.online = m.online && !m.unpowered(clock);
-     view.holding = m.holdSince && !m.unpowered(clock);
+     view.online = m.online;
+     view.holding = m.holdSince;
 +#ifdef ELDEN_POWER_READONLY
 +    view.limitHeld = eldenChargeCtrl ? session.eldenCharge.isHeld() : false;
 +#else
@@ -905,7 +905,7 @@ index 1da6983..e989688 100644
      static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
                    uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
                    uint8_t(Supply::Qc9) == PathQc9, "ChargePath matches Supply::Path");
-@@ -571,7 +597,7 @@ static void keepAwake(bool want) {
+@@ -603,7 +629,7 @@ static void keepAwake(bool want) {
  
  /* One decision per finished battery manager cycle, never with a write in
   * flight, and only on a cycle that started after the last write ended. */
@@ -914,7 +914,7 @@ index 1da6983..e989688 100644
      Session &s = session;
      PbmState &b = s.battery;
      ChargeModel &m = s.model;
-@@ -599,6 +625,104 @@ static void charge(uint64_t now) {
+@@ -633,6 +659,104 @@ static void charge(uint64_t now) {
      telemetry(clock);
  }
  
@@ -1019,7 +1019,7 @@ index 1da6983..e989688 100644
  static void pump(uint64_t now) {
      Session &s = session;
      PbmState &b = s.battery;
-@@ -652,7 +776,7 @@ static void pump(uint64_t now) {
+@@ -686,7 +810,7 @@ static void pump(uint64_t now) {
          }
          if (now >= relinkAt) {
              sm8750_contract_link(&c, true);
@@ -1028,7 +1028,7 @@ index 1da6983..e989688 100644
              ++relinks; relinkAt = 0;
          }
      } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
-@@ -663,6 +787,17 @@ static void pump(uint64_t now) {
+@@ -697,6 +821,17 @@ static void pump(uint64_t now) {
      // Decide first, so what is published is what was decided on this cycle.
      const bool completed = b.cycles_done != s.completed;
      s.completed = b.cycles_done;
@@ -1046,7 +1046,7 @@ index 1da6983..e989688 100644
      charge(now);
      if (completed) sample(now);
      /* If UCSI lacks GET_PDOS, read the board's source objects between two
-@@ -681,6 +816,7 @@ static void pump(uint64_t now) {
+@@ -715,6 +850,7 @@ static void pump(uint64_t now) {
          unsigned n = sm8750_contract_next(&c, now, bytes);
          if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
      }
@@ -1054,7 +1054,7 @@ index 1da6983..e989688 100644
      if (!s.readingPdos && (!verify || s.attemptedPdos)) {
          unsigned n = pagani_bm_next(&b, bytes);
          if (n) {
-@@ -699,7 +835,7 @@ static void pump(uint64_t now) {
+@@ -733,7 +869,7 @@ static void pump(uint64_t now) {
   * percent, the temperature rounded to 0.1 C; no voltage, an impossible
   * capacity or the firmware's invalid current is no reading). A changed want
   * wakes the pump thread, outside the lock. */
@@ -1063,8 +1063,8 @@ index 1da6983..e989688 100644
      const PbmState &b = session.battery;
      const int32_t *v = b.value;
      auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
-@@ -742,7 +878,7 @@ static void publishPresence() {
-     __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
+@@ -776,7 +912,7 @@ static void publishPresence() {
+     port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
  }
  
 -static void pumpPen(bool ready, uint64_t now) {
@@ -1072,7 +1072,7 @@ index 1da6983..e989688 100644
      IOLockLock(runtime.lock);
      const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
      IOLockUnlock(runtime.lock);
-@@ -798,12 +934,14 @@ static void worker(void *, wait_result_t) {
+@@ -832,12 +968,14 @@ static void worker(void *, wait_result_t) {
          }
          uint64_t now = uptimeMs();
          if (ready) pump(now);
@@ -1088,7 +1088,7 @@ index 1da6983..e989688 100644
              observation = sm8750_usbc_observe(&session.contract, true, ready, now);
              observation.generation = observationGeneration;
              observationPD = session.pd;
-@@ -862,7 +1000,7 @@ static void worker(void *, wait_result_t) {
+@@ -896,7 +1034,7 @@ static void worker(void *, wait_result_t) {
                  if (c.reset_ms) c.reset_ms += slept;
                  if (ready && c.quarantined) {
                      sm8750_contract_link(&c, true);
@@ -1097,7 +1097,7 @@ index 1da6983..e989688 100644
                  }
                  session.refresh = 0;
                  session.slowRefresh = 0;
-@@ -881,6 +1019,18 @@ static bool start(IOService *service) {
+@@ -915,6 +1053,18 @@ static bool start(IOService *service) {
      uint32_t events = 1;
      PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
      portEvents = events != 0;
@@ -1116,7 +1116,7 @@ index 1da6983..e989688 100644
      unsigned bootLimit = 0;
      PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
      chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
-@@ -910,6 +1060,15 @@ static bool start(IOService *service) {
+@@ -944,6 +1094,15 @@ static bool start(IOService *service) {
      service->registerService();
      if (!erhai_smc_start(service))
          IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
@@ -1132,7 +1132,7 @@ index 1da6983..e989688 100644
      return true;
  }
  }
-@@ -926,11 +1085,53 @@ class ErhaiPower : public IOService {
+@@ -960,11 +1119,53 @@ class ErhaiPower : public IOService {
      OSDeclareDefaultStructors(ErhaiPower)
  public:
      void stop(IOService *provider) override {

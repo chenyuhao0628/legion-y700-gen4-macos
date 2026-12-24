@@ -57,7 +57,13 @@ spec = importlib.util.spec_from_file_location("sc", sc_path)
 sc = importlib.util.module_from_spec(spec); spec.loader.exec_module(sc)
 cmd = f"/usr/local/bin/elden-ota apply /tmp/elden_ota_BOOT.BIN --expected-sha256 {sha} {rflag}".strip()
 assert len(cmd) < 200, f"DBG3 OTA command too long ({len(cmd)} chars)"
-print(sc.usb_shell_exec(dev, cmd, timeout=45.0))
+try:
+    print(sc.usb_shell_exec(dev, cmd, timeout=45.0))
+except OSError as exc:
+    if rflag == "--reboot":
+        print(f"[ota_push] USB DBG3 disconnected on reboot ({exc}); OTA reboot initiated cleanly.")
+        sys.exit(0)
+    raise
 if not rflag:
     sc.usb_shell_exec(dev, "rm -f /tmp/elden_ota_BOOT.BIN", timeout=5.0)
 PY

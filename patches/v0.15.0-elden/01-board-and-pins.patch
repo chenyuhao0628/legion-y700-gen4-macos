@@ -484,8 +484,31 @@ index 0000000..c44366c
 +reboot_reason_offset = 0x48
 +reboot_reason_shift = 1
 +reboot_mode_bootloader = 0x02
+diff --git a/boards/elden/gop.toml b/boards/elden/gop.toml
+new file mode 100644
+index 0000000..53cf8f4
+--- /dev/null
++++ b/boards/elden/gop.toml
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# NativeGopDisplay takes geometry from the boot console (TB322FC CSOT PP8807HB1-1 1904x3040).
++[arm-io.gop-display.string]
++compatible = "paravirtualizedgraphics,gpu"
++framebuffer-format = "x8r8g8b8"
++
++[arm-io.gop-display.u32]
++native-gop-display = 1
++framebuffer-width = 1904
++framebuffer-height = 3040
++framebuffer-stride = 7616
++panel-width-mm = 118
++panel-height-mm = 189
++
++[arm-io.gop-display.u64]
++framebuffer-base = 0xfc800000
++framebuffer-size = 0x2b00000
 diff --git a/boards/erhai/board.toml b/boards/erhai/board.toml
-index 9b58767..fe96c36 100644
+index 529ef6c..8697b03 100644
 --- a/boards/erhai/board.toml
 +++ b/boards/erhai/board.toml
 @@ -230,39 +230,39 @@ max_mv = 1256
@@ -539,7 +562,7 @@ index 9b58767..fe96c36 100644
  dtb_base = 0x9ed80000
  dtb_size = 0x80000
  smem = 0x81d00000
-@@ -464,11 +464,11 @@ ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
+@@ -473,11 +473,11 @@ ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
  # Linux sm8750-erhai.dts: PON KPDPWR (power) + RESIN (volume up), PM8550 GPIO6 (volume down).
  pon_ppid = 0x013
  pon_power_bit = 0x80
@@ -555,7 +578,7 @@ index 9b58767..fe96c36 100644
  
  [rtc]
  # Linux sm8750-erhai.dts: pmk8550_sdam_2 rtc-offset@bc.
-@@ -755,12 +755,6 @@ product = "OnePlus Pad 3"
+@@ -756,12 +756,6 @@ product = "OnePlus Pad 3"
  project_ids = ["24976", "24926"]
  super_last_lba = 3228633
  
@@ -565,9 +588,9 @@ index 9b58767..fe96c36 100644
 -size = 125264
 -sha256 = "8d7fd146170a4307b1b1c1aaac8acbf2316e740567e6e276ae8a88a470a6f79d"
 -
- [boot.stage0]
- # First 4 KiB page of the 7 MiB cvp carveout (0x9cb00000, Linux sm8750-erhai.dts),
- # mapped uncached in UEFI PIL_Reserved: +0x40 same-boot Stage 0 -> UEFI handoff only.
+ [boot]
+ # The SoCs this board exists with, as (SMEM SoC id, revision): the root qcom,msm-id every erhai overlay of the stock dtbo has.
+ # 0x26a SM8750, 0x27f SM8750P; bit 24 marks the part with the alternative thermal profile.
 diff --git a/image/erhai-persist.sh b/image/erhai-persist.sh
 index aae1a09..bf052ee 100644
 --- a/image/erhai-persist.sh
