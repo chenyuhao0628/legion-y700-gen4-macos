@@ -5,9 +5,9 @@
 
 [meta]
 schema_version = 1
-updated_at = "2026-12-23"
+updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_audio"
-baseline_sha8 = "969fa513"
+baseline_sha8 = "047d1bf5"
 
 # ============================================================================
 # Tier 1: Near-Term High ROI / Low-to-Medium Risk
@@ -17,11 +17,11 @@ baseline_sha8 = "969fa513"
 id = "pd_pps_battery_limit"
 tier = "T1_near"
 priority = "P1"
-status = "planned"
+status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "USB-C PD/PPS Fast-Charge Survey + 80% Charge Limit & Bypass Power"
-summary = "Measure standalone short-edge PD charging power under macOS, then safely wire Lenovo BATTMGR charge-limit and bypass modes (bypass / 80% / 40-60% / stock) into ErhaiPower and EldenStatus."
+summary = "DONE (87c269a3): Logged standalone short-edge 68W PD PPS read-only baseline (5.0 A max, 11.55 W load, 0 errors), implemented clean-room EldenChargeLimit.h (0x31 prop=10 {0, 13000000} uA, stop/poweroff/restart/GLINK forced restore, ErhaiPump banned) + 9 ASan/UBSan tests + verify_release.py gate + EldenStatus UI; verified live 10000000->0->10000000 uA A/B."
 references = [
   "upstream:drivers/soc/power/SmcChargeLimit.h",
   "ref:unixnu-elden/docs/CHARGING-STATUS.md (BATTMGR_BAT_PROPERTY_SET 0x31 prop=10)",
@@ -70,7 +70,7 @@ status = "in_progress"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "Apple ID / iCloud / App Store & Native AirDrop (awdl0) Verification"
-summary = "Per-device DRID v2 IDENTITY.BIN persistence (scripts/elden_identity.py + stage_esp.sh) verified 7/7 in IODeviceTree/NVRAM (unique ECID/Serial/MLB/Wi-Fi MAC/ROM) and native bidirectional AirDrop (awdl0 ch 149/6 Everyone mode) confirmed working on hardware; optional secondary Apple ID / App Store sign-in left to user discretion."
+summary = "Per-device DRID v2 IDENTITY.BIN persistence (verified 7/7 in IODeviceTree/NVRAM and persisted across 5 consecutive ESP flashes), 8/8 Apple service daemons UP (akd/appstored/apsd/cloudd/identityservicesd/sharingd/bird/nsurlsessiond), and native bidirectional AirDrop (awdl0 ch 149/6 Everyone mode) are DONE; optional secondary Apple ID / App Store interactive sign-in left to user discretion."
 references = [
   "upstream:tools/project_identity.py",
   "ref:OPPO-Pad-Mini-macOS-Release/CHANGELOG.md (v0.3.0 per-device identity & AirDrop)",
@@ -182,13 +182,13 @@ acceptance = [
 id = "aw88461_speakers_dmic"
 tier = "T2_mid"
 priority = "P1"
-status = "in_progress"
+status = "done"
 risk = "medium"
 scope = ["kernel"]
 title = "Native Dual AW88461 Speaker Amplifier & Built-In Dual-Mic Audio Driver"
-summary = "Dual AW88461 stereo speakers (@0x34/@0x37 SE9 I2C + Secondary MI2S SD1 + Lenovo aw882xx_acf.bin + hardware attenuation=110 floor>=107 + s2idle state=3 wake recovery) are complete and promoted to KNOWN_GOOD (da5a478b); WCD939x/VA-macro DMIC capture remains."
+summary = "DONE (0c02127e): Dual AW88461 stereo speakers (@0x34/@0x37 SE9 I2C + Secondary MI2S SD1 + Lenovo ACF + atten=110 floor>=107) AND WCD9395 built-in dual analog mics (AMIC1/ADC1/BIAS1/DEC0 + AMIC4/ADC3/BIAS4/DEC1 over SoundWire swr2/swr1 + TX_CODEC_DMA_TX_3, 2000 mV micbias, BOB1 + L15B 1.8V, GPIO-101 reset recovery) verified on hardware across 7/7 open/close cycles with zero Aw88261.o and zero dropped frames."
 references = [
-  "ref:elden-linux/kernel/audio (aw88461 codec, q6apm patches, Lenovo-Y700-Gen4-tplg.bin, WCD939x DMIC)",
+  "ref:elden-linux/kernel/audio (aw88461 codec, q6apm patches, Lenovo-Y700-Gen4-tplg.bin, WCD939x AMIC1/AMIC4)",
   "ref:miaoyu114514-coder/Y700-macOS (BSD-2-Clause-Patent; Secondary MI2S SD1 routing & attenuation protection concept)",
   "ref:UniXNU-drivers/NativeIOA2Audio",
   "upstream:drivers/soc/audio",
@@ -196,11 +196,11 @@ references = [
 safety_gates = [
   "NEVER link upstream OnePlus 6x AW88261 (Aw88261.o collides with elden LCD bias GPIO 72/73); enforced by ELDEN_SAFETY_GUARD_V2 & verify_release.py",
   "Enforce hardware attenuation floor >= 107, sticky fault soft-reset recovery, and pop-free fade/mute on sleep/shutdown",
-  "Keep ERHAI_AUDIO_NO_CAPTURE=1 until WCD939x/VA-macro DMIC graph is independently verified",
+  "Gate WCD9395 capture explicitly behind elden-audio-mic=1 with TB322FC BOB1+L15B (no ldoi2) and AMIC1/AMIC4 routing contract",
 ]
 acceptance = [
   "Built-in Lenovo stereo speakers verified at 48 kHz with clear L/R separation, zero distortion, and s2idle wake recovery (DONE: da5a478b)",
-  "Built-in WCD939x/VA-macro 48 kHz microphone capture verified cleanly across sleep/wake (remaining)",
+  "Built-in WCD9395 48 kHz dual-channel analog mic capture verified across 7/7 open/close cycles with live Ch0/Ch1 PCM peaks and 0 dropped frames (DONE: 0c02127e)",
 ]
 
 [[tracks]]
@@ -233,7 +233,7 @@ status = "in_progress"
 risk = "high"
 scope = ["kernel"]
 title = "USB-C DisplayPort Alt-Mode External Monitor Driver (Clean-Room Bring-Up)"
-summary = "Completed hardware & upstream survey (TB322FC long-edge FSA4480 @i2c5:0x43 + QMP DP PHY 0x88e8000 + MDSS DP0 0x0af54000 + INTF0 + PMIC-GLINK 0x800c/0x16) and 5-stage bring-up plan (DP-0..DP-4); ready to start DP-0 read-only port/FSA4480 survey."
+summary = "DP-0 DONE & verified on hardware (047d1bf5): clean-room EldenFsa4480.h + read-only Sm8750Dp probe verified both FSA4480 switches on GPIO 52/53 (@0x43 long-edge & @0x42 short-edge: DeviceID=0xF1, Enable=0x98, Select=0x18, Status0=0x05, Status1=0x00) and enabled dual-port PMIC-GLINK 0x800c/0x16 observer (gated by erhai-port-events=1 + elden-dp=1 + EldenDpFsa4480: marker) with zero WCD9390-USBSS writes and full USB Host coexistence; DP-1..DP-4 (external monitor HPD/AUX/EDID/QMP PHY/MDSS DP0 scanout) next."
 references = [
   "upstream:drivers/soc/dp (DpEdid/DpLinkTrain/DpQmpPhy models; note Sm8750Dp.cpp has no MMIO writes yet)",
   "ref:elden-linux/kernel/display & kernel/usb (long-edge USB3 + QMP DP PHY + FSA4480 @0x42/0x43)",

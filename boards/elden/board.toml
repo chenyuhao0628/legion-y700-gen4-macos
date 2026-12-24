@@ -194,6 +194,41 @@ slot_width = 32
 sample_rate = 48000
 speaker_mix = []
 
+[audio.capture]
+# Verified from TB322FC dtbo_51.dts + vendor_dtb_06.dts + vendor_a mixer_paths_sun_qrd_sku2.xml:
+# WCD939x dual analog mics (AMIC1 primary + AMIC4 secondary) over SoundWire TX (swr2) & RX (swr1).
+# Reset GPIO = TLMM GPIO 101; supplies = BOB1 (micbias) + L15B (1.8 V rx/tx/buck/px; NO ldoi2).
+channels = 2
+tx_master = 0x07630000
+rx_master = 0x06ad0000
+tx_macro = 0x06ae0000
+rx_macro = 0x06ac0000
+va_macro = 0x07660000
+lpi = 0x07760000
+tx_clock_pin = 0
+tx_data_pins = [1, 2, 14]
+rx_clock_pin = 3
+rx_data_pins = [4, 5]
+reset_pin = 101
+tx_uid = 3
+rx_uid = 4
+manufacturer = 0x0217
+part = 0x010e
+tx_dout_ports = 1
+tx_port_mapping = [2, 2, 3, 4]
+tx_sample_interval = [0, 1, 1, 3, 3]
+tx_offset1 = [0, 0, 0, 1, 1]
+tx_offset2 = [0, 0, 0, 0, 0]
+tx_lane = [255, 1, 2, 0, 0]
+micbias_mv = 2000
+adc_gain = 13
+decimator_gain_db = 28
+# Fixed analog paths: [AMIC, ADC, MICBIAS, TX_DEC] -> AMIC1/ADC1/BIAS1/DEC0 + AMIC4/ADC3/BIAS4/DEC1
+paths = [[1, 1, 1, 0], [4, 3, 4, 1]]
+supply_names = ["bobb1", "ldob15"]
+supply_mv = [0, 1800]
+ldo_ppids = [0x14e, 0x1cf]
+
 [power]
 # Dual USB-C UCSI ports verified via /sys/class/power_supply/ucsi1 & ucsi2.
 # OPlus SC8547A charge pump MUST remain disabled on elden.

@@ -68,6 +68,10 @@ def build_synthetic_boot_bin(
     if prof.get("require_elden_aw88461"):
         parts.append(b"EldenAw88461: stereo AW88461\x00")
         parts.append(bytes.fromhex(fw["aw88461_acf_sha256"]))
+    if "elden-charge-ctrl=1" in args_str.split():
+        parts.append(b"EldenChargeLimit: enabled\x00")
+    if "elden-dp=1" in args_str.split():
+        parts.append(b"EldenDpFsa4480: started\x00")
 
     for b in extra_blobs or []:
         parts.append(b)
@@ -1044,6 +1048,78 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         unlock_body = es[unlock_idx : unlock_idx + 400]
         self.assertNotIn("pendingLockAfterSleep = false", unlock_body)
         self.assertNotIn("resetAllStateOnSessionReturn", unlock_body)
+
+    def test_elden_charge_limit_gate(self) -> None:
+        """Track pd_pps_battery_limit: verify elden-charge-ctrl=1 binary gate & safety invariants."""
+        # 1. Valid profile with EldenChargeLimit marker passes
+        blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertEqual(errs, [], f"Unexpected charge-limit gate errors: {errs}")
+
+        # 2. Missing EldenChargeLimit marker when elden-charge-ctrl=1 is BLOCKED
+        stripped = blob.replace(b"EldenChargeLimit: enabled\x00", b"\x00" * 26)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(stripped)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("EldenChargeLimit:" in e for e in errs), f"Expected missing marker error, got: {errs}")
+
+        # 3. Invalid elden-charge-ctrl=2 is BLOCKED
+        extra = [
+            "elden-charge-ctrl=2" if t == "elden-charge-ctrl=1" else t
+            for t in self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]["extra_boot_args"]
+        ]
+        bad_args = " ".join(self.cfg["modules"]["required_boot_args"] + extra + ["erhai-boot-guard=300"])
+        bad_blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio", boot_args_override=bad_args)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(bad_blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("unsupported elden-charge-ctrl=2" in e for e in errs), f"Expected bad value error, got: {errs}")
+
+    def test_elden_wcd939x_mic_board_contract(self) -> None:
+        """Track aw88461_speakers_dmic: verify TB322FC WCD939x AMIC1+AMIC4 board contract (no OnePlus ldoi2/AMIC5)."""
+        board = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+        cap = board["audio"]["capture"]
+        self.assertEqual(cap["reset_pin"], 101)
+        self.assertEqual(cap["paths"], [[1, 1, 1, 0], [4, 3, 4, 1]])
+        self.assertEqual(cap["micbias_mv"], 2000)
+        self.assertIn("bobb1", cap["supply_names"])
+        self.assertIn("ldob15", cap["supply_names"])
+        self.assertNotIn("ldoi2", cap["supply_names"])
+
+    def test_elden_dp0_fsa4480_gate(self) -> None:
+        """Track dp_alt_mode_external_display (DP-0): verify erhai-port-events=1 requires elden-dp=1 + EldenDpFsa4480 marker."""
+        blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertEqual(errs, [], f"Unexpected DP-0 gate errors: {errs}")
+
+        # Missing EldenDpFsa4480: marker MUST block both elden-dp=1 and erhai-port-events=1
+        stripped = blob.replace(b"EldenDpFsa4480: started\x00", b"\x00" * 24)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(stripped)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("EldenDpFsa4480:" in e for e in errs), f"Expected missing DP-0 marker error, got: {errs}")
+
+        # Unsupported elden-dp=2 (write mode not yet verified) MUST be blocked
+        extra = [
+            "elden-dp=2" if t == "elden-dp=1" else t
+            for t in self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]["extra_boot_args"]
+        ]
+        bad_args = " ".join(self.cfg["modules"]["required_boot_args"] + extra + ["erhai-boot-guard=300"])
+        bad_blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio", boot_args_override=bad_args)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(bad_blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("unsupported elden-dp=2" in e for e in errs), f"Expected unsupported elden-dp error, got: {errs}")
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

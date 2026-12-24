@@ -193,12 +193,27 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                 "(DPU scanout lacks verified 90-deg inline rotation; would display garbled unrotated frames)"
             )
 
-        # Hard invariant (Stage 4 N5): elden has no WCD9390-USBSS; block erhai-port-events != 0.
+        # Hard invariant (Stage 4 N5): elden has no WCD9390-USBSS; block erhai-port-events != 0
+        # UNLESS DP-0 read-only FSA4480 observer (elden-dp=1 + EldenDpFsa4480: marker) is active.
         pe_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("erhai-port-events=")]
+        dp_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("elden-dp=")]
+        if dp_toks:
+            if dp_toks[0] not in ("0", "1"):
+                errors.append(
+                    f"DP-0 READ-ONLY REDLINE: unsupported elden-dp={dp_toks[0]} (only 0 or 1 read-only allowed)"
+                )
+            elif dp_toks[0] == "1" and b"EldenDpFsa4480:" not in data:
+                errors.append(
+                    f"DP-0 READ-ONLY REDLINE: elden-dp=1 requires 'EldenDpFsa4480:' marker in {path.name} "
+                    f"(rebuild Sm8750Dp with ERHAI_BOARD=elden)"
+                )
         if pe_toks and pe_toks[0] != "0":
-            errors.append(
-                f"FORBIDDEN: erhai-port-events={pe_toks[0]} (elden has no WCD9390-USBSS; keep erhai-port-events=0)"
-            )
+            dp0_ok = (pe_toks[0] == "1") and bool(dp_toks) and (dp_toks[0] == "1") and (b"EldenDpFsa4480:" in data)
+            if not dp0_ok:
+                errors.append(
+                    f"FORBIDDEN: erhai-port-events={pe_toks[0]} (elden has no WCD9390-USBSS; "
+                    f"requires elden-dp=1 + EldenDpFsa4480: marker or keep erhai-port-events=0)"
+                )
 
         # Hard invariant (Stage 4 N4): block sm8750-video >= 3 (firmware load) unless Lenovo vpu35 pin exists.
         vid_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-video=")]
@@ -368,6 +383,19 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                         )
                 except ValueError:
                     errors.append(f"Unparseable elden-audio-atten={atten_vals[0]}")
+
+    # Track pd_pps_battery_limit binary safety gate: elden-charge-ctrl=1 requires clean-room
+    # EldenChargeLimit marker (0x31 prop=10 only, 13000000 uA restore, zero ErhaiPump).
+    if info["boot_args"]:
+        cc_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-charge-ctrl=")]
+        if cc_vals:
+            if cc_vals[0] not in ("0", "1"):
+                errors.append(f"CHARGE LIMIT REDLINE: unsupported elden-charge-ctrl={cc_vals[0]} (must be 0 or 1)")
+            elif cc_vals[0] == "1" and b"EldenChargeLimit:" not in data:
+                errors.append(
+                    f"CHARGE LIMIT REDLINE: elden-charge-ctrl=1 requires 'EldenChargeLimit:' marker in {path.name} "
+                    f"(rebuild ErhaiPower with EldenChargeLimit.h)"
+                )
 
     summary = {k: v for k, v in info.items() if k != "raw"}
     summary["caution_drivers"] = caution
@@ -876,6 +904,40 @@ def check_aw88461_audio_patch(patch_text: str) -> list[str]:
     ar_c = _extract_patch_section(patch_text, "drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c")
     if not ar_c or "0x08001019u" not in ar_c:
         errors.append("AUDIO PATCH REDLINE: Sm8750AudioReach.c missing PARAM_I2S_INTF 0x08001019")
+    return errors
+
+
+def check_elden_charge_limit_patch(patch_text: str) -> list[str]:
+    """Verify Lenovo TB322FC BATTMGR charge-limit & bypass patch enforces 0x31 prop=10 only,
+    13000000 uA forced restore on stop/poweroff/restart/transport-reset, and keeps ELDEN_POWER_READONLY."""
+    errors: list[str] = []
+    hdr = _extract_patch_section(patch_text, "drivers/soc/power/EldenChargeLimit.h")
+    if not hdr:
+        errors.append("CHARGE LIMIT PATCH REDLINE: missing drivers/soc/power/EldenChargeLimit.h in source patch")
+    else:
+        for tok in (
+            "kEldenFccStockUA = 13000000u",
+            "kEldenFccHoldUA = 0u",
+            "PBM_OP_BATTERY_SET",
+            "PbmPropChargeControlLimit",
+            "onTransportReset(",
+            "kEldenEmergencySocCenti = 1000u",
+        ):
+            if tok not in hdr:
+                errors.append(f"CHARGE LIMIT PATCH REDLINE: EldenChargeLimit.h missing {tok}")
+    ep = _extract_patch_section(patch_text, "drivers/soc/power/ErhaiPower.cpp")
+    if not ep:
+        errors.append("CHARGE LIMIT PATCH REDLINE: missing drivers/soc/power/ErhaiPower.cpp in source patch")
+    else:
+        for tok in (
+            "ELDEN_POWER_READONLY",
+            "eldenForceRestoreSync(",
+            "kIOMessageSystemWillPowerOff",
+            "kIOMessageSystemWillRestart",
+            "elden-charge-ctrl",
+        ):
+            if tok not in ep:
+                errors.append(f"CHARGE LIMIT PATCH REDLINE: ErhaiPower.cpp missing {tok}")
     return errors
 
 

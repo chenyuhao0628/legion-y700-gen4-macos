@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`969fa513`** (`gpu_touch_wifi_usb_s4b6b_audio` · `v0.14.1` baseline · 16 s cold boot · dual AW88461 stereo speakers · native Low Power Mode & AirDrop · 357 ms fast touch wake · zero-flash lockscreen & deep sleep)
+> Verified `KNOWN_GOOD` build: **`047d1bf5`** (`gpu_touch_wifi_usb_s4b6b_audio` · `v0.14.1` baseline · 16 s cold boot · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass charge protection · native Low Power Mode & AirDrop · 357 ms fast touch wake · ~0.38%/hr overnight standby · DP-0 FSA4480 read-only probe)
 
 ---
 
@@ -43,10 +43,10 @@
 | **Direct Multi-Touch & On-Screen Keyboard** | ✅ Works | Native multi-touch plus built-in **EldenKeyboard `v3.4`** (kernel virtual HID keyboard, zero accessibility prompts) and **EldenStatus** menu-bar control center |
 | **Wi-Fi 6 & Bluetooth Audio / Peripherals** | ✅ Works | 5 GHz WPA3 Wi-Fi 6 with 5 GHz roaming, built-in Finder SMB file sharing, and Bluetooth headphones/peripherals |
 | **USB-C Hubs & External Drives** | ✅ Works | Long-edge USB-C dynamically switches to USB Host for hubs, wireless mice, card readers, and external drives while charging simultaneously via the short-edge port |
-| **Deep Sleep & Physical Buttons** | ✅ Works | One-press power-button deep sleep & wake, live battery/power and dual USB-C temperature telemetry, 16 s cold boot |
-| **Built-in Stereo Speakers (Dual AW88461)** | ✅ Works | Dual AW88461 SmartPAs over Secondary MI2S SD1 (48 kHz L/R stereo, hardware anti-burnout attenuation `atten=110 ≥ 107`, automatic `s2idle` wake recovery); built-in DMIC capture not yet enabled |
+| **Deep Sleep, Charge Protection & Buttons** | ✅ Works | One-press power-button deep sleep & wake (measured ~3% drain over 7h49m overnight with 87% CXSD/DDR residency), zero-sudo 80% / 40–60% / bypass charge protection in EldenStatus, dual USB-C temperature telemetry, 16 s cold boot |
+| **Built-in Stereo Speakers & Dual Mics** | ✅ Works | Dual AW88461 SmartPAs over Secondary MI2S SD1 (48 kHz L/R stereo, anti-burnout attenuation `atten=110 ≥ 107`) + WCD9395 built-in dual analog mics (AMIC1 + AMIC4 over SoundWire `swr2/swr1`, 48 kHz stereo capture) |
 | **Cameras** | ❌ Not supported | Unadapted camera drivers & background extension are completely removed from the image |
-| **Proprietary Fast-Charge Pump** | ❌ Not supported | Read-only battery telemetry only; standard USB PD power works safely |
+| **Proprietary Fast-Charge Pump** | ❌ Not supported | Incompatible charge pumps banned; standard USB PD/PPS power (verified with stock 68W charger) and safe 80%/bypass charge limiting work natively |
 
 ---
 

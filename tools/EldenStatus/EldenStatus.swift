@@ -47,6 +47,16 @@ enum IOKitReader {
         dict?[key] as? String
     }
 
+    @discardableResult
+    static func setProperty(ofClass className: String, key: String, value: Any) -> Bool {
+        guard let matching = IOServiceMatching(className) else { return false }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != IO_OBJECT_NULL else { return false }
+        defer { IOObjectRelease(service) }
+        let dict: NSDictionary = [key: value]
+        return IORegistryEntrySetCFProperties(service, dict) == KERN_SUCCESS
+    }
+
     static func usbHostDeviceNames() -> [String] {
         guard let matching = IOServiceMatching("IOUSBHostDevice") else { return [] }
         var iter: io_iterator_t = 0
@@ -89,6 +99,10 @@ struct EldenSnapshot {
     var batteryTempC: Double = 0
     var fullCapacityMah: Int = 0
     var designCapacityMah: Int = 7600
+    var chargeCtrlEnabled: Bool = false
+    var chargeModeCode: Int = 0
+    var chargeHeld: Bool = false
+    var chargeLimitPct: Int = 0
 
     // USB-C Ports
     var longOnline: Bool = false
@@ -125,7 +139,15 @@ struct EldenSnapshot {
     }
 
     var powerHeadline: String {
-        if isCharging {
+        if chargeHeld && externalConnected {
+            if chargeModeCode == 1 {
+                return String(format: "旁路供电 · %.1f W", activeDisplayPowerW)
+            }
+            if chargeLimitPct > 0 {
+                return String(format: "已限充 %d%% · %.1f W", chargeLimitPct, activeDisplayPowerW)
+            }
+            return String(format: "暂缓充电 · %.1f W", activeDisplayPowerW)
+        } else if isCharging {
             return String(format: "+%.1f W 充电中", activeDisplayPowerW)
         } else if externalConnected {
             if percent >= 99 {
@@ -208,6 +230,10 @@ struct EldenSnapshot {
                 let sa = Double(max(0, IOKitReader.int64(ep, "ShortPortCurrentUA") ?? 0)) / 1_000_000.0
                 s.shortPowerW = sv * sa
             }
+            s.chargeCtrlEnabled = IOKitReader.bool(ep, "EldenChargeCtrlEnabled") ?? false
+            s.chargeModeCode = Int(IOKitReader.int64(ep, "EldenChargeModeCode") ?? 0)
+            s.chargeHeld = IOKitReader.bool(ep, "EldenChargeHeld") ?? false
+            s.chargeLimitPct = Int(IOKitReader.int64(ep, "EldenChargeLimitPercent") ?? 0)
         }
 
         if let uh = IOKitReader.properties(ofClass: "Sm8750UsbHost") {
@@ -796,6 +822,8 @@ final class StatusPopoverController: NSViewController {
     private let chipCpu = MetricChipView(title: "处理器")
     private let chipBody = MetricChipView(title: "机身")
     private let chipBright = MetricChipView(title: "亮度")
+    private let chargeRow = NSStackView()
+    private let chargeSeg = NSSegmentedControl(labels: ["原厂", "80%", "40-60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
 
     // Card 2: Refresh Rate Dial
     private let refreshBadgeLbl = NSTextField(labelWithString: "165 Hz")
@@ -941,6 +969,27 @@ final class StatusPopoverController: NSViewController {
             metricsRow.translatesAutoresizingMaskIntoConstraints = false
             box.addArrangedSubview(metricsRow)
             metricsRow.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+
+            // Charge protection mode selector (shown when elden-charge-ctrl=1 is active)
+            let chgLbl = NSTextField(labelWithString: "充电保护")
+            chgLbl.font = .systemFont(ofSize: 10.5, weight: .medium)
+            chgLbl.textColor = .secondaryLabelColor
+            chargeSeg.segmentStyle = .rounded
+            chargeSeg.controlSize = .mini
+            chargeSeg.target = self
+            chargeSeg.action = #selector(chargeModeChanged(_:))
+            chargeRow.orientation = .horizontal
+            chargeRow.alignment = .centerY
+            chargeRow.spacing = 6
+            chargeRow.addArrangedSubview(chgLbl)
+            let chgSp = NSView()
+            chgSp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            chargeRow.addArrangedSubview(chgSp)
+            chargeRow.addArrangedSubview(chargeSeg)
+            chargeRow.translatesAutoresizingMaskIntoConstraints = false
+            chargeRow.isHidden = true
+            box.addArrangedSubview(chargeRow)
+            chargeRow.widthAnchor.constraint(equalToConstant: innerW).isActive = true
         }
     }
 
@@ -1145,12 +1194,29 @@ final class StatusPopoverController: NSViewController {
         syncRefreshControlsFromDisk(animated: false)
 
         // Toggle states (self-explanatory lit/unlit)
+        chargeRow.isHidden = !s.chargeCtrlEnabled
+        if s.chargeCtrlEnabled {
+            // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
+            let segIdx: Int = (s.chargeModeCode == 2) ? 1 : (s.chargeModeCode == 3 ? 2 : (s.chargeModeCode == 1 ? 3 : 0))
+            chargeSeg.selectedSegment = segIdx
+        }
         lockOnSleepTile?.isToggled = EldenLockManager.shared.isLockOnSleepEnabled()
         rotLockTile?.isToggled = isRotationLocked()
         caffeinateTile?.isToggled = (caffeinateProc?.isRunning == true)
     }
 
     // MARK: - Actions
+
+    @objc private func chargeModeChanged(_ sender: NSSegmentedControl) {
+        // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
+        let modeMap = [0, 2, 3, 1]
+        let idx = max(0, min(modeMap.count - 1, sender.selectedSegment))
+        let modeCode = modeMap[idx]
+        IOKitReader.setProperty(ofClass: "ErhaiPower", key: "elden-charge-mode", value: NSNumber(value: modeCode))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+    }
 
     private func toggleLockOnSleep() {
         let next = !EldenLockManager.shared.isLockOnSleepEnabled()
