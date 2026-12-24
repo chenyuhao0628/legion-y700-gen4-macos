@@ -2608,6 +2608,7 @@ modules = [
   "Sm8750UsbHostStackA2",
   "Sm8750XhciHost",
   "Sm8750Dp",
+  "Sm8750Camera",
 ]
 required_bundle_ids = [
   "org.erhai.driver.ARMPlatformStandIn",
@@ -2634,6 +2635,7 @@ required_bundle_ids = [
   "org.erhai.driver.Sm8750Sensors",
   "org.erhai.driver.Sm8750UsbHost",
   "org.erhai.driver.Sm8750XhciHost",
+  "org.erhai.driver.Sm8750Camera",
 ]
 require_lenovo_zap = true
 require_touch_fw = true
@@ -2882,6 +2884,7 @@ modules = [
   "Sm8750UsbHostStackA2",
   "Sm8750XhciHost",
   "Sm8750Dp",
+  "Sm8750Camera",
 ]
 required_bundle_ids = [
   "org.erhai.driver.ARMPlatformStandIn",
@@ -2908,6 +2911,7 @@ required_bundle_ids = [
   "org.erhai.driver.Sm8750Sensors",
   "org.erhai.driver.Sm8750UsbHost",
   "org.erhai.driver.Sm8750XhciHost",
+  "org.erhai.driver.Sm8750Camera",
 ]
 require_lenovo_zap = true
 require_touch_fw = true
@@ -2966,6 +2970,7 @@ extra_boot_args = [
   "sm8750-usbhost-handoff=6",
   "sm8750-usbhost-a2=1",
   "sm8750-sensors=4",
+  "sm8750-sensors-axes=a-x+y-z",
   "sm8750-rotate=2",
   "sm8750-rotate-cover=0",
   "native-gop-display-shot=1",
@@ -2976,6 +2981,7 @@ extra_boot_args = [
   "native-gop-display-night-shift=1",
   "erhai-backlight=2",
   "elden-cam-probe=1",
+  "elden-cam=1",
   "sm8750-bt=1",
   "sm8750-dpu=2",
   "sm8750-dpu-ahb-vote=1",

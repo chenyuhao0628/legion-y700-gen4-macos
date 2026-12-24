@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`c7af8daa`** (`gpu_touch_wifi_usb_s4b6b_audio` · `v0.14.1` baseline · 16 s cold boot · hands-free on-device `elden-ota` updater · dual AW86937 linear haptics · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass charge protection · 1.76 TFLOPS Adreno 830 Metal + parallel BO wiring · AP501U stylus SPI HID · ~0.38%/hr overnight standby · DP-0 FSA4480 & Camera C0 WL2868C read-only probes)
+> Verified `KNOWN_GOOD` build: **`ee5d8b62`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C over-temp charge protection · 1.76 TFLOPS Adreno 830 Metal + parallel BO wiring · live-verified AP501U stylus SPI HID · Front GC08A8 Camera Phase C1 `0x08a8` 10/10 zero-leak)
 
 ---
 
@@ -37,16 +37,16 @@
 
 | Feature | Status | Details |
 | --- | :---: | --- |
-| **3K 16:10 Retina Display & 60–165 Hz Adaptive Refresh** | ✅ Works | Native `3040×1904` with 5 true 16:10 Retina scaling presets; menu-bar switching across 60 / 90 / 120 / 144 / 165 Hz + automatic idle drop to 60 Hz for battery savings |
-| **Night Shift, Auto-Brightness & Auto-Rotation** | ✅ Works | Hardware Night Shift (persists across sleep), ambient light sensor auto-brightness, and 4-way IMU auto-rotation with one-click rotation lock |
+| **3K 16:10 Retina Display & 60–165 Hz Adaptive Refresh** | ✅ Works | Native `3040×1904` 16:10 Retina + full-screen DPU hardware zero-copy flip + 2-LM `singlePair` HW cursor (0 underruns across LM0/seam/LM1); menu-bar switching across 60–165 Hz + automatic idle drop to 60 Hz |
+| **Night Shift, Auto-Brightness & Auto-Rotation** | ✅ Works | Hardware Night Shift (persists across sleep), ambient light sensor auto-brightness, and 4-way IMU auto-rotation (right-handed `a-x+y-z` verified across all 4 edges) with one-click rotation lock |
 | **GPU Acceleration & 4K Hardware Video** | ✅ Works | Adreno 830 Metal (measured 1.76 TFLOPS FP32 FMA, 45.3 GB/s Triad, 717× shader cache speedup, `sm8750-gpu-wire-workers=4`) and hardware video decode/encode |
-| **Direct Multi-Touch, OSK & Active Stylus** | ✅ Works | Native multi-touch, **EldenKeyboard `v3.4`**, and **EldenStatus**; clean-room **AP501U** SPI HID (`19040×30400`, 4095 pressure, ±60° tilt; physical pen-on-glass test pending stylus) |
-| **Dual Linear Haptics & On-Device OTA** | ✅ Works | Dual AW86937 actuators (`0x5A/0x5B`, `0x9370`, 7.0 V boost cap, zero-sudo `elden-haptic` CLI) + hardware-fenced `EldenEspDisk` & `elden-ota` hands-free apply/rollback without 9008 |
+| **Direct Multi-Touch, OSK & Active Stylus** | ✅ Works | Native multi-touch, **EldenKeyboard `v3.4`**, and **EldenStatus**; clean-room **AP501U** SPI HID (`19040×30400`, 4095 pressure, ±60° tilt; live pen-on-glass drawing verified without Bluetooth pairing) |
+| **Dual Linear Haptics & On-Device OTA** | ✅ Works | Dual AW86937 actuators (`0x5A/0x5B`, `0x9370`, 7.0 V boost cap, zero-sudo `elden-haptic` CLI) + hardware-fenced `EldenEspDisk` & atomic `elden-ota` (`F_FULLFSYNC`/`F_NOCACHE` + UEFI `BOOT.PREV.BIN` auto-rollback + `org.elden.boot-healthy.plist`) |
 | **Wi-Fi 6 & Bluetooth Audio / Peripherals** | ✅ Works | 5 GHz WPA3 Wi-Fi 6 with 5 GHz roaming, built-in Finder SMB file sharing, and Bluetooth headphones/peripherals |
 | **USB-C Hubs & External Drives** | ✅ Works | Long-edge USB-C dynamically switches to USB Host for hubs, wireless mice, card readers, and external drives while charging simultaneously via the short-edge port |
-| **Deep Sleep, Charge Protection & Buttons** | ✅ Works | One-press power-button deep sleep & wake (measured ~3% drain over 7h49m overnight with 87% CXSD/DDR residency), zero-sudo 80% / 40–60% / bypass charge protection in EldenStatus, dual USB-C temperature telemetry, 16 s cold boot |
+| **Deep Sleep, Charge Protection & Buttons** | ✅ Works | One-press power-button deep sleep & wake (measured ~3% drain over 7h49m overnight with 87% CXSD/DDR residency), zero-sudo 80% / 40–60% / bypass + 45°C/42°C over-temp hold charge protection in EldenStatus, dual USB-C temperature telemetry, 16 s cold boot |
 | **Built-in Stereo Speakers & Dual Mics** | ✅ Works | Dual AW88461 SmartPAs over Secondary MI2S SD1 (48 kHz L/R stereo, anti-burnout attenuation `atten=110 ≥ 107`) + WCD9395 built-in dual analog mics (AMIC1 + AMIC4 over SoundWire `swr2/swr1`, 48 kHz stereo capture) |
-| **Cameras** | 🚧 Phase C0 | Read-only shared-`i2c10` WL2868C (`@0x2f`, `ChipID=0x82`, all 7 LDOs OFF / zero-leak) verified with 0 backlight errors; full GC08A8 streaming TBD |
+| **Cameras** | 🚧 Phase C1 | Front **GC08A8** (8 MP) power/clock/probe pipeline verified 10/10 on hardware: WL2868C (`@0x2f`) + MXC/MMCX + TITAN_TOP + MCLK4 19.2 MHz + CCI1 reads `ChipID=0x08a8` with zero rail leak (`EndEnable=0x80`, `AW99706 err=0`); Phase C2 (RAW10 30 fps DMA) next |
 | **Proprietary Fast-Charge Pump** | ❌ Not supported | Incompatible charge pumps banned; standard USB PD/PPS power (verified with stock 68W charger) and safe 80%/bypass charge limiting work natively |
 
 ---
@@ -70,11 +70,11 @@ See [docs/DEVELOPERS.md](docs/DEVELOPERS.md) for the complete technical layout a
    ```bash
    python3 scripts/check_firmware_pins.py --fw-root <your-firmware-dir> --require-video --require-audio
    ```
-2. **Clone upstream (`v0.14.0`), apply the `elden` patch & board files, and build**:
+2. **Clone upstream (`v0.14.1`), apply the `elden` patch & board files, and build**:
    ```bash
    git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-   git checkout 190aa67ffd30
-   git apply <this-repo>/patches/onepluspad-2pro-macos-v0.14.0-elden.patch
+   git checkout f28ed30
+   git apply <this-repo>/patches/onepluspad-2pro-macos-v0.14.1-elden.patch
    cp -r <this-repo>/boards/elden boards/
    <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio --rebuild-project
    ```
@@ -95,7 +95,9 @@ See [docs/DEVELOPERS.md](docs/DEVELOPERS.md) for the complete technical layout a
 ## Included macOS Utilities
 
 - **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): Compact 6-row MacBook-style liquid-glass touch keyboard backed by a kernel virtual HID device (no TCC prompts).
-- **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu-bar panel for 60–165 Hz adaptive refresh control, one-click auto-rotation lock, dual USB-C status, and thermal/power telemetry.
+- **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu-bar panel for 60–165 Hz adaptive refresh, 80%/bypass charge limits, rotation lock, dual USB-C status, and thermal/power telemetry.
+- **EldenOta** ([tools/EldenOta](tools/EldenOta)): Hands-free on-device `BOOT.BIN` updater & rollback CLI (`verify`/`apply`/`rollback`) with lease-fenced ESP, `F_FULLFSYNC`+`F_NOCACHE` verification, and atomic `rename`.
+- **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)) & **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)): Zero-sudo dual AW86937 haptics CLI (`elden-haptic`) and PIN touch lockscreen plugin.
 
 ---
 

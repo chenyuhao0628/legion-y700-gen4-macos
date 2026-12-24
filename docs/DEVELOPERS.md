@@ -11,7 +11,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 31 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, and `tests/test_verify_release.py` |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
-| [`patches/onepluspad-2pro-macos-v0.14.0-elden.patch`](../patches/onepluspad-2pro-macos-v0.14.0-elden.patch) | Pure-text delta (zero binary placeholders) on top of upstream `v0.14.0` |
+| [`patches/onepluspad-2pro-macos-v0.14.1-elden.patch`](../patches/onepluspad-2pro-macos-v0.14.1-elden.patch) | Pure-text delta (zero binary placeholders) on top of upstream `v0.14.1` (`f28ed30`; legacy `v0.14.0` patch archived in git history) |
 | [`SECURITY.md`](../SECURITY.md) | Hardware safety redlines, banned modules, and lossless stock Android recovery |
 
 ## Standard Build, Gate & Flash Workflow
@@ -34,7 +34,12 @@ This repository enforces hardware invariants via **executable configs, pre-flash
    scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
    ```
    (On `TB322FC`, enter EDL 9008 by powering off completely, then holding **ONLY Vol+** while plugging the long-edge USB-C cable.)
-5. **Run all CI & consistency gates**:
+5. **Build macOS companion utilities** (on macOS):
+   ```bash
+   bash tools/EldenOta/build_elden_ota.sh && bash tools/EldenHaptics/build_elden_haptic.sh
+   ```
+   (`elden-ota` backs up to `EFI/DARWIN/BOOT.PREV.BIN` for native UEFI `macos_nvram` 2-fail auto-rollback, clears `ErhaiBootMailbox` `clear-attempts`, and clears `autoLoginUserScreenLocked` unless `--keep-screen-lock` is passed; install `tools/EldenOta/org.elden.boot-healthy.plist` if `org.erhai.boot-healthy.plist` is absent.)
+6. **Run all CI & consistency gates**:
    ```bash
    python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests
    ```
@@ -44,4 +49,4 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 1. Add an executable guard in `scripts/verify_release.py`, `scripts/tablet_selfcheck.py`, or `tests/test_verify_release.py`.
 2. Register it in `config/pitfall_registry.toml` (with `guards = [...]`).
 3. Append one JSON line to `config/experiments.jsonl` after real-hardware verification.
-4. Keep `boards/elden/board.toml`, `config/elden_config.toml`, and `patches/onepluspad-2pro-macos-v0.14.0-elden.patch` strictly free of personal paths, serials, SSIDs, or LAN IPs.
+4. Keep `boards/elden/board.toml`, `config/elden_config.toml`, and `patches/onepluspad-2pro-macos-v0.14.1-elden.patch` strictly free of personal paths, serials, SSIDs, or LAN IPs.

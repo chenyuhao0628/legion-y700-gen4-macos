@@ -436,6 +436,58 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                     f"(rebuild ErhaiBacklight with WL2868C RO probe)"
                 )
 
+    # Track camera_front_gc08a8 Phase C1-C3 binary safety gate (Pitfall #33):
+    # - Never allow unadapted OnePlus SmartSens (SC820CS/SC1300CS) inside Sm8750Camera/kernelcollection on elden.
+    # - Scope SmartSens marker scan to the Mach-O MH_FILESET kernelcollection payload (excluding appended
+    #   project.img APFS NOTICE/LICENSE prose); synthetic buffers without MH_FILESET scan the full buffer.
+    # - elden-cam must be 0 or 1; 1 requires Sm8750Camera + EldenCameraGC08A8: marker.
+    def _kernel_payload_slice(blob: bytes) -> bytes:
+        pos = blob.find(b"\xcf\xfa\xed\xfe", 0, min(len(blob), 65536))
+        while pos >= 0 and pos + 32 <= len(blob):
+            _magic, _cpu, _sub, ftype, ncmds, _scmds, _fl, _r = struct.unpack_from("<IIIIIIII", blob, pos)
+            if ftype == 12:  # MH_FILESET
+                end = 0
+                off = pos + 32
+                for _ in range(ncmds):
+                    if off + 8 > len(blob):
+                        break
+                    cmd, csz = struct.unpack_from("<II", blob, off)
+                    if csz < 8:
+                        break
+                    if cmd == 0x19 and off + 56 <= len(blob):  # LC_SEGMENT_64
+                        foff, fsz = struct.unpack_from("<QQ", blob, off + 40)
+                        end = max(end, foff + fsz)
+                    off += csz
+                if end > 0 and pos + end <= len(blob):
+                    return blob[: pos + end]
+            pos = blob.find(b"\xcf\xfa\xed\xfe", pos + 4, min(len(blob), 65536))
+        return blob
+
+    has_sm8750_cam = "org.erhai.driver.Sm8750Camera" in info["drivers"]
+    if has_sm8750_cam:
+        kc_blob = _kernel_payload_slice(data)
+        if b"EldenCameraGC08A8:" not in kc_blob:
+            errors.append(
+                f"CAMERA REDLINE: org.erhai.driver.Sm8750Camera in {path.name} missing 'EldenCameraGC08A8:' marker "
+                f"(refusing unadapted OnePlus SmartSens/RPMh camera driver)"
+            )
+        for bad_cam_tok in (b"SC820CS", b"sc820cs", b"SC1300CS", b"sc1300cs", b"SmartSens"):
+            if bad_cam_tok in kc_blob:
+                errors.append(
+                    f"CAMERA REDLINE: BANNED OnePlus camera sensor marker {bad_cam_tok.decode('ascii')!r} "
+                    f"leaked into {path.name} kernelcollection alongside Sm8750Camera!"
+                )
+    if info["boot_args"]:
+        ecam_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-cam=")]
+        if ecam_vals:
+            if ecam_vals[0] not in ("0", "1"):
+                errors.append(f"CAMERA REDLINE: unsupported elden-cam={ecam_vals[0]} (must be 0 or 1; rear/dual unverified)")
+            elif ecam_vals[0] == "1":
+                if not has_sm8750_cam:
+                    errors.append(f"CAMERA REDLINE: elden-cam=1 requires org.erhai.driver.Sm8750Camera in {path.name}")
+                if b"EldenCameraGC08A8:" not in data:
+                    errors.append(f"CAMERA REDLINE: elden-cam=1 requires 'EldenCameraGC08A8:' marker in {path.name}")
+
     summary = {k: v for k, v in info.items() if k != "raw"}
     summary["caution_drivers"] = caution
     return errors, warnings, summary

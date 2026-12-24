@@ -320,6 +320,14 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     if f"<string>{kb_ver}</string>" not in kb_sh:
         errors.append(f"tools/EldenKeyboard/build_elden_keyboard.sh Info.plist version != {kb_ver}")
 
+    # 3b. Companion tool build scripts exist
+    for rel_build in (
+        "tools/EldenOta/build_elden_ota.sh",
+        "tools/EldenHaptics/build_elden_haptic.sh",
+    ):
+        if not (repo_root / rel_build).is_file():
+            errors.append(f"Missing required companion tool build script: {rel_build}")
+
     cfg = tomllib.loads((repo_root / "config/elden_config.toml").read_text())
     active_prof = meta.get("active_profile", "")
     if active_prof not in cfg.get("profiles", {}):
@@ -437,11 +445,11 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                 errors.append(f"KNOWN_GOOD.BOOT.BIN symlink ({target_name}) != experiments.jsonl latest KNOWN_GOOD ({latest_kg})")
 
         # Dual-repo patch & tool parity
-        ws_patch = ws_root / "elden-9008/patches/z2_elden_v0.14.0.patch"
-        pub_patch = repo_root / "patches/onepluspad-2pro-macos-v0.14.0-elden.patch"
+        ws_patch = ws_root / "elden-9008/patches/z2_elden_v0.14.1.patch"
+        pub_patch = repo_root / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch"
         if ws_patch.is_file() and pub_patch.is_file():
             if ws_patch.read_text(errors="replace") != pub_patch.read_text(errors="replace"):
-                errors.append("DRIFT: elden-9008/patches/z2_elden_v0.14.0.patch != public patches/onepluspad-2pro-macos-v0.14.0-elden.patch")
+                errors.append("DRIFT: elden-9008/patches/z2_elden_v0.14.1.patch != public patches/onepluspad-2pro-macos-v0.14.1-elden.patch")
 
         for rel_ws, rel_pub in (
             ("elden-9008/tools/EldenKeyboard/EldenFullKeyboard.swift", "tools/EldenKeyboard/EldenFullKeyboard.swift"),

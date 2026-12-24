@@ -564,7 +564,7 @@ index 9b58767..fe96c36 100644
  # First 4 KiB page of the 7 MiB cvp carveout (0x9cb00000, Linux sm8750-erhai.dts),
  # mapped uncached in UEFI PIL_Reserved: +0x40 same-boot Stage 0 -> UEFI handoff only.
 diff --git a/drivers/board/erhai/backlight/Backlight.cpp b/drivers/board/erhai/backlight/Backlight.cpp
-index baa9126..8bb43ed 100644
+index baa9126..d81b983 100644
 --- a/drivers/board/erhai/backlight/Backlight.cpp
 +++ b/drivers/board/erhai/backlight/Backlight.cpp
 @@ -1,8 +1,8 @@
@@ -578,10 +578,12 @@ index baa9126..8bb43ed 100644
  #include <IOKit/IOService.h>
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/IODeviceMemory.h>
-@@ -19,6 +19,555 @@
+@@ -18,6 +18,619 @@
+ #include "Sm8750BitI2c.h"
  #include "BacklightLogic.h"
  #include "ErhaiBacklightBoard.h"
- 
++#include "EldenWl2868c.h"
++
 +#ifdef ELDEN_BACKLIGHT_AW99706
 +
 +namespace {
@@ -719,6 +721,13 @@ index baa9126..8bb43ed 100644
 +        finishBurst();
 +        return ok;
 +    }
++    bool writeExternal(uint8_t addr, uint8_t reg, uint8_t value) {
++        ensureMuxed();
++        const uint8_t tx[] = {reg, value};
++        const bool ok = (bus.write(addr, tx, sizeof(tx)) == I2c::ok);
++        finishBurst();
++        return ok;
++    }
 +};
 +
 +struct Aw99706Io {
@@ -795,6 +804,7 @@ index baa9126..8bb43ed 100644
 +    bool workerDone = false;
 +    bool pmJoined = false;
 +    bool readOnlyMode = false;
++    bool camPowerDirty = false;
 +    erhaibacklight::PolicyState policy{};
 +    uint64_t failures = 0;
 +    static void workerEntry(void *self, wait_result_t);
@@ -805,6 +815,8 @@ index baa9126..8bb43ed 100644
 +    bool syncNow(erhaibacklight::Aw99706State &outState, bool *okOut = nullptr, bool onlyIfPending = false);
 +    IOReturn request(bool powerRequest, int64_t value, bool sync);
 +    IOReturn stepRequest(intptr_t delta);
++    IOReturn cameraPowerRequest(bool enable, uint32_t *outEn);
++    void forceCameraPowerOffLocked(const char *why);
 +    void shutdown();
 +public:
 +    bool start(IOService *provider) override;
@@ -976,6 +988,11 @@ index baa9126..8bb43ed 100644
 +    bool ok = false;
 +    (void)syncNow(rb, &ok);
 +    if (!wake) {
++        if (hwLock) {
++            IOLockLock(hwLock);
++            if (camPowerDirty) forceCameraPowerOffLocked("sleep");
++            IOLockUnlock(hwLock);
++        }
 +        char line[160];
 +        erhaibacklight::formatAw99706SleepLine(line, sizeof(line), sleepId, ok, rb);
 +        IOLog("%s\n", line);
@@ -983,10 +1000,55 @@ index baa9126..8bb43ed 100644
 +    return kIOPMAckImplied;
 +}
 +
++void ErhaiBacklight::forceCameraPowerOffLocked(const char *why) {
++    struct WlIo {
++        AwLamp *l;
++        bool readReg(uint8_t addr, uint8_t reg, uint8_t &val) { return l->readExternal(addr, reg, val); }
++        bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) { return l->writeExternal(addr, reg, val); }
++        void delayUs(unsigned us) { ::delayUs(nullptr, us); }
++    } io{&lamp};
++    uint8_t rb = 0xffu;
++    const bool ok = eldenwl2868c::powerOffAll(io, &rb);
++    camPowerDirty = false;
++    setProperty("EldenCamWl2868cLdoEnable", uint64_t(rb), 32);
++    setProperty("EldenCamWl2868cZeroLeak", (ok && eldenwl2868c::isZeroLeakEnable(rb)) ? kOSBooleanTrue : kOSBooleanFalse);
++    IOLog("EldenCameraC0: WL2868C forced off (%s) ok=%u en=0x%02x zero_leak=%u\n",
++          why, ok ? 1u : 0u, rb, eldenwl2868c::isZeroLeakEnable(rb) ? 1u : 0u);
++}
++
++IOReturn ErhaiBacklight::cameraPowerRequest(bool enable, uint32_t *outEn) {
++    if (!hwLock || !stateLock || readOnlyMode) return kIOReturnNotReady;
++    IOLockLock(stateLock);
++    const bool readyAwake = policy.ready && policy.systemAwake;
++    IOLockUnlock(stateLock);
++    if (enable && !readyAwake) return kIOReturnNotReady;
++
++    struct WlIo {
++        AwLamp *l;
++        bool readReg(uint8_t addr, uint8_t reg, uint8_t &val) { return l->readExternal(addr, reg, val); }
++        bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) { return l->writeExternal(addr, reg, val); }
++        void delayUs(unsigned us) { ::delayUs(nullptr, us); }
++    } io{&lamp};
++
++    IOLockLock(hwLock);
++    uint8_t rb = 0xffu;
++    const bool ok = enable ? eldenwl2868c::powerOnFront(io, &rb) : eldenwl2868c::powerOffAll(io, &rb);
++    camPowerDirty = enable && ok;
++    IOLockUnlock(hwLock);
++
++    if (outEn) *outEn = rb;
++    setProperty("EldenCamWl2868cLdoEnable", uint64_t(rb), 32);
++    setProperty("EldenCamWl2868cZeroLeak", eldenwl2868c::isZeroLeakEnable(rb) ? kOSBooleanTrue : kOSBooleanFalse);
++    return ok ? kIOReturnSuccess : kIOReturnIOError;
++}
++
 +IOReturn ErhaiBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
 +    if (name && name->isEqualTo("ErhaiBacklightNits")) return request(false, int32_t(uintptr_t(p1)), false);
 +    if (name && name->isEqualTo("ErhaiBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
 +    if (name && name->isEqualTo("ErhaiBacklightStep")) return stepRequest(intptr_t(p1));
++    if (name && name->isEqualTo("EldenCameraPower")) {
++        return cameraPowerRequest(uintptr_t(p1) != 0, reinterpret_cast<uint32_t *>(p2));
++    }
 +    return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 +}
 +
@@ -1100,6 +1162,9 @@ index baa9126..8bb43ed 100644
 +        IOLockUnlock(stateLock);
 +    }
 +    if (wasReady && hwLock) {
++        IOLockLock(hwLock);
++        if (camPowerDirty) forceCameraPowerOffLocked("shutdown");
++        IOLockUnlock(hwLock);
 +        erhaibacklight::Aw99706State rb{};
 +        (void)syncNow(rb);
 +    }
@@ -1130,11 +1195,10 @@ index baa9126..8bb43ed 100644
 +}
 +
 +#else  // !ELDEN_BACKLIGHT_AW99706 (upstream OnePlus Pad 2 Pro dual KTZ8868)
-+
+ 
  namespace {
  using sm8750i2c::BitI2c;
- using sm8750i2c::I2c;
-@@ -457,3 +1006,5 @@ void ErhaiBacklight::free() {
+@@ -457,3 +1070,5 @@ void ErhaiBacklight::free() {
      if (hwLock) { IOLockFree(hwLock); hwLock = nullptr; }
      IOService::free();
  }
@@ -1373,6 +1437,111 @@ index d223545..388de8a 100644
 +}
 +
  }  // namespace erhaibacklight
+diff --git a/drivers/board/erhai/backlight/EldenWl2868c.h b/drivers/board/erhai/backlight/EldenWl2868c.h
+new file mode 100644
+index 0000000..4ead02d
+--- /dev/null
++++ b/drivers/board/erhai/backlight/EldenWl2868c.h
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room WL2868C (@0x2f on shared i2c10/SE2) camera PMIC sequencer for
++// Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// Verified contract: boards/elden/board.toml [camera.wl2868c] & Pitfall #33.
++// MUST ONLY be invoked while holding ErhaiBacklight::hwLock.
++#pragma once
++#include <stdint.h>
++
++namespace eldenwl2868c {
++
++constexpr uint8_t kAddr = 0x2fu;
++constexpr uint8_t kRegChipId = 0x00u;
++constexpr uint8_t kChipId = 0x82u;
++constexpr uint8_t kRegLdo2Dvdd = 0x04u;
++constexpr uint8_t kRegLdo3Avdd = 0x05u;
++constexpr uint8_t kRegLdo7Dovdd = 0x09u;
++constexpr uint8_t kRegLdoEnable = 0x0eu;
++
++// Verified selectors from TB322FC elden-linux wl2868c regulator contract:
++//   LDO7 (DOVDD): 1.80 V -> sel 37  (0x25)
++//   LDO2 (DVDD) : 1.20 V -> sel 99  (0x63)
++//   LDO3 (AVDD) : 2.80 V -> sel 164 (0xa4)
++constexpr uint8_t kSelFrontDovdd = 37u;
++constexpr uint8_t kSelFrontDvdd = 99u;
++constexpr uint8_t kSelFrontAvdd = 164u;
++
++constexpr uint8_t kSysEnableBit = 0x80u;
++constexpr uint8_t kMaskLdo2 = 1u << 1;  // DVDD
++constexpr uint8_t kMaskLdo3 = 1u << 2;  // AVDD
++constexpr uint8_t kMaskLdo7 = 1u << 6;  // DOVDD
++constexpr uint8_t kMaskFrontAll = kMaskLdo7 | kMaskLdo2 | kMaskLdo3;  // 0x46
++constexpr uint8_t kEnableFrontAll = kSysEnableBit | kMaskFrontAll;    // 0xc6
++
++// C-NEG-8: Writable register allowlist {0x03..0x09, 0x0e} ONLY.
++constexpr bool isAllowedWriteReg(uint8_t reg) {
++    return (reg >= 0x03u && reg <= 0x09u) || reg == kRegLdoEnable;
++}
++
++// C-NEG-7: Never clear SYS_ENABLE (bit 7) while any LDO bit [6:0] is enabled.
++constexpr bool isLegalEnableByte(uint8_t en) {
++    return !(((en & 0x7fu) != 0u) && ((en & kSysEnableBit) == 0u));
++}
++
++constexpr bool isZeroLeakEnable(uint8_t en) {
++    return (en & 0x7fu) == 0u;
++}
++
++template <class Io>
++inline bool safeWrite(Io &io, uint8_t reg, uint8_t val) {
++    if (!isAllowedWriteReg(reg)) return false;
++    if (reg == kRegLdoEnable && !isLegalEnableByte(val)) return false;
++    return io.writeReg(kAddr, reg, val);
++}
++
++template <class Io>
++inline bool powerOffAll(Io &io, uint8_t *outEn = nullptr) {
++    const bool wOk = safeWrite(io, kRegLdoEnable, kSysEnableBit);
++    io.delayUs(1000u);
++    uint8_t rb = 0xffu;
++    const bool rOk = io.readReg(kAddr, kRegLdoEnable, rb);
++    if (outEn) *outEn = rb;
++    return wOk && rOk && isZeroLeakEnable(rb);
++}
++
++template <class Io>
++inline bool powerOnFront(Io &io, uint8_t *outEn = nullptr) {
++    uint8_t id = 0xffu;
++    if (!io.readReg(kAddr, kRegChipId, id) || id != kChipId) {
++        if (outEn) *outEn = 0xffu;
++        return false;
++    }
++    bool ok = safeWrite(io, kRegLdo7Dovdd, kSelFrontDovdd) &&
++              safeWrite(io, kRegLdo2Dvdd, kSelFrontDvdd) &&
++              safeWrite(io, kRegLdo3Avdd, kSelFrontAvdd);
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, uint8_t(kSysEnableBit | kMaskLdo7));
++        io.delayUs(1500u);
++    }
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, uint8_t(kSysEnableBit | kMaskLdo7 | kMaskLdo2));
++        io.delayUs(1500u);
++    }
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, kEnableFrontAll);
++        io.delayUs(2000u);
++    }
++    uint8_t rb = 0xffu;
++    if (ok) {
++        ok = io.readReg(kAddr, kRegLdoEnable, rb) && ((rb & kEnableFrontAll) == kEnableFrontAll);
++    }
++    if (!ok) {
++        (void)powerOffAll(io, outEn);
++        return false;
++    }
++    if (outEn) *outEn = rb;
++    return true;
++}
++
++}  // namespace eldenwl2868c
 diff --git a/drivers/board/erhai/backlight/generate.py b/drivers/board/erhai/backlight/generate.py
 index db3b4fd..a126f7b 100644
 --- a/drivers/board/erhai/backlight/generate.py
@@ -7382,6 +7551,939 @@ index 325f87e..34f15b5 100644
    // 2. Documented Broadcom SCO/WBS VSCs (0xfc1c/0xfc1e/0xfc7e): valid lengths return 0x00, bad lengths return 0x12.
    toHost.clear();
    txIn.push({0x01, 0x1c, 0xfc, 0x05, 0x01, 0x02, 0x00, 0x00, 0x00});  // valid Write_SCO_PCM_INT_Param
+diff --git a/drivers/soc/camera/EldenCamera.cpp b/drivers/soc/camera/EldenCamera.cpp
+new file mode 100644
+index 0000000..63f9906
+--- /dev/null
++++ b/drivers/soc/camera/EldenCamera.cpp
+@@ -0,0 +1,608 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room SM8750 front camera driver (Phase C1: WL2868C + MXC/MMCX + MCLK4 + GC08A8 probe)
++// for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++#include <IOKit/IOService.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOLib.h>
++#include <libkern/libkern.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSSymbol.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include "Sm8750BitI2c.h"
++#include "Gc08a8.h"
++
++struct sm8750_rpmh_cmd {
++    uint32_t addr;
++    uint32_t data;
++    uint32_t wait;
++};
++extern "C" {
++extern volatile uint32_t sm8750_gcc_vote_owner;
++extern volatile uint32_t sm8750_mm_votes_owner;
++extern volatile uint32_t sm8750_mm_votes[32];
++int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
++}
++#include <Sm8750MmVotes.h>
++
++namespace {
++
++using sm8750i2c::BitI2c;
++using sm8750i2c::I2c;
++
++constexpr uint64_t kTlmmBase = 0x0f100000ULL;
++constexpr uint64_t kTlmmStride = 0x1000ULL;
++constexpr uint64_t kCmdDbBase = 0x81c60000ULL;
++constexpr uint32_t kCmdDbBytes = 0x20000u;
++constexpr uint64_t kGccCamPage = 0x00126000ULL;
++constexpr uint32_t kGccCamAhbOff = 0x004u;
++constexpr uint32_t kGccCamXoOff = 0x034u;
++constexpr uint64_t kCamCcBase = 0x0ade0000ULL;
++constexpr uint64_t kCamCcSize = 0x20000ULL;
++constexpr uint32_t kCcDrvAhb = 0x113c4u, kCcDrvXo = 0x113c0u, kCcGdscClk = 0x1137cu, kCcSleepClk = 0x11398u;
++constexpr uint32_t kGdscTitanTop = 0x1134cu, kGdscCfg = 4u;
++constexpr uint32_t kGdscPwrOn = 1u << 31, kGdscRetainFf = 1u << 11, kGdscSwOverride = 1u << 2, kGdscHwControl = 1u << 1, kGdscCollapse = 1u << 0;
++constexpr uint32_t kGdscWaitMask = 0xfffu << 12, kGdscWaitValues = (2u << 20) | (8u << 16) | (2u << 12);
++constexpr uint32_t kGdscCfgUpDone = 1u << 16, kGdscCfgDownDone = 1u << 15;
++constexpr uint64_t kGccMclkAhbPage = 0x001a0000ULL;
++constexpr uint32_t kGccMclkAhbOff = 0x004u;
++constexpr uint64_t kMclkCcBase = 0x01760000ULL;
++constexpr uint64_t kMclkCcSize = 0x6000ULL;
++constexpr uint32_t kMclk4RcgCmd = 0x4000u + 0x1cu * eldengc08a8::kMclkIndex;
++constexpr uint32_t kMclk4RcgCfg = kMclk4RcgCmd + 4u;
++constexpr uint32_t kMclk4Branch = 0x4018u + 0x1cu * eldengc08a8::kMclkIndex;
++constexpr uint32_t kCbcrEnable = 1u << 0;
++constexpr uint32_t kCbcrHwCtl = 1u << 1;
++constexpr uint32_t kCbcrClkOff = 1u << 31;
++constexpr uint32_t kCamMxcNeed = 0x40u;
++constexpr uint32_t kCamMmcxNeed = 0x40u;
++constexpr uint32_t kCamMmcxFloor = 0x140u;
++
++void spinDelayUs(void *, unsigned us) {
++    uint64_t interval = 0;
++    nanoseconds_to_absolutetime(uint64_t(us) * 1000ULL, &interval);
++    const uint64_t start = mach_absolute_time();
++    while (mach_absolute_time() - start < interval) asm volatile("yield");
++}
++
++struct MmioPage {
++    IOMemoryMap *map = nullptr;
++    volatile uint32_t *base = nullptr;
++
++    bool acquire(uint64_t pa, uint64_t bytes) {
++        IODeviceMemory *m = IODeviceMemory::withRange(pa, bytes);
++        if (!m) return false;
++        map = m->map(kIOMapAnywhere | kIOMapInhibitCache);
++        m->release();
++        if (!map) return false;
++        base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++        return true;
++    }
++    uint32_t rd(uint32_t off) const { return base[off >> 2]; }
++    void wr(uint32_t off, uint32_t val) {
++        base[off >> 2] = val;
++        __builtin_arm_dsb(0xf);
++    }
++    void close() {
++        OSSafeReleaseNULL(map);
++        base = nullptr;
++    }
++};
++
++// Shared MXC + MMCX RPMh multimedia power-domain voter (required by cambistmclkcc@1760000).
++struct MmDomainVoter {
++    Sm8750MmArc arc[2]{};  // 0=mxc.lvl, 1=mmcx.lvl
++    bool lookedUp = false;
++    bool active = false;
++    int lastRc = 0;
++
++    static uint32_t addrCb(void *ctx, unsigned r) {
++        auto *self = static_cast<MmDomainVoter *>(ctx);
++        return r < 2u ? self->arc[r].addr : 0u;
++    }
++    static int levelCb(void *ctx, unsigned r, uint32_t vlvl, uint32_t *hlvl) {
++        auto *self = static_cast<MmDomainVoter *>(ctx);
++        return r < 2u ? sm8750_mm_arc_level(&self->arc[r], vlvl, hlvl) : -3;
++    }
++    static int sendCb(void *, const Sm8750MmCmd *cmds, unsigned n) {
++        if (!cmds || !n || n > 3u) return -22;
++        sm8750_rpmh_cmd batch[3];
++        for (unsigned i = 0; i < n; ++i) {
++            if (!cmds[i].addr) return -22;
++            batch[i] = {cmds[i].addr, cmds[i].data, 1u};
++        }
++        const int kr = sm8750_rpmh_write_batch(0u, batch, n);
++        return kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
++    }
++    static void sleepCb(void *, uint32_t ms) { IOSleep(ms); }
++    static void reportCb(void *, uint32_t, uint32_t, uint32_t) {}
++
++    bool ensureLookup() {
++        if (lookedUp) return true;
++        uint8_t *copy = static_cast<uint8_t *>(IOMallocData(kCmdDbBytes));
++        if (!copy) { lastRc = -12; return false; }
++        MmioPage db{};
++        if (!db.acquire(kCmdDbBase, kCmdDbBytes)) {
++            IOFreeData(copy, kCmdDbBytes);
++            lastRc = -19;
++            return false;
++        }
++        for (uint32_t i = 0; i < kCmdDbBytes; i += 4u) {
++            const uint32_t w = db.rd(i);
++            memcpy(copy + i, &w, 4u);
++        }
++        db.close();
++        int rc = sm8750_mm_cmd_db_arc(copy, kCmdDbBytes, "mxc.lvl", &arc[0]);
++        if (!rc) rc = sm8750_mm_cmd_db_arc(copy, kCmdDbBytes, "mmcx.lvl", &arc[1]);
++        IOFreeData(copy, kCmdDbBytes);
++        if (rc || arc[0].addr == arc[1].addr) {
++            lastRc = rc ? rc : -3;
++            return false;
++        }
++        lookedUp = true;
++        return true;
++    }
++
++    bool vote(bool on) {
++        if (!ensureLookup()) return false;
++        const Sm8750MmVotesOps ops = {this, addrCb, levelCb, sendCb, sleepCb, reportCb};
++        Sm8750MmVotes mm{};
++        mm.words = sm8750_mm_votes;
++        mm.lock = &sm8750_mm_votes_owner;
++        mm.tag = Sm8750MmTagCamera;
++        mm.client = SM8750_MM_CAMERA;
++        mm.floor[SM8750_MM_MMCX] = kCamMmcxFloor;
++        mm.ops = &ops;
++        const uint32_t need[SM8750_MM_RESOURCES] = {on ? kCamMxcNeed : 0u, on ? kCamMmcxNeed : 0u, 0u};
++        lastRc = sm8750_mm_votes_update(&mm, (1u << SM8750_MM_MXC) | (1u << SM8750_MM_MMCX), need);
++        if (lastRc == 0) active = on;
++        return lastRc == 0;
++    }
++};
++
++struct TlmmPin {
++    MmioPage page;
++    uint32_t origCfg = 0;
++    uint32_t origIo = 0;
++    uint32_t releasedCfg = 0;
++    bool owned = false;
++
++    uint32_t claimedBase(uint32_t func, uint32_t pull) const {
++        uint32_t c = (origCfg & ~(0x3ffu | (1u << 12))) | ((func & 0xfu) << 2) | (pull & 3u);
++        if (origCfg & (1u << 11)) c |= (1u << 12);
++        return c;
++    }
++    bool acquire(unsigned gpio) {
++        if (!page.acquire(kTlmmBase + uint64_t(gpio) * kTlmmStride, 4096u)) return false;
++        origCfg = page.rd(0);
++        origIo = page.rd(4) & 2u;
++        releasedCfg = claimedBase(0u, 3u);
++        owned = true;
++        return true;
++    }
++    void setOpenDrainMux() {
++        page.wr(4, 0);
++        page.wr(0, releasedCfg);
++    }
++    void line(bool high) { page.wr(0, high ? releasedCfg : (releasedCfg | (1u << 9))); }
++    bool high() const { return (page.rd(4) & 1u) != 0u; }
++    void setOutput(bool level) {
++        page.wr(4, level ? 2u : 0u);
++        page.wr(0, claimedBase(0u, 0u) | (1u << 9));
++    }
++    void setFunc(uint32_t func) { page.wr(0, claimedBase(func, 0u)); }
++    void restore() {
++        if (!owned) return;
++        page.wr(0, releasedCfg);
++        page.wr(4, origIo);
++        page.wr(0, origCfg);
++    }
++    void close() {
++        if (owned) {
++            restore();
++            owned = false;
++        }
++        page.close();
++    }
++};
++
++struct EldenCamHwOps {
++    IOService *backlight = nullptr;
++    MmDomainVoter mmVoter{};
++    MmioPage gccXo;
++    MmioPage gccMclkAhb;
++    MmioPage camCc;
++    MmioPage mclkCc;
++    TlmmPin pinReset;
++    TlmmPin pinMclk;
++    TlmmPin pinSda;
++    TlmmPin pinScl;
++    BitI2c i2c;
++    bool acquired = false;
++    bool camAhbChanged = false;
++    bool xoChanged = false;
++    bool ahbChanged = false;
++    uint32_t origCamAhb = 0;
++    uint32_t origXo = 0;
++    uint32_t origAhb = 0;
++    bool ccCritChanged[4] = {};
++    bool titanOnFlag = false;
++    uint32_t titanFound = 0;
++    uint32_t origMclkCfg = 0;
++    uint32_t origMclkBranch = 0;
++    bool mclkRootForced = false;
++    bool mclkActive = false;
++    I2c lastI2c = I2c::ok;
++    unsigned mclkFailSub = 0;
++    uint32_t diagXo = 0, diagAhb = 0, diagCmd = 0, diagCfg = 0, diagBr = 0;
++
++    bool acquire(IOService *bl) {
++        backlight = bl;
++        if (!backlight) return false;
++        if (!gccXo.acquire(kGccCamPage, 4096u) ||
++            !gccMclkAhb.acquire(kGccMclkAhbPage, 4096u) ||
++            !camCc.acquire(kCamCcBase, kCamCcSize) ||
++            !mclkCc.acquire(kMclkCcBase, kMclkCcSize) ||
++            !pinReset.acquire(eldengc08a8::kResetGpio) ||
++            !pinMclk.acquire(eldengc08a8::kMclkGpio) ||
++            !pinSda.acquire(eldengc08a8::kSdaGpio) ||
++            !pinScl.acquire(eldengc08a8::kSclGpio)) {
++            close();
++            return false;
++        }
++        i2c.configure({this,
++            [](void *ctx, bool high) { static_cast<EldenCamHwOps *>(ctx)->pinSda.line(high); },
++            [](void *ctx, bool high) { static_cast<EldenCamHwOps *>(ctx)->pinScl.line(high); },
++            [](void *ctx) { return static_cast<EldenCamHwOps *>(ctx)->pinSda.high(); },
++            [](void *ctx) { return static_cast<EldenCamHwOps *>(ctx)->pinScl.high(); },
++            spinDelayUs}, 5, 2000);
++        acquired = true;
++        return true;
++    }
++
++    void close() {
++        if (mclkActive || mmVoter.active) (void)setMclk(false);
++        pinScl.close();
++        pinSda.close();
++        pinMclk.close();
++        pinReset.close();
++        mclkCc.close();
++        camCc.close();
++        gccMclkAhb.close();
++        gccXo.close();
++        acquired = false;
++    }
++
++    bool pollCleared(const MmioPage &p, uint32_t off, uint32_t mask, unsigned maxUs) {
++        for (unsigned i = 0; i < maxUs; ++i) {
++            if ((p.rd(off) & mask) == 0u) return true;
++            spinDelayUs(nullptr, 1u);
++        }
++        return (p.rd(off) & mask) == 0u;
++    }
++
++    bool setRails(bool on, uint8_t *outEn) {
++        if (!backlight) return false;
++        OSSymbol *sym = const_cast<OSSymbol *>(OSSymbol::withCString("EldenCameraPower"));
++        if (!sym) return false;
++        uint32_t en32 = 0xffu;
++        const IOReturn kr = backlight->callPlatformFunction(
++            sym, true, reinterpret_cast<void *>(uintptr_t(on ? 1u : 0u)), &en32, nullptr, nullptr);
++        sym->release();
++        if (outEn) *outEn = uint8_t(en32 & 0xffu);
++        return kr == kIOReturnSuccess;
++    }
++
++    bool setReset(bool high) {
++        if (!pinReset.owned) return false;
++        pinReset.setOutput(high);
++        return true;
++    }
++
++    void releaseReset() { pinReset.restore(); }
++
++    bool rcgSwitch(uint32_t cfg) {
++        constexpr uint32_t kRcgRootEn = 1u << 1;
++        constexpr uint32_t kRcgRootOff = 1u << 31;
++        constexpr uint32_t kRcgUpdate = 1u << 0;
++        constexpr uint32_t kRcgCfgMask = 0x1fu | (7u << 8) | (3u << 12) | (1u << 20);  // incl CFG_HW_CLK_CTRL_MASK
++        mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) | kRcgRootEn);
++        bool ok = pollCleared(mclkCc, kMclk4RcgCmd, kRcgRootOff, 500u);
++        if (ok) {
++            const uint32_t oldCfg = mclkCc.rd(kMclk4RcgCfg);
++            mclkCc.wr(kMclk4RcgCfg, (oldCfg & ~kRcgCfgMask) | (cfg & kRcgCfgMask));
++            mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) | kRcgUpdate);
++            ok = pollCleared(mclkCc, kMclk4RcgCmd, kRcgUpdate, 500u);
++        }
++        mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) & ~kRcgRootEn);
++        return ok;
++    }
++
++    void snapshotMclk(unsigned sub) {
++        mclkFailSub = sub;
++        diagXo = gccXo.rd(kGccCamXoOff);
++        diagAhb = gccMclkAhb.rd(kGccMclkAhbOff);
++        if (sub >= 3u) {
++            diagCmd = mclkCc.rd(kMclk4RcgCmd);
++            diagCfg = mclkCc.rd(kMclk4RcgCfg);
++            diagBr = mclkCc.rd(kMclk4Branch);
++        }
++    }
++
++    bool pollSet(const MmioPage &p, uint32_t off, uint32_t mask, unsigned maxUs) {
++        for (unsigned i = 0; i < maxUs; ++i) {
++            if ((p.rd(off) & mask) == mask) return true;
++            spinDelayUs(nullptr, 1u);
++        }
++        return (p.rd(off) & mask) == mask;
++    }
++
++    bool titanUp() {
++        const uint32_t crit[4] = {kCcDrvAhb, kCcDrvXo, kCcGdscClk, kCcSleepClk};
++        for (unsigned i = 0; i < 4u; ++i) {
++            const uint32_t v = camCc.rd(crit[i]);
++            if ((v & kCbcrEnable) && !(v & kCbcrClkOff)) continue;
++            ccCritChanged[i] = true;
++            camCc.wr(crit[i], v | kCbcrEnable);
++            if (!pollCleared(camCc, crit[i], kCbcrClkOff, 500u)) return false;
++        }
++        const uint32_t v = camCc.rd(kGdscTitanTop);
++        if ((v & kGdscPwrOn) && !(v & kGdscCollapse)) return true;
++        titanFound = v;
++        titanOnFlag = true;
++        const uint32_t init = (v & ~(kGdscHwControl | kGdscSwOverride | kGdscWaitMask)) | kGdscWaitValues;
++        camCc.wr(kGdscTitanTop, init);
++        camCc.wr(kGdscTitanTop, init & ~kGdscCollapse);
++        if (!pollSet(camCc, kGdscTitanTop + kGdscCfg, kGdscCfgUpDone, 2000u) || !(camCc.rd(kGdscTitanTop) & kGdscPwrOn))
++            return false;
++        spinDelayUs(nullptr, 2u);
++        camCc.wr(kGdscTitanTop, camCc.rd(kGdscTitanTop) | kGdscRetainFf);
++        return true;
++    }
++
++    void titanDown() {
++        if (titanOnFlag) {
++            camCc.wr(kGdscTitanTop, camCc.rd(kGdscTitanTop) | kGdscCollapse);
++            (void)pollSet(camCc, kGdscTitanTop + kGdscCfg, kGdscCfgDownDone, 2000u);
++            if (titanFound & kGdscCollapse) camCc.wr(kGdscTitanTop, titanFound);
++            titanOnFlag = false;
++        }
++        const uint32_t crit[4] = {kCcDrvAhb, kCcDrvXo, kCcGdscClk, kCcSleepClk};
++        for (int i = 3; i >= 0; --i) {
++            if (ccCritChanged[i]) {
++                camCc.wr(crit[i], camCc.rd(crit[i]) & ~kCbcrEnable);
++                (void)pollSet(camCc, crit[i], kCbcrClkOff, 500u);
++                ccCritChanged[i] = false;
++            }
++        }
++    }
++
++    bool setMclk(bool on) {
++        if (!acquired) return false;
++        if (on) {
++            if (!mmVoter.vote(true)) { snapshotMclk(1u); return false; }
++            origCamAhb = gccXo.rd(kGccCamAhbOff);
++            if (!(origCamAhb & kCbcrEnable)) {
++                gccXo.wr(kGccCamAhbOff, origCamAhb | kCbcrEnable);
++                camAhbChanged = true;
++                if (!(origCamAhb & kCbcrHwCtl) && !pollCleared(gccXo, kGccCamAhbOff, kCbcrClkOff, 500u)) {
++                    snapshotMclk(21u);
++                    (void)setMclk(false);
++                    return false;
++                }
++            }
++            origXo = gccXo.rd(kGccCamXoOff);
++            if (!(origXo & kCbcrEnable)) {
++                gccXo.wr(kGccCamXoOff, origXo | kCbcrEnable);
++                xoChanged = true;
++                if (!(origXo & kCbcrHwCtl) && !pollCleared(gccXo, kGccCamXoOff, kCbcrClkOff, 500u)) {
++                    snapshotMclk(2u);
++                    (void)setMclk(false);
++                    return false;
++                }
++            }
++            origAhb = gccMclkAhb.rd(kGccMclkAhbOff);
++            if (!(origAhb & kCbcrEnable)) {
++                gccMclkAhb.wr(kGccMclkAhbOff, origAhb | kCbcrEnable);
++                ahbChanged = true;
++                if (!(origAhb & kCbcrHwCtl) && !pollCleared(gccMclkAhb, kGccMclkAhbOff, kCbcrClkOff, 500u)) {
++                    snapshotMclk(3u);
++                    (void)setMclk(false);
++                    return false;
++                }
++            }
++            if (!titanUp()) {
++                snapshotMclk(35u);
++                (void)setMclk(false);
++                return false;
++            }
++            constexpr uint32_t kMclkSleep = 0x40f8u;
++            const uint32_t slp = mclkCc.rd(kMclkSleep);
++            if (!(slp & kCbcrEnable)) {
++                mclkCc.wr(kMclkSleep, slp | kCbcrEnable);
++                (void)pollCleared(mclkCc, kMclkSleep, kCbcrClkOff, 500u);
++            }
++            origMclkCfg = mclkCc.rd(kMclk4RcgCfg);
++            origMclkBranch = mclkCc.rd(kMclk4Branch);
++            // 19.2 MHz = P_BI_TCXO (src=0), hid=1, mode=0, HW_CLK_CTRL=0
++            if (!rcgSwitch(1u)) {
++                snapshotMclk(4u);
++                (void)setMclk(false);
++                return false;
++            }
++            mclkCc.wr(kMclk4Branch, origMclkBranch | kCbcrEnable);
++            if (!pollCleared(mclkCc, kMclk4Branch, kCbcrClkOff, 500u)) {
++                // Retry with RCG ROOT_EN forced on in case branch requires active root override
++                mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) | (1u << 1));
++                mclkRootForced = true;
++                if (!pollCleared(mclkCc, kMclk4Branch, kCbcrClkOff, 500u)) {
++                    snapshotMclk(5u);
++                    (void)setMclk(false);
++                    return false;
++                }
++            }
++            pinMclk.setFunc(1u);
++            mclkActive = true;
++            snapshotMclk(0u);
++            return true;
++        }
++        pinMclk.restore();
++        if (mclkActive || mclkRootForced) {
++            mclkCc.wr(kMclk4Branch, origMclkBranch & ~kCbcrEnable);
++            spinDelayUs(nullptr, 50u);
++            if (mclkRootForced) {
++                mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) & ~(1u << 1));
++                mclkRootForced = false;
++            }
++            (void)rcgSwitch(origMclkCfg);
++            mclkActive = false;
++        }
++        titanDown();
++        if (ahbChanged) {
++            gccMclkAhb.wr(kGccMclkAhbOff, origAhb);
++            ahbChanged = false;
++        }
++        if (xoChanged) {
++            gccXo.wr(kGccCamXoOff, origXo);
++            xoChanged = false;
++        }
++        if (camAhbChanged) {
++            gccXo.wr(kGccCamAhbOff, origCamAhb);
++            camAhbChanged = false;
++        }
++        if (mmVoter.active) {
++            (void)mmVoter.vote(false);
++        }
++        return true;
++    }
++
++    bool readReg16(uint8_t addr, uint16_t reg, uint16_t &outVal) {
++        pinSda.setOpenDrainMux();
++        pinScl.setOpenDrainMux();
++        spinDelayUs(nullptr, 15u);
++        const uint8_t tx[2] = {uint8_t(reg >> 8), uint8_t(reg & 0xffu)};
++        uint8_t rx[2] = {0, 0};
++        lastI2c = i2c.writeRead(addr, tx, 2u, rx, 2u);
++        pinSda.restore();
++        pinScl.restore();
++        if (lastI2c != I2c::ok) return false;
++        outVal = uint16_t((uint16_t(rx[0]) << 8) | rx[1]);
++        return true;
++    }
++
++    void delayUs(unsigned us) {
++        if (us >= 1000u) IOSleep(us / 1000u);
++        const unsigned rem = us % 1000u;
++        if (rem) spinDelayUs(nullptr, rem);
++    }
++};
++
++}  // namespace
++
++class Sm8750Camera : public IOService {
++    OSDeclareDefaultStructors(Sm8750Camera)
++    bool pmJoined = false;
++    static void probeWorker(void *arg, wait_result_t);
++    void runPhaseC1();
++public:
++    bool start(IOService *provider) override;
++    void stop(IOService *provider) override;
++    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
++};
++OSDefineMetaClassAndStructors(Sm8750Camera, IOService)
++
++void Sm8750Camera::probeWorker(void *arg, wait_result_t) {
++    auto *self = static_cast<Sm8750Camera *>(arg);
++    self->runPhaseC1();
++    self->release();
++}
++
++void Sm8750Camera::runPhaseC1() {
++    OSDictionary *match = IOService::serviceMatching("ErhaiBacklight");
++    IOService *bl = match ? IOService::waitForMatchingService(match, 10ULL * kSecondScale) : nullptr;
++    OSSafeReleaseNULL(match);
++    if (!bl) {
++        setProperty("EldenCamC1Error", "backlight_timeout");
++        IOLog("EldenCameraGC08A8: C1 probe aborted (ErhaiBacklight not ready)\n");
++        return;
++    }
++
++    EldenCamHwOps hw{};
++    if (!hw.acquire(bl)) {
++        bl->release();
++        setProperty("EldenCamC1Error", "hw_acquire");
++        IOLog("EldenCameraGC08A8: C1 probe failed to acquire MMIO/TLMM\n");
++        return;
++    }
++
++    const eldengc08a8::ProbeSummary sum = eldengc08a8::probeCycles(hw, 10u);
++    const unsigned lastI2cCode = static_cast<unsigned>(hw.lastI2c);
++    char diag[160];
++    snprintf(diag, sizeof(diag), "sub=%u mmrc=%d xo=%08x ahb=%08x cmd=%08x cfg=%08x br=%08x",
++             hw.mclkFailSub, hw.mmVoter.lastRc, hw.diagXo, hw.diagAhb, hw.diagCmd, hw.diagCfg, hw.diagBr);
++    hw.close();
++    bl->release();
++
++    setProperty("EldenCamFrontChipID", uint64_t(sum.lastChipId), 32);
++    setProperty("EldenCamC1CyclesPass", uint64_t(sum.passed), 32);
++    setProperty("EldenCamC1CyclesTotal", uint64_t(sum.total), 32);
++    setProperty("EldenCamWl2868cEndEnable", uint64_t(sum.endEnable), 32);
++    setProperty("EldenCamWl2868cZeroLeak", sum.zeroLeak ? kOSBooleanTrue : kOSBooleanFalse);
++    setProperty("EldenCamC1LastI2c", uint64_t(lastI2cCode), 32);
++    setProperty("EldenCamC1Error", sum.lastError);
++    setProperty("EldenCamMclkDiag", diag);
++
++    IOLog("EldenCameraGC08A8: C1 probe pass=%u/%u id=0x%04x end_en=0x%02x zero_leak=%u i2c=%u err=%s (%s)\n",
++          sum.passed, sum.total, sum.lastChipId, sum.endEnable,
++          sum.zeroLeak ? 1u : 0u, lastI2cCode, sum.lastError, diag);
++}
++
++bool Sm8750Camera::start(IOService *provider) {
++    uint32_t camMode = 0;
++    PE_parse_boot_argn("elden-cam", &camMode, sizeof(camMode));
++    if (camMode != 1u) return false;
++    if (!IOService::start(provider)) return false;
++
++    setProperty("EldenCamPhase", "C1");
++    setProperty("EldenCamFrontSensor", "GC08A8");
++    setProperty("EldenCamFrontAddr", uint64_t(eldengc08a8::kI2cAddr), 32);
++    setProperty("EldenCamFrontMclkHz", uint64_t(eldengc08a8::kMclkHz), 32);
++
++    static IOPMPowerState states[2] = {
++        {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
++        {kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
++    };
++    PMinit();
++    pmJoined = true;
++    if (auto *plat = IOService::getPlatform()) plat->PMRegisterDevice(provider, this);
++    if (registerPowerDriver(this, states, 2) == kIOReturnSuccess) changePowerStateTo(1);
++    registerService();
++
++    retain();
++    thread_t th = nullptr;
++    if (kernel_thread_start(probeWorker, this, &th) == KERN_SUCCESS) {
++        thread_set_thread_name(th, "EldenCamC1");
++        thread_deallocate(th);
++    } else {
++        release();
++        setProperty("EldenCamC1Error", "thread_start");
++    }
++    return true;
++}
++
++IOReturn Sm8750Camera::setPowerState(unsigned long powerStateOrdinal, IOService *) {
++    (void)powerStateOrdinal;
++    return kIOPMAckImplied;
++}
++
++void Sm8750Camera::stop(IOService *provider) {
++    if (pmJoined) {
++        pmJoined = false;
++        PMstop();
++    }
++    IOService::stop(provider);
++}
+diff --git a/drivers/soc/camera/Gc08a8.h b/drivers/soc/camera/Gc08a8.h
+new file mode 100644
+index 0000000..be89e4b
+--- /dev/null
++++ b/drivers/soc/camera/Gc08a8.h
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room GalaxyCore GC08A8 (8 MP front sensor) Phase C1 controller for
++// Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// Verified hardware truth: boards/elden/board.toml [camera.front],
++// sm8750-lenovo-elden.dts (front_camera@31, MCLK4 19.2 MHz GPIO 93,
++// Reset GPIO 7 Active-Low, CCI1_0 SDA=GPIO 117 / SCL=GPIO 118).
++#pragma once
++#include <stdint.h>
++
++namespace eldengc08a8 {
++
++constexpr uint8_t kI2cAddr = 0x31u;
++constexpr uint16_t kRegChipIdHi = 0x03f0u;
++constexpr uint16_t kExpectedChipId = 0x08a8u;
++
++constexpr unsigned kResetGpio = 7u;
++constexpr unsigned kMclkIndex = 4u;
++constexpr unsigned kMclkGpio = 93u;
++constexpr uint32_t kMclkHz = 19200000u;
++constexpr unsigned kSdaGpio = 117u;
++constexpr unsigned kSclGpio = 118u;
++constexpr unsigned kPhyIndex = 4u;
++constexpr uint32_t kLinkHz = 336000000u;
++
++struct ProbeCycleResult {
++    bool ok = false;
++    uint16_t chipId = 0;
++    uint8_t onEnable = 0xffu;
++    uint8_t offEnable = 0xffu;
++    bool zeroLeak = false;
++    const char *step = "none";
++};
++
++struct ProbeSummary {
++    unsigned passed = 0;
++    unsigned total = 0;
++    uint16_t lastChipId = 0;
++    uint8_t endEnable = 0xffu;
++    bool zeroLeak = false;
++    const char *lastError = "none";
++};
++
++template <class Ops>
++inline ProbeCycleResult probeOnce(Ops &ops) {
++    ProbeCycleResult r{};
++    bool resetOwned = false;
++    bool railsOn = false;
++    bool mclkOn = false;
++
++    auto unwind = [&]() {
++        if (resetOwned) {
++            (void)ops.setReset(false);  // assert active-low reset
++            ops.delayUs(1000u);
++        }
++        if (mclkOn) {
++            ops.setMclk(false);
++            mclkOn = false;
++        }
++        if (resetOwned) {
++            ops.releaseReset();
++            resetOwned = false;
++        }
++        if (railsOn) {
++            uint8_t offEn = 0xffu;
++            const bool offOk = ops.setRails(false, &offEn);
++            r.offEnable = offEn;
++            r.zeroLeak = offOk && ((offEn & 0x7fu) == 0u);
++            railsOn = false;
++        }
++    };
++
++    if (!ops.setReset(false)) {
++        r.step = "reset_assert";
++        unwind();
++        return r;
++    }
++    resetOwned = true;
++
++    uint8_t onEn = 0xffu;
++    if (!ops.setRails(true, &onEn)) {
++        r.step = "wl2868c_on";
++        r.onEnable = onEn;
++        // setRails(true) already powers off on failure; read off state cleanly.
++        r.offEnable = onEn;
++        r.zeroLeak = ((onEn & 0x7fu) == 0u);
++        unwind();
++        return r;
++    }
++    railsOn = true;
++    r.onEnable = onEn;
++    ops.delayUs(2000u);
++
++    if (!ops.setMclk(true)) {
++        r.step = "mclk4_on";
++        unwind();
++        return r;
++    }
++    mclkOn = true;
++    ops.delayUs(2000u);
++
++    if (!ops.setReset(true)) {
++        r.step = "reset_deassert";
++        unwind();
++        return r;
++    }
++    ops.delayUs(6000u);
++
++    uint16_t id = 0;
++    bool readOk = ops.readReg16(kI2cAddr, kRegChipIdHi, id);
++    if (!readOk) {
++        ops.delayUs(5000u);
++        readOk = ops.readReg16(kI2cAddr, kRegChipIdHi, id);
++    }
++    r.chipId = id;
++    if (!readOk) {
++        r.step = "i2c_read";
++        unwind();
++        return r;
++    }
++    if (id != kExpectedChipId) {
++        r.step = "id_mismatch";
++        unwind();
++        return r;
++    }
++
++    unwind();
++    if (!r.zeroLeak) {
++        r.step = "zero_leak";
++        return r;
++    }
++    r.ok = true;
++    r.step = "none";
++    return r;
++}
++
++template <class Ops>
++inline ProbeSummary probeCycles(Ops &ops, unsigned count) {
++    ProbeSummary s{};
++    s.total = count;
++    for (unsigned i = 0; i < count; ++i) {
++        const ProbeCycleResult c = probeOnce(ops);
++        s.lastChipId = c.chipId;
++        s.endEnable = c.offEnable;
++        s.zeroLeak = c.zeroLeak;
++        if (c.ok) {
++            ++s.passed;
++        } else {
++            s.lastError = c.step;
++        }
++        if (i + 1u < count) ops.delayUs(5000u);
++    }
++    if (s.passed == s.total && s.total > 0u) s.lastError = "none";
++    return s;
++}
++
++}  // namespace eldengc08a8
+diff --git a/drivers/soc/camera/build-kext.py b/drivers/soc/camera/build-kext.py
+index f1a9bc7..af542bd 100644
+--- a/drivers/soc/camera/build-kext.py
++++ b/drivers/soc/camera/build-kext.py
+@@ -17,7 +17,8 @@ def build(recipe, package, glue, generated, output):
+     output.mkdir(parents=True, exist_ok=True)
+     ccache = '/usr/bin/ccache'
+     objects=[]
+-    for file in (source/'Sm8750Camera.cpp', Path(glue).resolve()):
++    cam_cpp = source / ('EldenCamera.cpp' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Sm8750Camera.cpp')
++    for file in (cam_cpp, Path(glue).resolve()):
+         obj=output/(file.stem+'.o')
+         args=iter(record['arguments']); command=[ccache] if os.access(ccache, os.X_OK) else []
+         for arg in args:
+diff --git a/drivers/soc/camera/tests/elden_camera_c1_host.cpp b/drivers/soc/camera/tests/elden_camera_c1_host.cpp
+new file mode 100644
+index 0000000..137be20
+--- /dev/null
++++ b/drivers/soc/camera/tests/elden_camera_c1_host.cpp
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include "../../../board/erhai/backlight/EldenWl2868c.h"
++#include "../Gc08a8.h"
++
++struct FakeWlIo {
++    uint8_t regs[256]{};
++    unsigned writes = 0;
++    bool failWrite = false;
++    FakeWlIo() {
++        regs[0x00] = 0x82;
++        regs[0x0e] = 0x80;
++    }
++    bool readReg(uint8_t addr, uint8_t reg, uint8_t &val) {
++        assert(addr == eldenwl2868c::kAddr);
++        val = regs[reg];
++        return true;
++    }
++    bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
++        assert(addr == eldenwl2868c::kAddr);
++        if (failWrite) return false;
++        assert(eldenwl2868c::isAllowedWriteReg(reg));
++        if (reg == eldenwl2868c::kRegLdoEnable) assert(eldenwl2868c::isLegalEnableByte(val));
++        regs[reg] = val;
++        ++writes;
++        return true;
++    }
++    void delayUs(unsigned) {}
++};
++
++static void testWl2868c() {
++    // C-NEG-8: disallow writes outside {0x03..0x09, 0x0e}
++    assert(!eldenwl2868c::isAllowedWriteReg(0x00));
++    assert(!eldenwl2868c::isAllowedWriteReg(0x01));
++    assert(!eldenwl2868c::isAllowedWriteReg(0x02));
++    assert(!eldenwl2868c::isAllowedWriteReg(0x0a));
++    assert(!eldenwl2868c::isAllowedWriteReg(0x0f));
++    for (uint8_t r = 0x03; r <= 0x09; ++r) assert(eldenwl2868c::isAllowedWriteReg(r));
++    assert(eldenwl2868c::isAllowedWriteReg(0x0e));
++
++    // C-NEG-7: disallow LDO bits active with SYS_ENABLE=0
++    assert(eldenwl2868c::isLegalEnableByte(0x80));
++    assert(eldenwl2868c::isLegalEnableByte(0xc6));
++    assert(!eldenwl2868c::isLegalEnableByte(0x46));
++    assert(!eldenwl2868c::isLegalEnableByte(0x01));
++
++    FakeWlIo io{};
++    assert(!eldenwl2868c::safeWrite(io, 0x00, 0x11));
++    assert(!eldenwl2868c::safeWrite(io, 0x0e, 0x46));
++    assert(io.writes == 0);
++
++    uint8_t en = 0;
++    assert(eldenwl2868c::powerOnFront(io, &en));
++    assert(en == 0xc6);
++    assert(io.regs[0x09] == 37 && io.regs[0x04] == 99 && io.regs[0x05] == 164);
++    assert(!eldenwl2868c::isZeroLeakEnable(en));
++
++    assert(eldenwl2868c::powerOffAll(io, &en));
++    assert(en == 0x80 && eldenwl2868c::isZeroLeakEnable(en));
++
++    // Wrong Chip ID must refuse before any write
++    FakeWlIo badId{};
++    badId.regs[0x00] = 0x00;
++    assert(!eldenwl2868c::powerOnFront(badId, &en));
++    assert(badId.writes == 0);
++}
++
++struct FakeCamOps {
++    bool railsOn = false;
++    bool mclkOn = false;
++    bool resetOwned = false;
++    bool resetHigh = false;
++    uint16_t chipId = 0x08a8;
++    bool failI2c = false;
++    bool leakOnOff = false;
++
++    bool setRails(bool on, uint8_t *outEn) {
++        railsOn = on;
++        if (on) {
++            if (outEn) *outEn = 0xc6;
++            return true;
++        }
++        const uint8_t en = leakOnOff ? 0x84 : 0x80;
++        if (outEn) *outEn = en;
++        return !leakOnOff;
++    }
++    bool setMclk(bool on) { mclkOn = on; return true; }
++    bool setReset(bool high) { resetOwned = true; resetHigh = high; return true; }
++    void releaseReset() { resetOwned = false; }
++    bool readReg16(uint8_t addr, uint16_t reg, uint16_t &outVal) {
++        assert(addr == 0x31 && reg == 0x03f0);
++        assert(railsOn && mclkOn && resetHigh);
++        if (failI2c) return false;
++        outVal = chipId;
++        return true;
++    }
++    void delayUs(unsigned) {}
++};
++
++static void testGc08a8() {
++    FakeCamOps ok{};
++    auto sum = eldengc08a8::probeCycles(ok, 10u);
++    assert(sum.passed == 10u && sum.total == 10u);
++    assert(sum.lastChipId == 0x08a8 && sum.endEnable == 0x80 && sum.zeroLeak);
++    assert(!ok.railsOn && !ok.mclkOn && !ok.resetOwned);
++    assert(strcmp(sum.lastError, "none") == 0);
++
++    // NACK must still fully unwind rails + MCLK + reset with zero leak
++    FakeCamOps nack{};
++    nack.failI2c = true;
++    auto rNack = eldengc08a8::probeOnce(nack);
++    assert(!rNack.ok && strcmp(rNack.step, "i2c_read") == 0);
++    assert(!nack.railsOn && !nack.mclkOn && !nack.resetOwned && rNack.zeroLeak);
++
++    // Chip ID mismatch must unwind cleanly
++    FakeCamOps bad{};
++    bad.chipId = 0xd154;
++    auto rBad = eldengc08a8::probeOnce(bad);
++    assert(!rBad.ok && strcmp(rBad.step, "id_mismatch") == 0);
++    assert(!bad.railsOn && !bad.mclkOn && !bad.resetOwned && rBad.zeroLeak);
++
++    // Residual LDO leak must fail
++    FakeCamOps leak{};
++    leak.leakOnOff = true;
++    auto rLeak = eldengc08a8::probeOnce(leak);
++    assert(!rLeak.ok && !rLeak.zeroLeak && strcmp(rLeak.step, "zero_leak") == 0);
++}
++
++int main() {
++    testWl2868c();
++    testGc08a8();
++    puts("ELDEN_CAMERA_C1_HOST_ASAN_PASS");
++    return 0;
++}
 diff --git a/drivers/soc/display/NativeGopDisplay/GopRotate.h b/drivers/soc/display/NativeGopDisplay/GopRotate.h
 new file mode 100644
 index 0000000..ca54e2f
@@ -8213,6 +9315,107 @@ index 36d99c3..c0518f0 100644
 +
  }  // namespace cold
  }  // namespace sm8750dpu
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuCursor.h b/drivers/soc/display/Sm8750Dpu/DpuCursor.h
+index bc39dcf..14140cd 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuCursor.h
++++ b/drivers/soc/display/Sm8750Dpu/DpuCursor.h
+@@ -39,6 +39,7 @@ struct PipeDefaults {
+   uint32_t creqLut0 = 0x22335777u;    // Linux dpu_hw_catalog.c sc7180_qos_linear low 32 bits
+   uint32_t creqLut1 = 0x00112222u;    // Linux dpu_hw_catalog.c sc7180_qos_linear high 32 bits
+   uint32_t cdpCntl = 0x00000009u;     // Linux dpu_hw_util.c CDP_PRELOAD_AHEAD_64 | CDP_ENABLE
++  bool singlePair = false;            // true for 2-LM source-split (LM0+LM1 paired via LM1.OP_MODE bit 31 -> DMA4 only)
+ };
+ 
+ struct HalfTarget {
+@@ -64,19 +65,26 @@ struct Target {
+   bool sameGeometry(const Target &o) const { return half[0] == o.half[0] && half[1] == o.half[1]; }
+ };
+ 
+-// Verify CTL0 drives 4-LM dual-split (LM0+LM1 on INTF1, LM2+LM3 on INTF2) with idle DMA4/DMA5 and free stage 6.
++// Verify CTL0 drives 4-LM dual-split (LM0+LM1 on INTF1, LM2+LM3 on INTF2; DMA4+DMA5) OR
++// 2-LM single source-split pair (LM0+LM1 with LM1.OP_MODE bit 31 set; DMA4 across full width) with free stage 6.
+ inline bool capable(const Survey &s, int ctl, PipeDefaults *defaults)
+ {
+   if (ctl != 0) return false;
+   const CtlRegs &c = s.ctls[0];
+-  if ((c.layerActive & 0xfu) != 0xfu) return false;
+-  if ((c.fetchActive | c.pipeActive) & (kFetchBit[0] | kFetchBit[1])) return false;
+-  for (unsigned m = 0; m < 4; ++m)
++  const uint32_t activeLms = c.layerActive & 0xfu;
++  const bool fourLm = (activeLms == 0xfu);
++  const bool twoLmPair = (activeLms == 0x3u) && ((s.lms[1].opMode & 0x80000000u) != 0u);
++  if (!fourLm && !twoLmPair) return false;
++  const uint32_t needPipes = twoLmPair ? kFetchBit[0] : (kFetchBit[0] | kFetchBit[1]);
++  if ((c.fetchActive | c.pipeActive) & needPipes) return false;
++  const unsigned lmCount = twoLmPair ? 2u : 4u;
++  for (unsigned m = 0; m < lmCount; ++m)
+     if (s.lms[m].src[kStage] != kNoSource) return false;
+   if (defaults) {
+     *defaults = PipeDefaults{};
+     defaults->fetchConfig = s.pipes[0].fetchConfig;
+     defaults->qosCtrl = s.pipes[0].qos;
++    defaults->singlePair = twoLmPair;
+   }
+   return true;
+ }
+@@ -84,7 +92,7 @@ inline bool capable(const Survey &s, int ctl, PipeDefaults *defaults)
+ // Clip a cursor glyph to the panel and split across the center seam (x = kHalfWidth) into DMA4 (left) and DMA5 (right).
+ inline Target plan(uint32_t iova, uint32_t stride, uint32_t surfaceW, uint32_t surfaceH,
+                    int32_t panelX, int32_t panelY, int32_t glyphX, int32_t glyphY, int32_t glyphW, int32_t glyphH,
+-                   bool dirtyPixels = true)
++                   bool dirtyPixels = true, bool singlePair = false)
+ {
+   Target out{};
+   if (!iova || !stride || !surfaceW || !surfaceH || glyphW <= 0 || glyphH <= 0 ||
+@@ -103,23 +111,29 @@ inline Target plan(uint32_t iova, uint32_t stride, uint32_t surfaceW, uint32_t s
+   const uint16_t h = uint16_t(b - t);
+   const uint16_t sy = uint16_t(t - panelY);
+   const uint16_t oy = uint16_t(t);
+-  if (l < kHalfWidth) {
+-    const int64_t lr = r < kHalfWidth ? r : kHalfWidth;
+-    out.half[0] = HalfTarget{true, iova, stride, uint16_t(l - panelX), sy, uint16_t(l), oy, uint16_t(lr - l), h};
+-  }
+-  if (r > kHalfWidth) {
+-    const int64_t rl = l > kHalfWidth ? l : kHalfWidth;
+-    out.half[1] = HalfTarget{true, iova, stride, uint16_t(rl - panelX), sy, uint16_t(rl - kHalfWidth), oy, uint16_t(r - rl), h};
++  if (singlePair) {
++    // 2-LM source-split pair (LM0+LM1, LM1.OP_MODE bit 31): single DMA4 staged on LM0+LM1 in pair-global [0, kPanelWidth).
++    out.half[0] = HalfTarget{true, iova, stride, uint16_t(l - panelX), sy, uint16_t(l), oy, uint16_t(r - l), h};
++  } else {
++    if (l < kHalfWidth) {
++      const int64_t lr = r < kHalfWidth ? r : kHalfWidth;
++      out.half[0] = HalfTarget{true, iova, stride, uint16_t(l - panelX), sy, uint16_t(l), oy, uint16_t(lr - l), h};
++    }
++    if (r > kHalfWidth) {
++      const int64_t rl = l > kHalfWidth ? l : kHalfWidth;
++      out.half[1] = HalfTarget{true, iova, stride, uint16_t(rl - panelX), sy, uint16_t(rl - kHalfWidth), oy, uint16_t(r - rl), h};
++    }
+   }
+   out.dirtyPixels = dirtyPixels && out.visible();
+   return out;
+ }
+ 
+ // Compute the exact CTL0_FLUSH bits required to transition from `prev` to `next`.
+-inline uint32_t flushMask(const Target &prev, bool prevValid, const Target &next)
++inline uint32_t flushMask(const Target &prev, bool prevValid, const Target &next, bool singlePair = false)
+ {
+   uint32_t mask = 0;
+-  for (unsigned s = 0; s < 2; ++s) {
++  const unsigned sides = singlePair ? 1u : 2u;
++  for (unsigned s = 0; s < sides; ++s) {
+     if (!prevValid) {
+       mask |= kStageFlush[s];
+       continue;
+@@ -137,7 +151,8 @@ inline uint32_t flushMask(const Target &prev, bool prevValid, const Target &next
+ template <class Hw>
+ void program(Hw &hw, uint64_t ctlPa, const Target &prev, bool prevValid, const Target &next, const PipeDefaults &defs)
+ {
+-  for (unsigned s = 0; s < 2; ++s) {
++  const unsigned sides = defs.singlePair ? 1u : 2u;
++  for (unsigned s = 0; s < sides; ++s) {
+     const HalfTarget &p = prev.half[s];
+     const HalfTarget &n = next.half[s];
+     const bool wasActive = prevValid && p.active;
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
 index bf426db..81e3b03 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
@@ -8243,6 +9446,28 @@ index bf426db..81e3b03 100644
    });
    return true;
  }
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.h b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
+index 4f6c619..963b6b1 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuFlip.h
++++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
+@@ -518,7 +518,7 @@ class Flipper {
+   Latch flushCombined(const Target *baseNext, const cursor::Target *curNext, int nextBaseSlot = -1, int nextCurSlot = -1)
+   {
+     const uint32_t baseFlush = baseNext ? path.flushMask : 0u;
+-    const uint32_t curFlush = (curNext && cursorReady) ? cursor::flushMask(cursorProgrammed, cursorProgrammedValid, *curNext) : 0u;
++    const uint32_t curFlush = (curNext && cursorReady) ? cursor::flushMask(cursorProgrammed, cursorProgrammedValid, *curNext, cursorDefaults.singlePair) : 0u;
+     const uint32_t mask = baseFlush | curFlush;
+     if (!mask) {
+       Latch l{};
+@@ -1019,7 +1019,7 @@ class Flipper {
+     ++st.cursorCleans;
+     const uint32_t iova = smmu::cursorSlotIova(unsigned(cs)) + uint32_t(c.offset);
+     out.target = cursor::plan(iova, uint32_t(c.rowBytes), uint32_t(c.width), uint32_t(c.height), c.panelX, c.panelY,
+-                              c.glyphX, c.glyphY, c.glyphW, c.glyphH, dirtyPixels);
++                              c.glyphX, c.glyphY, c.glyphW, c.glyphH, dirtyPixels, cursorDefaults.singlePair);
+     out.apply = true;
+     out.slot = out.target.visible() ? cs : -1;
+     return kSm8750DpuFlipShown;
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
 index 0497623..c3d6c1e 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
@@ -8503,6 +9728,49 @@ index b45c87f..a060c59 100644
  };
  
  // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
+diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
+index 65fe66c..4876f67 100644
+--- a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
++++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
+@@ -1724,15 +1724,33 @@ static Sm8750DpuCursorRequest curReq(FakeSurface *s, int32_t px, int32_t py, uin
+ 
+ static void testCursorPlane()
+ {
+-  // 2-LM topology is not eligible for the 4-LM DMA4+DMA5 cursor plane.
++  // 2-LM source-split pair (TB322FC / elden: LM0+LM1 with LM1.OP_MODE bit 31): single DMA4 across full width, DMA5/LM2/LM3 untouched.
+   {
+     Rig r2(0);
+-    CHECK(r2.ready() && !r2.f.cursorReady);
++    r2.hw.attachIrq();
++    CHECK(r2.ready() && r2.f.cursorReady && r2.f.cursorDefaults.singlePair);
++    const uint64_t dma4_2 = kMdp + kPipes[8].base;
++    auto lm6Src2 = [&](unsigned m) { return r2.dpu.rd(kMdp + kLmBase + kLmStride * m + lmStage(cursor::kStage) + kLmFgSrcSel); };
+     FakeSurface desk(0x8d0000000ull, 2400ull * 13568);
+     FakeSurface cur(0x8e0000000ull, 64ull * 256);
+-    Sm8750DpuFlipRequest q = req(&desk);
+-    q.cursor = curReq(&cur, 200, 300);
+-    CHECK(r2.f.request(q) == kSm8750DpuFlipOff);
++    // Left half, seam-straddling, and right half (e.g. rotated 180 deg x=kHalfWidth+200) all use DMA4 in pair-global coords!
++    for (int32_t cx : {200, cursor::kHalfWidth - 36, cursor::kHalfWidth + 200}) {
++      Sm8750DpuFlipRequest q = req(&desk);
++      q.cursor = curReq(&cur, cx, 300);
++      CHECK(r2.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
++      CHECK(r2.dpu.refusedStores == 0);
++      CHECK(lm6Src2(0) == cursor::kSideSource[0] && lm6Src2(1) == cursor::kSideSource[0]);
++      CHECK(lm6Src2(2) == cursor::kNoSource && lm6Src2(3) == cursor::kNoSource);
++      CHECK(r2.dpu.rd(dma4_2 + kOutXy) == ((300u << 16) | uint32_t(cx)));
++      CHECK((r2.dpu.rd(kMdp + kCtlBase + kCtlPipeActive) & (cursor::kFetchBit[0] | cursor::kFetchBit[1])) == cursor::kFetchBit[0]);
++    }
++    // Negative counterexamples: 2-LM without LM1 split-right bit (0x80000000) or 1-LM must reject.
++    Survey bad1 = r2.s;
++    bad1.lms[1].opMode = 0u;
++    CHECK(!cursor::capable(bad1, 0, nullptr));
++    Survey bad2 = r2.s;
++    bad2.ctls[0].layerActive = 0x1u;
++    CHECK(!cursor::capable(bad2, 0, nullptr));
+   }
+ 
+   // 4-LM Erhai topology: DMA4 on LM0+LM1 (left 0..1695), DMA5 on LM2+LM3 (right 1696..3391), stage 6.
 diff --git a/drivers/soc/display/dpu/board-header.py b/drivers/soc/display/dpu/board-header.py
 index caedb2a..447a7f3 100644
 --- a/drivers/soc/display/dpu/board-header.py
@@ -9182,10 +10450,10 @@ index 1667765..466b38a 100644
      bool chargeTime(uint64_t now) {
 diff --git a/drivers/soc/power/EldenChargeLimit.h b/drivers/soc/power/EldenChargeLimit.h
 new file mode 100644
-index 0000000..a7da0b5
+index 0000000..2998b3e
 --- /dev/null
 +++ b/drivers/soc/power/EldenChargeLimit.h
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,289 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room Lenovo TB322FC (elden) charge-limit & bypass state machine over standard
 +// Qualcomm BATTMGR PBM_OP_BATTERY_SET (0x31) prop=10 (BATT_CHG_CTRL_LIM, uA).
@@ -9208,6 +10476,8 @@ index 0000000..a7da0b5
 +constexpr uint32_t kEldenFccHoldUA = 0u;
 +constexpr uint32_t kEldenEmergencySocCenti = 1000u;   // 10.00% hard floor: always allow charging
 +constexpr uint32_t kEldenDefaultHysteresisCenti = 400u; // 4.00% band (e.g., 76-80%)
++constexpr int32_t kEldenOverTempHoldCentiC = 4500;    // 45.00 C host-side secondary thermal hold (backs ADSP JEITA)
++constexpr int32_t kEldenOverTempResumeCentiC = 4200;  // 42.00 C release hysteresis
 +constexpr uint64_t kEldenWriteCooldownMs = 10000u;
 +constexpr uint32_t kEldenChargeWriteTag = 0x454c444eu; // "ELDN"
 +
@@ -9274,7 +10544,9 @@ index 0000000..a7da0b5
 +}
 +
 +struct EldenChargeLimit {
-+    bool held = false;              // Hysteresis state: currently holding FCC=0
++    bool held = false;              // Combined hold state (modeHeld || thermalHeld)
++    bool modeHeld = false;          // SOC/mode hysteresis state
++    bool thermalHeld = false;       // Thermal hysteresis state (battery >= 45.00 C)
 +    bool dirty = false;             // True whenever FCC=0 was sent or may be active in ADSP
 +    bool restorePending = false;    // Sticky restore request after transport reset
 +    bool inFlight = false;
@@ -9300,6 +10572,8 @@ index 0000000..a7da0b5
 +        backoffUntilMs = 0;
 +        if (dirty) restorePending = true;
 +        held = false;
++        modeHeld = false;
++        thermalHeld = false;
 +    }
 +
 +    // Returns true when Bypass should be cleared back to Stock on transport reset.
@@ -9307,42 +10581,63 @@ index 0000000..a7da0b5
 +        return current == EldenChargeMode::Bypass ? EldenChargeMode::Stock : current;
 +    }
 +
-+    // Compute desired hold state (true -> FCC=0, false -> FCC=13000000) without mutating wire state.
-+    bool evaluateHold(const EldenChargeInput &in, uint32_t &outLimitPct) const {
++    // Host-side secondary over-temperature guard (45.00 C hold / 42.00 C release); zero effect at normal temp.
++    bool evaluateThermalHold(const EldenChargeInput &in) const {
++        if (!in.enabled || in.stopping || restorePending) return false;
++        if (!in.telemetryValid || !in.online || in.socCenti > 10000u || in.socCenti <= kEldenEmergencySocCenti)
++            return false;
++        if (in.tempCentiC >= kEldenOverTempHoldCentiC) return true;
++        if (in.tempCentiC <= kEldenOverTempResumeCentiC) return false;
++        return thermalHeld;
++    }
++
++    bool evaluateModeHold(const EldenChargeInput &in, uint32_t &outLimitPct) const {
 +        outLimitPct = 0;
 +        if (!in.enabled || in.stopping || restorePending) return false;
 +        if (!in.telemetryValid || in.socCenti > 10000u) return false;
 +        if (in.socCenti <= kEldenEmergencySocCenti) return false;
 +
++        bool modeHold = false;
 +        switch (in.mode) {
 +        case EldenChargeMode::Bypass:
 +            outLimitPct = 0;
-+            return in.online;
++            modeHold = in.online;
++            break;
 +        case EldenChargeMode::Limit80:
 +            outLimitPct = 80u;
-+            if (!in.online) return false;
-+            if (in.socCenti >= 8000u) return true;
-+            if (in.socCenti <= 7600u) return false;
-+            return held;
++            if (!in.online) modeHold = false;
++            else if (in.socCenti >= 8000u) modeHold = true;
++            else if (in.socCenti <= 7600u) modeHold = false;
++            else modeHold = modeHeld;
++            break;
 +        case EldenChargeMode::Window4060:
 +            outLimitPct = 60u;
-+            if (!in.online) return false;
-+            if (in.socCenti >= 6000u) return true;
-+            if (in.socCenti <= 4000u) return false;
-+            return held;
++            if (!in.online) modeHold = false;
++            else if (in.socCenti >= 6000u) modeHold = true;
++            else if (in.socCenti <= 4000u) modeHold = false;
++            else modeHold = modeHeld;
++            break;
 +        case EldenChargeMode::Stock:
 +        default:
 +            if (in.smcLimit >= ChargeModel::kLimitMin && in.smcLimit < ChargeModel::kLimitMax) {
 +                outLimitPct = in.smcLimit;
-+                if (!in.online) return false;
-+                const uint32_t hi = in.smcLimit * 100u;
-+                const uint32_t lo = hi > kEldenDefaultHysteresisCenti ? hi - kEldenDefaultHysteresisCenti : 0u;
-+                if (in.socCenti >= hi) return true;
-+                if (in.socCenti <= lo) return false;
-+                return held;
++                if (!in.online) modeHold = false;
++                else {
++                    const uint32_t hi = in.smcLimit * 100u;
++                    const uint32_t lo = hi > kEldenDefaultHysteresisCenti ? hi - kEldenDefaultHysteresisCenti : 0u;
++                    if (in.socCenti >= hi) modeHold = true;
++                    else if (in.socCenti <= lo) modeHold = false;
++                    else modeHold = modeHeld;
++                }
 +            }
-+            return false;
++            break;
 +        }
++        return modeHold;
++    }
++
++    // Compute desired hold state (true -> FCC=0, false -> FCC=13000000) without mutating wire state.
++    bool evaluateHold(const EldenChargeInput &in, uint32_t &outLimitPct) const {
++        return evaluateModeHold(in, outLimitPct) || evaluateThermalHold(in);
 +    }
 +
 +    EldenChargeWrite decide(const EldenChargeInput &in, uint64_t nowMs) {
@@ -9361,6 +10656,8 @@ index 0000000..a7da0b5
 +            }
 +            if (!in.enabled) {
 +                held = false;
++                modeHeld = false;
++                thermalHeld = false;
 +                targetFccUA = kEldenFccStockUA;
 +                effectiveLimitPct = 0;
 +            }
@@ -9372,12 +10669,18 @@ index 0000000..a7da0b5
 +            if (nowMs < backoffUntilMs) return w;
 +            targetFccUA = kEldenFccStockUA;
 +            held = false;
++            modeHeld = false;
++            thermalHeld = false;
 +            return emitWrite(kEldenFccStockUA);
 +        }
 +
 +        uint32_t limPct = 0;
-+        const bool wantHold = evaluateHold(in, limPct);
++        const bool wantMode = evaluateModeHold(in, limPct);
++        const bool wantThermal = evaluateThermalHold(in);
++        const bool wantHold = wantMode || wantThermal;
 +        effectiveLimitPct = limPct;
++        modeHeld = wantMode;
++        thermalHeld = wantThermal;
 +        held = wantHold;
 +        targetFccUA = wantHold ? kEldenFccHoldUA : kEldenFccStockUA;
 +
@@ -10162,10 +11465,10 @@ index 57a98f6..c29aa84 100644
  
 diff --git a/drivers/soc/power/tests/elden_charge_limit.cpp b/drivers/soc/power/tests/elden_charge_limit.cpp
 new file mode 100644
-index 0000000..86fb9c7
+index 0000000..d2ebe4c
 --- /dev/null
 +++ b/drivers/soc/power/tests/elden_charge_limit.cpp
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,293 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for Lenovo TB322FC EldenChargeLimit (0x31 prop=10) state machine.
 +// Build: c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I.. -I../protocol elden_charge_limit.cpp -o /tmp/test_elden_charge_limit && /tmp/test_elden_charge_limit
@@ -10396,7 +11699,67 @@ index 0000000..86fb9c7
 +        assert(judgeEldenControls(r, true, true) == EldenControlAnswer::Unsupported);
 +    }
 +
-+    printf("PASS: all 9 EldenChargeLimit host unit test suites passed!\n");
++    // 10. Over-temperature secondary protection (45.00 C hold / 42.00 C hysteresis release) + emergency SOC override.
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in = baseIn();
++        in.mode = EldenChargeMode::Stock;
++        in.socCenti = 5000;
++        in.tempCentiC = 4499;
++        assert(!ctrl.decide(in, 1000).valid && !ctrl.thermalHeld);
++
++        // Hits 45.00 C while plugged -> emits FCC=0 hold
++        in.tempCentiC = 4500;
++        auto w = ctrl.decide(in, 2000);
++        assertWireSafe(w);
++        assert(w.value == 0u);
++        ctrl.onAck(0, 2050);
++        assert(ctrl.isHeld() && ctrl.thermalHeld);
++
++        // 43.50 C inside hysteresis band -> stays held
++        in.tempCentiC = 4350;
++        assert(!ctrl.decide(in, 3000).valid && ctrl.isHeld() && ctrl.thermalHeld);
++
++        // Cools to 42.00 C -> restores 13000000 uA
++        in.tempCentiC = 4200;
++        w = ctrl.decide(in, 4000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 4050);
++        assert(!ctrl.isHeld() && !ctrl.thermalHeld && !ctrl.dirty);
++
++        // Limit80 at 78% (inside SOC hysteresis band) heated to 46 C then cooled to 41 C must release cleanly!
++        in.mode = EldenChargeMode::Limit80;
++        in.socCenti = 7800;
++        in.tempCentiC = 4600;
++        w = ctrl.decide(in, 5000);
++        assertWireSafe(w);
++        assert(w.value == 0u);
++        ctrl.onAck(0, 5050);
++        assert(ctrl.thermalHeld);
++
++        in.tempCentiC = 4100;
++        w = ctrl.decide(in, 6000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 6050);
++        assert(!ctrl.isHeld() && !ctrl.thermalHeld);
++
++        // Emergency low SOC (<= 10%) overrides thermal hold back to ADSP JEITA
++        in.tempCentiC = 4700;
++        in.socCenti = 5000;
++        w = ctrl.decide(in, 7000);
++        assert(w.valid && w.value == 0u);
++        ctrl.onAck(0, 7050);
++        in.socCenti = 1000;
++        w = ctrl.decide(in, 8000);
++        assertWireSafe(w);
++        assert(w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 8050);
++        assert(!ctrl.isHeld() && !ctrl.thermalHeld);
++    }
++
++    printf("PASS: all 10 EldenChargeLimit host unit test suites passed!\n");
 +    return 0;
 +}
 diff --git a/drivers/soc/power/tests/reserve.cpp b/drivers/soc/power/tests/reserve.cpp
@@ -10507,7 +11870,7 @@ index 5b42ea5..b36294a 100644
  // polling-delay-passive: sm8750-erhai.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
  constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;
 diff --git a/drivers/soc/ufs/NativeUfs.cpp b/drivers/soc/ufs/NativeUfs.cpp
-index 57bd929..75286e8 100644
+index 57bd929..1d0311b 100644
 --- a/drivers/soc/ufs/NativeUfs.cpp
 +++ b/drivers/soc/ufs/NativeUfs.cpp
 @@ -1742,6 +1742,123 @@ static int sysctlFaultTest (struct sysctl_oid *oidp, void *, int, struct sysctl_
@@ -10524,10 +11887,10 @@ index 57bd929..75286e8 100644
 +extern "C" int native_ufs_esp_rw_active (void)
 +{
 +  if (!layoutReady () || !gHost.ready || gAllowedEsp.first < kEldenEspMinSafeLba) return 0;
-+  const uint64_t dl = __atomic_load_n (&gEspLeaseDeadlineTicks, __ATOMIC_ACQUIRE);
++  uint64_t dl = __atomic_load_n (&gEspLeaseDeadlineTicks, __ATOMIC_ACQUIRE);
 +  if (!dl) return 0;
 +  if (mach_absolute_time () < dl) return 1;
-+  __atomic_compare_exchange_n (&gEspLeaseDeadlineTicks, const_cast<uint64_t *> (&dl), 0ULL, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++  __atomic_compare_exchange_n (&gEspLeaseDeadlineTicks, &dl, 0ULL, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 +  return 0;
 +}
 +
@@ -11313,7 +12676,7 @@ index cce3f9f..4729411 100644
  
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
 diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
-index ab4e253..1372fa4 100644
+index ab4e253..ee1b018 100644
 --- a/tools/build-support/desktop.py
 +++ b/tools/build-support/desktop.py
 @@ -23,7 +23,7 @@ BUNDLE = 'NativeAdrenoMetal.bundle'
@@ -11334,7 +12697,7 @@ index ab4e253..1372fa4 100644
 +    board_name = os.environ.get('ERHAI_BOARD', 'erhai')
 +    display = tomllib.loads((PROJECT / f'boards/{board_name}/board.toml').read_text())['display']
      hidpi = display['hidpi']
-+    width, height = hidpi.get('native_active') or display['panel']['active']
++    width, height = display['panel']['active'] if os.environ.get('ELDEN_HIDPI_PORTRAIT') == '1' else (hidpi.get('native_active') or display['panel']['active'])
      vendor, product = hidpi['vendor_id'], hidpi['product_id']
      modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
               for pct in hidpi['scales_percent']]
@@ -11371,7 +12734,7 @@ index ab4e253..1372fa4 100644
      add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
      add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index cf57005..2998eb0 100644
+index cf57005..62a2bd9 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
 @@ -197,12 +197,12 @@ def compile_graphics(root):
@@ -11436,7 +12799,17 @@ index cf57005..2998eb0 100644
      compile_driver('ErhaiTouch', [touch / 'Nt36536.cpp'], [INCLUDE], common, touch / 'ErhaiTouch.json')
  
  
-@@ -370,7 +373,8 @@ def extra_driver(name):
+@@ -357,7 +360,8 @@ def extra_driver(name):
+     root = Path('/build/camera')
+     root.mkdir(parents=True, exist_ok=True)
+     shutil.rmtree(OUTPUT / 'Sm8750Camera', ignore_errors=True)
+-    run(sys.executable, DRIVERS / 'soc/camera/board-header.py', PROJECT / 'boards/erhai/board.toml', root / 'ErhaiCameraBoard.h')
++    if os.environ.get('ERHAI_BOARD') != 'elden':
++        run(sys.executable, DRIVERS / 'soc/camera/board-header.py', PROJECT / 'boards/erhai/board.toml', root / 'ErhaiCameraBoard.h')
+     run(sys.executable, DRIVERS / 'soc/camera/build-kext.py',
+         WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
+         DRIVERS / 'soc/power', DRIVERS / 'common/kext/NativeKextGlue.cpp', root, OUTPUT / 'Sm8750Camera')
+@@ -370,7 +374,8 @@ def extra_driver(name):
  def thermal_driver():
      thermal = DRIVERS / 'soc/thermal'
      stage_common_headers()

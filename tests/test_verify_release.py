@@ -300,7 +300,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cfg = tomllib.loads(CONFIG_PATH.read_text())
-        cls.patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.0-elden.patch").read_text()
+        cls.patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text()
 
     def _file_section(self, rel_path: str) -> str:
         marker = f"diff --git a/{rel_path} b/{rel_path}\n"
@@ -846,10 +846,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("kIOMessageSystemHasPoweredOn", touch_sec)
 
     def test_night_shift_and_165hz_mode_switch_invariants(self) -> None:
-        """Batch 5A/5B: enforce v0.14.1 4-DSPP Night Shift wake replay and same-pclk 165 Hz mode switch + rollback."""
-        ns_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuNightShift.h")
-        self.assertIn("validPanelDspps", ns_sec)
-
+        """Batch 5A/5B: enforce 165 Hz same-pclk mode switch + rollback invariants (4-DSPP Night Shift merged in upstream v0.14.1)."""
         sl_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuSlices.cpp")
         self.assertIn("startDisplayFollow()", sl_sec)
         self.assertIn("sm8750-dpu-mode", sl_sec)
@@ -1015,8 +1012,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     def test_powerkey_prelock_defer_and_offconsole_invariants(self) -> None:
         """Pitfall #32: Plan A lock-first power-key defer/ack + OFFCONSOLE sync + mid-sleep screenIsLocked guard."""
         for label, ptext in (
-            ("v0.14.0", self.patch_text),
-            ("v0.14.1", (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text()),
+            ("v0.14.1", self.patch_text),
         ):
             for marker in (
                 "sm8750_policy_sleep_defer",
@@ -1210,6 +1206,152 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             p.write_bytes(bad_blob)
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
             self.assertTrue(any("unsupported elden-cam-probe=2" in e for e in errs), f"Expected unsupported elden-cam-probe error, got: {errs}")
+
+    def test_elden_camera_gc08a8_board_contract_and_pin_isolation(self) -> None:
+        """Pitfall #33 (CAMERA_GC08A8_SPEC.md): verify TB322FC WL2868C + front GC08A8 board contract & zero pin collision."""
+        board = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+        cam = board["camera"]
+        wl = cam["wl2868c"]
+        front = cam["front"]
+
+        # Positive hardware truth checks
+        self.assertEqual(cam["shared_i2c_owner"], "ErhaiBacklight")
+        self.assertEqual(wl["address"], 0x2F)
+        self.assertEqual(wl["chip_id_reg"], 0x00)
+        self.assertEqual(wl["chip_id"], 0x82)
+        self.assertEqual(wl["ldo_enable_reg"], 0x0E)
+        self.assertEqual(wl["sys_enable_bit"], 7)
+        self.assertEqual(wl["writable_regs"], [0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0E])
+        self.assertEqual(wl["front_dovdd"], [7, 0x09, 37, 1800])
+        self.assertEqual(wl["front_dvdd"], [2, 0x04, 99, 1200])
+        self.assertEqual(wl["front_avdd"], [3, 0x05, 164, 2800])
+
+        self.assertEqual(front["sensor"], "GC08A8")
+        self.assertEqual(front["cci_bus"], 1)
+        self.assertEqual(front["cci_master"], 1)
+        self.assertEqual(front["cci_gpios"], [117, 118])
+        self.assertEqual(front["address"], 0x31)
+        self.assertEqual(front["chip_id_reg"], 0x03F0)
+        self.assertEqual(front["chip_id"], 0x08A8)
+        self.assertEqual(front["reset_gpio"], 7)
+        self.assertEqual(front["mclk"], 4)
+        self.assertEqual(front["mclk_gpio"], 93)
+        self.assertEqual(front["mclk_hz"], 19200000)
+        self.assertEqual(front["phy"], 4)
+        self.assertEqual(front["lanes"], 4)
+        self.assertEqual(front["link_hz"], 336000000)
+        self.assertEqual(front["bayer"], "RGGB")
+        self.assertEqual(front["rotation_deg"], 270)
+
+        # C-NEG-5: Forbidden OnePlus PMIC sensor rails must stay explicitly listed & never used
+        for forbidden_rail in ("ldob4", "ldoi1", "ldob11", "ldob16"):
+            self.assertIn(forbidden_rail, cam["forbidden_oplus_rails"])
+
+        # C-NEG-6: Zero GPIO overlap with audio, touch SPI, DP FSA4480, haptics, LCD bias/reset, backlight HWEN
+        cam_gpios = set(cam["dedicated_gpios"])
+        self.assertTrue({front["reset_gpio"], front["mclk_gpio"], *front["cci_gpios"]}.issubset(cam_gpios))
+        other_subsystem_gpios = {
+            4, 5, 101,                 # AW88461 SE9 I2C + WCD9395 reset
+            48, 49, 50, 51, 162,       # NT36536 touch SPI + IRQ
+            52, 53,                    # FSA4480 DP-0 I2C
+            56, 57, 95, 99, 119, 127,  # Dual AW86937 haptics I2C + IRQ + reset
+            72, 73, 98,                # LCD VSP/VSN bias + panel reset
+            88,                        # AW99706 backlight HWEN
+        }
+        self.assertEqual(cam_gpios.intersection(other_subsystem_gpios), set())
+
+    def test_elden_camera_gc08a8_binary_gates_and_counterexamples(self) -> None:
+        """Pitfall #33 negative counterexamples C-NEG-1..4, 7, 8: binary safety gates & WL2868C zero-leak invariants."""
+        base_args = (
+            ["-v"]
+            + list(self.cfg["modules"]["required_boot_args"])
+            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]["extra_boot_args"])
+            + ["erhai-boot-guard=300"]
+        )
+
+        # Positive case: Sm8750Camera + elden-cam=1 + EldenCameraGC08A8: marker (zero SmartSens) PASSES
+        ok_blob = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_s4b6b_audio",
+            boot_args_override=" ".join(base_args + ["elden-cam=1"]),
+            extra_blobs=[b"org.erhai.driver.Sm8750Camera\x00", b"EldenCameraGC08A8: front csiphy4\x00"],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(ok_blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertEqual(errs, [], f"Valid GC08A8 camera boot bin failed gate: {errs}")
+
+        # C-NEG-1: Linking Sm8750Camera WITHOUT EldenCameraGC08A8: marker MUST BE BLOCKED
+        neg1 = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_s4b6b_audio",
+            extra_blobs=[b"org.erhai.driver.Sm8750Camera\x00"],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(neg1)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("EldenCameraGC08A8:" in e for e in errs), f"C-NEG-1 not blocked: {errs}")
+
+        # C-NEG-2: Leaked OnePlus SmartSens / SC820CS / SC1300CS marker alongside Sm8750Camera MUST BE BLOCKED
+        for bad_tok in (b"SC820CS\x00", b"sc1300cs\x00", b"SmartSens\x00"):
+            neg2 = build_synthetic_boot_bin(
+                self.cfg,
+                "gpu_touch_wifi_usb_s4b6b_audio",
+                boot_args_override=" ".join(base_args + ["elden-cam=1"]),
+                extra_blobs=[b"org.erhai.driver.Sm8750Camera\x00", b"EldenCameraGC08A8: front\x00", bad_tok],
+            )
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "BOOT.BIN"
+                p.write_bytes(neg2)
+                errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+                self.assertTrue(any("BANNED OnePlus camera sensor marker" in e for e in errs), f"C-NEG-2 ({bad_tok!r}) not blocked: {errs}")
+
+        # C-NEG-3: elden-cam=1 WITHOUT Sm8750Camera driver MUST BE BLOCKED
+        neg3 = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_s4b6b_audio",
+            boot_args_override=" ".join(base_args + ["elden-cam=1"]),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(neg3)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("elden-cam=1 requires org.erhai.driver.Sm8750Camera" in e for e in errs), f"C-NEG-3 not blocked: {errs}")
+
+        # C-NEG-4: Unsupported elden-cam=2 (unverified rear/dual-cam) MUST BE BLOCKED
+        neg4 = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_s4b6b_audio",
+            boot_args_override=" ".join(base_args + ["elden-cam=2"]),
+            extra_blobs=[b"org.erhai.driver.Sm8750Camera\x00", b"EldenCameraGC08A8: front\x00"],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(neg4)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("unsupported elden-cam=2" in e for e in errs), f"C-NEG-4 not blocked: {errs}")
+
+        # C-NEG-7 & C-NEG-8: WL2868C zero-leak & register-allowlist protocol invariants
+        board = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+        allowed_wregs = set(board["camera"]["wl2868c"]["writable_regs"])
+
+        def wl2868c_idle_valid(ldo_en: int) -> bool:
+            return (ldo_en & 0x7F) == 0
+
+        def wl2868c_state_legal(ldo_en: int) -> bool:
+            return not ((ldo_en & 0x7F) != 0 and (ldo_en & 0x80) == 0)
+
+        self.assertTrue(wl2868c_idle_valid(0x80))   # Verified live baseline on c7af8daa
+        self.assertTrue(wl2868c_idle_valid(0x00))
+        self.assertFalse(wl2868c_idle_valid(0xC6))  # C-NEG-7a: front LDO7/2/3 still on at sleep/idle!
+        self.assertFalse(wl2868c_state_legal(0x46)) # C-NEG-7b: SYS_ENABLE=0 with LDO bits active!
+        self.assertTrue(wl2868c_state_legal(0xC6))  # Active front stream (SYS_ENABLE=1 + LDO7/2/3)
+        self.assertNotIn(0x00, allowed_wregs)       # C-NEG-8: Chip ID reg read-only
+        self.assertNotIn(0x01, allowed_wregs)       # C-NEG-8: OCP/discharge reg forbidden
+        self.assertNotIn(0x02, allowed_wregs)       # C-NEG-8: Discharge reg forbidden
+        self.assertIn(0x0E, allowed_wregs)
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

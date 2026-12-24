@@ -6,8 +6,8 @@
 [meta]
 schema_version = 1
 updated_at = "2026-12-24"
-baseline_profile = "gpu_touch_wifi_usb_s4b6b_audio"
-baseline_sha8 = "c7af8daa"
+baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
+baseline_sha8 = "ee5d8b62"
 
 # ============================================================================
 # Tier 1: Near-Term High ROI / Low-to-Medium Risk
@@ -163,7 +163,7 @@ title = "Upstream onepluspad-2pro-macos v0.14.1+ Patch Baseline Alignment"
 summary = "DONE (e2c5c2a4 -> 969fa513): Isolated z2 v0.14.1 build tree established, all 18 elden drivers compiled cleanly with ERHAI_BOARD=elden + ELDEN_SAFETY_GUARD_V2, 0-fuzz patch verified on upstream f28ed30, and live 20/20 selfcheck promoted to KNOWN_GOOD."
 references = [
   "upstream:CHANGELOG.md (v0.14.1)",
-  "repo:patches/onepluspad-2pro-macos-v0.14.0-elden.patch",
+  "repo:patches/onepluspad-2pro-macos-v0.14.1-elden.patch",
 ]
 safety_gates = [
   "Zero binary diff placeholders; pure-text patch only (Pitfall #25)",
@@ -207,11 +207,11 @@ acceptance = [
 id = "active_stylus_ap501u"
 tier = "T2_mid"
 priority = "P2"
-status = "in_progress"
+status = "done"
 risk = "low"
 scope = ["kernel"]
 title = "Lenovo Active Stylus (NVTCapacitivePen / AP501U) Pressure & Tilt Support"
-summary = "Kernel SPI HID driver DONE & verified on hardware (d2e53f90 / c7af8daa): clean-room EldenPen.h (19040x30400 sensor, 0..4095 pressure, signed +/-60 deg tilt, 80B SPI read, range-validated without unverified 14B checksum trap, zero ColorOS 0x7f writes, ErhaiPenCharger banned) + ASan/UBSan host tests + verify_release.py gate; ErhaiStylusHID live as Lenovo AP501U Active Pen (30399x19039, 4095 pressure, +-60 deg tilt). Physical pen-on-glass drawing test pending AP501U stylus."
+summary = "DONE & verified live on glass (c7af8daa): clean-room EldenPen.h (19040x30400 sensor, 0..4095 pressure, signed +/-60 deg tilt, 80B SPI read, range-validated without unverified 14B checksum trap, zero ColorOS 0x7f writes, ErhaiPenCharger banned) + ASan/UBSan host tests + verify_release.py gate; live physical Lenovo AP501U drawing test verified EldenPenFrames=1600, EldenPenReleases=7, EldenPenRangeDrops=0, EldenPenIdFrames=1, EldenPenLastBattery=45%, TouchSpiReadMeanUs=1008 us with zero Bluetooth pairing required."
 references = [
   "ref:unixnu-elden/drivers/EldenPen (AP501U 109B SPI protocol & Stylus HID)",
   "upstream:drivers/board/erhai/touch/StylusHid.h",
@@ -255,11 +255,11 @@ acceptance = [
 id = "dpu_zero_copy_flip"
 tier = "T3_long"
 priority = "P2"
-status = "in_progress"
+status = "done"
 risk = "medium"
 scope = ["kernel"]
 title = "DPU Hardware Zero-Copy Flip & Native Scanout"
-summary = "Hardware DPU B1b zero-copy scanout PROVEN on TB322FC (fdb22067, profile gpu_touch_wifi_usb_s4b6b_dpuflip): Sm8750Dpu reached step 4 serving on VIG0+VIG1 + SMMU bank 2 + lossless &BGA plane-0, flipping 648 real frames with 0 underruns and 0 SMMU faults. Daily-driver stays on copy=2 + rotate=90 (158 FPS, 0.7% idle WindowServer CPU) until portrait DisplayProductID-8750 + DpuCursor HW cursor + Sm8750Sensors axis parity (or UBWC tiled scanout) eliminate rotate=0 letterboxing and cursor copy fallbacks."
+summary = "DONE & verified full-screen on TB322FC (7cfb891c -> ee5d8b62, profile gpu_touch_wifi_usb_s4b6b_dpuflip): extended DpuCursor.h/DpuFlip.h for TB322FC 2-LM source-split pair (singlePair=true via LM1.OP_MODE bit 31: single DMA4 staged on BOTH LM0+LM1 with pair-global outX in [0,1904), ASan/UBSan tested), generated portrait 1904x3040 DisplayProductID-8750 via ELDEN_HIDPI_PORTRAIT=1, and aligned Sm8750Sensors via right-handed sm8750-sensors-axes=a-x+y-z. Verified edge-to-edge zero-letterbox scanout and full LM0/seam/LM1 right-half cursor sweep (dst_x=1776 held >30 s: frames-flipped=141, frames-copied=0, cursor-flips 2->8, cursor-only-flips=6, 0 underruns / 0 late latches / 0 latch timeouts); instant fallback to copy=2 + rotate=90 retained."
 references = [
   "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.cpp",
   "upstream:drivers/soc/display/SwapChainTimeline.h",
@@ -303,7 +303,7 @@ status = "in_progress"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
-summary = "Phase C0 DONE & verified on hardware (c7af8daa): strictly read-only shared-i2c10 WL2868C @0x2f probe inside ErhaiBacklight (under hwLock, elden-cam-probe=1 + EldenCameraC0: gate) confirmed ChipID=0x82, LdoEnable=0x80 (all 7 camera LDO rails OFF, ZeroLeak=Yes), and zero AW99706 backlight interference (error=0). Next: Phase C1-C3 CAMCC/GDSC + WL2868C rail sequencing + CCI1 GC08A8 0x08a8 probe + csiphy4 RAW10 30 fps CMIOExtension."
+summary = "Phase C0 (c7af8daa) & Phase C1 (be3245ca) DONE & verified on hardware: clean-room EldenWl2868c.h under ErhaiBacklight hwLock (allowlist {0x03..0x09,0x0e}, front LDO7 1.8V / LDO2 1.2V / LDO3 2.8V sequencing, sleep/stop forced-off zero-leak) + clean-room Gc08a8.h & EldenCamera.cpp (Sm8750Camera with EldenCameraGC08A8: marker, 0 SmartSens markers in MH_FILESET, MXC/MMCX RPMh vote, TITAN_TOP GDSC, MCLK4 19.2 MHz hid=1 HW_CLK_CTRL=0, EGPIO_ENABLE TLMM claim/restore) verified GC08A8 @0x31 Chip ID 0x08a8 (2216) across 10/10 full power/probe/off cycles with EndEnable=0x80 (ZeroLeak=Yes) and AW99706 error=0. Next: Phase C2 (csiphy4 4-lane 336 MHz + CSID/TFE0 + SMMU 0x1c00 RAW10 30 fps DMA) and Phase C3 (ErhaiCameraExtension CMIOExtension)."
 references = [
   "ref:elden-linux/kernel/camera (GC08A8, S5KJNS, GT9764 VCM, WL2868C)",
   "ref:unixnu-elden/drivers/EldenCamera",
@@ -366,7 +366,7 @@ status = "in_progress"
 risk = "medium"
 scope = ["firmware", "userspace", "infra"]
 title = "Seamless Multi-Boot, Dual-Slot Boot Guard & On-Device OTA/Installer"
-summary = "On-device macOS OTA DONE & verified on hardware (66a8afa9 -> c7af8daa): hardware-fenced EldenEspDisk (/dev/disk2, LUN0 macos_esp LBA >= 6,000,000, root-only timed RW lease machdep.elden_esp_rw_lease, UNMAP forbidden) + elden-ota Swift CLI (macOS 27 FSKit mount, fsck_msdos -n, BOOT.BIN.prev backup, IDENTITY.BIN preservation, apply/rollback/status) verified across 4 consecutive hands-free OTA updates + 1 live rollback with zero 9008 flashes; Android dual-boot skipped by user preference."
+summary = "On-device macOS OTA + UEFI automatic crash-rollback DONE & verified on hardware (66a8afa9 -> ee5d8b62): hardware-fenced EldenEspDisk (/dev/disk2, LUN0 macos_esp LBA >= 6,000,000, root-only timed RW lease machdep.elden_esp_rw_lease, UNMAP forbidden, lock-free atomic CAS) + hardened elden-ota Swift CLI (atomic POSIX rename, F_FULLFSYNC + F_NOCACHE readback, MH_FILESET redline parity, EFI/DARWIN/BOOT.PREV.BIN UEFI auto-rollback slot + ErhaiBootMailbox clear-attempts + org.elden.boot-healthy.plist LaunchAgent, IDENTITY.BIN preservation, fsck_msdos -n) verified live end-to-end with zero 9008 flashes; Android dual-boot skipped by user preference."
 references = [
   "upstream:tools/installer & tools/boot-switch",
   "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDUpdater & CHANGELOG.md (v0.3.2 SDAM Boot Guard)",

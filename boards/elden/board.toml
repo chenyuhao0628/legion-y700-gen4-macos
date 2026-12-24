@@ -473,3 +473,47 @@ reboot_reason_ppid = 0x071
 reboot_reason_offset = 0x48
 reboot_reason_shift = 1
 reboot_mode_bootloader = 0x02
+
+# Verified TB322FC camera board contract (Phase C0 live WL2868C probe on c7af8daa +
+# refs/unixnu-elden/drivers/EldenCamera + tb322fc-linux-kernel gc08a8.c).
+# Sensor rails come from external WL2868C @0x2f on shared i2c10 (under ErhaiBacklight hwLock),
+# NEVER OnePlus PMIC sensor LDOs (ldob4/ldoi1/ldob11/ldob16) or SmartSens SC820CS/SC1300CS.
+[camera]
+shared_i2c_owner = "ErhaiBacklight"
+dedicated_gpios = [7, 11, 92, 93, 113, 114, 117, 118]
+forbidden_oplus_rails = ["ldob4", "ldoi1", "ldob11", "ldob16"]
+forbidden_oplus_sensors = ["SC820CS", "SC1300CS", "SC1320CS"]
+
+[camera.wl2868c]
+i2c_bus = "i2c10_se2_shared_backlight"
+address = 0x2f
+chip_id_reg = 0x00
+chip_id = 0x82
+ldo_enable_reg = 0x0e
+sys_enable_bit = 7
+writable_regs = [0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0e]
+# 0-based LDO index -> [ldo_number, vout_reg, selector, mv]
+front_dovdd = [7, 0x09, 37, 1800]
+front_dvdd  = [2, 0x04, 99, 1200]
+front_avdd  = [3, 0x05, 164, 2800]
+
+[camera.front]
+sensor = "GC08A8"
+cci_bus = 1
+cci_master = 1
+cci_gpios = [117, 118]
+address = 0x31
+chip_id_reg = 0x03f0
+chip_id = 0x08a8
+reset_gpio = 7
+mclk = 4
+mclk_gpio = 93
+mclk_hz = 19200000
+phy = 4
+lanes = 4
+link_hz = 336000000
+raw_bits = 10
+bayer = "RGGB"
+rotation_deg = 270
+active_full = [3264, 2448]
+active_bin2 = [1632, 1224]

@@ -28,7 +28,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
 VERIFY_SCRIPT = SCRIPT_DIR / "verify_release.py"
-PATCH_PATH = REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.0-elden.patch"
+PATCH_PATH = REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch"
 DEFAULT_DBG3_DEV = os.environ.get("ELDEN_DBG3_DEV", "/dev/cu.usbmodemERHAIDBG3")
 
 
@@ -180,13 +180,18 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
         if not kg.is_file():
             rep.warn("KNOWN_GOOD.BOOT.BIN", "symlink/file not staged yet")
         else:
+            rel_name = kg.resolve().parent.name
+            kg_prof = next(
+                (p for p in sorted(cfg.get("profiles", {}).keys(), key=len, reverse=True) if p in rel_name),
+                "gpu_touch_wifi_usb_s4b6b_audio",
+            )
             proc = subprocess.run(
                 [sys.executable, str(VERIFY_SCRIPT), "--config", str(cfg_path),
-                 "--boot-bin", str(kg.resolve()), "--profile", "gpu_touch_wifi_usb_s4b6b_audio", "--xml", str(xml)],
+                 "--boot-bin", str(kg.resolve()), "--profile", kg_prof, "--xml", str(xml)],
                 capture_output=True, text=True,
             )
             if proc.returncode == 0:
-                rep.ok("KNOWN_GOOD hard gate", f"{kg.resolve().parent.name} PASS (s4b6b_audio)")
+                rep.ok("KNOWN_GOOD hard gate", f"{rel_name} PASS ({kg_prof})")
             else:
                 rep.fail("KNOWN_GOOD hard gate", (proc.stdout + proc.stderr).strip().splitlines()[-1])
 

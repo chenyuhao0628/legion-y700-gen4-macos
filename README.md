@@ -29,7 +29,7 @@
 </div>
 
 > **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  
-> 当前已验证稳定版本：**`c7af8daa`**（`gpu_touch_wifi_usb_s4b6b_audio` · `v0.14.1` 基线 · 16 秒冷开机 · 免 9008 机内安全更新 `elden-ota` · 双 AW86937 线性马达 · 双 AW88461 外放 + WCD9395 双麦 · 80%/40–60%/旁路充放保护 · Adreno 830 1.76 TFLOPS Metal + 并行 BO 锁页 · AP501U 手写笔 SPI HID · 整夜待机 ~0.38%/h · DP-0 FSA4480 & 相机 C0 WL2868C 只读探针）
+> 当前已验证稳定版本：**`ee5d8b62`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` 基线 · 全屏零拷贝 DPU Flip + 2-LM 单配对硬件光标零欠载 · 原子级 `elden-ota` + UEFI `BOOT.PREV.BIN` 自动回滚 · 双 AW86937 线性马达 · 双 AW88461 外放 + WCD9395 双麦 · 80%/40–60%/旁路+45°C过温充放保护 · Adreno 830 1.76 TFLOPS Metal + 并行 BO 锁页 · AP501U 主动笔实机落屏可用 · 前摄 GC08A8 阶段 C1 `0x08a8` 10/10 零漏电验证）
 
 ---
 
@@ -37,16 +37,16 @@
 
 | 功能体验 | 状态 | 说明 |
 | --- | :---: | --- |
-| **3K 16:10 视网膜屏幕 & 60–165 Hz 自适应高刷** | ✅ 可用 | 原生 `3040×1904`（16:10 比例 5 档 Retina 缩放），支持菜单栏切换 60 / 90 / 120 / 144 / 165 Hz 及静置自动降 60 Hz 省电 |
-| **夜览护眼 & 自动亮度 & 四向自动旋屏** | ✅ 可用 | 硬件级夜览暖色温（休眠唤醒保持）、环境光自动调节亮度、四向重力自动旋转（状态栏支持一键旋转锁） |
+| **3K 16:10 视网膜屏幕 & 60–165 Hz 自适应高刷** | ✅ 可用 | 原生 `3040×1904` 16:10 Retina + 全屏 DPU 硬件零拷贝 Flip + 2-LM `singlePair` 硬件光标（零欠载、零闪屏），支持 60–165 Hz 切换及静置自动降 60 Hz 省电 |
+| **夜览护眼 & 自动亮度 & 四向自动旋屏** | ✅ 可用 | 硬件级夜览暖色温（休眠唤醒保持）、环境光自动调节亮度、四向重力自动旋转（右手系 `a-x+y-z` 全方向正向，状态栏支持一键旋转锁） |
 | **GPU 硬件加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 Metal 图形加速（实测 1.76 TFLOPS FP32 FMA、45.3 GB/s 内存带宽、跨进程着色器缓存提速 717×、`sm8750-gpu-wire-workers=4` 并行锁页）与硬件视频编解码 |
-| **原生多点触控、软键盘 & 手写笔** | ✅ 可用 | 支持原生手指直触、内置 **EldenKeyboard `v3.4`** 与 **EldenStatus**；已对接 **AP501U** 主动笔 SPI HID（`19040×30400` / 4095 级压感 / ±60° 倾角，实笔落屏待测） |
-| **双线性马达 & 机内安全更新** | ✅ 可用 | 双 AW86937 线性马达（`0x5A/0x5B`、`0x9370`、7.0V 升压上限、`elden-haptic` 免 sudo 触发）；硬件围栏 `EldenEspDisk` + `elden-ota` 支持免 9008 机内更新与一键回滚 |
+| **原生多点触控、软键盘 & 手写笔** | ✅ 可用 | 支持原生手指直触、内置 **EldenKeyboard `v3.4`** 与 **EldenStatus**；**AP501U** 主动笔 SPI HID（`19040×30400` / 4095 级压感 / ±60° 倾角，免蓝牙配对实笔落屏书写验证通过） |
+| **双线性马达 & 机内安全更新** | ✅ 可用 | 双 AW86937 线性马达（`0x5A/0x5B`、`0x9370`、7.0V 升压上限、`elden-haptic` 免 sudo 触发）；硬件围栏 `EldenEspDisk` + 原子级 `elden-ota`（`F_FULLFSYNC`/`F_NOCACHE` + UEFI `BOOT.PREV.BIN` 自动回滚 + `org.elden.boot-healthy.plist`） |
 | **Wi-Fi 6 & 蓝牙耳机 / 外设** | ✅ 可用 | 支持 5 GHz WPA3 Wi-Fi 6、自动选优漫游、Finder 原生 SMB 局域网共享，以及蓝牙耳机/键鼠连接 |
 | **USB-C 扩展坞 & 外接存储** | ✅ 可用 | 长边口支持即插即用扩展坞、无线鼠标、读卡器与外置硬盘；支持同时用短边口供电，拔线自动回退调试口 |
-| **深度休眠、充放电保护 & 实体按键** | ✅ 可用 | 电源键一键深睡 / 秒唤醒（整夜 7.8 h 实测掉电 ~3%、CXSD/DDR 87% 深睡驻留）；支持 80% / 40–60% / 旁路充电保护（状态栏免 sudo 切换）、双 USB-C 接口温度监控与 16 秒冷开机 |
+| **深度休眠、充放电保护 & 实体按键** | ✅ 可用 | 电源键一键深睡 / 秒唤醒（整夜 7.8 h 实测掉电 ~3%、CXSD/DDR 87% 深睡驻留）；支持 80% / 40–60% / 旁路 + 45°C/42°C 过温滞回充放保护（状态栏免 sudo 切换）、双 USB-C 接口温度监控与 16 秒冷开机 |
 | **内置双扬声器 & 双麦克风** | ✅ 可用 | 双 AW88461 立体声功放（Secondary MI2S SD1 · 48 kHz · 防烧毁衰减 `atten=110 ≥ 107`）+ WCD9395 内置模拟双麦（AMIC1 + AMIC4 经 SoundWire `swr2/swr1` 48 kHz 立体声采集） |
-| **前后摄像头** | 🚧 阶段 C0 | 已通过共享 `i2c10` 只读验证 WL2868C（`@0x2f` `ChipID=0x82`、待机 7 路 LDO 全关零漏电）；完整 GC08A8 出流待适配 |
+| **前后摄像头** | 🚧 阶段 C1 | 已完成前摄 **GC08A8**（8 MP）全硬件上电/时钟/探针链路：WL2868C（`@0x2f`）+ MXC/MMCX + TITAN_TOP + MCLK4 19.2 MHz + CCI1 读回 `ChipID=0x08a8` 连续 10/10 通过且关机零漏电（`EndEnable=0x80`、`AW99706 err=0`）；下一步阶段 C2（RAW10 30 fps DMA 出流） |
 | **原厂超级快充协议** | ❌ 暂不支持 | 禁用不兼容快充泵，支持标准 USB PD/PPS 供电（实测短边 68W 原厂充电器稳定供电）与安全 80%/旁路限流控制 |
 
 ---
@@ -70,11 +70,11 @@
    ```bash
    python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video --require-audio
    ```
-2. **拉取上游源码、应用 `elden` 补丁并构建**：
+2. **拉取上游源码（`v0.14.1`）、应用 `elden` 补丁并构建**：
    ```bash
    git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-   git checkout 190aa67ffd30
-   git apply <本仓库>/patches/onepluspad-2pro-macos-v0.14.0-elden.patch
+   git checkout f28ed30
+   git apply <本仓库>/patches/onepluspad-2pro-macos-v0.14.1-elden.patch
    cp -r <本仓库>/boards/elden boards/
    <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio --rebuild-project
    ```
@@ -95,7 +95,9 @@
 ## 配套桌面工具
 
 - **EldenKeyboard `v3.4`**（[tools/EldenKeyboard](tools/EldenKeyboard)）：专为 8.8 英寸小屏设计的 MacBook 6 行液态玻璃软键盘，通过内核虚拟硬件键盘直接输入，免辅助功能弹窗。
-- **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心，一站式切换 60–165 Hz 自适应刷新率、一键锁定自动旋转、查看双 USB-C 端口状态与整机温控功耗。
+- **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心，一站式切换 60–165 Hz 自适应刷新率、80%/旁路充电保护、一键锁定自动旋转、查看双 USB-C 端口状态与整机温控功耗。
+- **EldenOta**（[tools/EldenOta](tools/EldenOta)）：免 9008 机内 `BOOT.BIN` 安全更新与一键回滚工具（`verify`/`apply`/`rollback`，租约围栏 + `F_FULLFSYNC`/`F_NOCACHE` 落盘核验 + 原子 `rename`）。
+- **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）：免 sudo 双 AW86937 线性马达触控震动命令行工具（`elden-haptic`），及触控锁屏插件 **EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）。
 
 ---
 

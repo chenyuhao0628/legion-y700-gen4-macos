@@ -28,7 +28,7 @@ jobs:
         run: python3 -m py_compile scripts/*.py scripts/builder/*.py tests/*.py
 
       - name: Verify shell script syntax
-        run: bash -n scripts/*.sh scripts/builder/*.sh
+        run: bash -n scripts/*.sh scripts/builder/*.sh tools/*/*.sh
 
       - name: Validate qdl XML templates against elden_config.toml
         run: |
@@ -51,10 +51,12 @@ jobs:
             echo "ERROR: Binary diff placeholder found in patches/*.patch (breaks plain git apply)"
             exit 1
           fi
-          if git apply --stat patches/onepluspad-2pro-macos-v0.14.0-elden.patch | grep -E '\|[[:space:]]+Bin'; then
-            echo "ERROR: git apply --stat reported binary hunk in source patch"
-            exit 1
-          fi
+          for p in patches/*.patch; do
+            if git apply --stat "$p" | grep -E '\|[[:space:]]+Bin'; then
+              echo "ERROR: git apply --stat reported binary hunk in $p"
+              exit 1
+            fi
+          done
           echo "PASS: source patch is 100% pure text."
 
       - name: Run Docs-as-Code & Pitfall-to-Guard consistency gate
