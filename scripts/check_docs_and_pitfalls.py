@@ -365,11 +365,16 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             if phrase in txt:
                 errors.append(f"{rel}: stale status marker '{phrase}'")
 
-    for extra_md in ("SECURITY.md", "CONTRIBUTING.md"):
+    for extra_md in ("SECURITY.md", "CONTRIBUTING.md", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md"):
         ep = repo_root / extra_md
         if ep.is_file():
             errors.extend(check_markdown_links(ep, repo_root))
             errors.extend(check_markdown_cli_flags(ep, repo_root, script_flags))
+            if extra_md == "docs/PERFORMANCE_OPTIMIZATION_SPEC.md":
+                ep_txt = ep.read_text(errors="replace")
+                for stale_perf in ("pending physical s2idle check", "Pending user physical power-key"):
+                    if stale_perf in ep_txt:
+                        errors.append(f"{extra_md}: stale status marker '{stale_perf}'")
 
     for label in ("README.md", "README.en.md"):
         txt = (repo_root / label).read_text(errors="replace")
@@ -488,6 +493,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             ("elden-9008/tools/EldenKeyboard/build_elden_keyboard.sh", "tools/EldenKeyboard/build_elden_keyboard.sh"),
             ("elden-9008/tools/EldenStatus/EldenStatus.swift", "tools/EldenStatus/EldenStatus.swift"),
             ("elden-9008/tools/EldenStatus/elden-refreshd.swift", "tools/EldenStatus/elden-refreshd.swift"),
+            ("elden-9008/tools/EldenStatus/build_elden_status.sh", "tools/EldenStatus/build_elden_status.sh"),
             ("elden-9008/scripts/elden_powerkey_sleep.c", "scripts/elden_powerkey_sleep.c"),
         ):
             pw, pp = ws_root / rel_ws, repo_root / rel_pub

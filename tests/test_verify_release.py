@@ -1615,7 +1615,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertIn(tok, b_sec, f"01-board-and-pins.patch missing asmb SIP parity token: {tok}")
 
     def test_refreshd_dynamic_lockscreen_display_config_sync_invariants(self) -> None:
-        """Pitfall #42 guard: elden-refreshd dynamically mirrors DisplayAnyUserSets to DisplaySets & root ByHost without hardcoding resolutions."""
+        """Pitfall #42 guard: elden-refreshd dynamically mirrors DisplayAnyUserSets to DisplaySets & root ByHost with periodic cfprefsd convergence and zero hardcoded resolutions."""
         src = (REPO_ROOT / "tools/EldenStatus/elden-refreshd.swift").read_text()
         for tok in (
             'kWsDisplayDomain   = "com.apple.windowserver.displays"',
@@ -1629,6 +1629,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "CFPreferencesSetValue(",
             "CFPreferencesSynchronize(",
             'entry["UnmirrorInfo"] = targetInfo',
+            "lastWsSyncCheck",
+            "(now - lastWsSyncCheck) >= 2.0",
         ):
             self.assertIn(tok, src, f"elden-refreshd.swift missing dynamic display-sync invariant: {tok}")
         sync_start = src.index("func panelDisplayUUID()")
@@ -1636,6 +1638,94 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         sync_block = src[sync_start:sync_end]
         for hardcoded in ("952", "1520", "1904", "3040"):
             self.assertNotIn(hardcoded, sync_block, f"Lockscreen display sync must not hardcode panel dimension {hardcoded}")
+
+    def test_blocks_gpu_llcc_without_island_cohtest_or_power_delay(self) -> None:
+        """Pitfall #43 guard: sm8750-gpu-llcc=1 requires llcc-island-live=1, gpu-cohtest=1, and power-delay>=20."""
+        base_args = (
+            "sheng-smp=1 pstore-console=0xc2000000 pstore-console-size=0x200000 "
+            "native-ufs-root=1 native-gop-display-builtin=1 sm8750-rtc=1 "
+            "sm8750-rtc-sdam-offset=0xb0 erhai-boot-guard=600 "
+            "erhai-boot-guard-exec=WindowServer erhai-reset-to=normal "
+            "sm8750-gpu=2 sm8750-gpu-user-vm=1 sm8750-gpu-mem=paged "
+            "sm8750-gpu-mem-ws-reserve-mib=1536 sm8750-gpu-idle=1 "
+            "sm8750-gpu-llcc=1 sm8750-power=2"
+        )
+        cfg = tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text())
+        fw = cfg["firmware"]
+        req_blobs = (
+            b"org.erhai.driver.ARMPlatformStandIn\x00"
+            b"org.erhai.driver.NativeUfs\x00"
+            b"org.erhai.driver.NativeRamBlock\x00"
+            b"org.erhai.driver.NativeGopDisplay\x00"
+            b"org.erhai.driver.Sm8750Gpu\x00"
+            b"org.erhai.driver.Sm8750Thermal\x00"
+            b"org.erhai.driver.ErhaiTouch\x00"
+            + bytes.fromhex(fw["zap_mbn_sha256"])
+            + fw["zap_cert_marker"].encode("ascii")
+            + bytes.fromhex(fw["touch_fw_sha256"])
+            + fw["touch_fw_name"].encode("ascii")
+        )
+        with tempfile.TemporaryDirectory() as td:
+            good_p = Path(td) / "good.bin"
+            good_args = base_args + " sm8750-llcc-island-live=1 sm8750-gpu-cohtest=1 sm8750-power-delay=20"
+            good_p.write_bytes(good_args.encode("ascii") + b"\x00" + req_blobs)
+            errs, _, _ = vr.check_boot_bin(good_p, cfg, "gpu_touch_safe")
+            self.assertEqual(errs, [], f"Valid GPU LLCC config should pass, got: {errs}")
+
+            for label, bad_tail, expect_substr in (
+                ("missing_island", " sm8750-gpu-cohtest=1 sm8750-power-delay=20", "sm8750-llcc-island-live=1"),
+                ("missing_cohtest", " sm8750-llcc-island-live=1 sm8750-power-delay=20", "sm8750-gpu-cohtest=1"),
+                ("short_power_delay", " sm8750-llcc-island-live=1 sm8750-gpu-cohtest=1 sm8750-power-delay=5", "sm8750-power-delay=5 < 20"),
+                ("missing_power_delay", " sm8750-llcc-island-live=1 sm8750-gpu-cohtest=1", "sm8750-power-delay>=20"),
+            ):
+                bad_p = Path(td) / f"{label}.bin"
+                bad_p.write_bytes((base_args + bad_tail).encode("ascii") + b"\x00" + req_blobs)
+                errs, _, _ = vr.check_boot_bin(bad_p, cfg, "gpu_touch_safe")
+                self.assertTrue(
+                    any(expect_substr in e for e in errs),
+                    f"Case {label} expected error containing '{expect_substr}', got: {errs}",
+                )
+
+    def test_touch_geni_se4_ifdis_fastskip_and_fast_spi_fallback_invariants(self) -> None:
+        """Pitfall #44 guard: GENI SE4 must 0ms fast-skip on TZ ifdis=1 and FastSpiOps must preserve dsb nshst + badChecksums fallback."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        gs = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/GeniSpi.h") or ""
+        nt = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp") or ""
+        gt = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/tests/geni_spi_host.cpp") or ""
+        self.assertIn("kIfDisable = 0x064u", gs, "GeniSpi.h missing kIfDisable register offset")
+        self.assertIn("kFifoIfDisable", gs, "GeniSpi.h missing kFifoIfDisable bitmask")
+        self.assertTrue(gt, "Patch missing geni_spi_host.cpp ASan/UBSan host unit test")
+        for tok in (
+            "if (proto != kProtoSpi || (ifDis & kFifoIfDisable) || depth < 8u || width != 32u)",
+            "if (high) highStart = readCntvct();",
+            "self->badChecksums == 0 && highStart && (now - highStart >= self->halfCycleTicks)",
+            '__asm__ volatile("dsb nshst" ::: "memory");',
+            "geniFallback = true;",
+        ):
+            self.assertIn(tok, nt, f"Nt36536.cpp missing Pitfall #44 GENI/FastSpiOps safety invariant: {tok}")
+
+    def test_perf_wifi_adapt_isp_neon_and_sdhc_no_1v8_invariants(self) -> None:
+        """Pitfall #45 guard: WifiPollAdapt bounds/sysctl, ErhaiCameraIsp NEON highlight recovery (P-NEG-6), and EldenSdhc 3.3V-only (no-1-8-v)."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        wp = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h") or ""
+        wc = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp") or ""
+        wt = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp") or ""
+        isp = vr._extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraIsp.h") or ""
+        sdhc = vr._extract_patch_section(patch_text, "drivers/common/ramblock/EldenSdhc.h") or ""
+        for tok in (
+            "kWifiPollBurstUs = 250",
+            "kWifiPollIdleUs = 6000",
+            "wifiAdaptivePollUs(",
+            "if (!enabled) return kWifiPollLegacyUs;",
+            "if (blocked) return kWifiPollBurstUs;",
+        ):
+            self.assertIn(tok, wp, f"WifiPollAdapt.h missing adaptive poll invariant: {tok}")
+        self.assertIn('gOidPollAdapt.oid_name = "sm8750_wifi_poll_adapt";', wc)
+        self.assertTrue(wt, "Patch missing poll_adapt_host.cpp ASan/UBSan host unit test")
+        for tok in ("#include <arm_neon.h>", "erhaiIspShadePixelCcmFull", "ARM NEON 13-tap 5x5 diamond"):
+            self.assertIn(tok, isp, f"ErhaiCameraIsp.h missing NEON/highlight-recovery invariant: {tok}")
+        for forbidden_1v8 in ("SIGNAL_VOLTAGE_180", "UHS_SDR104", "kHostCtrl2_1v8"):
+            self.assertNotIn(forbidden_1v8, sdhc, f"EldenSdhc.h must not switch TB322FC SDCC2 to 1.8V ({forbidden_1v8})")
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

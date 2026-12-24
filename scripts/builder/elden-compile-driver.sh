@@ -59,13 +59,22 @@ driver = os.environ["DRIVER_NAME"]
 cpps = [Path("/project") / p for p in os.environ["CPP_LIST"].split() if p.strip()]
 desc = Path("/project") / os.environ["DESC_REL"]
 
-d["compile_driver"](
-    driver,
-    cpps,
-    [inc],
-    ["U:TARGET_OS_OSX", "TARGET_OS_OSX=1"],
-    descriptor=desc,
-)
+if driver == "Sm8750Wifi":
+    wifi_work = Path("/build/wifi")
+    board_hdr = wifi_work / "ErhaiWifiBoard.h"
+    if not board_hdr.is_file():
+        raise SystemExit(f"ERROR: {board_hdr} missing; generate via wifi-kexts.py first")
+    wifi_root = Path("/project/drivers/soc/wifi")
+    includes = [wifi_work, wifi_root / "Sm8750Wifi", wifi_root / "include", d["INCLUDE"]]
+    d["compile_driver"](driver, cpps, includes, descriptor=desc)
+else:
+    d["compile_driver"](
+        driver,
+        cpps,
+        [inc],
+        ["U:TARGET_OS_OSX", "TARGET_OS_OSX=1"],
+        descriptor=desc,
+    )
 print(f"Compiled {driver}: {[p.name for p in cpps]}")
 PY
 

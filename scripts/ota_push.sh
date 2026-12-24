@@ -5,7 +5,7 @@
 # and invokes `sudo /usr/local/bin/elden-ota apply ...` (leased macos_esp RW -> atomic rename -> fsck_msdos -> RO).
 #
 # Usage:
-#   ELDEN_WORKDIR=/path/to/work ./scripts/ota_push.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip [--host <user@host>] [--reboot]
+#   ELDEN_WORKDIR=/path/to/work ./scripts/ota_push.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip [--host <user@host>] [--dbg3] [--reboot]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +16,8 @@ PROFILE="gpu_touch_wifi_usb_s4b6b_dpuflip"
 HOST="${ELDEN_OTA_HOST:-erhai@Lenovo-Legion-Y700-Gen-4.local}"
 BOOT_BIN=""
 REBOOT_FLAG=""
+USE_DBG3=0
+DBG3_DEV="${ELDEN_DBG3_DEV:-/dev/cu.usbmodemERHAIDBG3}"
 
 need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
 
@@ -25,6 +27,8 @@ while [[ $# -gt 0 ]]; do
     --workdir) need_arg "$@"; WORKDIR="$2"; shift 2 ;;
     --boot-bin) need_arg "$@"; BOOT_BIN="$2"; shift 2 ;;
     --host) need_arg "$@"; HOST="$2"; shift 2 ;;
+    --dbg3) USE_DBG3=1; shift ;;
+    --dbg3-dev) need_arg "$@"; USE_DBG3=1; DBG3_DEV="$2"; shift 2 ;;
     --reboot) REBOOT_FLAG="--reboot"; shift ;;
     -h|--help)
       sed -n '3,8p' "$0"
@@ -44,5 +48,20 @@ SHA256="$(shasum -a 256 "$BOOT_BIN" | awk '{print $1}')"
 echo "[2/3] Streaming verified BOOT.BIN (${SHA256:0:12}...) to $HOST:/tmp/elden_ota_BOOT.BIN..."
 scp -q "$BOOT_BIN" "$HOST:/tmp/elden_ota_BOOT.BIN"
 
-echo "[3/3] Applying via on-device elden-ota (atomic rename + BOOT.PREV.BIN rollback + F_FULLFSYNC/F_NOCACHE + fsck_msdos -n)..."
-ssh -t "$HOST" "sudo /usr/local/bin/elden-ota apply /tmp/elden_ota_BOOT.BIN --expected-sha256 $SHA256 $REBOOT_FLAG; rc=\$?; rm -f /tmp/elden_ota_BOOT.BIN; exit \$rc"
+if [[ "$USE_DBG3" -eq 1 ]]; then
+  echo "[3/3] Applying non-interactively via USB DBG3 ($DBG3_DEV) root shell..."
+  python3 - "$SCRIPT_DIR/tablet_selfcheck.py" "$DBG3_DEV" "$SHA256" "$REBOOT_FLAG" <<'PY'
+import importlib.util, sys
+sc_path, dev, sha, rflag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+spec = importlib.util.spec_from_file_location("sc", sc_path)
+sc = importlib.util.module_from_spec(spec); spec.loader.exec_module(sc)
+cmd = f"/usr/local/bin/elden-ota apply /tmp/elden_ota_BOOT.BIN --expected-sha256 {sha} {rflag}".strip()
+assert len(cmd) < 200, f"DBG3 OTA command too long ({len(cmd)} chars)"
+print(sc.usb_shell_exec(dev, cmd, timeout=45.0))
+if not rflag:
+    sc.usb_shell_exec(dev, "rm -f /tmp/elden_ota_BOOT.BIN", timeout=5.0)
+PY
+else
+  echo "[3/3] Applying via on-device elden-ota (atomic rename + BOOT.PREV.BIN rollback + F_FULLFSYNC/F_NOCACHE + fsck_msdos -n)..."
+  ssh -t "$HOST" "sudo /usr/local/bin/elden-ota apply /tmp/elden_ota_BOOT.BIN --expected-sha256 $SHA256 $REBOOT_FLAG; rc=\$?; rm -f /tmp/elden_ota_BOOT.BIN; exit \$rc"
+fi

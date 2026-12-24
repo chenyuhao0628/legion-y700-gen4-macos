@@ -301,6 +301,47 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                 except ValueError:
                     errors.append(f"Unparseable sm8750-sleep-wake={wake_toks[0]}")
 
+        # Hard invariant (Perf P2/P3 / Pitfall #43): sm8750-gpu-llcc=1 (SCID 9/11) must keep
+        # sm8750-llcc-island-live=1 (SCID 12 s2idle protection, P-NEG-1), sm8750-gpu-cohtest=1
+        # (proves SMMU IO coherence for GPU-writable shared buffers), and sm8750-power-delay>=20
+        # when sm8750-power is active (ordering fence so GPU programs LLCC before ADSP auth).
+        llcc_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-gpu-llcc=")]
+        if llcc_toks:
+            try:
+                llcc_val = int(llcc_toks[0], 0)
+            except ValueError:
+                llcc_val = 0
+                errors.append(f"Unparseable sm8750-gpu-llcc={llcc_toks[0]}")
+            if llcc_val != 0:
+                if "sm8750-llcc-island-live=1" not in tokens:
+                    errors.append(
+                        "FORBIDDEN: sm8750-gpu-llcc=1 requires sm8750-llcc-island-live=1 "
+                        "(protects LLCC ISLAND1 SCID 12 across s2idle state=3, P-NEG-1)"
+                    )
+                if "sm8750-gpu-cohtest=1" not in tokens:
+                    errors.append(
+                        "FORBIDDEN: sm8750-gpu-llcc=1 requires sm8750-gpu-cohtest=1 "
+                        "(must prove SMMU IO coherence for GPU-writable shared buffers)"
+                    )
+                pwr_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-power=")]
+                pwr_on = any(v != "0" for v in pwr_toks)
+                if pwr_on:
+                    pdelay_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-power-delay=")]
+                    if not pdelay_toks:
+                        errors.append(
+                            "FORBIDDEN: sm8750-gpu-llcc=1 with sm8750-power active requires "
+                            "sm8750-power-delay>=20 (LLCC-before-ADSP ordering fence)"
+                        )
+                    else:
+                        try:
+                            if int(pdelay_toks[0], 0) < 20:
+                                errors.append(
+                                    f"FORBIDDEN: sm8750-power-delay={pdelay_toks[0]} < 20 with "
+                                    f"sm8750-gpu-llcc=1 (risks ADSP auth racing GPU LLCC setup)"
+                                )
+                        except ValueError:
+                            errors.append(f"Unparseable sm8750-power-delay={pdelay_toks[0]}")
+
     # 5. Firmware digest checks
     fw = cfg["firmware"]
     if prof.get("require_lenovo_zap", False):

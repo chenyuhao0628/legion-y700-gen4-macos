@@ -523,8 +523,44 @@ id = 42
 workspace_ids = [44]
 severity = "P1"
 subsystem = "lockscreen_display_sync"
-summary = "WindowServer persists user resolution/scale/rotation changes into DisplayAnyUserSets but leaves global DisplaySets and root ByHost DisplaySets stale (e.g. legacy 120 Hz or 1x 1904x3040), causing loginwindow validation failure, 1x tiny lockscreen fallback (Mode 7), and full Mode 2<->7 reconfig churn across FUS unlock (risking WindowServer compositor wedge after s2idle); elden-refreshd must dynamically mirror DisplayAnyUserSets via CFPreferences XPC using live IOMFBUUID with zero hardcoded resolution/rotation values."
+summary = "WindowServer persists user resolution/scale/rotation changes into DisplayAnyUserSets but leaves global DisplaySets and root ByHost DisplaySets stale (e.g. legacy 120 Hz or 1x 1904x3040), causing loginwindow validation failure, 1x tiny lockscreen fallback (Mode 7), and full Mode 2<->7 reconfig churn across FUS unlock (risking WindowServer compositor wedge after s2idle); elden-refreshd must dynamically mirror DisplayAnyUserSets via CFPreferences XPC using live IOMFBUUID with periodic cfprefsd convergence checks and zero hardcoded resolution/rotation values."
 enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_refreshd_dynamic_lockscreen_display_config_sync_invariants",
+  "tablet_selfcheck.py::chunk:REFRESHD",
+]
+
+[[pitfalls]]
+id = 43
+workspace_ids = [45]
+severity = "P0"
+subsystem = "gpu_llcc_ordering"
+summary = "Enabling 6 MiB Adreno 830 GPU LLCC (sm8750-gpu-llcc=1, SCID 9/11) must preserve sm8750-llcc-island-live=1 (SCID 12 s2idle protection, P-NEG-1), sm8750-gpu-cohtest=1 (proves SMMU IO coherence), and sm8750-power-delay>=20 when sm8750-power is active so GPU LLCC setup completes before ADSP auth_and_reset."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_blocks_gpu_llcc_without_island_cohtest_or_power_delay",
+  "tablet_selfcheck.py::chunk:GPU_PERF",
+]
+
+[[pitfalls]]
+id = 44
+workspace_ids = [46]
+severity = "P1"
+subsystem = "touch_geni_se4_spi"
+summary = "SM8750 QUPv3_1 SE4 (0x00a90000) has TZ-enforced GENI_IF_DISABLE_RO=1 (ifdis=1), causing CPU FIFO SPI commands to time out at 25 ms each (4.7 s touch hang); Nt36536.cpp::geniInit() must 0 ms fast-skip on (ifDis & kFifoIfDisable), and FastSpiOps MMIO-overlapped bit-bang pacing must preserve dsb nshst and badChecksums == 0 automatic fallback."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_touch_geni_se4_ifdis_fastskip_and_fast_spi_fallback_invariants",
+]
+
+[[pitfalls]]
+id = 45
+workspace_ids = [47]
+severity = "P1"
+subsystem = "perf_wifi_isp_sdhc"
+summary = "Sm8750Wifi adaptive WBM/RX polling (WifiPollAdapt.h) must retain 250..6000 us bounds and runtime machdep.sm8750_wifi_poll_adapt toggle; ErhaiCameraIsp.h ARM NEON SIMD must retain erhaiIspShadePixelCcmFull highlight-clip recovery (P-NEG-6); EldenSdhc must remain 3.3V-only without 1.8V UHS-I switching (no-1-8-v TB322FC write-corruption hardware constraint)."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_perf_wifi_adapt_isp_neon_and_sdhc_no_1v8_invariants",
 ]

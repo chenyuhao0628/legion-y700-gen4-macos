@@ -291,6 +291,8 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("PEN", "ioreg -rc ErhaiTouch -d 1 | grep -E 'EldenPenEnabled|EldenPenRangeDrops' | head -n 4"),
         ("CHG_CTRL", "ioreg -rc ErhaiPower -d 1 | grep -E 'EldenChargeCtrlEnabled|EldenChargeWritesFailed' | head -n 4"),
         ("OTA_GUARD", "ls /Library/LaunchAgents/org.*.boot-healthy.plist 2>/dev/null | head -n 2; ioreg -rc ErhaiBootMailbox -d 1 | grep -c ErhaiBootMailbox"),
+        ("GPU_PERF", "sysctl -n machdep.sm8750_gpu_recovery 2>/dev/null; ioreg -rc Sm8750Gpu -d 1 | grep -E 'llcc-island|gpu-suspend' | head -n 4"),
+        ("REFRESHD", "pgrep -x elden-refreshd >/dev/null && echo REFRESHD_UP || echo REFRESHD_DOWN; plutil -p /Library/Preferences/com.apple.windowserver.displays.plist | grep -E '\"Hz\" =>' | head -n 4"),
         ("EN0", "ifconfig en0 2>&1 | grep -E 'inet |status:'"),
         ("EN1", "ifconfig en1 2>&1 | grep -E 'status:|ether '"),
         ("PING", f"ping -c 2 -W 2000 {ping_target} 2>&1 | tail -n 2"),
@@ -460,6 +462,29 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
             rep.ok("OTA UEFI Auto-Rollback Guard", "ErhaiBootMailbox UP + boot-healthy.plist installed")
         elif mb_cnt and mb_cnt[-1] >= 1:
             rep.warn("OTA UEFI Auto-Rollback Guard", "ErhaiBootMailbox UP but boot-healthy.plist missing (install org.elden.boot-healthy.plist)")
+
+    gpu_p = section("GPU_PERF")
+    if gpu_p:
+        m_lost = re.search(r"\blost\s+(\d+)\s+recoveries\s+(\d+).*?\bfailures\s+(\d+)", gpu_p)
+        island_ok = '"sm8750-llcc-island" = "reserved"' in gpu_p
+        if m_lost and int(m_lost.group(1)) == 0 and int(m_lost.group(3)) == 0 and island_ok:
+            rep.ok("GPU LLCC/IFPC health (Sm8750Gpu)", "lost=0, failures=0, llcc-island=reserved")
+        elif m_lost and (int(m_lost.group(1)) > 0 or int(m_lost.group(3)) > 0):
+            rep.fail("GPU LLCC/IFPC health (Sm8750Gpu)", gpu_p.replace("\n", " | ")[:140])
+        else:
+            rep.warn("GPU LLCC/IFPC health (Sm8750Gpu)", gpu_p.replace("\n", " | ")[:140])
+
+    ref_d = section("REFRESHD")
+    if ref_d:
+        hz_vals = re.findall(r'"Hz"\s*=>\s*(\d+)', ref_d)
+        stale_hz = [h for h in hz_vals if h != "165"]
+        if "REFRESHD_UP" in ref_d and not stale_hz:
+            hz_str = f"DisplaySets Hz={','.join(sorted(set(hz_vals)))}" if hz_vals else "DisplaySets ok"
+            rep.ok("Refresh daemon & lockscreen sync", f"elden-refreshd UP, {hz_str}")
+        elif stale_hz:
+            rep.fail("Refresh daemon & lockscreen sync", f"stale DisplaySets Hz={stale_hz} (expected 165; check elden-refreshd!)")
+        else:
+            rep.warn("Refresh daemon & lockscreen sync", ref_d.replace("\n", " | ")[:120])
 
     en0 = section("EN0")
     m_ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", en0)
