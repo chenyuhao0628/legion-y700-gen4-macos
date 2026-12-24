@@ -683,8 +683,10 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_readme_reflects_current_profile_and_has_no_stale_counts(self) -> None:
         """Catch: Keep README reproduction commands and counts aligned with the latest KNOWN_GOOD."""
+        reg = tomllib.loads((REPO_ROOT / "config/pitfall_registry.toml").read_text())
+        active_profile = reg["meta"]["active_profile"]
         readme = (REPO_ROOT / "README.md").read_text()
-        self.assertIn("gpu_touch_wifi_usb_s4b6b_audio", readme)
+        self.assertIn(f"--profile {active_profile}", readme)
         for stale in ("18 轮试验台账", "12 个真机踩坑复盘", "21 项门禁"):
             self.assertNotIn(stale, readme, f"README.md still contains stale count marker: {stale}")
 
@@ -1352,6 +1354,161 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertNotIn(0x01, allowed_wregs)       # C-NEG-8: OCP/discharge reg forbidden
         self.assertNotIn(0x02, allowed_wregs)       # C-NEG-8: Discharge reg forbidden
         self.assertIn(0x0E, allowed_wregs)
+
+    def test_dpu_portrait_hidpi_pack_and_axes_redline(self) -> None:
+        """Pitfall #34 guard: builder pack script must derive ELDEN_HIDPI_PORTRAIT and verify_release must block rotate=0 + a+x-y-z."""
+        pack_sh = (REPO_ROOT / "scripts/builder/elden-pack-boot.sh").read_text()
+        self.assertIn("ELDEN_HIDPI_PORTRAIT", pack_sh)
+        self.assertIn("native-gop-display-rotate=90", pack_sh)
+        self.assertIn('ELDEN_HIDPI_PORTRAIT="$ELDEN_HIDPI_PORTRAIT"', pack_sh)
+
+        base_args = (
+            ["-v"]
+            + list(self.cfg["modules"]["required_boot_args"])
+            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_dpuflip"]["extra_boot_args"])
+            + ["erhai-boot-guard=300"]
+        )
+        inverted_args = [
+            "sm8750-sensors-axes=a+x-y-z" if a.startswith("sm8750-sensors-axes=") else a
+            for a in base_args
+        ]
+        bad_blob = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_s4b6b_dpuflip",
+            boot_args_override=" ".join(inverted_args),
+            extra_blobs=[b"EldenCameraGC08A8: front\x00"],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(bad_blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_dpuflip")
+            self.assertTrue(any("sm8750-sensors-axes=a+x-y-z" in e for e in errs), f"Inverted a+x-y-z not blocked: {errs}")
+
+    def test_charge_limit_comment_only_boot_arg_is_blocked(self) -> None:
+        """Pitfall #36 guard: comment-only elden-charge-ctrl mention or missing 45C thermal hold must fail check_elden_charge_limit_patch."""
+        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        self.assertEqual(vr.check_elden_charge_limit_patch(patch_text), [])
+
+        # Counterexample 1: comment mentions elden-charge-ctrl, but active PE_parse_boot_argn call is stripped
+        broken_parse = patch_text.replace(
+            'PE_parse_boot_argn("elden-charge-ctrl"',
+            '// removed parse for elden-charge-ctrl',
+        )
+        errs1 = vr.check_elden_charge_limit_patch(broken_parse)
+        self.assertTrue(
+            any('PE_parse_boot_argn("elden-charge-ctrl"' in e for e in errs1),
+            f"Comment-only elden-charge-ctrl must be rejected: {errs1}",
+        )
+
+        # Counterexample 2: thermal hold hysteresis removed from EldenChargeLimit.h
+        broken_therm = patch_text.replace("evaluateThermalHold(", "disabledThermalHold(")
+        errs2 = vr.check_elden_charge_limit_patch(broken_therm)
+        self.assertTrue(
+            any("evaluateThermalHold(" in e for e in errs2),
+            f"Missing evaluateThermalHold must be rejected: {errs2}",
+        )
+
+    def test_elden_wcd9395_mic_binary_gate_and_patch_invariants(self) -> None:
+        """Pitfall #37 guard: elden-audio-mic binary gate + GPIO-101 reset retry + raw PCM peak telemetry."""
+        base_args = (
+            ["-v"]
+            + list(self.cfg["modules"]["required_boot_args"])
+            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]["extra_boot_args"])
+            + ["erhai-boot-guard=300"]
+        )
+        bad_mode_args = [
+            "elden-audio-mic=2" if a.startswith("elden-audio-mic=") else a
+            for a in base_args
+        ]
+        if "elden-audio-mic=2" not in bad_mode_args:
+            bad_mode_args.append("elden-audio-mic=2")
+        bad_mode_blob = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_s4b6b_audio",
+            boot_args_override=" ".join(bad_mode_args),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(bad_mode_blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("unsupported elden-audio-mic=2" in e for e in errs), f"elden-audio-mic=2 not blocked: {errs}")
+
+        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        ch_sec = vr._extract_patch_section(patch_text, "drivers/soc/audio-input/CaptureHardware.cpp")
+        self.assertIsNotNone(ch_sec, "Patch missing CaptureHardware.cpp")
+        self.assertIn("pulseReset", ch_sec or "")
+        self.assertGreaterEqual((ch_sec or "").count("pulseReset();"), 2, "CaptureHardware.cpp must retry GPIO-101 reset on latch")
+
+        cp_sec = vr._extract_patch_section(patch_text, "drivers/soc/audio/CapturePipeline.cpp")
+        self.assertIsNotNone(cp_sec, "Patch missing CapturePipeline.cpp")
+        for tok in ("CaptureRawPeakCh0", "CaptureRawPeakCh1", "CaptureRawNonZeroFrames"):
+            self.assertIn(tok, cp_sec or "", f"CapturePipeline.cpp missing TCC-independent raw PCM telemetry {tok}")
+
+    def test_elden_camera_c1_mclk4_and_egpio_invariants(self) -> None:
+        """Pitfall #38 guard: lock SM8750 GC08A8 C1 EGPIO_ENABLE, MXC/MMCX votes, HW_CLK_CTRL bit 20 clear, and SLEEP_CLK."""
+        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        ec_sec = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamera.cpp")
+        self.assertIsNotNone(ec_sec, "Patch missing drivers/soc/camera/EldenCamera.cpp")
+        for tok in (
+            "sm8750_mm_votes_update",
+            "SM8750_MM_MXC",
+            "SM8750_MM_MMCX",
+            "if (origCfg & (1u << 11)) c |= (1u << 12);",
+            "(1u << 20)",
+            "kMclkSleep = 0x40f8u",
+        ):
+            self.assertIn(tok, ec_sec or "", f"EldenCamera.cpp missing Camera C1 hardware contract: {tok}")
+
+    def test_v0141_opd2415_variant_removed_and_profile_module_closure(self) -> None:
+        """Pitfall #39 guard: keep opd2415 bdwlan.elf removed in v0.14.1 patch and enforce profile dependency closure."""
+        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        erhai_bt = vr._extract_patch_section(patch_text, "boards/erhai/board.toml")
+        self.assertIsNotNone(erhai_bt, "Patch must isolate conflicting opd2415 variant in boards/erhai/board.toml")
+        self.assertIn('-path = "opd2415/bdwlan.elf"', erhai_bt or "")
+
+        for pname, prof in self.cfg["profiles"].items():
+            mods = set(prof.get("modules", []))
+            extra = set(prof.get("extra_boot_args", []))
+            if "Sm8750Wifi" in mods:
+                self.assertIn("Sm8750WifiEthernet", mods, f"Profile '{pname}' has Sm8750Wifi without Sm8750WifiEthernet")
+                self.assertIn("SoftwareAES", mods, f"Profile '{pname}' has Sm8750Wifi without SoftwareAES")
+            if "native-gop-display-flip=1" in extra:
+                self.assertNotIn("native-gop-display-rotate=90", extra, f"Profile '{pname}' mixes flip=1 with rotate=90")
+                self.assertNotIn("sm8750-sensors-axes=a+x-y-z", extra, f"Profile '{pname}' uses inverted portrait axes a+x-y-z")
+
+    def test_touch_fasttx_crc_fallback_and_pen_haptics_invariants(self) -> None:
+        """Pitfall #40 guard: ErhaiTouch BulkTxSpiOps CRC-32 fallback, EldenPen range/no-0x7f, and AW86937 7.0V/gain caps."""
+        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        nt_sec = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp") or ""
+        for tok in (
+            "struct BulkTxSpiOps",
+            "pollTrimReady(",
+            "uploadAndVerifyCrc(true,",
+            "uploadAndVerifyCrc(false,",
+            "TouchLastReloadFastTx",
+        ):
+            self.assertIn(tok, nt_sec, f"Nt36536.cpp missing fast-TX CRC fallback invariant: {tok}")
+
+        pen_sec = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/EldenPen.h") or ""
+        for tok in (
+            "kSensorW = 19040",
+            "kSensorH = 30400",
+            "kPressureMax = 4095",
+            "kTiltMax = 60",
+            "kFrameReadBytes = 80",
+        ):
+            self.assertIn(tok, pen_sec, f"EldenPen.h missing AP501U invariant: {tok}")
+
+        hap_sec = vr._extract_patch_section(patch_text, "drivers/board/erhai/input/ErhaiButtons/EldenHaptics.h") or ""
+        for tok in (
+            "kAddrLeft = 0x5au",
+            "kAddrRight = 0x5bu",
+            "kExpectedChipId = 0x9370u",
+            "kBoost7000mV = 0x09u",
+            "kMaxGain = 0x60u",
+            "bool standby(uint8_t addr)",
+        ):
+            self.assertIn(tok, hap_sec, f"EldenHaptics.h missing dual AW86937 safety invariant: {tok}")
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

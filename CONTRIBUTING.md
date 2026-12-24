@@ -4,11 +4,14 @@ Thank you for helping bring up native macOS 27.3 on the Lenovo Legion Y700 Gen 4
 
 ## Chartered Development Tracks
 
-All active and planned tracks—with reference sources, safety gates, and hardware acceptance criteria—live in the machine-readable spec [`config/roadmap.toml`](config/roadmap.toml):
+All completed and open tracks—with reference sources, safety gates, and hardware acceptance criteria—live in the machine-readable spec [`config/roadmap.toml`](config/roadmap.toml):
 
-- **Near-term (`T1_near`)**: USB-C PD/PPS fast-charge survey & 80% charge limit / bypass power (`BATTMGR 0x31 prop=10`), 8.8-inch direct-touch ↔ virtual trackpad switch, Apple ID / iCloud / AirDrop verification, Liquid Glass touch lockscreen, Low Power Mode throttling, and upstream `v0.14.1+` baseline alignment.
-- **Mid-term (`T2_mid`)**: Built-in `WCD939x`/VA-macro dual-mic capture (dual `AW88461` stereo speakers already landed in `da5a478b`), Lenovo active stylus (`AP501U`), and clean-room USB-C DisplayPort Alt-Mode (`QMP DP PHY` + `FSA4480`).
-- **Long-term (`T3_long`)**: DPU zero-copy flip, GPU shader cache / `NativeMetal` tracking, front `GC08A8` / rear `S5KJNS` cameras, dual `AW86937` haptics, microSD/TF reader (read-only first), and seamless multi-boot / dual-slot `Boot Guard` / on-device OTA.
+- **Completed baseline (`ee5d8b62`, `v0.14.1`)**: 60–165 Hz full-screen DPU zero-copy flip + 2-LM `singlePair` HW cursor, dual `AW88461` speakers + `WCD9395` dual analog mics, `80%`/`40–60%`/bypass + 45 °C charge protection, `EldenUnlock` PIN lockscreen, Low Power Mode sync, 6× faster touch cold wake, `AP501U` active stylus SPI HID, dual `AW86937` haptics, Adreno 830 Metal tuning, atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback, and front `GC08A8` Camera Phase C0/C1.
+- **Open for contribution (`in_progress` / `planned`)**:
+  - **USB-C DisplayPort Alt-Mode (`DP-1..DP-4`)**: external monitor HPD, AUX/EDID, QMP DP PHY link training, and MDSS DP0 scanout (clean-room `DP-0` FSA4480 `@0x43/@0x42` read-only probe is already landed).
+  - **Front `GC08A8` Camera (`Phase C2–C3`) & Rear `S5KJNS`**: `csiphy4` 4-lane 336 MHz + `CSID`/`TFE0` RAW10 30 fps DMA and `CMIOExtension` (`docs/CAMERA_GC08A8_SPEC.md`).
+  - **Built-in microSD / TF reader (`sdhci-msm`)**: strictly read-only bring-up first until write stability is proven.
+  - **Optional Apple ID / App Store sign-in & multi-boot OS switcher** (`IDENTITY.BIN` persistence and native `awdl0` AirDrop are already verified).
 
 ## Hard Rules for Every PR
 

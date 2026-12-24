@@ -18,7 +18,7 @@ DESC_REL="$3"
 shift 3
 EXTRA_CPPS=("$@")
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.14.0}"
+REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.14.1}"
 OUT="${ELDEN_OUT:-/data/elden-macos/out-desktop}"
 INP="${ELDEN_INP:-/data/elden-macos/inputs}"
 DOCKER_IMG="${ELDEN_DOCKER_IMG:-gunyahvm-macos-kit-build:1a685a24600754c0}"

@@ -76,12 +76,12 @@ See [docs/DEVELOPERS.md](docs/DEVELOPERS.md) for the complete technical layout a
    git checkout f28ed30
    git apply <this-repo>/patches/onepluspad-2pro-macos-v0.14.1-elden.patch
    cp -r <this-repo>/boards/elden boards/
-   <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio --rebuild-project
+   <this-repo>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project
    ```
-3. **Run the mandatory pre-flash gate & flash ESP (~6 s)**:
+3. **Run the mandatory pre-flash gate & flash ESP (~6 s; subsequent updates can use `scripts/ota_push.sh` without 9008)**:
    ```bash
-   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
-   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
+   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
+   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
    ```
    > Entering EDL 9008 on `TB322FC`: power off completely, then **hold ONLY Vol+** while plugging the long-edge USB-C cable for 3–5 s.
 4. **Lossless restore back to stock Android anytime**:

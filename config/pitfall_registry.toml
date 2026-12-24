@@ -419,8 +419,88 @@ id = 34
 workspace_ids = [36]
 severity = "P0"
 subsystem = "dpu_2lm_cursor_and_portrait_axes"
-summary = "TB322FC 2-LM display (LM0 + LM1 with LM1.OP_MODE bit 31 = 0x80000000) is a SINGLE hardware source-split pair; DpuCursor must detect singlePair=true and stage single DMA4 on BOTH LM0 and LM1 with pair-global outX in [0,1904) (never DMA5 with LM1-local x-952, which causes massive sm8750-dpu-underruns & post-rotation flicker when cursor enters right half dst_x>=952). Portrait rotate=0 profile must use right-handed sm8750-sensors-axes=a-x+y-z (never a+x-y-z which inverts 180 deg)"
+summary = "TB322FC 2-LM display (LM0 + LM1 with LM1.OP_MODE bit 31 = 0x80000000) is a SINGLE hardware source-split pair; DpuCursor must detect singlePair=true and stage single DMA4 on BOTH LM0 and LM1 with pair-global outX in [0,1904) (never DMA5 with LM1-local x-952, which causes massive sm8750-dpu-underruns & post-rotation flicker when cursor enters right half dst_x>=952). Portrait rotate=0 profile must pass ELDEN_HIDPI_PORTRAIT=1 when rebuilding project.img and use right-handed sm8750-sensors-axes=a-x+y-z (never a+x-y-z which inverts 180 deg)"
 enforcement = "automated_guard"
 guards = [
+  "verify_release.py::check_boot_bin",
   "test_elden_ota.py::test_dpu_2lm_singlepair_cursor_and_portrait_axes_invariants",
+  "test_verify_release.py::test_dpu_portrait_hidpi_pack_and_axes_redline",
+  "tablet_selfcheck.py::chunk:DPU_FLIP",
+]
+
+[[pitfalls]]
+id = 35
+workspace_ids = [37]
+severity = "P0"
+subsystem = "ota_atomic_uefi_rollback"
+summary = "On-device elden-ota must use atomic POSIX rename(2) (never removeItem+moveItem), O_RDWR F_FULLFSYNC + F_NOCACHE readback verification, UEFI DarwinLoader-native backup name EFI/DARWIN/BOOT.PREV.BIN paired with org.elden.boot-healthy.plist (clears ErhaiBootMailbox attempts so 2 normal boots never auto-rollback), and MH_FILESET kernelcollection slicing (ignoring appended project.img NOTICE.md prose during SmartSens marker scans)"
+enforcement = "automated_guard"
+guards = [
+  "test_elden_ota.py::test_atomic_rename_and_zero_delete_before_move",
+  "test_elden_ota.py::test_full_fsync_and_nocache_readback_invariants",
+  "test_elden_ota.py::test_mh_fileset_slicing_ignores_project_img_notice_and_blocks_kc_smartsens",
+  "tablet_selfcheck.py::chunk:OTA_GUARD",
+]
+
+[[pitfalls]]
+id = 36
+workspace_ids = [38]
+severity = "P0"
+subsystem = "charge_limit_parse_and_thermal"
+summary = "EldenChargeLimit must restrict writes to standard BATTMGR 0x31 prop=10 ({0, 13000000} uA), enforce 45C/42C host thermal hold hysteresis and 13 A forced restore on stop/poweroff/restart/GLINK reset, and verify an active PE_parse_boot_argn(\"elden-charge-ctrl\", ...) call with C/C++ comments stripped (preventing comment-only mentions from silently skipping boot-arg parsing)"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_elden_charge_limit_patch",
+  "test_verify_release.py::test_elden_charge_limit_gate",
+  "test_verify_release.py::test_charge_limit_comment_only_boot_arg_is_blocked",
+  "tablet_selfcheck.py::chunk:CHG_CTRL",
+]
+
+[[pitfalls]]
+id = 37
+workspace_ids = [39]
+severity = "P0"
+subsystem = "wcd9395_mic_and_tcc"
+summary = "TB322FC has no VA-DMIC; built-in dual mics use WCD9395 AMIC1+AMIC4 over SoundWire swr2/swr1 (BOB1+L15B only, never OnePlus ldoi2) with GPIO-101 reset retry on enumeration latch and elden-audio-mic=1 gate; unentitled macOS SSH CLI probes receive TCC-zeroed buffers, so verify real PCM via kernel CaptureRawPeakCh0/Ch1 telemetry"
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_elden_wcd939x_mic_board_contract",
+  "test_verify_release.py::test_elden_wcd9395_mic_binary_gate_and_patch_invariants",
+]
+
+[[pitfalls]]
+id = 38
+workspace_ids = [40]
+severity = "P1"
+subsystem = "camera_c1_mclk4_and_egpio"
+summary = "SM8750 front GC08A8 C1 bring-up requires four hardware contracts in EldenCamera.cpp: assert EGPIO_ENABLE (bit 12) when EGPIO_PRESENT (bit 11) is set on camera GPIOs and restore on release, vote MXC+MMCX via sm8750_mm_votes_update() before touching cambistmclkcc@1760000, clear CFG_HW_CLK_CTRL_MASK (bit 20) in MCLK4 CFG_RCGR with hid=1, and enable CAM_BIST_MCLK_CC_SLEEP_CLK (0x40f8)"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_elden_camera_c1_mclk4_and_egpio_invariants",
+  "tablet_selfcheck.py::chunk:CAM_C1",
+]
+
+[[pitfalls]]
+id = 39
+workspace_ids = [41]
+severity = "P1"
+subsystem = "v0141_opd2415_and_profile_closure"
+summary = "Upstream v0.14.1 boards/erhai/board.toml adds OnePlus Pad 3 (opd2415) bdwlan.elf (125,264 B) which conflicts with Lenovo TB322FC bdwlan.elf (125,420 B) and must stay removed in the elden patch; every Wi-Fi profile in elden_config.toml must retain Sm8750WifiEthernet + SoftwareAES dependency closure"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_v0141_opd2415_variant_removed_and_profile_module_closure",
+]
+
+[[pitfalls]]
+id = 40
+workspace_ids = [42]
+severity = "P1"
+subsystem = "touch_fasttx_pen_and_haptics"
+summary = "ErhaiTouch 6x cold-wake BulkTxSpiOps fast TX must auto-fallback to safe TX if NT36536 dual-partition hardware CRC-32 fails; EldenPen.h (AP501U 80B SPI HID) must use range validation without ColorOS 0x7f writes; EldenHaptics.h (dual AW86937 @0x5A/@0x5B, ID 0x9370) must hard-cap boost at 7.0V (0x09) and gain at 0x60 with single-shot SRAM standby"
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_touch_fasttx_crc_fallback_and_pen_haptics_invariants",
+  "tablet_selfcheck.py::chunk:HAPTICS",
+  "tablet_selfcheck.py::chunk:PEN",
 ]

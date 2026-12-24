@@ -5,13 +5,13 @@
 # NEVER silently falls back to full erhai modules and NEVER modifies disk.img.
 #
 # Usage:
-#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio [--rebuild-project] [--verbose]
+#   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip [--rebuild-project] [--verbose]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-PROFILE="gpu_touch_wifi_usb_s4b6b_audio"
+PROFILE="gpu_touch_wifi_usb_s4b6b_dpuflip"
 REBUILD_PROJECT=0
 VERBOSE_BOOT=0
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
@@ -35,7 +35,7 @@ done
 
 [[ -f "$CONFIG" ]] || { echo "ERROR: config not found: $CONFIG" >&2; exit 1; }
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.14.0}"
+REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.14.1}"
 OUT="${ELDEN_OUT:-/data/elden-macos/out-desktop}"
 INP="${ELDEN_INP:-/data/elden-macos/inputs}"
 REL="${ELDEN_REL:-/data/elden-macos/release}"
@@ -47,8 +47,9 @@ if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
 fi
 cd "$REPO"
 
+# Prebuilt XNU 27.3 kernel.macho & UEFI FD remain pinned to the shared v0.14.0 archive layout.
 if [[ ! -f "$OUT/builder/out/k27/kernel.macho" ]]; then
-  echo "[1/5] Restoring v0.14.0 kernel.macho from prebuilt archive..."
+  echo "[1/5] Restoring prebuilt kernel.macho from erhai-prebuilt-kernel.tar.zst..."
   tar --zstd -xf "$INP/prebuilt/v0.14.0/erhai-prebuilt-kernel.tar.zst" -C "$OUT" builder/out/k27/kernel.macho
 fi
 
@@ -92,6 +93,7 @@ if not allow_aw88461:
     banned_bundles.extend(cfg["modules"].get("audio_opt_in_bundle_ids", ["org.erhai.driver.ErhaiAudio", "org.erhai.driver.ErhaiAudioOutput"]))
 print(f"BANNED_BUNDLES_CSV={shlex.quote(','.join(banned_bundles))}")
 print(f"ELDEN_AUDIO_AW88461={'1' if allow_aw88461 else '0'}")
+print(f"ELDEN_HIDPI_PORTRAIT={'0' if 'native-gop-display-rotate=90' in extra else '1'}")
 PY
 )"
 
@@ -110,7 +112,7 @@ if [[ "$REBUILD_PROJECT" -eq 1 ]]; then
   echo "[3/5] Rebuilding ONLY project.img + scratch-project.img + graphics.trustcache (disk.img locked)..."
   sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
   trap 'sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 >/dev/null 2>&1 || true' EXIT
-  ERHAI_BOARD=elden APFS_PREBUILT_DIR="$OUT/prebuilt-host-tools" PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT" "$INP" <<'PY'
+  ERHAI_BOARD=elden ELDEN_HIDPI_PORTRAIT="$ELDEN_HIDPI_PORTRAIT" APFS_PREBUILT_DIR="$OUT/prebuilt-host-tools" PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT" "$INP" <<'PY'
 import json, runpy, sys
 from pathlib import Path
 

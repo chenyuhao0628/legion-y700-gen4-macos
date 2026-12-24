@@ -15,7 +15,7 @@ display_stride = 7616
 [hosts]
 # Override via environment variables (ELDEN_BUILD_HOST, ELDEN_REPO, ELDEN_OUT, etc.)
 build_ssh = "builder"
-repo_dir = "/data/elden-macos/onepluspad-2pro-macos-v0.14.0"
+repo_dir = "/data/elden-macos/onepluspad-2pro-macos-v0.14.1"
 out_dir = "/data/elden-macos/out-desktop"
 release_dir = "/data/elden-macos/release"
 inputs_dir = "/data/elden-macos/inputs"

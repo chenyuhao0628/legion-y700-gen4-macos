@@ -146,6 +146,11 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
             rep.fail("Dual AW88461 audio & MI2S SD1 guards", "; ".join(aw_errs))
         else:
             rep.ok("Dual AW88461 audio & MI2S SD1 guards", "Aw88461.o only + SE9 GPIO 4/5 + MI2S SD1 + atten>=107 present")
+        chg_errs = _vr.check_elden_charge_limit_patch(ptxt)
+        if chg_errs:
+            rep.fail("EldenChargeLimit 0x31 prop=10 & thermal guards", "; ".join(chg_errs))
+        else:
+            rep.ok("EldenChargeLimit 0x31 prop=10 & thermal guards", "PE_parse_boot_argn + 13A restore + 45C/42C thermal hold present")
     else:
         rep.fail("source patch snapshot", f"missing or empty: {PATCH_PATH}")
 
@@ -183,7 +188,7 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
             rel_name = kg.resolve().parent.name
             kg_prof = next(
                 (p for p in sorted(cfg.get("profiles", {}).keys(), key=len, reverse=True) if p in rel_name),
-                "gpu_touch_wifi_usb_s4b6b_audio",
+                "gpu_touch_wifi_usb_s4b6b_dpuflip",
             )
             proc = subprocess.run(
                 [sys.executable, str(VERIFY_SCRIPT), "--config", str(cfg_path),
@@ -279,6 +284,12 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("BT", "ioreg -rc Sm8750Bluetooth -d 1 | grep -E 'bt-state|ibs|resyncs' | head -n 6"),
         ("BL", "ioreg -rc ErhaiBacklight -d 1 | grep -E 'backlight-chip|aw99706-code|aw99706-error' | head -n 6"),
         ("AUDIO", "ioreg -rc ErhaiAudio -d 1 | grep -E 'EldenAudio|PlaybackAmplifiers|PlaybackLastDroppedFrames' | head -n 6"),
+        ("DPU_FLIP", "ioreg -rc Sm8750Dpu -d 1 | grep -E 'dpu-underruns|cursor-ready|frames-flipped' | head -n 6"),
+        ("CAM_C1", "ioreg -rc Sm8750Camera -d 1 | grep -E 'EldenCamC1|ZeroLeak|EndEnable' | head -n 6"),
+        ("HAPTICS", "ioreg -rc ErhaiButtons -d 1 | grep -E 'EldenHapticsReadyMask|EldenHapticsErrors' | head -n 4"),
+        ("PEN", "ioreg -rc ErhaiTouch -d 1 | grep -E 'EldenPenEnabled|EldenPenRangeDrops' | head -n 4"),
+        ("CHG_CTRL", "ioreg -rc ErhaiPower -d 1 | grep -E 'EldenChargeCtrlEnabled|EldenChargeWritesFailed' | head -n 4"),
+        ("OTA_GUARD", "ls /Library/LaunchAgents/org.*.boot-healthy.plist 2>/dev/null | head -n 2; ioreg -rc ErhaiBootMailbox -d 1 | grep -c ErhaiBootMailbox"),
         ("EN0", "ifconfig en0 2>&1 | grep -E 'inet |status:'"),
         ("EN1", "ifconfig en1 2>&1 | grep -E 'status:|ether '"),
         ("PING", f"ping -c 2 -W 2000 {ping_target} 2>&1 | tail -n 2"),
@@ -403,6 +414,51 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
             rep.ok("Built-in Audio (AW88461)", f"AW88461 ready, atten={att_val} (>=107)")
         else:
             rep.fail("Built-in Audio (AW88461)", aud.replace("\n", " | ")[:140])
+
+    dpu = section("DPU_FLIP")
+    if dpu:
+        m_ur = re.search(r'"sm8750-dpu-underruns"\s*=\s*(\d+)', dpu)
+        m_cr = re.search(r'"sm8750-dpu-cursor-ready"\s*=\s*(Yes|No)', dpu)
+        if m_ur and int(m_ur.group(1)) > 0:
+            rep.fail("DPU Zero-Copy Flip & 2-LM Cursor", f"sm8750-dpu-underruns={m_ur.group(1)} (>0! check singlePair cursor)")
+        elif m_ur:
+            cr_str = f", cursor-ready={m_cr.group(1)}" if m_cr else ""
+            rep.ok("DPU Zero-Copy Flip & 2-LM Cursor", f"underruns=0{cr_str}")
+
+    cam = section("CAM_C1")
+    if cam:
+        if '"EldenCamWl2868cZeroLeak" = Yes' in cam and ('"EldenCamC1Error" = "none"' in cam or "EldenCamC1Error" not in cam):
+            rep.ok("Front Camera GC08A8 C1 (WL2868C)", "ZeroLeak=Yes, EldenCamC1Error=none")
+        else:
+            rep.fail("Front Camera GC08A8 C1 (WL2868C)", cam.replace("\n", " | ")[:140])
+
+    hap = section("HAPTICS")
+    if hap:
+        if '"EldenHapticsReadyMask" = 3' in hap and '"EldenHapticsErrors" = 0' in hap:
+            rep.ok("Dual Linear Haptics (AW86937)", "ReadyMask=3, Errors=0")
+        else:
+            rep.warn("Dual Linear Haptics (AW86937)", hap.replace("\n", " | ")[:120])
+
+    pen = section("PEN")
+    if '"EldenPenEnabled" = Yes' in pen:
+        m_dr = re.search(r'"EldenPenRangeDrops"\s*=\s*(\d+)', pen)
+        rep.ok("Active Stylus (AP501U SPI HID)", f"enabled, RangeDrops={m_dr.group(1) if m_dr else '0'}")
+
+    chg = section("CHG_CTRL")
+    if '"EldenChargeCtrlEnabled" = Yes' in chg:
+        if '"EldenChargeWritesFailed" = 0' in chg:
+            rep.ok("Charge Limit Control (0x31 prop=10)", "enabled, WritesFailed=0")
+        else:
+            rep.warn("Charge Limit Control (0x31 prop=10)", chg.replace("\n", " | ")[:120])
+
+    ota_g = section("OTA_GUARD")
+    if ota_g:
+        has_plist = "boot-healthy.plist" in ota_g
+        mb_cnt = [int(l.strip()) for l in ota_g.splitlines() if l.strip().isdigit()]
+        if has_plist and mb_cnt and mb_cnt[-1] >= 1:
+            rep.ok("OTA UEFI Auto-Rollback Guard", "ErhaiBootMailbox UP + boot-healthy.plist installed")
+        elif mb_cnt and mb_cnt[-1] >= 1:
+            rep.warn("OTA UEFI Auto-Rollback Guard", "ErhaiBootMailbox UP but boot-healthy.plist missing (install org.elden.boot-healthy.plist)")
 
     en0 = section("EN0")
     m_ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", en0)

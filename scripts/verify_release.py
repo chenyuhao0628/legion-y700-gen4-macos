@@ -185,6 +185,14 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                 except ValueError:
                     errors.append(f"Unparseable sm8750-usb-cold-steps={step_toks[0]}")
 
+        # Hard invariant (Stage 4 Batch 9A / Pitfall #34): portrait rotate=0 profile must use
+        # right-handed sm8750-sensors-axes=a-x+y-z (a+x-y-z inverts auto-rotation by 180 deg).
+        if disp_rot == "0" and "sm8750-sensors-axes=a+x-y-z" in tokens:
+            errors.append(
+                "FORBIDDEN: sm8750-sensors-axes=a+x-y-z inverts portrait (rotate=0) auto-rotation by 180 deg; "
+                "use right-handed sm8750-sensors-axes=a-x+y-z"
+            )
+
         # Hard invariant (Stage 4 N3): never mix native-gop-display-flip=1 (DPU zero-copy) with
         # native-gop-display-rotate=90 unless hardware inline DPU rotation is verified.
         if "native-gop-display-flip=1" in tokens and "native-gop-display-rotate=90" in tokens:
@@ -383,6 +391,22 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                         )
                 except ValueError:
                     errors.append(f"Unparseable elden-audio-atten={atten_vals[0]}")
+
+    # Track aw88461_speakers_dmic capture gate: elden-audio-mic=1 enables WCD9395 AMIC1+AMIC4
+    # (BOB1+L15B, GPIO 101 reset retry; no VA-DMIC, no OnePlus ldoi2) and requires EldenAw88461.
+    if info["boot_args"]:
+        mic_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-audio-mic=")]
+        if mic_vals:
+            if mic_vals[0] not in ("0", "1"):
+                errors.append(f"AUDIO MIC REDLINE: unsupported elden-audio-mic={mic_vals[0]} (must be 0 or 1)")
+            elif mic_vals[0] == "1":
+                if "org.erhai.driver.ErhaiAudio" not in drivers_set:
+                    errors.append(f"AUDIO MIC REDLINE: elden-audio-mic=1 requires org.erhai.driver.ErhaiAudio in {path.name}")
+                if b"EldenAw88461:" not in data:
+                    errors.append(
+                        f"AUDIO MIC REDLINE: elden-audio-mic=1 requires 'EldenAw88461:' marker in {path.name} "
+                        f"(rebuild ErhaiAudio with ERHAI_BOARD=elden)"
+                    )
 
     # Track pd_pps_battery_limit binary safety gate: elden-charge-ctrl=1 requires clean-room
     # EldenChargeLimit marker (0x31 prop=10 only, 13000000 uA restore, zero ErhaiPump).
@@ -1000,7 +1024,8 @@ def check_aw88461_audio_patch(patch_text: str) -> list[str]:
 
 def check_elden_charge_limit_patch(patch_text: str) -> list[str]:
     """Verify Lenovo TB322FC BATTMGR charge-limit & bypass patch enforces 0x31 prop=10 only,
-    13000000 uA forced restore on stop/poweroff/restart/transport-reset, and keeps ELDEN_POWER_READONLY."""
+    13000000 uA forced restore on stop/poweroff/restart/transport-reset, 45C/42C thermal hold,
+    real PE_parse_boot_argn('elden-charge-ctrl') parsing (not comments), and keeps ELDEN_POWER_READONLY."""
     errors: list[str] = []
     hdr = _extract_patch_section(patch_text, "drivers/soc/power/EldenChargeLimit.h")
     if not hdr:
@@ -1013,6 +1038,9 @@ def check_elden_charge_limit_patch(patch_text: str) -> list[str]:
             "PbmPropChargeControlLimit",
             "onTransportReset(",
             "kEldenEmergencySocCenti = 1000u",
+            "kEldenOverTempHoldCentiC",
+            "kEldenOverTempResumeCentiC",
+            "evaluateThermalHold(",
         ):
             if tok not in hdr:
                 errors.append(f"CHARGE LIMIT PATCH REDLINE: EldenChargeLimit.h missing {tok}")
@@ -1020,15 +1048,28 @@ def check_elden_charge_limit_patch(patch_text: str) -> list[str]:
     if not ep:
         errors.append("CHARGE LIMIT PATCH REDLINE: missing drivers/soc/power/ErhaiPower.cpp in source patch")
     else:
+        # Strip diff deletions and C/C++ comments so a comment mentioning 'elden-charge-ctrl'
+        # can never satisfy the boot-arg parsing check (Pitfall from #60 c117949d).
+        ep_active = "\n".join(
+            l[1:] if l.startswith("+") and not l.startswith("+++") else l
+            for l in ep.splitlines()
+            if not (l.startswith("-") and not l.startswith("---"))
+        )
+        ep_code = re.sub(r"/\*[\s\S]*?\*/", "", ep_active)
+        ep_code = re.sub(r"//[^\n]*", "", ep_code)
         for tok in (
             "ELDEN_POWER_READONLY",
             "eldenForceRestoreSync(",
             "kIOMessageSystemWillPowerOff",
             "kIOMessageSystemWillRestart",
-            "elden-charge-ctrl",
         ):
-            if tok not in ep:
+            if tok not in ep_code:
                 errors.append(f"CHARGE LIMIT PATCH REDLINE: ErhaiPower.cpp missing {tok}")
+        if not re.search(r'PE_parse_boot_argn\s*\(\s*"elden-charge-ctrl"', ep_code):
+            errors.append(
+                'CHARGE LIMIT PATCH REDLINE: ErhaiPower.cpp missing active PE_parse_boot_argn("elden-charge-ctrl", ...) '
+                '(comment-only mention does not enable charge control!)'
+            )
     return errors
 
 
@@ -1036,7 +1077,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Hard pre-flash safety gate for Lenovo Legion Y700 Gen 4 (elden) macOS 27.3")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
     ap.add_argument("--boot-bin", type=Path, help="Path to BOOT.BIN (or kernelcollection) to verify")
-    ap.add_argument("--profile", default="gpu_touch_wifi_usb_s4b6b_audio", help="Profile name in elden_config.toml")
+    ap.add_argument("--profile", default="gpu_touch_wifi_usb_s4b6b_dpuflip", help="Profile name in elden_config.toml")
     ap.add_argument("--diff-against", type=Path, help="Optional baseline BOOT.BIN for module/boot-arg diff")
     ap.add_argument("--boot-a", type=Path, help="Optional boot_a image to verify AVB Green Lock invariants")
     ap.add_argument("--esp-fat", type=Path, help="Optional esp.fat image to verify ::/EFI/DARWIN/BOOT.BIN matches --boot-bin byte-for-byte")

@@ -6,9 +6,9 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 
 | File | Purpose |
 | --- | --- |
-| [`boards/elden/board.toml`](../boards/elden/board.toml) | Verified TB322FC hardware spec: panel (`CSOT PP8807HB1-1` `1904×3040` / 16:10 HiDPI `3040×1904`), dual USB-C thermistors (`0x747` gen4, `0x147` gen3), sensors (`CB3`, landscape `mount_matrix`), RTC (`0xb0`), SIP (`0x6f`), power/ADSP/video pins |
+| [`boards/elden/board.toml`](../boards/elden/board.toml) | Verified TB322FC hardware spec: panel (`CSOT PP8807HB1-1` `1904×3040` / 16:10 HiDPI), dual USB-C thermistors (`0x747`/`0x147`), sensors (`CB3`, landscape `mount_matrix` / portrait `a-x+y-z`), RTC (`0xb0`), SIP (`0x6f`), WCD9395 capture, camera `WL2868C`/`GC08A8` |
 | [`config/elden_config.toml`](../config/elden_config.toml) | Partition LBAs (`sda1..sda15` redlines, `sda17..sda19` macOS layout), AVB green-lock rules, Lenovo firmware SHA-256 pins, banned module list, and build profiles |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 31 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, and `tests/test_verify_release.py` |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 40 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, `tests/test_verify_release.py`, and `tests/test_elden_ota.py` |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
 | [`patches/onepluspad-2pro-macos-v0.14.1-elden.patch`](../patches/onepluspad-2pro-macos-v0.14.1-elden.patch) | Pure-text delta (zero binary placeholders) on top of upstream `v0.14.1` (`f28ed30`; legacy `v0.14.0` patch archived in git history) |
@@ -21,19 +21,20 @@ This repository enforces hardware invariants via **executable configs, pre-flash
    scripts/builder/elden-compile-driver.sh <Driver> <RelativeCpp> <DescriptorJson>
    ```
    Check `tools/build-support/drivers.py` and `drivers/soc/power/compile.py` for driver-specific flags (`ERHAI_BOARD=elden`, `ELDEN_POWER_READONLY=1`, `ELDEN_BT_WCN7861=1`, `NATIVE_GOP_IOMFB_ABI=2`).
-2. **Relink kernel & pack `BOOT.BIN`** (pass `--rebuild-project` only when `project.img` payload changes; `disk.img` inode/mtime is hard-locked):
+2. **Relink kernel & pack `BOOT.BIN`** (pass `--rebuild-project` when `project.img` payload or `ELDEN_HIDPI_PORTRAIT` orientation changes; `disk.img` inode/mtime is hard-locked):
    ```bash
-   scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio [--rebuild-project]
+   scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip [--rebuild-project]
    ```
 3. **Pull, gate-check & stage `esp.fat` (host)**:
    ```bash
-   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
+   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
    ```
-4. **Pre-flash gate, `qdl -n` dry-run & 6-second ESP flash**:
+4. **Update ESP — on-device OTA (recommended) or 6-second 9008 flash**:
    ```bash
-   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
+   scripts/ota_push.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --reboot
+   # Or initial/recovery EDL 9008 flash (power off -> hold ONLY Vol+ while plugging long-edge USB-C):
+   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
    ```
-   (On `TB322FC`, enter EDL 9008 by powering off completely, then holding **ONLY Vol+** while plugging the long-edge USB-C cable.)
 5. **Build macOS companion utilities** (on macOS):
    ```bash
    bash tools/EldenOta/build_elden_ota.sh && bash tools/EldenHaptics/build_elden_haptic.sh

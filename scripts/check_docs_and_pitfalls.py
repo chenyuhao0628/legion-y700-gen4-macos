@@ -372,6 +372,8 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
         txt = (repo_root / label).read_text(errors="replace")
         if active_prof not in txt:
             errors.append(f"{label}: missing active profile '{active_prof}'")
+        if f"--profile {active_prof}" not in txt:
+            errors.append(f"{label}: Quick Start CLI commands must reference active profile '--profile {active_prof}'")
         if latest_kg and latest_kg not in txt:
             errors.append(f"{label}: missing latest KNOWN_GOOD '{latest_kg}'")
         if f"v{kb_ver}" not in txt:
@@ -379,6 +381,20 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
         for old_v in ("v3.1", "v3.2"):
             if old_v in txt:
                 errors.append(f"{label}: stale EldenKeyboard version '{old_v}' (expected v{kb_ver})")
+
+    # 4b. Verify DEVELOPERS.md pitfall count parity and builder script ELDEN_HIDPI_PORTRAIT invariant
+    dev_md = (repo_root / "docs/DEVELOPERS.md").read_text(errors="replace")
+    m_pcount = re.search(r"\ball\s+(\d+)\s+real-hardware pitfalls\b", dev_md)
+    if m_pcount and int(m_pcount.group(1)) != len(pitfalls):
+        errors.append(
+            f"docs/DEVELOPERS.md claims 'all {m_pcount.group(1)} real-hardware pitfalls', "
+            f"but pitfall_registry.toml has {len(pitfalls)}"
+        )
+    pack_sh = repo_root / "scripts/builder/elden-pack-boot.sh"
+    if pack_sh.is_file():
+        ptxt = pack_sh.read_text(errors="replace")
+        if "ELDEN_HIDPI_PORTRAIT" not in ptxt:
+            errors.append("scripts/builder/elden-pack-boot.sh missing ELDEN_HIDPI_PORTRAIT derivation/forwarding")
 
     # 5. Public repo privacy scan (includes this script itself; zero personal paths/serials/SSIDs/IPs/MACs)
     tok_re = re.compile(r"[A-Za-z0-9._/-]{4,}")
@@ -452,6 +468,9 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                 errors.append("DRIFT: elden-9008/patches/z2_elden_v0.14.1.patch != public patches/onepluspad-2pro-macos-v0.14.1-elden.patch")
 
         for rel_ws, rel_pub in (
+            ("elden-9008/scripts/verify_release.py", "scripts/verify_release.py"),
+            ("elden-9008/scripts/elden_identity.py", "scripts/elden_identity.py"),
+            ("elden-9008/watch_qdl.py", "scripts/watch_qdl.py"),
             ("elden-9008/tools/EldenKeyboard/EldenFullKeyboard.swift", "tools/EldenKeyboard/EldenFullKeyboard.swift"),
             ("elden-9008/tools/EldenKeyboard/build_elden_keyboard.sh", "tools/EldenKeyboard/build_elden_keyboard.sh"),
             ("elden-9008/tools/EldenStatus/EldenStatus.swift", "tools/EldenStatus/EldenStatus.swift"),

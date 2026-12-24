@@ -76,12 +76,12 @@
    git checkout f28ed30
    git apply <本仓库>/patches/onepluspad-2pro-macos-v0.14.1-elden.patch
    cp -r <本仓库>/boards/elden boards/
-   <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_audio --rebuild-project
+   <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project
    ```
-3. **刷前自动体检并写入启动分区（约 6 秒）**：
+3. **刷前自动体检并写入启动分区（约 6 秒；日常迭代可直接用 `scripts/ota_push.sh` 免 9008 更新）**：
    ```bash
-   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
-   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_audio
+   scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
+   scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
    ```
    > 进入 9008 手法：彻底关机黑屏后，**仅按住音量+键**插入长边 USB-C 线 3～5 秒。
 4. **随时一键无损还原原厂安卓**：
