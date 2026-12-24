@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "062b5775"
+baseline_sha8 = "923cbc89"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -529,4 +529,216 @@ safety_gates = [
 ]
 acceptance = [
   "One-tap OS switch from macOS back to stock Android and safe ESP upgrade without data loss",
+]
+
+# ============================================================================
+# Performance & Power Efficiency Optimization Tracks (P1..P9)
+# Detailed baseline measurements, per-step plans, and negative counterexamples
+# live in docs/PERFORMANCE_OPTIMIZATION_SPEC.md.
+# ============================================================================
+
+[[tracks]]
+id = "perf_refreshd_wakeups"
+tier = "T1_near"
+priority = "P1"
+status = "done"
+risk = "low"
+scope = ["userspace"]
+title = "P1: elden-refreshd Wakeup & APFS Write-Amplification Elimination"
+summary = "Eliminate 10 Hz uncached IOKit service lookups and 1.5 s unconditional atomic APFS state rewrites (~2,400 writes/hr) in elden-refreshd.swift via cached io_service_t handles, event-gated RefreshStateKey writes, and display/idle-adaptive poll intervals while keeping <=100 ms touch ramp-up."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P1)",
+  "repo:tools/EldenStatus/elden-refreshd.swift",
+  "repo:tools/EldenStatus/EldenStatus.swift",
+]
+safety_gates = [
+  "Preserve /Users/Shared/elden-refresh.json 0666 non-root writability (Pitfall #29) and EldenStatus.swift JSON contract",
+  "Keep 60/90/120/144/165 Hz switching, Low Power Mode 60 Hz lock, and <=100 ms 60->120 Hz touch ramp-up intact",
+]
+acceptance = [
+  "Steady-state writes to /Users/Shared/elden-refresh-state.json drop from ~40/min to 0/min when refresh state is unchanged",
+  "Measurable drop in elden-refreshd wakeups and CPU time across idle and screen-off states",
+]
+
+[[tracks]]
+id = "perf_gpu_llcc_ifpc"
+tier = "T1_near"
+priority = "P1"
+status = "done"
+risk = "medium"
+scope = ["kernel"]
+title = "P2: Adreno 830 6 MiB LLCC (SCID 9/11), IFPC & Boot Self-Test A/B"
+summary = "Single-variable A/B activation of Adreno 830 6 MiB system cache (sm8750-gpu-llcc=1: SCID 9 LLCC_GPU 5632 KiB + SCID 11 LLCC_GPUHTW 512 KiB, currently off by default), GPU IFPC (sm8750-gpu-ifpc=1), and production removal of boot-time sm8750-gpu-cohtest=1."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P2)",
+  "upstream:drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Board.h",
+  "upstream:drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp",
+  "upstream:drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Llcc.h",
+]
+safety_gates = [
+  "Strict single-variable A/B per knob (never batch llcc + ifpc + cohtest in one blind flash)",
+  "Verify s2idle state=3 CXSD/DDR collapse >= 90% with clean DPU C-PHY wake and zero LLCC ISLAND1 (SCID 12) conflict",
+  "Zero GPU hangs, recoveries, or SMMU faults under Metal workload",
+]
+acceptance = [
+  "Confirmed llcc_scid=9 active with A/B Metal FP32/Triad bandwidth and idle SystemLoad (W) logged in experiments.jsonl",
+  "Full s2idle state=3 deep-sleep/wake regression PASS",
+]
+
+[[tracks]]
+id = "perf_boot_readiness"
+tier = "T1_near"
+priority = "P2"
+status = "done"
+risk = "low"
+scope = ["kernel"]
+title = "P3: Cold-Boot & Post-Desktop Readiness Delay Reduction"
+summary = "Profile boot-to-ready timeline and replace or tighten fixed sm8750-dpu-delay=10 and sm8750-power-delay=20 blind waits toward faster event-gated DPU zero-copy/VRR and ADSP/battery readiness."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P3)",
+  "upstream:drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp",
+  "upstream:drivers/soc/power/Sm8750Power/Sm8750Adsp.cpp",
+]
+safety_gates = [
+  "Zero erhai-boot-guard trips and zero ADSP/GLINK/DPU bring-up race failures across 3 consecutive cold boots",
+  "Preserve automatic BOOT.PREV.BIN UEFI rollback via elden-ota during validation",
+]
+acceptance = [
+  "Post-desktop DPU flip and ADSP/battery telemetry ready time reduced significantly with 27+/27+ live selfcheck PASS across 3 cold boots",
+]
+
+[[tracks]]
+id = "perf_ufs_sdhc_storage"
+tier = "T2_mid"
+priority = "P1"
+status = "in_progress"
+risk = "medium"
+scope = ["kernel"]
+title = "P4: UFS 4.1 (Link Gear / UTRIACR / WriteBooster / MCQ) & SDCC2 ADMA2/UHS-I"
+summary = "Baseline UFS 4.1 UniPro link gear/lanes (native-ufs-perf=1) and sequential/4K random throughput; evaluate UTRIACR interrupt aggregation, WriteBooster, and MCQ backend on NativeUfs, plus ADMA2 + UHS-I SDR104 upgrade for EldenSdhc after physical TF card validation."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P4)",
+  "upstream:drivers/soc/ufs/NativeUfs.cpp",
+  "upstream:drivers/soc/ufs/UfsAsyncQueue.h",
+  "upstream:drivers/soc/ufs/RootQueue.h",
+]
+safety_gates = [
+  "Zero UFS fatal/recovery errors and zero APFS corruption across stress and native-ufs-suspend=1 Hibern8 sleep/wake",
+  "Absolute compliance with LUN0 protected partitions sda1..sda15 redline",
+  "Gate EldenSdhc ADMA2/SDR104 behind completed physical TF card RO/RW reliability sign-off",
+]
+acceptance = [
+  "UFS 4.1 UniPro link gear/lanes and before/after sequential & 4K random Q1/Q32 benchmarks logged in experiments.jsonl",
+  "Zero regression in s2idle state=3 UFS Hibern8 suspend/resume",
+]
+
+[[tracks]]
+id = "perf_wifi_msi_eht"
+tier = "T2_mid"
+priority = "P1"
+status = "in_progress"
+risk = "medium"
+scope = ["kernel"]
+title = "P5: WCN7851 Wi-Fi Data Path GIC MSI Interrupts, TSO & 802.11be (EHT)"
+summary = "Migrate Sm8750Wifi WBM/RX/TX data path from fixed 2 ms single-thread polling to true GIC PCIe0 MSI interrupt-driven wakeup with bounded NAPI-style batching; evaluate TSO/LRO offload and 802.11be (EHT / Wi-Fi 7) support."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P5)",
+  "upstream:drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp",
+  "upstream:drivers/soc/wifi/Sm8750Wifi/WifiDp.h",
+  "upstream:drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h",
+]
+safety_gates = [
+  "Zero Q6-SFR firmware crashes and zero SMMU bank 81 faults under sustained throughput and AWDL load",
+  "Preserve 5 GHz WPA3 roaming, native AirDrop (awdl0), and sm8750-wifi-sleepoff=2 sleep/wake",
+]
+acceptance = [
+  "Measurable drop in idle Wi-Fi wakeups/power and ICMP latency jitter, plus higher sustained iperf3/SMB throughput",
+]
+
+[[tracks]]
+id = "perf_touch_geni_spi"
+tier = "T2_mid"
+priority = "P2"
+status = "in_progress"
+risk = "medium"
+scope = ["kernel"]
+title = "P6: NT36536 / AP501U Hardware QUPv3 GENI SE4 SPI Migration"
+summary = "Migrate NT36536 touch and AP501U stylus SPI4 (GPIO 48..51) from CPU GPIO bit-bang (~1008 us/80B read, 357-451 ms cold-wake FW reload) to SM8750 hardware QUPv3 GENI SE4 SPI (FIFO/DMA) with automatic GPIO bit-bang fallback."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P6)",
+  "repo:patches/v0.14.1-elden/03-touch-pen-vkbd.patch",
+  "upstream:drivers/board/erhai/touch/Nt36536.cpp",
+]
+safety_gates = [
+  "Retain automatic GPIO bit-bang fallback and 100% NT36536 dual-partition hardware CRC-32 check (Pitfall #27)",
+  "Zero finger touch or AP501U stylus range drops across 10 consecutive s2idle state=3 cold wakes",
+]
+acceptance = [
+  "TouchSpiReadMeanUs cut from ~1008 us to < 150 us with lower touch-thread CPU usage and faster cold-wake FW reload",
+]
+
+[[tracks]]
+id = "perf_camera_isp_simd"
+tier = "T2_mid"
+priority = "P2"
+status = "done"
+risk = "low"
+scope = ["userspace"]
+title = "P7: Dual-Camera ISP Acceleration (ARM NEON SIMD / Metal Compute)"
+summary = "Accelerate ErhaiCameraIsp.h scalar RAW10 unpack, bilinear demosaic, highlight-clip recovery, CCM/LUT, and BT.709 RGB->NV12 loops via ARM NEON SIMD and/or Adreno 830 Metal Compute for low-heat 30 fps front 8 MP / rear 12.5 MP video streaming."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P7)",
+  "upstream:drivers/soc/camera/ErhaiCameraIsp.h",
+  "repo:docs/CAMERA_GC08A8_SPEC.md",
+]
+safety_gates = [
+  "Preserve ISP_HOST_ASAN_PASS bit/tolerance parity and per-channel highlight-clip recovery (<= 0.02% pink highlight pixels)",
+  "Zero CMIOExtension memory leaks and intact Front/Rear back-to-back switching",
+]
+acceptance = [
+  "Per-frame ISP CPU time and sustained 30 fps video-call CPU% / die temperature cut significantly on both Front GC08A8 and Rear S5KJNS",
+]
+
+[[tracks]]
+id = "perf_thermal_sustained"
+tier = "T3_long"
+priority = "P2"
+status = "in_progress"
+risk = "medium"
+scope = ["kernel", "userspace"]
+title = "P8: Dual-Stage Thermal Curve, Sustained GPU/CPU Profiling & Turnip/HWSCHED"
+summary = "Profile synchronized GPU MHz, CPU MHz, TSENS0/1/2, and XO NTC traces to separate thermal throttling from Turnip ir3 limits behind 1,757 GFLOPS; refine 85C step-wise passive ceiling into dual-stage die-transient + XO skin-temp control while tracking Turnip ir3 and GMU hwsched."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P8)",
+  "repo:patches/v0.14.1-elden/05-power-charge-thermal.patch",
+  "upstream:drivers/soc/thermal/ThermalEnvelope.h",
+]
+safety_gates = [
+  "Strictly enforce die < 95C hardware-reset redline and Pitfall #13 thermal guard compliance (never restore OnePlus 118C)",
+  "Pass 10-minute sustained multi-core + GPU thermal soak with zero hard resets",
+]
+acceptance = [
+  "Higher burst & sustained Metal/CPU benchmark scores documented A/B with stable safe thermals and zero resets",
+]
+
+[[tracks]]
+id = "perf_dpu_ubwc_overlay"
+tier = "T3_long"
+priority = "P3"
+status = "planned"
+risk = "high"
+scope = ["kernel"]
+title = "P9: DPU UBWC 5.0 Compressed Zero-Copy Scanout & Multi-Plane YUV Overlay"
+summary = "Prototype DPU SSPP UBWC 5.0 compressed framebuffer scanout (cutting ~3.8 GB/s 165 Hz linear DDR scanout bandwidth) and multi-plane VIG YUV NV12 hardware video overlay for low-power 4K VideoToolbox playback."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P9)",
+  "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.h",
+  "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.cpp",
+]
+safety_gates = [
+  "Zero DPU underruns, zero LM0/LM1 seam artifacts, and intact 2-LM singlePair HW cursor",
+  "Preserve instant machdep.native_gop_flip_lossless and copy=2 fallback",
+]
+acceptance = [
+  "Verified UBWC compressed flip or hardware YUV overlay with lower measured 120/165 Hz display/video SystemLoad (W)",
 ]

@@ -517,3 +517,14 @@ guards = [
   "test_verify_release.py::test_board_asmb_sip_parity_with_csrutil_disabled",
   "tablet_selfcheck.py::chunk:SIP",
 ]
+
+[[pitfalls]]
+id = 42
+workspace_ids = [44]
+severity = "P1"
+subsystem = "lockscreen_display_sync"
+summary = "WindowServer persists user resolution/scale/rotation changes into DisplayAnyUserSets but leaves global DisplaySets and root ByHost DisplaySets stale (e.g. legacy 120 Hz or 1x 1904x3040), causing loginwindow validation failure, 1x tiny lockscreen fallback (Mode 7), and full Mode 2<->7 reconfig churn across FUS unlock (risking WindowServer compositor wedge after s2idle); elden-refreshd must dynamically mirror DisplayAnyUserSets via CFPreferences XPC using live IOMFBUUID with zero hardcoded resolution/rotation values."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_refreshd_dynamic_lockscreen_display_config_sync_invariants",
+]

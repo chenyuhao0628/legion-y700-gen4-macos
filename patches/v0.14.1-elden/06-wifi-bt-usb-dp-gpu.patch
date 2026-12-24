@@ -1686,6 +1686,131 @@ index 3d9fdb2..b9d5bed 100644
          "constexpr struct { uint8_t reg, value; } repeater[] = {",
          *rows, "};", "}", "",
      ]))
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
+index df02c1d..e5f2d09 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
+@@ -98,6 +98,7 @@ using sm8750smmu::planSmmuStream;
+ #include "WifiBringup.h"
+ #include "WifiChannels.h"
+ #include "WifiDp.h"
++#include "WifiPollAdapt.h"
+ #include "WifiFirmware.h"
+ #include <IOKit/IOUserClient.h>
+ #include <libkern/c++/OSDictionary.h>
+@@ -150,7 +151,7 @@ struct Args {
+   uint32_t l8, l8status, l8blocks, l8tracems;
+   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
+   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, bgScanS, phy, apple80211;
+-  uint32_t rxba, reoPool, kickoutEnds;
++  uint32_t rxba, reoPool, kickoutEnds, pollAdapt;
+   char country[3];   // sm8750-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
+ };
+ Args gArgs;
+@@ -349,6 +350,7 @@ void readArgs()
+   gArgs.reoPool = bootArg("sm8750-wifi-reopool", 1) ? 1 : 0;
+   // sm8750-wifi-kickout-ends=1 (2026-11-20, WIFI-DEAF-REJOIN.md): the firmware's kickout ends the association, as before
+   gArgs.kickoutEnds = bootArg("sm8750-wifi-kickout-ends", 0) ? 1 : 0;
++  gArgs.pollAdapt = bootArg("sm8750-wifi-poll-adapt", 1) ? 1 : 0;
+   // sm8750-wifi-bgscan=S (review of ee9980a, #3): a background scan every S s while associated, its list published for the
+   // menu's snapshot; by default 120 with the menu binding on (sm8750-wifi-apple80211=1), 0 (only a fast pass's one) without.
+   gArgs.apple80211 = bootArg("sm8750-wifi-apple80211", 0);
+@@ -3634,6 +3636,26 @@ int sysctlNativeBoot(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ }
+ struct sysctl_oid gOidNativeBoot;
+ 
++uint32_t gPollAdaptWanted = 1;
++uint64_t gLastTrafficUs = 0;
++
++int sysctlPollAdapt(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  int value = int(__atomic_load_n(&gPollAdaptWanted, __ATOMIC_ACQUIRE));
++  int err = SYSCTL_OUT(req, &value, sizeof value);
++  if (err || !req->newptr) return err;
++  int incoming = 0;
++  if (req->newlen != sizeof incoming) return EINVAL;
++  err = SYSCTL_IN(req, &incoming, sizeof incoming);
++  if (err) return err;
++  if (incoming != 0 && incoming != 1) return EINVAL;
++  __atomic_store_n(&gPollAdaptWanted, uint32_t(incoming), __ATOMIC_RELEASE);
++  IOLog("Sm8750Wifi: machdep.sm8750_wifi_poll_adapt=%d (%s)\n", incoming,
++        incoming ? "adaptive 250us..6000us" : "legacy fixed 2000us");
++  return 0;
++}
++struct sysctl_oid gOidPollAdapt;
++
+ }  // namespace
+ 
+ // The Apple80211 front end lives in Sm8750WifiEthernet.cpp.  SET 20 is parsed there
+@@ -3795,6 +3817,19 @@ void registerPsSysctl()
+   gOidPs.oid_version = SYSCTL_OID_VERSION;
+   gOidPs.oid_refcnt = 0;
+   sysctl_register_oid(&gOidPs);
++  __atomic_store_n(&gPollAdaptWanted, gArgs.pollAdapt ? 1u : 0u, __ATOMIC_RELEASE);
++  gOidPollAdapt.oid_parent = &sysctl__machdep_children;
++  gOidPollAdapt.oid_number = OID_AUTO;
++  gOidPollAdapt.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gOidPollAdapt.oid_arg1 = nullptr;
++  gOidPollAdapt.oid_arg2 = 0;
++  gOidPollAdapt.oid_name = "sm8750_wifi_poll_adapt";
++  gOidPollAdapt.oid_handler = sysctlPollAdapt;
++  gOidPollAdapt.oid_fmt = "I";
++  gOidPollAdapt.oid_descr = "Sm8750Wifi adaptive WBM/RX poll cadence: 0 fixed 2ms, 1 adaptive 250us..6000us";
++  gOidPollAdapt.oid_version = SYSCTL_OID_VERSION;
++  gOidPollAdapt.oid_refcnt = 0;
++  sysctl_register_oid(&gOidPollAdapt);
+ }
+ 
+ void registerJoinSysctl()
+@@ -6524,13 +6559,19 @@ bool level8Transmit()
+   const bool resume = netQueueResume(gTxQueue);
+   if (resume) ++gTxResumes;
+   IOLockUnlock(gTxLock);
+-  if (staged) dpFlushTx(gDp, gChipIo);
++  if (staged) {
++    gLastTrafficUs = nowUs();
++    dpFlushTx(gDp, gChipIo);
++  }
+   if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
+   return slice == TxSlice::blocked;
+ }
+ 
+ void waitForTx(bool blocked)
+ {
++  const bool pollAdapt = __atomic_load_n(&gPollAdaptWanted, __ATOMIC_ACQUIRE) != 0;
++  const bool awdlFast = pollAdapt ? awdlNeedsFastWake() : false;
++  const uint32_t pollUs = wifiAdaptivePollUs(pollAdapt, nowUs(), gLastTrafficUs, blocked, awdlFast, gL8.live);
+   IOLockLock(gTxLock);
+   if (gAwdlWorkPending) {
+     gAwdlWorkPending = false;
+@@ -6552,8 +6593,8 @@ void waitForTx(bool blocked)
+       return;
+     }
+     uint64_t deadline;
+-    // WBM/RX still use the 2 ms hardware poll from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
+-    clock_interval_to_deadline(2, kMillisecondScale, &deadline);
++    // Traffic-adaptive WBM/RX poll (250us active .. 6000us idle); sm8750-wifi-poll-adapt=0 restores fixed 2 ms.
++    clock_interval_to_deadline(pollUs, kMicrosecondScale, &deadline);
+     gTxWaiting = !blocked;
+     if (!__atomic_load_n(&gSaeAuthPending, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(&gEntPmkPending, __ATOMIC_ACQUIRE))
+@@ -6598,6 +6639,8 @@ bool level8Turn(uint64_t now)
+     level8EarlyInput(batch);
+     // AWDL's receive (the MD/MO selection on or being taken back) puts en0 behind dpAllowEn0Frame; otherwise the station's
+     // data path alone.
++    const uint32_t rxBefore = gDp.st.rxEntries;
++    const uint32_t txCompBefore = gDp.st.txCompletions;
+     const bool awdlRx = gAwdlBridge && gAwdlBridge->rxActive();
+     const bool strictEn0 = awdlRx || (gAwdlBridge && gAwdlBridge->rxFilterDirty());
+     dpAwdlRx(gDp, strictEn0);
+@@ -6616,6 +6659,7 @@ bool level8Turn(uint64_t now)
+         level8Deliver(kind, frame, length, csumValid, now, batch);
+       });
+     }
++    if (gDp.st.rxEntries != rxBefore || gDp.st.txCompletions != txCompBefore) gLastTrafficUs = nowUs();
+   }
+   level8Follow(now);
+   level8Requests(now);
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
 index 444b2cc..17bce4c 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
@@ -1968,6 +2093,45 @@ index 17dd484..8e4575f 100644
  // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
  // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
  // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h b/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h
+new file mode 100644
+index 0000000..2680f2c
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++namespace sm8750wifi {
++
++constexpr uint32_t kWifiPollLegacyUs = 2000;
++constexpr uint32_t kWifiPollBurstUs = 250;
++constexpr uint32_t kWifiPollAwdlUs = 500;
++constexpr uint32_t kWifiPollWarmUs = 1000;
++constexpr uint32_t kWifiPollCoolUs = 2000;
++constexpr uint32_t kWifiPollIdleUs = 6000;
++
++constexpr uint64_t kWifiIdleBurstThresholdUs = 40000;   // 40 ms active request/response or stream
++constexpr uint64_t kWifiIdleWarmThresholdUs = 300000;   // 300 ms warm tail
++constexpr uint64_t kWifiIdleCoolThresholdUs = 2000000;  // 2 s quiet window before deep-idle 6 ms poll
++
++inline uint32_t wifiAdaptivePollUs(bool enabled, uint64_t nowUs, uint64_t lastTrafficUs,
++                                   bool blocked, bool awdlFast, bool live)
++{
++  if (!enabled) return kWifiPollLegacyUs;
++  if (!live) return awdlFast ? kWifiPollAwdlUs : kWifiPollLegacyUs;
++  if (blocked) return kWifiPollBurstUs;
++  if (awdlFast) return kWifiPollAwdlUs;
++  if (!lastTrafficUs || nowUs < lastTrafficUs) return kWifiPollCoolUs;
++  const uint64_t idleUs = nowUs - lastTrafficUs;
++  if (idleUs < kWifiIdleBurstThresholdUs) return kWifiPollBurstUs;
++  if (idleUs < kWifiIdleWarmThresholdUs) return kWifiPollWarmUs;
++  if (idleUs < kWifiIdleCoolThresholdUs) return kWifiPollCoolUs;
++  return kWifiPollIdleUs;
++}
++
++}  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
 index e316a3d..27750c6 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
@@ -1992,3 +2156,53 @@ index e316a3d..27750c6 100644
    return wmiEnd(w);
  }
  
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
+new file mode 100644
+index 0000000..702e9f1
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <assert.h>
++#include <stdio.h>
++#include "../WifiPollAdapt.h"
++
++using namespace sm8750wifi;
++
++int main()
++{
++  // Disabled mode must always return exact legacy 2 ms cadence.
++  assert(wifiAdaptivePollUs(false, 100000, 100000, true, true, true) == kWifiPollLegacyUs);
++  assert(wifiAdaptivePollUs(false, 10000000, 100000, false, false, true) == kWifiPollLegacyUs);
++  assert(wifiAdaptivePollUs(false, 100000, 0, false, false, false) == kWifiPollLegacyUs);
++
++  // Not live: keep legacy 2 ms unless AWDL fast wake is active.
++  assert(wifiAdaptivePollUs(true, 100000, 100000, false, false, false) == kWifiPollLegacyUs);
++  assert(wifiAdaptivePollUs(true, 100000, 100000, true, false, false) == kWifiPollLegacyUs);
++  assert(wifiAdaptivePollUs(true, 100000, 0, false, true, false) == kWifiPollAwdlUs);
++
++  // Blocked TX ring always uses burst cadence (250 us) to reclaim WBM completions quickly.
++  assert(wifiAdaptivePollUs(true, 99999999, 1000, true, false, true) == kWifiPollBurstUs);
++  assert(wifiAdaptivePollUs(true, 99999999, 1000, true, true, true) == kWifiPollBurstUs);
++
++  // AWDL fast wake uses 500 us when not TX-blocked.
++  assert(wifiAdaptivePollUs(true, 99999999, 1000, false, true, true) == kWifiPollAwdlUs);
++
++  // Uninitialized or non-monotonic clock defaults safely to 2 ms cool tier.
++  assert(wifiAdaptivePollUs(true, 100000, 0, false, false, true) == kWifiPollCoolUs);
++  assert(wifiAdaptivePollUs(true, 50000, 100000, false, false, true) == kWifiPollCoolUs);
++
++  // Active traffic tiers & exact boundary transitions.
++  const uint64_t t0 = 1000000;
++  assert(wifiAdaptivePollUs(true, t0, t0, false, false, true) == kWifiPollBurstUs);
++  assert(wifiAdaptivePollUs(true, t0 + 39999, t0, false, false, true) == kWifiPollBurstUs);
++  assert(wifiAdaptivePollUs(true, t0 + 40000, t0, false, false, true) == kWifiPollWarmUs);
++  assert(wifiAdaptivePollUs(true, t0 + 299999, t0, false, false, true) == kWifiPollWarmUs);
++  assert(wifiAdaptivePollUs(true, t0 + 300000, t0, false, false, true) == kWifiPollCoolUs);
++  assert(wifiAdaptivePollUs(true, t0 + 1999999, t0, false, false, true) == kWifiPollCoolUs);
++  assert(wifiAdaptivePollUs(true, t0 + 2000000, t0, false, false, true) == kWifiPollIdleUs);
++  assert(wifiAdaptivePollUs(true, t0 + 60000000, t0, false, false, true) == kWifiPollIdleUs);
++
++  printf("WIFI_POLL_ADAPT_HOST_PASS\n");
++  return 0;
++}

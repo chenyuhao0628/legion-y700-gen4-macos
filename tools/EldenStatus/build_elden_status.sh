@@ -5,11 +5,18 @@
 # Usage:
 #   bash tools/EldenStatus/build_elden_status.sh [--out <dir>]
 #
-# Install on tablet:
-#   sudo cp build/elden-refreshd /usr/local/bin/elden-refreshd
+# First-time install on tablet:
+#   sudo install -m 755 build/elden-refreshd /usr/local/bin/elden-refreshd
 #   sudo cp org.elden.refreshd.plist /Library/LaunchDaemons/org.elden.refreshd.plist
 #   sudo launchctl bootstrap system /Library/LaunchDaemons/org.elden.refreshd.plist
 #   cp -R build/EldenStatus.app /Applications/ && open /Applications/EldenStatus.app
+#
+# In-place update (leave existing LaunchAgent/LaunchDaemon plists untouched and avoid
+# bootout/bootstrap so macOS BTM keeps the same UUID and does not stack duplicate alerts):
+#   sudo install -m 755 build/elden-refreshd /usr/local/bin/elden-refreshd
+#   sudo launchctl kickstart -k system/org.elden.refreshd
+#   rsync -a --delete build/EldenStatus.app/ /Applications/EldenStatus.app/
+#   launchctl kickstart -k gui/$(id -u)/org.elden.EldenStatus
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -19,7 +26,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT_DIR="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,12p' "$0"
+      sed -n '2,19p' "$0"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;

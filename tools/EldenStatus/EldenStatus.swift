@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // EldenStatus.app v3.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
-// - Tactile precision rotary jog-dial for adaptive/fixed display refresh rate (60–165 Hz).
+// - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
 
 import AppKit
@@ -123,7 +123,6 @@ struct EldenSnapshot {
     // Refresh Rate
     var refreshHz: Int = 165
     var refreshReason: String = ""
-    var refreshConfigMode: String = "auto"
 
     var activeDisplayPowerW: Double {
         if isCharging {
@@ -141,48 +140,22 @@ struct EldenSnapshot {
         return min(100, Int(round(Double(fullCapacityMah) * 100.0 / Double(designCapacityMah))))
     }
 
-    var powerHeadline: String {
+    var powerState: String {
         if chargeHeld && externalConnected {
-            if chargeModeCode == 1 {
-                return String(format: "旁路供电 · %.1f W", activeDisplayPowerW)
-            }
-            if chargeLimitPct > 0 {
-                return String(format: "已限充 %d%% · %.1f W", chargeLimitPct, activeDisplayPowerW)
-            }
-            return String(format: "暂缓充电 · %.1f W", activeDisplayPowerW)
-        } else if isCharging {
-            return String(format: "+%.1f W 充电中", activeDisplayPowerW)
-        } else if externalConnected {
-            if percent >= 99 {
-                return String(format: "已充满 · %.1f W", activeDisplayPowerW)
-            }
-            return String(format: "外接供电 · %.1f W", activeDisplayPowerW)
-        } else {
-            return String(format: "%.1f W 使用中", activeDisplayPowerW)
+            if chargeModeCode == 1 { return "旁路供电" }
+            if chargeLimitPct > 0 { return "限充 \(chargeLimitPct)%" }
+            return "暂停充电"
         }
+        if isCharging { return "充电中" }
+        if externalConnected { return percent >= 99 ? "已充满" : "外接供电" }
+        return "电池供电"
     }
 
-    var powerSubtitle: String {
-        var parts: [String] = []
-        if shortOnline {
-            parts.append("短边口供电")
-        } else if usbHostRole == "host" {
-            if let dev = usbDevices.first {
-                let clipped = dev.count > 14 ? String(dev.prefix(13)) + "…" : dev
-                parts.append("外设 · \(clipped)")
-            } else {
-                parts.append("长边口外设")
-            }
-        } else if longOnline {
-            parts.append("长边口供电")
-        }
-        if batteryHealthPct > 0 {
-            parts.append("健康度 \(batteryHealthPct)%")
-        }
-        if batteryTempC > 1.0 {
-            parts.append(String(format: "电池 %.0f°C", batteryTempC))
-        }
-        return parts.isEmpty ? "电池供电" : parts.joined(separator: " · ")
+    var portStatus: String {
+        if shortOnline { return "短边 USB-C" }
+        if usbHostRole == "host" { return usbDevices.first ?? "长边外设" }
+        if longOnline { return "长边 USB-C" }
+        return ""
     }
 
     static func collect() -> EldenSnapshot {
@@ -277,862 +250,414 @@ struct EldenSnapshot {
         if let stData = try? Data(contentsOf: URL(fileURLWithPath: "/Users/Shared/elden-refresh-state.json")),
            let obj = try? JSONSerialization.jsonObject(with: stData) as? [String: Any] {
             if let r = obj["reason"] as? String { s.refreshReason = r }
-            if let cm = obj["config_mode"] as? String { s.refreshConfigMode = cm }
             if let ah = obj["active_hz"] as? Int, ah > 0 { s.refreshHz = ah }
         }
         return s
     }
 }
 
-// MARK: - Design Tokens
+// MARK: - Panel components
 
 @MainActor
 private enum Theme {
     static func isDark(_ view: NSView) -> Bool {
         view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
-    static func cardFill(_ view: NSView) -> NSColor {
-        isDark(view) ? NSColor.white.withAlphaComponent(0.068) : NSColor.black.withAlphaComponent(0.036)
-    }
-    static func cardBorder(_ view: NSView) -> NSColor {
-        isDark(view) ? NSColor.white.withAlphaComponent(0.11) : NSColor.black.withAlphaComponent(0.08)
-    }
-    static func trackColor(_ view: NSView) -> NSColor {
-        isDark(view) ? NSColor.white.withAlphaComponent(0.13) : NSColor.black.withAlphaComponent(0.09)
-    }
-    static func wellFill(_ view: NSView) -> NSColor {
-        isDark(view) ? NSColor.black.withAlphaComponent(0.22) : NSColor.black.withAlphaComponent(0.045)
-    }
+
     static func symbol(_ name: String, size: CGFloat = 12, weight: NSFont.Weight = .medium) -> NSImage? {
         let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
         let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
         img?.isTemplate = true
         return img
     }
+
+    static func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .medium,
+                      color: NSColor = .labelColor) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: size, weight: weight)
+        label.textColor = color
+        label.maximumNumberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        return label
+    }
+
+    static func number(_ size: CGFloat, weight: NSFont.Weight = .semibold) -> NSTextField {
+        let field = label("—")
+        field.font = .monospacedDigitSystemFont(ofSize: size, weight: weight)
+        return field
+    }
+
+    static func icon(_ name: String, size: CGFloat = 13) -> NSImageView {
+        let view = NSImageView()
+        view.image = symbol(name, size: size)
+        view.contentTintColor = .secondaryLabelColor
+        return view
+    }
+
+    static func row(_ items: [NSView], spacing: CGFloat = 6) -> NSStackView {
+        let row = NSStackView(views: items)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = spacing
+        return row
+    }
+
+    static func spacer() -> NSView {
+        let space = NSView()
+        space.setContentHuggingPriority(.init(1), for: .horizontal)
+        return space
+    }
 }
 
 @MainActor
-final class GlassCardView: NSView {
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer?.cornerRadius = 13
-        layer?.cornerCurve = .continuous
-        layer?.borderWidth = 0.75
-        updateColors()
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateColors()
-    }
-
-    private func updateColors() {
-        layer?.backgroundColor = Theme.cardFill(self).cgColor
-        layer?.borderColor = Theme.cardBorder(self).cgColor
-    }
-}
-
-// MARK: - Compact Circular Battery Ring (58x58)
-
-@MainActor
-final class BatteryRingView: NSView {
-    var percent: Int = 0 { didSet { needsDisplay = true } }
-    var isCharging: Bool = false { didSet { needsDisplay = true } }
-
-    override var intrinsicContentSize: NSSize { NSSize(width: 58, height: 58) }
-
+private final class PanelStack: NSStackView {
     override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let lineW: CGFloat = 6.0
-        let radius = min(bounds.width, bounds.height) / 2 - lineW / 2 - 1.5
+        let color = Theme.isDark(self)
+            ? NSColor(srgbRed: 0.06, green: 0.08, blue: 0.11, alpha: 0.78)
+            : NSColor(srgbRed: 0.95, green: 0.97, blue: 1.0, alpha: 0.75)
+        color.setFill()
+        bounds.fill()
+    }
 
-        ctx.saveGState()
-        ctx.setLineWidth(lineW)
-        ctx.setStrokeColor(Theme.trackColor(self).cgColor)
-        ctx.addArc(center: center, radius: radius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-        ctx.strokePath()
-
-        let frac = CGFloat(max(0, min(100, percent))) / 100.0
-        let arcColor: NSColor = isCharging ? .systemGreen : (percent <= 20 ? .systemOrange : .controlAccentColor)
-        if frac > 0.005 {
-            let start = CGFloat.pi / 2
-            let end = start - (.pi * 2 * frac)
-            ctx.setLineCap(.round)
-            ctx.setLineWidth(lineW)
-            ctx.setStrokeColor(arcColor.cgColor)
-            ctx.addArc(center: center, radius: radius, startAngle: start, endAngle: end, clockwise: true)
-            ctx.strokePath()
-        }
-        ctx.restoreGState()
-
-        let pctStr = "\(percent)%" as NSString
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .bold),
-            .foregroundColor: NSColor.labelColor,
-        ]
-        let sz = pctStr.size(withAttributes: attrs)
-        pctStr.draw(at: NSPoint(x: center.x - sz.width / 2, y: center.y - sz.height / 2), withAttributes: attrs)
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 }
 
-// MARK: - Compact Inline Metric Chip (CPU / Body Temp / Brightness)
-
 @MainActor
-final class MetricChipView: NSView {
-    private let dot = NSView()
-    private let titleLbl = NSTextField(labelWithString: "")
-    private let valueLbl = NSTextField(labelWithString: "--")
+private final class PanelSection: NSStackView {
+    var tint: NSColor? { didSet { needsDisplay = true } }
 
-    init(title: String) {
+    init(rows: [NSView], spacing: CGFloat = 10) {
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.cornerCurve = .continuous
-
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 2.5
-        dot.translatesAutoresizingMaskIntoConstraints = false
-
-        titleLbl.stringValue = title
-        titleLbl.font = .systemFont(ofSize: 10, weight: .medium)
-        titleLbl.textColor = .secondaryLabelColor
-        titleLbl.translatesAutoresizingMaskIntoConstraints = false
-
-        valueLbl.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
-        valueLbl.textColor = .labelColor
-        valueLbl.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(dot)
-        addSubview(titleLbl)
-        addSubview(valueLbl)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 42),
-            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
-            dot.topAnchor.constraint(equalTo: topAnchor, constant: 9),
-            dot.widthAnchor.constraint(equalToConstant: 5),
-            dot.heightAnchor.constraint(equalToConstant: 5),
-
-            titleLbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
-            titleLbl.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
-
-            valueLbl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
-            valueLbl.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
-        ])
-        updateAppearance()
+        orientation = .vertical
+        alignment = .leading
+        self.spacing = spacing
+        edgeInsets = NSEdgeInsets(top: 13, left: 15, bottom: 13, right: 15)
+        for item in rows {
+            addArrangedSubview(item)
+            item.widthAnchor.constraint(equalTo: widthAnchor, constant: -30).isActive = true
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateAppearance()
-    }
-
-    private func updateAppearance() {
-        layer?.backgroundColor = Theme.wellFill(self).cgColor
-    }
-
-    func update(value: String, dotColor: NSColor) {
-        valueLbl.stringValue = value
-        dot.layer?.backgroundColor = dotColor.cgColor
-    }
-}
-
-// MARK: - Precision Tactile Refresh-Rate Jog Dial ("波动盘")
-
-@MainActor
-final class RefreshDialView: NSControl {
-    struct Detent {
-        let mode: String
-        let shortLabel: String
-        let unit: String
-    }
-
-    let detents: [Detent] = [
-        Detent(mode: "auto", shortLabel: "自动", unit: ""),
-        Detent(mode: "60", shortLabel: "60", unit: "Hz"),
-        Detent(mode: "90", shortLabel: "90", unit: "Hz"),
-        Detent(mode: "120", shortLabel: "120", unit: "Hz"),
-        Detent(mode: "144", shortLabel: "144", unit: "Hz"),
-        Detent(mode: "165", shortLabel: "165", unit: "Hz"),
-    ]
-
-    var onSelectMode: ((String) -> Void)?
-
-    private(set) var selectedIndex: Int = 0
-    /// Continuous fractional detent position for smooth wheel rotation & spring snapping
-    private var dialPos: CGFloat = 0
-    private var targetPos: CGFloat = 0
-    private var animTimer: Timer?
-    private var isDragging = false
-    private var dragStartX: CGFloat = 0
-    private var dragStartPos: CGFloat = 0
-    private var dragMoved = false
-    private var lastTickIndex: Int = 0
-    private var scrollAccum: CGFloat = 0
-
-    private let stepSpacing: CGFloat = 62.0
-
-    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 60) }
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func setMode(_ mode: String, animated: Bool = false) {
-        guard let idx = detents.firstIndex(where: { $0.mode == mode }) else { return }
-        if idx == selectedIndex && !isDragging { return }
-        selectedIndex = idx
-        lastTickIndex = idx
-        targetPos = CGFloat(idx)
-        if animated {
-            startSnapAnimation()
-        } else {
-            animTimer?.invalidate()
-            animTimer = nil
-            dialPos = targetPos
-            needsDisplay = true
-        }
-    }
-
-    private func clampPos(_ p: CGFloat) -> CGFloat {
-        max(0, min(CGFloat(detents.count - 1), p))
-    }
-
-    private func triggerHaptic() {
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-    }
-
-    private func startSnapAnimation() {
-        animTimer?.invalidate()
-        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
-            Task { @MainActor in
-                guard let self else { t.invalidate(); return }
-                let diff = self.targetPos - self.dialPos
-                if abs(diff) < 0.008 {
-                    self.dialPos = self.targetPos
-                    self.needsDisplay = true
-                    t.invalidate()
-                    self.animTimer = nil
-                } else {
-                    self.dialPos += diff * 0.28
-                    self.needsDisplay = true
-                }
-            }
-        }
-    }
-
-    private func commitIndex(_ idx: Int) {
-        let clamped = max(0, min(detents.count - 1, idx))
-        let changed = (clamped != selectedIndex)
-        selectedIndex = clamped
-        lastTickIndex = clamped
-        targetPos = CGFloat(clamped)
-        startSnapAnimation()
-        if changed {
-            triggerHaptic()
-            onSelectMode?(detents[clamped].mode)
-        }
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        animTimer?.invalidate()
-        animTimer = nil
-        isDragging = true
-        dragMoved = false
-        let pt = convert(event.locationInWindow, from: nil)
-        dragStartX = pt.x
-        dragStartPos = dialPos
-        scrollAccum = 0
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard isDragging else { return }
-        let pt = convert(event.locationInWindow, from: nil)
-        let dx = pt.x - dragStartX
-        if abs(dx) > 4 { dragMoved = true }
-        // Dragging wheel left advances toward higher Hz on the right (natural physical dial feel)
-        let raw = dragStartPos - dx / stepSpacing
-        // Gentle rubber-band past ends
-        let maxIdx = CGFloat(detents.count - 1)
-        if raw < 0 {
-            dialPos = raw * 0.25
-        } else if raw > maxIdx {
-            dialPos = maxIdx + (raw - maxIdx) * 0.25
-        } else {
-            dialPos = raw
-        }
-        let nearest = max(0, min(detents.count - 1, Int(round(dialPos))))
-        if nearest != lastTickIndex {
-            lastTickIndex = nearest
-            triggerHaptic()
-        }
         needsDisplay = true
     }
 
-    override func mouseUp(with event: NSEvent) {
-        guard isDragging else { return }
-        isDragging = false
-        if !dragMoved {
-            // Direct tap on any visible detent shifts the dial smoothly to that detent
-            let pt = convert(event.locationInWindow, from: nil)
-            let offsetDetents = (pt.x - bounds.midX) / stepSpacing
-            let tapped = Int(round(dialPos + offsetDetents))
-            commitIndex(tapped)
-        } else {
-            commitIndex(Int(round(dialPos)))
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = Theme.isDark(self)
+        let path = NSBezierPath(roundedRect: bounds, xRadius: 18, yRadius: 18)
+        let surface = dark ? NSColor(white: 1, alpha: 0.075) : NSColor.white.withAlphaComponent(0.87)
+        surface.setFill()
+        path.fill()
+        if let tint {
+            let glow = NSGradient(starting: tint.withAlphaComponent(dark ? 0.26 : 0.18),
+                                  ending: tint.withAlphaComponent(0))
+            glow?.draw(in: path, relativeCenterPosition: NSPoint(x: -0.95, y: isFlipped ? -1 : 1))
         }
     }
+}
+
+@MainActor
+private final class BatteryLevel: NSView {
+    var percent = 0 { didSet { needsDisplay = true } }
+    var tint = NSColor.systemTeal { didSet { needsDisplay = true } }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 8) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4)
+        NSColor.labelColor.withAlphaComponent(0.09).setFill()
+        track.fill()
+        let width = bounds.width * CGFloat(min(100, max(0, percent))) / 100
+        guard width > 0 else { return }
+        let fill = NSRect(x: 0, y: 0, width: width, height: bounds.height)
+        let path = NSBezierPath(roundedRect: fill, xRadius: 4, yRadius: 4)
+        let end = tint.blended(withFraction: 0.35, of: .white) ?? tint
+        NSGradient(starting: tint, ending: end)?.draw(in: path, angle: 0)
+    }
+}
+
+@MainActor
+private final class Reading: NSStackView {
+    private let value = Theme.number(19, weight: .medium)
+    private let icon: NSImageView
+
+    init(_ title: String, symbol: String) {
+        icon = Theme.icon(symbol, size: 12)
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .centerX
+        spacing = 3
+        addArrangedSubview(Theme.row([icon, Theme.label(title, size: 12, color: .secondaryLabelColor)], spacing: 4))
+        addArrangedSubview(value)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(_ text: String, warning: NSColor? = nil) {
+        value.stringValue = text
+        value.textColor = warning ?? .labelColor
+        icon.contentTintColor = warning ?? .secondaryLabelColor
+    }
+}
+
+@MainActor
+private final class RefreshSelector: NSSegmentedControl {
+    static let modes = ["auto", "60", "90", "120", "144", "165"]
+    private var scroll: CGFloat = 0
+
+    init() {
+        super.init(frame: .zero)
+        segmentCount = Self.modes.count
+        trackingMode = .selectOne
+        for (index, mode) in Self.modes.enumerated() {
+            setLabel(mode == "auto" ? "自动" : mode, forSegment: index)
+        }
+        segmentStyle = .rounded
+        segmentDistribution = .fillEqually
+        controlSize = .large
+        selectedSegmentBezelColor = .controlAccentColor
+        setAccessibilityLabel("刷新率，单位赫兹")
+    }
+    required init?(coder: NSCoder) { fatalError() }
 
     override func scrollWheel(with event: NSEvent) {
         let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
-            ? event.scrollingDeltaX
-            : event.scrollingDeltaY
-        guard abs(delta) > 0.1 else { return }
-        let scale: CGFloat = event.hasPreciseScrollingDeltas ? stepSpacing : 2.0
-        scrollAccum -= delta / scale
-        if abs(scrollAccum) >= 0.45 {
-            let step = scrollAccum > 0 ? 1 : -1
-            scrollAccum = 0
-            commitIndex(selectedIndex + step)
-        }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let dark = Theme.isDark(self)
-
-        // Recessed dial housing
-        let bgPath = NSBezierPath(roundedRect: r, xRadius: 11, yRadius: 11)
-        Theme.wellFill(self).setFill()
-        bgPath.fill()
-        Theme.cardBorder(self).setStroke()
-        bgPath.lineWidth = 0.75
-        bgPath.stroke()
-
-        ctx.saveGState()
-        bgPath.addClip()
-
-        let midX = r.midX
-        let halfW = r.width / 2
-        let subTicks = 5 // 5 minor intervals between each major detent
-
-        // Center highlighted pill behind active value
-        let pillW: CGFloat = 58
-        let pillRect = CGRect(x: midX - pillW / 2, y: r.minY + 4, width: pillW, height: r.height - 8)
-        NSColor.controlAccentColor.withAlphaComponent(dark ? 0.18 : 0.12).setFill()
-        NSBezierPath(roundedRect: pillRect, xRadius: 8, yRadius: 8).fill()
-
-        // Draw precision graduated ticks along bottom half of the wheel
-        let totalMinor = (detents.count - 1) * subTicks
-        for m in -3...(totalMinor + 3) {
-            let pos = CGFloat(m) / CGFloat(subTicks)
-            let x = midX + (pos - dialPos) * stepSpacing
-            if x < r.minX - 6 || x > r.maxX + 6 { continue }
-
-            let normDist = min(1.0, abs(x - midX) / max(1, halfW))
-            let fade = max(0.0, 1.0 - pow(normDist, 1.45))
-            let isMajor = (m >= 0 && m <= totalMinor && m % subTicks == 0)
-
-            let tickH: CGFloat = isMajor ? 14.0 : 7.5
-            let tickW: CGFloat = isMajor ? 1.6 : 1.0
-            let nearCenter = max(0, 1.0 - abs(pos - dialPos) * 1.4)
-
-            let tickColor: NSColor
-            if isMajor && nearCenter > 0.35 {
-                tickColor = NSColor.controlAccentColor.withAlphaComponent(fade)
-            } else {
-                tickColor = NSColor.labelColor.withAlphaComponent(fade * (isMajor ? 0.55 : 0.24))
-            }
-
-            ctx.setStrokeColor(tickColor.cgColor)
-            ctx.setLineWidth(tickW)
-            ctx.setLineCap(.round)
-            let yBottom = r.minY + 8
-            ctx.move(to: CGPoint(x: x, y: yBottom))
-            ctx.addLine(to: CGPoint(x: x, y: yBottom + tickH))
-            ctx.strokePath()
-        }
-
-        // Draw detent labels above ticks (curved scale & opacity falloff like a physical wheel)
-        for (i, d) in detents.enumerated() {
-            let x = midX + (CGFloat(i) - dialPos) * stepSpacing
-            if x < r.minX - 36 || x > r.maxX + 36 { continue }
-
-            let dist = abs(CGFloat(i) - dialPos)
-            let normDist = min(1.0, abs(x - midX) / max(1, halfW))
-            let fade = max(0.0, 1.0 - pow(normDist, 1.35))
-            let focus = max(0.0, 1.0 - dist * 1.15)
-
-            let fontSize: CGFloat = 11.5 + 3.0 * focus
-            let weight: NSFont.Weight = focus > 0.5 ? .bold : .medium
-            let color: NSColor = focus > 0.55
-                ? NSColor.controlAccentColor.withAlphaComponent(fade)
-                : NSColor.labelColor.withAlphaComponent(fade * (0.45 + 0.45 * focus))
-
-            let text = d.shortLabel as NSString
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: weight),
-                .foregroundColor: color,
-            ]
-            let sz = text.size(withAttributes: attrs)
-            let yLabel = r.maxY - 25 - (1.0 - focus) * 1.5
-            text.draw(at: NSPoint(x: x - sz.width / 2, y: yLabel), withAttributes: attrs)
-        }
-
-        // Fixed top-center precision index needle (triangle)
-        let needle = NSBezierPath()
-        needle.move(to: NSPoint(x: midX, y: r.maxY - 6.5))
-        needle.line(to: NSPoint(x: midX - 4.0, y: r.maxY - 1.5))
-        needle.line(to: NSPoint(x: midX + 4.0, y: r.maxY - 1.5))
-        needle.close()
-        NSColor.controlAccentColor.setFill()
-        needle.fill()
-
-        ctx.restoreGState()
+            ? event.scrollingDeltaX : event.scrollingDeltaY
+        if event.phase == .began { scroll = 0 }
+        scroll -= delta
+        guard abs(scroll) >= (event.hasPreciseScrollingDeltas ? 28 : 1) else { return }
+        let next = selectedSegment + (scroll > 0 ? 1 : -1)
+        scroll = 0
+        guard Self.modes.indices.contains(next) else { return }
+        selectedSegment = next
+        sendAction(action, to: target)
     }
 }
 
-// MARK: - Header Icon Button (compact 22x22 ghost button)
-
 @MainActor
-final class HeaderIconButton: NSControl {
-    private let iv = NSImageView()
-    private var hovered = false
-    var onClick: (() -> Void)?
+private final class ShortcutButton: NSButton {
+    private let icon = NSImageView()
+    private let caption: NSTextField
+    var isToggled: Bool {
+        get { state == .on }
+        set {
+            state = newValue ? .on : .off
+            updateStyle()
+        }
+    }
 
-    init(symbol: String, tooltip: String) {
+    init(_ title: String, symbol: String, toggle: Bool = false) {
+        caption = Theme.label(title, size: 11.5)
         super.init(frame: .zero)
-        toolTip = tooltip
-        wantsLayer = true
-        layer?.cornerRadius = 11
-        iv.image = Theme.symbol(symbol, size: 11.5, weight: .medium)
-        iv.contentTintColor = .secondaryLabelColor
-        iv.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(iv)
+        setButtonType(toggle ? .toggle : .momentaryChange)
+        isBordered = false
+        self.title = ""
+        icon.image = Theme.symbol(symbol, size: 17)
+        let content = NSStackView(views: [icon, caption])
+        content.orientation = .vertical
+        content.alignment = .centerX
+        content.spacing = 4
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
         NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 22),
-            heightAnchor.constraint(equalToConstant: 22),
-            iv.centerXAnchor.constraint(equalTo: centerXAnchor),
-            iv.centerYAnchor.constraint(equalTo: centerYAnchor),
+            heightAnchor.constraint(equalToConstant: 62),
+            icon.heightAnchor.constraint(equalToConstant: 21),
+            content.centerXAnchor.constraint(equalTo: centerXAnchor),
+            content.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func mouseEntered(with event: NSEvent) { hovered = true; update() }
-    override func mouseExited(with event: NSEvent)  { hovered = false; update() }
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
-    }
-
-    private func update() {
-        let dark = Theme.isDark(self)
-        layer?.backgroundColor = hovered
-            ? (dark ? NSColor.white : NSColor.black).withAlphaComponent(dark ? 0.12 : 0.08).cgColor
-            : NSColor.clear.cgColor
-        iv.contentTintColor = hovered ? .labelColor : .secondaryLabelColor
-    }
-}
-
-// MARK: - Control Center Style Tile Button
-
-@MainActor
-final class ControlTileButton: NSControl {
-    private let iconView = NSImageView()
-    private let titleLbl = NSTextField(labelWithString: "")
-    private var isHovered = false
-    var isToggled: Bool = false { didSet { updateStyle() } }
-    var onClick: (() -> Void)?
-
-    init(symbol: String, title: String, horizontal: Bool = false) {
-        super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = 15
         layer?.cornerCurve = .continuous
-        layer?.borderWidth = 0.75
-
-        iconView.image = Theme.symbol(symbol, size: horizontal ? 13 : 13.5, weight: .medium)
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-
-        titleLbl.stringValue = title
-        titleLbl.font = .systemFont(ofSize: horizontal ? 11.5 : 10.5, weight: .medium)
-        titleLbl.alignment = .center
-        titleLbl.translatesAutoresizingMaskIntoConstraints = false
-
-        let st = NSStackView(views: [iconView, titleLbl])
-        st.orientation = horizontal ? .horizontal : .vertical
-        st.alignment = horizontal ? .centerY : .centerX
-        st.spacing = horizontal ? 6 : 3
-        st.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(st)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: horizontal ? 38 : 44),
-            st.centerXAnchor.constraint(equalTo: centerXAnchor),
-            st.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+        setAccessibilityLabel(title)
         updateStyle()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateStyle()
     }
 
-    override func mouseEntered(with event: NSEvent) { isHovered = true; updateStyle() }
-    override func mouseExited(with event: NSEvent)  { isHovered = false; updateStyle() }
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        alphaValue = flag ? 0.65 : 1
     }
 
-    func setTitle(_ t: String) { titleLbl.stringValue = t }
-
     private func updateStyle() {
-        if isToggled {
-            layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isHovered ? 0.95 : 0.88).cgColor
-            layer?.borderColor = NSColor.controlAccentColor.cgColor
-            iconView.contentTintColor = .white
-            titleLbl.textColor = .white
-        } else {
-            let dark = Theme.isDark(self)
-            let alpha: CGFloat = isHovered ? (dark ? 0.13 : 0.085) : (dark ? 0.07 : 0.042)
-            layer?.backgroundColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(alpha).cgColor
-            layer?.borderColor = Theme.cardBorder(self).cgColor
-            iconView.contentTintColor = .labelColor
-            titleLbl.textColor = .labelColor
-        }
+        let fill = NSColor.white.withAlphaComponent(Theme.isDark(self) ? 0.09 : 0.85)
+        layer?.backgroundColor = isToggled ? NSColor.controlAccentColor.cgColor : fill.cgColor
+        icon.contentTintColor = isToggled ? .white : .labelColor
+        caption.textColor = isToggled ? .white : .labelColor
     }
 }
 
-// MARK: - Main Compact Dashboard Popover (~420 pt tall)
+// MARK: - Status popover
 
 @MainActor
 final class StatusPopoverController: NSViewController {
-    private let stack = NSStackView()
-    private let panelWidth: CGFloat = 340
+    private let stack = PanelStack()
+    private let uptime = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private let percent = Theme.number(34, weight: .bold)
+    private let powerState = Theme.label("", weight: .semibold)
+    private let power = Theme.number(22)
+    private let batteryLevel = BatteryLevel()
+    private let source = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private let batteryTemp = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private let health = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private let cpu = Reading("处理器", symbol: "cpu")
+    private let body = Reading("机身", symbol: "thermometer.medium")
+    private let brightness = Reading("亮度", symbol: "sun.max")
+    private lazy var overview = makeOverview()
 
-    // Header
-    private let uptimeLbl = NSTextField(labelWithString: "--")
-
-    // Card 1: Power & Core Hardware
-    private let ringView = BatteryRingView()
-    private let powerMainLbl = NSTextField(labelWithString: "--")
-    private let powerSubLbl = NSTextField(labelWithString: "--")
-    private let chipCpu = MetricChipView(title: "处理器")
-    private let chipBody = MetricChipView(title: "机身")
-    private let chipBright = MetricChipView(title: "亮度")
-    private let chargeRow = NSStackView()
-    private let chargeSeg = NSSegmentedControl(labels: ["原厂", "80%", "40-60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
-    private let torchRow = NSStackView()
-    private let torchSeg = NSSegmentedControl(labels: ["关", "低", "中", "高"], trackingMode: .selectOne, target: nil, action: nil)
-
-    // Card 2: Refresh Rate Dial
-    private let refreshBadgeLbl = NSTextField(labelWithString: "165 Hz")
-    private let refreshDial = RefreshDialView()
-    private let autoSubRow = NSStackView()
+    private let refreshRate = Theme.number(17)
+    private let refreshSelector = RefreshSelector()
     private let dailySeg = NSSegmentedControl(labels: ["90 Hz", "120 Hz"], trackingMode: .selectOne, target: nil, action: nil)
-    private let idleDropChk = NSButton(checkboxWithTitle: "静置降 60Hz", target: nil, action: nil)
+    private let idleDrop = NSSwitch()
+    private lazy var autoSubRow = makeAutoOptions()
     private let refreshConfigPath = "/Users/Shared/elden-refresh.json"
 
-    // Actions
-    private var lockOnSleepTile: ControlTileButton?
-    private var rotLockTile: ControlTileButton?
-    private var caffeinateTile: ControlTileButton?
+    private let chargeSeg = NSSegmentedControl(labels: ["标准", "80%", "40–60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
+    private let torchSeg = NSSegmentedControl(labels: ["关", "低", "中", "高"], trackingMode: .selectOne, target: nil, action: nil)
+    private lazy var chargeRow = controlRow("充电保护", symbol: "battery.75percent", control: chargeSeg,
+                                            action: #selector(chargeModeChanged(_:)))
+    private lazy var torchRow = controlRow("手电筒", symbol: "flashlight.on.fill", control: torchSeg,
+                                           action: #selector(torchLevelChanged(_:)))
+    private lazy var controls = PanelSection(rows: [chargeRow, torchRow])
+
+    private let lockOnSleepTile = ShortcutButton("熄屏上锁", symbol: "moon.fill", toggle: true)
+    private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
+    private let caffeinateTile = ShortcutButton("保持常亮", symbol: "sun.max", toggle: true)
     private var caffeinateProc: Process?
 
     override func loadView() {
-        let root = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 420))
+        let root = NSVisualEffectView()
         root.material = .popover
         root.blendingMode = .behindWindow
         root.state = .active
-
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: root.topAnchor),
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            root.widthAnchor.constraint(equalToConstant: panelWidth),
+            stack.widthAnchor.constraint(equalToConstant: 390),
         ])
-
-        buildHeader()
-        buildPowerAndHardwareCard()
-        buildRefreshDialCard()
-        buildControlTiles()
-
-        self.view = root
-    }
-
-    private func makeCard(_ build: (NSStackView) -> Void) -> GlassCardView {
-        let card = GlassCardView()
-        card.translatesAutoresizingMaskIntoConstraints = false
-        let inner = NSStackView()
-        inner.orientation = .vertical
-        inner.alignment = .leading
-        inner.spacing = 9
-        inner.edgeInsets = NSEdgeInsets(top: 10, left: 11, bottom: 10, right: 11)
-        inner.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(inner)
-        NSLayoutConstraint.activate([
-            inner.topAnchor.constraint(equalTo: card.topAnchor),
-            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor),
-        ])
-        build(inner)
-        stack.addArrangedSubview(card)
-        card.widthAnchor.constraint(equalToConstant: panelWidth - 24).isActive = true
-        return card
-    }
-
-    private func buildHeader() {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 7
-        row.translatesAutoresizingMaskIntoConstraints = false
-
-        let icon = NSImageView()
-        icon.image = Theme.symbol("ipad.landscape", size: 17, weight: .medium)
-        icon.contentTintColor = .labelColor
-
-        let title = NSTextField(labelWithString: "Legion Y700")
-        title.font = .systemFont(ofSize: 13.5, weight: .semibold)
-        title.textColor = .labelColor
-
-        uptimeLbl.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-        uptimeLbl.textColor = .secondaryLabelColor
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let settingsBtn = HeaderIconButton(symbol: "gearshape", tooltip: "系统设置")
-        settingsBtn.onClick = { [weak self] in self?.openSettings() }
-
-        let quitBtn = HeaderIconButton(symbol: "power", tooltip: "退出状态栏工具")
-        quitBtn.onClick = { [weak self] in self?.quitApp() }
-
-        row.addArrangedSubview(icon)
-        row.addArrangedSubview(title)
-        row.addArrangedSubview(uptimeLbl)
-        row.addArrangedSubview(spacer)
-        row.addArrangedSubview(settingsBtn)
-        row.addArrangedSubview(quitBtn)
-
-        stack.addArrangedSubview(row)
-        row.widthAnchor.constraint(equalToConstant: panelWidth - 24).isActive = true
-    }
-
-    private func buildPowerAndHardwareCard() {
-        _ = makeCard { box in
-            let innerW = panelWidth - 46
-
-            // Top row: battery ring + concise self-explanatory power status
-            let top = NSStackView()
-            top.orientation = .horizontal
-            top.alignment = .centerY
-            top.spacing = 12
-            top.translatesAutoresizingMaskIntoConstraints = false
-
-            ringView.translatesAutoresizingMaskIntoConstraints = false
-
-            let textCol = NSStackView()
-            textCol.orientation = .vertical
-            textCol.alignment = .leading
-            textCol.spacing = 3
-            textCol.translatesAutoresizingMaskIntoConstraints = false
-
-            powerMainLbl.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
-            powerMainLbl.textColor = .labelColor
-
-            powerSubLbl.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-            powerSubLbl.textColor = .secondaryLabelColor
-            powerSubLbl.lineBreakMode = .byTruncatingTail
-
-            textCol.addArrangedSubview(powerMainLbl)
-            textCol.addArrangedSubview(powerSubLbl)
-
-            top.addArrangedSubview(ringView)
-            top.addArrangedSubview(textCol)
-            box.addArrangedSubview(top)
-            top.widthAnchor.constraint(equalToConstant: innerW).isActive = true
-
-            // Bottom row: 3 essential hardware metrics (CPU, Body, Brightness)
-            let metricsRow = NSStackView(views: [chipCpu, chipBody, chipBright])
-            metricsRow.orientation = .horizontal
-            metricsRow.distribution = .fillEqually
-            metricsRow.spacing = 7
-            metricsRow.translatesAutoresizingMaskIntoConstraints = false
-            box.addArrangedSubview(metricsRow)
-            metricsRow.widthAnchor.constraint(equalToConstant: innerW).isActive = true
-
-            // Charge protection mode selector (shown when elden-charge-ctrl=1 is active)
-            let chgLbl = NSTextField(labelWithString: "充电保护")
-            chgLbl.font = .systemFont(ofSize: 10.5, weight: .medium)
-            chgLbl.textColor = .secondaryLabelColor
-            chargeSeg.segmentStyle = .rounded
-            chargeSeg.controlSize = .mini
-            chargeSeg.target = self
-            chargeSeg.action = #selector(chargeModeChanged(_:))
-            chargeRow.orientation = .horizontal
-            chargeRow.alignment = .centerY
-            chargeRow.spacing = 6
-            chargeRow.addArrangedSubview(chgLbl)
-            let chgSp = NSView()
-            chgSp.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            chargeRow.addArrangedSubview(chgSp)
-            chargeRow.addArrangedSubview(chargeSeg)
-            chargeRow.translatesAutoresizingMaskIntoConstraints = false
-            chargeRow.isHidden = true
-            box.addArrangedSubview(chargeRow)
-            chargeRow.widthAnchor.constraint(equalToConstant: innerW).isActive = true
-
-            // Rear flash torch selector (shown when sm8750-torch=2 is active; zero-sudo via kIOClientPrivilegeLocalUser)
-            let torchLbl = NSTextField(labelWithString: "手电筒")
-            torchLbl.font = .systemFont(ofSize: 10.5, weight: .medium)
-            torchLbl.textColor = .secondaryLabelColor
-            torchSeg.segmentStyle = .rounded
-            torchSeg.controlSize = .mini
-            torchSeg.target = self
-            torchSeg.action = #selector(torchLevelChanged(_:))
-            torchRow.orientation = .horizontal
-            torchRow.alignment = .centerY
-            torchRow.spacing = 6
-            torchRow.addArrangedSubview(torchLbl)
-            let torchSp = NSView()
-            torchSp.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            torchRow.addArrangedSubview(torchSp)
-            torchRow.addArrangedSubview(torchSeg)
-            torchRow.translatesAutoresizingMaskIntoConstraints = false
-            torchRow.isHidden = true
-            box.addArrangedSubview(torchRow)
-            torchRow.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+        for section in [makeHeader(), overview, makeRefreshSection(), controls, makeShortcuts()] {
+            stack.addArrangedSubview(section)
+            section.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -28).isActive = true
         }
+        view = root
+        resizePanel()
     }
 
-    private func buildRefreshDialCard() {
-        _ = makeCard { box in
-            let innerW = panelWidth - 46
+    private func makeHeader() -> NSStackView {
+        let title = Theme.label("Legion Y700", size: 16, weight: .semibold)
+        let time = Theme.row([Theme.label("已运行", size: 12, color: .secondaryLabelColor), uptime], spacing: 4)
+        let more = NSButton(title: "", target: self, action: #selector(showMenu(_:)))
+        more.image = Theme.symbol("ellipsis.circle", size: 18)
+        more.isBordered = false
+        more.setAccessibilityLabel("更多")
+        more.widthAnchor.constraint(equalToConstant: 32).isActive = true
+        more.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, more], spacing: 9)
+        row.edgeInsets = NSEdgeInsets(top: 0, left: 5, bottom: 0, right: 0)
+        return row
+    }
 
-            let hdr = NSStackView()
-            hdr.orientation = .horizontal
-            hdr.alignment = .centerY
-            hdr.spacing = 6
-            hdr.translatesAutoresizingMaskIntoConstraints = false
+    @objc private func showMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "系统设置…", action: #selector(openSettings), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 EldenStatus", action: #selector(quitApp), keyEquivalent: "").target = self
+        menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.maxX - menu.size.width, y: sender.bounds.maxY), in: sender)
+    }
 
-            let iv = NSImageView()
-            iv.image = Theme.symbol("display", size: 11.5, weight: .semibold)
-            iv.contentTintColor = .secondaryLabelColor
-            let title = NSTextField(labelWithString: "刷新率")
-            title.font = .systemFont(ofSize: 11.5, weight: .semibold)
-            title.textColor = .secondaryLabelColor
+    private func makeOverview() -> PanelSection {
+        let headline = Theme.row([percent, powerState, Theme.spacer(), power], spacing: 10)
+        source.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let detail = Theme.row([source, Theme.spacer(), batteryTemp, health], spacing: 10)
+        let readings = Theme.row([cpu, body, brightness])
+        readings.distribution = .fillEqually
+        let divider = NSBox()
+        divider.boxType = .separator
+        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings])
+    }
 
-            let sp = NSView()
-            sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    private func makeRefreshSection() -> PanelSection {
+        let title = Theme.label("刷新率", size: 14, weight: .semibold)
+        refreshRate.alignment = .right
+        refreshRate.stringValue = "165 Hz"
+        let rateWidth = refreshRate.intrinsicContentSize.width
+        refreshRate.widthAnchor.constraint(equalToConstant: rateWidth).isActive = true
+        let header = Theme.row([Theme.icon("display"), title, Theme.spacer(), refreshRate])
+        refreshSelector.target = self
+        refreshSelector.action = #selector(changeRefreshMode(_:))
+        return PanelSection(rows: [header, refreshSelector, autoSubRow])
+    }
 
-            refreshBadgeLbl.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-            refreshBadgeLbl.textColor = .controlAccentColor
+    private func makeAutoOptions() -> NSStackView {
+        dailySeg.segmentStyle = .rounded
+        dailySeg.controlSize = .regular
+        dailySeg.target = self
+        dailySeg.action = #selector(refreshAutoOptionChanged(_:))
+        dailySeg.setAccessibilityLabel("日常刷新率")
+        idleDrop.target = self
+        idleDrop.action = #selector(refreshAutoOptionChanged(_:))
+        idleDrop.setAccessibilityLabel("静置时降至 60 Hz")
+        let daily = Theme.label("日常", size: 12, color: .secondaryLabelColor)
+        let idle = Theme.label("静置降至 60 Hz", size: 12, color: .secondaryLabelColor)
+        return Theme.row([daily, dailySeg, Theme.spacer(), idle, idleDrop], spacing: 7)
+    }
 
-            hdr.addArrangedSubview(iv)
-            hdr.addArrangedSubview(title)
-            hdr.addArrangedSubview(sp)
-            hdr.addArrangedSubview(refreshBadgeLbl)
-            box.addArrangedSubview(hdr)
-            hdr.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+    private func controlRow(_ title: String, symbol: String, control: NSSegmentedControl, action: Selector) -> NSStackView {
+        let icon = Theme.icon(symbol)
+        icon.widthAnchor.constraint(equalToConstant: 21).isActive = true
+        control.controlSize = .large
+        control.font = .systemFont(ofSize: 12, weight: .medium)
+        control.segmentStyle = .rounded
+        control.segmentDistribution = .fillEqually
+        control.widthAnchor.constraint(equalToConstant: 238).isActive = true
+        control.setAccessibilityLabel(title)
+        control.target = self
+        control.action = action
+        return Theme.row([icon, Theme.label(title), Theme.spacer(), control])
+    }
 
-            // Tactile rotary jog dial
-            refreshDial.translatesAutoresizingMaskIntoConstraints = false
-            refreshDial.onSelectMode = { [weak self] mode in
-                self?.applyRefreshMode(mode)
-            }
-            box.addArrangedSubview(refreshDial)
-            refreshDial.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+    private func makeShortcuts() -> NSStackView {
+        let keyboard = ShortcutButton("触控键盘", symbol: "keyboard")
+        let lock = ShortcutButton("立即锁屏", symbol: "lock.fill")
+        keyboard.action = #selector(toggleKeyboard)
+        rotLockTile.action = #selector(toggleRotationLock)
+        caffeinateTile.action = #selector(toggleCaffeinate)
+        lockOnSleepTile.action = #selector(toggleLockOnSleep)
+        lock.action = #selector(lockScreenNow)
+        let buttons = [keyboard, rotLockTile, caffeinateTile, lockOnSleepTile, lock]
+        for button in buttons { button.target = self }
+        let row = Theme.row(buttons, spacing: 7)
+        row.alignment = .top
+        row.distribution = .fillEqually
+        return row
+    }
 
-            // Auto-mode sub-options (shown only when "自动" is selected)
-            let dailyLbl = NSTextField(labelWithString: "日常")
-            dailyLbl.font = .systemFont(ofSize: 10.5, weight: .medium)
-            dailyLbl.textColor = .secondaryLabelColor
-
-            dailySeg.segmentStyle = .rounded
-            dailySeg.controlSize = .mini
-            dailySeg.target = self
-            dailySeg.action = #selector(refreshAutoOptionChanged(_:))
-
-            idleDropChk.controlSize = .small
-            idleDropChk.font = .systemFont(ofSize: 10.5, weight: .medium)
-            idleDropChk.target = self
-            idleDropChk.action = #selector(refreshAutoOptionChanged(_:))
-
-            autoSubRow.orientation = .horizontal
-            autoSubRow.alignment = .centerY
-            autoSubRow.spacing = 6
-            autoSubRow.addArrangedSubview(dailyLbl)
-            autoSubRow.addArrangedSubview(dailySeg)
-            let sp2 = NSView()
-            sp2.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            autoSubRow.addArrangedSubview(sp2)
-            autoSubRow.addArrangedSubview(idleDropChk)
-            autoSubRow.translatesAutoresizingMaskIntoConstraints = false
-            box.addArrangedSubview(autoSubRow)
-            autoSubRow.widthAnchor.constraint(equalToConstant: innerW).isActive = true
-
-            syncRefreshControlsFromDisk(animated: false)
+    private func resizePanel() {
+        stack.layoutSubtreeIfNeeded()
+        let size = stack.fittingSize
+        if preferredContentSize != size {
+            preferredContentSize = size
+            if view.window == nil { view.setFrameSize(size) }
         }
-    }
-
-    private func buildControlTiles() {
-        let contentW = panelWidth - 24
-
-        // Row 1: Lock controls
-        let lockNow = ControlTileButton(symbol: "lock.fill", title: "立即锁屏", horizontal: true)
-        lockNow.onClick = { [weak self] in self?.lockScreenNow() }
-
-        let lockSleep = ControlTileButton(symbol: "moon.stars.fill", title: "息屏自动锁", horizontal: true)
-        lockSleep.onClick = { [weak self] in self?.toggleLockOnSleep() }
-        lockOnSleepTile = lockSleep
-
-        let row1 = NSStackView(views: [lockNow, lockSleep])
-        row1.orientation = .horizontal
-        row1.distribution = .fillEqually
-        row1.spacing = 8
-        row1.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(row1)
-        row1.widthAnchor.constraint(equalToConstant: contentW).isActive = true
-
-        // Row 2: Daily tablet toggles
-        let kbd = ControlTileButton(symbol: "keyboard", title: "触控键盘")
-        kbd.onClick = { [weak self] in self?.toggleKeyboard() }
-
-        let rotLock = ControlTileButton(symbol: "lock.rotation", title: "锁定方向")
-        rotLock.onClick = { [weak self] in self?.toggleRotationLock() }
-        rotLockTile = rotLock
-
-        let caff = ControlTileButton(symbol: "sun.max", title: "保持常亮")
-        caff.onClick = { [weak self] in self?.toggleCaffeinate() }
-        caffeinateTile = caff
-
-        let row2 = NSStackView(views: [kbd, rotLock, caff])
-        row2.orientation = .horizontal
-        row2.distribution = .fillEqually
-        row2.spacing = 8
-        row2.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(row2)
-        row2.widthAnchor.constraint(equalToConstant: contentW).isActive = true
     }
 
     // MARK: - Refresh Config Persistence (non-atomic write for sticky /Users/Shared)
@@ -1166,22 +691,26 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
-    private func syncRefreshControlsFromDisk(animated: Bool) {
+    private func syncRefreshControlsFromDisk() {
         let dict = loadRefreshConfigDict()
         let mode = (dict["mode"] as? String) ?? "auto"
-        refreshDial.setMode(mode, animated: animated)
+        refreshSelector.selectedSegment = RefreshSelector.modes.firstIndex(of: mode) ?? 0
         let daily = (dict["daily_hz"] as? Int) ?? 120
         dailySeg.selectedSegment = (daily == 90) ? 0 : 1
-        let idleDrop = (dict["idle_drop"] as? Bool) ?? true
-        idleDropChk.state = idleDrop ? .on : .off
-        autoSubRow.isHidden = (mode != "auto")
+        let dropWhenIdle = (dict["idle_drop"] as? Bool) ?? true
+        idleDrop.state = dropWhenIdle ? .on : .off
+        autoSubRow.isHidden = refreshSelector.selectedSegment != 0
     }
 
-    private func applyRefreshMode(_ mode: String) {
+    @objc private func changeRefreshMode(_ sender: RefreshSelector) {
+        guard RefreshSelector.modes.indices.contains(sender.selectedSegment) else { return }
+        let mode = RefreshSelector.modes[sender.selectedSegment]
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         var dict = loadRefreshConfigDict()
         dict["mode"] = mode
         saveRefreshConfigDict(dict)
         autoSubRow.isHidden = (mode != "auto")
+        resizePanel()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
         }
@@ -1190,7 +719,7 @@ final class StatusPopoverController: NSViewController {
     @objc private func refreshAutoOptionChanged(_ sender: Any?) {
         var dict = loadRefreshConfigDict()
         dict["daily_hz"] = (dailySeg.selectedSegment == 0) ? 90 : 120
-        dict["idle_drop"] = (idleDropChk.state == .on)
+        dict["idle_drop"] = (idleDrop.state == .on)
         saveRefreshConfigDict(dict)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
@@ -1202,30 +731,32 @@ final class StatusPopoverController: NSViewController {
     func update(with s: EldenSnapshot) {
         loadViewIfNeeded()
 
-        uptimeLbl.stringValue = "· 已运行 \(s.uptimeStr)"
+        uptime.stringValue = s.uptimeStr
+        percent.stringValue = "\(s.percent)%"
+        powerState.stringValue = s.powerState
+        power.stringValue = String(format: "%.1f W", s.activeDisplayPowerW)
+        let tint: NSColor = s.isCharging
+            ? NSColor(srgbRed: 0, green: 0.72, blue: 0.5, alpha: 1)
+            : (s.percent <= 20 ? .systemOrange : .systemTeal)
+        overview.tint = tint
+        batteryLevel.tint = tint
+        batteryLevel.percent = s.percent
+        source.stringValue = s.portStatus
+        source.toolTip = s.usbDevices.isEmpty ? nil : s.usbDevices.joined(separator: "\n")
+        batteryTemp.stringValue = s.batteryTempC > 1 ? String(format: "电池 %.0f°C", s.batteryTempC) : ""
+        health.stringValue = s.batteryHealthPct > 0 ? "健康度 \(s.batteryHealthPct)%" : ""
 
-        ringView.percent = s.percent
-        ringView.isCharging = s.isCharging
-        powerMainLbl.stringValue = s.powerHeadline
-        powerMainLbl.textColor = s.isCharging ? .systemGreen : .labelColor
-        powerSubLbl.stringValue = s.powerSubtitle
+        let cpuWarning: NSColor? = s.cpuTempC >= 80 ? .systemRed : (s.cpuTempC >= 65 ? .systemOrange : nil)
+        let bodyWarning: NSColor? = s.skinTempC >= 44 ? .systemRed : (s.skinTempC >= 39 ? .systemOrange : nil)
+        cpu.update(s.cpuTempC > 0 ? String(format: "%.0f°C", s.cpuTempC) : "—", warning: cpuWarning)
+        body.update(s.skinTempC > 0 ? String(format: "%.1f°C", s.skinTempC) : "—", warning: bodyWarning)
+        brightness.update(String(format: "%.0f nit", s.brightnessNits))
 
-        // 3 core metrics
-        let cpuColor: NSColor = s.cpuTempC >= 80 ? .systemRed : (s.cpuTempC >= 65 ? .systemOrange : .systemGreen)
-        chipCpu.update(value: String(format: "%.0f°C", s.cpuTempC), dotColor: cpuColor)
-        let bodyColor: NSColor = s.skinTempC >= 44 ? .systemRed : (s.skinTempC >= 39 ? .systemOrange : .systemGreen)
-        chipBody.update(value: String(format: "%.1f°C", s.skinTempC), dotColor: bodyColor)
-        chipBright.update(value: String(format: "%.0f nit", s.brightnessNits), dotColor: .controlAccentColor)
+        refreshRate.stringValue = "\(s.refreshHz) Hz"
+        refreshRate.toolTip = s.refreshReason.isEmpty ? nil : s.refreshReason
+        syncRefreshControlsFromDisk()
 
-        // Refresh rate badge & dial sync
-        if s.refreshConfigMode == "auto" {
-            refreshBadgeLbl.stringValue = "当前 \(s.refreshHz) Hz"
-        } else {
-            refreshBadgeLbl.stringValue = "固定 \(s.refreshHz) Hz"
-        }
-        syncRefreshControlsFromDisk(animated: false)
-
-        // Toggle states (self-explanatory lit/unlit)
+        controls.isHidden = !s.chargeCtrlEnabled && !s.torchAvailable
         chargeRow.isHidden = !s.chargeCtrlEnabled
         if s.chargeCtrlEnabled {
             // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
@@ -1237,9 +768,10 @@ final class StatusPopoverController: NSViewController {
             let tIdx: Int = (!s.torchLit || s.torchMa <= 0) ? 0 : (s.torchMa <= 140 ? 1 : (s.torchMa <= 320 ? 2 : 3))
             torchSeg.selectedSegment = tIdx
         }
-        lockOnSleepTile?.isToggled = EldenLockManager.shared.isLockOnSleepEnabled()
-        rotLockTile?.isToggled = isRotationLocked()
-        caffeinateTile?.isToggled = (caffeinateProc?.isRunning == true)
+        lockOnSleepTile.isToggled = EldenLockManager.shared.isLockOnSleepEnabled()
+        rotLockTile.isToggled = isRotationLocked()
+        caffeinateTile.isToggled = (caffeinateProc?.isRunning == true)
+        resizePanel()
     }
 
     // MARK: - Actions
@@ -1265,19 +797,19 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
-    private func toggleLockOnSleep() {
+    @objc private func toggleLockOnSleep() {
         let next = !EldenLockManager.shared.isLockOnSleepEnabled()
         EldenLockManager.shared.setLockOnSleepEnabled(next)
         EldenLockManager.shared.primeCacheAsync()
         update(with: EldenSnapshot.collect())
     }
 
-    private func lockScreenNow() {
+    @objc private func lockScreenNow() {
         view.window?.performClose(nil)
         EldenLockManager.shared.lockScreenNow()
     }
 
-    private func toggleKeyboard() {
+    @objc private func toggleKeyboard() {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenKeyboard")
         if running.isEmpty {
             let url = URL(fileURLWithPath: "/Applications/EldenKeyboard.app")
@@ -1293,7 +825,7 @@ final class StatusPopoverController: NSViewController {
         return CFPreferencesGetAppBooleanValue("Locked" as CFString, "org.erhai.sm8750-rotated" as CFString, nil)
     }
 
-    private func toggleRotationLock() {
+    @objc private func toggleRotationLock() {
         let next = !isRotationLocked()
         CFPreferencesSetAppValue("Locked" as CFString, next as CFBoolean, "org.erhai.sm8750-rotated" as CFString)
         CFPreferencesAppSynchronize("org.erhai.sm8750-rotated" as CFString)
@@ -1304,7 +836,7 @@ final class StatusPopoverController: NSViewController {
         update(with: EldenSnapshot.collect())
     }
 
-    private func toggleCaffeinate() {
+    @objc private func toggleCaffeinate() {
         if let proc = caffeinateProc, proc.isRunning {
             proc.terminate()
             caffeinateProc = nil
@@ -1318,12 +850,12 @@ final class StatusPopoverController: NSViewController {
         update(with: EldenSnapshot.collect())
     }
 
-    private func openSettings() {
+    @objc private func openSettings() {
         view.window?.performClose(nil)
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
     }
 
-    private func quitApp() {
+    @objc private func quitApp() {
         caffeinateProc?.terminate()
         NSApp.terminate(nil)
     }
@@ -1852,6 +1384,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let btn = statusItem.button {
             btn.imagePosition = .imageLeading
             btn.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            // The popover follows the status button, so size it once for the widest reading.
+            btn.image = Theme.symbol("battery.100percent", size: 12, weight: .medium)
+            btn.title = " 100% · +100.0W · 165Hz"
+            statusItem.length = ceil(btn.intrinsicContentSize.width)
             btn.target = self
             btn.action = #selector(togglePopover(_:))
         }
@@ -1901,9 +1437,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 symName = "battery.100percent"
             }
-            btn.image = Theme.symbol(symName, size: 12, weight: .medium)
+            btn.image = Theme.symbol(symName, size: symName == "bolt.fill" ? 11 : 12, weight: .medium)
             let wStr = String(format: "%@%.1fW", s.isCharging ? "+" : "", s.activeDisplayPowerW)
-            btn.title = String(format: " %d%% · %@ · %dHz", s.percent, wStr, s.refreshHz)
+            // A figure space occupies one monospaced digit, keeping the Hz suffix in place.
+            let hz = s.refreshHz < 100 ? "\u{2007}\(s.refreshHz)" : "\(s.refreshHz)"
+            btn.title = " \(s.percent)% · \(wStr) · \(hz)Hz"
             btn.toolTip = "Legion Y700 状态控制"
         }
         if popover.isShown {

@@ -332,13 +332,308 @@ index 5b98a4e..c8eda0a 100644
              ++wakes;
          }
  
+diff --git a/drivers/board/erhai/touch/GeniSpi.h b/drivers/board/erhai/touch/GeniSpi.h
+new file mode 100644
+index 0000000..3eef19f
+--- /dev/null
++++ b/drivers/board/erhai/touch/GeniSpi.h
+@@ -0,0 +1,287 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room SM8750 QUPv3_1 SE4 (spi@a90000) hardware SPI FIFO helper for ErhaiTouch.
++// Register/clock facts from Linux mainline drivers/clk/qcom/gcc-sm8750.c,
++// drivers/spi/spi-geni-qcom.c, drivers/soc/qcom/qcom-geni-se.c, and sm8750.dtsi.
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++
++namespace erhaitouch::genispi {
++
++// SM8750 QUPv3_1 (geniqup@ac0000) SE4 (spi@a90000) and GCC (clock-controller@100000)
++constexpr uint64_t kGccBase = 0x00100000ULL, kGccBytes = 0x60000ULL;
++constexpr uint64_t kQup1Base = 0x00ac0000ULL, kQup1Bytes = 0x2000ULL;
++constexpr uint64_t kSe4Base = 0x00a90000ULL, kSe4Bytes = 0x4000ULL;
++
++constexpr uint32_t kQupHwVer = 0x0004u;
++constexpr uint32_t kGccGpll0Status = 0x0000u;     // bit 31 = PLL locked/active
++constexpr uint32_t kGccQup1Vote = 0x52008u;       // GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1
++constexpr uint32_t kVoteCore2x = 1u << 18;
++constexpr uint32_t kVoteCore   = 1u << 19;
++constexpr uint32_t kVoteMAhb   = 1u << 20;
++constexpr uint32_t kVoteSAhb   = 1u << 21;
++constexpr uint32_t kVoteS4     = 1u << 26;
++constexpr uint32_t kVoteAll    = kVoteCore2x | kVoteCore | kVoteMAhb | kVoteSAhb | kVoteS4;
++
++struct GccBranch {
++    const char *name;
++    uint32_t cbcr;
++    uint32_t vote;
++    bool hwcg;
++};
++constexpr GccBranch kBranches[] = {
++    {"m-ahb",  0x23140u, kVoteMAhb,   true},
++    {"s-ahb",  0x23144u, kVoteSAhb,   true},
++    {"core",   0x23148u, kVoteCore,   false},
++    {"core2x", 0x2315cu, kVoteCore2x, false},
++    {"s4",     0x183ccu, kVoteS4,     false},
++};
++constexpr uint32_t kCbcrClkOff = 1u << 31, kCbcrHwCtl = 1u << 1;
++
++// gcc_qupv3_wrap1_s4_clk_src RCG
++constexpr uint32_t kRcgS4 = 0x183dcu;
++constexpr uint32_t kRcgCmd = 0x00u, kRcgCfg = 0x04u, kRcgM = 0x08u, kRcgN = 0x0cu, kRcgD = 0x10u;
++constexpr uint32_t kRcgDfsCmd = 0x14u, kRcgDfsPerf = 0x1cu, kRcgDfsM = 0x5cu, kRcgDfsN = 0x9cu;
++constexpr uint32_t kRcgCmdUpdate = 1u << 0;
++constexpr uint32_t kRcgDfsLevels = 8u;
++
++// GENI SE common + SPI-specific register offsets
++constexpr uint32_t kForceDefault = 0x020u, kOutputCtrl = 0x024u, kCgcCtrl = 0x028u;
++constexpr uint32_t kGeniStatus = 0x040u, kSerMClkCfg = 0x048u, kIfDisable = 0x064u;
++constexpr uint32_t kFwRevision = 0x068u, kClkSel = 0x07cu;
++constexpr uint32_t kSpiCpha = 0x224u, kSpiLoopback = 0x22cu, kSpiCpol = 0x230u;
++constexpr uint32_t kSpiDemuxOutInv = 0x24cu, kSpiDemuxSel = 0x250u;
++constexpr uint32_t kByteGran = 0x254u, kDmaModeEn = 0x258u, kSpiTransCfg = 0x25cu;
++constexpr uint32_t kTxPack0 = 0x260u, kTxPack1 = 0x264u, kSpiWordLen = 0x268u;
++constexpr uint32_t kSpiTxTransLen = 0x26cu, kSpiRxTransLen = 0x270u;
++constexpr uint32_t kSpiPrePostDly = 0x274u, kSpiDelayCnt = 0x278u;
++constexpr uint32_t kRxPack0 = 0x284u, kRxPack1 = 0x288u;
++constexpr uint32_t kMCmd0 = 0x600u, kMCmdCtrl = 0x604u;
++constexpr uint32_t kMIrqStatus = 0x610u, kMIrqEn = 0x614u, kMIrqClear = 0x618u;
++constexpr uint32_t kSIrqEn = 0x644u, kSIrqClear = 0x648u;
++constexpr uint32_t kTxFifo = 0x700u, kRxFifo = 0x780u;
++constexpr uint32_t kTxFifoStatus = 0x800u, kRxFifoStatus = 0x804u;
++constexpr uint32_t kTxWatermark = 0x80cu, kRxWatermark = 0x810u, kRxRfrWatermark = 0x814u;
++constexpr uint32_t kDmaTxIrqClr = 0xc44u, kDmaRxIrqClr = 0xd44u;
++constexpr uint32_t kGsiEventEn = 0xe18u, kSeIrqEn = 0xe1cu;
++constexpr uint32_t kHwParam0 = 0xe24u, kHwParam1 = 0xe28u, kDmaGeneralCfg = 0xe30u;
++
++constexpr uint32_t kProtoSpi = 1u;
++constexpr uint32_t kFifoIfDisable = 1u << 0;
++constexpr uint32_t kMCmdActive = 1u << 0;
++constexpr uint32_t kCmdAbort = 1u << 1, kCmdCancel = 1u << 2;
++constexpr uint32_t kMCmdDone = 1u << 0, kMCmdCancel = 1u << 4, kMCmdAbort = 1u << 5;
++constexpr uint32_t kMCommonIrqs = 0x7eu | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
++constexpr uint32_t kDefaultCgc = 0x7fu, kDefaultOutputCtrl = 0x7fu, kDmaCgcOn = 0xfu;
++constexpr uint32_t kSerClkEnable = 1u << 0, kClkDivShift = 4u, kClkDivMax = 0xfffu;
++constexpr uint32_t kTxWordsMask = 0x0fffffffu, kRxWordsMask = 0x01ffffffu;
++constexpr uint32_t kOpcodeShift = 27u;
++constexpr uint32_t kSpiCmdTxOnly = 1u, kSpiCmdRxOnly = 2u, kSpiCmdTxRx = 7u;
++
++// 8-bit MSB-first, 4 bytes per 32-bit FIFO word (geni_se_config_packing(8, 4, true))
++constexpr uint32_t kSpiPackCfg0 = 0x0007f8feu;
++constexpr uint32_t kSpiPackCfg1 = 0x000ffefeu;
++constexpr uint32_t kSpiByteGran = 0u;
++constexpr uint32_t kSpiWordLen8 = 4u;  // bpw(8) - MIN_WORD_LEN(4)
++
++struct ClockChoice {
++    bool ok = false;
++    bool dfs = false;
++    uint32_t level = 0;
++    uint32_t sourceHz = 0;
++    uint32_t divider = 1;
++    uint32_t actualHz = 0;
++    uint32_t serClkCfg = 0;
++};
++
++inline uint32_t decodeParentMap0Hz(uint32_t src) {
++    switch (src & 7u) {
++        case 0: return 19200000u;   // BI_TCXO
++        case 1: return 600000000u;  // GPLL0_OUT_MAIN
++        case 6: return 300000000u;  // GPLL0_OUT_EVEN
++        default: return 0u;
++    }
++}
++
++inline uint32_t decodeDfsLevelHz(uint32_t cfg, uint32_t mReg, uint32_t nReg) {
++    const uint32_t parentHz = decodeParentMap0Hz((cfg >> 8) & 7u);
++    if (!parentHz) return 0u;
++    const uint32_t hdiv = cfg & 0x1fu;
++    const uint32_t mode = (cfg >> 12) & 3u;
++    uint64_t rate = (uint64_t(parentHz) * 2ULL) / uint64_t(hdiv + 1u);
++    if (mode != 0u) {
++        const uint32_t m = mReg & 0xffffu;
++        const uint32_t nMinusM = (~nReg) & 0xffffu;
++        const uint32_t n = m + nMinusM;
++        if (!m || !n) return 0u;
++        rate = (rate * uint64_t(m)) / uint64_t(n);
++    }
++    return uint32_t(rate);
++}
++
++inline uint32_t decodeFifoDepth(uint32_t hwParam0, uint32_t qupVer) {
++    const uint32_t maj = qupVer >> 28;
++    const uint32_t min = (qupVer >> 16) & 0xfffu;
++    const bool wide = (maj == 3u && min >= 10u) || maj > 3u;
++    return (hwParam0 >> 16) & (wide ? 0xffu : 0x3fu);
++}
++
++inline uint32_t decodeFifoWidth(uint32_t hwParam0) {
++    return (hwParam0 >> 24) & 0x3fu;
++}
++
++inline uint32_t decodeProto(uint32_t fwRev) {
++    return (fwRev >> 8) & 0xffu;
++}
++
++inline ClockChoice chooseSpiClock(uint32_t targetHz, const uint32_t *levels, unsigned count, bool isDfs) {
++    ClockChoice best{};
++    if (!targetHz || !levels || !count) return best;
++    uint32_t bestDelta = 0xffffffffu;
++    for (unsigned i = 0; i < count; ++i) {
++        const uint32_t src = levels[i];
++        if (!src) continue;
++        uint32_t div = (src + targetHz - 1u) / targetHz;
++        if (div < 1u) div = 1u;
++        if (div > kClkDivMax) div = kClkDivMax;
++        const uint32_t actual = src / div;
++        if (!actual || actual > targetHz) continue;
++        const uint32_t delta = targetHz - actual;
++        if (!best.ok || delta < bestDelta || (delta == bestDelta && src < best.sourceHz)) {
++            best.ok = true;
++            best.dfs = isDfs;
++            best.level = i;
++            best.sourceHz = src;
++            best.divider = div;
++            best.actualHz = actual;
++            best.serClkCfg = (div << kClkDivShift) | kSerClkEnable;
++            bestDelta = delta;
++        }
++    }
++    return best;
++}
++
++// Pure-logic polling FIFO transfer engine (testable on host with fake MMIO!).
++// Streams optional 1- or 2-byte prefix + payload without heap or large stack buffers.
++template <typename Rd, typename Wr, typename NowUs, typename DelayUs>
++inline bool fifoTransfer(Rd &&rd, Wr &&wr, NowUs &&nowUs, DelayUs &&delayUs,
++                         uint32_t txFifoDepth,
++                         const uint8_t *txPrefix, unsigned txPrefixLen,
++                         const uint8_t *txData, unsigned txDataLen,
++                         uint8_t *rxOut, unsigned rxSkip, unsigned rxWant,
++                         uint32_t timeoutUs = 25000u) {
++    const unsigned txTotal = txPrefixLen + txDataLen;
++    const unsigned rxTotal = rxWant ? (rxSkip + rxWant) : 0u;
++    if (!txTotal && !rxTotal) return true;
++    const bool doTx = txTotal > 0u;
++    const bool doRx = rxTotal > 0u;
++    const unsigned xferLen = (txTotal > rxTotal) ? txTotal : rxTotal;
++    if (xferLen > 0xffffffu || txFifoDepth < 4u) return false;
++
++    const uint64_t tStart = nowUs();
++    while (rd(kGeniStatus) & kMCmdActive) {
++        if (nowUs() - tStart > 5000u) return false;
++        delayUs(1u);
++    }
++
++    wr(kTxWatermark, 0u);
++    wr(kMIrqClear, 0xffffffffu);
++
++    uint32_t opcode = 0u;
++    if (doTx && doRx) {
++        opcode = kSpiCmdTxRx;
++        wr(kSpiTxTransLen, xferLen);
++        wr(kSpiRxTransLen, xferLen);
++    } else if (doTx) {
++        opcode = kSpiCmdTxOnly;
++        wr(kSpiTxTransLen, xferLen);
++    } else {
++        opcode = kSpiCmdRxOnly;
++        wr(kSpiRxTransLen, xferLen);
++    }
++
++    wr(kMCmd0, opcode << kOpcodeShift);
++
++    unsigned txSent = 0u;
++    unsigned rxGot = 0u;
++    const unsigned txGoal = doTx ? xferLen : 0u;
++    const unsigned rxGoal = doRx ? xferLen : 0u;
++
++    auto nextTxByte = [&](unsigned idx) -> uint8_t {
++        if (idx < txPrefixLen) return txPrefix[idx];
++        const unsigned di = idx - txPrefixLen;
++        if (txData && di < txDataLen) return txData[di];
++        return 0u;
++    };
++
++    auto pushTx = [&]() {
++        if (txSent >= txGoal) return;
++        uint32_t used = rd(kTxFifoStatus) & kTxWordsMask;
++        while (txSent < txGoal && used < txFifoDepth) {
++            uint32_t w = 0u;
++            const unsigned n = (txGoal - txSent >= 4u) ? 4u : (txGoal - txSent);
++            for (unsigned b = 0; b < n; ++b) {
++                w |= uint32_t(nextTxByte(txSent + b)) << (8u * b);
++            }
++            wr(kTxFifo, w);
++            txSent += n;
++            ++used;
++        }
++    };
++
++    auto drainRx = [&]() {
++        if (rxGot >= rxGoal) return;
++        uint32_t words = rd(kRxFifoStatus) & kRxWordsMask;
++        while (words > 0u && rxGot < rxGoal) {
++            const uint32_t w = rd(kRxFifo);
++            const unsigned n = (rxGoal - rxGot >= 4u) ? 4u : (rxGoal - rxGot);
++            for (unsigned b = 0; b < n; ++b) {
++                const unsigned idx = rxGot + b;
++                if (idx >= rxSkip && idx - rxSkip < rxWant) {
++                    rxOut[idx - rxSkip] = uint8_t(w >> (8u * b));
++                }
++            }
++            rxGot += n;
++            --words;
++        }
++    };
++
++    bool cmdDone = false;
++    while (true) {
++        pushTx();
++        drainRx();
++        const uint32_t irq = rd(kMIrqStatus);
++        if (irq & kMCmdDone) {
++            cmdDone = true;
++            wr(kMIrqClear, irq);
++            drainRx();
++            if (txSent >= txGoal && rxGot >= rxGoal) return true;
++            // Final small settle if last RX word is still committing to FIFO status
++            for (unsigned r = 0; r < 16u && rxGot < rxGoal; ++r) {
++                delayUs(1u);
++                drainRx();
++            }
++            return txSent >= txGoal && rxGot >= rxGoal;
++        }
++        if (irq & (kMCmdCancel | kMCmdAbort)) {
++            wr(kMIrqClear, irq);
++            return false;
++        }
++        if (nowUs() - tStart > timeoutUs) {
++            // Cancel/abort stuck command cleanly
++            wr(kMCmdCtrl, kCmdCancel);
++            delayUs(10u);
++            if (rd(kGeniStatus) & kMCmdActive) {
++                wr(kMCmdCtrl, kCmdAbort);
++                delayUs(10u);
++            }
++            wr(kMIrqClear, 0xffffffffu);
++            return false;
++        }
++        if (txSent >= txGoal && rxGot >= rxGoal && !cmdDone) {
++            delayUs(1u);
++        }
++    }
++}
++
++}  // namespace erhaitouch::genispi
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index 1c7569d..5ea9713 100644
+index 1c7569d..eeadab2 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
-@@ -39,14 +39,16 @@
+@@ -38,15 +38,19 @@
+ #include "TouchNative.h"
  #include "TouchInject.h"
  #include "TouchSpiTiming.h"
++#include "GeniSpi.h"
  #include "StylusHid.h"
 +#include "EldenPen.h"
 +#include "VirtualKbdHid.h"
@@ -349,13 +644,38 @@ index 1c7569d..5ea9713 100644
 -extern "C" void sm8750_cpu_input_boost(void);
 +static inline void sm8750_cpu_input_boost(void) {}
  extern "C" void sm8750_gpu_input_boost(void);
++extern "C" volatile uint32_t sm8750_gcc_vote_owner;
  
 -static_assert(erhai::height == erhaitouchboard::panel_width && erhai::width == erhaitouchboard::panel_height,
 +static_assert(erhai::width == erhaitouchboard::panel_width && erhai::height == erhaitouchboard::panel_height,
                "NT36536 sensor axes must match board.toml panel active size");
  
  namespace {
-@@ -130,13 +132,21 @@ constexpr uint32_t kStylusVendorId = 0x1af4, kStylusProductId = 0x5055;
+@@ -67,6 +71,10 @@ struct Pin {
+         regs[0] = (control & ~0x3ffu) | (drive << 6) | (unsigned(out) << 9) |
+                   ((control & (1u << 11)) ? (1u << 12) : 0u);
+     }
++    void configureFunc(unsigned func, unsigned drive, unsigned pull) {
++        regs[0] = (control & ~0x3ffu) | (pull & 3u) | ((func & 0xfu) << 2) |
++                  ((drive & 7u) << 6) | ((control & (1u << 11)) ? (1u << 12) : 0u);
++    }
+     void set(bool high) {
+         regs[1] = high ? 2 : 0;
+         __builtin_arm_dsb(0xf);
+@@ -94,6 +102,12 @@ uint64_t nowMs() {
+     return ns / 1000000;
+ }
+ 
++uint64_t nowUs() {
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    return ns / 1000;
++}
++
+ uint32_t bootArgU32(const char *name, uint32_t fallback) {
+     uint32_t value = fallback;
+     return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : fallback;
+@@ -130,13 +144,21 @@ constexpr uint32_t kStylusVendorId = 0x1af4, kStylusProductId = 0x5055;
  class ErhaiStylusHID : public IOHIDDevice {
      OSDeclareDefaultStructors(ErhaiStylusHID)
  public:
@@ -378,7 +698,7 @@ index 1c7569d..5ea9713 100644
      OSNumber *newVendorIDNumber() const override{return OSNumber::withNumber(kStylusVendorId,32);}
      OSNumber *newProductIDNumber() const override{return OSNumber::withNumber(kStylusProductId,32);}
      OSNumber *newPrimaryUsagePageNumber() const override{return OSNumber::withNumber(0x0d,32);}
-@@ -145,18 +155,22 @@ public:
+@@ -145,18 +167,22 @@ public:
  OSDefineMetaClassAndStructors(ErhaiStylusHID,IOHIDDevice)
  
  // Standard HID Digitizer / Touch Screen (TouchScreenHid.h) for macOS 27.3's direct-touch stack.
@@ -405,7 +725,7 @@ index 1c7569d..5ea9713 100644
      OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(kScreenVendorId, 32); }
      OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(kScreenProductId, 32); }
      OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kScreenLocationId, 32); }
-@@ -165,6 +179,349 @@ public:
+@@ -165,6 +191,349 @@ public:
  };
  OSDefineMetaClassAndStructors(ErhaiTouchScreenHID, IOHIDDevice)
  
@@ -755,7 +1075,7 @@ index 1c7569d..5ea9713 100644
  class ErhaiTouchHID : public IOService {
      OSDeclareDefaultStructors(ErhaiTouchHID)
      Pin bus[4]{}, interrupt{};
-@@ -173,7 +530,8 @@ class ErhaiTouchHID : public IOService {
+@@ -173,7 +542,8 @@ class ErhaiTouchHID : public IOService {
      IONotifier *sleepNotifier = nullptr;
      void *pendingSleepRef = nullptr;
      volatile uint32_t stopping = 0, running = 0;
@@ -765,7 +1085,7 @@ index 1c7569d..5ea9713 100644
      bool configured = false, wide = false, recoveryPending = false;
      uint8_t bootFwVer = 0;
      erhaitouch::TouchWakeMachine wakeState{};
-@@ -203,6 +561,8 @@ class ErhaiTouchHID : public IOService {
+@@ -203,6 +573,8 @@ class ErhaiTouchHID : public IOService {
      PatRotation rotation{};
      bool contactsDown = false;
      ErhaiStylusHID *pen=nullptr;
@@ -774,7 +1094,7 @@ index 1c7569d..5ea9713 100644
      erhaitouch::stylus::NtPen penCodec{};
      uint32_t penWanted=0;
      uint8_t penApplied=0;
-@@ -210,15 +570,22 @@ class ErhaiTouchHID : public IOService {
+@@ -210,15 +582,29 @@ class ErhaiTouchHID : public IOService {
      uint8_t penReport[10]={1};
      uint32_t penAngle=0;
      IOBufferMemoryDescriptor *screenReportBuf = nullptr, *penReportBuf = nullptr;
@@ -790,6 +1110,13 @@ index 1c7569d..5ea9713 100644
 +    erhaitouch::eldenpen::Decoder eldenPenCodec{};
 +    uint32_t eldenPenRangeDrops = 0;
 +    uint8_t eldenPenBatteryRaw = 0;
++
++    // Hardware QUPv3_1 GENI SE4 SPI4 (0x00a90000) with automatic GPIO bit-bang fallback (P-NEG-5).
++    IOMemoryMap *geniGccMap = nullptr, *geniQupMap = nullptr, *geniSeMap = nullptr;
++    volatile uint32_t *geniGcc = nullptr, *geniQup = nullptr, *geniSe = nullptr;
++    bool geniRequested = true, geniActive = false, geniFallback = false;
++    uint32_t geniFifoDepth = 0, geniClockHz = 0, geniFailCount = 0;
++    char geniInfo[128]{};
  
      // Native multi-touch screen (TouchScreenHid.h, TouchNative.h) and dev-only injection
      // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311, 8 ms frame step).
@@ -798,7 +1125,7 @@ index 1c7569d..5ea9713 100644
      static constexpr uint32_t injectPeriodMs = 8;
      ErhaiTouchScreenHID *screen = nullptr;
      IOService *eventService = nullptr;
-@@ -313,6 +680,10 @@ class ErhaiTouchHID : public IOService {
+@@ -313,21 +699,246 @@ class ErhaiTouchHID : public IOService {
          const uint64_t start = readCntvct();
          while (readCntvct() - start < halfCycleTicks) {}
      }
@@ -809,10 +1136,37 @@ index 1c7569d..5ea9713 100644
      void waitHalfCycleAfterLoad(uint32_t dep) const {
          const uint64_t start = readCntvctAfter(dep);
          while (readCntvct() - start < halfCycleTicks) {}
-@@ -326,6 +697,13 @@ class ErhaiTouchHID : public IOService {
+     }
++    void waitHalfCycleFastRxLow() const {
++        __asm__ volatile("dsb nshst" ::: "memory");
++        const uint64_t start = readCntvct();
++        while (readCntvct() - start < fastHalfCycleTicks) {}
++    }
+     struct FastSpiOps {
+         ErhaiTouchHID *self;
++        mutable uint64_t highStart = 0;
+         void setMosi(bool high) const { self->bus[mosi-miso].setRaw(high); }
+-        void setClk(bool high) const { self->bus[clk-miso].setRaw(high); }
++        void setClk(bool high) const {
++            if (high) highStart = readCntvct();
++            self->bus[clk-miso].setRaw(high);
++        }
+         uint32_t readMiso() const { return self->bus[0].regs[1]; }
+-        void paceLow() const { self->waitHalfCycle(); }
++        void paceLow() const {
++            if (self->badChecksums == 0) self->waitHalfCycleFastRxLow();
++            else self->waitHalfCycle();
++        }
          void paceHigh() const { self->waitHalfCycle(); }
-         void paceHighAfterLoad(uint32_t dep) const { self->waitHalfCycleAfterLoad(dep); }
+-        void paceHighAfterLoad(uint32_t dep) const { self->waitHalfCycleAfterLoad(dep); }
++        void paceHighAfterLoad(uint32_t dep) const {
++            const uint64_t now = readCntvctAfter(dep);
++            if (self->badChecksums == 0 && highStart && (now - highStart >= self->halfCycleTicks)) return;
++            while (readCntvct() - now < self->halfCycleTicks) {}
++        }
      };
+-    void begin() { bus[cs-miso].set(false); IODelay(2); }
+-    void end() { waitHalfCycle(); bus[cs-miso].set(true); IODelay(2); }
 +    struct BulkTxSpiOps {
 +        ErhaiTouchHID *self;
 +        void setMosi(bool high) const { self->bus[mosi-miso].setRaw(high); }
@@ -820,14 +1174,246 @@ index 1c7569d..5ea9713 100644
 +        void paceLow() const { self->waitHalfCycleFastTx(); }
 +        void paceHigh() const { self->waitHalfCycleFastTx(); }
 +    };
-     void begin() { bus[cs-miso].set(false); IODelay(2); }
-     void end() { waitHalfCycle(); bus[cs-miso].set(true); IODelay(2); }
++    void begin() { bus[cs-miso].set(false); IODelay(geniActive ? 1 : 2); }
++    void end() { if (!geniActive) waitHalfCycle(); bus[cs-miso].set(true); IODelay(geniActive ? 1 : 2); }
++
++    static uint32_t mmioRd(volatile uint32_t *base, uint32_t off) { return base[off >> 2]; }
++    static void mmioWr(volatile uint32_t *base, uint32_t off, uint32_t v) {
++        base[off >> 2] = v;
++        __builtin_arm_dsb(0xf);
++    }
++    bool geniVoteGcc(uint32_t bits) {
++        if (!geniGcc) return false;
++        constexpr uint32_t kTag = 0x54434831u;  // "TCH1"
++        bool locked = false;
++        for (unsigned i = 0; i < 5000; ++i) {
++            uint32_t expected = 0;
++            if (__atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &expected, kTag, 0,
++                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++                locked = true;
++                break;
++            }
++            IODelay(10);
++        }
++        const uint32_t cur = mmioRd(geniGcc, erhaitouch::genispi::kGccQup1Vote);
++        if ((cur & bits) != bits) mmioWr(geniGcc, erhaitouch::genispi::kGccQup1Vote, cur | bits);
++        if (locked) {
++            uint32_t expected = kTag;
++            __atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &expected, 0u, 0,
++                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++        }
++        return true;
++    }
++    bool geniWaitCbcr(uint32_t cbcr, bool hwcg) {
++        for (unsigned i = 0; i < 2000; ++i) {
++            const uint32_t v = mmioRd(geniGcc, cbcr);
++            if (!(v & erhaitouch::genispi::kCbcrClkOff) || (hwcg && (v & erhaitouch::genispi::kCbcrHwCtl)))
++                return true;
++            IODelay(1);
++        }
++        return false;
++    }
++    void configureBitbangPins() {
++        for (unsigned i = 0; i < 4; ++i) {
++            bus[i].configure(i % 2 ? 1 : 2, false);
++            bus[i].regs[2] = bus[i].intr & ~0x81u;
++        }
++        __builtin_arm_dsb(0xf);
++        bus[cs-miso].set(true); bus[clk-miso].set(false); bus[mosi-miso].set(false);
++        bus[cs-miso].configure(1, true);
++        bus[clk-miso].configure(2, true);
++        bus[mosi-miso].configure(1, true);
++        __builtin_arm_dsb(0xf);
++    }
++    void configureGeniPins() {
++        // Keep GPIO51 (CS) as software GPIO output HIGH; mux GPIO48..50 to qup1_se4 (func=1, pull-down).
++        bus[cs-miso].set(true);
++        bus[cs-miso].configure(1, true);
++        bus[cs-miso].regs[2] = bus[cs-miso].intr & ~0x81u;
++        for (unsigned i = 0; i < 3; ++i) {
++            bus[i].configureFunc(1u, i == 2 ? 2u : 1u, 1u);
++            bus[i].regs[2] = bus[i].intr & ~0x81u;
++        }
++        __builtin_arm_dsb(0xf);
++    }
++    void geniPublishMode() {
++        const char *mode = geniActive ? "geni-se4-fifo" : (geniFallback ? "bitbang-fallback" : "bitbang");
++        setProperty("TouchSpiMode", mode);
++        setProperty("TouchSpiClockHz", uint64_t(geniActive ? geniClockHz : 0u), 32);
++        if (geniInfo[0]) setProperty("TouchGeniInfo", geniInfo);
++    }
++    bool geniConfigureHw() {
++        using namespace erhaitouch::genispi;
++        if (!geniGcc || !geniQup || !geniSe) return false;
++        // 1. Vote QUP1 wrapper clocks first
++        const uint32_t wrapBits = kVoteMAhb | kVoteSAhb | kVoteCore | kVoteCore2x;
++        geniVoteGcc(wrapBits);
++        for (unsigned i = 0; i < 4; ++i) {
++            if (!geniWaitCbcr(kBranches[i].cbcr, kBranches[i].hwcg)) {
++                snprintf(geniInfo, sizeof(geniInfo), "cbcr-timeout:%s", kBranches[i].name);
++                return false;
++            }
++        }
++        // 2. Configure or read S4 RCG (0x183dc)
++        const uint32_t dfsCmd = mmioRd(geniGcc, kRcgS4 + kRcgDfsCmd);
++        const bool dfsOn = (dfsCmd & 1u) != 0u;
++        uint32_t levels[kRcgDfsLevels]{};
++        unsigned levelCount = 0;
++        if (dfsOn) {
++            for (unsigned l = 0; l < kRcgDfsLevels; ++l) {
++                const uint32_t cfg = mmioRd(geniGcc, kRcgS4 + kRcgDfsPerf + 4u * l);
++                const uint32_t m = mmioRd(geniGcc, kRcgS4 + kRcgDfsM + 4u * l);
++                const uint32_t n = mmioRd(geniGcc, kRcgS4 + kRcgDfsN + 4u * l);
++                levels[l] = decodeDfsLevelHz(cfg, m, n);
++            }
++            levelCount = kRcgDfsLevels;
++        } else {
++            const bool gpll0Locked = (mmioRd(geniGcc, kGccGpll0Status) & (1u << 31)) != 0u;
++            const uint32_t cfgVal = gpll0Locked ? ((1u << 8) | 11u) : ((0u << 8) | 1u);  // 100 MHz or 19.2 MHz
++            mmioWr(geniGcc, kRcgS4 + kRcgM, 0u);
++            mmioWr(geniGcc, kRcgS4 + kRcgN, 0u);
++            mmioWr(geniGcc, kRcgS4 + kRcgD, 0u);
++            mmioWr(geniGcc, kRcgS4 + kRcgCfg, cfgVal);
++            mmioWr(geniGcc, kRcgS4 + kRcgCmd, mmioRd(geniGcc, kRcgS4 + kRcgCmd) | kRcgCmdUpdate);
++            for (unsigned i = 0; i < 500; ++i) {
++                if (!(mmioRd(geniGcc, kRcgS4 + kRcgCmd) & kRcgCmdUpdate)) break;
++                IODelay(1);
++            }
++            levels[0] = gpll0Locked ? 100000000u : 19200000u;
++            levelCount = 1u;
++        }
++        const ClockChoice clk = chooseSpiClock(spiMaxHz, levels, levelCount, dfsOn);
++        if (!clk.ok) {
++            snprintf(geniInfo, sizeof(geniInfo), "no-clk dfs=%u l0=%u", dfsOn ? 1u : 0u, levels[0]);
++            return false;
++        }
++        // 3. Vote S4 branch clock and wait for CLK_OFF == 0
++        geniVoteGcc(kVoteS4);
++        if (!geniWaitCbcr(kBranches[4].cbcr, kBranches[4].hwcg)) {
++            snprintf(geniInfo, sizeof(geniInfo), "cbcr-timeout:s4");
++            return false;
++        }
++        // 4. Inspect QUP1 & SE4 identity/FIFO availability
++        const uint32_t qupVer = mmioRd(geniQup, kQupHwVer);
++        const uint32_t fwRev = mmioRd(geniSe, kFwRevision);
++        const uint32_t proto = decodeProto(fwRev);
++        const uint32_t ifDis = mmioRd(geniSe, kIfDisable);
++        const uint32_t hw0 = mmioRd(geniSe, kHwParam0);
++        const uint32_t depth = decodeFifoDepth(hw0, qupVer);
++        const uint32_t width = decodeFifoWidth(hw0);
++        snprintf(geniInfo, sizeof(geniInfo), "ver=%08x fw=%08x proto=%u ifdis=%x fifo=%ux%ub clk=%u/%u(dfs=%u,l=%u)",
++                 qupVer, fwRev, proto, ifDis, depth, width, clk.sourceHz, clk.divider, dfsOn ? 1u : 0u, clk.level);
++        IOLog("ErhaiTouch: GENI SE4 probe %s\n", geniInfo);
++        if (proto != kProtoSpi || (ifDis & kFifoIfDisable) || depth < 8u || width != 32u) {
++            return false;
++        }
++        geniFifoDepth = depth;
++        geniClockHz = clk.actualHz;
++        // 5. Program GENI SE4 FIFO + SPI Mode 0, 8-bit MSB-first, software CS
++        mmioWr(geniSe, kGsiEventEn, 0u);
++        mmioWr(geniSe, kMIrqClear, 0xffffffffu);
++        mmioWr(geniSe, kSIrqClear, 0xffffffffu);
++        mmioWr(geniSe, kDmaTxIrqClr, 0xffffffffu);
++        mmioWr(geniSe, kDmaRxIrqClr, 0xffffffffu);
++        mmioWr(geniSe, kCgcCtrl, mmioRd(geniSe, kCgcCtrl) | kDefaultCgc);
++        mmioWr(geniSe, kDmaGeneralCfg, mmioRd(geniSe, kDmaGeneralCfg) | kDmaCgcOn);
++        mmioWr(geniSe, kOutputCtrl, mmioRd(geniSe, kOutputCtrl) | kDefaultOutputCtrl);
++        mmioWr(geniSe, kForceDefault, 1u);
++        mmioWr(geniSe, kSeIrqEn, 0u);  // polled: keep GIC silent, status latches via M_IRQ_EN
++        mmioWr(geniSe, kDmaModeEn, 0u);
++        mmioWr(geniSe, kRxWatermark, depth > 3u ? depth - 3u : 1u);
++        mmioWr(geniSe, kRxRfrWatermark, depth > 2u ? depth - 2u : 1u);
++        mmioWr(geniSe, kMIrqEn, mmioRd(geniSe, kMIrqEn) | kMCommonIrqs | kMCmdDone);
++        mmioWr(geniSe, kSIrqEn, 0u);
++        mmioWr(geniSe, kTxPack0, kSpiPackCfg0);
++        mmioWr(geniSe, kTxPack1, kSpiPackCfg1);
++        mmioWr(geniSe, kRxPack0, kSpiPackCfg0);
++        mmioWr(geniSe, kRxPack1, kSpiPackCfg1);
++        mmioWr(geniSe, kByteGran, kSpiByteGran);
++        mmioWr(geniSe, kSpiWordLen, kSpiWordLen8);
++        mmioWr(geniSe, kSpiLoopback, 0u);
++        mmioWr(geniSe, kSpiDemuxSel, 0u);
++        mmioWr(geniSe, kSpiCpha, 0u);
++        mmioWr(geniSe, kSpiCpol, 0u);
++        mmioWr(geniSe, kSpiDemuxOutInv, 0u);
++        mmioWr(geniSe, kSpiTransCfg, 0u);
++        mmioWr(geniSe, kSpiPrePostDly, 0u);
++        mmioWr(geniSe, kSpiDelayCnt, 0u);
++        mmioWr(geniSe, kClkSel, clk.level & 7u);
++        mmioWr(geniSe, kSerMClkCfg, clk.serClkCfg);
++        return true;
++    }
++    bool geniInit() {
++        using namespace erhaitouch::genispi;
++        auto mapReg = [](uint64_t phys, uint64_t len, IOMemoryMap *&map, volatile uint32_t *&va) -> bool {
++            if (map && va) return true;
++            auto *mem = IODeviceMemory::withRange(phys, len);
++            map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++            OSSafeReleaseNULL(mem);
++            if (!map) return false;
++            va = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++            return true;
++        };
++        if (!mapReg(kGccBase, kGccBytes, geniGccMap, geniGcc) ||
++            !mapReg(kQup1Base, kQup1Bytes, geniQupMap, geniQup) ||
++            !mapReg(kSe4Base, kSe4Bytes, geniSeMap, geniSe)) {
++            snprintf(geniInfo, sizeof(geniInfo), "mmio-map-failed");
++            return false;
++        }
++        return geniConfigureHw();
++    }
++    bool geniXfer(const uint8_t *txPrefix, unsigned txPrefixLen,
++                  const uint8_t *txData, unsigned txDataLen,
++                  uint8_t *rxOut, unsigned rxSkip, unsigned rxWant) {
++        const bool ok = erhaitouch::genispi::fifoTransfer(
++            [&](uint32_t off) { return mmioRd(geniSe, off); },
++            [&](uint32_t off, uint32_t v) { mmioWr(geniSe, off, v); },
++            []() { return nowUs(); },
++            [](uint32_t us) { IODelay(us); },
++            geniFifoDepth, txPrefix, txPrefixLen, txData, txDataLen, rxOut, rxSkip, rxWant);
++        if (!ok) ++geniFailCount;
++        return ok;
++    }
  
-@@ -374,6 +752,16 @@ class ErhaiTouchHID : public IOService {
+     // Physical input samples during the trim address byte, including idle CS.
+     // Each bit corresponds to MISO, MOSI, CLK or CS in ascending pin order.
+@@ -355,6 +966,13 @@ class ErhaiTouchHID : public IOService {
+         return rx;
+     }
+     void selectPage(uint32_t address) {
++        if (geniActive) {
++            const uint8_t p[3] = {0xffu, uint8_t(address >> 15), uint8_t(address >> 7)};
++            begin();
++            geniXfer(p, 3u, nullptr, 0u, nullptr, 0u, 0u);
++            end();
++            return;
++        }
+         begin();
+         FastSpiOps ops{this};
+         bool mosiHigh = true;
+@@ -366,6 +984,13 @@ class ErhaiTouchHID : public IOService {
+     }
+     void write(uint32_t addr, const uint8_t *data, unsigned size) {
+         selectPage(addr);
++        if (geniActive) {
++            const uint8_t hdr = uint8_t(0x80u | (addr & 0x7fu));
++            begin();
++            geniXfer(&hdr, 1u, data, size, nullptr, 0u, 0u);
++            end();
++            return;
++        }
+         begin();
+         FastSpiOps ops{this};
+         bool mosiHigh = true;
+@@ -374,6 +999,20 @@ class ErhaiTouchHID : public IOService {
          for (unsigned n = 0; n < size; ++n) spiWriteByte(ops, data[n], mosiHigh);
          end();
      }
 +    void writeFast(uint32_t addr, const uint8_t *data, unsigned size) {
++        if (geniActive) {
++            write(addr, data, size);
++            return;
++        }
 +        selectPage(addr);
 +        begin();
 +        BulkTxSpiOps ops{this};
@@ -840,7 +1426,21 @@ index 1c7569d..5ea9713 100644
      void word(uint32_t addr, uint32_t value, unsigned size = 1) {
          uint8_t data[4];
          for (unsigned i = 0; i < size; ++i) data[i] = value >> (8*i);
-@@ -515,6 +903,7 @@ void ErhaiTouchHID::publishNativeProps() {
+@@ -381,6 +1020,13 @@ class ErhaiTouchHID : public IOService {
+     }
+     void read(uint32_t addr, uint8_t *data, unsigned size) {
+         selectPage(addr);
++        if (geniActive) {
++            const uint8_t hdr[2] = {uint8_t(addr & 0x7fu), 0u};
++            begin();
++            geniXfer(hdr, 2u, nullptr, 0u, data, 2u, size);
++            end();
++            return;
++        }
+         begin();
+         FastSpiOps ops{this};
+         bool mosiHigh = false;
+@@ -515,6 +1161,7 @@ void ErhaiTouchHID::publishNativeProps() {
      setProperty("ErhaiTouchNativeCancels", uint64_t(nativeRouter.cancels), 64);
      setProperty("ErhaiTouchNativePalms", uint64_t(nativeRouter.palms), 64);
      setProperty("ErhaiTouchNativeMaxFingers", uint64_t(nativeRouter.maxFingers), 64);
@@ -848,7 +1448,7 @@ index 1c7569d..5ea9713 100644
      setProperty("ErhaiTouchInjectEnabled", injectEnabled);
      if (injectEnabled) {
          setProperty("ErhaiTouchInjectPlayed", uint64_t(injectPlayed), 64);
-@@ -583,6 +972,7 @@ bool ErhaiTouchHID::publishNative() {
+@@ -583,6 +1230,7 @@ bool ErhaiTouchHID::publishNative() {
          IOLog("ErhaiTouch: native screen init failed\n");
          return false;
      }
@@ -856,7 +1456,7 @@ index 1c7569d..5ea9713 100644
      s->setProperty("Built-In", true);
      s->setProperty("DisplayIntegrated", true);
      s->setProperty("DigitizerCollectionDispatch", true);
-@@ -740,17 +1130,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+@@ -740,17 +1388,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
      unsigned mask = 0;
      NativeContact nc[10];
      unsigned outCount = 0;
@@ -887,7 +1487,7 @@ index 1c7569d..5ea9713 100644
      deliverNative(no);
  }
  
-@@ -858,73 +1259,136 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
+@@ -858,73 +1517,147 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
  }
  
  bool ErhaiTouchHID::download(const uint8_t *image) {
@@ -922,12 +1522,23 @@ index 1c7569d..5ea9713 100644
 +            IOSleep(5);
 +            write(0x1fb104, zeros, sizeof(zeros));
 +            // Linux leaves the trim page selected between the dummy write and read.
-+            sampleBus(8);
-+            begin();
-+            addressRx = byte<true>(0x04);
-+            dummyRx = byte(0);
-+            for (auto &v : id) v = byte(0);
-+            end();
++            if (geniActive) {
++                const uint8_t hdr[2] = {0x04u, 0x00u};
++                uint8_t rxAll[8]{};
++                begin();
++                geniXfer(hdr, 2u, nullptr, 0u, rxAll, 0u, 8u);
++                end();
++                addressRx = rxAll[0];
++                dummyRx = rxAll[1];
++                memcpy(id, rxAll + 2, 6);
++            } else {
++                sampleBus(8);
++                begin();
++                addressRx = byte<true>(0x04);
++                dummyRx = byte(0);
++                for (auto &v : id) v = byte(0);
++                end();
++            }
 +            return id[0] == expected[0] && memcmp(id + 3, expected + 3, 3) == 0;
 +        },
 +        [](unsigned ms) { IOSleep(ms); },
@@ -1071,7 +1682,7 @@ index 1c7569d..5ea9713 100644
      const uint64_t t0 = mach_absolute_time();
      read(0x130900, frame, frameBytes);
      uint64_t ns = 0;
-@@ -952,7 +1416,32 @@ bool ErhaiTouchHID::report() {
+@@ -952,7 +1685,32 @@ bool ErhaiTouchHID::report() {
          ++badChecksums;
          return true;
      }
@@ -1105,7 +1716,7 @@ index 1c7569d..5ea9713 100644
          const uint8_t penId = frame[65];
          erhaitouch::stylus::PenSample sample;
          const auto kind = penCodec.decodeFrame(frame, sizeof(frame), sample);
-@@ -980,7 +1469,7 @@ bool ErhaiTouchHID::report() {
+@@ -980,7 +1738,7 @@ bool ErhaiTouchHID::report() {
          int y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
          if (x >= width || y >= height) continue;
          mask |= 1u << (id - 1);
@@ -1114,7 +1725,7 @@ index 1c7569d..5ea9713 100644
      }
      processContacts(pts, count);
      return true;
-@@ -1013,7 +1502,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -1013,7 +1771,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
          self->kickWorker();
          break;
      case kIOMessageSystemWillNotSleep:
@@ -1127,7 +1738,34 @@ index 1c7569d..5ea9713 100644
          __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
          self->kickWorker();
          break;
-@@ -1091,6 +1585,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -1044,7 +1807,25 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
+     IOBufferMemoryDescriptor *owned = nullptr;
+     IOBufferMemoryDescriptor *img = firmware;
+     if (!img) img = owned = loadImage();
+-    const bool ok = img && download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
++    bool ok = false;
++    if (img) {
++        if (geniActive) {
++            if (geniConfigureHw()) {
++                configureGeniPins();
++                ok = download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
++            }
++            if (!ok) {
++                IOLog("ErhaiTouch: GENI SPI reload failed (fails=%u), falling back to GPIO bit-bang\n", geniFailCount);
++                geniActive = false;
++                geniFallback = true;
++                configureBitbangPins();
++                geniPublishMode();
++                ok = download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
++            }
++        } else {
++            ok = download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
++        }
++    }
+     OSSafeReleaseNULL(owned);
+     if (ok && irqPin.ok) irqPin.clear();
+     recoveryPending = !ok;
+@@ -1091,6 +1872,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
          }
      } ops{this};
  
@@ -1136,7 +1774,7 @@ index 1c7569d..5ea9713 100644
      if (recoveryPending) wakeState.requestRecovery();
      const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live());
      recoveryPending = wakeState.forceReload;
-@@ -1215,6 +1711,17 @@ void ErhaiTouchHID::releaseBus() {
+@@ -1215,6 +1998,17 @@ void ErhaiTouchHID::releaseBus() {
      if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
      if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
      if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
@@ -1154,7 +1792,15 @@ index 1c7569d..5ea9713 100644
      if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
      if (configured) {
          interrupt.regs[2]=interrupt.intr;
-@@ -1228,9 +1735,14 @@ void ErhaiTouchHID::releaseBus() {
+@@ -1223,14 +2017,22 @@ void ErhaiTouchHID::releaseBus() {
+         configured=false;
+     }
+     OSSafeReleaseNULL(interrupt.map);
++    OSSafeReleaseNULL(geniSeMap); geniSe = nullptr;
++    OSSafeReleaseNULL(geniQupMap); geniQup = nullptr;
++    OSSafeReleaseNULL(geniGccMap); geniGcc = nullptr;
+     for (auto &pin : bus) OSSafeReleaseNULL(pin.map);
+ }
  
  bool ErhaiTouchHID::start(IOService *provider) {
      injectEnabled = bootArgU32("erhai-touch-inject", 0) != 0;
@@ -1169,7 +1815,54 @@ index 1c7569d..5ea9713 100644
      screenReportBuf = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone);
      if (screenReportBuf) screenReportBuf->setLength(kScreenReportBytes);
      penReportBuf = IOBufferMemoryDescriptor::withCapacity(sizeof(penReport), kIODirectionNone);
-@@ -1269,9 +1781,43 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1242,23 +2044,28 @@ bool ErhaiTouchHID::start(IOService *provider) {
+     for (unsigned i=0; ready && i<4; ++i) ready=bus[i].open(miso+i);
+     if (ready) {
+         configured=true;
+-        // Claim the GPIO mux as inputs, preload CS inactive first, then enable outputs.
+-        for (unsigned i=0; i<4; ++i) {
+-            bus[i].configure(i%2?1:2,false);
+-            // GPIO48..51 carry SPI, never an interrupt in this driver.
+-            bus[i].regs[2] = bus[i].intr & ~0x81u;
+-        }
+-        __builtin_arm_dsb(0xf);
+-        bus[cs-miso].set(true); bus[clk-miso].set(false); bus[mosi-miso].set(false);
+-        bus[cs-miso].configure(1,true);
+-        bus[clk-miso].configure(2,true);
+-        bus[mosi-miso].configure(1,true);
++        geniRequested = bootArgU32("erhai-touch-geni-spi", 1) != 0;
+         interrupt.configure(3,false);
+         __builtin_arm_dsb(0xf);
+         ready = interrupt.hasDirection(false);
+-        for (unsigned i=0; i<4; ++i) ready &= bus[i].hasDirection(i!=0);
+-        if (ready) ready=download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
+-        else IOLog("ErhaiTouch: GPIO mux/direction readback failed\n");
++        if (ready && geniRequested && geniInit()) {
++            geniActive = true;
++            configureGeniPins();
++            if (!download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()))) {
++                IOLog("ErhaiTouch: GENI SE4 download failed (fails=%u), falling back to GPIO bit-bang\n", geniFailCount);
++                geniActive = false;
++                geniFallback = true;
++            }
++        } else if (ready && geniRequested) {
++            IOLog("ErhaiTouch: GENI SE4 unavailable (%s), using GPIO bit-bang\n", geniInfo[0] ? geniInfo : "init-failed");
++            geniFallback = true;
++        }
++        if (ready && !geniActive) {
++            configureBitbangPins();
++            for (unsigned i=0; i<4; ++i) ready &= bus[i].hasDirection(i!=0);
++            if (ready) ready=download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
++            else IOLog("ErhaiTouch: GPIO mux/direction readback failed\n");
++        }
+     }
+     if (!ready) { dumpPins(); releaseBus(); IOLog("ErhaiTouch: controller startup failed\n"); return false; }
+     interrupt.regs[2]=(interrupt.intr & ~0x1fu) | 0x1a;
+@@ -1266,12 +2073,47 @@ bool ErhaiTouchHID::start(IOService *provider) {
+     nativeReset(nativeRouter);
+     setProperty(PAT_PROPERTY, 0ULL, 32);
+     setProperty("Built-In",true);
++    geniPublishMode();
      if (!IOService::start(provider)) { releaseBus(); return false; }
      pen=new ErhaiStylusHID;
      if(!pen || !pen->init()){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
@@ -1636,6 +2329,129 @@ index 0000000..26b03ef
 +    assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::Ignore);
 +
 +    printf("EldenPen AP501U host tests: PASSED\n");
++    return 0;
++}
+diff --git a/drivers/board/erhai/touch/tests/geni_spi_host.cpp b/drivers/board/erhai/touch/tests/geni_spi_host.cpp
+new file mode 100644
+index 0000000..37d8498
+--- /dev/null
++++ b/drivers/board/erhai/touch/tests/geni_spi_host.cpp
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include <vector>
++#include "../GeniSpi.h"
++
++using namespace erhaitouch::genispi;
++
++struct FakeSe {
++    uint32_t txLen = 0, rxLen = 0, cmd0 = 0, irqStat = 0, status = 0;
++    std::vector<uint8_t> txWire;
++    std::vector<uint32_t> rxFifo;
++    size_t rxPos = 0;
++    uint64_t ticks = 0;
++
++    void stageRx(const std::vector<uint8_t> &bytes) {
++        rxFifo.clear();
++        rxPos = 0;
++        for (size_t i = 0; i < bytes.size(); i += 4) {
++            uint32_t w = 0;
++            for (size_t b = 0; b < 4 && i + b < bytes.size(); ++b)
++                w |= uint32_t(bytes[i + b]) << (8 * b);
++            rxFifo.push_back(w);
++        }
++    }
++    uint32_t rd(uint32_t off) {
++        switch (off) {
++            case kGeniStatus: return status;
++            case kTxFifoStatus: return 0;
++            case kRxFifoStatus: return uint32_t(rxFifo.size() - rxPos);
++            case kRxFifo: return rxPos < rxFifo.size() ? rxFifo[rxPos++] : 0u;
++            case kMIrqStatus: return irqStat;
++            default: return 0;
++        }
++    }
++    void wr(uint32_t off, uint32_t v) {
++        switch (off) {
++            case kSpiTxTransLen: txLen = v; break;
++            case kSpiRxTransLen: rxLen = v; break;
++            case kMCmd0:
++                cmd0 = v;
++                txWire.clear();
++                irqStat = 0;
++                status = kMCmdActive;
++                break;
++            case kTxFifo: {
++                const size_t rem = txLen - txWire.size();
++                const size_t n = rem < 4 ? rem : 4;
++                for (size_t b = 0; b < n; ++b) txWire.push_back(uint8_t(v >> (8 * b)));
++                if (txWire.size() >= txLen) {
++                    irqStat = kMCmdDone;
++                    status = 0;
++                }
++                break;
++            }
++            case kMIrqClear: irqStat &= ~v; break;
++            default: break;
++        }
++    }
++};
++
++int main() {
++    // 1. Clock choice & DFS decoding
++    assert(decodeDfsLevelHz((1u << 8) | 11u, 0, 0) == 100000000u);  // GPLL0 / 6
++    assert(decodeDfsLevelHz((0u << 8) | 1u, 0, 0) == 19200000u);    // TCXO / 1
++    assert(decodeDfsLevelHz((6u << 8) | 7u, 0, 0) == 75000000u);    // GPLL0_EVEN / 4
++    // M/N mode: 300 MHz * 4 / 15 = 80 MHz -> N-M = 11 -> ~11
++    assert(decodeDfsLevelHz((6u << 8) | 1u | (2u << 12), 4u, ~11u) == 80000000u);
++
++    const uint32_t dfsLevels[] = {19200000u, 50000000u, 100000000u};
++    const auto clk = chooseSpiClock(10000000u, dfsLevels, 3, true);
++    assert(clk.ok && clk.actualHz == 10000000u && clk.divider == 5u && clk.level == 1u);
++
++    // 2. FIFO depth decoding for QUPv3 3.10+ (wide mask)
++    assert(decodeFifoDepth((32u << 24) | (16u << 16), 0x30100000u) == 16u);
++    assert(decodeFifoWidth((32u << 24) | (16u << 16)) == 32u);
++    assert(decodeProto(0x00000102u) == kProtoSpi);
++
++    // 3. Prefixed pure-TX transfer (1 header + 7 bytes = 8 bytes -> 2 FIFO words)
++    FakeSe se{};
++    uint8_t hdr = 0x85;
++    uint8_t payload[7] = {1, 2, 3, 4, 5, 6, 7};
++    bool ok = fifoTransfer(
++        [&](uint32_t o) { return se.rd(o); },
++        [&](uint32_t o, uint32_t v) { se.wr(o, v); },
++        [&]() { return se.ticks++; },
++        [&](uint32_t us) { se.ticks += us; },
++        16u, &hdr, 1u, payload, 7u, nullptr, 0u, 0u);
++    assert(ok);
++    assert((se.cmd0 >> kOpcodeShift) == kSpiCmdTxOnly);
++    assert(se.txLen == 8u && se.txWire.size() == 8u);
++    assert(se.txWire[0] == 0x85 && se.txWire[1] == 1 && se.txWire[7] == 7);
++
++    // 4. Full-duplex TX+RX readAfter2 (2 header bytes + 80 payload bytes = 82 bytes)
++    FakeSe se2{};
++    std::vector<uint8_t> fakeRx(82);
++    fakeRx[0] = 0xde; fakeRx[1] = 0xad;
++    for (size_t i = 0; i < 80; ++i) fakeRx[2 + i] = uint8_t(0x30 + i);
++    se2.stageRx(fakeRx);
++    uint8_t pfx[2] = {0x04, 0x00};
++    uint8_t out[80]{};
++    ok = fifoTransfer(
++        [&](uint32_t o) { return se2.rd(o); },
++        [&](uint32_t o, uint32_t v) { se2.wr(o, v); },
++        [&]() { return se2.ticks++; },
++        [&](uint32_t us) { se2.ticks += us; },
++        16u, pfx, 2u, nullptr, 0u, out, 2u, 80u);
++    assert(ok);
++    assert((se2.cmd0 >> kOpcodeShift) == kSpiCmdTxRx);
++    assert(se2.txLen == 82u && se2.rxLen == 82u && se2.txWire.size() == 82u);
++    assert(se2.txWire[0] == 0x04 && se2.txWire[1] == 0x00 && se2.txWire[81] == 0x00);
++    for (size_t i = 0; i < 80; ++i) assert(out[i] == uint8_t(0x30 + i));
++
++    printf("GENI_SPI_HOST_PASS\n");
 +    return 0;
 +}
 diff --git a/drivers/board/erhai/touch/tests/spi-timing.cpp b/drivers/board/erhai/touch/tests/spi-timing.cpp

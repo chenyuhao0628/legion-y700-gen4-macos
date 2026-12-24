@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`062b5775`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · TB322FC 2-ch `0x09` 500 mA rear torch with zero-sudo menu control · source-level RO-first SDCC2 microSD controller · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C over-temp charge protection · 1.76 TFLOPS Adreno 830 Metal + parallel BO wiring · live-verified AP501U stylus SPI HID · Dual Cameras Front GC08A8 + Rear S5KJNS 30 fps CMIO live streaming, highlight-clip recovery & zero rail leak · `asmb` SIP parity with kernel `0x86f` / `csrutil disabled`)
+> Verified `KNOWN_GOOD` build: **`923cbc89`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · 6 MiB Adreno 830 GPU LLCC + IFPC -28.2% idle power · zero-delay DPU readiness · traffic-adaptive Wi-Fi polling (-20% RTT / +23% UL) · -20.7% touch SPI read latency · 2× ARM NEON camera ISP · zero-churn `elden-refreshd` with dynamic lockscreen display sync · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · 2-ch `0x09` 500 mA rear torch · RO-first SDCC2 microSD · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C charge protection · AP501U stylus · Dual Cameras GC08A8 + S5KJNS 30 fps CMIO · `asmb` SIP parity with kernel `0x86f` / `csrutil disabled`)
 
 ---
 

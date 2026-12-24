@@ -8,7 +8,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | --- | --- |
 | [`boards/elden/board.toml`](../boards/elden/board.toml) | Verified TB322FC hardware spec: panel (`CSOT PP8807HB1-1` `1904×3040` / 16:10 HiDPI), dual USB-C thermistors (`0x747`/`0x147`), sensors (`CB3`, landscape `mount_matrix` / portrait `a-x+y-z`), RTC (`0xb0`), SIP (`lp-sip0=0x6f` + `lp-sip1/2/3=1` + `lp-smb1=1` → `csrutil disabled`), WCD9395 capture, camera `WL2868C`/`GC08A8`/`S5KJNS` |
 | [`config/elden_config.toml`](../config/elden_config.toml) | Partition LBAs (`sda1..sda15` redlines, `sda17..sda19` macOS layout), AVB green-lock rules, Lenovo firmware SHA-256 pins, banned module list, and build profiles |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 41 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, `tests/test_verify_release.py`, and `tests/test_elden_ota.py` |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 42 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, `tests/test_verify_release.py`, and `tests/test_elden_ota.py` |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
 | [`patches/v0.14.1-elden/`](../patches/v0.14.1-elden/series) | Subsystem-split pure-text patch series (8 patches, zero binary placeholders) on top of upstream `v0.14.1` (`f28ed30`) |
@@ -39,7 +39,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
    ```bash
    bash tools/EldenOta/build_elden_ota.sh && bash tools/EldenHaptics/build_elden_haptic.sh
    ```
-   (`elden-ota` backs up to `EFI/DARWIN/BOOT.PREV.BIN` for native UEFI `macos_nvram` 2-fail auto-rollback, clears `ErhaiBootMailbox` `clear-attempts`, and clears `autoLoginUserScreenLocked` unless `--keep-screen-lock` is passed; install `tools/EldenOta/org.elden.boot-healthy.plist` if `org.erhai.boot-healthy.plist` is absent.)
+   (`elden-ota` backs up to `EFI/DARWIN/BOOT.PREV.BIN` for native UEFI `macos_nvram` 2-fail auto-rollback, clears `ErhaiBootMailbox` `clear-attempts`, and clears `autoLoginUserScreenLocked` unless `--keep-screen-lock` is passed; install `tools/EldenOta/org.elden.boot-healthy.plist` once if `org.erhai.boot-healthy.plist` is absent. For subsequent updates to `EldenStatus.app`, `elden-refreshd`, or `elden-ota`, replace the binary/bundle in place and restart with `launchctl kickstart -k`—never delete/rewrite existing `LaunchAgents/*.plist` or `bootout`/`bootstrap`, so macOS BTM preserves its UUID and does not stack duplicate Background Activity alerts.)
 6. **Run all CI & consistency gates**:
    ```bash
    python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests

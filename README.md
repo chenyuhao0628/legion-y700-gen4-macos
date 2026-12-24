@@ -29,7 +29,7 @@
 </div>
 
 > **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  
-> 当前已验证稳定版本：**`062b5775`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` 基线 · 全屏零拷贝 DPU Flip + 2-LM 单配对硬件光标零欠载 · 原子级 `elden-ota` + UEFI `BOOT.PREV.BIN` 自动回滚 · 双 AW86937 线性马达 · 后置手电筒 2 路 `0x09` 500 mA 免 sudo 开关 · 源码级 SDCC2 microSD 只读优先控制器 · 双 AW88461 外放 + WCD9395 双麦 · 80%/40–60%/旁路+45°C过温充放保护 · Adreno 830 1.76 TFLOPS Metal + 并行 BO 锁页 · AP501U 主动笔实机落屏可用 · 前摄 GC08A8 + 后摄 S5KJNS 前后双摄 30 fps CMIO 实时流、高光防粉偏与零漏电 · `asmb` SIP 状态与内核 `0x86f` 一致 `csrutil disabled`）
+> 当前已验证稳定版本：**`923cbc89`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` · DPU 零拷贝与零欠载光标 · 6 MiB GPU LLCC+IFPC 待机降耗 28.2% · Wi-Fi 自适应轮询 · 触控 SPI 提速 20.7% · 相机 ISP NEON 2× · `elden-refreshd` 0 写盘与锁屏分辨率同步 · 原子级 `elden-ota` · 双马达/后置手电/SDCC2 只读 · 双外放+双麦 · 充放保护 · AP501U 主动笔 · 前后双摄 30 fps CMIO · `asmb` SIP `0x86f` 一致）
 
 ---
 

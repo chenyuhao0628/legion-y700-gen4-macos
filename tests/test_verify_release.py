@@ -1614,6 +1614,29 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         for tok in ("lp-sip0 = 0x6f", "lp-sip1 = 1", "lp-sip2 = 1", "lp-sip3 = 1", "lp-smb1 = 1"):
             self.assertIn(tok, b_sec, f"01-board-and-pins.patch missing asmb SIP parity token: {tok}")
 
+    def test_refreshd_dynamic_lockscreen_display_config_sync_invariants(self) -> None:
+        """Pitfall #42 guard: elden-refreshd dynamically mirrors DisplayAnyUserSets to DisplaySets & root ByHost without hardcoding resolutions."""
+        src = (REPO_ROOT / "tools/EldenStatus/elden-refreshd.swift").read_text()
+        for tok in (
+            'kWsDisplayDomain   = "com.apple.windowserver.displays"',
+            'gGopService.property("IOMFBUUID" as CFString)',
+            'func syncLockscreenDisplayConfigIfNeeded()',
+            '"DisplayAnyUserSets" as CFString',
+            '"DisplaySets" as CFString',
+            "kCFPreferencesAnyUser",
+            "kCFPreferencesCurrentUser",
+            "kCFPreferencesCurrentHost",
+            "CFPreferencesSetValue(",
+            "CFPreferencesSynchronize(",
+            'entry["UnmirrorInfo"] = targetInfo',
+        ):
+            self.assertIn(tok, src, f"elden-refreshd.swift missing dynamic display-sync invariant: {tok}")
+        sync_start = src.index("func panelDisplayUUID()")
+        sync_end = src.index("// MARK: - Main Loop")
+        sync_block = src[sync_start:sync_end]
+        for hardcoded in ("952", "1520", "1904", "3040"):
+            self.assertNotIn(hardcoded, sync_block, f"Lockscreen display sync must not hardcode panel dimension {hardcoded}")
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

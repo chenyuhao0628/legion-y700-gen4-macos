@@ -4,6 +4,10 @@
 #
 # Usage:
 #   bash tools/EldenOta/build_elden_ota.sh [--out <dir>] [--install <dir>]
+#
+# In-place update on tablet (leave /Library/LaunchAgents/org.elden.boot-healthy.plist
+# untouched and avoid bootout/bootstrap so macOS BTM does not stack duplicate alerts):
+#   sudo install -m 755 build/elden-ota /usr/local/bin/elden-ota
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -15,7 +19,7 @@ while [ $# -gt 0 ]; do
     --out) OUT_DIR="$2"; shift 2 ;;
     --install) INSTALL_DIR="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,6p' "$0"
+      sed -n '2,10p' "$0"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
