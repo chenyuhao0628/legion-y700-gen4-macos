@@ -97,6 +97,15 @@ Pre-built macOS companion apps are ready on [Releases](https://github.com/chenyu
    scripts/restore_android_boot.sh --boot-img <stock-boot_a.img> [--restore-gpt <stock-gpt_main0.bin>]
    ```
 
+### Hand It to Your AI Coding Agent (Copy & Paste)
+
+Using Claude Code, Cursor, Codex, Antigravity, or Gemini CLI? Paste this prompt so your agent reads the hardware safety redlines and guides you step by step:
+
+```text
+Help me set up or update native macOS (v0.15.0 / 3fa7608f) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
+First read SECURITY.md, docs/DEVELOPERS.md, config/elden_config.toml, and config/pitfall_registry.toml. Strictly enforce the LUN0 sda1..sda15 no-write redline, pass check_firmware_pins.py and verify_release.py before any flashing, and guide me step by step.
+```
+
 ---
 
 ## Included macOS Utilities

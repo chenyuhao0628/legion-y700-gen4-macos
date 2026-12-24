@@ -4,7 +4,7 @@
 
 **把满血桌面级 macOS 27.3，装进 8.8 英寸 · 3K 165Hz 骁龙 8 至尊版掌机平板**
 
-[English](README.en.md) · [下载预编译工具包 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [安全红线](SECURITY.md) · [开发者文档](docs/DEVELOPERS.md)
+[English](README.en.md) · [下载预编译工具包 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [安全红线](SECURITY.md) · [开发者文档](docs/DEVELOPERS.zh.md)
 
 <table>
   <tr>
@@ -97,6 +97,15 @@
    scripts/restore_android_boot.sh --boot-img <原厂boot_a.img> [--restore-gpt <原厂gpt_main0.bin>]
    ```
 
+### 交给 AI Agent 自动协助（复制即用）
+
+在用 Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI？直接把下面这段话发给它，它会自动读完本仓库的硬件红线和校验脚本，一步步带你体检、构建或安全更新：
+
+```text
+请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.15.0 / 3fa7608f）。
+先阅读 SECURITY.md、docs/DEVELOPERS.zh.md、config/elden_config.toml 和 config/pitfall_registry.toml，严格遵守 LUN0 保护分区 sda1..sda15 禁写红线，刷写前必须通过 check_firmware_pins.py 与 verify_release.py 门禁，再一步步引导我操作。
+```
+
 ---
 
 ## 配套桌面工具
@@ -112,7 +121,7 @@
 
 全部硬件参数、分区表、50 条实机踩坑自动化守卫与实验记录均已结构化沉淀，方便二次开发与排障：
 
-- **开发者入口**：[docs/DEVELOPERS.md](docs/DEVELOPERS.md)
+- **开发者入口**：[docs/DEVELOPERS.zh.md](docs/DEVELOPERS.zh.md)（[English](docs/DEVELOPERS.md)）
 - **板级配置与真源**：[boards/elden/board.toml](boards/elden/board.toml) · [config/elden_config.toml](config/elden_config.toml)
 - **踩坑守卫与实验台账**：[config/pitfall_registry.toml](config/pitfall_registry.toml) · [config/experiments.jsonl](config/experiments.jsonl)
 - **本地门禁与回归测试**：`python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests`
