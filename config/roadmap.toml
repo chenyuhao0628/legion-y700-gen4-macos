@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_audio"
-baseline_sha8 = "047d1bf5"
+baseline_sha8 = "c7af8daa"
 
 # ============================================================================
 # Tier 1: Near-Term High ROI / Low-to-Medium Risk
@@ -207,11 +207,11 @@ acceptance = [
 id = "active_stylus_ap501u"
 tier = "T2_mid"
 priority = "P2"
-status = "planned"
+status = "in_progress"
 risk = "low"
 scope = ["kernel"]
 title = "Lenovo Active Stylus (NVTCapacitivePen / AP501U) Pressure & Tilt Support"
-summary = "Enable native active stylus HID reporting (pressure, tilt, hover) from the Novatek NT36536 / AP501U SPI protocol without enabling incompatible OnePlus pen-charger hardware."
+summary = "Kernel SPI HID driver DONE & verified on hardware (d2e53f90 / c7af8daa): clean-room EldenPen.h (19040x30400 sensor, 0..4095 pressure, signed +/-60 deg tilt, 80B SPI read, range-validated without unverified 14B checksum trap, zero ColorOS 0x7f writes, ErhaiPenCharger banned) + ASan/UBSan host tests + verify_release.py gate; ErhaiStylusHID live as Lenovo AP501U Active Pen (30399x19039, 4095 pressure, +-60 deg tilt). Physical pen-on-glass drawing test pending AP501U stylus."
 references = [
   "ref:unixnu-elden/drivers/EldenPen (AP501U 109B SPI protocol & Stylus HID)",
   "upstream:drivers/board/erhai/touch/StylusHid.h",
@@ -255,11 +255,11 @@ acceptance = [
 id = "dpu_zero_copy_flip"
 tier = "T3_long"
 priority = "P2"
-status = "planned"
+status = "in_progress"
 risk = "medium"
 scope = ["kernel"]
 title = "DPU Hardware Zero-Copy Flip & Native Scanout"
-summary = "Move from CPU 64-bit tiled transpose copies in NativeGopDisplay to direct DPU hardware layer flip where safe, lowering CPU and memory bandwidth draw at 120-165 Hz and during video playback."
+summary = "Hardware DPU B1b zero-copy scanout PROVEN on TB322FC (fdb22067, profile gpu_touch_wifi_usb_s4b6b_dpuflip): Sm8750Dpu reached step 4 serving on VIG0+VIG1 + SMMU bank 2 + lossless &BGA plane-0, flipping 648 real frames with 0 underruns and 0 SMMU faults. Daily-driver stays on copy=2 + rotate=90 (158 FPS, 0.7% idle WindowServer CPU) until portrait DisplayProductID-8750 + DpuCursor HW cursor + Sm8750Sensors axis parity (or UBWC tiled scanout) eliminate rotate=0 letterboxing and cursor copy fallbacks."
 references = [
   "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.cpp",
   "upstream:drivers/soc/display/SwapChainTimeline.h",
@@ -277,11 +277,11 @@ acceptance = [
 id = "gpu_native_metal_perf"
 tier = "T3_long"
 priority = "P3"
-status = "planned"
+status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "GPU Shader Cache, Parallel Compilation, AMP Scheduling & NativeMetal Tracking"
-summary = "Adopt high-value GPU/scheduler optimizations (shared shader cache, parallel MTLCodeGen, ir3/Turnip fixes, AMP core scheduling) and track UniXNU NativeMetal evolution for Adreno 830."
+summary = "DONE (d2e53f90 / c7af8daa): Verified Adreno 830 Metal stack on hardware (1,757 GFLOPS FP32 FMA, 45.3 GB/s LPDDR5X Triad, 6.88x 8-core AMP scaling, shared shader cache 717x lib speedup 344.19->0.48 ms & 9.2x PSO speedup 3.58->0.39 ms) and enabled sm8750-gpu-wire-workers=4 (-12.0% 8x32 MiB BO wiring latency, split=23 parts=115 failed=0 from boot) while keeping Lenovo gen80000_zap.mbn CA1 pin and 85C thermal cap intact."
 references = [
   "ref:OPPO-Pad-Mini-macOS-Release/CHANGELOG.md (v0.3.0 Wave 1-4B & v0.5.2 AdrenoMetal fixes)",
   "ref:UniXNU-drivers/NativeMetal",
@@ -299,11 +299,11 @@ acceptance = [
 id = "camera_front_gc08a8"
 tier = "T3_long"
 priority = "P3"
-status = "planned"
+status = "in_progress"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
-summary = "Adapt SM8750 CAMSS/CCI/WL2868C power sequencing for TB322FC cameras (prioritizing front GC08A8 on csiphy4 for FaceTime/video calls, followed by rear S5KJNS on csiphy3)."
+summary = "Phase C0 DONE & verified on hardware (c7af8daa): strictly read-only shared-i2c10 WL2868C @0x2f probe inside ErhaiBacklight (under hwLock, elden-cam-probe=1 + EldenCameraC0: gate) confirmed ChipID=0x82, LdoEnable=0x80 (all 7 camera LDO rails OFF, ZeroLeak=Yes), and zero AW99706 backlight interference (error=0). Next: Phase C1-C3 CAMCC/GDSC + WL2868C rail sequencing + CCI1 GC08A8 0x08a8 probe + csiphy4 RAW10 30 fps CMIOExtension."
 references = [
   "ref:elden-linux/kernel/camera (GC08A8, S5KJNS, GT9764 VCM, WL2868C)",
   "ref:unixnu-elden/drivers/EldenCamera",
@@ -321,11 +321,11 @@ acceptance = [
 id = "haptics_aw86937"
 tier = "T3_long"
 priority = "P3"
-status = "planned"
+status = "done"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "Dual AW86937 Linear Haptics Driver"
-summary = "Bring up TB322FC dual Awinic AW86937 linear actuators for crisp tactile keystroke and virtual-trackpad click feedback."
+summary = "DONE (ff41aa5e / c7af8daa): Clean-room EldenHaptics.h inside ErhaiButtons drives both AW86937 linear actuators (@0x5A/@0x5B over TLMM GPIO 56/57, Chip ID 0x9370/0x9370, 7.0V boost cap, kMaxGain=0x60, 3 single-shot 170 Hz Hanning SRAM waveforms, s2idle standby/re-init) + ASan/UBSan host tests + verify_release.py gate + zero-sudo elden-haptic CLI (4 live pulses verified, errors=0)."
 references = [
   "ref:elden-linux/kernel/haptics (aw86927/aw86937 v4/v5 patches)",
   "ref:unixnu-elden/drivers/EldenHaptics",
@@ -362,11 +362,11 @@ acceptance = [
 id = "dualboot_ota_installer"
 tier = "T3_long"
 priority = "P2"
-status = "planned"
+status = "in_progress"
 risk = "medium"
 scope = ["firmware", "userspace", "infra"]
 title = "Seamless Multi-Boot, Dual-Slot Boot Guard & On-Device OTA/Installer"
-summary = "Explore lossless Android <-> macOS (and optional Linux) boot switching without needing 9008 every time, SDAM dual-slot auto-rollback Boot Guard, and an on-device updater/installer."
+summary = "On-device macOS OTA DONE & verified on hardware (66a8afa9 -> c7af8daa): hardware-fenced EldenEspDisk (/dev/disk2, LUN0 macos_esp LBA >= 6,000,000, root-only timed RW lease machdep.elden_esp_rw_lease, UNMAP forbidden) + elden-ota Swift CLI (macOS 27 FSKit mount, fsck_msdos -n, BOOT.BIN.prev backup, IDENTITY.BIN preservation, apply/rollback/status) verified across 4 consecutive hands-free OTA updates + 1 live rollback with zero 9008 flashes; Android dual-boot skipped by user preference."
 references = [
   "upstream:tools/installer & tools/boot-switch",
   "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDUpdater & CHANGELOG.md (v0.3.2 SDAM Boot Guard)",

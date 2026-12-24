@@ -397,6 +397,45 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                     f"(rebuild ErhaiPower with EldenChargeLimit.h)"
                 )
 
+    # Track haptics_aw86937 binary safety gate: elden-haptics=1 requires clean-room EldenHaptics
+    # dual AW86937 (0x5A/0x5B, chip ID 0x9370, 7.0V boost cap, single-shot SRAM) marker.
+    if info["boot_args"]:
+        hap_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-haptics=")]
+        if hap_vals:
+            if hap_vals[0] not in ("0", "1"):
+                errors.append(f"HAPTICS REDLINE: unsupported elden-haptics={hap_vals[0]} (must be 0 or 1)")
+            elif hap_vals[0] == "1" and b"EldenHaptics:" not in data:
+                errors.append(
+                    f"HAPTICS REDLINE: elden-haptics=1 requires 'EldenHaptics:' marker in {path.name} "
+                    f"(rebuild ErhaiButtons with EldenHaptics.h)"
+                )
+
+    # Track active_stylus_ap501u binary safety gate: elden-pen=1 requires clean-room EldenPen
+    # AP501U SPI HID marker (19040x30400, 4095 pressure, zero ColorOS 0x7f writes, zero ErhaiPenCharger).
+    if info["boot_args"]:
+        pen_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-pen=")]
+        if pen_vals:
+            if pen_vals[0] not in ("0", "1"):
+                errors.append(f"STYLUS REDLINE: unsupported elden-pen={pen_vals[0]} (must be 0 or 1)")
+            elif pen_vals[0] == "1" and b"EldenPen:" not in data:
+                errors.append(
+                    f"STYLUS REDLINE: elden-pen=1 requires 'EldenPen:' marker in {path.name} "
+                    f"(rebuild ErhaiTouch with EldenPen.h)"
+                )
+
+    # Track camera_front_gc08a8 Phase C0 binary safety gate: elden-cam-probe=1 requires read-only
+    # WL2868C @0x2f probe marker on shared i2c10 (zero writes, zero s2idle rail leak).
+    if info["boot_args"]:
+        cam_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-cam-probe=")]
+        if cam_vals:
+            if cam_vals[0] not in ("0", "1"):
+                errors.append(f"CAMERA C0 REDLINE: unsupported elden-cam-probe={cam_vals[0]} (must be 0 or 1)")
+            elif cam_vals[0] == "1" and b"EldenCameraC0:" not in data:
+                errors.append(
+                    f"CAMERA C0 REDLINE: elden-cam-probe=1 requires 'EldenCameraC0:' marker in {path.name} "
+                    f"(rebuild ErhaiBacklight with WL2868C RO probe)"
+                )
+
     summary = {k: v for k, v in info.items() if k != "raw"}
     summary["caution_drivers"] = caution
     return errors, warnings, summary

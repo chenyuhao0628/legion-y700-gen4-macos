@@ -564,7 +564,7 @@ index 9b58767..fe96c36 100644
  # First 4 KiB page of the 7 MiB cvp carveout (0x9cb00000, Linux sm8750-erhai.dts),
  # mapped uncached in UEFI PIL_Reserved: +0x40 same-boot Stage 0 -> UEFI handoff only.
 diff --git a/drivers/board/erhai/backlight/Backlight.cpp b/drivers/board/erhai/backlight/Backlight.cpp
-index baa9126..0eefa27 100644
+index baa9126..8bb43ed 100644
 --- a/drivers/board/erhai/backlight/Backlight.cpp
 +++ b/drivers/board/erhai/backlight/Backlight.cpp
 @@ -1,8 +1,8 @@
@@ -578,7 +578,7 @@ index baa9126..0eefa27 100644
  #include <IOKit/IOService.h>
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/IODeviceMemory.h>
-@@ -19,6 +19,533 @@
+@@ -19,6 +19,555 @@
  #include "BacklightLogic.h"
  #include "ErhaiBacklightBoard.h"
  
@@ -712,6 +712,12 @@ index baa9126..0eefa27 100644
 +        if (!erhaibacklight::aw99706ReadableReg(reg)) return false;
 +        ensureMuxed();
 +        return bus.writeRead(kAddress, &reg, 1, &value, 1) == I2c::ok;
++    }
++    bool readExternal(uint8_t addr, uint8_t reg, uint8_t &value) {
++        ensureMuxed();
++        const bool ok = (bus.writeRead(addr, &reg, 1, &value, 1) == I2c::ok);
++        finishBurst();
++        return ok;
 +    }
 +};
 +
@@ -1062,6 +1068,22 @@ index baa9126..0eefa27 100644
 +    pmJoined = true;
 +    if (auto *plat = IOService::getPlatform()) plat->PMRegisterDevice(provider, this);
 +    if (registerPowerDriver(this, states, 2) == kIOReturnSuccess) changePowerStateTo(1);
++    uint32_t camProbe = 0;
++    PE_parse_boot_argn("elden-cam-probe", &camProbe, sizeof(camProbe));
++    if (camProbe == 1u && hwLock) {
++        uint8_t wlId = 0xffu, wlEn = 0xffu;
++        IOLockLock(hwLock);
++        const bool okId = lamp.readExternal(0x2fu, 0x00u, wlId);
++        const bool okEn = okId && lamp.readExternal(0x2fu, 0x0eu, wlEn);
++        IOLockUnlock(hwLock);
++        const bool zeroLeak = okEn && ((wlEn & 0x7fu) == 0u);
++        setProperty("EldenCamWl2868cOk", okEn ? kOSBooleanTrue : kOSBooleanFalse);
++        setProperty("EldenCamWl2868cChipID", uint64_t(wlId), 32);
++        setProperty("EldenCamWl2868cLdoEnable", uint64_t(wlEn), 32);
++        setProperty("EldenCamWl2868cZeroLeak", zeroLeak ? kOSBooleanTrue : kOSBooleanFalse);
++        IOLog("EldenCameraC0: WL2868C @0x2f ok=%u id=0x%02x en=0x%02x zero_leak=%u (shared i2c10 RO)\n",
++              okEn ? 1u : 0u, wlId, wlEn, zeroLeak ? 1u : 0u);
++    }
 +    registerService();
 +    IOLog("ErhaiBacklight(AW99706): ready (target=%u displayPower=%u)\n",
 +          policy.target, unsigned(policy.displayPower));
@@ -1112,7 +1134,7 @@ index baa9126..0eefa27 100644
  namespace {
  using sm8750i2c::BitI2c;
  using sm8750i2c::I2c;
-@@ -457,3 +984,5 @@ void ErhaiBacklight::free() {
+@@ -457,3 +1006,5 @@ void ErhaiBacklight::free() {
      if (hwLock) { IOLockFree(hwLock); hwLock = nullptr; }
      IOService::free();
  }
@@ -1662,6 +1684,856 @@ index 3b48b08..ba527a7 100644
    testSleepForcesOffEvenWithLitDisplayPower();
    testDarkWakeStaysOffThenDisplayOnRestores();
    testRetryAndFailureReporting();
+diff --git a/drivers/board/erhai/input/ErhaiButtons/EldenHaptics.h b/drivers/board/erhai/input/ErhaiButtons/EldenHaptics.h
+new file mode 100644
+index 0000000..041106c
+--- /dev/null
++++ b/drivers/board/erhai/input/ErhaiButtons/EldenHaptics.h
+@@ -0,0 +1,273 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room Dual Awinic AW86937 (ID 0x9370) Linear Haptics driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// Hardware contract (dtbo_51.dts fragment@31 + vendor_dtb_06.dts):
++//   I2C bus : QUPv3 SE6 (TLMM GPIO 56 SDA / GPIO 57 SCL), open-drain bit-bang with RAII pin restore
++//   Left    : 0x5A, reset GPIO 127, irq GPIO 99 (170 Hz LRA)
++//   Right   : 0x5B, reset GPIO 119, irq GPIO 95 (170 Hz LRA)
++// Safety invariants:
++//   - Boost voltage hard-capped at 7.0 V (PLAYCFG1[4:0] = 0x09, strictly <= stock 8.5 V)
++//   - Gain hard-capped at kMaxGain = 0x60 (75% full scale)
++//   - Single-shot SRAM playback ONLY (WAVCFG9 SEQ1LOOP = 0 -> auto-stops cleanly into hardware STANDBY)
++//   - Explicit standby() on s2idle sleep and shutdown (zero sleep drain)
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++
++namespace eldenhaptics {
++
++constexpr uint32_t kTlmmBase = 0x0f100000u;
++constexpr unsigned kSdaGpio = 56u;
++constexpr unsigned kSclGpio = 57u;
++constexpr unsigned kResetLeftGpio = 127u;
++constexpr unsigned kResetRightGpio = 119u;
++constexpr uint8_t kAddrLeft = 0x5au;
++constexpr uint8_t kAddrRight = 0x5bu;
++constexpr uint16_t kExpectedChipId = 0x9370u;
++
++// Hard safety ceilings
++constexpr uint8_t kBoost7000mV = 0x09u;   // AW8693x PLAYCFG1[4:0] = 7.0 V (stock DT allows 8.5 V)
++constexpr uint8_t kMaxGain = 0x60u;       // 96 / 128 = 75% max amplitude
++constexpr uint8_t kWaveCount = 3u;
++constexpr uint16_t kSramBase = 0x0800u;
++
++// AW86937 register map
++constexpr uint8_t kRegSysInt = 0x02u;
++constexpr uint8_t kRegPlayCfg1 = 0x06u;
++constexpr uint8_t kRegPlayCfg2 = 0x07u;
++constexpr uint8_t kRegPlayCfg3 = 0x08u;
++constexpr uint8_t kRegPlayCfg4 = 0x09u;
++constexpr uint8_t kRegWavCfg1 = 0x0au;
++constexpr uint8_t kRegWavCfg2 = 0x0bu;
++constexpr uint8_t kRegWavCfg9 = 0x12u;
++constexpr uint8_t kRegContCfg1 = 0x18u;
++constexpr uint8_t kRegContCfg5 = 0x1cu;
++constexpr uint8_t kRegContCfg10 = 0x21u;
++constexpr uint8_t kRegBaseAddrH = 0x2du;
++constexpr uint8_t kRegBaseAddrL = 0x2eu;
++constexpr uint8_t kRegGlbRd5 = 0x3fu;
++constexpr uint8_t kRegRamAddrH = 0x40u;
++constexpr uint8_t kRegRamAddrL = 0x41u;
++constexpr uint8_t kRegRamData = 0x42u;
++constexpr uint8_t kRegSysCtrl3 = 0x45u;
++constexpr uint8_t kRegSysCtrl4 = 0x46u;
++constexpr uint8_t kRegPwmCfg1 = 0x48u;
++constexpr uint8_t kRegPwmCfg3 = 0x4au;
++constexpr uint8_t kRegPwmCfg4 = 0x4bu;
++constexpr uint8_t kRegDetCfg1 = 0x4du;
++constexpr uint8_t kRegChipIdH = 0x57u;
++constexpr uint8_t kRegChipIdL = 0x58u;
++constexpr uint8_t kRegTmCfg = 0x5eu;
++
++// Open-math 24 kHz 170 Hz resonant Hanning-windowed LRA SRAM table (version 1 + 3 waves: 6ms / 12ms / 18ms)
++constexpr uint8_t kSramImage[] = {
++    0x01, 0x08, 0x0d, 0x08, 0x99, 0x08, 0x9a, 0x09, 0xb3, 0x09, 0xb4, 0x0b, 0x5a, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x02, 0x03, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09, 0x0a,
++    0x0c, 0x0d, 0x0f, 0x11, 0x13, 0x15, 0x17, 0x19, 0x1b, 0x1d, 0x20, 0x22, 0x24, 0x27, 0x29, 0x2b,
++    0x2d, 0x2f, 0x31, 0x33, 0x34, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3b, 0x3b, 0x3b, 0x3a, 0x3a,
++    0x39, 0x38, 0x37, 0x35, 0x33, 0x31, 0x2f, 0x2c, 0x29, 0x27, 0x23, 0x20, 0x1d, 0x19, 0x16, 0x12,
++    0x0e, 0x0a, 0x06, 0x02, 0xfe, 0xfa, 0xf6, 0xf2, 0xee, 0xeb, 0xe7, 0xe3, 0xe0, 0xdd, 0xda, 0xd7,
++    0xd4, 0xd2, 0xd0, 0xce, 0xcc, 0xca, 0xc9, 0xc8, 0xc7, 0xc7, 0xc7, 0xc7, 0xc7, 0xc7, 0xc8, 0xc9,
++    0xca, 0xcb, 0xcc, 0xce, 0xcf, 0xd1, 0xd3, 0xd5, 0xd7, 0xd9, 0xdb, 0xde, 0xe0, 0xe2, 0xe4, 0xe7,
++    0xe9, 0xeb, 0xed, 0xef, 0xf1, 0xf2, 0xf4, 0xf6, 0xf7, 0xf8, 0xfa, 0xfb, 0xfc, 0xfd, 0xfd, 0xfe,
++    0xfe, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x03, 0x04, 0x05,
++    0x05, 0x06, 0x06, 0x07, 0x08, 0x09, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0e, 0x0f, 0x10, 0x11,
++    0x12, 0x12, 0x13, 0x14, 0x15, 0x15, 0x16, 0x16, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17,
++    0x17, 0x16, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0e, 0x0d, 0x0b, 0x09, 0x08, 0x06, 0x03,
++    0x01, 0xff, 0xfc, 0xfa, 0xf7, 0xf4, 0xf2, 0xef, 0xec, 0xe9, 0xe6, 0xe3, 0xe0, 0xdc, 0xd9, 0xd6,
++    0xd3, 0xd0, 0xcd, 0xca, 0xc7, 0xc4, 0xc1, 0xbe, 0xbc, 0xb9, 0xb6, 0xb4, 0xb2, 0xb0, 0xae, 0xac,
++    0xaa, 0xa9, 0xa8, 0xa7, 0xa6, 0xa5, 0xa5, 0xa4, 0xa4, 0xa5, 0xa5, 0xa6, 0xa6, 0xa7, 0xa9, 0xaa,
++    0xac, 0xae, 0xb0, 0xb2, 0xb5, 0xb7, 0xba, 0xbd, 0xc1, 0xc4, 0xc8, 0xcb, 0xcf, 0xd3, 0xd7, 0xdc,
++    0xe0, 0xe4, 0xe9, 0xed, 0xf2, 0xf7, 0xfb, 0x00, 0x05, 0x09, 0x0e, 0x13, 0x17, 0x1c, 0x20, 0x24,
++    0x29, 0x2d, 0x31, 0x34, 0x38, 0x3c, 0x3f, 0x42, 0x45, 0x48, 0x4b, 0x4d, 0x50, 0x52, 0x54, 0x55,
++    0x57, 0x58, 0x59, 0x5a, 0x5a, 0x5b, 0x5b, 0x5b, 0x5a, 0x5a, 0x59, 0x58, 0x57, 0x56, 0x55, 0x53,
++    0x51, 0x4f, 0x4d, 0x4b, 0x49, 0x46, 0x44, 0x41, 0x3e, 0x3b, 0x38, 0x35, 0x32, 0x2f, 0x2c, 0x29,
++    0x26, 0x23, 0x20, 0x1d, 0x1a, 0x17, 0x14, 0x11, 0x0e, 0x0b, 0x09, 0x06, 0x04, 0x01, 0xff, 0xfd,
++    0xfb, 0xf9, 0xf7, 0xf5, 0xf3, 0xf2, 0xf1, 0xef, 0xee, 0xed, 0xec, 0xec, 0xeb, 0xea, 0xea, 0xea,
++    0xea, 0xe9, 0xe9, 0xea, 0xea, 0xea, 0xea, 0xeb, 0xeb, 0xec, 0xec, 0xed, 0xee, 0xee, 0xef, 0xf0,
++    0xf1, 0xf2, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf6, 0xf7, 0xf8, 0xf9, 0xf9, 0xfa, 0xfb, 0xfb, 0xfc,
++    0xfc, 0xfd, 0xfd, 0xfe, 0xfe, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x04, 0x04, 0x04,
++    0x05, 0x05, 0x06, 0x06, 0x07, 0x07, 0x07, 0x08, 0x08, 0x09, 0x09, 0x0a, 0x0a, 0x0a, 0x0b, 0x0b,
++    0x0b, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0b, 0x0b, 0x0a,
++    0x0a, 0x09, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0xff, 0xfe, 0xfc, 0xfb, 0xf9,
++    0xf8, 0xf6, 0xf4, 0xf3, 0xf1, 0xef, 0xed, 0xeb, 0xe9, 0xe7, 0xe5, 0xe3, 0xe1, 0xdf, 0xdd, 0xdb,
++    0xd9, 0xd7, 0xd6, 0xd4, 0xd2, 0xd0, 0xcf, 0xcd, 0xcc, 0xca, 0xc9, 0xc8, 0xc6, 0xc5, 0xc5, 0xc4,
++    0xc3, 0xc3, 0xc2, 0xc2, 0xc2, 0xc2, 0xc2, 0xc2, 0xc3, 0xc3, 0xc4, 0xc5, 0xc6, 0xc8, 0xc9, 0xcb,
++    0xcc, 0xce, 0xd0, 0xd3, 0xd5, 0xd8, 0xda, 0xdd, 0xe0, 0xe3, 0xe6, 0xea, 0xed, 0xf1, 0xf4, 0xf8,
++    0xfc, 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x19, 0x1d, 0x21, 0x25, 0x29, 0x2e, 0x32, 0x36, 0x3a,
++    0x3e, 0x41, 0x45, 0x49, 0x4c, 0x50, 0x53, 0x56, 0x59, 0x5c, 0x5e, 0x61, 0x63, 0x65, 0x67, 0x69,
++    0x6a, 0x6c, 0x6d, 0x6e, 0x6e, 0x6f, 0x6f, 0x6f, 0x6e, 0x6e, 0x6d, 0x6c, 0x6b, 0x69, 0x67, 0x65,
++    0x63, 0x61, 0x5e, 0x5b, 0x58, 0x55, 0x52, 0x4e, 0x4a, 0x46, 0x42, 0x3e, 0x39, 0x35, 0x30, 0x2b,
++    0x27, 0x22, 0x1d, 0x17, 0x12, 0x0d, 0x08, 0x03, 0xfd, 0xf8, 0xf3, 0xee, 0xe9, 0xe3, 0xde, 0xd9,
++    0xd5, 0xd0, 0xcb, 0xc7, 0xc2, 0xbe, 0xba, 0xb6, 0xb2, 0xaf, 0xab, 0xa8, 0xa5, 0xa2, 0x9f, 0x9d,
++    0x9b, 0x99, 0x97, 0x96, 0x94, 0x93, 0x93, 0x92, 0x92, 0x92, 0x92, 0x92, 0x93, 0x94, 0x95, 0x96,
++    0x98, 0x99, 0x9b, 0x9d, 0xa0, 0xa2, 0xa5, 0xa7, 0xaa, 0xae, 0xb1, 0xb4, 0xb8, 0xbb, 0xbf, 0xc3,
++    0xc7, 0xcb, 0xcf, 0xd3, 0xd7, 0xdb, 0xdf, 0xe3, 0xe8, 0xec, 0xf0, 0xf4, 0xf8, 0xfc, 0x00, 0x04,
++    0x08, 0x0b, 0x0f, 0x13, 0x16, 0x19, 0x1d, 0x20, 0x23, 0x25, 0x28, 0x2a, 0x2d, 0x2f, 0x31, 0x33,
++    0x35, 0x36, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3c, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3c,
++    0x3b, 0x3b, 0x3a, 0x39, 0x38, 0x36, 0x35, 0x34, 0x32, 0x31, 0x2f, 0x2d, 0x2b, 0x2a, 0x28, 0x26,
++    0x24, 0x22, 0x20, 0x1e, 0x1c, 0x1a, 0x18, 0x16, 0x14, 0x13, 0x11, 0x0f, 0x0d, 0x0b, 0x0a, 0x08,
++    0x06, 0x05, 0x03, 0x02, 0x01, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8, 0xf8, 0xf7, 0xf6,
++    0xf6, 0xf5, 0xf5, 0xf5, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf5, 0xf5, 0xf5,
++    0xf5, 0xf6, 0xf6, 0xf7, 0xf7, 0xf7, 0xf8, 0xf8, 0xf9, 0xf9, 0xf9, 0xfa, 0xfa, 0xfb, 0xfb, 0xfc,
++    0xfc, 0xfc, 0xfd, 0xfd, 0xfd, 0xfe, 0xfe, 0xfe, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++constexpr size_t kSramImageBytes = sizeof(kSramImage);
++
++struct PulseRequest {
++    uint8_t motorMask = 0; // bit0=left (0x5A), bit1=right (0x5B)
++    uint8_t wave = 0;      // 1=light 6ms, 2=medium 12ms, 3=heavy 18ms
++    uint8_t gain = 0;      // clamped to [1..kMaxGain]
++    bool valid = false;
++};
++
++// Decodes either shorthand (1/2/3 -> preset click on both motors) or packed (mask<<16)|(gain<<8)|wave.
++constexpr PulseRequest decodePulse(uint32_t raw) {
++    if (raw == 0u) return {};
++    if (raw <= kWaveCount) {
++        const uint8_t presets[4] = {0u, 0x38u, 0x4cu, 0x60u};
++        return {0x3u, uint8_t(raw), presets[raw], true};
++    }
++    const uint8_t wave = uint8_t(raw & 0xffu);
++    uint8_t gain = uint8_t((raw >> 8) & 0xffu);
++    uint8_t mask = uint8_t((raw >> 16) & 0x3u);
++    if (wave < 1u || wave > kWaveCount) return {};
++    if (mask == 0u) mask = 0x3u;
++    if (gain == 0u) gain = 0x40u;
++    if (gain > kMaxGain) gain = kMaxGain;
++    return {mask, wave, gain, true};
++}
++
++// Pure protocol driver parameterized on I2C + delay I/O (zero IOKit dependency for host ASan tests).
++template <class Io>
++class Aw86937Controller {
++    Io &io_;
++
++    bool updateBits(uint8_t addr, uint8_t reg, uint8_t mask, uint8_t value) {
++        uint8_t cur = 0;
++        if (!io_.readReg(addr, reg, cur)) return false;
++        const uint8_t next = uint8_t((cur & ~mask) | (value & mask));
++        return (next == cur) || io_.writeReg(addr, reg, next);
++    }
++
++    bool waitStandby(uint8_t addr) {
++        for (unsigned i = 0; i < 40u; ++i) {
++            uint8_t st = 0;
++            if (!io_.readReg(addr, kRegGlbRd5, st)) return false;
++            if ((st & 0x0fu) == 0u) return true;
++            io_.delayUs(1000u);
++        }
++        return false;
++    }
++
++    bool stopMotor(uint8_t addr) {
++        // AW8693x stop sequence: PLAY_MODE=3 (STOP), PLAYCFG4_STOP, wait STANDBY
++        if (!updateBits(addr, kRegPlayCfg3, 0x03u, 0x03u)) return false;
++        if (!io_.writeReg(addr, kRegPlayCfg4, 0x02u)) return false;
++        if (!waitStandby(addr)) return false;
++        // Toggle STANDBY clean
++        if (!updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u)) return false;
++        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x00u);
++    }
++
++public:
++    explicit Aw86937Controller(Io &io) : io_(io) {}
++
++    bool readChipId(uint8_t addr, uint16_t &idOut) {
++        uint8_t hi = 0, lo = 0;
++        if (!io_.readReg(addr, kRegChipIdH, hi) || !io_.readReg(addr, kRegChipIdL, lo)) return false;
++        idOut = uint16_t((uint16_t(hi) << 8) | lo);
++        return true;
++    }
++
++    bool initMotor(uint8_t addr, uint16_t &idOut) {
++        if (!readChipId(addr, idOut) || idOut != kExpectedChipId) return false;
++        // Zero gain first, stop any leftover state
++        if (!io_.writeReg(addr, kRegPlayCfg2, 0x00u)) return false;
++        if (!stopMotor(addr)) return false;
++
++        // Verified aw8693x_haptic_init analog + digital setup
++        if (!updateBits(addr, kRegSysCtrl4, 0x61u, 0x01u)) return false; // 24 kHz RAM + gain bypass
++        if (!updateBits(addr, kRegContCfg1, 0x80u, 0x00u)) return false;
++        if (!updateBits(addr, kRegContCfg5, 0x0fu, 0x08u)) return false;
++        if (!io_.writeReg(addr, kRegContCfg10, 0x08u)) return false;
++        if (!updateBits(addr, kRegPwmCfg1, 0x80u, 0x00u)) return false;
++        if (!io_.writeReg(addr, kRegPwmCfg3, 0xbfu)) return false;
++        if (!io_.writeReg(addr, kRegPwmCfg4, 0x32u)) return false;
++        if (!updateBits(addr, kRegDetCfg1, 0x70u, 0x30u)) return false;  // 4.2 V ref
++
++        // Analog trim block under TMCFG unlock/lock
++        if (!io_.writeReg(addr, kRegTmCfg, 0x7du)) return false;
++        bool analogOk = updateBits(addr, 0x56u, 0x03u, 0x00u) &&
++                        io_.writeReg(addr, 0x6fu, 0x1cu) &&
++                        io_.writeReg(addr, 0x70u, 0x0eu) &&
++                        io_.writeReg(addr, 0x72u, 0x03u) &&
++                        io_.writeReg(addr, 0x77u, 0x80u) &&
++                        io_.writeReg(addr, 0x7du, 0x41u);
++        bool lockOk = io_.writeReg(addr, kRegTmCfg, 0x00u);
++        if (!analogOk || !lockOk) return false;
++
++        // Hard 7.0 V boost cap + disable continuous auto-boost at idle
++        if (!updateBits(addr, kRegPlayCfg1, 0x1fu, kBoost7000mV)) return false;
++        if (!updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u)) return false;
++
++        // Load & readback-verify 3 resonant 170 Hz click waveforms into SRAM @ 0x0800
++        if (!updateBits(addr, kRegSysCtrl3, 0x04u, 0x04u)) return false; // EN_RAMINIT=1
++        io_.delayUs(1200u);
++        bool ramOk = io_.writeReg(addr, kRegBaseAddrH, uint8_t(kSramBase >> 8)) &&
++                     io_.writeReg(addr, kRegBaseAddrL, uint8_t(kSramBase & 0xffu)) &&
++                     io_.writeReg(addr, kRegRamAddrH, uint8_t(kSramBase >> 8)) &&
++                     io_.writeReg(addr, kRegRamAddrL, uint8_t(kSramBase & 0xffu));
++        for (size_t off = 0; ramOk && off < kSramImageBytes; off += 16u) {
++            const size_t n = (kSramImageBytes - off < 16u) ? (kSramImageBytes - off) : 16u;
++            ramOk = io_.writeBlock(addr, kRegRamData, kSramImage + off, n);
++        }
++        if (ramOk) {
++            ramOk = io_.writeReg(addr, kRegRamAddrH, uint8_t(kSramBase >> 8)) &&
++                    io_.writeReg(addr, kRegRamAddrL, uint8_t(kSramBase & 0xffu));
++        }
++        uint8_t rb[16];
++        for (size_t off = 0; ramOk && off < kSramImageBytes; off += 16u) {
++            const size_t n = (kSramImageBytes - off < 16u) ? (kSramImageBytes - off) : 16u;
++            ramOk = io_.readBlock(addr, kRegRamData, rb, n);
++            for (size_t j = 0; ramOk && j < n; ++j) {
++                if (rb[j] != kSramImage[off + j]) ramOk = false;
++            }
++        }
++        bool disOk = updateBits(addr, kRegSysCtrl3, 0x04u, 0x00u); // EN_RAMINIT=0
++        if (!ramOk || !disOk) return false;
++
++        // Clear any latched status bits
++        uint8_t dummy = 0;
++        (void)io_.readReg(addr, kRegSysInt, dummy);
++        return true;
++    }
++
++    // Single-shot SRAM playback: plays wave once (SEQ1LOOP=0) and auto-returns to STANDBY.
++    bool playOnce(uint8_t addr, uint8_t wave, uint8_t gain) {
++        if (wave < 1u || wave > kWaveCount || gain == 0u) return false;
++        if (gain > kMaxGain) gain = kMaxGain;
++        // Abort any in-flight click cleanly before triggering new one
++        if (!stopMotor(addr)) return false;
++        // Select RAM mode (PLAY_MODE=0) + enable AUTO_BST (bit 2) for crisp 7.0V transient
++        if (!updateBits(addr, kRegPlayCfg3, 0x07u, 0x04u)) return false;
++        if (!updateBits(addr, kRegWavCfg1, 0x7fu, wave)) return false;
++        if (!updateBits(addr, kRegWavCfg2, 0x7fu, 0x00u)) return false;
++        // Single-shot ONLY (SEQ1LOOP = 0 -> 1 playback, never infinite!)
++        if (!updateBits(addr, kRegWavCfg9, 0xf0u, 0x00u)) return false;
++        if (!io_.writeReg(addr, kRegPlayCfg2, gain)) return false;
++        return io_.writeReg(addr, kRegPlayCfg4, 0x01u); // GO!
++    }
++
++    bool standby(uint8_t addr) {
++        (void)io_.writeReg(addr, kRegPlayCfg2, 0x00u);
++        (void)stopMotor(addr);
++        (void)updateBits(addr, kRegPlayCfg3, 0x04u, 0x00u);
++        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u);
++    }
++};
++
++} // namespace eldenhaptics
+diff --git a/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp b/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp
+index ac341be..d057bc1 100644
+--- a/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp
++++ b/drivers/board/erhai/input/ErhaiButtons/ErhaiButtons.cpp
+@@ -29,6 +29,8 @@
+ #include "HidReports.h"
+ #include "PowerKey.h"
+ #include <Sm8750PowerContract.h>
++#include <Sm8750BitI2c.h>
++#include "EldenHaptics.h"
+ 
+ using namespace erhaibuttons;
+ using namespace sm8750spmi;
+@@ -40,6 +42,93 @@ volatile int32_t erhai_buttons_stage = 0;
+ 
+ namespace {
+ 
++
++// ---- Dual AW86937 Linear Haptics (TLMM GPIO 56/57 bit-bang I2C, elden-haptics=1) ----
++struct HapticTlmmPin {
++  IOMemoryMap *map = nullptr;
++  volatile uint32_t *base = nullptr;
++  uint32_t savedCtl = 0, savedIo = 0, relCtl = 0;
++  bool open(uint32_t pa) {
++    if (base) return true;
++    IODeviceMemory *m = IODeviceMemory::withRange(pa, 4096u);
++    map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (m) m->release();
++    base = map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
++    return base != nullptr;
++  }
++  uint32_t rd(unsigned off) const { uint32_t v = base[off >> 2]; __asm__ volatile("dsb sy" ::: "memory"); return v; }
++  void wr(unsigned off, uint32_t v) const { base[off >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); }
++};
++
++struct HapticI2cAdapter {
++  HapticTlmmPin sda, scl, rstL, rstR;
++  sm8750i2c::BitI2c master;
++  bool busOpen = false;
++  static void drive(HapticTlmmPin &p, bool rel) { p.wr(0u, rel ? p.relCtl : (p.relCtl | 0x200u)); }
++  bool mapOnce() {
++    return sda.open(eldenhaptics::kTlmmBase + eldenhaptics::kSdaGpio * 0x1000u) &&
++           scl.open(eldenhaptics::kTlmmBase + eldenhaptics::kSclGpio * 0x1000u) &&
++           rstL.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetLeftGpio * 0x1000u) &&
++           rstR.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetRightGpio * 0x1000u);
++  }
++  bool resetPinsHigh(uint8_t &maskOut) {
++    maskOut = 0;
++    if (!mapOnce()) return false;
++    auto checkPin = [](HapticTlmmPin &p) {
++      const uint32_t ctl = p.rd(0u), io = p.rd(4u);
++      return ((ctl & (15u << 2)) == 0u) && ((ctl & (1u << 9)) != 0u) && ((io & 2u) != 0u);
++    };
++    if (checkPin(rstL)) maskOut |= 1u;
++    if (checkPin(rstR)) maskOut |= 2u;
++    return maskOut != 0u;
++  }
++  bool acquire() {
++    if (!mapOnce()) return false;
++    sda.savedCtl = sda.rd(0u); sda.savedIo = sda.rd(4u) & 2u;
++    scl.savedCtl = scl.rd(0u); scl.savedIo = scl.rd(4u) & 2u;
++    sda.relCtl = (sda.savedCtl & ~0x3ffu) | 3u | ((sda.savedCtl & 0x800u) ? 0x1000u : 0u);
++    scl.relCtl = (scl.savedCtl & ~0x3ffu) | 3u | ((scl.savedCtl & 0x800u) ? 0x1000u : 0u);
++    if (!((sda.rd(4u) & 1u) && (scl.rd(4u) & 1u))) return false;
++    drive(sda, true); sda.wr(4u, 0u);
++    drive(scl, true); scl.wr(4u, 0u);
++    busOpen = true;
++    master.configure({
++      this,
++      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->sda, r); },
++      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->scl, r); },
++      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->sda.rd(4u) & 1u); },
++      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->scl.rd(4u) & 1u); },
++      [](void *, unsigned us) { IODelay(us); },
++    }, 5u, 2000u);
++    IODelay(12u);
++    return true;
++  }
++  void release() {
++    if (!busOpen) return;
++    drive(scl, true); scl.wr(4u, scl.savedIo); scl.wr(0u, scl.savedCtl);
++    drive(sda, true); sda.wr(4u, sda.savedIo); sda.wr(0u, sda.savedCtl);
++    busOpen = false;
++  }
++  bool readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
++    return master.writeRead(addr, &reg, 1u, &out, 1u) == sm8750i2c::I2c::ok;
++  }
++  bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
++    uint8_t buf[2] = {reg, val};
++    return master.write(addr, buf, 2u) == sm8750i2c::I2c::ok;
++  }
++  bool writeBlock(uint8_t addr, uint8_t reg, const uint8_t *data, size_t n) {
++    if (n > 16u) return false;
++    uint8_t buf[17];
++    buf[0] = reg;
++    memcpy(buf + 1, data, n);
++    return master.write(addr, buf, unsigned(n + 1u)) == sm8750i2c::I2c::ok;
++  }
++  bool readBlock(uint8_t addr, uint8_t reg, uint8_t *data, size_t n) {
++    return master.writeRead(addr, &reg, 1u, data, unsigned(n)) == sm8750i2c::I2c::ok;
++  }
++  void delayUs(unsigned us) { IODelay(us); }
++};
++
+ struct Args {
+   uint32_t level;   // erhai-buttons
+ };
+@@ -162,6 +251,15 @@ class ErhaiButtons : public IOService {
+   IOLock *fLock = nullptr;
+   bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
+   uint32_t fSleeps = 0;
++  // Dual AW86937 linear haptics (elden-haptics=1)
++  IOLock *fHapticsLock = nullptr;
++  HapticI2cAdapter fHapticBus;
++  bool fHapticsEnabled = false;
++  uint8_t fHapticsReadyMask = 0;
++  uint16_t fHapticsIdL = 0, fHapticsIdR = 0;
++  uint32_t fHapticsPulses = 0, fHapticsErrors = 0;
++  void initHaptics();
++  void standbyHaptics();
+ 
+   bool probeKeys();
+   bool publishButtons();
+@@ -178,6 +276,7 @@ public:
+   IOService *probe(IOService *provider, SInt32 *score) override;
+   bool start(IOService *provider) override;
+   IOReturn setPowerState(unsigned long state, IOService *device) override;
++  IOReturn setProperties(OSObject *properties) override;
+ };
+ 
+ OSDefineMetaClassAndStructors(ErhaiButtons, IOService)
+@@ -209,6 +308,7 @@ bool ErhaiButtons::start(IOService *provider)
+   }
+   thread_deallocate(thread);
+   fRunning = true;
++  initHaptics();
+   registerService();
+   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
+   setProperty("erhai-buttons-stage", uint64_t(uint32_t(erhai_buttons_stage)), 32);
+@@ -495,6 +595,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+     }
+     const bool parked = fParked;
+     IOLockUnlock(fLock);
++    standbyHaptics();
+     fWentOff = true;
+     note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
+          parked ? "the poll thread is parked (the kernel reads the power key while suspended)"
+@@ -508,6 +609,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+   __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
+   IOLockWakeup(fLock, &fSleepWanted, false);
+   IOLockUnlock(fLock);
++  if (fHapticsEnabled) initHaptics();
+   return sm8750power::kAckNow;
+ }
+ 
+@@ -554,3 +656,74 @@ void ErhaiButtons::describe(uint64_t seconds)
+   }
+   OSSafeReleaseNULL(interfaces);
+ }
++
++
++void ErhaiButtons::initHaptics()
++{
++  const uint32_t en = bootArg("elden-haptics", 0);
++  fHapticsEnabled = (en == 1u);
++  setProperty("EldenHapticsEnabled", fHapticsEnabled ? kOSBooleanTrue : kOSBooleanFalse);
++  if (!fHapticsEnabled) return;
++  if (!fHapticsLock) fHapticsLock = IOLockAlloc();
++  if (!fHapticsLock) return;
++  IOLockLock(fHapticsLock);
++  uint8_t resetMask = 0;
++  fHapticsReadyMask = 0;
++  fHapticsIdL = fHapticsIdR = 0;
++  if (fHapticBus.resetPinsHigh(resetMask) && fHapticBus.acquire()) {
++    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
++    if ((resetMask & 1u) && ctrl.initMotor(eldenhaptics::kAddrLeft, fHapticsIdL)) fHapticsReadyMask |= 1u;
++    if ((resetMask & 2u) && ctrl.initMotor(eldenhaptics::kAddrRight, fHapticsIdR)) fHapticsReadyMask |= 2u;
++    fHapticBus.release();
++  }
++  IOLockUnlock(fHapticsLock);
++  setProperty("EldenHapticsResetMask", resetMask, 32);
++  setProperty("EldenHapticsReadyMask", fHapticsReadyMask, 32);
++  setProperty("EldenHapticsLeftID", fHapticsIdL, 32);
++  setProperty("EldenHapticsRightID", fHapticsIdR, 32);
++  setProperty("EldenHapticsPulses", fHapticsPulses, 32);
++  setProperty("EldenHapticsErrors", fHapticsErrors, 32);
++  IOLog("EldenHaptics: dual AW86937 ready mask=0x%x reset=0x%x id=0x%04x/0x%04x (7.0V cap, 3 SRAM waves)\n",
++        fHapticsReadyMask, resetMask, fHapticsIdL, fHapticsIdR);
++}
++
++void ErhaiButtons::standbyHaptics()
++{
++  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return;
++  IOLockLock(fHapticsLock);
++  if (fHapticBus.acquire()) {
++    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
++    if (fHapticsReadyMask & 1u) ctrl.standby(eldenhaptics::kAddrLeft);
++    if (fHapticsReadyMask & 2u) ctrl.standby(eldenhaptics::kAddrRight);
++    fHapticBus.release();
++  }
++  IOLockUnlock(fHapticsLock);
++}
++
++IOReturn ErhaiButtons::setProperties(OSObject *properties)
++{
++  auto *dict = OSDynamicCast(OSDictionary, properties);
++  if (!dict) return kIOReturnBadArgument;
++  auto *num = OSDynamicCast(OSNumber, dict->getObject("elden-haptic-pulse"));
++  if (!num) return IOService::setProperties(properties);
++  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return kIOReturnNotReady;
++  const auto req = eldenhaptics::decodePulse(num->unsigned32BitValue());
++  if (!req.valid) return kIOReturnBadArgument;
++  bool ok = false;
++  IOLockLock(fHapticsLock);
++  if (!fWentOff && fHapticBus.acquire()) {
++    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
++    const uint8_t mask = req.motorMask & fHapticsReadyMask;
++    bool okL = true, okR = true;
++    if (mask & 1u) okL = ctrl.playOnce(eldenhaptics::kAddrLeft, req.wave, req.gain);
++    if (mask & 2u) okR = ctrl.playOnce(eldenhaptics::kAddrRight, req.wave, req.gain);
++    fHapticBus.release();
++    ok = (mask != 0u) && okL && okR;
++  }
++  if (ok) ++fHapticsPulses; else ++fHapticsErrors;
++  const uint32_t pulses = fHapticsPulses, errs = fHapticsErrors;
++  IOLockUnlock(fHapticsLock);
++  setProperty("EldenHapticsPulses", pulses, 32);
++  setProperty("EldenHapticsErrors", errs, 32);
++  return ok ? kIOReturnSuccess : kIOReturnIOError;
++}
+diff --git a/drivers/board/erhai/input/ErhaiButtons/tests/elden_haptics_host.cpp b/drivers/board/erhai/input/ErhaiButtons/tests/elden_haptics_host.cpp
+new file mode 100644
+index 0000000..9869470
+--- /dev/null
++++ b/drivers/board/erhai/input/ErhaiButtons/tests/elden_haptics_host.cpp
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++#include "EldenHaptics.h"
++
++using namespace eldenhaptics;
++
++struct MockMotor {
++    uint8_t regs[128] = {};
++    uint8_t sram[4096] = {};
++    uint16_t ramPtr = 0;
++    bool present = true;
++    unsigned goCount = 0;
++    MockMotor() {
++        regs[kRegChipIdH] = 0x93;
++        regs[kRegChipIdL] = 0x70;
++    }
++};
++
++struct MockBus {
++    MockMotor left, right;
++    MockMotor *dev(uint8_t addr) {
++        if (addr == kAddrLeft && left.present) return &left;
++        if (addr == kAddrRight && right.present) return &right;
++        return nullptr;
++    }
++    bool readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
++        auto *m = dev(addr);
++        if (!m || reg >= 128) return false;
++        out = m->regs[reg];
++        return true;
++    }
++    bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
++        auto *m = dev(addr);
++        if (!m || reg >= 128) return false;
++        m->regs[reg] = val;
++        if (reg == kRegRamAddrH) m->ramPtr = uint16_t((uint16_t(val) << 8) | (m->ramPtr & 0xff));
++        if (reg == kRegRamAddrL) m->ramPtr = uint16_t((m->ramPtr & 0xff00) | val);
++        if (reg == kRegPlayCfg4 && (val & 1u)) ++m->goCount;
++        return true;
++    }
++    bool writeBlock(uint8_t addr, uint8_t reg, const uint8_t *buf, size_t n) {
++        auto *m = dev(addr);
++        if (!m || reg != kRegRamData || m->ramPtr + n > sizeof(m->sram)) return false;
++        std::memcpy(m->sram + m->ramPtr, buf, n);
++        m->ramPtr = uint16_t(m->ramPtr + n);
++        return true;
++    }
++    bool readBlock(uint8_t addr, uint8_t reg, uint8_t *buf, size_t n) {
++        auto *m = dev(addr);
++        if (!m || reg != kRegRamData || m->ramPtr + n > sizeof(m->sram)) return false;
++        std::memcpy(buf, m->sram + m->ramPtr, n);
++        m->ramPtr = uint16_t(m->ramPtr + n);
++        return true;
++    }
++    void delayUs(unsigned) {}
++};
++
++int main() {
++    // 1. Pulse decode & gain ceiling enforcement
++    {
++        auto p1 = decodePulse(1);
++        assert(p1.valid && p1.motorMask == 3 && p1.wave == 1 && p1.gain == 0x38);
++        auto pOver = decodePulse((1u << 16) | (0xffu << 8) | 2u);
++        assert(pOver.valid && pOver.motorMask == 1 && pOver.wave == 2 && pOver.gain == kMaxGain);
++        assert(!decodePulse(0).valid);
++        assert(!decodePulse((3u << 16) | (0x40u << 8) | 4u).valid);
++    }
++
++    // 2. Init + SRAM readback verify + 7.0V boost cap + single-shot click + standby
++    {
++        MockBus bus;
++        Aw86937Controller<MockBus> ctrl(bus);
++        uint16_t idL = 0, idR = 0;
++        assert(ctrl.initMotor(kAddrLeft, idL) && idL == kExpectedChipId);
++        assert(ctrl.initMotor(kAddrRight, idR) && idR == kExpectedChipId);
++        assert((bus.left.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
++        assert((bus.right.regs[kRegPlayCfg1] & 0x1fu) == kBoost7000mV);
++        assert(bus.left.regs[kRegTmCfg] == 0x00u);
++        assert((bus.left.regs[kRegSysCtrl3] & 0x04u) == 0u); // EN_RAMINIT off
++        assert(std::memcmp(bus.left.sram + kSramBase, kSramImage, kSramImageBytes) == 0);
++
++        // Single-shot click with over-max gain gets clamped to kMaxGain and uses SEQ1LOOP=0
++        assert(ctrl.playOnce(kAddrLeft, 1, 0xfe));
++        assert(bus.left.goCount == 1);
++        assert(bus.left.regs[kRegPlayCfg2] == kMaxGain);
++        assert((bus.left.regs[kRegWavCfg9] & 0xf0u) == 0u);
++        assert((bus.left.regs[kRegWavCfg1] & 0x7fu) == 1u);
++        assert((bus.left.regs[kRegWavCfg2] & 0x7fu) == 0u);
++
++        // Standby zeroes gain and sets STANDBY bit
++        assert(ctrl.standby(kAddrLeft));
++        assert(bus.left.regs[kRegPlayCfg2] == 0u);
++        assert((bus.left.regs[kRegSysCtrl3] & 0x20u) == 0x20u);
++    }
++
++    // 3. Wrong Chip ID rejected
++    {
++        MockBus bus;
++        bus.left.regs[kRegChipIdH] = 0x12;
++        Aw86937Controller<MockBus> ctrl(bus);
++        uint16_t id = 0;
++        assert(!ctrl.initMotor(kAddrLeft, id));
++    }
++
++    std::puts("EldenHaptics AW86937 host tests: PASSED");
++    return 0;
++}
+diff --git a/drivers/board/erhai/touch/EldenPen.h b/drivers/board/erhai/touch/EldenPen.h
+new file mode 100644
+index 0000000..e980aa2
+--- /dev/null
++++ b/drivers/board/erhai/touch/EldenPen.h
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room Lenovo Legion Y700 Gen 4 (TB322FC / elden) AP501U SPI stylus decoder & HID codec.
++// Hardware contract verified from stock TB322FC NT36536 firmware (109-byte buffer, pen bytes 65..78
++// after stripping SPI address byte): 19040x30400 sensor axes, 0..4095 pressure, signed +/-60 deg tilt,
++// no ColorOS 0x7f mailbox writes, no unverified 14-byte pen checksum.
++#pragma once
++
++#include "TouchRotation.h"
++#include <stddef.h>
++#include <stdint.h>
++
++namespace erhaitouch::eldenpen {
++
++constexpr int32_t kSensorW = 19040;
++constexpr int32_t kSensorH = 30400;
++constexpr int32_t kPressureMax = 4095;
++constexpr int32_t kTiltMax = 60;
++constexpr size_t kFrameReadBytes = 80; // 65B finger+checksum + 15B AP501U pen block (payload[65..79])
++constexpr uint8_t kReportId = 1;
++constexpr size_t kReportBytes = 10;
++
++constexpr uint8_t kTip = 1u << 0;
++constexpr uint8_t kBarrel = 1u << 1;
++constexpr uint8_t kEraser = 1u << 2;
++constexpr uint8_t kInvert = 1u << 3;
++constexpr uint8_t kInRange = 1u << 4;
++
++enum class DecodeKind : uint8_t {
++    Ignore = 0,
++    Sample,
++    Release,
++    Identity,
++    Info,
++    RangeDrop,
++};
++
++struct PenDescriptor {
++    uint8_t bytes[128] = {};
++    size_t length = 0;
++};
++
++constexpr PenDescriptor makeDescriptor(int32_t xMax, int32_t yMax) {
++    PenDescriptor d;
++    auto emit = [&](uint8_t tag, int32_t val, unsigned sz = 1) {
++        d.bytes[d.length++] = uint8_t(tag | sz);
++        const unsigned n = (sz == 3) ? 4u : sz;
++        for (unsigned i = 0; i < n; ++i)
++            d.bytes[d.length++] = uint8_t(uint32_t(val) >> (8u * i));
++    };
++    emit(0x04, 0x0d);       // Usage Page (Digitizers)
++    emit(0x08, 0x02);       // Usage (Pen)
++    emit(0xa0, 0x01);       // Collection (Application)
++    emit(0x84, kReportId);  // Report ID (1)
++    emit(0x08, 0x20);       // Usage (Stylus)
++    emit(0xa0, 0x02);       // Collection (Logical)
++    // 5 switch bits: Tip, Barrel, Eraser, Invert, In Range + 3 padding bits
++    emit(0x08, 0x42); emit(0x08, 0x44); emit(0x08, 0x45); emit(0x08, 0x3c); emit(0x08, 0x32);
++    emit(0x14, 0); emit(0x24, 1); emit(0x64, 0); emit(0x74, 1); emit(0x94, 5); emit(0x80, 0x02);
++    emit(0x14, 0); emit(0x24, 1); emit(0x64, 0); emit(0x74, 1); emit(0x94, 3); emit(0x80, 0x03);
++    // Generic Desktop X / Y (16-bit absolute)
++    emit(0x04, 0x01);
++    emit(0x08, 0x30);
++    emit(0x14, 0); emit(0x24, xMax, 2); emit(0x64, 0); emit(0x74, 16); emit(0x94, 1); emit(0x80, 0x02);
++    emit(0x08, 0x31);
++    emit(0x14, 0); emit(0x24, yMax, 2); emit(0x64, 0); emit(0x74, 16); emit(0x94, 1); emit(0x80, 0x02);
++    // Digitizer Tip Pressure (0..4095, 16-bit)
++    emit(0x04, 0x0d);
++    emit(0x08, 0x30);
++    emit(0x14, 0); emit(0x24, kPressureMax, 2); emit(0x64, 0); emit(0x74, 16); emit(0x94, 1); emit(0x80, 0x02);
++    // X Tilt / Y Tilt (-60..+60 deg, signed 8-bit)
++    emit(0x08, 0x3d); emit(0x08, 0x3e);
++    emit(0x14, -kTiltMax); emit(0x24, kTiltMax); emit(0x64, 0x14); emit(0x74, 8); emit(0x94, 2); emit(0x80, 0x02);
++    emit(0xc0, 0, 0);
++    emit(0xc0, 0, 0);
++    return d;
++}
++
++constexpr PenDescriptor kDescriptorPortrait = makeDescriptor(kSensorW - 1, kSensorH - 1);
++constexpr PenDescriptor kDescriptorRot90 = makeDescriptor(kSensorH - 1, kSensorW - 1);
++
++struct Sample {
++    int32_t x = 0;
++    int32_t y = 0;
++    int32_t pressure = 0;
++    int8_t tiltX = 0;
++    int8_t tiltY = 0;
++    uint8_t flags = 0;
++    uint8_t batteryRaw = 0;
++};
++
++struct Decoder {
++    Sample last{};
++    bool active = false;
++    uint8_t lastIdentity[6] = {};
++    uint32_t lastSerial = 0;
++    uint16_t lastVendor = 0;
++    uint16_t lastProduct = 0;
++
++    static inline uint16_t be16(const uint8_t *p) {
++        return uint16_t((uint16_t(p[0]) << 8u) | p[1]);
++    }
++    static inline int8_t s8(uint8_t b) {
++        return int8_t(b < 128u ? int(b) : int(b) - 256);
++    }
++
++    DecodeKind decode(const uint8_t *payload, size_t len, Sample &out) {
++        if (!payload || len < kFrameReadBytes) return DecodeKind::Ignore;
++        const uint8_t *p = payload + 65; // stock point_data[66..79] after SPI addr strip
++        const uint8_t kind = p[0];
++        if (kind == 0xffu) {
++            out = last;
++            out.flags = 0;
++            out.pressure = 0;
++            out.tiltX = 0;
++            out.tiltY = 0;
++            const bool wasActive = active;
++            active = false;
++            return wasActive ? DecodeKind::Release : DecodeKind::Ignore;
++        }
++        if (kind == 0xf0u) {
++            for (unsigned i = 0; i < 6; ++i) lastIdentity[i] = p[1 + i];
++            return DecodeKind::Identity;
++        }
++        if (kind == 0xf2u) {
++            lastSerial = uint32_t(p[1]) | (uint32_t(p[2]) << 8u) | (uint32_t(p[3] & 0x3fu) << 16u);
++            lastVendor = uint16_t((p[3] >> 6u) | (uint16_t(p[4]) << 2u) | (uint16_t(p[5] & 0x3fu) << 10u));
++            lastProduct = uint16_t((p[5] >> 6u) | (uint16_t(p[6]) << 2u) | (uint16_t(p[7] & 0x3fu) << 10u));
++            return DecodeKind::Info;
++        }
++        if (kind != 0x01u) return DecodeKind::Ignore;
++
++        const int32_t rx = int32_t(be16(p + 1));
++        const int32_t ry = int32_t(be16(p + 3));
++        const int32_t pressure = int32_t(be16(p + 5));
++        const int8_t tx = s8(p[7]);
++        const int8_t ty = s8(p[8]);
++        const uint16_t distance = be16(p + 9);
++        const uint8_t buttons = p[11] & 0x03u;
++        const uint8_t batt = p[12];
++
++        if (rx < 0 || rx > kSensorW || ry < 0 || ry > kSensorH ||
++            pressure < 0 || pressure > kPressureMax ||
++            tx < -kTiltMax || tx > kTiltMax || ty < -kTiltMax || ty > kTiltMax) {
++            return DecodeKind::RangeDrop;
++        }
++
++        const int32_t cx = (rx == kSensorW) ? (kSensorW - 1) : rx;
++        const int32_t cy = (ry == kSensorH) ? (kSensorH - 1) : ry;
++        const bool inRange = (pressure != 0 || distance != 0);
++        if (!inRange) {
++            out = last;
++            out.flags = 0;
++            out.pressure = 0;
++            out.tiltX = 0;
++            out.tiltY = 0;
++            const bool wasActive = active;
++            active = false;
++            return wasActive ? DecodeKind::Release : DecodeKind::Ignore;
++        }
++
++        uint8_t flags = kInRange;
++        if (pressure != 0) flags |= kTip;
++        if (buttons & 1u) flags |= kBarrel;
++        if (buttons & 2u) flags |= kEraser;
++
++        out = {cx, cy, pressure, tx, ty, flags, batt};
++        last = out;
++        active = true;
++        return DecodeKind::Sample;
++    }
++};
++
++// Map raw portrait sensor sample into HID report coordinates matching ErhaiTouchScreenHID:
++// fixedRot90=true applies CW90 (x,y)->(kSensorH-1-y, x) matching Nt36536.cpp processContacts();
++// deg (0/90/180/270) applies runtime WindowServer rotation via pat_rotate().
++inline bool packReport(Sample s, bool fixedRot90, uint32_t deg, uint8_t out[kReportBytes]) {
++    if (!out) return false;
++    int32_t w = kSensorW, h = kSensorH;
++    int32_t x = s.x, y = s.y;
++    int32_t tx = s.tiltX, ty = s.tiltY;
++    if (fixedRot90) {
++        const int32_t nx = (kSensorH - 1) - y;
++        const int32_t ny = x;
++        const int32_t ntx = -ty;
++        const int32_t nty = tx;
++        x = nx; y = ny; tx = ntx; ty = nty;
++        w = kSensorH; h = kSensorW;
++    }
++    const PatPoint rp = pat_rotate(deg, x, y, w, h);
++    const int32_t rxMax = rp.width - 1;
++    const int32_t ryMax = rp.height - 1;
++    const int32_t descXMax = (fixedRot90 ? kSensorH : kSensorW) - 1;
++    const int32_t descYMax = (fixedRot90 ? kSensorW : kSensorH) - 1;
++    const int32_t outX = int32_t((int64_t(rp.x) * descXMax + rxMax / 2) / rxMax);
++    const int32_t outY = int32_t((int64_t(rp.y) * descYMax + ryMax / 2) / ryMax);
++    int32_t rtx = tx, rty = ty;
++    switch (deg) {
++    case 90:  rtx = -ty; rty = tx; break;
++    case 180: rtx = -tx; rty = -ty; break;
++    case 270: rtx = ty;  rty = -tx; break;
++    default:  break;
++    }
++    const uint8_t flags = (s.flags & kInRange) ? s.flags : 0u;
++    const int32_t pressure = (flags & (kTip | kEraser)) ? s.pressure : 0;
++    if (!flags) { rtx = 0; rty = 0; }
++    out[0] = kReportId;
++    out[1] = flags;
++    out[2] = uint8_t(outX & 0xff);
++    out[3] = uint8_t((outX >> 8) & 0xff);
++    out[4] = uint8_t(outY & 0xff);
++    out[5] = uint8_t((outY >> 8) & 0xff);
++    out[6] = uint8_t(pressure & 0xff);
++    out[7] = uint8_t((pressure >> 8) & 0xff);
++    out[8] = uint8_t(int8_t(rtx));
++    out[9] = uint8_t(int8_t(rty));
++    return true;
++}
++
++} // namespace erhaitouch::eldenpen
 diff --git a/drivers/board/erhai/touch/ErhaiBoard.h b/drivers/board/erhai/touch/ErhaiBoard.h
 index f6f208b..7cabfd2 100644
 --- a/drivers/board/erhai/touch/ErhaiBoard.h
@@ -1772,13 +2644,14 @@ index 5b98a4e..c8eda0a 100644
          }
  
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index 1c7569d..dcafb3c 100644
+index 1c7569d..5ea9713 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
-@@ -39,14 +39,15 @@
+@@ -39,14 +39,16 @@
  #include "TouchInject.h"
  #include "TouchSpiTiming.h"
  #include "StylusHid.h"
++#include "EldenPen.h"
 +#include "VirtualKbdHid.h"
  
  using namespace erhai;
@@ -1793,7 +2666,30 @@ index 1c7569d..dcafb3c 100644
                "NT36536 sensor axes must match board.toml panel active size");
  
  namespace {
-@@ -145,18 +146,22 @@ public:
+@@ -130,13 +132,21 @@ constexpr uint32_t kStylusVendorId = 0x1af4, kStylusProductId = 0x5055;
+ class ErhaiStylusHID : public IOHIDDevice {
+     OSDeclareDefaultStructors(ErhaiStylusHID)
+ public:
++    bool eldenMode = false;
++    bool rotated90 = false;
+     IOReturn newReportDescriptor(IOMemoryDescriptor **d) const override {
++        if (eldenMode) {
++            const auto &desc = rotated90 ? erhaitouch::eldenpen::kDescriptorRot90
++                                         : erhaitouch::eldenpen::kDescriptorPortrait;
++            *d = IOBufferMemoryDescriptor::withBytes(desc.bytes, desc.length, kIODirectionNone);
++            return *d ? kIOReturnSuccess : kIOReturnNoMemory;
++        }
+         const auto &desc=erhaitouch::stylus::kPenDescriptor;
+         *d=IOBufferMemoryDescriptor::withBytes(desc.bytes,desc.length,kIODirectionNone);
+         return *d?kIOReturnSuccess:kIOReturnNoMemory;
+     }
+     OSString *newTransportString() const override{return OSString::withCString("SPI");}
+-    OSString *newProductString() const override{return OSString::withCString("NT36536 Active Pen");}
++    OSString *newProductString() const override{return OSString::withCString(eldenMode ? "Lenovo AP501U Active Pen" : "NT36536 Active Pen");}
+     OSNumber *newVendorIDNumber() const override{return OSNumber::withNumber(kStylusVendorId,32);}
+     OSNumber *newProductIDNumber() const override{return OSNumber::withNumber(kStylusProductId,32);}
+     OSNumber *newPrimaryUsagePageNumber() const override{return OSNumber::withNumber(0x0d,32);}
+@@ -145,18 +155,22 @@ public:
  OSDefineMetaClassAndStructors(ErhaiStylusHID,IOHIDDevice)
  
  // Standard HID Digitizer / Touch Screen (TouchScreenHid.h) for macOS 27.3's direct-touch stack.
@@ -1820,7 +2716,7 @@ index 1c7569d..dcafb3c 100644
      OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(kScreenVendorId, 32); }
      OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(kScreenProductId, 32); }
      OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kScreenLocationId, 32); }
-@@ -165,6 +170,349 @@ public:
+@@ -165,6 +179,349 @@ public:
  };
  OSDefineMetaClassAndStructors(ErhaiTouchScreenHID, IOHIDDevice)
  
@@ -2170,7 +3066,7 @@ index 1c7569d..dcafb3c 100644
  class ErhaiTouchHID : public IOService {
      OSDeclareDefaultStructors(ErhaiTouchHID)
      Pin bus[4]{}, interrupt{};
-@@ -173,7 +521,8 @@ class ErhaiTouchHID : public IOService {
+@@ -173,7 +530,8 @@ class ErhaiTouchHID : public IOService {
      IONotifier *sleepNotifier = nullptr;
      void *pendingSleepRef = nullptr;
      volatile uint32_t stopping = 0, running = 0;
@@ -2180,7 +3076,7 @@ index 1c7569d..dcafb3c 100644
      bool configured = false, wide = false, recoveryPending = false;
      uint8_t bootFwVer = 0;
      erhaitouch::TouchWakeMachine wakeState{};
-@@ -203,6 +552,8 @@ class ErhaiTouchHID : public IOService {
+@@ -203,6 +561,8 @@ class ErhaiTouchHID : public IOService {
      PatRotation rotation{};
      bool contactsDown = false;
      ErhaiStylusHID *pen=nullptr;
@@ -2189,7 +3085,7 @@ index 1c7569d..dcafb3c 100644
      erhaitouch::stylus::NtPen penCodec{};
      uint32_t penWanted=0;
      uint8_t penApplied=0;
-@@ -210,7 +561,9 @@ class ErhaiTouchHID : public IOService {
+@@ -210,15 +570,22 @@ class ErhaiTouchHID : public IOService {
      uint8_t penReport[10]={1};
      uint32_t penAngle=0;
      IOBufferMemoryDescriptor *screenReportBuf = nullptr, *penReportBuf = nullptr;
@@ -2200,7 +3096,12 @@ index 1c7569d..dcafb3c 100644
      uint64_t spiReadCount = 0, spiReadTotalUs = 0;
      uint32_t spiReadMaxUs = 0;
      uint64_t penFrames = 0;
-@@ -219,6 +572,7 @@ class ErhaiTouchHID : public IOService {
+     uint32_t penReleases = 0, penIdFrames = 0, penBadChecksums = 0;
++    bool eldenPenEnabled = false;
++    erhaitouch::eldenpen::Decoder eldenPenCodec{};
++    uint32_t eldenPenRangeDrops = 0;
++    uint8_t eldenPenBatteryRaw = 0;
+ 
      // Native multi-touch screen (TouchScreenHid.h, TouchNative.h) and dev-only injection
      // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311, 8 ms frame step).
      bool injectEnabled = false;
@@ -2208,7 +3109,7 @@ index 1c7569d..dcafb3c 100644
      static constexpr uint32_t injectPeriodMs = 8;
      ErhaiTouchScreenHID *screen = nullptr;
      IOService *eventService = nullptr;
-@@ -313,6 +667,10 @@ class ErhaiTouchHID : public IOService {
+@@ -313,6 +680,10 @@ class ErhaiTouchHID : public IOService {
          const uint64_t start = readCntvct();
          while (readCntvct() - start < halfCycleTicks) {}
      }
@@ -2219,7 +3120,7 @@ index 1c7569d..dcafb3c 100644
      void waitHalfCycleAfterLoad(uint32_t dep) const {
          const uint64_t start = readCntvctAfter(dep);
          while (readCntvct() - start < halfCycleTicks) {}
-@@ -326,6 +684,13 @@ class ErhaiTouchHID : public IOService {
+@@ -326,6 +697,13 @@ class ErhaiTouchHID : public IOService {
          void paceHigh() const { self->waitHalfCycle(); }
          void paceHighAfterLoad(uint32_t dep) const { self->waitHalfCycleAfterLoad(dep); }
      };
@@ -2233,7 +3134,7 @@ index 1c7569d..dcafb3c 100644
      void begin() { bus[cs-miso].set(false); IODelay(2); }
      void end() { waitHalfCycle(); bus[cs-miso].set(true); IODelay(2); }
  
-@@ -374,6 +739,16 @@ class ErhaiTouchHID : public IOService {
+@@ -374,6 +752,16 @@ class ErhaiTouchHID : public IOService {
          for (unsigned n = 0; n < size; ++n) spiWriteByte(ops, data[n], mosiHigh);
          end();
      }
@@ -2250,7 +3151,7 @@ index 1c7569d..dcafb3c 100644
      void word(uint32_t addr, uint32_t value, unsigned size = 1) {
          uint8_t data[4];
          for (unsigned i = 0; i < size; ++i) data[i] = value >> (8*i);
-@@ -515,6 +890,7 @@ void ErhaiTouchHID::publishNativeProps() {
+@@ -515,6 +903,7 @@ void ErhaiTouchHID::publishNativeProps() {
      setProperty("ErhaiTouchNativeCancels", uint64_t(nativeRouter.cancels), 64);
      setProperty("ErhaiTouchNativePalms", uint64_t(nativeRouter.palms), 64);
      setProperty("ErhaiTouchNativeMaxFingers", uint64_t(nativeRouter.maxFingers), 64);
@@ -2258,7 +3159,7 @@ index 1c7569d..dcafb3c 100644
      setProperty("ErhaiTouchInjectEnabled", injectEnabled);
      if (injectEnabled) {
          setProperty("ErhaiTouchInjectPlayed", uint64_t(injectPlayed), 64);
-@@ -583,6 +959,7 @@ bool ErhaiTouchHID::publishNative() {
+@@ -583,6 +972,7 @@ bool ErhaiTouchHID::publishNative() {
          IOLog("ErhaiTouch: native screen init failed\n");
          return false;
      }
@@ -2266,7 +3167,7 @@ index 1c7569d..dcafb3c 100644
      s->setProperty("Built-In", true);
      s->setProperty("DisplayIntegrated", true);
      s->setProperty("DigitizerCollectionDispatch", true);
-@@ -740,17 +1117,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+@@ -740,17 +1130,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
      unsigned mask = 0;
      NativeContact nc[10];
      unsigned outCount = 0;
@@ -2297,7 +3198,7 @@ index 1c7569d..dcafb3c 100644
      deliverNative(no);
  }
  
-@@ -858,66 +1246,128 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
+@@ -858,73 +1259,136 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
  }
  
  bool ErhaiTouchHID::download(const uint8_t *image) {
@@ -2364,15 +3265,7 @@ index 1c7569d..dcafb3c 100644
 -        {0x1159f8,0,0x100,0}, {0x115af8,0x100,0x100,0}
 +        {0,0x250,0x1fc2c,0xc9bbe411}, {0x100000,0x22000,0x158c0,0x47059e2f},
 +        {0x1158c0,0,0x100,0}, {0x1159c0,0x100,0x100,0}
-     };
--    for (unsigned i=0; i<2; ++i) {
--        uint32_t reg = 0x1fcc30 + 16*i;
--        word(reg, parts[i].addr, 3); word(reg+4, parts[i].size-1, 3); word(reg+8, parts[i].crc, 4);
--    }
--    word(0x1fc825, 0x56);
--    for (const auto &part : parts)
--        for (unsigned n=0; n<part.size; n+=1024)
--            write(part.addr+n, image+part.offset+n, MIN(1024u,part.size-n));
++    };
 +    auto uploadAndVerifyCrc = [&](bool fastTx, uint64_t &txMsOut, uint64_t &sramMsOut, uint8_t &stateOut) -> bool {
 +        word(0x1fb43e, 0x69);
 +        IOSleep(5);
@@ -2400,7 +3293,15 @@ index 1c7569d..dcafb3c 100644
 +        }
 +        sramMsOut = nowMs() - sramStart;
 +        return stateOut == 0;
-+    };
+     };
+-    for (unsigned i=0; i<2; ++i) {
+-        uint32_t reg = 0x1fcc30 + 16*i;
+-        word(reg, parts[i].addr, 3); word(reg+4, parts[i].size-1, 3); word(reg+8, parts[i].crc, 4);
+-    }
+-    word(0x1fc825, 0x56);
+-    for (const auto &part : parts)
+-        for (unsigned n=0; n<part.size; n+=1024)
+-            write(part.addr+n, image+part.offset+n, MIN(1024u,part.size-n));
 +
 +    uint64_t txMs = 0, sramMs = 0;
      uint8_t state = 0xff;
@@ -2471,7 +3372,51 @@ index 1c7569d..dcafb3c 100644
  }
  
  bool ErhaiTouchHID::report() {
-@@ -980,7 +1430,7 @@ bool ErhaiTouchHID::report() {
+     uint8_t frame[120];
+-    // Touch contacts + checksum occupy bytes 0..64; read the 120-byte tail only while pen scan is active.
++    // Touch contacts + checksum occupy bytes 0..64; read 80B for Elden AP501U or 120B for legacy pen scan.
+     const bool penActive = __atomic_load_n(&penApplied, __ATOMIC_RELAXED) != 0;
+-    const unsigned frameBytes = penActive ? sizeof(frame) : 65u;
++    const unsigned frameBytes = penActive ? sizeof(frame)
++                              : (eldenPenEnabled ? erhaitouch::eldenpen::kFrameReadBytes : 65u);
+     const uint64_t t0 = mach_absolute_time();
+     read(0x130900, frame, frameBytes);
+     uint64_t ns = 0;
+@@ -952,7 +1416,32 @@ bool ErhaiTouchHID::report() {
+         ++badChecksums;
+         return true;
+     }
+-    if(penActive){
++    if (eldenPenEnabled && !penActive) {
++        erhaitouch::eldenpen::Sample es{};
++        const auto ek = eldenPenCodec.decode(frame, frameBytes, es);
++        if (ek == erhaitouch::eldenpen::DecodeKind::Sample) {
++            if (!penReport[1]) penAngle = __atomic_load_n(&rotation.requested, __ATOMIC_RELAXED);
++            const uint64_t n = __atomic_add_fetch(&penFrames, 1u, __ATOMIC_RELAXED);
++            erhaitouch::eldenpen::packReport(es, fixedRotate == 90, penAngle, penReport);
++            sendPen();
++            if (es.batteryRaw != eldenPenBatteryRaw) {
++                eldenPenBatteryRaw = es.batteryRaw;
++                setProperty("EldenPenLastBattery", uint64_t(eldenPenBatteryRaw), 32);
++            }
++            if (n == 1u || (n & 63u) == 0u) setProperty("EldenPenFrames", n, 64);
++        } else if (ek == erhaitouch::eldenpen::DecodeKind::Release) {
++            if (releasePen()) {
++                const uint32_t r = __atomic_add_fetch(&penReleases, 1u, __ATOMIC_RELAXED);
++                setProperty("EldenPenReleases", uint64_t(r), 32);
++            }
++        } else if (ek == erhaitouch::eldenpen::DecodeKind::Identity || ek == erhaitouch::eldenpen::DecodeKind::Info) {
++            const uint32_t idc = __atomic_add_fetch(&penIdFrames, 1u, __ATOMIC_RELAXED);
++            if (idc == 1u || (idc & 15u) == 0u) setProperty("EldenPenIdFrames", uint64_t(idc), 32);
++        } else if (ek == erhaitouch::eldenpen::DecodeKind::RangeDrop) {
++            const uint32_t dr = __atomic_add_fetch(&eldenPenRangeDrops, 1u, __ATOMIC_RELAXED);
++            if (dr == 1u || (dr & 15u) == 0u) setProperty("EldenPenRangeDrops", uint64_t(dr), 32);
++        }
++    } else if(penActive){
+         const uint8_t penId = frame[65];
+         erhaitouch::stylus::PenSample sample;
+         const auto kind = penCodec.decodeFrame(frame, sizeof(frame), sample);
+@@ -980,7 +1469,7 @@ bool ErhaiTouchHID::report() {
          int y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
          if (x >= width || y >= height) continue;
          mask |= 1u << (id - 1);
@@ -2480,7 +3425,7 @@ index 1c7569d..dcafb3c 100644
      }
      processContacts(pts, count);
      return true;
-@@ -1013,7 +1463,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -1013,7 +1502,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
          self->kickWorker();
          break;
      case kIOMessageSystemWillNotSleep:
@@ -2493,7 +3438,7 @@ index 1c7569d..dcafb3c 100644
          __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
          self->kickWorker();
          break;
-@@ -1091,6 +1546,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -1091,6 +1585,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
          }
      } ops{this};
  
@@ -2502,7 +3447,7 @@ index 1c7569d..dcafb3c 100644
      if (recoveryPending) wakeState.requestRecovery();
      const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live());
      recoveryPending = wakeState.forceReload;
-@@ -1215,6 +1672,17 @@ void ErhaiTouchHID::releaseBus() {
+@@ -1215,6 +1711,17 @@ void ErhaiTouchHID::releaseBus() {
      if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
      if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
      if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
@@ -2520,11 +3465,12 @@ index 1c7569d..dcafb3c 100644
      if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
      if (configured) {
          interrupt.regs[2]=interrupt.intr;
-@@ -1228,9 +1696,13 @@ void ErhaiTouchHID::releaseBus() {
+@@ -1228,9 +1735,14 @@ void ErhaiTouchHID::releaseBus() {
  
  bool ErhaiTouchHID::start(IOService *provider) {
      injectEnabled = bootArgU32("erhai-touch-inject", 0) != 0;
 +    fixedRotate = bootArgU32("erhai-touch-fixed-rotate", 0) == 90 ? 90 : 0;
++    eldenPenEnabled = (bootArgU32("elden-pen", 0) == 1u);
 +    wakeState.reloadOnWake = (bootArgU32("sm8750-dpu-panel", 0) == 1);
 +    dpuColdEnabled = (bootArgU32("sm8750-dpu", 0) >= 2 && bootArgU32("sm8750-dpu-cold", 3) >= 1);
      uint64_t cntfrq = 0;
@@ -2534,10 +3480,29 @@ index 1c7569d..dcafb3c 100644
      screenReportBuf = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone);
      if (screenReportBuf) screenReportBuf->setLength(kScreenReportBytes);
      penReportBuf = IOBufferMemoryDescriptor::withCapacity(sizeof(penReport), kIODirectionNone);
-@@ -1273,6 +1745,25 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1269,9 +1781,43 @@ bool ErhaiTouchHID::start(IOService *provider) {
+     if (!IOService::start(provider)) { releaseBus(); return false; }
+     pen=new ErhaiStylusHID;
+     if(!pen || !pen->init()){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
++    pen->eldenMode = eldenPenEnabled;
++    pen->rotated90 = (fixedRotate == 90);
++    if (eldenPenEnabled) {
++        pen->setProperty("Built-In", true);
++        pen->setProperty("DisplayIntegrated", true);
++    }
+     if(!pen->attach(this)){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
      if(!pen->start(this)){pen->detach(this);OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}
      pen->registerService();
- 
++    setProperty("EldenPenEnabled", eldenPenEnabled ? kOSBooleanTrue : kOSBooleanFalse);
++    if (eldenPenEnabled) {
++        setProperty("EldenPenFrames", 0ULL, 64);
++        setProperty("EldenPenReleases", 0ULL, 32);
++        setProperty("EldenPenIdFrames", 0ULL, 32);
++        setProperty("EldenPenRangeDrops", 0ULL, 32);
++        IOLog("EldenPen: Lenovo AP501U SPI HID ready (rot90=%u, 19040x30400, 4095 pressure, 80B read, zero mailbox writes)\n",
++              fixedRotate == 90 ? 1u : 0u);
++    }
++
 +    // Non-fatal startup for EldenVirtualKbdHID + zero-TCC EldenKbdCtrlHID (never blocks touch/stylus).
 +    vkbd = new EldenVirtualKbdHID;
 +    if (vkbd && vkbd->init() && vkbd->attach(this) && vkbd->start(this)) {
@@ -2556,10 +3521,9 @@ index 1c7569d..dcafb3c 100644
 +        IOLog("ErhaiTouch: EldenVirtualKbdHID startup failed (non-fatal)\n");
 +        if (vkbd) { vkbd->detach(this); OSSafeReleaseNULL(vkbd); }
 +    }
-+
+ 
      screenLock = IOLockAlloc();
      if (!screenLock) { releaseBus(); IOService::stop(provider); return false; }
-     if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
 diff --git a/drivers/board/erhai/touch/TouchSpiTiming.h b/drivers/board/erhai/touch/TouchSpiTiming.h
 index d5c426f..f8551ff 100644
 --- a/drivers/board/erhai/touch/TouchSpiTiming.h
@@ -2903,6 +3867,88 @@ index 0000000..1df5f9a
 +}  // namespace erhaitouch
 +
 +#endif  // ELDEN_VIRTUAL_KBD_HID_H
+diff --git a/drivers/board/erhai/touch/tests/elden_pen_host.cpp b/drivers/board/erhai/touch/tests/elden_pen_host.cpp
+new file mode 100644
+index 0000000..26b03ef
+--- /dev/null
++++ b/drivers/board/erhai/touch/tests/elden_pen_host.cpp
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "../EldenPen.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++using namespace erhaitouch::eldenpen;
++
++static void putBe16(uint8_t *p, uint16_t v) {
++    p[0] = uint8_t(v >> 8);
++    p[1] = uint8_t(v & 0xff);
++}
++static uint16_t getLe16(const uint8_t *p) {
++    return uint16_t(p[0] | (uint16_t(p[1]) << 8));
++}
++
++int main() {
++    // 1. Descriptor sanity (both portrait and rot90)
++    assert(kDescriptorPortrait.length > 40 && kDescriptorPortrait.length < 128);
++    assert(kDescriptorRot90.length == kDescriptorPortrait.length);
++
++    Decoder dec;
++    uint8_t pkt[kFrameReadBytes];
++    memset(pkt, 0, sizeof(pkt));
++    Sample s{};
++
++    // 2. Coordinate packet with NON-ZERO additive checksum tail_raw (0x5a) MUST be accepted!
++    pkt[65] = 0x01;
++    putBe16(pkt + 66, 1000);   // rawX
++    putBe16(pkt + 68, 2000);   // rawY
++    putBe16(pkt + 70, 4095);   // full AP501U pressure
++    pkt[72] = uint8_t(int8_t(-25)); // signed tiltX = -25
++    pkt[73] = uint8_t(int8_t(40));  // signed tiltY = +40
++    putBe16(pkt + 74, 12);     // distance
++    pkt[76] = 0x01;            // barrel button
++    pkt[77] = 85;              // battery_raw
++    pkt[78] = 0x5a;            // non-zero tail_raw (NOT a checksum!)
++    assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::Sample);
++    assert(s.x == 1000 && s.y == 2000 && s.pressure == 4095);
++    assert(s.tiltX == -25 && s.tiltY == 40);
++    assert(s.flags == (kInRange | kTip | kBarrel));
++    assert(s.batteryRaw == 85);
++
++    // 3. Pack with fixedRot90=true, deg=0 -> x = 30399 - 2000 = 28399, y = 1000, tiltX = -40, tiltY = -25
++    uint8_t rep[kReportBytes] = {};
++    assert(packReport(s, true, 0, rep));
++    assert(rep[0] == kReportId);
++    assert(rep[1] == (kInRange | kTip | kBarrel));
++    assert(getLe16(rep + 2) == 28399);
++    assert(getLe16(rep + 4) == 1000);
++    assert(getLe16(rep + 6) == 4095);
++    assert(int8_t(rep[8]) == -40 && int8_t(rep[9]) == -25);
++
++    // 4. Identity (0xF0) & Info (0xF2) must not drop active contact
++    memset(pkt, 0, sizeof(pkt));
++    pkt[65] = 0xf0; pkt[66] = 0xaa; pkt[71] = 0x55;
++    assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::Identity);
++    assert(dec.active && dec.lastIdentity[0] == 0xaa && dec.lastIdentity[5] == 0x55);
++
++    // 5. Out-of-range pressure (4096) or tilt (-61) MUST be rejected as RangeDrop
++    memset(pkt, 0, sizeof(pkt));
++    pkt[65] = 0x01; putBe16(pkt + 66, 500); putBe16(pkt + 68, 500); putBe16(pkt + 70, 4096);
++    assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::RangeDrop);
++    putBe16(pkt + 70, 100); pkt[72] = uint8_t(int8_t(-61));
++    assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::RangeDrop);
++
++    // 6. Release (0xFF) emits Release once, then Ignore if repeated
++    memset(pkt, 0, sizeof(pkt));
++    pkt[65] = 0xff;
++    assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::Release);
++    assert(s.flags == 0 && s.pressure == 0 && s.x == 1000 && s.y == 2000);
++    assert(dec.decode(pkt, sizeof(pkt), s) == DecodeKind::Ignore);
++
++    printf("EldenPen AP501U host tests: PASSED\n");
++    return 0;
++}
 diff --git a/drivers/board/erhai/touch/tests/spi-timing.cpp b/drivers/board/erhai/touch/tests/spi-timing.cpp
 index 814ddb1..033f66a 100644
 --- a/drivers/board/erhai/touch/tests/spi-timing.cpp
@@ -3587,6 +4633,196 @@ index 7a2315b..ac4e3a4 100644
 +    assert(e.deferPendingSeq() == 0);
 +  }
    return 0;
+ }
+diff --git a/drivers/common/ramblock/NativeRamBlock.cpp b/drivers/common/ramblock/NativeRamBlock.cpp
+index af76303..6110b29 100644
+--- a/drivers/common/ramblock/NativeRamBlock.cpp
++++ b/drivers/common/ramblock/NativeRamBlock.cpp
+@@ -65,6 +65,12 @@ int native_ufs_store_submit_pages_batch_async(int, int, uint64_t, uint32_t, void
+                                               void (*)(void *, int, bool), void *);
+ void native_ufs_perf_snapshot(uint64_t out[6]);
+ int native_ufs_store_sync(void);
++int native_ufs_esp_bounds(uint64_t *firstLba, uint64_t *blocks);
++int native_ufs_esp_rw_active(void);
++void native_ufs_esp_set_notify(void (*fn)(void));
++int native_ufs_esp_read(uint64_t relLba, uint32_t blocks, void *dst);
++int native_ufs_esp_write(uint64_t relLba, uint32_t blocks, const void *src);
++int native_ufs_esp_sync(void);
+ unsigned native_ufs_store_gpt_check(void);
+ // Unmap of the direct disk's freed pages (DirectUnmap.h): the UFS side's probe and command (NativeUfs, RootUnmap.h).
+ int native_ufs_store_unmap_open(uint64_t, uint32_t *, const char **);
+@@ -898,6 +904,125 @@ public:
+ };
+ OSDefineMetaClassAndStructors(NativeProjectDisk, IOBlockStorageDevice)
+ 
++// Leased Read-Only-by-Default block device for LUN0 macos_esp (4096-byte sectors, Content Hint = EFI).
++class EldenEspDisk;
++static EldenEspDisk *gEldenEspDisk = nullptr;
++
++class EldenEspDisk : public IOBlockStorageDevice {
++  OSDeclareDefaultStructors(EldenEspDisk)
++  uint64_t espFirst = 0, espBlocks = 0;
++  static constexpr uint32_t kBlkBytes = 4096u, kChunkBlocks = 64u;
++  uint8_t *bounce = nullptr;
++  IOLock *ioLock = nullptr;
++public:
++  bool configure(uint64_t firstLba, uint64_t blocks) {
++    if (firstLba < 6000000ULL || !blocks) return false;
++    ioLock = IOLockAlloc();
++    bounce = static_cast<uint8_t *>(IOMallocZero(size_t(kChunkBlocks) * kBlkBytes));
++    if (!ioLock || !bounce) return false;
++    espFirst = firstLba;
++    espBlocks = blocks;
++    return true;
++  }
++  void free() override {
++    if (gEldenEspDisk == this) { native_ufs_esp_set_notify(nullptr); gEldenEspDisk = nullptr; }
++    if (bounce) { IOFree(bounce, size_t(kChunkBlocks) * kBlkBytes); bounce = nullptr; }
++    if (ioLock) { IOLockFree(ioLock); ioLock = nullptr; }
++    IOBlockStorageDevice::free();
++  }
++  void notifyMediaChanged() {
++    messageClients(kIOMessageMediaParametersHaveChanged);
++  }
++  IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
++  IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
++  UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
++  char *getVendorString() override { return const_cast<char *>("Elden"); }
++  char *getProductString() override { return const_cast<char *>("macos_esp OTA"); }
++  char *getRevisionString() override { return const_cast<char *>("1.0"); }
++  char *getAdditionalDeviceInfoString() override { return const_cast<char *>("lease-gated FAT32 ESP"); }
++  IOReturn reportBlockSize(UInt64 *value) override { *value = kBlkBytes; return kIOReturnSuccess; }
++  IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = espBlocks ? espBlocks - 1 : 0; return kIOReturnSuccess; }
++  IOReturn reportMediaState(bool *present, bool *changed) override {
++    if (present) *present = (espBlocks != 0);
++    if (changed) *changed = false;
++    return kIOReturnSuccess;
++  }
++  IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn reportWriteProtection(bool *value) override { *value = (native_ufs_esp_rw_active() == 0); return kIOReturnSuccess; }
++  IOReturn doSynchronizeCache() override {
++    return native_ufs_esp_sync() ? kIOReturnSuccess : kIOReturnIOError;
++  }
++  IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
++  IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
++  IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
++  IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, IOStorageAttributes *,
++      IOStorageCompletion *completion) override {
++    if (!buffer || !completion || !completion->action || !count || block >= espBlocks || count > espBlocks - block ||
++        buffer->getLength() < count * kBlkBytes) return kIOReturnBadArgument;
++    const IODirection dir = buffer->getDirection();
++    if (dir != kIODirectionIn && dir != kIODirectionOut) return kIOReturnBadArgument;
++    const bool isWrite = (dir == kIODirectionOut);
++    if (isWrite && !native_ufs_esp_rw_active()) {
++      IOStorage::complete(completion, kIOReturnNotWritable, 0);
++      return kIOReturnSuccess;
++    }
++    if (!ioLock || !bounce) {
++      IOStorage::complete(completion, kIOReturnNotReady, 0);
++      return kIOReturnSuccess;
++    }
++    uint64_t done = 0;
++    IOReturn rc = kIOReturnSuccess;
++    IOLockLock(ioLock);
++    while (done < count) {
++      const uint32_t take = (count - done > kChunkBlocks) ? kChunkBlocks : uint32_t(count - done);
++      const uint32_t bytes = take * kBlkBytes;
++      if (isWrite) {
++        if (!native_ufs_esp_rw_active()) { rc = kIOReturnNotWritable; break; }
++        if (buffer->readBytes(done * kBlkBytes, bounce, bytes) != bytes) { rc = kIOReturnIOError; break; }
++        if (!native_ufs_esp_write(block + done, take, bounce)) {
++          rc = native_ufs_esp_rw_active() ? kIOReturnIOError : kIOReturnNotWritable;
++          break;
++        }
++      } else {
++        if (!native_ufs_esp_read(block + done, take, bounce)) { rc = kIOReturnIOError; break; }
++        if (buffer->writeBytes(done * kBlkBytes, bounce, bytes) != bytes) { rc = kIOReturnIOError; break; }
++      }
++      done += take;
++    }
++    IOLockUnlock(ioLock);
++    IOStorage::complete(completion, rc, done * kBlkBytes);
++    return kIOReturnSuccess;
++  }
++};
++OSDefineMetaClassAndStructors(EldenEspDisk, IOBlockStorageDevice)
++
++static void eldenEspLeaseChanged(void) {
++  if (EldenEspDisk *d = gEldenEspDisk) d->notifyMediaChanged();
++}
++
++static void publishEldenEspDisk(IOService *provider) {
++  uint64_t first = 0, blocks = 0;
++  if (!provider || !native_ufs_esp_bounds(&first, &blocks)) return;
++  EldenEspDisk *disk = OSTypeAlloc(EldenEspDisk);
++  bool attached = false;
++  if (disk && disk->init(nullptr) && disk->configure(first, blocks) && (attached = disk->attach(provider)) && disk->start(provider)) {
++    markInternalStorage(disk, "UFS");
++    disk->setProperty("EldenEspDevice", kOSBooleanTrue);
++    disk->setProperty("Content Hint", "EFI");
++    disk->setProperty("EldenEspFirstLba", first, 64);
++    disk->setProperty("EldenEspBlocks", blocks, 64);
++    gEldenEspDisk = disk;
++    native_ufs_esp_set_notify(eldenEspLeaseChanged);
++    disk->registerService();
++    IOLog("NativeRamBlock: EldenEspDisk published (macos_esp LBA %llu..%llu, %llu MiB, default RO)\n",
++          first, first + blocks - 1, (blocks * 4096ULL) >> 20);
++    return;
++  }
++  if (attached) disk->detach(provider);
++  if (disk) disk->release();
++}
++
+ // The attached and started disk, not yet registered; nullptr (and a log line) when the bytes are no packed disk.
+ static IOService *prepareProjectDisk(IOService *provider, const uint8_t *image, uint64_t bytes)
+ {
+@@ -939,6 +1064,7 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
+     if (native_ufs_store_result(&why) < 0) ram->storeUnavailable(why ? why : "native-ufs-root=0");
+   }
+   ram->attachStore();
++  publishEldenEspDisk(ram->getProvider());
+   ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
+   ram->registerService();
+   ram->release();
+diff --git a/drivers/common/ramblock/NativeRamBlock.json b/drivers/common/ramblock/NativeRamBlock.json
+index 8a4cc7c..c2e8cf9 100644
+--- a/drivers/common/ramblock/NativeRamBlock.json
++++ b/drivers/common/ramblock/NativeRamBlock.json
+@@ -25,14 +25,25 @@
+       "IOMatchCategory": "NativeRamBlock"
+     }
+   },
+-  "vtable": {
+-    "class": "NativeRamBlock",
+-    "base": "IOBlockStorageDevice",
+-    "base_kext": "com.apple.iokit.IOStorageFamily",
+-    "slots": 326,
+-    "ignore_slots": [
+-      16
+-    ]
+-  },
++  "vtable": [
++    {
++      "class": "NativeRamBlock",
++      "base": "IOBlockStorageDevice",
++      "base_kext": "com.apple.iokit.IOStorageFamily",
++      "slots": 326,
++      "ignore_slots": [
++        16
++      ]
++    },
++    {
++      "class": "EldenEspDisk",
++      "base": "IOBlockStorageDevice",
++      "base_kext": "com.apple.iokit.IOStorageFamily",
++      "slots": 326,
++      "ignore_slots": [
++        16
++      ]
++    }
++  ],
+   "copyright": "Copyright \u00a9 2026 UniXNU contributors; Copyright \u00a9 2026 Leo Zhang"
  }
 diff --git a/drivers/soc/audio-input/CaptureHardware.cpp b/drivers/soc/audio-input/CaptureHardware.cpp
 index 1ea8e90..4d2a318 100644
@@ -9270,6 +10506,237 @@ index 5b42ea5..b36294a 100644
  constexpr int criticalMilliC = 125000;
  // polling-delay-passive: sm8750-erhai.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
  constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;
+diff --git a/drivers/soc/ufs/NativeUfs.cpp b/drivers/soc/ufs/NativeUfs.cpp
+index 57bd929..75286e8 100644
+--- a/drivers/soc/ufs/NativeUfs.cpp
++++ b/drivers/soc/ufs/NativeUfs.cpp
+@@ -1742,6 +1742,123 @@ static int sysctlFaultTest (struct sysctl_oid *oidp, void *, int, struct sysctl_
+   hostHoldSet (false);
+   return ok ? 0 : EIO;
+ }
++
++// ---- Leased macos_esp on-device OTA access (EldenEspOta) ------------------------------------------------------------
++// Strictly confined to LUN0 GPT partition "macos_esp" with LBA >= 6,000,000 (above protected sda1..sda15).
++// Fail-closed Read-Only by default; root writes machdep.elden_esp_rw_lease = 1..180 (seconds) to open a timed RW lease.
++static uint64_t gEspLeaseDeadlineTicks = 0;
++static void (*gEspLeaseNotify) (void) = nullptr;
++
++extern "C" int native_ufs_esp_rw_active (void)
++{
++  if (!layoutReady () || !gHost.ready || gAllowedEsp.first < kEldenEspMinSafeLba) return 0;
++  const uint64_t dl = __atomic_load_n (&gEspLeaseDeadlineTicks, __ATOMIC_ACQUIRE);
++  if (!dl) return 0;
++  if (mach_absolute_time () < dl) return 1;
++  __atomic_compare_exchange_n (&gEspLeaseDeadlineTicks, const_cast<uint64_t *> (&dl), 0ULL, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++  return 0;
++}
++
++extern "C" int native_ufs_esp_bounds (uint64_t *firstLba, uint64_t *blocks)
++{
++  if (!layoutReady () || !gHost.ready || gAllowedEsp.first < kEldenEspMinSafeLba || gAllowedEsp.last < gAllowedEsp.first) return 0;
++  if (firstLba) *firstLba = gAllowedEsp.first;
++  if (blocks) *blocks = gAllowedEsp.last - gAllowedEsp.first + 1ULL;
++  return 1;
++}
++
++extern "C" void native_ufs_esp_set_notify (void (*fn) (void))
++{
++  __atomic_store_n (&gEspLeaseNotify, fn, __ATOMIC_RELEASE);
++}
++
++extern "C" int native_ufs_esp_read (uint64_t rel, uint32_t blocks, void *dst)
++{
++  if (!layoutReady () || !gHost.ready || !dst || !blocks || gAllowedEsp.first < kEldenEspMinSafeLba) return 0;
++  const uint64_t total = gAllowedEsp.last - gAllowedEsp.first + 1ULL;
++  if (rel >= total || blocks > total - rel) return 0;
++  uint64_t lba = gAllowedEsp.first + rel;
++  uint8_t *out = static_cast<uint8_t *> (dst);
++  while (blocks) {
++    const uint32_t chunk = blocks > (kXferMax / 4096U) ? (kXferMax / 4096U) : blocks;
++    if (hostRead4k (0, lba, chunk, out) != kIOReturnSuccess) return 0;
++    out += uint64_t (chunk) * 4096ULL;
++    lba += chunk;
++    blocks -= chunk;
++  }
++  return 1;
++}
++
++extern "C" int native_ufs_esp_write (uint64_t rel, uint32_t blocks, const void *src)
++{
++  if (!native_ufs_esp_rw_active () || !src || !blocks) return 0;
++  const uint64_t total = gAllowedEsp.last - gAllowedEsp.first + 1ULL;
++  if (rel >= total || blocks > total - rel) return 0;
++  uint64_t lba = gAllowedEsp.first + rel;
++  if (lba < kEldenEspMinSafeLba || !gAllowedEsp.contains (lba, blocks)) return 0;
++  const uint8_t *in = static_cast<const uint8_t *> (src);
++  while (blocks) {
++    const uint32_t chunk = blocks > (kXferMax / 4096U) ? (kXferMax / 4096U) : blocks;
++    if (!native_ufs_esp_rw_active ()) return 0;
++    if (hostWrite4k (0, lba, chunk, in, true) != kIOReturnSuccess) return 0;
++    in += uint64_t (chunk) * 4096ULL;
++    lba += chunk;
++    blocks -= chunk;
++  }
++  return 1;
++}
++
++extern "C" int native_ufs_esp_sync (void)
++{
++  if (!native_ufs_esp_rw_active ()) return 1;
++  return hostSyncCache () == kIOReturnSuccess ? 1 : 0;
++}
++
++static int sysctlEspRwLease (struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int rem = 0;
++  const uint64_t dl = __atomic_load_n (&gEspLeaseDeadlineTicks, __ATOMIC_ACQUIRE);
++  const uint64_t now = mach_absolute_time ();
++  if (dl > now) {
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds (dl - now, &ns);
++    rem = int ((ns + 999999999ULL) / 1000000000ULL);
++    if (rem > 180) rem = 180;
++  }
++  const int err = sysctl_handle_int (oidp, &rem, 0, req);
++  if (err || !req->newptr) return err;
++  if (rem < 0 || rem > 180) return EINVAL;
++  if (rem == 0) {
++    __atomic_store_n (&gEspLeaseDeadlineTicks, 0ULL, __ATOMIC_RELEASE);
++    IOLog ("EldenEspOta: RW lease revoked (locked RO)\n");
++  } else {
++    if (!layoutReady () || !gHost.ready || gAllowedEsp.first < kEldenEspMinSafeLba) return ENXIO;
++    uint64_t newDl = 0;
++    clock_interval_to_deadline (uint32_t (rem), kSecondScale, &newDl);
++    __atomic_store_n (&gEspLeaseDeadlineTicks, newDl, __ATOMIC_RELEASE);
++    IOLog ("EldenEspOta: RW lease armed for %d s on macos_esp LBA %llu..%llu\n", rem, gAllowedEsp.first, gAllowedEsp.last);
++  }
++  if (auto *fn = __atomic_load_n (&gEspLeaseNotify, __ATOMIC_ACQUIRE)) fn ();
++  return 0;
++}
++
++static void registerEspRwLease (void)
++{
++  static bool registered = false;
++  if (registered) return;
++  registered = true;
++  static struct sysctl_oid oid;
++  oid.oid_parent = &sysctl__machdep_children;
++  oid.oid_number = OID_AUTO;
++  oid.oid_kind = int (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  oid.oid_name = "elden_esp_rw_lease";
++  oid.oid_handler = sysctlEspRwLease;
++  oid.oid_fmt = "I";
++  oid.oid_descr = "Root-only macos_esp RW lease timer in seconds (0=RO, 1..180=timed RW)";
++  oid.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid (&oid);
++}
++
+ static void registerFaultTest (void)
+ {
+   static struct sysctl_oid oid;
+@@ -1824,6 +1941,7 @@ bool NativeUfs::startRoot (IOService *provider)
+   native_ufs_root_step = 3;
+   gAllowedData = layout.macos;
+   gAllowedNvram = layout.nvram;
++  gAllowedEsp = layout.esp;
+   gStoreGeometry = { layout.gptEntriesLba, layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount };
+   if (!IOService::start (provider)) {
+     rootDiagnosticFailure ("IOService start failed");
+@@ -1832,12 +1950,18 @@ bool NativeUfs::startRoot (IOService *provider)
+   __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
+   IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
+   IOLog ("NativeUfs: boot guard partition %s: LBA %llu..%llu\n", BOOT_GUARD_PART_NAME, layout.nvram.first, layout.nvram.last);
++  if (layout.esp.first >= kEldenEspMinSafeLba) {
++    registerEspRwLease ();
++    IOLog ("EldenEspOta: macos_esp LBA %llu..%llu (%llu MiB, default RO, lease=machdep.elden_esp_rw_lease)\n",
++           layout.esp.first, layout.esp.last, ((layout.esp.last - layout.esp.first + 1ULL) * 4096ULL) >> 20);
++  }
+   if (gPowerArg) joinPower ();   // UniXNU-piano: native-ufs-suspend=1
+   return true;
+ }
+ 
+ void NativeUfs::stop (IOService *provider)
+ {
++  __atomic_store_n (&gEspLeaseDeadlineTicks, 0ULL, __ATOMIC_RELEASE);
+   hostCpuQosQuiesce ();
+   hostAsyncDisarmTimeout ();
+   if (fPowerJoined) {
+diff --git a/drivers/soc/ufs/RootCommands.h b/drivers/soc/ufs/RootCommands.h
+index 7e08b17..c5f632a 100644
+--- a/drivers/soc/ufs/RootCommands.h
++++ b/drivers/soc/ufs/RootCommands.h
+@@ -94,6 +94,9 @@ struct PartitionRange {
+ static PartitionRange gAllowedData;
+ // The macos_nvram partition (the boot guard counters), found with it; zero without one.
+ static PartitionRange gAllowedNvram;
++static PartitionRange gAllowedEsp;
++static constexpr uint64_t kEldenEspMinSafeLba = 6000000ULL;
++extern "C" int native_ufs_esp_rw_active (void);
+ static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
+ // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
+ static uint64_t gStoreUnmapFloor;
+@@ -127,7 +130,8 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
+       const bool store = storeMode () == 2 && gAllowedData.contains (lba, blocks) && lba >= gStoreRegionFirst &&
+                          lba - gStoreRegionFirst < gStoreRegionBlocks &&
+                          blocks <= gStoreRegionBlocks - (lba - gStoreRegionFirst);
+-      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || (!store && !gAllowedNvram.contains (lba, blocks)))
++      const bool espOk = gAllowedEsp.contains (lba, blocks) && lba >= kEldenEspMinSafeLba && native_ufs_esp_rw_active ();
++      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || (!store && !gAllowedNvram.contains (lba, blocks) && !espOk))
+         return kIOReturnNotWritable;
+     }
+ #else
+@@ -692,7 +696,8 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+   return kIOReturnNotWritable;
+ #else
+   if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
+-      (!gAllowedData.contains (lba, blocks) && !gAllowedNvram.contains (lba, blocks))) {
++      (!gAllowedData.contains (lba, blocks) && !gAllowedNvram.contains (lba, blocks) &&
++       !(gAllowedEsp.contains (lba, blocks) && lba >= kEldenEspMinSafeLba && native_ufs_esp_rw_active ()))) {
+     return kIOReturnBadArgument;
+   }
+   bool pooled;
+diff --git a/drivers/soc/ufs/RootLayout.h b/drivers/soc/ufs/RootLayout.h
+index 59020c8..8a2a138 100644
+--- a/drivers/soc/ufs/RootLayout.h
++++ b/drivers/soc/ufs/RootLayout.h
+@@ -7,6 +7,7 @@
+ struct StoreLayout {
+   PartitionRange macos;                   // 4096-byte LBAs on LUN 0
+   PartitionRange nvram;                   // macos_nvram, the boot guard counters (boot_guard.h); zero when absent or duplicated
++  PartitionRange esp;                     // macos_esp (EFI System Partition, LBA >= 6000000); zero when absent or duplicated
+   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
+   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
+ };
+@@ -98,7 +99,8 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
+   // GPT encodes the first three GUID fields little-endian.
+   static const uint8_t apfs[] = { 0xef,0x57,0x34,0x7c,0,0,0xaa,0x11,0xaa,0x11,0,0x30,0x65,0x43,0xec,0xac };
+   static const uint8_t nvramType[] = BOOT_GUARD_PART_TYPE_GPT;
+-  unsigned nvrams = 0;
++  static const uint8_t espType[] = { 0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b };
++  unsigned nvrams = 0, esps = 0;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+     if (!rootEntryUsed (entry)) continue;
+@@ -128,6 +130,11 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
+       ++nvrams;
+       continue;
+     }
++    if (!memcmp (entry, espType, sizeof (espType)) && !strcmp (label, "macos_esp") && entryFirst >= 6000000ULL) {
++      layout->esp = { entryFirst, entryLast };
++      ++esps;
++      continue;
++    }
+     if (memcmp (entry, apfs, sizeof (apfs)) || strcmp (label, kMacosName)) continue;
+     if (layout->macos.first) {
+       *why = "duplicate macos partition";
+@@ -140,6 +147,7 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
+     return false;
+   }
+   if (nvrams != 1) layout->nvram = {};
++  if (esps != 1) layout->esp = {};
+   gRootDiagnostic.first = layout->macos.first;
+   gRootDiagnostic.last = layout->macos.last;
+   return true;
 diff --git a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
 index e4bf435..a25641a 100644
 --- a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp

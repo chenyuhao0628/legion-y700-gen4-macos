@@ -72,6 +72,12 @@ def build_synthetic_boot_bin(
         parts.append(b"EldenChargeLimit: enabled\x00")
     if "elden-dp=1" in args_str.split():
         parts.append(b"EldenDpFsa4480: started\x00")
+    if "elden-haptics=1" in args_str.split():
+        parts.append(b"EldenHaptics: dual AW86937\x00")
+    if "elden-pen=1" in args_str.split():
+        parts.append(b"EldenPen: Lenovo AP501U SPI HID\x00")
+    if "elden-cam-probe=1" in args_str.split():
+        parts.append(b"EldenCameraC0: WL2868C @0x2f\x00")
 
     for b in extra_blobs or []:
         parts.append(b)
@@ -1120,6 +1126,90 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             p.write_bytes(bad_blob)
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
             self.assertTrue(any("unsupported elden-dp=2" in e for e in errs), f"Expected unsupported elden-dp error, got: {errs}")
+
+    def test_elden_haptics_aw86937_gate(self) -> None:
+        """Track haptics_aw86937: verify elden-haptics=1 requires EldenHaptics marker & rejects invalid values."""
+        blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertEqual(errs, [], f"Unexpected haptics gate errors: {errs}")
+
+        stripped = blob.replace(b"EldenHaptics: dual AW86937\x00", b"\x00" * 27)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(stripped)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("EldenHaptics:" in e for e in errs), f"Expected missing EldenHaptics marker error, got: {errs}")
+
+        extra = [
+            "elden-haptics=2" if t == "elden-haptics=1" else t
+            for t in self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]["extra_boot_args"]
+        ]
+        bad_args = " ".join(self.cfg["modules"]["required_boot_args"] + extra + ["erhai-boot-guard=300"])
+        bad_blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio", boot_args_override=bad_args)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(bad_blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("unsupported elden-haptics=2" in e for e in errs), f"Expected unsupported elden-haptics error, got: {errs}")
+
+    def test_elden_pen_ap501u_gate(self) -> None:
+        """Track active_stylus_ap501u: verify elden-pen=1 requires EldenPen marker & rejects invalid values."""
+        blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertEqual(errs, [], f"Unexpected pen gate errors: {errs}")
+
+        stripped = blob.replace(b"EldenPen: Lenovo AP501U SPI HID\x00", b"\x00" * 32)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(stripped)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("EldenPen:" in e for e in errs), f"Expected missing EldenPen marker error, got: {errs}")
+
+        extra = [
+            "elden-pen=2" if t == "elden-pen=1" else t
+            for t in self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]["extra_boot_args"]
+        ]
+        bad_args = " ".join(self.cfg["modules"]["required_boot_args"] + extra + ["erhai-boot-guard=300"])
+        bad_blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio", boot_args_override=bad_args)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(bad_blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("unsupported elden-pen=2" in e for e in errs), f"Expected unsupported elden-pen error, got: {errs}")
+
+    def test_elden_camera_c0_wl2868c_gate(self) -> None:
+        """Track camera_front_gc08a8 Phase C0: verify elden-cam-probe=1 requires EldenCameraC0 RO marker."""
+        blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertEqual(errs, [], f"Unexpected camera C0 gate errors: {errs}")
+
+        stripped = blob.replace(b"EldenCameraC0: WL2868C @0x2f\x00", b"\x00" * 29)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(stripped)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("EldenCameraC0:" in e for e in errs), f"Expected missing EldenCameraC0 marker error, got: {errs}")
+
+        extra = [
+            "elden-cam-probe=2" if t == "elden-cam-probe=1" else t
+            for t in self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]["extra_boot_args"]
+        ]
+        bad_args = " ".join(self.cfg["modules"]["required_boot_args"] + extra + ["erhai-boot-guard=300"])
+        bad_blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio", boot_args_override=bad_args)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            p.write_bytes(bad_blob)
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(any("unsupported elden-cam-probe=2" in e for e in errs), f"Expected unsupported elden-cam-probe error, got: {errs}")
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
