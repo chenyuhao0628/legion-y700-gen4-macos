@@ -31,7 +31,9 @@ STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/elden-release-XXXXXX")"
 STAGE="$STAGE_PARENT/$PKG_NAME"
 trap 'rm -rf "$STAGE_PARENT"' EXIT
 
-mkdir -p "$OUT_DIR" "$STAGE/tools" "$STAGE/scripts" "$STAGE/config" "$STAGE/boards/elden" "$STAGE/patches"
+mkdir -p "$OUT_DIR" \
+  "$STAGE/tools/EldenOta" "$STAGE/tools/EldenStatus" "$STAGE/tools/EldenUnlock" \
+  "$STAGE/scripts" "$STAGE/config" "$STAGE/boards/elden" "$STAGE/patches"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
   if [ "$(uname -s)" != "Darwin" ]; then
