@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "ee5d8b62"
+baseline_sha8 = "edb83c73"
 
 # ============================================================================
 # Tier 1: Near-Term High ROI / Low-to-Medium Risk
@@ -342,11 +342,11 @@ acceptance = [
 id = "microsd_tf_reader"
 tier = "T3_long"
 priority = "P3"
-status = "planned"
+status = "in_progress"
 risk = "medium"
 scope = ["kernel"]
 title = "Built-In microSD / TF Card Slot Bring-Up (Read-Only First)"
-summary = "Evaluate and bring up TB322FC built-in sdhci-msm microSD slot starting strictly in read-only mode until UHS/DMA write stability is proven."
+summary = "IN PROGRESS (edb83c73 #72): Clean source-level EldenSdhc.h + EldenSdhcDisk IOBlockStorageDevice (v0.14.1 sm8750_rpmh_write_batch ldob9/ldob8, GCC SDCC2, SDHCI-MSM v5 ver=0x7202 mci=0x10000072 pwrAck=0x2, default RO elden-sdhc=1, dual-edge hotplug + failure-latched 0-power idle) verified live on hardware; next: physical TF card RO mount & opt-in PIO+CMD13 write check."
 references = [
   "ref:elden-linux/kernel/storage (sdhci-msm TF patches & write-loss diagnostics)",
 ]

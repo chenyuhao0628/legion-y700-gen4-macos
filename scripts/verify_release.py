@@ -512,6 +512,34 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                 if b"EldenCameraGC08A8:" not in data:
                     errors.append(f"CAMERA REDLINE: elden-cam=1 requires 'EldenCameraGC08A8:' marker in {path.name}")
 
+    # TB322FC rear torch gate: require ERHAI_BOARD_ELDEN=1 (0x09 2-ch / 500 mA cap) marker whenever Sm8750Torch is enabled.
+    has_sm8750_torch = "org.erhai.driver.Sm8750Torch" in info["drivers"]
+    if has_sm8750_torch and b"EldenTorch:" not in data:
+        errors.append(
+            f"TORCH REDLINE: org.erhai.driver.Sm8750Torch in {path.name} missing 'EldenTorch:' marker "
+            f"(rebuild Sm8750Torch with ERHAI_BOARD=elden for TB322FC 0x09 2-ch / 500 mA cap)"
+        )
+    if info["boot_args"]:
+        torch_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("sm8750-torch=")]
+        if torch_vals:
+            if torch_vals[0] not in ("0", "1", "2"):
+                errors.append(f"TORCH REDLINE: unsupported sm8750-torch={torch_vals[0]} (must be 0, 1, or 2)")
+            elif torch_vals[0] in ("1", "2"):
+                if not has_sm8750_torch:
+                    errors.append(f"TORCH REDLINE: sm8750-torch={torch_vals[0]} requires org.erhai.driver.Sm8750Torch in {path.name}")
+                if b"EldenTorch:" not in data:
+                    errors.append(f"TORCH REDLINE: sm8750-torch={torch_vals[0]} requires 'EldenTorch:' marker in {path.name}")
+
+        sdhc_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-sdhc=")]
+        if sdhc_vals:
+            if sdhc_vals[0] not in ("0", "1", "2"):
+                errors.append(f"SDHC REDLINE: unsupported elden-sdhc={sdhc_vals[0]} (must be 0, 1=RO, or 2=RW)")
+            elif sdhc_vals[0] in ("1", "2") and b"EldenSdhc:" not in data:
+                errors.append(
+                    f"SDHC REDLINE: elden-sdhc={sdhc_vals[0]} requires 'EldenSdhc:' marker in {path.name} "
+                    f"(rebuild NativeRamBlock with EldenSdhc.h)"
+                )
+
     summary = {k: v for k, v in info.items() if k != "raw"}
     summary["caution_drivers"] = caution
     return errors, warnings, summary

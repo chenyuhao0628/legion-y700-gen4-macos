@@ -1522,6 +1522,28 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         ):
             self.assertIn(tok, hap_sec, f"EldenHaptics.h missing dual AW86937 safety invariant: {tok}")
 
+    def test_elden_torch_and_sdhc_invariants(self) -> None:
+        """Verify TB322FC 2-ch 0x09 500mA rear torch & RO-first edge-latched SDCC2 microSD invariants."""
+        bt = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+        torch_cfg = bt["adt"]["chosen"]["erhai-torch"]["u64"]
+        self.assertEqual(torch_cfg["channel-mask"], 0x09, "TB322FC rear_flash must use led-sources <1 4> mask 0x09")
+        self.assertEqual(torch_cfg["max-milliamps"], 500, "TB322FC torch hard cap must stay at 500 mA (250 mA/ch)")
+
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        fh = vr._extract_patch_section(patch_text, "drivers/soc/torch/FlashHw.h") or ""
+        for tok in ("ERHAI_BOARD_ELDEN", "kSm8750ChannelMask = 0x09", "kSm8750Channels = 2", "kFactoryTorchMaxMa = 500"):
+            self.assertIn(tok, fh, f"FlashHw.h missing TB322FC torch invariant: {tok}")
+        tc = vr._extract_patch_section(patch_text, "drivers/soc/torch/Sm8750Torch.cpp") or ""
+        self.assertIn("kIOClientPrivilegeLocalUser", tc)
+        self.assertIn("EldenTorch:", tc)
+
+        sdhc = vr._extract_patch_section(patch_text, "drivers/common/ramblock/EldenSdhc.h") or ""
+        for tok in ("allowWriteForMode", "kModeReadOnly", "sm8750_rpmh_write_batch", "ldob9", "ldob8", "EldenSdhc:"):
+            self.assertIn(tok, sdhc, f"EldenSdhc.h missing SDCC2 safety invariant: {tok}")
+        nrb = vr._extract_patch_section(patch_text, "drivers/common/ramblock/NativeRamBlock.cpp") or ""
+        for tok in ("class EldenSdhcDisk", "probeLatched", "elden-sdhc", "kIOReturnNotWritable"):
+            self.assertIn(tok, nrb, f"NativeRamBlock.cpp missing EldenSdhcDisk invariant: {tok}")
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

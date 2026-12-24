@@ -54,11 +54,14 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
 
 5. miaoyu114514-coder/Y700-macOS
    License: BSD-2-Clause-Patent
-   Role: Reference for Lenovo Legion Y700 Gen 4 Secondary MI2S SD1 speaker
+   Role: Reference for (a) Lenovo Legion Y700 Gen 4 Secondary MI2S SD1 speaker
    AudioReach routing (I2S Sink 0x0700100A / PARAM_I2S_INTF 0x08001019) and
-   AW88461 hardware volume attenuation protection concept, cleanly implemented
-   with Linux aw88461.c register semantics and ELDEN_SAFETY_GUARD_V2 pre-flash
-   gates in drivers/soc/audio/Aw88461*.
+   AW88461 hardware volume attenuation protection concept; (b) SM8750 SDCC2 /
+   SDHCI-MSM v5 register & PIO sequence (y700_sdhc), re-architected cleanly at
+   source level as EldenSdhc.h + EldenSdhcDisk (RO-first, dual-edge latched,
+   v0.14.1 sm8750_rpmh_write_batch); and (c) local-console-user torch privilege
+   concept (torch_priv.cpp), implemented cleanly in Sm8750Torch.cpp alongside
+   TB322FC 2-channel 0x09 / 500 mA board adaptation.
 
 6. Droid-VM/macOS-DroidVM, lenzhang/UniXNU-xiaomipad8pro, Mesa / Turnip
    (Freedreno), and the broader Qualcomm SM8750 mainline Linux community.

@@ -539,6 +539,28 @@ func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
         }
     }
 
+    // 10. TB322FC rear torch (0x09 2-ch / 500 mA cap) & SDCC2 microSD (RO-first) gates
+    let hasTorchDrv = containsAscii(data, "org.erhai.driver.Sm8750Torch")
+    if hasTorchDrv && !containsAscii(data, "EldenTorch:") {
+        throw OtaError.safetyCheckFailed("TORCH REDLINE: org.erhai.driver.Sm8750Torch missing 'EldenTorch:' marker (require ERHAI_BOARD=elden 0x09 500 mA build)")
+    }
+    if let tv = tokenValues(tokens, prefix: "sm8750-torch=").first {
+        if tv != "0" && tv != "1" && tv != "2" {
+            throw OtaError.safetyCheckFailed("TORCH REDLINE: unsupported sm8750-torch=\(tv) (must be 0, 1, or 2)")
+        }
+        if (tv == "1" || tv == "2") && (!hasTorchDrv || !containsAscii(data, "EldenTorch:")) {
+            throw OtaError.safetyCheckFailed("TORCH REDLINE: sm8750-torch=\(tv) requires Sm8750Torch + 'EldenTorch:' marker")
+        }
+    }
+    if let sv = tokenValues(tokens, prefix: "elden-sdhc=").first {
+        if sv != "0" && sv != "1" && sv != "2" {
+            throw OtaError.safetyCheckFailed("SDHC REDLINE: unsupported elden-sdhc=\(sv) (must be 0, 1=RO, or 2=RW)")
+        }
+        if (sv == "1" || sv == "2") && !containsAscii(data, "EldenSdhc:") {
+            throw OtaError.safetyCheckFailed("SDHC REDLINE: elden-sdhc=\(sv) requires 'EldenSdhc:' marker")
+        }
+    }
+
     return sha
 }
 

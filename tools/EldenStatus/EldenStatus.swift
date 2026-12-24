@@ -103,6 +103,9 @@ struct EldenSnapshot {
     var chargeModeCode: Int = 0
     var chargeHeld: Bool = false
     var chargeLimitPct: Int = 0
+    var torchAvailable: Bool = false
+    var torchLit: Bool = false
+    var torchMa: Int = 0
 
     // USB-C Ports
     var longOnline: Bool = false
@@ -238,6 +241,12 @@ struct EldenSnapshot {
 
         if let uh = IOKitReader.properties(ofClass: "Sm8750UsbHost") {
             s.usbHostRole = IOKitReader.string(uh, "sm8750-usbhost-role") ?? "device"
+        }
+        if let tr = IOKitReader.properties(ofClass: "Sm8750Torch") {
+            let level = Int(IOKitReader.int64(tr, "sm8750-torch") ?? 0)
+            s.torchAvailable = (level >= 2)
+            s.torchLit = IOKitReader.bool(tr, "sm8750-torch-lit") ?? false
+            s.torchMa = Int(IOKitReader.int64(tr, "sm8750-torch-ma") ?? 0)
         }
         if s.usbHostRole == "host" {
             s.usbDevices = IOKitReader.usbHostDeviceNames()
@@ -824,6 +833,8 @@ final class StatusPopoverController: NSViewController {
     private let chipBright = MetricChipView(title: "亮度")
     private let chargeRow = NSStackView()
     private let chargeSeg = NSSegmentedControl(labels: ["原厂", "80%", "40-60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
+    private let torchRow = NSStackView()
+    private let torchSeg = NSSegmentedControl(labels: ["关", "低", "中", "高"], trackingMode: .selectOne, target: nil, action: nil)
 
     // Card 2: Refresh Rate Dial
     private let refreshBadgeLbl = NSTextField(labelWithString: "165 Hz")
@@ -990,6 +1001,27 @@ final class StatusPopoverController: NSViewController {
             chargeRow.isHidden = true
             box.addArrangedSubview(chargeRow)
             chargeRow.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+
+            // Rear flash torch selector (shown when sm8750-torch=2 is active; zero-sudo via kIOClientPrivilegeLocalUser)
+            let torchLbl = NSTextField(labelWithString: "手电筒")
+            torchLbl.font = .systemFont(ofSize: 10.5, weight: .medium)
+            torchLbl.textColor = .secondaryLabelColor
+            torchSeg.segmentStyle = .rounded
+            torchSeg.controlSize = .mini
+            torchSeg.target = self
+            torchSeg.action = #selector(torchLevelChanged(_:))
+            torchRow.orientation = .horizontal
+            torchRow.alignment = .centerY
+            torchRow.spacing = 6
+            torchRow.addArrangedSubview(torchLbl)
+            let torchSp = NSView()
+            torchSp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            torchRow.addArrangedSubview(torchSp)
+            torchRow.addArrangedSubview(torchSeg)
+            torchRow.translatesAutoresizingMaskIntoConstraints = false
+            torchRow.isHidden = true
+            box.addArrangedSubview(torchRow)
+            torchRow.widthAnchor.constraint(equalToConstant: innerW).isActive = true
         }
     }
 
@@ -1200,6 +1232,11 @@ final class StatusPopoverController: NSViewController {
             let segIdx: Int = (s.chargeModeCode == 2) ? 1 : (s.chargeModeCode == 3 ? 2 : (s.chargeModeCode == 1 ? 3 : 0))
             chargeSeg.selectedSegment = segIdx
         }
+        torchRow.isHidden = !s.torchAvailable
+        if s.torchAvailable {
+            let tIdx: Int = (!s.torchLit || s.torchMa <= 0) ? 0 : (s.torchMa <= 140 ? 1 : (s.torchMa <= 320 ? 2 : 3))
+            torchSeg.selectedSegment = tIdx
+        }
         lockOnSleepTile?.isToggled = EldenLockManager.shared.isLockOnSleepEnabled()
         rotLockTile?.isToggled = isRotationLocked()
         caffeinateTile?.isToggled = (caffeinateProc?.isRunning == true)
@@ -1213,6 +1250,16 @@ final class StatusPopoverController: NSViewController {
         let idx = max(0, min(modeMap.count - 1, sender.selectedSegment))
         let modeCode = modeMap[idx]
         IOKitReader.setProperty(ofClass: "ErhaiPower", key: "elden-charge-mode", value: NSNumber(value: modeCode))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+    }
+
+    @objc private func torchLevelChanged(_ sender: NSSegmentedControl) {
+        // TB322FC 2-channel 0x09 safe cap is 500 mA total: Off(0), Low(80 mA), Med(220 mA), High(450 mA)
+        let maMap = [0, 80, 220, 450]
+        let idx = max(0, min(maMap.count - 1, sender.selectedSegment))
+        IOKitReader.setProperty(ofClass: "Sm8750Torch", key: "sm8750-torch-set", value: NSNumber(value: maMap[idx]))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
         }

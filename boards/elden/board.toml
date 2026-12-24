@@ -447,12 +447,12 @@ lun = 4
 start_sector = 113318
 num_sectors = 24576
 
-# SM8750 SoC SPMI controller base addresses (identical to EldenAdcResources.h); torch disabled (0 mA).
+# SM8750 SoC SPMI controller base addresses (sm8750-lenovo-elden.dts rear_flash led-sources=<1 4> -> ch0+ch3 mask 0x09, 500 mA cap).
 [adt.chosen.erhai-torch.u64]
 sid = 1
 base = 0xee00
-channel-mask = 0x00
-max-milliamps = 0
+channel-mask = 0x09
+max-milliamps = 500
 spmi-core = 0x0c400000
 spmi-config = 0x0c42d000
 spmi-observer = 0x0c440000

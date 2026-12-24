@@ -2884,6 +2884,7 @@ modules = [
   "Sm8750UsbHostStackA2",
   "Sm8750XhciHost",
   "Sm8750Dp",
+  "Sm8750Torch",
   "Sm8750Camera",
 ]
 required_bundle_ids = [
@@ -2911,6 +2912,7 @@ required_bundle_ids = [
   "org.erhai.driver.Sm8750Sensors",
   "org.erhai.driver.Sm8750UsbHost",
   "org.erhai.driver.Sm8750XhciHost",
+  "org.erhai.driver.Sm8750Torch",
   "org.erhai.driver.Sm8750Camera",
 ]
 require_lenovo_zap = true
@@ -2982,6 +2984,8 @@ extra_boot_args = [
   "erhai-backlight=2",
   "elden-cam-probe=1",
   "elden-cam=1",
+  "sm8750-torch=2",
+  "elden-sdhc=1",
   "sm8750-bt=1",
   "sm8750-dpu=2",
   "sm8750-dpu-ahb-vote=1",

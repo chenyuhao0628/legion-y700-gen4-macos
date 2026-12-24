@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`ee5d8b62`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C over-temp charge protection · 1.76 TFLOPS Adreno 830 Metal + parallel BO wiring · live-verified AP501U stylus SPI HID · Front GC08A8 Camera Phase C1 `0x08a8` 10/10 zero-leak)
+> Verified `KNOWN_GOOD` build: **`edb83c73`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · TB322FC 2-ch `0x09` 500 mA rear torch with zero-sudo menu control · source-level RO-first SDCC2 microSD controller · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C over-temp charge protection · 1.76 TFLOPS Adreno 830 Metal + parallel BO wiring · live-verified AP501U stylus SPI HID · Front GC08A8 Camera Phase C1 `0x08a8` 10/10 zero-leak)
 
 ---
 
@@ -41,7 +41,8 @@
 | **Night Shift, Auto-Brightness & Auto-Rotation** | ✅ Works | Hardware Night Shift (persists across sleep), ambient light sensor auto-brightness, and 4-way IMU auto-rotation (right-handed `a-x+y-z` verified across all 4 edges) with one-click rotation lock |
 | **GPU Acceleration & 4K Hardware Video** | ✅ Works | Adreno 830 Metal (measured 1.76 TFLOPS FP32 FMA, 45.3 GB/s Triad, 717× shader cache speedup, `sm8750-gpu-wire-workers=4`) and hardware video decode/encode |
 | **Direct Multi-Touch, OSK & Active Stylus** | ✅ Works | Native multi-touch, **EldenKeyboard `v3.4`**, and **EldenStatus**; clean-room **AP501U** SPI HID (`19040×30400`, 4095 pressure, ±60° tilt; live pen-on-glass drawing verified without Bluetooth pairing) |
-| **Dual Linear Haptics & On-Device OTA** | ✅ Works | Dual AW86937 actuators (`0x5A/0x5B`, `0x9370`, 7.0 V boost cap, zero-sudo `elden-haptic` CLI) + hardware-fenced `EldenEspDisk` & atomic `elden-ota` (`F_FULLFSYNC`/`F_NOCACHE` + UEFI `BOOT.PREV.BIN` auto-rollback + `org.elden.boot-healthy.plist`) |
+| **Dual Linear Haptics, Rear Torch & On-Device OTA** | ✅ Works | Dual AW86937 actuators (`0x5A/0x5B`, `0x9370`, 7.0 V boost cap, zero-sudo `elden-haptic`); PM8550 rear torch (TB322FC `led-sources=<1 4>` 2-ch `0x09`, 500 mA cap, zero-sudo 4-level control in `EldenStatus`); hardware-fenced `EldenEspDisk` & atomic `elden-ota` (UEFI `BOOT.PREV.BIN` auto-rollback) |
+| **Built-In microSD / TF Reader (SDCC2)** | 🚧 RO Ready | Source-level `EldenSdhcDisk` (`ldob9`/`ldob8`, SDHCI-MSM v5 `0x7202`, RO-first `elden-sdhc=1`, dual-edge hotplug + 0-power empty-slot latch) verified online; pending physical TF card mount test |
 | **Wi-Fi 6 & Bluetooth Audio / Peripherals** | ✅ Works | 5 GHz WPA3 Wi-Fi 6 with 5 GHz roaming, built-in Finder SMB file sharing, and Bluetooth headphones/peripherals |
 | **USB-C Hubs & External Drives** | ✅ Works | Long-edge USB-C dynamically switches to USB Host for hubs, wireless mice, card readers, and external drives while charging simultaneously via the short-edge port |
 | **Deep Sleep, Charge Protection & Buttons** | ✅ Works | One-press power-button deep sleep & wake (measured ~3% drain over 7h49m overnight with 87% CXSD/DDR residency), zero-sudo 80% / 40–60% / bypass + 45°C/42°C over-temp hold charge protection in EldenStatus, dual USB-C temperature telemetry, 16 s cold boot |

@@ -29,7 +29,7 @@
 </div>
 
 > **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  
-> 当前已验证稳定版本：**`ee5d8b62`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` 基线 · 全屏零拷贝 DPU Flip + 2-LM 单配对硬件光标零欠载 · 原子级 `elden-ota` + UEFI `BOOT.PREV.BIN` 自动回滚 · 双 AW86937 线性马达 · 双 AW88461 外放 + WCD9395 双麦 · 80%/40–60%/旁路+45°C过温充放保护 · Adreno 830 1.76 TFLOPS Metal + 并行 BO 锁页 · AP501U 主动笔实机落屏可用 · 前摄 GC08A8 阶段 C1 `0x08a8` 10/10 零漏电验证）
+> 当前已验证稳定版本：**`edb83c73`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` 基线 · 全屏零拷贝 DPU Flip + 2-LM 单配对硬件光标零欠载 · 原子级 `elden-ota` + UEFI `BOOT.PREV.BIN` 自动回滚 · 双 AW86937 线性马达 · 后置手电筒 2 路 `0x09` 500 mA 免 sudo 开关 · 源码级 SDCC2 microSD 只读优先控制器 · 双 AW88461 外放 + WCD9395 双麦 · 80%/40–60%/旁路+45°C过温充放保护 · Adreno 830 1.76 TFLOPS Metal + 并行 BO 锁页 · AP501U 主动笔实机落屏可用 · 前摄 GC08A8 阶段 C1 `0x08a8` 10/10 零漏电验证）
 
 ---
 
@@ -41,7 +41,8 @@
 | **夜览护眼 & 自动亮度 & 四向自动旋屏** | ✅ 可用 | 硬件级夜览暖色温（休眠唤醒保持）、环境光自动调节亮度、四向重力自动旋转（右手系 `a-x+y-z` 全方向正向，状态栏支持一键旋转锁） |
 | **GPU 硬件加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 Metal 图形加速（实测 1.76 TFLOPS FP32 FMA、45.3 GB/s 内存带宽、跨进程着色器缓存提速 717×、`sm8750-gpu-wire-workers=4` 并行锁页）与硬件视频编解码 |
 | **原生多点触控、软键盘 & 手写笔** | ✅ 可用 | 支持原生手指直触、内置 **EldenKeyboard `v3.4`** 与 **EldenStatus**；**AP501U** 主动笔 SPI HID（`19040×30400` / 4095 级压感 / ±60° 倾角，免蓝牙配对实笔落屏书写验证通过） |
-| **双线性马达 & 机内安全更新** | ✅ 可用 | 双 AW86937 线性马达（`0x5A/0x5B`、`0x9370`、7.0V 升压上限、`elden-haptic` 免 sudo 触发）；硬件围栏 `EldenEspDisk` + 原子级 `elden-ota`（`F_FULLFSYNC`/`F_NOCACHE` + UEFI `BOOT.PREV.BIN` 自动回滚 + `org.elden.boot-healthy.plist`） |
+| **双线性马达、后置手电筒 & 机内安全更新** | ✅ 可用 | 双 AW86937 线性马达（`0x5A/0x5B`、`0x9370`、7.0V 升压上限、`elden-haptic` 免 sudo 触发）；后置 PM8550 手电筒（TB322FC `led-sources=<1 4>` 2 路 `0x09`、500 mA 硬顶、`EldenStatus` 四档免 sudo 开关）；硬件围栏 `EldenEspDisk` + 原子级 `elden-ota`（UEFI `BOOT.PREV.BIN` 自动回滚） |
+| **microSD / TF 读卡器（SDCC2）** | 🚧 只读就绪 | 源码级 `EldenSdhcDisk`（`ldob9`/`ldob8`、SDHCI-MSM v5 `0x7202`、默认只读 `elden-sdhc=1`、双边缘热插拔 + 空槽零空转锁存）已实机上线，待实体 TF 卡插卡验读盘 |
 | **Wi-Fi 6 & 蓝牙耳机 / 外设** | ✅ 可用 | 支持 5 GHz WPA3 Wi-Fi 6、自动选优漫游、Finder 原生 SMB 局域网共享，以及蓝牙耳机/键鼠连接 |
 | **USB-C 扩展坞 & 外接存储** | ✅ 可用 | 长边口支持即插即用扩展坞、无线鼠标、读卡器与外置硬盘；支持同时用短边口供电，拔线自动回退调试口 |
 | **深度休眠、充放电保护 & 实体按键** | ✅ 可用 | 电源键一键深睡 / 秒唤醒（整夜 7.8 h 实测掉电 ~3%、CXSD/DDR 87% 深睡驻留）；支持 80% / 40–60% / 旁路 + 45°C/42°C 过温滞回充放保护（状态栏免 sudo 切换）、双 USB-C 接口温度监控与 16 秒冷开机 |
