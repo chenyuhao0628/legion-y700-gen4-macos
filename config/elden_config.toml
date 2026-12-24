@@ -2984,6 +2984,7 @@ extra_boot_args = [
   "erhai-backlight=2",
   "elden-cam-probe=1",
   "elden-cam=1",
+  "elden-cam-c2=1",
   "sm8750-torch=2",
   "elden-sdhc=1",
   "sm8750-bt=1",

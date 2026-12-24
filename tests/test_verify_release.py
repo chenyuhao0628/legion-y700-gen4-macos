@@ -1544,6 +1544,23 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         for tok in ("class EldenSdhcDisk", "probeLatched", "elden-sdhc", "kIOReturnNotWritable"):
             self.assertIn(tok, nrb, f"NativeRamBlock.cpp missing EldenSdhcDisk invariant: {tok}")
 
+    def test_elden_camera_c2_invariants(self) -> None:
+        """Verify GC08A8 Phase C2 CAMSS/SMMU/zero-SmartSens invariants in modular patches."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
+        cam_cpp = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamera.cpp") or ""
+        cam_c2 = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamssC2.h") or ""
+        cam_regs = vr._extract_patch_section(patch_text, "drivers/soc/camera/Gc08a8Regs.h") or ""
+        for tok in ("EldenCameraGC08A8:", "EldenCamC2:", "elden-cam-c2", "elden-cam-c2-thumb", "voteCsiphyRailsOn", "ldoi3", "ldog3"):
+            self.assertIn(tok, cam_cpp, f"EldenCamera.cpp missing C2 invariant: {tok}")
+        for tok in ("kCsiphy4Base", "kCsidLite0Base", "kTfeLite0Base", "0x113acu", "csiphySettle", "quarantineDma", "releaseRoute"):
+            self.assertIn(tok, cam_c2, f"EldenCamssC2.h missing C2 invariant: {tok}")
+        for tok in ("kGc08a8InitRegs", "kGc08a8Mode3264x2448Regs", "kRaw10FrameBytes"):
+            self.assertIn(tok, cam_regs, f"Gc08a8Regs.h missing register table invariant: {tok}")
+        for bad in ("SC820CS", "sc820cs", "SC1300CS", "sc1300cs", "SmartSens"):
+            self.assertNotIn(bad, cam_cpp, f"EldenCamera.cpp must not reference {bad}")
+            self.assertNotIn(bad, cam_c2, f"EldenCamssC2.h must not reference {bad}")
+            self.assertNotIn(bad, cam_regs, f"Gc08a8Regs.h must not reference {bad}")
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

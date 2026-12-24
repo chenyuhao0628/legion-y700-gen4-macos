@@ -538,6 +538,19 @@ func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
             }
         }
     }
+    if let ecamC2 = tokenValues(tokens, prefix: "elden-cam-c2=").first {
+        if ecamC2 != "0" && ecamC2 != "1" {
+            throw OtaError.safetyCheckFailed("CAMERA C2 REDLINE: unsupported elden-cam-c2=\(ecamC2) (must be 0 or 1)")
+        }
+        if ecamC2 == "1" {
+            if tokenValues(tokens, prefix: "elden-cam=").first != "1" {
+                throw OtaError.safetyCheckFailed("CAMERA C2 REDLINE: elden-cam-c2=1 requires elden-cam=1")
+            }
+            if !hasCamDrv || !containsAscii(data, "EldenCamC2:") {
+                throw OtaError.safetyCheckFailed("CAMERA C2 REDLINE: elden-cam-c2=1 requires Sm8750Camera + 'EldenCamC2:' marker")
+            }
+        }
+    }
 
     // 10. TB322FC rear torch (0x09 2-ch / 500 mA cap) & SDCC2 microSD (RO-first) gates
     let hasTorchDrv = containsAscii(data, "org.erhai.driver.Sm8750Torch")

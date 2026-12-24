@@ -511,6 +511,17 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                     errors.append(f"CAMERA REDLINE: elden-cam=1 requires org.erhai.driver.Sm8750Camera in {path.name}")
                 if b"EldenCameraGC08A8:" not in data:
                     errors.append(f"CAMERA REDLINE: elden-cam=1 requires 'EldenCameraGC08A8:' marker in {path.name}")
+        ecam_c2_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-cam-c2=")]
+        if ecam_c2_vals:
+            if ecam_c2_vals[0] not in ("0", "1"):
+                errors.append(f"CAMERA C2 REDLINE: unsupported elden-cam-c2={ecam_c2_vals[0]} (must be 0 or 1)")
+            elif ecam_c2_vals[0] == "1":
+                if not ecam_vals or ecam_vals[0] != "1":
+                    errors.append(f"CAMERA C2 REDLINE: elden-cam-c2=1 requires elden-cam=1 in {path.name}")
+                if not has_sm8750_cam:
+                    errors.append(f"CAMERA C2 REDLINE: elden-cam-c2=1 requires org.erhai.driver.Sm8750Camera in {path.name}")
+                if b"EldenCamC2:" not in data:
+                    errors.append(f"CAMERA C2 REDLINE: elden-cam-c2=1 requires 'EldenCamC2:' marker in {path.name}")
 
     # TB322FC rear torch gate: require ERHAI_BOARD_ELDEN=1 (0x09 2-ch / 500 mA cap) marker whenever Sm8750Torch is enabled.
     has_sm8750_torch = "org.erhai.driver.Sm8750Torch" in info["drivers"]

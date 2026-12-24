@@ -2137,19 +2137,21 @@ index 0000000..6b94e7d
 +}
 diff --git a/drivers/soc/camera/EldenCamera.cpp b/drivers/soc/camera/EldenCamera.cpp
 new file mode 100644
-index 0000000..63f9906
+index 0000000..4acc83a
 --- /dev/null
 +++ b/drivers/soc/camera/EldenCamera.cpp
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,936 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// Clean-room SM8750 front camera driver (Phase C1: WL2868C + MXC/MMCX + MCLK4 + GC08A8 probe)
-+// for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// Clean-room SM8750 front camera driver (Phase C1 probe + Phase C2 CSIPHY4/CSID/TFE/SMMU RAW10 DMA capture)
++// for Lenovo Legion Y700 Gen 4 (TB322FC / elden, GalaxyCore GC08A8).
 +#include <IOKit/IOService.h>
 +#include <IOKit/IOPlatformExpert.h>
 +#include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
 +#include <IOKit/IOLib.h>
 +#include <libkern/libkern.h>
 +#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSData.h>
 +#include <libkern/c++/OSNumber.h>
 +#include <libkern/c++/OSString.h>
 +#include <libkern/c++/OSSymbol.h>
@@ -2158,6 +2160,10 @@ index 0000000..63f9906
 +#include <pexpert/pexpert.h>
 +#include "Sm8750BitI2c.h"
 +#include "Gc08a8.h"
++#include "Gc08a8Regs.h"
++#include "EldenCamssC2.h"
++#include <CmdDb.h>
++#include <Sm8750SmmuLock.h>
 +
 +struct sm8750_rpmh_cmd {
 +    uint32_t addr;
@@ -2169,6 +2175,7 @@ index 0000000..63f9906
 +extern volatile uint32_t sm8750_mm_votes_owner;
 +extern volatile uint32_t sm8750_mm_votes[32];
 +int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
++int pmap_valid_address(uint64_t pa);
 +}
 +#include <Sm8750MmVotes.h>
 +
@@ -2177,12 +2184,14 @@ index 0000000..63f9906
 +using sm8750i2c::BitI2c;
 +using sm8750i2c::I2c;
 +
++constexpr uint32_t kEldenCamTag = 0x4543414du;  // "ECAM"
 +constexpr uint64_t kTlmmBase = 0x0f100000ULL;
 +constexpr uint64_t kTlmmStride = 0x1000ULL;
 +constexpr uint64_t kCmdDbBase = 0x81c60000ULL;
 +constexpr uint32_t kCmdDbBytes = 0x20000u;
 +constexpr uint64_t kGccCamPage = 0x00126000ULL;
 +constexpr uint32_t kGccCamAhbOff = 0x004u;
++constexpr uint32_t kGccCamHfAxiOff = 0x014u;
 +constexpr uint32_t kGccCamXoOff = 0x034u;
 +constexpr uint64_t kCamCcBase = 0x0ade0000ULL;
 +constexpr uint64_t kCamCcSize = 0x20000ULL;
@@ -2204,12 +2213,43 @@ index 0000000..63f9906
 +constexpr uint32_t kCamMxcNeed = 0x40u;
 +constexpr uint32_t kCamMmcxNeed = 0x40u;
 +constexpr uint32_t kCamMmcxFloor = 0x140u;
++constexpr uint32_t kVrmVoltageOff = 0u, kVrmEnableOff = 4u, kVrmModeOff = 8u, kVrmModeHpm = 7u;
++constexpr uint64_t kDmaPhysicalMask = (eldencamc2::kWmAddressLimit - 1ULL) & ~uint64_t(eldencamc2::kIovaPageBytes - 1u);
 +
 +void spinDelayUs(void *, unsigned us) {
 +    uint64_t interval = 0;
 +    nanoseconds_to_absolutetime(uint64_t(us) * 1000ULL, &interval);
 +    const uint64_t start = mach_absolute_time();
 +    while (mach_absolute_time() - start < interval) asm volatile("yield");
++}
++
++bool gccLockAcquire(volatile uint32_t *lock, unsigned maxSteps = 5000u) {
++    for (unsigned i = 0; i < maxSteps; ++i) {
++        uint32_t expected = 0;
++        if (__atomic_compare_exchange_n(lock, &expected, kEldenCamTag, false,
++                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++            return true;
++        }
++        IODelay(10u);
++    }
++    return false;
++}
++
++void gccLockRelease(volatile uint32_t *lock) {
++    __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
++}
++
++void cacheCivacRange(const void *p, uint64_t n) {
++    if (!p || !n) return;
++    uint64_t ctr = 0;
++    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++    const uintptr_t line = uintptr_t(4u) << ((ctr >> 16) & 15u);
++    const uintptr_t start = reinterpret_cast<uintptr_t>(p) & ~(line - 1u);
++    const uintptr_t end = reinterpret_cast<uintptr_t>(p) + uintptr_t(n);
++    for (uintptr_t a = start; a < end; a += line) {
++        __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
++    }
++    __builtin_arm_dsb(0xf);
 +}
 +
 +struct MmioPage {
@@ -2236,16 +2276,22 @@ index 0000000..63f9906
 +    }
 +};
 +
-+// Shared MXC + MMCX RPMh multimedia power-domain voter (required by cambistmclkcc@1760000).
++// Shared MXC + MMCX + MM1 RPMh multimedia voter and CSIPHY4 shared rail enabler (ldoi3/ldog3).
 +struct MmDomainVoter {
 +    Sm8750MmArc arc[2]{};  // 0=mxc.lvl, 1=mmcx.lvl
++    uint32_t mm1Addr = 0;
++    uint32_t ldoi3Addr = 0;
++    uint32_t ldog3Addr = 0;
 +    bool lookedUp = false;
 +    bool active = false;
++    bool mm1Active = false;
 +    int lastRc = 0;
 +
 +    static uint32_t addrCb(void *ctx, unsigned r) {
 +        auto *self = static_cast<MmDomainVoter *>(ctx);
-+        return r < 2u ? self->arc[r].addr : 0u;
++        if (r < 2u) return self->arc[r].addr;
++        if (r == SM8750_MM_MM1) return self->mm1Addr;
++        return 0u;
 +    }
 +    static int levelCb(void *ctx, unsigned r, uint32_t vlvl, uint32_t *hlvl) {
 +        auto *self = static_cast<MmDomainVoter *>(ctx);
@@ -2281,8 +2327,11 @@ index 0000000..63f9906
 +        db.close();
 +        int rc = sm8750_mm_cmd_db_arc(copy, kCmdDbBytes, "mxc.lvl", &arc[0]);
 +        if (!rc) rc = sm8750_mm_cmd_db_arc(copy, kCmdDbBytes, "mmcx.lvl", &arc[1]);
++        if (!rc) rc = sm8750_mm_cmd_db(copy, kCmdDbBytes, "MM1", SM8750_MM_SLAVE_BCM, &mm1Addr, nullptr, nullptr);
++        (void)sm8750_rpmh::cmdDbFind(copy, kCmdDbBytes, "ldoi3", &ldoi3Addr);
++        (void)sm8750_rpmh::cmdDbFind(copy, kCmdDbBytes, "ldog3", &ldog3Addr);
 +        IOFreeData(copy, kCmdDbBytes);
-+        if (rc || arc[0].addr == arc[1].addr) {
++        if (rc || arc[0].addr == arc[1].addr || !mm1Addr) {
 +            lastRc = rc ? rc : -3;
 +            return false;
 +        }
@@ -2304,6 +2353,39 @@ index 0000000..63f9906
 +        lastRc = sm8750_mm_votes_update(&mm, (1u << SM8750_MM_MXC) | (1u << SM8750_MM_MMCX), need);
 +        if (lastRc == 0) active = on;
 +        return lastRc == 0;
++    }
++
++    bool voteMm1(bool on) {
++        if (!ensureLookup()) return false;
++        const Sm8750MmVotesOps ops = {this, addrCb, levelCb, sendCb, sleepCb, reportCb};
++        Sm8750MmVotes mm{};
++        mm.words = sm8750_mm_votes;
++        mm.lock = &sm8750_mm_votes_owner;
++        mm.tag = Sm8750MmTagCamera;
++        mm.client = SM8750_MM_CAMERA;
++        mm.floor[SM8750_MM_MMCX] = kCamMmcxFloor;
++        mm.ops = &ops;
++        const uint32_t need[SM8750_MM_RESOURCES] = {0u, 0u, on ? SM8750_MM_BCM_ON : 0u};
++        lastRc = sm8750_mm_votes_update(&mm, (1u << SM8750_MM_MM1), need);
++        if (lastRc == 0) mm1Active = on;
++        return lastRc == 0;
++    }
++
++    // Shared CSIPHY4 rails: vote ON only, NEVER disable (shared with other SM8750 PHYs).
++    bool voteCsiphyRailsOn() {
++        if (!ensureLookup()) return false;
++        if (!ldoi3Addr || !ldog3Addr) { lastRc = -19; return false; }
++        auto enableOne = [&](uint32_t base, uint32_t mv) -> bool {
++            const sm8750_rpmh_cmd cmds[3] = {
++                {base + kVrmModeOff, kVrmModeHpm, 1u},
++                {base + kVrmVoltageOff, mv, 1u},
++                {base + kVrmEnableOff, 1u, 1u},
++            };
++            const int kr = sm8750_rpmh_write_batch(0u, cmds, 3u);
++            lastRc = kr;
++            return kr == 0;
++        };
++        return enableOne(ldoi3Addr, 880u) && enableOne(ldog3Addr, 1200u);
 +    }
 +};
 +
@@ -2360,12 +2442,18 @@ index 0000000..63f9906
 +    MmioPage gccMclkAhb;
 +    MmioPage camCc;
 +    MmioPage mclkCc;
++    MmioPage csiphy4;
++    MmioPage csidLite0;
++    MmioPage tfeLite0;
++    MmioPage appsSmmu;
 +    TlmmPin pinReset;
 +    TlmmPin pinMclk;
 +    TlmmPin pinSda;
 +    TlmmPin pinScl;
 +    BitI2c i2c;
 +    bool acquired = false;
++    bool c2Mapped = false;
++    bool smmuHeld = false;
 +    bool camAhbChanged = false;
 +    bool xoChanged = false;
 +    bool ahbChanged = false;
@@ -2402,12 +2490,38 @@ index 0000000..63f9906
 +            [](void *ctx, bool high) { static_cast<EldenCamHwOps *>(ctx)->pinScl.line(high); },
 +            [](void *ctx) { return static_cast<EldenCamHwOps *>(ctx)->pinSda.high(); },
 +            [](void *ctx) { return static_cast<EldenCamHwOps *>(ctx)->pinScl.high(); },
-+            spinDelayUs}, 5, 2000);
++            spinDelayUs}, 3u, 2000u);
 +        acquired = true;
 +        return true;
 +    }
 +
++    bool acquireC2() {
++        if (c2Mapped) return true;
++        if (!csiphy4.acquire(eldencamc2::kCsiphy4Base, eldencamc2::kCsiphyBytes) ||
++            !csidLite0.acquire(eldencamc2::kCsidLite0Base, eldencamc2::kCsidLiteBytes) ||
++            !tfeLite0.acquire(eldencamc2::kTfeLite0Base, eldencamc2::kTfeLiteBytes) ||
++            !appsSmmu.acquire(eldencamc2::kSmmuBase, eldencamc2::kSmmuBytes)) {
++            closeC2();
++            return false;
++        }
++        c2Mapped = true;
++        return true;
++    }
++
++    void closeC2() {
++        if (smmuHeld) {
++            sm8750AppsSmmuRelease();
++            smmuHeld = false;
++        }
++        appsSmmu.close();
++        tfeLite0.close();
++        csidLite0.close();
++        csiphy4.close();
++        c2Mapped = false;
++    }
++
 +    void close() {
++        closeC2();
 +        if (mclkActive || mmVoter.active) (void)setMclk(false);
 +        pinScl.close();
 +        pinSda.close();
@@ -2428,6 +2542,14 @@ index 0000000..63f9906
 +        return (p.rd(off) & mask) == 0u;
 +    }
 +
++    bool pollSet(const MmioPage &p, uint32_t off, uint32_t mask, unsigned maxUs) {
++        for (unsigned i = 0; i < maxUs; ++i) {
++            if ((p.rd(off) & mask) == mask) return true;
++            spinDelayUs(nullptr, 1u);
++        }
++        return (p.rd(off) & mask) == mask;
++    }
++
 +    bool setRails(bool on, uint8_t *outEn) {
 +        if (!backlight) return false;
 +        OSSymbol *sym = const_cast<OSSymbol *>(OSSymbol::withCString("EldenCameraPower"));
@@ -2440,19 +2562,61 @@ index 0000000..63f9906
 +        return kr == kIOReturnSuccess;
 +    }
 +
++    bool voteCsiphyRailsOn() { return mmVoter.voteCsiphyRailsOn(); }
++    bool voteMm1(bool on)    { return mmVoter.voteMm1(on); }
++
++    bool setHfAxi(bool on) {
++        const bool locked = gccLockAcquire(&sm8750_gcc_vote_owner);
++        const uint32_t v = gccXo.rd(kGccCamHfAxiOff);
++        bool changed = false;
++        if (on) {
++            if (!(v & kCbcrEnable)) {
++                gccXo.wr(kGccCamHfAxiOff, v | kCbcrEnable);
++                changed = true;
++            }
++        } else {
++            gccXo.wr(kGccCamHfAxiOff, v & ~kCbcrEnable);
++            changed = true;
++        }
++        if (locked) gccLockRelease(&sm8750_gcc_vote_owner);
++        return changed;
++    }
++
++    bool smmuLock(bool take) {
++        if (take) {
++            smmuHeld = sm8750AppsSmmuAcquire(kEldenCamTag);
++            return smmuHeld;
++        }
++        if (smmuHeld) {
++            sm8750AppsSmmuRelease();
++            smmuHeld = false;
++        }
++        return true;
++    }
++
++    uint32_t rdCamCc(uint32_t off) const { return camCc.rd(off); }
++    void wrCamCc(uint32_t off, uint32_t v) { camCc.wr(off, v); }
++    uint32_t rdPhy(uint32_t off) const { return csiphy4.rd(off); }
++    void wrPhy(uint32_t off, uint32_t v) { csiphy4.wr(off, v); }
++    uint32_t rdCsid(uint32_t off) const { return csidLite0.rd(off); }
++    void wrCsid(uint32_t off, uint32_t v) { csidLite0.wr(off, v); }
++    uint32_t rdTfe(uint32_t off) const { return tfeLite0.rd(off); }
++    void wrTfe(uint32_t off, uint32_t v) { tfeLite0.wr(off, v); }
++    uint32_t rdSmmu(uint32_t off) const { return appsSmmu.rd(off); }
++    void wrSmmu(uint32_t off, uint32_t v) { appsSmmu.wr(off, v); }
++
 +    bool setReset(bool high) {
 +        if (!pinReset.owned) return false;
 +        pinReset.setOutput(high);
 +        return true;
 +    }
-+
 +    void releaseReset() { pinReset.restore(); }
 +
 +    bool rcgSwitch(uint32_t cfg) {
 +        constexpr uint32_t kRcgRootEn = 1u << 1;
 +        constexpr uint32_t kRcgRootOff = 1u << 31;
 +        constexpr uint32_t kRcgUpdate = 1u << 0;
-+        constexpr uint32_t kRcgCfgMask = 0x1fu | (7u << 8) | (3u << 12) | (1u << 20);  // incl CFG_HW_CLK_CTRL_MASK
++        constexpr uint32_t kRcgCfgMask = 0x1fu | (7u << 8) | (3u << 12) | (1u << 20);
 +        mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) | kRcgRootEn);
 +        bool ok = pollCleared(mclkCc, kMclk4RcgCmd, kRcgRootOff, 500u);
 +        if (ok) {
@@ -2474,14 +2638,6 @@ index 0000000..63f9906
 +            diagCfg = mclkCc.rd(kMclk4RcgCfg);
 +            diagBr = mclkCc.rd(kMclk4Branch);
 +        }
-+    }
-+
-+    bool pollSet(const MmioPage &p, uint32_t off, uint32_t mask, unsigned maxUs) {
-+        for (unsigned i = 0; i < maxUs; ++i) {
-+            if ((p.rd(off) & mask) == mask) return true;
-+            spinDelayUs(nullptr, 1u);
-+        }
-+        return (p.rd(off) & mask) == mask;
 +    }
 +
 +    bool titanUp() {
@@ -2533,9 +2689,7 @@ index 0000000..63f9906
 +                gccXo.wr(kGccCamAhbOff, origCamAhb | kCbcrEnable);
 +                camAhbChanged = true;
 +                if (!(origCamAhb & kCbcrHwCtl) && !pollCleared(gccXo, kGccCamAhbOff, kCbcrClkOff, 500u)) {
-+                    snapshotMclk(21u);
-+                    (void)setMclk(false);
-+                    return false;
++                    snapshotMclk(21u); (void)setMclk(false); return false;
 +                }
 +            }
 +            origXo = gccXo.rd(kGccCamXoOff);
@@ -2543,9 +2697,7 @@ index 0000000..63f9906
 +                gccXo.wr(kGccCamXoOff, origXo | kCbcrEnable);
 +                xoChanged = true;
 +                if (!(origXo & kCbcrHwCtl) && !pollCleared(gccXo, kGccCamXoOff, kCbcrClkOff, 500u)) {
-+                    snapshotMclk(2u);
-+                    (void)setMclk(false);
-+                    return false;
++                    snapshotMclk(2u); (void)setMclk(false); return false;
 +                }
 +            }
 +            origAhb = gccMclkAhb.rd(kGccMclkAhbOff);
@@ -2553,16 +2705,10 @@ index 0000000..63f9906
 +                gccMclkAhb.wr(kGccMclkAhbOff, origAhb | kCbcrEnable);
 +                ahbChanged = true;
 +                if (!(origAhb & kCbcrHwCtl) && !pollCleared(gccMclkAhb, kGccMclkAhbOff, kCbcrClkOff, 500u)) {
-+                    snapshotMclk(3u);
-+                    (void)setMclk(false);
-+                    return false;
++                    snapshotMclk(3u); (void)setMclk(false); return false;
 +                }
 +            }
-+            if (!titanUp()) {
-+                snapshotMclk(35u);
-+                (void)setMclk(false);
-+                return false;
-+            }
++            if (!titanUp()) { snapshotMclk(35u); (void)setMclk(false); return false; }
 +            constexpr uint32_t kMclkSleep = 0x40f8u;
 +            const uint32_t slp = mclkCc.rd(kMclkSleep);
 +            if (!(slp & kCbcrEnable)) {
@@ -2571,21 +2717,13 @@ index 0000000..63f9906
 +            }
 +            origMclkCfg = mclkCc.rd(kMclk4RcgCfg);
 +            origMclkBranch = mclkCc.rd(kMclk4Branch);
-+            // 19.2 MHz = P_BI_TCXO (src=0), hid=1, mode=0, HW_CLK_CTRL=0
-+            if (!rcgSwitch(1u)) {
-+                snapshotMclk(4u);
-+                (void)setMclk(false);
-+                return false;
-+            }
++            if (!rcgSwitch(1u)) { snapshotMclk(4u); (void)setMclk(false); return false; }
 +            mclkCc.wr(kMclk4Branch, origMclkBranch | kCbcrEnable);
 +            if (!pollCleared(mclkCc, kMclk4Branch, kCbcrClkOff, 500u)) {
-+                // Retry with RCG ROOT_EN forced on in case branch requires active root override
 +                mclkCc.wr(kMclk4RcgCmd, mclkCc.rd(kMclk4RcgCmd) | (1u << 1));
 +                mclkRootForced = true;
 +                if (!pollCleared(mclkCc, kMclk4Branch, kCbcrClkOff, 500u)) {
-+                    snapshotMclk(5u);
-+                    (void)setMclk(false);
-+                    return false;
++                    snapshotMclk(5u); (void)setMclk(false); return false;
 +                }
 +            }
 +            pinMclk.setFunc(1u);
@@ -2605,21 +2743,10 @@ index 0000000..63f9906
 +            mclkActive = false;
 +        }
 +        titanDown();
-+        if (ahbChanged) {
-+            gccMclkAhb.wr(kGccMclkAhbOff, origAhb);
-+            ahbChanged = false;
-+        }
-+        if (xoChanged) {
-+            gccXo.wr(kGccCamXoOff, origXo);
-+            xoChanged = false;
-+        }
-+        if (camAhbChanged) {
-+            gccXo.wr(kGccCamAhbOff, origCamAhb);
-+            camAhbChanged = false;
-+        }
-+        if (mmVoter.active) {
-+            (void)mmVoter.vote(false);
-+        }
++        if (ahbChanged)    { gccMclkAhb.wr(kGccMclkAhbOff, origAhb); ahbChanged = false; }
++        if (xoChanged)     { gccXo.wr(kGccCamXoOff, origXo); xoChanged = false; }
++        if (camAhbChanged) { gccXo.wr(kGccCamAhbOff, origCamAhb); camAhbChanged = false; }
++        if (mmVoter.active) (void)mmVoter.vote(false);
 +        return true;
 +    }
 +
@@ -2637,6 +2764,124 @@ index 0000000..63f9906
 +        return true;
 +    }
 +
++    bool writeReg8Batch(uint8_t addr, const eldengc08a8::Reg8 *regs, size_t count) {
++        if (!regs || !count) return true;
++        pinSda.setOpenDrainMux();
++        pinScl.setOpenDrainMux();
++        spinDelayUs(nullptr, 15u);
++        bool ok = true;
++        for (size_t i = 0; i < count; ++i) {
++            const uint8_t tx[3] = {uint8_t(regs[i].reg >> 8), uint8_t(regs[i].reg & 0xffu), regs[i].val};
++            lastI2c = i2c.write(addr, tx, 3u);
++            if (lastI2c != I2c::ok) {
++                spinDelayUs(nullptr, 50u);
++                lastI2c = i2c.write(addr, tx, 3u);
++            }
++            if (lastI2c != I2c::ok) {
++                ok = false;
++                break;
++            }
++        }
++        pinSda.restore();
++        pinScl.restore();
++        return ok;
++    }
++
++    bool dmaAlloc(uint64_t bytes, eldencamc2::DmaBuf &d) {
++        d = eldencamc2::DmaBuf{};
++        if (!bytes || bytes > eldencamc2::kMaxArenaBytes || (bytes & (eldencamc2::kIovaPageBytes - 1u))) return false;
++        const uint32_t pageCount = uint32_t(bytes / eldencamc2::kIovaPageBytes);
++        const unsigned tablePages = eldencamc2::tablePagesForRange(eldencamc2::kIovaWindowBase, uint32_t(bytes));
++        if (!tablePages || tablePages > eldencamc2::kMaxTablePages) return false;
++
++        IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++            kernel_task, IOOptionBits(kIODirectionInOut), bytes, kDmaPhysicalMask);
++        if (!buf || buf->getLength() < bytes) {
++            if (buf) buf->release();
++            return false;
++        }
++        if (buf->prepare() != kIOReturnSuccess) {
++            buf->release();
++            return false;
++        }
++        d.bufCookie = buf;
++        d.bytes = bytes;
++        d.cpu = static_cast<uint8_t *>(buf->getBytesNoCopy());
++        d.pagePas = static_cast<uint64_t *>(IOMallocData(uint64_t(pageCount) * sizeof(uint64_t)));
++        if (!d.cpu || !d.pagePas) { dmaFree(d); return false; }
++        d.pageCount = pageCount;
++
++        for (uint32_t i = 0; i < pageCount;) {
++            IOByteCount segLen = 0;
++            const uint64_t segPa = buf->getPhysicalSegment(uint64_t(i) * eldencamc2::kIovaPageBytes, &segLen, kIOMemoryMapperNone);
++            if (!segPa || (segPa & 0xfffu) || segLen < eldencamc2::kIovaPageBytes) { dmaFree(d); return false; }
++            uint32_t run = uint32_t(segLen / eldencamc2::kIovaPageBytes);
++            if (run > pageCount - i) run = pageCount - i;
++            for (uint32_t k = 0; k < run; ++k) {
++                const uint64_t pa = segPa + uint64_t(k) * eldencamc2::kIovaPageBytes;
++                if (pa >= eldencamc2::kWmAddressLimit || !pmap_valid_address(pa)) { dmaFree(d); return false; }
++                d.pagePas[i + k] = pa;
++            }
++            i += run;
++        }
++
++        const uint64_t tableBytes = uint64_t(tablePages) * eldencamc2::kIovaPageBytes;
++        IOBufferMemoryDescriptor *tmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++            kernel_task, IOOptionBits(kIODirectionInOut), tableBytes, kDmaPhysicalMask);
++        if (!tmem || tmem->getLength() < tableBytes) {
++            if (tmem) tmem->release();
++            dmaFree(d);
++            return false;
++        }
++        if (tmem->prepare() != kIOReturnSuccess) {
++            tmem->release();
++            dmaFree(d);
++            return false;
++        }
++        d.tblCookie = tmem;
++        d.tableBytes = tableBytes;
++        d.tablePages = tablePages;
++        d.tables = static_cast<uint64_t *>(tmem->getBytesNoCopy());
++        if (!d.tables) { dmaFree(d); return false; }
++        for (unsigned i = 0; i < tablePages; ++i) {
++            IOByteCount tlen = 0;
++            const uint64_t tpa = tmem->getPhysicalSegment(uint64_t(i) * eldencamc2::kIovaPageBytes, &tlen, kIOMemoryMapperNone);
++            if (!tpa || (tpa & 0xfffu) || tlen < eldencamc2::kIovaPageBytes ||
++                tpa >= eldencamc2::kWmAddressLimit || !pmap_valid_address(tpa)) {
++                dmaFree(d);
++                return false;
++            }
++            d.tablePagePa[i] = tpa;
++        }
++        return true;
++    }
++
++    void dmaFree(eldencamc2::DmaBuf &d) {
++        if (auto *buf = static_cast<IOBufferMemoryDescriptor *>(d.bufCookie)) {
++            buf->complete();
++            buf->release();
++        }
++        if (auto *tmem = static_cast<IOBufferMemoryDescriptor *>(d.tblCookie)) {
++            tmem->complete();
++            tmem->release();
++        }
++        if (d.pagePas) IOFreeData(d.pagePas, uint64_t(d.pageCount) * sizeof(uint64_t));
++        d = eldencamc2::DmaBuf{};
++    }
++
++    void cacheClean(const void *p, uint64_t n)      { cacheCivacRange(p, n); }
++    void cacheInvalidate(const void *p, uint64_t n) { cacheCivacRange(p, n); }
++
++    uint64_t nowUs() const {
++        uint64_t ns = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++        return ns / 1000ULL;
++    }
++    void udelay(unsigned us) {
++        if (us >= 2000u) IOSleep((us + 999u) / 1000u);
++        else spinDelayUs(nullptr, us);
++    }
++    void msleep(unsigned ms) { IOSleep(ms); }
 +    void delayUs(unsigned us) {
 +        if (us >= 1000u) IOSleep(us / 1000u);
 +        const unsigned rem = us % 1000u;
@@ -2649,8 +2894,10 @@ index 0000000..63f9906
 +class Sm8750Camera : public IOService {
 +    OSDeclareDefaultStructors(Sm8750Camera)
 +    bool pmJoined = false;
++    bool runC2Flag = false;
++    bool exportThumbFlag = false;
 +    static void probeWorker(void *arg, wait_result_t);
-+    void runPhaseC1();
++    void runBringup();
 +public:
 +    bool start(IOService *provider) override;
 +    void stop(IOService *provider) override;
@@ -2660,11 +2907,11 @@ index 0000000..63f9906
 +
 +void Sm8750Camera::probeWorker(void *arg, wait_result_t) {
 +    auto *self = static_cast<Sm8750Camera *>(arg);
-+    self->runPhaseC1();
++    self->runBringup();
 +    self->release();
 +}
 +
-+void Sm8750Camera::runPhaseC1() {
++void Sm8750Camera::runBringup() {
 +    OSDictionary *match = IOService::serviceMatching("ErhaiBacklight");
 +    IOService *bl = match ? IOService::waitForMatchingService(match, 10ULL * kSecondScale) : nullptr;
 +    OSSafeReleaseNULL(match);
@@ -2674,21 +2921,28 @@ index 0000000..63f9906
 +        return;
 +    }
 +
-+    EldenCamHwOps hw{};
-+    if (!hw.acquire(bl)) {
++    auto *hw = static_cast<EldenCamHwOps *>(IOMallocData(sizeof(EldenCamHwOps)));
++    if (!hw) {
++        bl->release();
++        setProperty("EldenCamC1Error", "oom");
++        return;
++    }
++    memset(hw, 0, sizeof(EldenCamHwOps));
++    hw->lastI2c = I2c::ok;
++    if (!hw->acquire(bl)) {
++        IOFreeData(hw, sizeof(EldenCamHwOps));
 +        bl->release();
 +        setProperty("EldenCamC1Error", "hw_acquire");
 +        IOLog("EldenCameraGC08A8: C1 probe failed to acquire MMIO/TLMM\n");
 +        return;
 +    }
 +
-+    const eldengc08a8::ProbeSummary sum = eldengc08a8::probeCycles(hw, 10u);
-+    const unsigned lastI2cCode = static_cast<unsigned>(hw.lastI2c);
++    // Phase C1: 10-cycle zero-leak probe
++    const eldengc08a8::ProbeSummary sum = eldengc08a8::probeCycles(*hw, 10u);
++    const unsigned lastI2cCode = static_cast<unsigned>(hw->lastI2c);
 +    char diag[160];
 +    snprintf(diag, sizeof(diag), "sub=%u mmrc=%d xo=%08x ahb=%08x cmd=%08x cfg=%08x br=%08x",
-+             hw.mclkFailSub, hw.mmVoter.lastRc, hw.diagXo, hw.diagAhb, hw.diagCmd, hw.diagCfg, hw.diagBr);
-+    hw.close();
-+    bl->release();
++             hw->mclkFailSub, hw->mmVoter.lastRc, hw->diagXo, hw->diagAhb, hw->diagCmd, hw->diagCfg, hw->diagBr);
 +
 +    setProperty("EldenCamFrontChipID", uint64_t(sum.lastChipId), 32);
 +    setProperty("EldenCamC1CyclesPass", uint64_t(sum.passed), 32);
@@ -2702,15 +2956,89 @@ index 0000000..63f9906
 +    IOLog("EldenCameraGC08A8: C1 probe pass=%u/%u id=0x%04x end_en=0x%02x zero_leak=%u i2c=%u err=%s (%s)\n",
 +          sum.passed, sum.total, sum.lastChipId, sum.endEnable,
 +          sum.zeroLeak ? 1u : 0u, lastI2cCode, sum.lastError, diag);
++
++    // Phase C2: bounded 3-frame RAW10 DMA capture (when elden-cam-c2=1 and C1 passed)
++    if (runC2Flag && sum.passed == sum.total && sum.zeroLeak) {
++        if (!hw->acquireC2()) {
++            setProperty("EldenCamC2Ok", kOSBooleanFalse);
++            setProperty("EldenCamC2Error", "c2_mmio_acquire");
++            IOLog("EldenCamC2: failed to map CAMSS/SMMU MMIO\n");
++        } else {
++            uint8_t *thumb = exportThumbFlag ? static_cast<uint8_t *>(IOMallocData(eldencamc2::kThumbBytes)) : nullptr;
++            if (thumb) memset(thumb, 0, eldencamc2::kThumbBytes);
++            const eldencamc2::CaptureResult c2 = eldencamc2::runCaptureC2(*hw, thumb, 3u);
++
++            char meanStr[64], rangeStr[64], irqStr[160], firstHex[48];
++            snprintf(meanStr, sizeof(meanStr), "%u/%u/%u/%u",
++                     c2.stats.bayerMean[0], c2.stats.bayerMean[1], c2.stats.bayerMean[2], c2.stats.bayerMean[3]);
++            snprintf(rangeStr, sizeof(rangeStr), "%u..%u/%u..%u",
++                     c2.stats.bayerMin[0], c2.stats.bayerMax[0], c2.stats.bayerMin[1], c2.stats.bayerMax[1]);
++            snprintf(irqStr, sizeof(irqStr), "top=%08x buf=%08x rx=%08x rdi=%08x phy0=%08x phy1=%08x",
++                     c2.topOr, c2.bufOr, c2.rxOr, c2.rdiOr, c2.phyStatus0, c2.phyStatus1);
++            for (unsigned i = 0; i < 16u; ++i) {
++                snprintf(firstHex + i * 2u, sizeof(firstHex) - i * 2u, "%02x", c2.stats.firstBytes[i]);
++            }
++
++            setProperty("EldenCamC2Ok", c2.ok ? kOSBooleanTrue : kOSBooleanFalse);
++            setProperty("EldenCamC2CleanOff", c2.cleanOff ? kOSBooleanTrue : kOSBooleanFalse);
++            setProperty("EldenCamC2Quarantined", c2.quarantined ? kOSBooleanTrue : kOSBooleanFalse);
++            setProperty("EldenCamC2Frames", uint64_t(c2.frames), 32);
++            setProperty("EldenCamC2Sof", uint64_t(c2.sof), 32);
++            setProperty("EldenCamC2Eof", uint64_t(c2.eof), 32);
++            setProperty("EldenCamC2FirstFrameMs", uint64_t(c2.firstFrameMs), 32);
++            setProperty("EldenCamC2IntervalMs", uint64_t(c2.lastIntervalMs), 32);
++            setProperty("EldenCamC2CsidVer", uint64_t(c2.csidVersion), 32);
++            setProperty("EldenCamC2TfeVer", uint64_t(c2.tfeVersion), 32);
++            setProperty("EldenCamC2PhyVer", uint64_t(c2.phyVersion), 32);
++            setProperty("EldenCamC2Settle", uint64_t(c2.settle), 32);
++            setProperty("EldenCamC2SmmuSlot", uint64_t(c2.smmuSlot), 32);
++            setProperty("EldenCamC2SmmuBank", uint64_t(c2.smmuBank), 32);
++            setProperty("EldenCamC2SmmuFsr", uint64_t(c2.fault.fsr), 32);
++            setProperty("EldenCamC2GuardOk", c2.stats.guardOk ? kOSBooleanTrue : kOSBooleanFalse);
++            setProperty("EldenCamC2NonZero", uint64_t(c2.stats.nonZeroBytes), 32);
++            setProperty("EldenCamC2BayerMean", meanStr);
++            setProperty("EldenCamC2BayerRange", rangeStr);
++            setProperty("EldenCamC2First16", firstHex);
++            setProperty("EldenCamC2Wl2868cEndEnable", uint64_t(c2.wl2868cEndEnable), 32);
++            setProperty("EldenCamC2ZeroLeak", c2.zeroLeak ? kOSBooleanTrue : kOSBooleanFalse);
++            setProperty("EldenCamC2RegWrites", uint64_t(c2.regWriteCount), 32);
++            setProperty("EldenCamC2Step", c2.step);
++            setProperty("EldenCamC2Error", c2.error);
++            setProperty("EldenCamC2IrqDiag", irqStr);
++            if (thumb && c2.thumbValid && c2.stats.guardOk) {
++                if (OSData *td = OSData::withBytes(thumb, eldencamc2::kThumbBytes)) {
++                    setProperty("EldenCamC2ThumbRgb", td);
++                    td->release();
++                }
++            }
++            if (thumb) IOFreeData(thumb, eldencamc2::kThumbBytes);
++
++            IOLog("EldenCamC2: ok=%u clean=%u frames=%u sof=%u eof=%u firstMs=%u ivMs=%u nz=%u mean=%s guard=%u fsr=%08x end=0x%02x leak=%u step=%s err=%s (%s)\n",
++                  c2.ok ? 1u : 0u, c2.cleanOff ? 1u : 0u, c2.frames, c2.sof, c2.eof,
++                  c2.firstFrameMs, c2.lastIntervalMs, c2.stats.nonZeroBytes, meanStr,
++                  c2.stats.guardOk ? 1u : 0u, c2.fault.fsr, c2.wl2868cEndEnable,
++                  c2.zeroLeak ? 1u : 0u, c2.step, c2.error, irqStr);
++        }
++    }
++
++    hw->close();
++    IOFreeData(hw, sizeof(EldenCamHwOps));
++    bl->release();
 +}
 +
 +bool Sm8750Camera::start(IOService *provider) {
 +    uint32_t camMode = 0;
 +    PE_parse_boot_argn("elden-cam", &camMode, sizeof(camMode));
 +    if (camMode != 1u) return false;
++    uint32_t c2Mode = 0;
++    PE_parse_boot_argn("elden-cam-c2", &c2Mode, sizeof(c2Mode));
++    runC2Flag = (c2Mode == 1u);
++    uint32_t thumbMode = 0;
++    PE_parse_boot_argn("elden-cam-c2-thumb", &thumbMode, sizeof(thumbMode));
++    exportThumbFlag = (thumbMode == 1u);
 +    if (!IOService::start(provider)) return false;
 +
-+    setProperty("EldenCamPhase", "C1");
++    setProperty("EldenCamPhase", runC2Flag ? "C2" : "C1");
 +    setProperty("EldenCamFrontSensor", "GC08A8");
 +    setProperty("EldenCamFrontAddr", uint64_t(eldengc08a8::kI2cAddr), 32);
 +    setProperty("EldenCamFrontMclkHz", uint64_t(eldengc08a8::kMclkHz), 32);
@@ -2728,7 +3056,7 @@ index 0000000..63f9906
 +    retain();
 +    thread_t th = nullptr;
 +    if (kernel_thread_start(probeWorker, this, &th) == KERN_SUCCESS) {
-+        thread_set_thread_name(th, "EldenCamC1");
++        thread_set_thread_name(th, runC2Flag ? "EldenCamC2" : "EldenCamC1");
 +        thread_deallocate(th);
 +    } else {
 +        release();
@@ -2749,6 +3077,1302 @@ index 0000000..63f9906
 +    }
 +    IOService::stop(provider);
 +}
+diff --git a/drivers/soc/camera/EldenCamssC2.h b/drivers/soc/camera/EldenCamssC2.h
+new file mode 100644
+index 0000000..3546c6c
+--- /dev/null
++++ b/drivers/soc/camera/EldenCamssC2.h
+@@ -0,0 +1,1290 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Clean-room SM8750 CAMSS Phase C2 RAW10 DMA capture engine for
++// Lenovo Legion Y700 Gen 4 (TB322FC / elden) front camera (GC08A8 on CSIPHY4).
++// CSIPHY v2.4 lane table originally from Linux camss-csiphy-3ph-1-0.c (GPL-2.0-only).
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include "Gc08a8.h"
++#include "Gc08a8Regs.h"
++
++namespace eldencamc2 {
++
++// --- Hardware blocks (SM8750 / sm8750-lenovo-elden.dts) ---
++constexpr uint64_t kCamCcBase     = 0x0ade0000ULL;
++constexpr uint64_t kCsiphy4Base   = 0x0adb1000ULL;  // 0x0ada9000 + 4 * 0x2000
++constexpr uint32_t kCsiphyBytes   = 0x2000u;
++constexpr uint64_t kCsidLite0Base = 0x0ad6d000ULL;
++constexpr uint32_t kCsidLiteBytes = 0x1000u;
++constexpr uint64_t kTfeLite0Base  = 0x0ad6e000ULL;
++constexpr uint32_t kTfeLiteBytes  = 0x3000u;
++constexpr uint64_t kSmmuBase      = 0x15000000ULL;
++constexpr uint32_t kSmmuBytes     = 0x100000u;
++constexpr uint16_t kCamStreamId   = 0x1c00u;
++
++// --- CAMCC PLL0 (Taycan ELU: 19.2 MHz x 62.5 = 1200 MHz, even /2 = 600 MHz, odd /3 = 400 MHz) ---
++constexpr uint32_t kCcPll0          = 0x0000u;
++constexpr uint32_t kPllOpmode       = 0x0004u;
++constexpr uint32_t kPllLVal         = 0x0010u;
++constexpr uint32_t kPllAlpha        = 0x0014u;
++constexpr uint32_t kPllUserCtl      = 0x0018u;
++constexpr uint32_t kPllUserCtlU     = 0x001cu;
++constexpr uint32_t kPllConfigCtl    = 0x0020u;
++constexpr uint32_t kPllConfigCtlU   = 0x0024u;
++constexpr uint32_t kPllConfigCtlU1  = 0x0028u;
++constexpr uint32_t kPll0LVal        = 0x3eu | (0x44u << 16);
++constexpr uint32_t kPll0Alpha       = 0x8000u;
++constexpr uint32_t kPll0ConfigCtl   = 0x19660387u;
++constexpr uint32_t kPll0ConfigCtlU  = 0x098060a0u;
++constexpr uint32_t kPll0ConfigCtlU1 = 0xb416cb20u;
++constexpr uint32_t kPll0UserCtl     = 0x00008400u;
++constexpr uint32_t kPll0UserCtlU    = 0x00000002u;
++constexpr uint32_t kPllOutputs      = 0x7u;
++constexpr uint32_t kPllLockDet      = 1u << 31;
++constexpr uint32_t kPllResetN       = 1u << 2;
++constexpr uint32_t kPllOutctrl      = 1u << 0;
++constexpr unsigned kPllLockUs       = 1500u;
++
++// --- CAMCC L3 RCGs & Branches for CSIPHY4 + CSID-lite0 + TFE-lite0 ---
++constexpr uint32_t kRcgRootOff      = 1u << 31;
++constexpr uint32_t kRcgRootEn       = 1u << 1;
++constexpr uint32_t kRcgUpdate       = 1u << 0;
++constexpr uint32_t kRcgCfgOff       = 4u;
++constexpr uint32_t kRcgCfgMask      = 0x1fu | (7u << 8) | (3u << 12);
++constexpr uint32_t kRcgCfg400       = 5u | (1u << 8);  // PLL0 main (1200 MHz) / 3 = 400 MHz
++constexpr uint32_t kRcgCfg200Even   = 5u | (2u << 8);  // PLL0 even (600 MHz) / 3 = 200 MHz
++constexpr uint32_t kCbcrEnable      = 1u << 0;
++constexpr uint32_t kCbcrClkOff      = 1u << 31;
++
++constexpr uint32_t phyTimerRcg(unsigned phy)    { return 0x10004u + 0x20u * phy; }
++constexpr uint32_t phyTimerBranch(unsigned phy) { return phyTimerRcg(phy) + 0x18u; }
++constexpr uint32_t phyBranch(unsigned phy)      { return phyTimerRcg(phy) + 0x1cu; }
++
++struct C2Rcg {
++    const char *name;
++    uint32_t off;
++    uint32_t cfg;
++    uint64_t hz;
++};
++constexpr C2Rcg kC2Rcgs[6] = {
++    {"slow-ahb",      0x10100u,        0u,             19200000ULL},
++    {"cphy-rx",       0x11068u,        kRcgCfg400,     400000000ULL},
++    {"csi4-timer",    phyTimerRcg(4u), kRcgCfg400,     400000000ULL},
++    {"ife-lite",      0x11150u,        kRcgCfg400,     400000000ULL},
++    {"ife-lite-csid", 0x1117cu,        kRcgCfg400,     400000000ULL},
++    {"camnoc-rt-axi", 0x112e8u,        kRcgCfg200Even, 200000000ULL},
++};
++
++struct C2Branch {
++    const char *name;
++    uint32_t off;
++    bool halt;
++};
++constexpr C2Branch kC2Branches[12] = {
++    {"top-ahb",            0x113acu,           true},
++    {"top-fast-ahb",       0x1139cu,           true},
++    {"csiphy4",            phyBranch(4u),      true},
++    {"csi4-timer",         phyTimerBranch(4u), true},
++    {"camnoc-rt-axi",      0x11300u,           true},
++    {"camnoc-nrt-axi",     0x11310u,           false},
++    {"camnoc-rt-ife-lite", 0x11178u,           true},
++    {"ife-lite-ahb",       0x111a8u,           true},
++    {"ife-lite",           0x11168u,           true},
++    {"ife-lite-csid",      0x11194u,           true},
++    {"ife-lite-cphy-rx",   0x111a4u,           true},
++    {"qdss-debug-xo",      0x11348u,           true},
++};
++
++// --- CSIPHY4 ---
++constexpr uint32_t kCsiphyCommon     = 0x1000u;
++constexpr uint32_t kCsiphyStatusBase = 0x1138u;
++constexpr uint32_t kCsiphyClkEnable  = 1u << 7;
++constexpr uint32_t kCsiphyPwrdnB     = 1u << 0;
++constexpr uint32_t kCsiphyShowRevId  = 1u << 1;
++constexpr uint32_t kCsiphyCtrl7Val   = 2u;
++constexpr unsigned kCsiphyResetUs    = 8000u;
++
++constexpr uint32_t csiphyCtrl(unsigned n)   { return kCsiphyCommon + 4u * n; }
++constexpr uint32_t csiphyStatus(unsigned n) { return kCsiphyStatusBase + 4u * n; }
++
++constexpr uint32_t csiphyLaneMask(unsigned lanes) {
++    uint32_t v = kCsiphyClkEnable;
++    for (unsigned i = 0; i < lanes; ++i) v |= (1u << (2u * i));
++    return v;
++}
++
++constexpr uint8_t csiphySettle(uint64_t linkHz, uint64_t timerHz) {
++    if (!linkHz || !timerHz) return 0u;
++    const uint32_t ui = uint32_t(1000000000000ULL / linkHz) / 2u;
++    const uint32_t settle = 85000u + 6u * ui;
++    const uint32_t period = uint32_t(1000000000000ULL / timerHz);
++    const uint32_t ticks = settle / period;
++    return ticks > 6u ? uint8_t(ticks - 6u) : 0u;
++}
++
++struct CsiphyLaneReg {
++    uint16_t offset;
++    uint8_t value;
++    uint8_t kind;
++    uint16_t delayUs;
++};
++
++// 103-entry SM8750 CSIPHY v2.4 3-phase lane sequence (Linux camss-csiphy-3ph-1-0.c).
++// kind == 2: substitute computed settle count; kind == 4/7: skip (dnp / skew calibration).
++constexpr CsiphyLaneReg kCsiphyV24LaneRegs[103] = {
++    {0x0094, 0x00, 0, 0},   {0x00a0, 0x00, 0, 0},   {0x0090, 0x0f, 0, 0},   {0x0098, 0x08, 0, 0},
++    {0x0094, 0x07, 0, 209}, {0x0030, 0x00, 0, 0},   {0x0000, 0x8c, 0, 0},   {0x0038, 0xfe, 0, 0},
++    {0x002c, 0x01, 0, 0},   {0x0034, 0x0f, 0, 0},   {0x001c, 0x0a, 0, 0},   {0x0014, 0x60, 0, 0},
++    {0x003c, 0xb8, 0, 0},   {0x0004, 0x0c, 0, 0},   {0x0020, 0x00, 0, 0},   {0x0008, 0x19, 2, 0},
++    {0x0010, 0x52, 0, 0},   {0x0094, 0xd7, 7, 0},   {0x005c, 0x54, 7, 0},   {0x0060, 0xfd, 7, 0},
++    {0x0064, 0x7f, 7, 0},
++    {0x0494, 0x00, 0, 0},   {0x04a0, 0x00, 0, 0},   {0x0490, 0x0f, 0, 0},   {0x0498, 0x08, 0, 0},
++    {0x0494, 0x07, 0, 209}, {0x0430, 0x00, 0, 0},   {0x0400, 0x8c, 0, 0},   {0x0438, 0xfe, 0, 0},
++    {0x042c, 0x01, 0, 0},   {0x0434, 0x0f, 0, 0},   {0x041c, 0x0a, 0, 0},   {0x0414, 0x60, 0, 0},
++    {0x043c, 0xb8, 0, 0},   {0x0404, 0x0c, 0, 0},   {0x0420, 0x00, 0, 0},   {0x0408, 0x19, 2, 0},
++    {0x0410, 0x52, 0, 0},   {0x0494, 0xd7, 7, 0},   {0x045c, 0x54, 7, 0},   {0x0460, 0xfd, 7, 0},
++    {0x0464, 0x7f, 7, 0},
++    {0x0894, 0x00, 0, 0},   {0x08a0, 0x00, 0, 0},   {0x0890, 0x0f, 0, 0},   {0x0898, 0x08, 0, 0},
++    {0x0894, 0x07, 0, 209}, {0x0830, 0x00, 0, 0},   {0x0800, 0x8c, 0, 0},   {0x0838, 0xfe, 0, 0},
++    {0x082c, 0x01, 0, 0},   {0x0834, 0x0f, 0, 0},   {0x081c, 0x0a, 0, 0},   {0x0814, 0x60, 0, 0},
++    {0x083c, 0xb8, 0, 0},   {0x0804, 0x0c, 0, 0},   {0x0820, 0x00, 0, 0},   {0x0808, 0x19, 2, 0},
++    {0x0810, 0x52, 0, 0},   {0x0894, 0xd7, 7, 0},   {0x085c, 0x54, 7, 0},   {0x0860, 0xfd, 7, 0},
++    {0x0864, 0x7f, 7, 0},
++    {0x0c94, 0x00, 0, 0},   {0x0ca0, 0x00, 0, 0},   {0x0c90, 0x0f, 0, 0},   {0x0c98, 0x08, 0, 0},
++    {0x0c94, 0x07, 0, 209}, {0x0c30, 0x00, 0, 0},   {0x0c00, 0x8c, 0, 0},   {0x0c38, 0xfe, 0, 0},
++    {0x0c2c, 0x01, 0, 0},   {0x0c34, 0x0f, 0, 0},   {0x0c1c, 0x0a, 0, 0},   {0x0c14, 0x60, 0, 0},
++    {0x0c3c, 0xb8, 0, 0},   {0x0c04, 0x0c, 0, 0},   {0x0c20, 0x00, 0, 0},   {0x0c08, 0x19, 2, 0},
++    {0x0c10, 0x52, 0, 0},   {0x0c94, 0xd7, 7, 0},   {0x0c5c, 0x54, 7, 0},   {0x0c60, 0xfd, 7, 0},
++    {0x0c64, 0x7f, 7, 0},
++    {0x0e94, 0x00, 0, 0},   {0x0ea0, 0x00, 0, 0},   {0x0e90, 0x0f, 0, 0},   {0x0e98, 0x08, 0, 0},
++    {0x0e94, 0x07, 0, 209}, {0x0e30, 0x00, 0, 0},   {0x0e28, 0x04, 0, 0},   {0x0e00, 0x80, 0, 0},
++    {0x0e0c, 0xff, 0, 0},   {0x0e38, 0x1f, 0, 0},   {0x0e2c, 0x01, 0, 0},   {0x0e34, 0x0f, 0, 0},
++    {0x0e1c, 0x0a, 0, 0},   {0x0e14, 0x60, 0, 0},   {0x0e3c, 0xb8, 0, 0},   {0x0e04, 0x0c, 0, 0},
++    {0x0e20, 0x00, 0, 0},   {0x0e08, 0x19, 2, 0},   {0x0e10, 0x52, 0, 0},
++};
++
++// --- CSID-lite0 (CSID 980-lite) ---
++constexpr uint32_t kCsidRstCfg      = 0x00cu;
++constexpr uint32_t kCsidRstCmd      = 0x010u;
++constexpr uint32_t kCsidIrqCmd      = 0x014u;
++constexpr uint32_t kCsidRupAup      = 0x018u;
++constexpr uint32_t kCsidTopStatus   = 0x07cu;
++constexpr uint32_t kCsidTopMask     = 0x080u;
++constexpr uint32_t kCsidTopClear    = 0x084u;
++constexpr uint32_t kCsidBufStatus   = 0x08cu;
++constexpr uint32_t kCsidBufMask     = 0x090u;
++constexpr uint32_t kCsidBufClear    = 0x094u;
++constexpr uint32_t kCsidRxStatus    = 0x09cu;
++constexpr uint32_t kCsidRxMask      = 0x0a0u;
++constexpr uint32_t kCsidRxClear     = 0x0a4u;
++constexpr uint32_t kCsidRdiStatus   = 0x0ecu;
++constexpr uint32_t kCsidRdiMask     = 0x0f0u;
++constexpr uint32_t kCsidRdiClear    = 0x0f4u;
++constexpr uint32_t kCsidRxCfg0      = 0x200u;
++constexpr uint32_t kCsidRxCfg1      = 0x204u;
++constexpr uint32_t kCsidRdiCfg0     = 0x500u;
++constexpr uint32_t kCsidRdiCtrl     = 0x504u;
++constexpr uint32_t kCsidRdiCfg1     = 0x510u;
++
++constexpr uint32_t kCsidRstDone     = 1u << 0;
++constexpr uint32_t kCsidTopBufDone  = 1u << 13;
++constexpr uint32_t kCsidBufRdi0     = 1u << 1;
++constexpr uint32_t kCsidRstValue    = (1u << 4) | (1u << 0);
++constexpr uint32_t kCsidRstCmdValue = (1u << 0) | (1u << 2);
++constexpr uint32_t kCsidRupRdi0     = 1u << 4;
++constexpr uint32_t kCsidAupRdi0     = 1u << 20;
++constexpr uint32_t kRdiRupDone      = 1u << 23;
++constexpr uint32_t kRdiInputSof     = 1u << 12;
++constexpr uint32_t kRdiInputEof     = 1u << 9;
++constexpr uint32_t kRdiCamifSof     = 1u << 4;
++constexpr uint32_t kRdiCamifEof     = 1u << 3;
++constexpr uint32_t kRdiErrors       = (1u << 2) | (1u << 13) | (1u << 14) | (1u << 18) | (1u << 19) | (1u << 26) | (1u << 27);
++constexpr uint32_t kRdiMaskL3       = kRdiRupDone | kRdiInputSof | kRdiInputEof | kRdiCamifSof | kRdiCamifEof | kRdiErrors;
++constexpr uint32_t kMipiRaw10       = 0x2bu;
++constexpr uint32_t kDecodePayload   = 0xfu;
++constexpr uint32_t kRdiCfg0Base     = (1u << 5) | (1u << 6) | (1u << 8) | (kDecodePayload << 12) | (kMipiRaw10 << 16);
++constexpr uint32_t kRdiCfg0Enable   = 1u << 31;
++constexpr uint32_t kRdiCfg1Mipi     = 1u << 15;
++constexpr unsigned kCsidResetMs     = 500u;
++
++constexpr uint32_t csidRxCfg0(unsigned lanes, unsigned phy) {
++    return (lanes - 1u) | (0x3210u << 4) | ((phy + 1u) << 20);
++}
++
++// --- TFE-lite0 Write Master 0 ---
++constexpr uint32_t kTfeCgcOverride = 0x208u;
++constexpr uint32_t kTfeTestBus     = 0x328u;
++constexpr uint32_t kWm0            = 0x700u;
++constexpr uint32_t kWmCfg          = 0x00u;
++constexpr uint32_t kWmImageAddr    = 0x04u;
++constexpr uint32_t kWmFrameIncr    = 0x08u;
++constexpr uint32_t kWmImageCfg0    = 0x0cu;
++constexpr uint32_t kWmImageCfg2    = 0x14u;
++constexpr uint32_t kWmPacker       = 0x18u;
++constexpr uint32_t kWmSubPeriod    = 0x30u;
++constexpr uint32_t kWmSubPattern   = 0x34u;
++constexpr uint32_t kWmPrefetch     = 0x60u;
++constexpr uint32_t kWmPrefetchMax  = 0x64u;
++constexpr uint32_t kWmEnable       = 1u << 0;
++constexpr uint32_t kWmFrameMode    = 1u << 16;
++constexpr uint32_t kWmCgcAll       = 0x7ffffffu;
++constexpr uint64_t kWmAddressLimit = 1ULL << 40;
++
++// --- Apps SMMU (ARM MMU-500, VMSAv8-64 4 KiB translating window) ---
++constexpr uint32_t kIovaWindowBase = 0x20000000u;
++constexpr uint32_t kIovaBlockBytes = 2u << 20;
++constexpr uint32_t kIovaPageBytes  = 4096u;
++constexpr uint32_t kMaxArenaBytes  = 16u << 20;
++constexpr uint32_t kGuardBytes     = 65536u;
++constexpr unsigned kMaxTablePages  = 2u + (kMaxArenaBytes / kIovaBlockBytes);  // 10 pages max
++constexpr uint32_t kWindowEnd      = 512u * kIovaBlockBytes;
++
++constexpr uint32_t frameArenaBytes(uint32_t frameBytes) {
++    return ((frameBytes + (kIovaPageBytes - 1u)) & ~(kIovaPageBytes - 1u)) + kGuardBytes;
++}
++
++constexpr unsigned tablePagesForRange(uint32_t base, uint32_t bytes) {
++    if (!bytes || (base & 0xfffu) || (bytes & 0xfffu) || base >= kWindowEnd || bytes > kWindowEnd - base) return 0u;
++    const uint32_t firstL2 = base >> 21;
++    const uint32_t lastL2 = (base + bytes - 1u) >> 21;
++    return 2u + (lastL2 - firstL2 + 1u);
++}
++
++namespace smmu {
++
++constexpr uint32_t kIdr0 = 0x020u, kIdr1 = 0x024u, kIdr2 = 0x028u;
++constexpr uint32_t kIdr0S1ts = 1u << 30, kIdr0S2ts = 1u << 29, kIdr2Ptfs4k = 1u << 12;
++constexpr uint32_t kTlbiAllNsNh = 0x068u, kTlbGSync = 0x070u, kTlbGStatus = 0x074u;
++constexpr uint32_t smrOff(unsigned n)   { return 0x800u + 4u * n; }
++constexpr uint32_t s2crOff(unsigned n)  { return 0xc00u + 4u * n; }
++constexpr uint32_t cbarOff(unsigned n)  { return 0x1000u + 4u * n; }
++constexpr uint32_t cba2rOff(unsigned n) { return 0x1800u + 4u * n; }
++
++constexpr uint32_t kCbSctlr = 0x000u, kCbTcr2 = 0x010u, kCbTtbr0Lo = 0x020u, kCbTtbr0Hi = 0x024u;
++constexpr uint32_t kCbTtbr1Lo = 0x028u, kCbTcr = 0x030u, kCbContextIdr = 0x034u;
++constexpr uint32_t kCbMair0 = 0x038u, kCbMair1 = 0x03cu, kCbFsr = 0x058u;
++constexpr uint32_t kCbTlbiAll = 0x618u, kCbTlbSync = 0x7f0u, kCbTlbStatus = 0x7f4u;
++
++constexpr uint32_t kSctlrM       = 1u << 0;
++constexpr uint32_t kSctlrCfre    = 1u << 5;
++constexpr uint32_t kSctlrCfie    = 1u << 6;
++constexpr uint32_t kSctlrCfcfg   = 1u << 7;
++constexpr uint32_t kSctlrHupcf   = 1u << 8;
++constexpr uint32_t kSctlrAsidpne = 1u << 12;
++constexpr uint32_t kSctlrWindow  = kSctlrM | (1u << 1) | (1u << 2) | kSctlrCfre | kSctlrAsidpne;
++constexpr uint32_t kSctlrReq     = kSctlrWindow & ~kSctlrAsidpne;
++constexpr uint32_t kSctlrClear   = kSctlrCfie | kSctlrCfcfg | kSctlrHupcf;
++constexpr uint32_t kCbarStage1   = (1u << 16) | (0xfu << 12) | (3u << 8);
++constexpr uint32_t kFsrFaults    = 0xc00001feu;
++constexpr uint32_t kTcrWindow    = 32u | (1u << 23);
++constexpr uint32_t kMair0Nc      = 0x44u;
++constexpr uint32_t kS2crFault    = 2u << 16;
++constexpr unsigned kPaBits[6]    = {32u, 36u, 40u, 42u, 44u, 48u};
++constexpr uint64_t kOutMask      = 0x0000fffffffff000ULL;
++constexpr uint64_t kLeafRw       = (1ULL << 10) | (1ULL << 6) | (1ULL << 54) | (1ULL << 53);
++constexpr uint64_t kDescPaLimit  = 1ULL << 48;
++
++constexpr uint32_t kBankWords[9] = {
++    kCbTcr2, kCbTcr, kCbTtbr0Lo, kCbTtbr0Hi, kCbTtbr1Lo, kCbTtbr1Lo + 4u, kCbContextIdr, kCbMair0, kCbMair1
++};
++
++constexpr uint32_t ttbr0Hi(uint64_t tablePa, unsigned bank) { return uint32_t(tablePa >> 32) | ((bank & 0xffu) << 16); }
++constexpr uint32_t tcr2Window(unsigned pasize) { return uint32_t(pasize) | (7u << 15); }
++constexpr uint64_t pageDesc(uint64_t pa)  { return (pa & kOutMask) | kLeafRw | 3ULL; }
++constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | 3ULL; }
++constexpr bool fitsPhysical(uint64_t pa, uint64_t bytes, uint64_t limit) { return pa < limit && bytes <= limit - pa; }
++constexpr bool s2crRestorable(uint32_t s2cr, unsigned banks) {
++    const uint32_t t = (s2cr >> 16) & 3u;
++    return t == 1u || t == 2u || (t == 0u && (s2cr & 0xffu) < banks);
++}
++constexpr bool cbarRestorable(uint32_t cbar, uint32_t idr0) {
++    const uint32_t t = (cbar >> 16) & 3u;
++    return t == 1u ? ((idr0 & kIdr0S1ts) != 0u) : ((idr0 & kIdr0S2ts) != 0u);
++}
++
++struct Window {
++    uint64_t tablePa = 0;
++    uint64_t *tables = nullptr;
++    uint64_t tablePagePa[kMaxTablePages] = {};
++    unsigned tablePages = 0;
++    uint32_t base = kIovaWindowBase;
++    uint32_t bytes = 0;
++    uint32_t pages = 0;
++};
++
++struct RoutePlan {
++    bool ok = false;
++    bool reuse = false;
++    const char *why = "unplanned";
++    unsigned groups = 0, banks = 0, pages = 0, slot = ~0u, bank = ~0u, pasize = 0;
++    uint32_t idr0 = 0, idr2 = 0, cb = 0;
++    uint32_t foundSmr = 0, foundS2cr = 0, foundSctlr = 0, foundCbar = 0, foundCba2r = 0;
++    uint32_t foundBank[9] = {};
++};
++
++struct Fault {
++    uint32_t fsr = 0, farLo = 0, farHi = 0, fsynr0 = 0, gfsr = 0;
++};
++
++inline bool buildWindow(Window &w, uint64_t *tables, const uint64_t *tablePagePas, unsigned tablePages,
++                        const uint64_t *pagePas, uint32_t pageCount, uint32_t base, uint64_t paLimit) {
++    if (!tables || !tablePagePas || !pagePas || !pageCount || !paLimit || paLimit > kDescPaLimit || (base & 0xfffu))
++        return false;
++    const uint64_t bytes64 = uint64_t(pageCount) * kIovaPageBytes;
++    if (bytes64 > kWindowEnd || base >= kWindowEnd || bytes64 > kWindowEnd - base) return false;
++    const uint32_t bytes = uint32_t(bytes64);
++    const unsigned needTables = tablePagesForRange(base, bytes);
++    if (needTables < 3u || needTables > kMaxTablePages || tablePages < needTables) return false;
++    for (unsigned i = 0; i < needTables; ++i) {
++        if (!tablePagePas[i] || (tablePagePas[i] & 0xfffu) || !fitsPhysical(tablePagePas[i], kIovaPageBytes, paLimit))
++            return false;
++    }
++    for (uint32_t i = 0; i < pageCount; ++i) {
++        if (!pagePas[i] || (pagePas[i] & 0xfffu) || !fitsPhysical(pagePas[i], kIovaPageBytes, paLimit))
++            return false;
++    }
++    memset(tables, 0, size_t(needTables) * 512u * sizeof(uint64_t));
++    uint64_t *l1 = tables;
++    uint64_t *l2 = tables + 512u;
++    l1[0] = tableDesc(tablePagePas[1]);
++    const uint32_t firstL2 = base >> 21;
++    const uint32_t lastL2 = (base + bytes - 1u) >> 21;
++    for (uint32_t b = firstL2; b <= lastL2; ++b) {
++        l2[b] = tableDesc(tablePagePas[2u + (b - firstL2)]);
++    }
++    for (uint32_t i = 0; i < pageCount; ++i) {
++        const uint32_t iova = base + i * kIovaPageBytes;
++        const uint32_t l2Idx = (iova >> 21) & 511u;
++        const uint32_t l3Idx = (iova >> 12) & 511u;
++        uint64_t *l3 = tables + size_t(2u + (l2Idx - firstL2)) * 512u;
++        l3[l3Idx] = pageDesc(pagePas[i]);
++    }
++    w.tablePa = tablePagePas[0];
++    w.tables = tables;
++    for (unsigned i = 0; i < needTables; ++i) w.tablePagePa[i] = tablePagePas[i];
++    for (unsigned i = needTables; i < kMaxTablePages; ++i) w.tablePagePa[i] = 0;
++    w.tablePages = needTables;
++    w.base = base;
++    w.bytes = bytes;
++    w.pages = pageCount;
++    return true;
++}
++
++inline const uint64_t *tablePageAt(const Window &w, uint64_t pa) {
++    if (!w.tables || (pa & 0xfffu)) return nullptr;
++    for (unsigned i = 0; i < w.tablePages && i < kMaxTablePages; ++i) {
++        if (w.tablePagePa[i] == pa) return w.tables + size_t(i) * 512u;
++    }
++    return nullptr;
++}
++
++inline uint64_t translate(const Window &w, uint64_t iova) {
++    if (!w.tables || !w.tablePages || (iova >> 32)) return 0;
++    const uint64_t *l1 = tablePageAt(w, w.tablePa);
++    if (!l1) return 0;
++    const uint64_t d1 = l1[(iova >> 30) & 3u];
++    if ((d1 & 3u) != 3u) return 0;
++    const uint64_t *l2 = tablePageAt(w, d1 & kOutMask);
++    if (!l2) return 0;
++    const uint64_t d2 = l2[(iova >> 21) & 511u];
++    if ((d2 & 3u) != 3u) return 0;
++    const uint64_t *l3 = tablePageAt(w, d2 & kOutMask);
++    if (!l3) return 0;
++    const uint64_t d3 = l3[(iova >> 12) & 511u];
++    if ((d3 & 3u) != 3u || !(d3 & (1ULL << 10))) return 0;
++    return (d3 & kOutMask) | (iova & 0xfffu);
++}
++
++template <class Read>
++inline RoutePlan planRoute(uint16_t stream, uint64_t smmuBytes, Read rd) {
++    RoutePlan p{};
++    p.idr0 = rd(kIdr0);
++    p.idr2 = rd(kIdr2);
++    const uint32_t idr1 = rd(kIdr1);
++    if (!(p.idr0 & kIdr0S1ts) || !(p.idr2 & kIdr2Ptfs4k)) {
++        p.why = "no_s1_4k";
++        return p;
++    }
++    p.groups = p.idr0 & 0xffu;
++    if (p.groups > 128u) p.groups = 128u;
++    p.banks = idr1 & 0xffu;
++    p.pages = 1u << (((idr1 >> 28) & 7u) + 1u);
++    if ((idr1 >> 31) || !p.groups || p.banks < 2u || p.banks > 128u || p.pages > 128u ||
++        uint64_t(p.pages + p.banks) * 4096ULL > smmuBytes) {
++        p.why = "smmu_geom";
++        return p;
++    }
++    const unsigned oas = (p.idr2 >> 4) & 0xfu;
++    if (oas < 1u) {
++        p.why = "smmu_oas_32";
++        return p;
++    }
++    p.pasize = oas > 5u ? 5u : oas;
++
++    uint64_t used[2] = {0, 0};
++    unsigned freeSlot = ~0u, matches = 0;
++    uint32_t matchSmr = 0, matchS2cr = 0;
++    for (unsigned i = 0; i < p.groups; ++i) {
++        const uint32_t smr = rd(smrOff(i));
++        if (!(smr & 0x80000000u)) {
++            if (freeSlot == ~0u) freeSlot = i;
++            continue;
++        }
++        const uint32_t s2cr = rd(s2crOff(i));
++        const uint32_t mask = (smr >> 16) & 0x7fffu;
++        if (((smr ^ stream) & 0x7fffu & ~mask) == 0u) {
++            ++matches;
++            p.slot = i;
++            matchSmr = smr;
++            matchS2cr = s2cr;
++            continue;
++        }
++        if (((s2cr >> 16) & 3u) == 0u) {
++            used[(s2cr & 127u) / 64u] |= 1ULL << ((s2cr & 127u) % 64u);
++        }
++    }
++    if (matches > 1u) {
++        p.why = "multi_smr";
++        return p;
++    }
++    if (matches == 1u) {
++        const uint32_t type = (matchS2cr >> 16) & 3u;
++        const bool masked = ((matchSmr >> 16) & 0x7fffu) != 0u;
++        if (type == 1u) { p.why = "boot_bypass"; return p; }
++        if (type == 0u) {
++            const unsigned mb = matchS2cr & 0xffu;
++            if (mb >= p.banks) { p.why = "bad_bank"; return p; }
++            const uint32_t msctlr = rd((p.pages + mb) * 4096u);
++            const uint32_t mcba2r = rd(cba2rOff(mb));
++            if (msctlr & kSctlrM) { p.why = "bank_translating"; return p; }
++            if (mcba2r & 1u) { p.why = "bank_64b_bypass"; return p; }
++        }
++        if (masked) { p.why = "masked_smr"; return p; }
++        p.reuse = true;
++    } else {
++        if (freeSlot == ~0u) { p.why = "no_free_smr"; return p; }
++        p.slot = freeSlot;
++    }
++    const unsigned own = (p.reuse && (((matchS2cr >> 16) & 3u) == 0u)) ? (matchS2cr & 0xffu) : ~0u;
++    for (unsigned b = p.banks - 1u; b-- > 0u;) {
++        if ((used[b / 64u] >> (b % 64u)) & 1u) continue;
++        if ((rd((p.pages + b) * 4096u + kCbSctlr) & kSctlrM) && b != own) continue;
++        p.bank = b;
++        p.cb = (p.pages + b) * 4096u;
++        p.foundSmr = rd(smrOff(p.slot));
++        p.foundS2cr = rd(s2crOff(p.slot));
++        p.foundSctlr = rd(p.cb);
++        p.foundCbar = rd(cbarOff(p.bank));
++        p.foundCba2r = rd(cba2rOff(p.bank));
++        for (unsigned i = 0; i < 9u; ++i) p.foundBank[i] = rd(p.cb + kBankWords[i]);
++        p.ok = true;
++        p.why = p.reuse ? "reuse_slot" : "free_slot";
++        return p;
++    }
++    p.why = "no_free_bank";
++    return p;
++}
++
++template <class Read, class Write, class Expired>
++inline const char *applyWindow(const RoutePlan &p, uint16_t stream, uint64_t tablePa, Read rd, Write wr, Expired expired) {
++    if (!p.ok) return p.why;
++    if (!tablePa || (tablePa & 0xfffu)) return "table_align";
++    if (p.pasize >= 6u || !fitsPhysical(tablePa, kIovaPageBytes, 1ULL << kPaBits[p.pasize])) return "table_pa_oob";
++    const uint32_t cb = p.cb;
++    wr(cb + kCbSctlr, 0u);
++    wr(cba2rOff(p.bank), 1u);
++    wr(cbarOff(p.bank), kCbarStage1);
++    wr(cb + kCbTcr2, tcr2Window(p.pasize));
++    wr(cb + kCbTcr, kTcrWindow);
++    wr(cb + kCbTtbr0Lo, uint32_t(tablePa));
++    wr(cb + kCbTtbr0Hi, ttbr0Hi(tablePa, p.bank));
++    wr(cb + kCbTtbr1Lo, 0u);
++    wr(cb + kCbTtbr1Lo + 4u, 0u);
++    wr(cb + kCbContextIdr, 0u);
++    wr(cb + kCbMair0, kMair0Nc);
++    wr(cb + kCbMair1, 0u);
++    wr(cb + kCbTlbiAll, 0xffffffffu);
++    wr(cb + kCbTlbSync, 0xffffffffu);
++    while (rd(cb + kCbTlbStatus) & 1u) {
++        if (expired()) return "cb_tlb_sync";
++    }
++    const uint32_t fsr = rd(cb + kCbFsr);
++    if (fsr & kFsrFaults) wr(cb + kCbFsr, fsr & kFsrFaults);
++    wr(cb + kCbSctlr, kSctlrWindow);
++    const uint32_t sctlr = rd(cb + kCbSctlr);
++    if ((sctlr & (kSctlrReq | kSctlrClear)) != kSctlrReq) return "cb_sctlr_rb";
++    if (rd(cba2rOff(p.bank)) != 1u || rd(cbarOff(p.bank)) != kCbarStage1 ||
++        rd(cb + kCbTtbr0Lo) != uint32_t(tablePa) || rd(cb + kCbTtbr0Hi) != ttbr0Hi(tablePa, p.bank) ||
++        rd(cb + kCbTcr) != kTcrWindow)
++        return "cb_cfg_rb";
++    wr(s2crOff(p.slot), p.bank);
++    if ((rd(s2crOff(p.slot)) & 0x300ffu) != p.bank) return "s2cr_rb";
++    if (!p.reuse) wr(smrOff(p.slot), 0x80000000u | stream);
++    if (rd(smrOff(p.slot)) != (0x80000000u | stream)) return "smr_rb";
++    wr(kTlbiAllNsNh, 0xffffffffu);
++    wr(kTlbGSync, 0xffffffffu);
++    while (rd(kTlbGStatus) & 1u) {
++        if (expired()) return "g_tlb_sync";
++    }
++    return nullptr;
++}
++
++template <class Read, class Write, class Expired>
++inline const char *releaseRoute(const RoutePlan &p, Read rd, Write wr, Expired expired) {
++    if (!p.ok) return nullptr;
++    const uint32_t cb = p.cb;
++    const bool s2crKept = !s2crRestorable(p.foundS2cr, p.banks);
++    const bool cbarKept = !cbarRestorable(p.foundCbar, p.idr0);
++    const uint32_t wantS2cr = s2crKept ? kS2crFault : p.foundS2cr;
++    wr(s2crOff(p.slot), kS2crFault);
++    if (!p.reuse) wr(smrOff(p.slot), p.foundSmr);
++    if (!s2crKept && p.foundS2cr != kS2crFault) wr(s2crOff(p.slot), p.foundS2cr);
++    wr(cb + kCbSctlr, p.foundSctlr & ~kSctlrM);
++    const uint32_t fsr = rd(cb + kCbFsr);
++    if (fsr & kFsrFaults) wr(cb + kCbFsr, fsr & kFsrFaults);
++    wr(cb + kCbTlbiAll, 0xffffffffu);
++    wr(cb + kCbTlbSync, 0xffffffffu);
++    while (rd(cb + kCbTlbStatus) & 1u) {
++        if (expired()) return "rel_cb_tlb";
++    }
++    for (unsigned i = 0; i < 9u; ++i) wr(cb + kBankWords[i], p.foundBank[i]);
++    if (!cbarKept) {
++        wr(cbarOff(p.bank), p.foundCbar);
++        wr(cba2rOff(p.bank), p.foundCba2r);
++    }
++    wr(kTlbiAllNsNh, 0xffffffffu);
++    wr(kTlbGSync, 0xffffffffu);
++    while (rd(kTlbGStatus) & 1u) {
++        if (expired()) return "rel_g_tlb";
++    }
++    if (rd(smrOff(p.slot)) != p.foundSmr || rd(s2crOff(p.slot)) != wantS2cr || (rd(cb + kCbSctlr) & kSctlrM))
++        return "rel_rb";
++    return nullptr;
++}
++
++template <class Read>
++inline Fault readFault(const RoutePlan &p, Read rd) {
++    Fault f{};
++    if (!p.ok) return f;
++    f.fsr = rd(p.cb + kCbFsr);
++    f.farLo = rd(p.cb + 0x060u);
++    f.farHi = rd(p.cb + 0x064u);
++    f.fsynr0 = rd(p.cb + 0x068u);
++    f.gfsr = rd(0x048u);
++    return f;
++}
++
++}  // namespace smmu
++
++// --- DMA buffer handle ---
++struct DmaBuf {
++    void *bufCookie = nullptr;
++    void *tblCookie = nullptr;
++    uint8_t *cpu = nullptr;
++    uint64_t *pagePas = nullptr;
++    uint32_t pageCount = 0;
++    uint64_t bytes = 0;
++    uint64_t *tables = nullptr;
++    uint64_t tablePagePa[kMaxTablePages] = {};
++    unsigned tablePages = 0;
++    uint64_t tableBytes = 0;
++};
++
++// --- Thumbnail geometry (exact 24x downscale of 3264x2448 -> 136x102 RGB888) ---
++constexpr unsigned kThumbW = eldengc08a8::kWidth / 24u;   // 136
++constexpr unsigned kThumbH = eldengc08a8::kHeight / 24u;  // 102
++constexpr unsigned kThumbBytes = kThumbW * kThumbH * 3u;  // 41,616 bytes
++
++struct FrameAnalysis {
++    bool guardOk = false;
++    uint32_t guardFirstBad = 0;
++    uint8_t guardBadVal = 0xa5u;
++    uint32_t nonZeroBytes = 0;
++    uint32_t bayerMean[4] = {};   // R, Gr, Gb, B (10-bit 0..1023)
++    uint32_t bayerMin[4] = {1023u, 1023u, 1023u, 1023u};
++    uint32_t bayerMax[4] = {};
++    uint8_t firstBytes[16] = {};
++};
++
++inline void analyzeRaw10(const uint8_t *buf, uint32_t frameBytes, uint32_t arenaBytes,
++                         FrameAnalysis &out, uint8_t *thumbRgb) {
++    out = FrameAnalysis{};
++    out.guardOk = true;
++    for (uint32_t i = frameBytes; i < arenaBytes; ++i) {
++        if (buf[i] != 0xa5u) {
++            out.guardOk = false;
++            out.guardFirstBad = i - frameBytes;
++            out.guardBadVal = buf[i];
++            break;
++        }
++    }
++    const uint32_t copyN = frameBytes < 16u ? frameBytes : 16u;
++    for (uint32_t i = 0; i < copyN; ++i) out.firstBytes[i] = buf[i];
++
++    uint32_t nz = 0;
++    for (uint32_t i = 0; i < frameBytes; ++i) {
++        if (buf[i] != 0u) ++nz;
++    }
++    out.nonZeroBytes = nz;
++
++    uint64_t sum[4] = {};
++    uint32_t count = 0;
++    const uint32_t stride = eldengc08a8::kRaw10Stride;
++    for (unsigned ty = 0; ty < kThumbH; ++ty) {
++        const uint32_t y = ty * 24u;
++        const uint8_t *row0 = buf + uint64_t(y) * stride;
++        const uint8_t *row1 = buf + uint64_t(y + 1u) * stride;
++        for (unsigned tx = 0; tx < kThumbW; ++tx) {
++            const uint32_t x = tx * 24u;
++            const uint8_t *g0 = row0 + (x / 4u) * 5u;
++            const uint8_t *g1 = row1 + (x / 4u) * 5u;
++            const uint32_t r  = (uint32_t(g0[0]) << 2) | (g0[4] & 3u);
++            const uint32_t gr = (uint32_t(g0[1]) << 2) | ((g0[4] >> 2) & 3u);
++            const uint32_t gb = (uint32_t(g1[0]) << 2) | (g1[4] & 3u);
++            const uint32_t b  = (uint32_t(g1[1]) << 2) | ((g1[4] >> 2) & 3u);
++            const uint32_t c[4] = {r, gr, gb, b};
++            for (unsigned k = 0; k < 4u; ++k) {
++                sum[k] += c[k];
++                if (c[k] < out.bayerMin[k]) out.bayerMin[k] = c[k];
++                if (c[k] > out.bayerMax[k]) out.bayerMax[k] = c[k];
++            }
++            ++count;
++            if (thumbRgb) {
++                const size_t off = (size_t(ty) * kThumbW + tx) * 3u;
++                thumbRgb[off + 0u] = uint8_t(r >> 2);
++                thumbRgb[off + 1u] = uint8_t((gr + gb) >> 3);
++                thumbRgb[off + 2u] = uint8_t(b >> 2);
++            }
++        }
++    }
++    if (count) {
++        for (unsigned k = 0; k < 4u; ++k) out.bayerMean[k] = uint32_t(sum[k] / count);
++    }
++}
++
++struct CaptureResult {
++    bool ok = false;
++    bool cleanOff = false;
++    bool quarantined = false;
++    bool zeroLeak = false;
++    bool thumbValid = false;
++    uint8_t wl2868cEndEnable = 0xffu;
++    uint8_t settle = 0;
++    uint16_t chipId = 0;
++    uint32_t csidVersion = 0;
++    uint32_t tfeVersion = 0;
++    uint32_t phyVersion = 0;
++    uint32_t smmuSlot = ~0u;
++    uint32_t smmuBank = ~0u;
++    uint32_t frames = 0;
++    uint32_t sof = 0;
++    uint32_t eof = 0;
++    uint32_t polls = 0;
++    uint32_t firstFrameMs = 0;
++    uint32_t lastIntervalMs = 0;
++    uint32_t topOr = 0;
++    uint32_t bufOr = 0;
++    uint32_t rxOr = 0;
++    uint32_t rdiOr = 0;
++    uint32_t phyStatus0 = 0;
++    uint32_t phyStatus1 = 0;
++    uint32_t regWriteCount = 0;
++    uint32_t offWarnings = 0;
++    smmu::Fault fault{};
++    FrameAnalysis stats{};
++    const char *step = "none";
++    const char *error = "none";
++};
++
++template <class Ops>
++inline CaptureResult runCaptureC2(Ops &ops, uint8_t *thumbRgb, unsigned targetFrames = 3u) {
++    CaptureResult r{};
++    if (targetFrames < 1u) targetFrames = 1u;
++
++    // Undo tracker
++    bool resetOwned = false;
++    bool wlRailsOn = false;
++    bool mclkOn = false;
++    bool mm1On = false;
++    bool hfAxiChanged = false;
++    bool pll0Started = false;
++    bool rcgChanged[6] = {};
++    uint32_t rcgOrig[6] = {};
++    bool brChanged[12] = {};
++    bool dmaOwned = false;
++    bool smmuApplied = false;
++    bool wmActive = false;
++    bool wmEver = false;
++    bool wmStopped = true;
++    bool csidActive = false;
++    bool phyActive = false;
++    bool sensorStreaming = false;
++    bool quarantined = false;
++    uint32_t rupAcc = 0;
++
++    DmaBuf dma{};
++    smmu::RoutePlan plan{};
++    smmu::Window win{};
++
++    const uint32_t frameBytes = eldengc08a8::kRaw10FrameBytes;
++    const uint32_t arenaBytes = frameArenaBytes(frameBytes);
++
++    auto fail = [&](const char *step, const char *err) {
++        if (strcmp(r.error, "none") == 0) {
++            r.step = step;
++            r.error = err;
++        }
++    };
++
++    auto pollCamCc = [&](uint32_t off, uint32_t mask, uint32_t want, unsigned maxUs) -> bool {
++        for (unsigned i = 0; i <= maxUs; ++i) {
++            if ((ops.rdCamCc(off) & mask) == want) return true;
++            if (i < maxUs) ops.udelay(1u);
++        }
++        return false;
++    };
++
++    auto rcgSet = [&](uint32_t base, uint32_t cfg) -> bool {
++        ops.wrCamCc(base, ops.rdCamCc(base) | kRcgRootEn);
++        bool ok = pollCamCc(base, kRcgRootOff, 0u, 500u);
++        if (ok) {
++            const uint32_t cur = ops.rdCamCc(base + kRcgCfgOff);
++            ops.wrCamCc(base + kRcgCfgOff, (cur & ~kRcgCfgMask) | (cfg & kRcgCfgMask));
++            ops.wrCamCc(base, ops.rdCamCc(base) | kRcgUpdate);
++            ok = pollCamCc(base, kRcgUpdate, 0u, 500u);
++        }
++        ops.wrCamCc(base, ops.rdCamCc(base) & ~kRcgRootEn);
++        return ok;
++    };
++
++    auto resetCsid = [&]() -> bool {
++        ops.wrCsid(kCsidTopClear, kCsidRstDone | kCsidTopBufDone);
++        ops.wrCsid(kCsidTopMask, kCsidRstDone | kCsidTopBufDone);
++        ops.wrCsid(kCsidBufClear, kCsidBufRdi0);
++        ops.wrCsid(kCsidBufMask, kCsidBufRdi0);
++        ops.wrCsid(kCsidIrqCmd, 1u);
++        ops.wrCsid(kCsidRstCfg, kCsidRstValue);
++        ops.wrCsid(kCsidRstCmd, kCsidRstCmdValue);
++        for (unsigned ms = 0; ms <= kCsidResetMs; ++ms) {
++            if (ops.rdCsid(kCsidTopStatus) & kCsidRstDone) {
++                ops.wrCsid(kCsidTopClear, kCsidRstDone);
++                ops.wrCsid(kCsidIrqCmd, 1u);
++                return true;
++            }
++            if (ms < kCsidResetMs) ops.msleep(1u);
++        }
++        return false;
++    };
++
++    auto quarantineDma = [&]() {
++        ops.wrTfe(kWm0 + kWmCfg, 0u);
++        wmStopped = (ops.rdTfe(kWm0 + kWmCfg) & kWmEnable) == 0u;
++        wmActive = !wmStopped;
++        quarantined = true;
++        r.quarantined = true;
++        if (!smmuApplied) return;
++        if (ops.smmuLock(true)) {
++            ops.wrSmmu(smmu::s2crOff(plan.slot), smmu::kS2crFault);
++            if (!(r.fault.fsr & smmu::kFsrFaults)) {
++                r.fault = smmu::readFault(plan, [&](uint32_t off) { return ops.rdSmmu(off); });
++            }
++            ops.smmuLock(false);
++        }
++    };
++
++    // --- Bring-up + Capture ---
++    do {
++        // 1. Sensor power + shared CSIPHY4 rails + MCLK4 + GC08A8 probe
++        if (!ops.setReset(false)) { fail("sensor_up", "reset_assert"); break; }
++        resetOwned = true;
++        ops.delayUs(1000u);
++
++        uint8_t onEn = 0xffu;
++        if (!ops.setRails(true, &onEn)) { fail("sensor_up", "wl2868c_on"); break; }
++        wlRailsOn = true;
++        ops.delayUs(2000u);
++
++        if (!ops.voteCsiphyRailsOn()) { fail("sensor_up", "csiphy_rails"); break; }
++        ops.delayUs(1000u);
++
++        if (!ops.setMclk(true)) { fail("sensor_up", "mclk4_on"); break; }
++        mclkOn = true;
++        ops.delayUs(2000u);
++
++        if (!ops.setReset(true)) { fail("sensor_up", "reset_deassert"); break; }
++        ops.delayUs(6000u);
++
++        uint16_t id = 0;
++        if (!ops.readReg16(eldengc08a8::kI2cAddr, eldengc08a8::kRegChipIdHi, id)) {
++            ops.delayUs(5000u);
++            if (!ops.readReg16(eldengc08a8::kI2cAddr, eldengc08a8::kRegChipIdHi, id)) {
++                fail("sensor_up", "chip_id_read");
++                break;
++            }
++        }
++        r.chipId = id;
++        if (id != eldengc08a8::kExpectedChipId) { fail("sensor_up", "chip_id_mismatch"); break; }
++
++        // 2. MM1 bus vote + GCC_CAMERA_HF_AXI
++        if (!ops.voteMm1(true)) { fail("mm1_axi", "mm1_on"); break; }
++        mm1On = true;
++        if (ops.setHfAxi(true)) hfAxiChanged = true;
++
++        // 3. CAMCC PLL0 (1200 MHz), 5 L3 RCGs, 11 L3 Branches
++        {
++            const uint32_t mode = ops.rdCamCc(kCcPll0);
++            const uint32_t opmode = ops.rdCamCc(kCcPll0 + kPllOpmode);
++            const bool running = (mode & kPllLockDet) && (mode & kPllOutctrl) && (opmode & 1u);
++            if (running) {
++                if ((ops.rdCamCc(kCcPll0 + kPllLVal) & 0xffffu) != (kPll0LVal & 0xffffu)) {
++                    fail("pll0_clks", "pll0_foreign_rate");
++                    break;
++                }
++            } else {
++                if (ops.rdCamCc(kCcPll0 + kPllUserCtl) & (1u << 25)) {
++                    fail("pll0_clks", "pll0_fsm_mode");
++                    break;
++                }
++                const bool configured = (mode & kPllResetN) && !(mode & kPllOutctrl) && !(opmode & 1u) &&
++                    ops.rdCamCc(kCcPll0 + kPllLVal) == kPll0LVal &&
++                    ops.rdCamCc(kCcPll0 + kPllAlpha) == kPll0Alpha &&
++                    ops.rdCamCc(kCcPll0 + kPllConfigCtl) == kPll0ConfigCtl &&
++                    ops.rdCamCc(kCcPll0 + kPllConfigCtlU) == kPll0ConfigCtlU &&
++                    ops.rdCamCc(kCcPll0 + kPllConfigCtlU1) == kPll0ConfigCtlU1 &&
++                    (ops.rdCamCc(kCcPll0 + kPllUserCtl) & ~kPllOutputs) == kPll0UserCtl &&
++                    ops.rdCamCc(kCcPll0 + kPllUserCtlU) == kPll0UserCtlU;
++                if (!configured) {
++                    if (mode & (kPllResetN | kPllOutctrl)) {
++                        ops.wrCamCc(kCcPll0, mode & ~(kPllResetN | kPllOutctrl));
++                    }
++                    ops.wrCamCc(kCcPll0 + kPllLVal, kPll0LVal);
++                    ops.wrCamCc(kCcPll0 + kPllAlpha, kPll0Alpha);
++                    ops.wrCamCc(kCcPll0 + kPllConfigCtl, kPll0ConfigCtl);
++                    ops.wrCamCc(kCcPll0 + kPllConfigCtlU, kPll0ConfigCtlU);
++                    ops.wrCamCc(kCcPll0 + kPllConfigCtlU1, kPll0ConfigCtlU1);
++                    ops.wrCamCc(kCcPll0 + kPllUserCtl, kPll0UserCtl);
++                    ops.wrCamCc(kCcPll0 + kPllUserCtlU, kPll0UserCtlU);
++                    ops.wrCamCc(kCcPll0, ops.rdCamCc(kCcPll0) & ~kPllOutctrl);
++                    ops.wrCamCc(kCcPll0 + kPllOpmode, 0u);
++                    ops.wrCamCc(kCcPll0, ops.rdCamCc(kCcPll0) | kPllResetN);
++                }
++                pll0Started = true;
++                ops.wrCamCc(kCcPll0, ops.rdCamCc(kCcPll0) | kPllResetN);
++                ops.wrCamCc(kCcPll0 + kPllOpmode, 1u);
++                if (!pollCamCc(kCcPll0, kPllLockDet, kPllLockDet, kPllLockUs)) {
++                    fail("pll0_clks", "pll0_lock");
++                    break;
++                }
++                ops.wrCamCc(kCcPll0 + kPllUserCtl, ops.rdCamCc(kCcPll0 + kPllUserCtl) | kPllOutputs);
++                ops.wrCamCc(kCcPll0, ops.rdCamCc(kCcPll0) | kPllOutctrl);
++            }
++        }
++        bool clkFail = false;
++        for (unsigned i = 0; i < 6u; ++i) {
++            const uint32_t cur = ops.rdCamCc(kC2Rcgs[i].off + kRcgCfgOff);
++            if ((cur & kRcgCfgMask) == kC2Rcgs[i].cfg) continue;
++            rcgChanged[i] = true;
++            rcgOrig[i] = cur;
++            if (!rcgSet(kC2Rcgs[i].off, kC2Rcgs[i].cfg)) {
++                fail("pll0_clks", kC2Rcgs[i].name);
++                clkFail = true;
++                break;
++            }
++        }
++        if (clkFail) break;
++        for (unsigned i = 0; i < 12u; ++i) {
++            const uint32_t v = ops.rdCamCc(kC2Branches[i].off);
++            if ((v & kCbcrEnable) && (!(v & kCbcrClkOff) || !kC2Branches[i].halt)) continue;
++            brChanged[i] = true;
++            ops.wrCamCc(kC2Branches[i].off, v | kCbcrEnable);
++            if (kC2Branches[i].halt && !pollCamCc(kC2Branches[i].off, kCbcrClkOff, 0u, 500u)) {
++                fail("pll0_clks", kC2Branches[i].name);
++                clkFail = true;
++                break;
++            }
++        }
++        if (clkFail) break;
++
++        r.csidVersion = ops.rdCsid(0u);
++        r.tfeVersion = ops.rdTfe(0u);
++
++        // 4. SMMU 0x1c00 translating 4 KiB window + DMA buffer
++        {
++            if (!ops.smmuLock(true)) { fail("smmu_dma", "smmu_lock"); break; }
++            plan = smmu::planRoute(kCamStreamId, kSmmuBytes, [&](uint32_t off) { return ops.rdSmmu(off); });
++            r.smmuSlot = plan.slot;
++            r.smmuBank = plan.bank;
++            if (!plan.ok) {
++                ops.smmuLock(false);
++                fail("smmu_dma", plan.why);
++                break;
++            }
++            if (!ops.dmaAlloc(arenaBytes, dma)) {
++                ops.smmuLock(false);
++                fail("smmu_dma", "dma_alloc");
++                break;
++            }
++            dmaOwned = true;
++            const uint32_t needPages = arenaBytes / kIovaPageBytes;
++            const unsigned needTbls = tablePagesForRange(kIovaWindowBase, arenaBytes);
++            if (!dma.cpu || !dma.pagePas || dma.pageCount < needPages || !dma.tables || dma.tablePages < needTbls) {
++                ops.smmuLock(false);
++                fail("smmu_dma", "dma_shape");
++                break;
++            }
++            memset(dma.cpu, 0, frameBytes);
++            memset(dma.cpu + frameBytes, 0xa5, arenaBytes - frameBytes);
++            ops.cacheClean(dma.cpu, arenaBytes);
++
++            const uint64_t paLimit = 1ULL << smmu::kPaBits[plan.pasize];
++            if (!smmu::buildWindow(win, dma.tables, dma.tablePagePa, dma.tablePages,
++                                   dma.pagePas, needPages, kIovaWindowBase, paLimit)) {
++                ops.smmuLock(false);
++                fail("smmu_dma", "smmu_build");
++                break;
++            }
++            bool xlatOk = (smmu::translate(win, kIovaWindowBase - kIovaPageBytes) == 0ULL &&
++                           smmu::translate(win, uint64_t(kIovaWindowBase) + arenaBytes) == 0ULL);
++            for (uint32_t i = 0; xlatOk && i < needPages; ++i) {
++                if (smmu::translate(win, uint64_t(kIovaWindowBase) + uint64_t(i) * kIovaPageBytes) != dma.pagePas[i])
++                    xlatOk = false;
++            }
++            if (!xlatOk) {
++                ops.smmuLock(false);
++                fail("smmu_dma", "smmu_xlat");
++                break;
++            }
++            ops.cacheClean(dma.tables, dma.tableBytes);
++            smmuApplied = true;
++            unsigned spins = 0;
++            const char *applyErr = smmu::applyWindow(
++                plan, kCamStreamId, win.tablePa,
++                [&](uint32_t off) { return ops.rdSmmu(off); },
++                [&](uint32_t off, uint32_t v) { ops.wrSmmu(off, v); },
++                [&]() { ops.udelay(1u); return ++spins > 10000u; });
++            ops.smmuLock(false);
++            if (applyErr) {
++                fail("smmu_dma", applyErr);
++                break;
++            }
++        }
++
++        // 5. CSID-lite0 reset + TFE-lite0 WM0 + CSID-lite0 RDI0 + CSIPHY4
++        if (!resetCsid()) { fail("csid_wm_phy", "csid_reset"); break; }
++
++        wmActive = true;
++        wmEver = true;
++        wmStopped = false;
++        ops.wrTfe(kTfeCgcOverride, kWmCgcAll);
++        ops.wrTfe(kTfeTestBus, 0u);
++        ops.wrTfe(kWm0 + kWmFrameIncr, frameBytes >> 8);
++        ops.wrTfe(kWm0 + kWmImageCfg0, 0xffffu);
++        ops.wrTfe(kWm0 + kWmImageCfg2, 0xffffu);
++        ops.wrTfe(kWm0 + kWmPacker, 0u);
++        ops.wrTfe(kWm0 + kWmSubPeriod, 0u);
++        ops.wrTfe(kWm0 + kWmSubPattern, 1u);
++        ops.wrTfe(kWm0 + kWmPrefetch, 1u);
++        ops.wrTfe(kWm0 + kWmPrefetchMax, 0xffffffffu);
++        ops.wrTfe(kWm0 + kWmCfg, kWmEnable | kWmFrameMode);
++        ops.wrTfe(kWm0 + kWmImageAddr, kIovaWindowBase >> 8);
++
++        csidActive = true;
++        ops.wrCsid(kCsidRxCfg0, csidRxCfg0(eldengc08a8::kLanes, eldengc08a8::kPhyIndex));
++        ops.wrCsid(kCsidRxCfg1, 1u);
++        ops.wrCsid(kCsidRdiCfg0, kRdiCfg0Base);
++        ops.wrCsid(kCsidRdiCfg1, kRdiCfg1Mipi);
++        ops.wrCsid(kCsidRdiCtrl, 0u);
++        ops.wrCsid(kCsidRdiCfg0, ops.rdCsid(kCsidRdiCfg0) | kRdiCfg0Enable);
++        ops.wrCsid(kCsidRxMask, 0xffffffffu);
++        ops.wrCsid(kCsidRdiMask, kRdiMaskL3);
++        for (unsigned k = 0; k < 2u; ++k) {
++            rupAcc |= kCsidAupRdi0;
++            ops.wrCsid(kCsidRupAup, rupAcc);
++            rupAcc |= kCsidRupRdi0;
++            ops.wrCsid(kCsidRupAup, rupAcc);
++        }
++        ops.wrCsid(kCsidRdiCtrl, 1u);
++
++        phyActive = true;
++        ops.wrPhy(csiphyCtrl(0u), 1u);
++        ops.udelay(kCsiphyResetUs);
++        ops.wrPhy(csiphyCtrl(0u), 0u);
++        ops.wrPhy(csiphyCtrl(6u), kCsiphyShowRevId);
++        r.phyVersion = (ops.rdPhy(csiphyStatus(12u)) & 0xffu) |
++                       ((ops.rdPhy(csiphyStatus(13u)) & 0xffu) << 8) |
++                       ((ops.rdPhy(csiphyStatus(14u)) & 0xffu) << 16) |
++                       ((ops.rdPhy(csiphyStatus(15u)) & 0xffu) << 24);
++        r.settle = csiphySettle(eldengc08a8::kLinkHz, kC2Rcgs[2].hz);
++        ops.wrPhy(csiphyCtrl(5u), csiphyLaneMask(eldengc08a8::kLanes));
++        ops.wrPhy(csiphyCtrl(6u), kCsiphyPwrdnB);
++        ops.wrPhy(csiphyCtrl(7u), kCsiphyCtrl7Val);
++        ops.wrPhy(csiphyCtrl(0u), 0u);
++        for (const CsiphyLaneReg &e : kCsiphyV24LaneRegs) {
++            if (e.kind == 4u || e.kind == 7u) continue;
++            ops.wrPhy(e.offset, e.kind == 2u ? uint32_t(r.settle) : uint32_t(e.value));
++            if (e.delayUs) ops.udelay(e.delayUs);
++        }
++        for (unsigned n = 11u; n <= 21u; ++n) ops.wrPhy(csiphyCtrl(n), 0u);
++
++        // 6. GC08A8 register configuration + stream ON
++        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, eldengc08a8::kGc08a8InitRegs,
++                                sizeof(eldengc08a8::kGc08a8InitRegs) / sizeof(eldengc08a8::Reg8))) {
++            fail("sensor_stream", "i2c_init_regs");
++            break;
++        }
++        r.regWriteCount += uint32_t(sizeof(eldengc08a8::kGc08a8InitRegs) / sizeof(eldengc08a8::Reg8));
++        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, eldengc08a8::kGc08a8Mode3264x2448Regs,
++                                sizeof(eldengc08a8::kGc08a8Mode3264x2448Regs) / sizeof(eldengc08a8::Reg8))) {
++            fail("sensor_stream", "i2c_mode_regs");
++            break;
++        }
++        r.regWriteCount += uint32_t(sizeof(eldengc08a8::kGc08a8Mode3264x2448Regs) / sizeof(eldengc08a8::Reg8));
++
++        const eldengc08a8::Reg8 expGain[6] = {
++            {eldengc08a8::kRegGroupHold,  0x01u},
++            {eldengc08a8::kRegExposureHi, uint8_t(eldengc08a8::kDefaultExposure >> 8)},
++            {eldengc08a8::kRegExposureLo, uint8_t(eldengc08a8::kDefaultExposure & 0xffu)},
++            {eldengc08a8::kRegGainHi,     uint8_t(eldengc08a8::kDefaultGain >> 8)},
++            {eldengc08a8::kRegGainLo,     uint8_t(eldengc08a8::kDefaultGain & 0xffu)},
++            {eldengc08a8::kRegGroupHold,  0x00u},
++        };
++        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, expGain, 6u)) {
++            fail("sensor_stream", "i2c_exp_gain");
++            break;
++        }
++        r.regWriteCount += 6u;
++
++        // Clear any pre-stream CSID status bits before sensor starts emitting MIPI packets
++        {
++            const uint32_t pt = ops.rdCsid(kCsidTopStatus);
++            const uint32_t pb = ops.rdCsid(kCsidBufStatus);
++            const uint32_t px = ops.rdCsid(kCsidRxStatus);
++            const uint32_t pr = ops.rdCsid(kCsidRdiStatus);
++            if (pt | pb | px | pr) {
++                ops.wrCsid(kCsidTopClear, pt);
++                ops.wrCsid(kCsidBufClear, pb);
++                ops.wrCsid(kCsidRxClear, px);
++                ops.wrCsid(kCsidRdiClear, pr);
++                ops.wrCsid(kCsidIrqCmd, 1u);
++            }
++        }
++
++        const eldengc08a8::Reg8 streamOn[1] = {{eldengc08a8::kRegStreamCtrl, 0x01u}};
++        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, streamOn, 1u)) {
++            fail("sensor_stream", "i2c_stream_on");
++            break;
++        }
++        sensorStreaming = true;
++        ++r.regWriteCount;
++
++        // 7. Poll CSID-lite0 for targetFrames BUF_DONE events (bounded 2500 ms)
++        const uint64_t t0 = ops.nowUs();
++        const uint64_t deadline = t0 + 2500000ULL;
++        uint64_t lastFrameUs = t0;
++        uint64_t frameDeadline = t0 + 1500000ULL;
++
++        while (r.frames < targetFrames) {
++            ++r.polls;
++            const uint32_t top = ops.rdCsid(kCsidTopStatus);
++            const uint32_t buf = ops.rdCsid(kCsidBufStatus);
++            const uint32_t rx  = ops.rdCsid(kCsidRxStatus);
++            const uint32_t rdi = ops.rdCsid(kCsidRdiStatus);
++            const uint64_t now = ops.nowUs();
++            r.topOr |= top;
++            r.bufOr |= buf;
++            r.rxOr  |= rx;
++            r.rdiOr |= rdi;
++            if (rdi & kRdiInputSof) ++r.sof;
++            if (rdi & kRdiInputEof) ++r.eof;
++            if (rdi & kRdiRupDone) rupAcc &= ~(kCsidRupRdi0 | kCsidAupRdi0);
++            if (top | buf | rx | rdi) {
++                ops.wrCsid(kCsidTopClear, top);
++                ops.wrCsid(kCsidBufClear, buf);
++                ops.wrCsid(kCsidRxClear, rx);
++                ops.wrCsid(kCsidRdiClear, rdi);
++                ops.wrCsid(kCsidIrqCmd, 1u);
++            }
++            if (buf & kCsidBufRdi0) {
++                if (now - lastFrameUs >= 5000ULL) {
++                    if (r.frames == 0u) {
++                        r.firstFrameMs = uint32_t((now - t0) / 1000ULL);
++                    } else {
++                        r.lastIntervalMs = uint32_t((now - lastFrameUs) / 1000ULL);
++                    }
++                    ++r.frames;
++                    lastFrameUs = now;
++                    frameDeadline = now + 1000000ULL;
++                    if (r.frames < targetFrames) {
++                        ops.wrTfe(kWm0 + kWmImageAddr, kIovaWindowBase >> 8);
++                        rupAcc |= kCsidAupRdi0;
++                        ops.wrCsid(kCsidRupAup, rupAcc);
++                    }
++                }
++            }
++            if (r.frames >= targetFrames) break;
++            if (now >= frameDeadline || now >= deadline) {
++                fail("poll_frames", r.frames ? "frame_timeout" : "no_frame");
++                break;
++            }
++            ops.udelay(500u);
++        }
++        r.phyStatus0 = ops.rdPhy(csiphyStatus(0u));
++        r.phyStatus1 = ops.rdPhy(csiphyStatus(1u));
++    } while (false);
++
++    // --- 8. Stop delivery & receiver while clocks and SMMU mapping are STILL live ---
++    if (wmActive) {
++        ops.wrTfe(kWm0 + kWmCfg, 0u);
++        wmStopped = (ops.rdTfe(kWm0 + kWmCfg) & kWmEnable) == 0u;
++        wmActive = !wmStopped;
++        if (!wmStopped) {
++            quarantineDma();
++            fail("stop", "wm_stop_unconfirmed");
++        }
++    }
++    if (!quarantined && csidActive) {
++        ops.wrCsid(kCsidRdiCtrl, 0u);
++        ops.wrCsid(kCsidRdiCfg0, ops.rdCsid(kCsidRdiCfg0) & ~kRdiCfg0Enable);
++    }
++    if (sensorStreaming) {
++        const eldengc08a8::Reg8 streamOff[1] = {{eldengc08a8::kRegStreamCtrl, 0x00u}};
++        if (!ops.writeReg8Batch(eldengc08a8::kI2cAddr, streamOff, 1u)) {
++            ++r.offWarnings;
++            (void)ops.setReset(false);
++        }
++        sensorStreaming = false;
++    }
++    if (!quarantined && phyActive) {
++        ops.wrPhy(csiphyCtrl(5u), 0u);
++        ops.wrPhy(csiphyCtrl(6u), 0u);
++        ops.wrPhy(csiphyCtrl(0u), 1u);
++        ops.udelay(kCsiphyResetUs);
++        ops.wrPhy(csiphyCtrl(0u), 0u);
++        phyActive = false;
++    }
++    if (!quarantined && csidActive) {
++        for (unsigned ms = 0; ms < 20u; ++ms) {
++            const uint32_t b = ops.rdCsid(kCsidBufStatus);
++            if (b & kCsidBufRdi0) {
++                ops.wrCsid(kCsidBufClear, b);
++                ops.wrCsid(kCsidIrqCmd, 1u);
++            }
++            ops.msleep(1u);
++        }
++        if (!resetCsid()) {
++            quarantineDma();
++            fail("stop", "csid_reset_down");
++        } else {
++            csidActive = false;
++        }
++    }
++
++    // Check SMMU faults & analyze captured frame before teardown
++    if (smmuApplied && !quarantined) {
++        r.fault = smmu::readFault(plan, [&](uint32_t off) { return ops.rdSmmu(off); });
++        if (r.fault.fsr & smmu::kFsrFaults) {
++            quarantineDma();
++            fail("smmu_check", "smmu_fault");
++        }
++    }
++    if (!quarantined && dmaOwned && wmStopped && r.frames > 0u) {
++        ops.cacheInvalidate(dma.cpu, arenaBytes);
++        analyzeRaw10(dma.cpu, frameBytes, arenaBytes, r.stats, thumbRgb);
++        if (!r.stats.guardOk) {
++            quarantineDma();
++            fail("analyze", "guard_corrupted");
++        } else if (thumbRgb) {
++            r.thumbValid = true;
++        }
++    }
++
++    // --- 9. Strict reverse-order teardown (skip clock/SMMU/DMA release if quarantined!) ---
++    if (!quarantined) {
++        if (smmuApplied) {
++            if (!ops.smmuLock(true)) {
++                quarantineDma();
++                ++r.offWarnings;
++            } else {
++                unsigned spins = 0;
++                const char *relErr = smmu::releaseRoute(
++                    plan,
++                    [&](uint32_t off) { return ops.rdSmmu(off); },
++                    [&](uint32_t off, uint32_t v) { ops.wrSmmu(off, v); },
++                    [&]() { ops.udelay(1u); return ++spins > 10000u; });
++                ops.smmuLock(false);
++                if (relErr) {
++                    ++r.offWarnings;
++                    fail("teardown", relErr);
++                } else {
++                    smmuApplied = false;
++                }
++            }
++        }
++    }
++    if (!quarantined) {
++        bool ifeLiteOff = true;
++        for (unsigned i = 12u; i-- > 0u;) {
++            if (!brChanged[i]) continue;
++            ops.wrCamCc(kC2Branches[i].off, ops.rdCamCc(kC2Branches[i].off) & ~kCbcrEnable);
++            if (kC2Branches[i].halt && !pollCamCc(kC2Branches[i].off, kCbcrClkOff, kCbcrClkOff, 500u)) {
++                ++r.offWarnings;
++                if (kC2Branches[i].off == 0x11168u) ifeLiteOff = false;
++            }
++            brChanged[i] = false;
++        }
++        for (unsigned i = 6u; i-- > 0u;) {
++            if (!rcgChanged[i]) continue;
++            if (!rcgSet(kC2Rcgs[i].off, rcgOrig[i])) ++r.offWarnings;
++            rcgChanged[i] = false;
++        }
++        if (pll0Started) {
++            ops.wrCamCc(kCcPll0, ops.rdCamCc(kCcPll0) & ~kPllOutctrl);
++            ops.wrCamCc(kCcPll0 + kPllUserCtl, ops.rdCamCc(kCcPll0 + kPllUserCtl) & ~kPllOutputs);
++            ops.wrCamCc(kCcPll0 + kPllOpmode, 0u);
++            pll0Started = false;
++        }
++        if (hfAxiChanged) {
++            (void)ops.setHfAxi(false);
++            hfAxiChanged = false;
++        }
++        if (mm1On) {
++            if (!ops.voteMm1(false)) ++r.offWarnings;
++            else mm1On = false;
++        }
++        if (dmaOwned && (!wmEver || wmStopped) && ifeLiteOff && !smmuApplied) {
++            ops.dmaFree(dma);
++            dmaOwned = false;
++        }
++        if (resetOwned) {
++            (void)ops.setReset(false);
++            ops.delayUs(1000u);
++        }
++        if (mclkOn) {
++            (void)ops.setMclk(false);
++            mclkOn = false;
++        }
++        if (resetOwned) {
++            ops.releaseReset();
++            resetOwned = false;
++        }
++        if (wlRailsOn) {
++            uint8_t offEn = 0xffu;
++            const bool offOk = ops.setRails(false, &offEn);
++            r.wl2868cEndEnable = offEn;
++            r.zeroLeak = offOk && ((offEn & 0x7fu) == 0u);
++            wlRailsOn = false;
++        } else {
++            r.zeroLeak = true;
++        }
++    }
++
++    r.cleanOff = !quarantined && !smmuApplied && !dmaOwned && !mm1On && !hfAxiChanged &&
++                 !pll0Started && !wmActive && !csidActive && !phyActive && !sensorStreaming &&
++                 !mclkOn && !wlRailsOn && !resetOwned && r.zeroLeak && (r.offWarnings == 0u);
++    r.ok = (strcmp(r.error, "none") == 0) && r.cleanOff && (r.frames >= targetFrames) &&
++           r.stats.guardOk && !(r.fault.fsr & smmu::kFsrFaults);
++    return r;
++}
++
++}  // namespace eldencamc2
 diff --git a/drivers/soc/camera/Gc08a8.h b/drivers/soc/camera/Gc08a8.h
 new file mode 100644
 index 0000000..be89e4b
@@ -2911,6 +4535,120 @@ index 0000000..be89e4b
 +}
 +
 +}  // namespace eldengc08a8
+diff --git a/drivers/soc/camera/Gc08a8Regs.h b/drivers/soc/camera/Gc08a8Regs.h
+new file mode 100644
+index 0000000..0757e00
+--- /dev/null
++++ b/drivers/soc/camera/Gc08a8Regs.h
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// GalaxyCore GC08A8 3264x2448 SRGGB10 4-lane 336 MHz register tables.
++// Derived from Linux gc08a8 sensor driver (gc08a8_init_regs + gc08a8_3264x2448_regs).
++#pragma once
++#include <stdint.h>
++
++namespace eldengc08a8 {
++
++struct Reg8 {
++    uint16_t reg;
++    uint8_t val;
++};
++
++constexpr uint16_t kRegStreamCtrl = 0x0100u;
++constexpr uint16_t kRegGroupHold  = 0x0104u;
++constexpr uint16_t kRegExposureHi = 0x0202u;
++constexpr uint16_t kRegExposureLo = 0x0203u;
++constexpr uint16_t kRegGainHi     = 0x0204u;
++constexpr uint16_t kRegGainLo     = 0x0205u;
++constexpr uint32_t kWidth         = 3264u;
++constexpr uint32_t kHeight        = 2448u;
++constexpr uint32_t kLanes         = 4u;
++constexpr uint32_t kRaw10Stride   = (kWidth / 4u) * 5u;  // 4080 bytes (16-byte aligned)
++constexpr uint32_t kRaw10FrameBytes = kRaw10Stride * kHeight;  // 9,987,840 bytes
++constexpr uint16_t kDefaultExposure = 0x0904u;
++constexpr uint16_t kDefaultGain     = 0x0800u;  // 2x analog gain for indoor visibility
++
++constexpr Reg8 kGc08a8InitRegs[265] = {
++    {0x031cu, 0x60u}, {0x0337u, 0x03u}, {0x0335u, 0x51u}, {0x0336u, 0x69u}, {0x0383u, 0xbbu}, {0x031au, 0x00u},
++    {0x0321u, 0x10u}, {0x0327u, 0x03u}, {0x0325u, 0x40u}, {0x0326u, 0x2cu}, {0x0314u, 0x11u}, {0x0315u, 0xd6u},
++    {0x0316u, 0x01u}, {0x0334u, 0x40u}, {0x0324u, 0x42u}, {0x031cu, 0x00u}, {0x031cu, 0x9fu}, {0x039au, 0x43u},
++    {0x0084u, 0x30u}, {0x02b3u, 0x08u}, {0x0057u, 0x0cu}, {0x05c3u, 0x50u}, {0x0311u, 0x90u}, {0x05a0u, 0x02u},
++    {0x0074u, 0x0au}, {0x0059u, 0x11u}, {0x0070u, 0x05u}, {0x0101u, 0x00u}, {0x0344u, 0x00u}, {0x0345u, 0x06u},
++    {0x0346u, 0x00u}, {0x0347u, 0x04u}, {0x0348u, 0x0cu}, {0x0349u, 0xd0u}, {0x034au, 0x09u}, {0x034bu, 0x9cu},
++    {0x0202u, 0x09u}, {0x0203u, 0x08u}, {0x0340u, 0x09u}, {0x0341u, 0xf4u}, {0x0342u, 0x07u}, {0x0343u, 0x22u},
++    {0x0219u, 0x05u}, {0x0226u, 0x00u}, {0x0227u, 0x28u}, {0x0e0au, 0x00u}, {0x0e0bu, 0x00u}, {0x0e24u, 0x04u},
++    {0x0e25u, 0x04u}, {0x0e26u, 0x00u}, {0x0e27u, 0x10u}, {0x0e01u, 0x74u}, {0x0e03u, 0x47u}, {0x0e04u, 0x33u},
++    {0x0e05u, 0x44u}, {0x0e06u, 0x44u}, {0x0e0cu, 0x1eu}, {0x0e17u, 0x3au}, {0x0e18u, 0x3cu}, {0x0e19u, 0x40u},
++    {0x0e1au, 0x42u}, {0x0e28u, 0x21u}, {0x0e2bu, 0x68u}, {0x0e2cu, 0x0du}, {0x0e2du, 0x08u}, {0x0e34u, 0xf4u},
++    {0x0e35u, 0x44u}, {0x0e36u, 0x07u}, {0x0e38u, 0x39u}, {0x0210u, 0x13u}, {0x0218u, 0x00u}, {0x0241u, 0x88u},
++    {0x0e32u, 0x00u}, {0x0e33u, 0x18u}, {0x0e42u, 0x03u}, {0x0e43u, 0x80u}, {0x0e44u, 0x04u}, {0x0e45u, 0x00u},
++    {0x0e4fu, 0x04u}, {0x057au, 0x20u}, {0x0381u, 0x7cu}, {0x0382u, 0x9bu}, {0x0384u, 0xfbu}, {0x0389u, 0x38u},
++    {0x038au, 0x03u}, {0x0390u, 0x6au}, {0x0391u, 0x0fu}, {0x0392u, 0x60u}, {0x0393u, 0xc1u}, {0x0396u, 0x3fu},
++    {0x0398u, 0x22u}, {0x031cu, 0x80u}, {0x03feu, 0x10u}, {0x03feu, 0x00u}, {0x031cu, 0x9fu}, {0x03feu, 0x00u},
++    {0x03feu, 0x00u}, {0x03feu, 0x00u}, {0x03feu, 0x00u}, {0x031cu, 0x80u}, {0x03feu, 0x10u}, {0x03feu, 0x00u},
++    {0x031cu, 0x9fu}, {0x0360u, 0x01u}, {0x0360u, 0x00u}, {0x0316u, 0x09u}, {0x0a67u, 0x80u}, {0x0313u, 0x00u},
++    {0x0a53u, 0x0eu}, {0x0a65u, 0x17u}, {0x0a68u, 0xa1u}, {0x0a58u, 0x00u}, {0x0aceu, 0x0cu}, {0x00a4u, 0x00u},
++    {0x00a5u, 0x01u}, {0x00a7u, 0x09u}, {0x00a8u, 0x9cu}, {0x00a9u, 0x0cu}, {0x00aau, 0xd0u}, {0x0a8au, 0x00u},
++    {0x0a8bu, 0xe0u}, {0x0a8cu, 0x13u}, {0x0a8du, 0xe8u}, {0x0a90u, 0x0au}, {0x0a91u, 0x10u}, {0x0a92u, 0xf8u},
++    {0x0a71u, 0xf2u}, {0x0a72u, 0x12u}, {0x0a73u, 0x64u}, {0x0a75u, 0x41u}, {0x0a70u, 0x07u}, {0x0313u, 0x80u},
++    {0x00a0u, 0x01u}, {0x0080u, 0xd2u}, {0x0081u, 0x3fu}, {0x0087u, 0x51u}, {0x0089u, 0x03u}, {0x009bu, 0x40u},
++    {0x0096u, 0x81u}, {0x0097u, 0x08u}, {0x05a0u, 0x82u}, {0x05acu, 0x00u}, {0x05adu, 0x01u}, {0x05aeu, 0x00u},
++    {0x0800u, 0x0au}, {0x0801u, 0x14u}, {0x0802u, 0x28u}, {0x0803u, 0x34u}, {0x0804u, 0x0eu}, {0x0805u, 0x33u},
++    {0x0806u, 0x03u}, {0x0807u, 0x8au}, {0x0808u, 0x3eu}, {0x0809u, 0x00u}, {0x080au, 0x28u}, {0x080bu, 0x03u},
++    {0x080cu, 0x1du}, {0x080du, 0x03u}, {0x080eu, 0x16u}, {0x080fu, 0x03u}, {0x0810u, 0x10u}, {0x0811u, 0x03u},
++    {0x0812u, 0x00u}, {0x0813u, 0x00u}, {0x0814u, 0x01u}, {0x0815u, 0x00u}, {0x0816u, 0x01u}, {0x0817u, 0x00u},
++    {0x0818u, 0x00u}, {0x0819u, 0x0au}, {0x081au, 0x01u}, {0x081bu, 0x6cu}, {0x081cu, 0x00u}, {0x081du, 0x0bu},
++    {0x081eu, 0x02u}, {0x081fu, 0x00u}, {0x0820u, 0x00u}, {0x0821u, 0x0cu}, {0x0822u, 0x02u}, {0x0823u, 0xd9u},
++    {0x0824u, 0x00u}, {0x0825u, 0x0du}, {0x0826u, 0x03u}, {0x0827u, 0xf0u}, {0x0828u, 0x00u}, {0x0829u, 0x0eu},
++    {0x082au, 0x05u}, {0x082bu, 0x94u}, {0x082cu, 0x09u}, {0x082du, 0x6eu}, {0x082eu, 0x07u}, {0x082fu, 0xe6u},
++    {0x0830u, 0x10u}, {0x0831u, 0x0eu}, {0x0832u, 0x0bu}, {0x0833u, 0x2cu}, {0x0834u, 0x14u}, {0x0835u, 0xaeu},
++    {0x0836u, 0x0fu}, {0x0837u, 0xc4u}, {0x0838u, 0x18u}, {0x0839u, 0x0eu}, {0x05acu, 0x01u}, {0x059au, 0x00u},
++    {0x059bu, 0x00u}, {0x059cu, 0x01u}, {0x0598u, 0x00u}, {0x0597u, 0x14u}, {0x05abu, 0x09u}, {0x05a4u, 0x02u},
++    {0x05a3u, 0x05u}, {0x05a0u, 0xc2u}, {0x0207u, 0xc4u}, {0x0208u, 0x01u}, {0x0209u, 0x78u}, {0x0204u, 0x04u},
++    {0x0205u, 0x00u}, {0x0040u, 0x22u}, {0x0041u, 0x20u}, {0x0043u, 0x10u}, {0x0044u, 0x00u}, {0x0046u, 0x08u},
++    {0x0047u, 0xf0u}, {0x0048u, 0x0fu}, {0x004bu, 0x0fu}, {0x004cu, 0x00u}, {0x0050u, 0x5cu}, {0x0051u, 0x44u},
++    {0x005bu, 0x03u}, {0x00c0u, 0x00u}, {0x00c1u, 0x80u}, {0x00c2u, 0x31u}, {0x00c3u, 0x00u}, {0x0460u, 0x04u},
++    {0x0462u, 0x08u}, {0x0464u, 0x0eu}, {0x0466u, 0x0au}, {0x0468u, 0x12u}, {0x046au, 0x12u}, {0x046cu, 0x10u},
++    {0x046eu, 0x0cu}, {0x0461u, 0x03u}, {0x0463u, 0x03u}, {0x0465u, 0x03u}, {0x0467u, 0x03u}, {0x0469u, 0x04u},
++    {0x046bu, 0x04u}, {0x046du, 0x04u}, {0x046fu, 0x04u}, {0x0470u, 0x04u}, {0x0472u, 0x10u}, {0x0474u, 0x26u},
++    {0x0476u, 0x38u}, {0x0478u, 0x20u}, {0x047au, 0x30u}, {0x047cu, 0x38u}, {0x047eu, 0x60u}, {0x0471u, 0x05u},
++    {0x0473u, 0x05u}, {0x0475u, 0x05u}, {0x0477u, 0x05u}, {0x0479u, 0x04u}, {0x047bu, 0x04u}, {0x047du, 0x04u},
++    {0x047fu, 0x04u},
++};
++
++constexpr Reg8 kGc08a8Mode3264x2448Regs[173] = {
++    {0x031cu, 0x60u}, {0x0337u, 0x03u}, {0x0335u, 0x51u}, {0x0336u, 0x69u}, {0x0383u, 0xbbu}, {0x031au, 0x00u},
++    {0x0321u, 0x10u}, {0x0327u, 0x03u}, {0x0325u, 0x40u}, {0x0326u, 0x2cu}, {0x0314u, 0x11u}, {0x0315u, 0xd6u},
++    {0x0316u, 0x01u}, {0x0334u, 0x40u}, {0x0324u, 0x42u}, {0x031cu, 0x00u}, {0x031cu, 0x9fu}, {0x0344u, 0x00u},
++    {0x0345u, 0x06u}, {0x0346u, 0x00u}, {0x0347u, 0x04u}, {0x0348u, 0x0cu}, {0x0349u, 0xd0u}, {0x034au, 0x09u},
++    {0x034bu, 0x9cu}, {0x0202u, 0x09u}, {0x0203u, 0x08u}, {0x0340u, 0x09u}, {0x0341u, 0xf4u}, {0x0342u, 0x07u},
++    {0x0343u, 0x22u}, {0x0226u, 0x00u}, {0x0227u, 0x28u}, {0x0e38u, 0x39u}, {0x0210u, 0x13u}, {0x0218u, 0x00u},
++    {0x0241u, 0x88u}, {0x0392u, 0x60u}, {0x031cu, 0x80u}, {0x03feu, 0x10u}, {0x03feu, 0x00u}, {0x031cu, 0x9fu},
++    {0x03feu, 0x00u}, {0x03feu, 0x00u}, {0x03feu, 0x00u}, {0x03feu, 0x00u}, {0x031cu, 0x80u}, {0x03feu, 0x10u},
++    {0x03feu, 0x00u}, {0x031cu, 0x9fu}, {0x00a2u, 0x00u}, {0x00a3u, 0x00u}, {0x00abu, 0x00u}, {0x00acu, 0x00u},
++    {0x05a0u, 0x82u}, {0x05acu, 0x00u}, {0x05adu, 0x01u}, {0x05aeu, 0x00u}, {0x0800u, 0x0au}, {0x0801u, 0x14u},
++    {0x0802u, 0x28u}, {0x0803u, 0x34u}, {0x0804u, 0x0eu}, {0x0805u, 0x33u}, {0x0806u, 0x03u}, {0x0807u, 0x8au},
++    {0x0808u, 0x3eu}, {0x0809u, 0x00u}, {0x080au, 0x28u}, {0x080bu, 0x03u}, {0x080cu, 0x1du}, {0x080du, 0x03u},
++    {0x080eu, 0x16u}, {0x080fu, 0x03u}, {0x0810u, 0x10u}, {0x0811u, 0x03u}, {0x0812u, 0x00u}, {0x0813u, 0x00u},
++    {0x0814u, 0x01u}, {0x0815u, 0x00u}, {0x0816u, 0x01u}, {0x0817u, 0x00u}, {0x0818u, 0x00u}, {0x0819u, 0x0au},
++    {0x081au, 0x01u}, {0x081bu, 0x6cu}, {0x081cu, 0x00u}, {0x081du, 0x0bu}, {0x081eu, 0x02u}, {0x081fu, 0x00u},
++    {0x0820u, 0x00u}, {0x0821u, 0x0cu}, {0x0822u, 0x02u}, {0x0823u, 0xd9u}, {0x0824u, 0x00u}, {0x0825u, 0x0du},
++    {0x0826u, 0x03u}, {0x0827u, 0xf0u}, {0x0828u, 0x00u}, {0x0829u, 0x0eu}, {0x082au, 0x05u}, {0x082bu, 0x94u},
++    {0x082cu, 0x09u}, {0x082du, 0x6eu}, {0x082eu, 0x07u}, {0x082fu, 0xe6u}, {0x0830u, 0x10u}, {0x0831u, 0x0eu},
++    {0x0832u, 0x0bu}, {0x0833u, 0x2cu}, {0x0834u, 0x14u}, {0x0835u, 0xaeu}, {0x0836u, 0x0fu}, {0x0837u, 0xc4u},
++    {0x0838u, 0x18u}, {0x0839u, 0x0eu}, {0x05acu, 0x01u}, {0x059au, 0x00u}, {0x059bu, 0x00u}, {0x059cu, 0x01u},
++    {0x0598u, 0x00u}, {0x0597u, 0x14u}, {0x05abu, 0x09u}, {0x05a4u, 0x02u}, {0x05a3u, 0x05u}, {0x05a0u, 0xc2u},
++    {0x0207u, 0xc4u}, {0x0204u, 0x04u}, {0x0205u, 0x00u}, {0x0050u, 0x5cu}, {0x0051u, 0x44u}, {0x009au, 0x00u},
++    {0x0351u, 0x00u}, {0x0352u, 0x06u}, {0x0353u, 0x00u}, {0x0354u, 0x08u}, {0x034cu, 0x0cu}, {0x034du, 0xc0u},
++    {0x034eu, 0x09u}, {0x034fu, 0x90u}, {0x0114u, 0x03u}, {0x0180u, 0x65u}, {0x0181u, 0xf0u}, {0x0185u, 0x01u},
++    {0x0115u, 0x30u}, {0x011bu, 0x12u}, {0x011cu, 0x12u}, {0x0121u, 0x06u}, {0x0122u, 0x06u}, {0x0123u, 0x15u},
++    {0x0124u, 0x01u}, {0x0125u, 0x13u}, {0x0126u, 0x08u}, {0x0129u, 0x06u}, {0x012au, 0x08u}, {0x012bu, 0x08u},
++    {0x0a73u, 0x60u}, {0x0a70u, 0x11u}, {0x0313u, 0x80u}, {0x0affu, 0x00u}, {0x0affu, 0x00u}, {0x0affu, 0x00u},
++    {0x0affu, 0x00u}, {0x0affu, 0x00u}, {0x0affu, 0x00u}, {0x0affu, 0x00u}, {0x0affu, 0x00u}, {0x0a70u, 0x00u},
++    {0x00a4u, 0x80u}, {0x0316u, 0x01u}, {0x0a67u, 0x00u}, {0x0084u, 0x10u}, {0x0102u, 0x09u},
++};
++
++}  // namespace eldengc08a8
 diff --git a/drivers/soc/camera/build-kext.py b/drivers/soc/camera/build-kext.py
 index f1a9bc7..af542bd 100644
 --- a/drivers/soc/camera/build-kext.py
@@ -3066,6 +4804,291 @@ index 0000000..137be20
 +    testWl2868c();
 +    testGc08a8();
 +    puts("ELDEN_CAMERA_C1_HOST_ASAN_PASS");
++    return 0;
++}
+diff --git a/drivers/soc/camera/tests/elden_camera_c2_host.cpp b/drivers/soc/camera/tests/elden_camera_c2_host.cpp
+new file mode 100644
+index 0000000..6323498
+--- /dev/null
++++ b/drivers/soc/camera/tests/elden_camera_c2_host.cpp
+@@ -0,0 +1,279 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for TB322FC GC08A8 Phase C2 CAMSS + SMMU + RAW10 capture state machine.
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unordered_map>
++#include <vector>
++#include "../EldenCamssC2.h"
++
++using namespace eldencamc2;
++
++struct FakeC2Hw {
++    std::unordered_map<uint32_t, uint32_t> camCc;
++    std::unordered_map<uint32_t, uint32_t> phy;
++    std::unordered_map<uint32_t, uint32_t> csid;
++    std::unordered_map<uint32_t, uint32_t> tfe;
++    std::unordered_map<uint32_t, uint32_t> smmu;
++
++    bool railsOn = false;
++    bool csiphyRailsVoted = false;
++    bool mclkOn = false;
++    bool mm1On = false;
++    bool hfAxiOn = false;
++    bool resetHigh = false;
++    bool resetOwned = false;
++    bool smmuLocked = false;
++    bool sensorStreaming = false;
++    bool corruptGuardOnFrame = false;
++    bool injectSmmuFault = false;
++    uint32_t dmaAllocCount = 0;
++    uint32_t dmaFreeCount = 0;
++    uint32_t regWrites = 0;
++    uint64_t clockUs = 100000ULL;
++    uint32_t framesEmitted = 0;
++    uint8_t *lastDmaCpu = nullptr;
++
++    FakeC2Hw() {
++        // SMMU geometry: 128 groups, 64 banks, 16 global pages, OAS=2 (40-bit), S1TS+PTFS4K
++        smmu[smmu::kIdr0] = smmu::kIdr0S1ts | 128u;
++        smmu[smmu::kIdr1] = (3u << 28) | 64u;
++        smmu[smmu::kIdr2] = smmu::kIdr2Ptfs4k | (2u << 4);
++        // Hardware versions
++        csid[0u] = 0x68000100u;
++        tfe[0u]  = 0x68000200u;
++        phy[csiphyStatus(12u)] = 0x04u;
++        phy[csiphyStatus(13u)] = 0x02u;
++        phy[csiphyStatus(14u)] = 0x00u;
++        phy[csiphyStatus(15u)] = 0x20u;
++        // Branches start halted (CLK_OFF set)
++        for (const auto &b : kC2Branches) camCc[b.off] = kCbcrClkOff;
++        // RCGs start on XO
++        for (const auto &r : kC2Rcgs) camCc[r.off + kRcgCfgOff] = 0u;
++    }
++
++    bool setReset(bool high) { resetOwned = true; resetHigh = high; return true; }
++    void releaseReset() { resetOwned = false; }
++    bool setRails(bool on, uint8_t *outEn) {
++        railsOn = on;
++        if (outEn) *outEn = on ? 0xd5u : 0x80u;
++        return true;
++    }
++    bool voteCsiphyRailsOn() { csiphyRailsVoted = true; return true; }
++    bool setMclk(bool on) { mclkOn = on; return true; }
++    bool voteMm1(bool on) { mm1On = on; return true; }
++    bool setHfAxi(bool on) { hfAxiOn = on; return true; }
++    bool smmuLock(bool take) { smmuLocked = take; return true; }
++
++    bool readReg16(uint8_t addr, uint16_t reg, uint16_t &outVal) {
++        assert(addr == eldengc08a8::kI2cAddr);
++        assert(railsOn && mclkOn && resetHigh);
++        if (reg == eldengc08a8::kRegChipIdHi) {
++            outVal = eldengc08a8::kExpectedChipId;
++            return true;
++        }
++        return false;
++    }
++
++    bool writeReg8Batch(uint8_t addr, const eldengc08a8::Reg8 *regs, size_t count) {
++        assert(addr == eldengc08a8::kI2cAddr);
++        for (size_t i = 0; i < count; ++i) {
++            ++regWrites;
++            if (regs[i].reg == eldengc08a8::kRegStreamCtrl) {
++                sensorStreaming = (regs[i].val == 1u);
++            }
++        }
++        return true;
++    }
++
++    uint32_t rdCamCc(uint32_t off) const { auto it = camCc.find(off); return it == camCc.end() ? 0u : it->second; }
++    void wrCamCc(uint32_t off, uint32_t v) {
++        if (off == kCcPll0 + kPllOpmode && (v & 1u)) {
++            camCc[kCcPll0] |= kPllLockDet;
++        }
++        // RCG CMD: auto-clear UPDATE and ROOT_OFF
++        for (const auto &r : kC2Rcgs) {
++            if (off == r.off) {
++                camCc[off] = v & ~(kRcgUpdate | kRcgRootOff);
++                return;
++            }
++        }
++        // Branch CBCR: toggle CLK_OFF inverse to ENABLE
++        for (const auto &b : kC2Branches) {
++            if (off == b.off) {
++                camCc[off] = (v & kCbcrEnable) ? (v & ~kCbcrClkOff) : (v | kCbcrClkOff);
++                return;
++            }
++        }
++        camCc[off] = v;
++    }
++
++    uint32_t rdPhy(uint32_t off) const { auto it = phy.find(off); return it == phy.end() ? 0u : it->second; }
++    void wrPhy(uint32_t off, uint32_t v) { phy[off] = v; }
++
++    void writeSyntheticRaw10(uint8_t *buf) {
++        // Fill synthetic RGGB10 gradient: R=400, Gr=600, Gb=600, B=200
++        const uint32_t stride = eldengc08a8::kRaw10Stride;
++        for (uint32_t y = 0; y < eldengc08a8::kHeight; ++y) {
++            uint8_t *row = buf + uint64_t(y) * stride;
++            const uint16_t p0 = (y & 1u) ? 603u : 401u;
++            const uint16_t p1 = (y & 1u) ? 201u : 602u;
++            for (uint32_t x = 0; x < eldengc08a8::kWidth; x += 4u) {
++                uint8_t *g = row + (x / 4u) * 5u;
++                g[0] = uint8_t(p0 >> 2);
++                g[1] = uint8_t(p1 >> 2);
++                g[2] = uint8_t(p0 >> 2);
++                g[3] = uint8_t(p1 >> 2);
++                g[4] = uint8_t((p0 & 3u) | ((p1 & 3u) << 2) | ((p0 & 3u) << 4) | ((p1 & 3u) << 6));
++            }
++        }
++        if (corruptGuardOnFrame) {
++            buf[eldengc08a8::kRaw10FrameBytes + 123u] = 0x5au;
++        }
++    }
++
++    uint32_t rdCsid(uint32_t off) {
++        if (off == kCsidBufStatus && sensorStreaming && (tfe[kWm0 + kWmCfg] & kWmEnable) && framesEmitted < 4u) {
++            if (clockUs >= 100000ULL + uint64_t(framesEmitted + 1u) * 33000ULL) {
++                ++framesEmitted;
++                if (lastDmaCpu) writeSyntheticRaw10(lastDmaCpu);
++                csid[kCsidBufStatus] |= kCsidBufRdi0;
++                csid[kCsidRdiStatus] |= kRdiInputSof | kRdiInputEof | kRdiRupDone;
++            }
++        }
++        auto it = csid.find(off);
++        return it == csid.end() ? 0u : it->second;
++    }
++    void wrCsid(uint32_t off, uint32_t v) {
++        if (off == kCsidRstCmd) {
++            csid[kCsidTopStatus] |= kCsidRstDone;
++            return;
++        }
++        if (off == kCsidTopClear) { csid[kCsidTopStatus] &= ~v; return; }
++        if (off == kCsidBufClear) { csid[kCsidBufStatus] &= ~v; return; }
++        if (off == kCsidRxClear)  { csid[kCsidRxStatus]  &= ~v; return; }
++        if (off == kCsidRdiClear) { csid[kCsidRdiStatus] &= ~v; return; }
++        csid[off] = v;
++    }
++
++    uint32_t rdTfe(uint32_t off) const { auto it = tfe.find(off); return it == tfe.end() ? 0u : it->second; }
++    void wrTfe(uint32_t off, uint32_t v) { tfe[off] = v; }
++
++    uint32_t rdSmmu(uint32_t off) const {
++        if (injectSmmuFault && (off & 0xfffu) == smmu::kCbFsr && off >= 16u * 4096u) {
++            return 0x40000002u;
++        }
++        auto it = smmu.find(off);
++        return it == smmu.end() ? 0u : it->second;
++    }
++    void wrSmmu(uint32_t off, uint32_t v) { smmu[off] = v; }
++
++    bool dmaAlloc(uint64_t bytes, DmaBuf &d) {
++        ++dmaAllocCount;
++        d.cpu = static_cast<uint8_t *>(calloc(1, size_t(bytes)));
++        lastDmaCpu = d.cpu;
++        d.bytes = bytes;
++        d.pageCount = uint32_t(bytes / kIovaPageBytes);
++        d.pagePas = static_cast<uint64_t *>(calloc(d.pageCount, sizeof(uint64_t)));
++        for (uint32_t i = 0; i < d.pageCount; ++i) d.pagePas[i] = 0x100000000ULL + uint64_t(i) * kIovaPageBytes;
++        d.tablePages = tablePagesForRange(kIovaWindowBase, uint32_t(bytes));
++        d.tableBytes = uint64_t(d.tablePages) * kIovaPageBytes;
++        d.tables = static_cast<uint64_t *>(calloc(d.tablePages * 512u, sizeof(uint64_t)));
++        for (unsigned i = 0; i < d.tablePages; ++i) d.tablePagePa[i] = 0x200000000ULL + uint64_t(i) * kIovaPageBytes;
++        return true;
++    }
++    void dmaFree(DmaBuf &d) {
++        ++dmaFreeCount;
++        free(d.cpu);
++        free(d.pagePas);
++        free(d.tables);
++        lastDmaCpu = nullptr;
++        d = DmaBuf{};
++    }
++    void cacheClean(const void *, uint64_t) {}
++    void cacheInvalidate(const void *, uint64_t) {}
++    uint64_t nowUs() const { return clockUs; }
++    void udelay(unsigned us) { clockUs += us; }
++    void msleep(unsigned ms) { clockUs += uint64_t(ms) * 1000ULL; }
++    void delayUs(unsigned us) { clockUs += us; }
++};
++
++int main() {
++    // 1. Geometry & math invariants
++    static_assert(eldengc08a8::kRaw10Stride == 4080u, "RAW10 stride must be 4080");
++    static_assert(eldengc08a8::kRaw10FrameBytes == 9987840u, "RAW10 frame bytes must be 9,987,840");
++    static_assert(frameArenaBytes(eldengc08a8::kRaw10FrameBytes) == 10055680u, "arena must include 64 KiB guard");
++    static_assert(tablePagesForRange(kIovaWindowBase, 10055680u) == 7u, "L1+L2+5xL3 = 7 table pages");
++    static_assert(csiphySettle(336000000ULL, 400000000ULL) == 31u, "GC08A8 336 MHz settle count must be 31");
++    static_assert(csiphyLaneMask(4u) == 0xd5u, "4-lane CSIPHY mask must be 0xd5");
++    static_assert(csidRxCfg0(4u, 4u) == 0x00532103u, "CSID RX_CFG0 for 4 lanes PHY4 must be 0x00532103");
++    static_assert(kThumbW == 136u && kThumbH == 102u && kThumbBytes == 41616u, "24x thumbnail geometry");
++    static_assert(sizeof(eldengc08a8::kGc08a8InitRegs) / sizeof(eldengc08a8::Reg8) == 265u, "init reg count");
++    static_assert(sizeof(eldengc08a8::kGc08a8Mode3264x2448Regs) / sizeof(eldengc08a8::Reg8) == 173u, "mode reg count");
++
++    // 2. Happy-path 3-frame capture + Bayer stats + thumbnail + full clean teardown
++    {
++        FakeC2Hw hw;
++        std::vector<uint8_t> thumb(kThumbBytes, 0);
++        const CaptureResult r = runCaptureC2(hw, thumb.data(), 3u);
++        assert(r.ok);
++        assert(r.cleanOff);
++        assert(!r.quarantined);
++        assert(r.zeroLeak);
++        assert(r.wl2868cEndEnable == 0x80u);
++        assert(r.frames == 3u);
++        assert(r.sof >= 3u && r.eof >= 3u);
++        assert(r.settle == 31u);
++        assert(r.csidVersion == 0x68000100u);
++        assert(r.tfeVersion == 0x68000200u);
++        assert(r.phyVersion == 0x20000204u);
++        assert(r.regWriteCount == 265u + 173u + 6u + 1u);
++        assert(r.stats.guardOk);
++        assert(r.stats.nonZeroBytes == eldengc08a8::kRaw10FrameBytes);
++        assert(r.stats.bayerMean[0] == 401u);
++        assert(r.stats.bayerMean[1] == 602u);
++        assert(r.stats.bayerMean[2] == 603u);
++        assert(r.stats.bayerMean[3] == 201u);
++        assert(r.thumbValid);
++        assert(thumb[0] == 100u && thumb[1] == 150u && thumb[2] == 50u);
++        assert(hw.csiphyRailsVoted);
++        assert(!hw.railsOn && !hw.mclkOn && !hw.mm1On && !hw.hfAxiOn && !hw.sensorStreaming);
++        assert(hw.dmaAllocCount == 1u && hw.dmaFreeCount == 1u);
++        // Verify CSIPHY4 settle written to all 5 lane blocks (0x0008, 0x0408, 0x0808, 0x0c08, 0x0e08)
++        assert(hw.rdPhy(0x0008u) == 31u && hw.rdPhy(0x0408u) == 31u && hw.rdPhy(0x0e08u) == 31u);
++        // Verify skew-cal (kind==7) skipped
++        assert(hw.phy.find(0x005cu) == hw.phy.end());
++    }
++
++    // 3. Guard corruption MUST trigger quarantine (DMA NOT freed, S2CR faulted!)
++    {
++        FakeC2Hw hw;
++        hw.corruptGuardOnFrame = true;
++        const CaptureResult r = runCaptureC2(hw, nullptr, 2u);
++        assert(!r.ok);
++        assert(r.quarantined);
++        assert(!r.cleanOff);
++        assert(!r.stats.guardOk);
++        assert(r.stats.guardFirstBad == 123u);
++        assert(r.stats.guardBadVal == 0x5au);
++        assert(strcmp(r.error, "guard_corrupted") == 0);
++        assert(hw.dmaAllocCount == 1u && hw.dmaFreeCount == 0u);  // pinned!
++        assert(hw.rdSmmu(smmu::s2crOff(r.smmuSlot)) == smmu::kS2crFault);
++    }
++
++    // 4. SMMU translation fault MUST trigger quarantine
++    {
++        FakeC2Hw hw;
++        hw.injectSmmuFault = true;
++        const CaptureResult r = runCaptureC2(hw, nullptr, 1u);
++        assert(!r.ok);
++        assert(r.quarantined);
++        assert((r.fault.fsr & smmu::kFsrFaults) != 0u);
++        assert(hw.dmaFreeCount == 0u);
++    }
++
++    puts("elden_camera_c2_host: ALL PASS (geometry, 3-frame RAW10 capture, Bayer/thumb, quarantine fence)");
 +    return 0;
 +}
 diff --git a/drivers/soc/torch/FlashHw.h b/drivers/soc/torch/FlashHw.h

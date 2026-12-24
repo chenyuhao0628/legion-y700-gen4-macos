@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "edb83c73"
+baseline_sha8 = "8c301986"
 
 # ============================================================================
 # Tier 1: Near-Term High ROI / Low-to-Medium Risk
@@ -303,7 +303,7 @@ status = "in_progress"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
-summary = "Phase C0 (c7af8daa) & Phase C1 (be3245ca) DONE & verified on hardware: clean-room EldenWl2868c.h under ErhaiBacklight hwLock (allowlist {0x03..0x09,0x0e}, front LDO7 1.8V / LDO2 1.2V / LDO3 2.8V sequencing, sleep/stop forced-off zero-leak) + clean-room Gc08a8.h & EldenCamera.cpp (Sm8750Camera with EldenCameraGC08A8: marker, 0 SmartSens markers in MH_FILESET, MXC/MMCX RPMh vote, TITAN_TOP GDSC, MCLK4 19.2 MHz hid=1 HW_CLK_CTRL=0, EGPIO_ENABLE TLMM claim/restore) verified GC08A8 @0x31 Chip ID 0x08a8 (2216) across 10/10 full power/probe/off cycles with EndEnable=0x80 (ZeroLeak=Yes) and AW99706 error=0. Next: Phase C2 (csiphy4 4-lane 336 MHz + CSID/TFE0 + SMMU 0x1c00 RAW10 30 fps DMA) and Phase C3 (ErhaiCameraExtension CMIOExtension)."
+summary = "Phase C0 (c7af8daa), Phase C1 (be3245ca), & Phase C2 (32e35a6e / 8c301986) DONE & verified on hardware: clean-room EldenWl2868c.h under ErhaiBacklight hwLock + Gc08a8.h / Gc08a8Regs.h / EldenCamssC2.h / EldenCamera.cpp (Sm8750Camera with EldenCameraGC08A8: + EldenCamC2: markers, 0 SmartSens markers in MH_FILESET) verified both C1 10/10 0x08a8 probe AND full C2 3264x2448 RAW10 DMA capture (CSIPHY4 4-lane 336 MHz settle=31 + shared ldoi3/ldog3 ON-only + CAM_CC_CAM_TOP_AHB 0x113ac + PLL0 1200 MHz + csid-lite0 + tfe-lite0 WM0 + SMMU 0x1c00 translating 4 KiB window + 64 KiB 0xa5 guard): 3/3 frames at 30 fps (firstFrame=86 ms, interval=33 ms), 9,979,975/9,987,840 non-zero bytes, RGGB Bayer mean 112/155/155/130 (visually verified via real room/subject thumbnail; thumb export gated behind opt-in elden-cam-c2-thumb=1), GuardOk=Yes, SMMU 0 faults, CleanOff=Yes, WL2868C EndEnable=0x80 (ZeroLeak=Yes), AW99706 err=0. Next: Phase C3 (ErhaiCameraExtension CMIOExtension live video)."
 references = [
   "ref:elden-linux/kernel/camera (GC08A8, S5KJNS, GT9764 VCM, WL2868C)",
   "ref:unixnu-elden/drivers/EldenCamera",

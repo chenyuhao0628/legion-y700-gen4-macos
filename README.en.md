@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`edb83c73`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · TB322FC 2-ch `0x09` 500 mA rear torch with zero-sudo menu control · source-level RO-first SDCC2 microSD controller · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C over-temp charge protection · 1.76 TFLOPS Adreno 830 Metal + parallel BO wiring · live-verified AP501U stylus SPI HID · Front GC08A8 Camera Phase C1 `0x08a8` 10/10 zero-leak)
+> Verified `KNOWN_GOOD` build: **`8c301986`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.14.1` baseline · full-screen DPU zero-copy flip + 2-LM singlePair HW cursor with 0 underruns · atomic `elden-ota` + UEFI `BOOT.PREV.BIN` auto-rollback · dual AW86937 haptics · TB322FC 2-ch `0x09` 500 mA rear torch with zero-sudo menu control · source-level RO-first SDCC2 microSD controller · dual AW88461 speakers + WCD9395 dual mics · 80%/40–60%/bypass + 45°C over-temp charge protection · 1.76 TFLOPS Adreno 830 Metal + parallel BO wiring · live-verified AP501U stylus SPI HID · Front GC08A8 Camera Phase C2 `3264×2448` RAW10 30 fps DMA capture verified with zero rail leak)
 
 ---
 
@@ -47,7 +47,7 @@
 | **USB-C Hubs & External Drives** | ✅ Works | Long-edge USB-C dynamically switches to USB Host for hubs, wireless mice, card readers, and external drives while charging simultaneously via the short-edge port |
 | **Deep Sleep, Charge Protection & Buttons** | ✅ Works | One-press power-button deep sleep & wake (measured ~3% drain over 7h49m overnight with 87% CXSD/DDR residency), zero-sudo 80% / 40–60% / bypass + 45°C/42°C over-temp hold charge protection in EldenStatus, dual USB-C temperature telemetry, 16 s cold boot |
 | **Built-in Stereo Speakers & Dual Mics** | ✅ Works | Dual AW88461 SmartPAs over Secondary MI2S SD1 (48 kHz L/R stereo, anti-burnout attenuation `atten=110 ≥ 107`) + WCD9395 built-in dual analog mics (AMIC1 + AMIC4 over SoundWire `swr2/swr1`, 48 kHz stereo capture) |
-| **Cameras** | 🚧 Phase C1 | Front **GC08A8** (8 MP) power/clock/probe pipeline verified 10/10 on hardware: WL2868C (`@0x2f`) + MXC/MMCX + TITAN_TOP + MCLK4 19.2 MHz + CCI1 reads `ChipID=0x08a8` with zero rail leak (`EndEnable=0x80`, `AW99706 err=0`); Phase C2 (RAW10 30 fps DMA) next |
+| **Cameras** | 🚧 Phase C2 | Front **GC08A8** (8 MP) verified end-to-end through **Phase C2 RAW10 DMA capture**: CSIPHY4 4-lane 336 MHz (`settle=31`) + `csid-lite0` + `tfe-lite0` WM0 + SMMU `0x1c00` 4 KiB translating window captures 3/3 `3264×2448` RAW10 frames at 30 fps (`interval=33 ms`, `9,979,975/9,987,840` non-zero bytes, visually verified real scene thumbnail, `GuardOk=Yes`, clean reverse teardown `EndEnable=0x80` `ZeroLeak=Yes`, `AW99706 err=0`); Phase C3 (CMIO camera extension) next |
 | **Proprietary Fast-Charge Pump** | ❌ Not supported | Incompatible charge pumps banned; standard USB PD/PPS power (verified with stock 68W charger) and safe 80%/bypass charge limiting work natively |
 
 ---
