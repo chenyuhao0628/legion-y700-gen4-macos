@@ -300,7 +300,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cfg = tomllib.loads(CONFIG_PATH.read_text())
-        cls.patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text()
+        cls.patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
 
     def _file_section(self, rel_path: str) -> str:
         marker = f"diff --git a/{rel_path} b/{rel_path}\n"
@@ -918,12 +918,24 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertNotIn('write(to: url, options: .atomic)', status_swift)
 
     def test_v0141_rebased_patch_invariants_and_zero_binaries(self) -> None:
-        """Verify rebased v0.14.1 patch is pure-text and preserves all core elden hardware safety invariants."""
-        p141 = REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch"
-        self.assertTrue(p141.is_file(), "Missing rebased v0.14.1 elden patch")
-        txt = p141.read_text()
+        """Verify split v0.14.1 subsystem patch series is pure-text, non-overlapping, and preserves all elden invariants."""
+        pdir = REPO_ROOT / "patches/v0.14.1-elden"
+        self.assertTrue(pdir.is_dir(), "Missing split v0.14.1 subsystem patch dir")
+        self.assertFalse(
+            (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").exists(),
+            "Legacy monolithic patch should not coexist with split patches/v0.14.1-elden/",
+        )
+        txt = vr.load_elden_patch_text(pdir)
         self.assertNotIn("Binary files ", txt)
         self.assertNotIn("GIT binary patch", txt)
+        import importlib.util
+        _sp_spec = importlib.util.spec_from_file_location("split_elden_patch", REPO_ROOT / "scripts/split_elden_patch.py")
+        assert _sp_spec and _sp_spec.loader
+        _sp = importlib.util.module_from_spec(_sp_spec)
+        _sp_spec.loader.exec_module(_sp)
+        series, combined = _sp.load_series_diffs(pdir)
+        self.assertEqual(len(series), 8, f"Expected 8 subsystem patches, got {series}")
+        self.assertGreaterEqual(len(combined), 100, "Subsystem series unexpectedly lost files")
         self.assertEqual(vr.check_bt_vsc_and_ibs_patch(txt), [])
         self.assertEqual(vr.check_aw99706_patch(txt), [])
         self.assertEqual(vr.check_aw88461_audio_patch(txt), [])
@@ -1386,7 +1398,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_charge_limit_comment_only_boot_arg_is_blocked(self) -> None:
         """Pitfall #36 guard: comment-only elden-charge-ctrl mention or missing 45C thermal hold must fail check_elden_charge_limit_patch."""
-        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
         self.assertEqual(vr.check_elden_charge_limit_patch(patch_text), [])
 
         # Counterexample 1: comment mentions elden-charge-ctrl, but active PE_parse_boot_argn call is stripped
@@ -1433,7 +1445,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
             self.assertTrue(any("unsupported elden-audio-mic=2" in e for e in errs), f"elden-audio-mic=2 not blocked: {errs}")
 
-        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
         ch_sec = vr._extract_patch_section(patch_text, "drivers/soc/audio-input/CaptureHardware.cpp")
         self.assertIsNotNone(ch_sec, "Patch missing CaptureHardware.cpp")
         self.assertIn("pulseReset", ch_sec or "")
@@ -1446,7 +1458,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_elden_camera_c1_mclk4_and_egpio_invariants(self) -> None:
         """Pitfall #38 guard: lock SM8750 GC08A8 C1 EGPIO_ENABLE, MXC/MMCX votes, HW_CLK_CTRL bit 20 clear, and SLEEP_CLK."""
-        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
         ec_sec = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenCamera.cpp")
         self.assertIsNotNone(ec_sec, "Patch missing drivers/soc/camera/EldenCamera.cpp")
         for tok in (
@@ -1461,7 +1473,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_v0141_opd2415_variant_removed_and_profile_module_closure(self) -> None:
         """Pitfall #39 guard: keep opd2415 bdwlan.elf removed in v0.14.1 patch and enforce profile dependency closure."""
-        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
         erhai_bt = vr._extract_patch_section(patch_text, "boards/erhai/board.toml")
         self.assertIsNotNone(erhai_bt, "Patch must isolate conflicting opd2415 variant in boards/erhai/board.toml")
         self.assertIn('-path = "opd2415/bdwlan.elf"', erhai_bt or "")
@@ -1478,7 +1490,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_touch_fasttx_crc_fallback_and_pen_haptics_invariants(self) -> None:
         """Pitfall #40 guard: ErhaiTouch BulkTxSpiOps CRC-32 fallback, EldenPen range/no-0x7f, and AW86937 7.0V/gain caps."""
-        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text(errors="replace")
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
         nt_sec = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp") or ""
         for tok in (
             "struct BulkTxSpiOps",

@@ -1,10 +1,25 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Build standalone EldenKeyboard.app v3.4 (Full 6-Row Mac Liquid Glass Floating Keyboard + Kernel Virtual HID).
+#
+# Usage:
+#   bash tools/EldenKeyboard/build_elden_keyboard.sh [--out <dir>]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_DIR="$SCRIPT_DIR/build"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) OUT_DIR="$2"; shift 2 ;;
+    -h|--help)
+      sed -n '2,6p' "$0"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
 APP="$OUT_DIR/EldenKeyboard.app"
 
 if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
@@ -12,9 +27,9 @@ if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
 fi
 unset SDKROOT
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
-TARGET="arm64-apple-macos26.0"
+TARGET="${ELDEN_MACOS_TARGET:-arm64-apple-macos26.0}"
 
-rm -rf "$OUT_DIR"
+rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "[1/2] Compiling EldenKeyboard v3.4 (Full 6-Row Mac Liquid Glass + Kernel Virtual HID)..."

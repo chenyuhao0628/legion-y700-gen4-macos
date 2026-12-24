@@ -779,6 +779,33 @@ def diff_boot_bins(cur_info: dict, base_path: Path) -> dict:
     }
 
 
+def load_elden_patch_text(patch_or_dir: Path) -> str:
+    """Load unified diff text from either a monolithic .patch file or a subsystem series directory."""
+    if patch_or_dir.is_file():
+        return patch_or_dir.read_text(encoding="utf-8", errors="replace")
+    if not patch_or_dir.is_dir():
+        raise FileNotFoundError(f"Patch path not found: {patch_or_dir}")
+    series_file = patch_or_dir / "series"
+    if not series_file.is_file():
+        raise FileNotFoundError(f"Missing series manifest in patch dir: {series_file}")
+    series = [
+        line.strip()
+        for line in series_file.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    disk = sorted(p.name for p in patch_or_dir.glob("*.patch"))
+    if sorted(series) != disk:
+        raise ValueError(f"Patch series mismatch in {patch_or_dir}: series={sorted(series)} vs disk={disk}")
+    parts: list[str] = []
+    for name in series:
+        p = patch_or_dir / name
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if not txt.strip():
+            raise ValueError(f"Empty subsystem patch: {p}")
+        parts.append(txt if txt.endswith("\n") else txt + "\n")
+    return "".join(parts)
+
+
 def _extract_patch_section(patch_text: str, rel_path: str) -> str | None:
     marker = f"diff --git a/{rel_path} b/{rel_path}\n"
     idx = patch_text.find(marker)

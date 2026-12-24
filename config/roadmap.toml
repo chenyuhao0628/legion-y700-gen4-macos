@@ -163,7 +163,7 @@ title = "Upstream onepluspad-2pro-macos v0.14.1+ Patch Baseline Alignment"
 summary = "DONE (e2c5c2a4 -> 969fa513): Isolated z2 v0.14.1 build tree established, all 18 elden drivers compiled cleanly with ERHAI_BOARD=elden + ELDEN_SAFETY_GUARD_V2, 0-fuzz patch verified on upstream f28ed30, and live 20/20 selfcheck promoted to KNOWN_GOOD."
 references = [
   "upstream:CHANGELOG.md (v0.14.1)",
-  "repo:patches/onepluspad-2pro-macos-v0.14.1-elden.patch",
+  "repo:patches/v0.14.1-elden/series",
 ]
 safety_gates = [
   "Zero binary diff placeholders; pure-text patch only (Pitfall #25)",

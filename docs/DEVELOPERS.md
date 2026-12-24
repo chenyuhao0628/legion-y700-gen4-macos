@@ -11,7 +11,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 40 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, `tests/test_verify_release.py`, and `tests/test_elden_ota.py` |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
-| [`patches/onepluspad-2pro-macos-v0.14.1-elden.patch`](../patches/onepluspad-2pro-macos-v0.14.1-elden.patch) | Pure-text delta (zero binary placeholders) on top of upstream `v0.14.1` (`f28ed30`; legacy `v0.14.0` patch archived in git history) |
+| [`patches/v0.14.1-elden/`](../patches/v0.14.1-elden/series) | Subsystem-split pure-text patch series (8 patches, zero binary placeholders) on top of upstream `v0.14.1` (`f28ed30`) |
 | [`SECURITY.md`](../SECURITY.md) | Hardware safety redlines, banned modules, and lossless stock Android recovery |
 
 ## Standard Build, Gate & Flash Workflow
@@ -50,4 +50,4 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 1. Add an executable guard in `scripts/verify_release.py`, `scripts/tablet_selfcheck.py`, or `tests/test_verify_release.py`.
 2. Register it in `config/pitfall_registry.toml` (with `guards = [...]`).
 3. Append one JSON line to `config/experiments.jsonl` after real-hardware verification.
-4. Keep `boards/elden/board.toml`, `config/elden_config.toml`, and `patches/onepluspad-2pro-macos-v0.14.1-elden.patch` strictly free of personal paths, serials, SSIDs, or LAN IPs.
+4. Keep `boards/elden/board.toml`, `config/elden_config.toml`, and `patches/v0.14.1-elden/` strictly free of personal paths, serials, SSIDs, or LAN IPs.

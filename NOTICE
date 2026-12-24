@@ -31,7 +31,7 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750UsbHost, Sm8750XhciHost,
    Sm8750Wifi, etc.), Sm8750DisplayFollow.h / TouchDisplaySync.h / ControllerLoan.h,
    and build pipeline.
-   The patch in patches/onepluspad-2pro-macos-v0.14.1-elden.patch applies cleanly
+   The subsystem patch series in patches/v0.14.1-elden/ applies cleanly
    on top of v0.14.1 (f28ed30) and preserves all upstream SPDX headers and attribution.
 
 2. xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux

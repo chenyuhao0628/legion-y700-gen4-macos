@@ -74,7 +74,7 @@
    ```bash
    git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
    git checkout f28ed30
-   git apply <本仓库>/patches/onepluspad-2pro-macos-v0.14.1-elden.patch
+   git apply <本仓库>/patches/v0.14.1-elden/*.patch
    cp -r <本仓库>/boards/elden boards/
    <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project
    ```

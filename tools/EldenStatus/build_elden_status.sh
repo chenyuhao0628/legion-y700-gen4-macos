@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Build EldenStatus.app v2.2.0 + elden-refreshd (arm64 macOS 27.3) for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 #
+# Usage:
+#   bash tools/EldenStatus/build_elden_status.sh [--out <dir>]
+#
 # Install on tablet:
 #   sudo cp build/elden-refreshd /usr/local/bin/elden-refreshd
 #   sudo cp org.elden.refreshd.plist /Library/LaunchDaemons/org.elden.refreshd.plist
@@ -10,7 +13,20 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-APP="$DIR/build/EldenStatus.app"
+OUT_DIR="$DIR/build"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) OUT_DIR="$2"; shift 2 ;;
+    -h|--help)
+      sed -n '2,12p' "$0"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+APP="$OUT_DIR/EldenStatus.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
@@ -42,7 +58,7 @@ swiftc -O -target arm64-apple-macos15.0 \
 codesign --force --sign - "$APP"
 echo "[OK] Built $APP ($(ls -lh "$APP/Contents/MacOS/EldenStatus" | awk '{print $5}'))"
 
-DAEMON="$DIR/build/elden-refreshd"
+DAEMON="$OUT_DIR/elden-refreshd"
 swiftc -O -target arm64-apple-macos15.0 \
   -framework Foundation -framework IOKit \
   "$DIR/elden-refreshd.swift" -o "$DAEMON"

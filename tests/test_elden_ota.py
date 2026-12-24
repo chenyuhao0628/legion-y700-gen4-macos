@@ -124,7 +124,12 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
             self.assertIn(tok, self.src, f"elden-ota.swift missing verify_release parity guard: {tok}")
 
     def test_kernel_patch_ufs_atomic_and_charge_thermal_invariants(self) -> None:
-        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text()
+        import importlib.util
+        _spec = importlib.util.spec_from_file_location("verify_release", REPO_ROOT / "scripts/verify_release.py")
+        assert _spec and _spec.loader
+        _vr = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_vr)
+        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
         self.assertNotIn(
             "const_cast<uint64_t *> (&dl)",
             patch_text,
@@ -134,7 +139,12 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
         self.assertIn("evaluateThermalHold(", patch_text)
 
     def test_dpu_2lm_singlepair_cursor_and_portrait_axes_invariants(self) -> None:
-        patch_text = (REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch").read_text()
+        import importlib.util
+        _spec = importlib.util.spec_from_file_location("verify_release", REPO_ROOT / "scripts/verify_release.py")
+        assert _spec and _spec.loader
+        _vr = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_vr)
+        patch_text = _vr.load_elden_patch_text(REPO_ROOT / "patches/v0.14.1-elden")
         self.assertIn("singlePair", patch_text, "DpuCursor must support 2-LM source-split singlePair mode")
         self.assertIn("lms[1].opMode", patch_text, "DpuCursor must detect LM1 source-split bit 31 via lms[1].opMode")
         import tomllib

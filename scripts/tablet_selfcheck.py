@@ -28,7 +28,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
 VERIFY_SCRIPT = SCRIPT_DIR / "verify_release.py"
-PATCH_PATH = REPO_ROOT / "patches/onepluspad-2pro-macos-v0.14.1-elden.patch"
+PATCH_PATH = REPO_ROOT / "patches/v0.14.1-elden"
 DEFAULT_DBG3_DEV = os.environ.get("ELDEN_DBG3_DEV", "/dev/cu.usbmodemERHAIDBG3")
 
 
@@ -67,9 +67,15 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
     cfg = tomllib.loads(cfg_path.read_text())
     rep.ok("elden_config.toml", f"parsed cleanly ({len(cfg['profiles'])} profiles)")
 
-    if PATCH_PATH.is_file() and PATCH_PATH.stat().st_size > 1000:
-        rep.ok("source patch snapshot", f"{PATCH_PATH.name} ({PATCH_PATH.stat().st_size} B)")
-        ptxt = PATCH_PATH.read_text(errors="replace")
+    if PATCH_PATH.is_dir() and (PATCH_PATH / "series").is_file():
+        import importlib.util
+        _spec = importlib.util.spec_from_file_location("verify_release", VERIFY_SCRIPT)
+        assert _spec and _spec.loader
+        _vr = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_vr)
+        ptxt = _vr.load_elden_patch_text(PATCH_PATH)
+        patch_count = len(list(PATCH_PATH.glob("*.patch")))
+        rep.ok("source patch series", f"{PATCH_PATH.name} ({patch_count} files, {len(ptxt.encode('utf-8'))} B)")
         m_nt = re.search(r"diff --git a/drivers/board/erhai/touch/Nt36536\.cpp.*?(?=\ndiff --git |\Z)", ptxt, re.S)
         if m_nt:
             added = [l[1:] for l in m_nt.group(0).splitlines() if l.startswith("+") and not l.startswith("+++") and not l[1:].lstrip().startswith("//")]
@@ -88,11 +94,6 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
             rep.ok("ErhaiPower read-only guard", "ELDEN_POWER_READONLY present in patch")
         else:
             rep.fail("ErhaiPower read-only guard", "ELDEN_POWER_READONLY missing from patch")
-        import importlib.util
-        _spec = importlib.util.spec_from_file_location("verify_release", VERIFY_SCRIPT)
-        assert _spec and _spec.loader
-        _vr = importlib.util.module_from_spec(_spec)
-        _spec.loader.exec_module(_vr)
         ng_sec = _vr._extract_patch_section(ptxt, "drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
         if ng_sec:
             alloc_errs = _vr.check_compose_band_zero_alloc(ng_sec)

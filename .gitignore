@@ -50,6 +50,8 @@ BOOT.BIN*
 *.manifest.json
 
 # Local working directories & personal config overrides
+.build/
+tools/*/build/
 work/
 workdir/
 stage2b/

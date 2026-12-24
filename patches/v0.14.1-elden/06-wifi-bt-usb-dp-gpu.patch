@@ -1,0 +1,1994 @@
+diff --git a/drivers/soc/bluetooth/BtBringup.h b/drivers/soc/bluetooth/BtBringup.h
+index d778fed..4358c13 100644
+--- a/drivers/soc/bluetooth/BtBringup.h
++++ b/drivers/soc/bluetooth/BtBringup.h
+@@ -178,10 +178,19 @@ struct Port {
+   uint64_t txBytes = 0, rxBytes = 0;
+   unsigned txTimeouts = 0, cancels = 0, aborts = 0, droppedPackets = 0, dropped = 0, ibs = 0;
+   H4Decoder dec;
+-  static constexpr unsigned kQueue = 4;
+-  uint8_t ev[kQueue][2 + 255] = {};
++  static constexpr unsigned kQueue = 8;
++  uint8_t ev[kQueue][3 + 255] = {};
+   uint16_t evLen[kQueue] = {};
++  uint8_t evType[kQueue] = {};
+   unsigned evHead = 0, evCount = 0;
++  bool capturePeri = false;
++  bool chipSleeping = false;
++  bool pendingWakeAck = false;
++  // Live raw H4 packet-boundary tracker so IBS bytes (0xfc/0xfd/0xfe) are stripped & ACKed only at H4 boundaries.
++  uint8_t rawH4Type = 0;
++  uint8_t rawH4HdrNeed = 0, rawH4HdrGot = 0;
++  uint8_t rawH4Hdr[4] = {};
++  uint32_t rawH4BodyNeed = 0;
+   uint8_t *raw = nullptr;              // the owner's capture: raw bytes instead of the decoder
+   size_t rawCap = 0, rawHave = 0;
+   uint64_t backpressurePolls = 0;
+@@ -206,15 +215,70 @@ inline bool sePoll(const Port &p, uint32_t off, uint32_t mask, bool set, unsigne
+ inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
+ {
+   if (p.raw) {
+-    for (size_t i = 0; i < n && p.rawHave < p.rawCap; ++i) p.raw[p.rawHave++] = bytes[i];
++    for (size_t i = 0; i < n; ++i) {
++      const uint8_t b = bytes[i];
++      if (p.capturePeri && p.rawH4HdrNeed == 0 && p.rawH4BodyNeed == 0) {
++        if (b == kIbsWakeInd) {
++          ++p.ibs;
++          p.chipSleeping = false;
++          p.pendingWakeAck = true;
++          continue;
++        }
++        if (b == kIbsSleepInd) {
++          ++p.ibs;
++          p.chipSleeping = true;
++          continue;
++        }
++        if (b == kIbsWakeAck) {
++          ++p.ibs;
++          p.chipSleeping = false;
++          continue;
++        }
++        p.rawH4Type = b;
++        p.rawH4HdrGot = 0;
++        if (b == kH4Event) p.rawH4HdrNeed = 2;
++        else if (b == kH4Acl) p.rawH4HdrNeed = 4;
++        else if (b == kH4Sco) p.rawH4HdrNeed = 3;
++        else if (b == 0x05u) p.rawH4HdrNeed = 4;
++        else p.rawH4HdrNeed = 0;
++      } else if (p.capturePeri) {
++        if (p.rawH4HdrNeed > 0) {
++          p.rawH4Hdr[p.rawH4HdrGot++] = b;
++          if (p.rawH4HdrGot >= p.rawH4HdrNeed) {
++            if (p.rawH4Type == kH4Event) p.rawH4BodyNeed = p.rawH4Hdr[1];
++            else if (p.rawH4Type == kH4Acl) p.rawH4BodyNeed = uint32_t(p.rawH4Hdr[2]) | (uint32_t(p.rawH4Hdr[3]) << 8);
++            else if (p.rawH4Type == kH4Sco) p.rawH4BodyNeed = p.rawH4Hdr[2];
++            else if (p.rawH4Type == 0x05u) p.rawH4BodyNeed = (uint32_t(p.rawH4Hdr[2]) | (uint32_t(p.rawH4Hdr[3]) << 8)) & 0x3fffu;
++            else p.rawH4BodyNeed = 0;
++            p.rawH4HdrNeed = 0;
++            p.rawH4HdrGot = 0;
++          }
++        } else if (p.rawH4BodyNeed > 0) {
++          --p.rawH4BodyNeed;
++        }
++      }
++      if (p.rawHave < p.rawCap) p.raw[p.rawHave++] = b;
++    }
+     return;
+   }
+   p.dec.feed(bytes, n, [&p](uint8_t type, const uint8_t *pkt, size_t len) {
+     if (!pkt) {
+       ++p.ibs;
++      if (p.capturePeri && (type == kIbsWakeAck || type == kIbsWakeInd || type == kIbsSleepInd)) {
++        if (p.evCount == Port::kQueue) {
++          p.evHead = (p.evHead + 1) % Port::kQueue;
++          --p.evCount;
++          ++p.droppedPackets;
++        }
++        const unsigned at = (p.evHead + p.evCount) % Port::kQueue;
++        p.evType[at] = type;
++        p.evLen[at] = 0;
++        ++p.evCount;
++      }
+       return;
+     }
+-    if (type != kH4Event || len > sizeof p.ev[0]) {
++    const bool want = (type == kH4Event) || (p.capturePeri && type == kH4PeriEvent);
++    if (!want || len > sizeof p.ev[0]) {
+       ++p.droppedPackets;
+       return;
+     }
+@@ -226,6 +290,7 @@ inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
+     const unsigned at = (p.evHead + p.evCount) % Port::kQueue;
+     for (size_t i = 0; i < len; ++i) p.ev[at][i] = pkt[i];
+     p.evLen[at] = uint16_t(len);
++    p.evType[at] = type;
+     ++p.evCount;
+   });
+ }
+@@ -354,11 +419,50 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
+ }
+ 
+ // The next HCI event: its length, 0 at the timeout, negative when cancelled.
++inline int portPeriEvent(Port &p, uint8_t &typeOut, uint8_t *out, size_t cap, unsigned timeoutMs)
++{
++  const Hw &hw = *p.hw;
++  const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
++  for (;;) {
++    if (p.evCount) {
++      const unsigned at = p.evHead;
++      p.evHead = (p.evHead + 1) % Port::kQueue;
++      --p.evCount;
++      const uint8_t t = p.evType[at];
++      const size_t n = p.evLen[at];
++      if (n > cap) return -1;
++      for (size_t i = 0; i < n; ++i) out[i] = p.ev[at][i];
++      typeOut = t;
++      return isIbs(t) ? 1 : int(n);
++    }
++    if (cancelled(hw)) return kBtCancelled;
++    if (portPoll(p)) continue;
++    if (hw.nowUs(hw.ctx) >= deadline) return 0;
++    hw.udelay(hw.ctx, 20);
++  }
++}
++
+ inline int portEvent(Port &p, uint8_t *out, size_t cap, unsigned timeoutMs)
+ {
+   const Hw &hw = *p.hw;
+   const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
+   for (;;) {
++    while (p.evCount && p.evType[p.evHead] != kH4Event) {
++      const uint8_t t = p.evType[p.evHead];
++      p.evHead = (p.evHead + 1) % Port::kQueue;
++      --p.evCount;
++      if (p.capturePeri) {
++        if (t == kIbsWakeInd) {
++          p.chipSleeping = false;
++          const uint8_t ack = kIbsWakeAck;
++          (void)portSend(p, &ack, 1, 50);
++        } else if (t == kIbsSleepInd) {
++          p.chipSleeping = true;
++        } else if (t == kIbsWakeAck) {
++          p.chipSleeping = false;
++        }
++      }
++    }
+     if (p.evCount) {
+       const unsigned at = p.evHead;
+       p.evHead = (p.evHead + 1) % Port::kQueue;
+@@ -462,7 +566,20 @@ inline SetupIo portSetupIo(PortSetup &ps)
+   io.ctx = &ps;
+   io.send = [](void *c, const uint8_t *b, size_t n) {
+     PortSetup *s = static_cast<PortSetup *>(c);
+-    return portSend(*s->port, b, n, 2000) ? -1 : 0;
++    Port &p = *s->port;
++    if (p.capturePeri && p.chipSleeping && !(n == 1 && isIbs(b[0]))) {
++      const uint8_t w = kIbsWakeInd;
++      if (portSend(p, &w, 1, 100)) return -1;
++      uint8_t t = 0, tmp[16];
++      for (unsigned k = 0; k < 32; ++k) {
++        const int r = portPeriEvent(p, t, tmp, sizeof tmp, 100);
++        if (r <= 0) break;
++        if (t == kIbsWakeAck) { p.chipSleeping = false; break; }
++        if (t == kIbsWakeInd) { p.chipSleeping = false; const uint8_t a = kIbsWakeAck; (void)portSend(p, &a, 1, 50); }
++      }
++      p.chipSleeping = false;
++    }
++    return portSend(p, b, n, 2000) ? -1 : 0;
+   };
+   io.drain = [](void *c, unsigned ms) { return portDrain(*static_cast<PortSetup *>(c)->port, ms) ? -1 : 0; };
+   io.event = [](void *c, uint8_t *ev, size_t cap, unsigned ms) {
+@@ -484,6 +601,12 @@ inline SetupIo portSetupIo(PortSetup &ps)
+     return f && f->read ? f->read(f->ctx, name, off, to, n) : -1;
+   };
+   io.step = [](void *c, int step, const char *what) { announce(*static_cast<PortSetup *>(c)->port->hw, step, what); };
++  io.periEvent = [](void *c, uint8_t *typeOut, uint8_t *ev, size_t cap, unsigned ms) {
++    uint8_t t = 0;
++    const int n = portPeriEvent(*static_cast<PortSetup *>(c)->port, t, ev, cap, ms);
++    if (typeOut) *typeOut = t;
++    return n;
++  };
+   return io;
+ }
+ 
+@@ -750,8 +873,11 @@ inline int controllerUp(Bringup &b, const Hw &hw, const Options &o, const FwIo &
+   b.setup = SetupResult();
+   b.port.hw = &hw;
+   PortSetup ps{&b.port, &fw};
++  b.port.capturePeri = o.setup.wcn7861;
++  b.port.chipSleeping = false;
+   const SetupIo io = portSetupIo(ps);
+   const int rc = qcaSetup(io, o.setup, b.setup, nvm, nvmCap);
++  b.port.capturePeri = false;
+   if (rc) {
+     safeOff(b, hw, o);
+     return kBtSetup;
+diff --git a/drivers/soc/bluetooth/BtFirmware.c b/drivers/soc/bluetooth/BtFirmware.c
+index 9638283..3e01352 100644
+--- a/drivers/soc/bluetooth/BtFirmware.c
++++ b/drivers/soc/bluetooth/BtFirmware.c
+@@ -1,25 +1,24 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ /* Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 */
+-/* The firmware partition as Sm8750Wifi's WifiFirmware.c and Sm8750Power's Sm8750AdspFirmware.c read theirs (same repository, UPSTREAM;
+- * neither is modified): the GPT partition from NativeUfs, 4096-byte block reads with one block cached for the ends of a range, and
+- * package/Sm8750Power/FatVolume.c (compiled into this kext, not copied) over them. Only the ranges the caller asks for are read. */
+-#include <sys/param.h>
+-#include <sys/systm.h>
+-#include <IOKit/IOLib.h>
+-#include "FatVolume.h"
++/* Sm8750Bluetooth level 4: read-only FAT reader over NativeUfs (`bluetooth_a` / `bluetooth_b`, plus optional
++ * `modem_a` / `modem_b` for TB322FC WCN7861 `tmel_peach_20.elf`). */
+ #include "BtFirmware.h"
++#include "FatVolume.h"
++#include <IOKit/IOLib.h>
++#include <sys/errno.h>
++#include <string.h>
+ 
+-/* NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only. */
+ extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
+ extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
+ 
+ static const char *const kPartitions[] = {"bluetooth_a", "bluetooth_b"};
++static const char *const kModemPartitions[] = {"modem_a", "modem_b"};
+ static const char *const kDirectory = "image";
+ 
+ struct partition {
+     uint32_t lun;
+     uint64_t first;
+-    uint64_t cached;   /* the block in `block`; UINT64_MAX: none */
++    uint64_t cached;
+     uint8_t block[4096];
+ };
+ 
+@@ -27,6 +26,10 @@ static struct partition *gPart;
+ static FatVolume *gVolume;
+ static const char *gPartitionName;
+ 
++static struct partition *gModemPart;
++static FatVolume *gModemVolume;
++static const char *gModemPartitionName;
++
+ static int partitionRead(void *context, uint64_t offset, void *to, size_t length)
+ {
+     struct partition *p = context;
+@@ -58,37 +61,32 @@ static int partitionRead(void *context, uint64_t offset, void *to, size_t length
+     return 0;
+ }
+ 
+-int sm8750_bt_firmware_open(const char **partition)
++static int mount_candidate_list(const char *const *names, size_t count,
++                                struct partition **partOut, FatVolume **volOut, const char **nameOut)
+ {
+-    struct partition *p;
+-    FatVolume *v;
++    struct partition *p = IOMallocType(struct partition);
++    FatVolume *v = IOMallocType(FatVolume);
+     int rc = Sm8750BtFwNoPartition;
+-    unsigned i;
+-    if (gVolume) {
+-        if (partition) *partition = gPartitionName;
+-        return Sm8750BtFwOk;
+-    }
+-    p = IOMallocType(struct partition);
+-    v = IOMallocType(FatVolume);
++    size_t i;
+     if (!p || !v) {
+         if (p) IOFreeType(p, struct partition);
+         if (v) IOFreeType(v, FatVolume);
+         return Sm8750BtFwNoMemory;
+     }
+-    for (i = 0; i < sizeof kPartitions / sizeof kPartitions[0] && rc; ++i) {
++    for (i = 0; i < count && rc; ++i) {
+         uint64_t blocks = 0;
+-        if (!native_ufs_part_find(kPartitions[i], &p->lun, &p->first, &blocks)) {
+-            rc = Sm8750BtFwNotReady;   /* the UFS driver may simply not be up yet */
++        if (!native_ufs_part_find(names[i], &p->lun, &p->first, &blocks)) {
++            rc = Sm8750BtFwNotReady;
+             continue;
+         }
+         p->cached = UINT64_MAX;
+         const int fat = fat_mount_prefix(v, blocks * 4096, partitionRead, p);
+         rc = fat == FatReadError ? Sm8750BtFwReadError : fat ? Sm8750BtFwNotFat : Sm8750BtFwOk;
+         IOLog("Sm8750Bluetooth: bt-path3: firmware candidate %s (LUN %u, %llu blocks of 4 KiB): FAT status %d, result %d\n",
+-              kPartitions[i], p->lun, (unsigned long long)blocks, fat, rc);
++              names[i], p->lun, (unsigned long long)blocks, fat, rc);
+         if (!rc) {
+-            gPartitionName = kPartitions[i];
+-            IOLog("Sm8750Bluetooth: firmware partition %s (LUN %u, %llu blocks of 4 KiB)\n", kPartitions[i], p->lun,
++            *nameOut = names[i];
++            IOLog("Sm8750Bluetooth: firmware partition %s (LUN %u, %llu blocks of 4 KiB)\n", names[i], p->lun,
+                   (unsigned long long)blocks);
+             IOLog("Sm8750Bluetooth: bt-path3: bounded FAT%u prefix: sector %u, cluster %u, reachable clusters %u\n",
+                   v->fat32 ? 32 : 16, v->sector_bytes, v->cluster_bytes, v->clusters);
+@@ -99,31 +97,65 @@ int sm8750_bt_firmware_open(const char **partition)
+         IOFreeType(v, FatVolume);
+         return rc;
+     }
+-    gPart = p;
+-    gVolume = v;
++    *partOut = p;
++    *volOut = v;
++    return Sm8750BtFwOk;
++}
++
++int sm8750_bt_firmware_open(const char **partition)
++{
++    int rc;
++    if (gVolume) {
++        if (partition) *partition = gPartitionName;
++        return Sm8750BtFwOk;
++    }
++    rc = mount_candidate_list(kPartitions, sizeof kPartitions / sizeof kPartitions[0],
++                              &gPart, &gVolume, &gPartitionName);
++    if (rc) return rc;
++    if (!gModemVolume) {
++        (void)mount_candidate_list(kModemPartitions, sizeof kModemPartitions / sizeof kModemPartitions[0],
++                                   &gModemPart, &gModemVolume, &gModemPartitionName);
++    }
+     if (partition) *partition = gPartitionName;
+     return Sm8750BtFwOk;
+ }
+ 
+-/* image/<name>. */
+-static int open_file(const char *name, FatFile *file)
++static int try_open_in(FatVolume *vol, const char *dir, const char *name, FatFile *file)
+ {
+-    char path[64];
++    char path[96];
+     size_t n = 0, k;
+-    for (k = 0; kDirectory[k] && n + 1 < sizeof path; ++k) path[n++] = kDirectory[k];
++    if (!vol || !dir || !name) return Sm8750BtFwNotFound;
++    for (k = 0; dir[k] && n + 1 < sizeof path; ++k) path[n++] = dir[k];
++    if (n + 1 >= sizeof path) return Sm8750BtFwNotFound;
+     path[n++] = '/';
+     for (k = 0; name[k] && n + 1 < sizeof path; ++k) path[n++] = name[k];
+     path[n] = 0;
+-    if (fat_open(gVolume, path, file) || file->directory) return Sm8750BtFwNotFound;
++    if (fat_open(vol, path, file) || file->directory) return Sm8750BtFwNotFound;
+     return Sm8750BtFwOk;
+ }
+ 
++static int open_file(const char *name, FatVolume **volOut, FatFile *file)
++{
++    if (!gVolume || !name) return Sm8750BtFwNoPartition;
++    if (try_open_in(gVolume, kDirectory, name, file) == Sm8750BtFwOk) {
++        *volOut = gVolume;
++        return Sm8750BtFwOk;
++    }
++    if (gModemVolume) {
++        if (try_open_in(gModemVolume, kDirectory, name, file) == Sm8750BtFwOk ||
++            try_open_in(gModemVolume, "image/peach", name, file) == Sm8750BtFwOk) {
++            *volOut = gModemVolume;
++            return Sm8750BtFwOk;
++        }
++    }
++    return Sm8750BtFwNotFound;
++}
++
+ int sm8750_bt_firmware_stat(const char *name, uint32_t *bytes)
+ {
++    FatVolume *vol = NULL;
+     FatFile file;
+-    int rc;
+-    if (!gVolume || !name) return Sm8750BtFwNoPartition;
+-    rc = open_file(name, &file);
++    int rc = open_file(name, &vol, &file);
+     if (rc) return rc;
+     if (bytes) *bytes = file.size;
+     return Sm8750BtFwOk;
+@@ -131,17 +163,23 @@ int sm8750_bt_firmware_stat(const char *name, uint32_t *bytes)
+ 
+ int sm8750_bt_firmware_read(const char *name, uint64_t offset, void *to, size_t length)
+ {
++    FatVolume *vol = NULL;
+     FatFile file;
+     int rc;
+-    if (!gVolume || !name || !to) return Sm8750BtFwNoPartition;
+-    rc = open_file(name, &file);
++    if (!to) return Sm8750BtFwNoPartition;
++    rc = open_file(name, &vol, &file);
+     if (rc) return rc;
+     if (offset > file.size || length > file.size - offset) return Sm8750BtFwRange;
+-    return fat_read(gVolume, &file, offset, to, length) ? Sm8750BtFwReadError : Sm8750BtFwOk;
++    return fat_read(vol, &file, offset, to, length) ? Sm8750BtFwReadError : Sm8750BtFwOk;
+ }
+ 
+ void sm8750_bt_firmware_close(void)
+ {
++    if (gModemVolume) IOFreeType(gModemVolume, FatVolume);
++    if (gModemPart) IOFreeType(gModemPart, struct partition);
++    gModemVolume = NULL;
++    gModemPart = NULL;
++    gModemPartitionName = NULL;
+     if (gVolume) IOFreeType(gVolume, FatVolume);
+     if (gPart) IOFreeType(gPart, struct partition);
+     gVolume = NULL;
+diff --git a/drivers/soc/bluetooth/BtHw.h b/drivers/soc/bluetooth/BtHw.h
+index b1c86dd..9470bfc 100644
+--- a/drivers/soc/bluetooth/BtHw.h
++++ b/drivers/soc/bluetooth/BtHw.h
+@@ -136,7 +136,11 @@ constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;
+ // ---- the link and the controller ----
+ // DT max-speed 3200000; the controller starts at 115200 (Linux's init speed for every QCA UART part); the stock NVMs carry
+ // baud index 0x11 (3.2 Mbit/s). Hardware flow control (CTS/RTS) on both sides.
++#ifdef ELDEN_BT_WCN7861
++constexpr uint32_t kInitBaud = 115200, kOperBaud = 8000000;
++#else
+ constexpr uint32_t kInitBaud = 115200, kOperBaud = 3200000;
++#endif
+ // pwrseq-qcom-wcn's wcn7860 entry: the six rails (shared with Wi-Fi), then the enable pin high, then 50 ms before the chip
+ // answers; no gap between the two enable pins (its gpio_enable_delay is 0 for this part). Ubuntu runs Bluetooth with no RF
+ // clock vote on the PMU (K:f46f8386ed88).
+diff --git a/drivers/soc/bluetooth/ErhaiBtHciShim.h b/drivers/soc/bluetooth/ErhaiBtHciShim.h
+index 1b0437d..d87a0ad 100644
+--- a/drivers/soc/bluetooth/ErhaiBtHciShim.h
++++ b/drivers/soc/bluetooth/ErhaiBtHciShim.h
+@@ -107,6 +107,13 @@ struct ErhaiBtHciShim {
+   uint64_t lastLeMaskFrom = 0;
+   uint64_t lastLeMaskTo = 0;
+   uint64_t vscCount = 0;
++  uint16_t lastVscOp = 0;
++  uint8_t lastVscPlen = 0;
++  uint8_t lastVscP[6] = {};
++  uint8_t lastVscStatus = 0;
++  uint8_t lastVscEvLen = 0;
++  uint16_t lastTxOp = 0;
++  uint8_t lastTxPlen = 0;
+   uint64_t leAclPbFixed = 0;
+   uint64_t leReadySynth = 0;
+ 
+@@ -1022,12 +1029,38 @@ struct ErhaiBtHciShim {
+         evLen = 7u;
+       }
+       break;
++    case 0xfce2u:  // Broadcom Olympic VSCs (e.g. sub 0x42 DisableDiagDebugEventWakeUpAP) use _BCM_ByteStreamEventParser,
++    case 0xfc4du:  // which drops hlCb and stalls bluetoothd for 15s (VSCommandStall/247) if fewer than 2 bytes follow status.
++    case 0xfd1bu:
++    case 0xfd21u:
++    case 0xfe07u:
++    case 0xfe64u:
++      ev[6] = 0x01u;  // Unknown HCI Command with >= 2 echoed/zero bytes so _BCM_ByteStreamEventParser always invokes hlCb
++      if (opcode == 0xfce2u && plen >= 4u) {
++        ev[2] = 8u;
++        ev[7] = params[0];
++        ev[8] = params[1];
++        ev[9] = params[2];
++        ev[10] = params[3];
++        evLen = 11u;
++      } else {
++        ev[2] = 6u;
++        ev[7] = (params && plen >= 1u) ? params[0] : 0x00u;
++        ev[8] = (params && plen >= 2u) ? params[1] : 0x00u;
++        evLen = 9u;
++      }
++      break;
+     default:
+       ev[6] = 0x01u;  // Unknown HCI Command
+       ev[2] = 4u;
+       evLen = 7u;
+       break;
+     }
++    lastVscOp = opcode;
++    lastVscPlen = plen;
++    for (size_t i = 0; i < 6u; ++i) lastVscP[i] = (params && i < plen) ? params[i] : 0u;
++    lastVscStatus = ev[6];
++    lastVscEvLen = uint8_t(evLen);
+     if (!enqueueRx(ev, evLen)) return false;
+     ++vscCount;
+     return true;
+@@ -1152,6 +1185,10 @@ struct ErhaiBtHciShim {
+         txNeed = 0;
+         continue;
+       }
++      if (txBuf[0] == 0x01u && txHave >= 4u) {
++        lastTxOp = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
++        lastTxPlen = txBuf[3];
++      }
+       txReady = true;
+       return 1;
+     }
+diff --git a/drivers/soc/bluetooth/HciH4.h b/drivers/soc/bluetooth/HciH4.h
+index d0e4d3d..c5daf4f 100644
+--- a/drivers/soc/bluetooth/HciH4.h
++++ b/drivers/soc/bluetooth/HciH4.h
+@@ -14,7 +14,7 @@
+ namespace sm8750bt {
+ 
+ enum : uint8_t { kH4Command = 0x01, kH4Acl = 0x02, kH4Sco = 0x03, kH4Event = 0x04, kH4Iso = 0x05 };
+-enum : uint8_t { kIbsWakeAck = 0xfc, kIbsWakeInd = 0xfd, kIbsSleepInd = 0xfe };
++enum : uint8_t { kH4PeriCommand = 0x31, kH4PeriEvent = 0x34, kIbsWakeAck = 0xfc, kIbsWakeInd = 0xfd, kIbsSleepInd = 0xfe };
+ enum : uint8_t { kEvCommandComplete = 0x0e, kEvCommandStatus = 0x0f, kEvHardwareError = 0x10, kEvVendor = 0xff };
+ inline bool isIbs(uint8_t b) { return b == kIbsWakeAck || b == kIbsWakeInd || b == kIbsSleepInd; }
+ 
+@@ -116,6 +116,7 @@ class H4Decoder {
+     case kH4Sco: return 3;
+     case kH4Event: return 2;
+     case kH4Iso: return 4;
++    case kH4PeriEvent: return 3;
+     default: return 0;
+     }
+   }
+@@ -127,6 +128,7 @@ class H4Decoder {
+     case kH4Sco: return buf_[2];
+     case kH4Event: return buf_[1];
+     case kH4Iso: return le16(buf_ + 2) & 0x3fffu;
++    case kH4PeriEvent: return buf_[2];
+     default: return 0;
+     }
+   }
+diff --git a/drivers/soc/bluetooth/QcaCodec.h b/drivers/soc/bluetooth/QcaCodec.h
+index 1d99dc5..5916f5f 100644
+--- a/drivers/soc/bluetooth/QcaCodec.h
++++ b/drivers/soc/bluetooth/QcaCodec.h
+@@ -33,7 +33,7 @@ struct BaudCode {
+ constexpr BaudCode kBaudCodes[] = {{115200, 0x00},  {57600, 0x01},   {38400, 0x02},   {19200, 0x03},   {9600, 0x04},
+                                    {230400, 0x05},  {250000, 0x06},  {460800, 0x07},  {500000, 0x08},  {720000, 0x09},
+                                    {921600, 0x0a},  {1000000, 0x0b}, {1250000, 0x0c}, {2000000, 0x0d}, {3000000, 0x0e},
+-                                   {4000000, 0x0f}, {1600000, 0x10}, {3200000, 0x11}, {3500000, 0x12}};
++                                   {4000000, 0x0f}, {1600000, 0x10}, {3200000, 0x11}, {3500000, 0x12}, {8000000, 0x15}};
+ constexpr uint8_t kBaudCodeMax = 0x11;
+ inline int baudCode(uint32_t baud)
+ {
+@@ -183,6 +183,22 @@ inline bool nvmName(char *out, size_t cap, uint8_t rom, uint16_t bid)
+   if (bid == 0 || bid == 0xffff) return detail::put(out, cap, at, ".bin");
+   return detail::put(out, cap, at, ".b") && detail::hex(out, cap, at, bid, 2);
+ }
++inline bool rampatchNameWcn7861(char *out, size_t cap, uint8_t rom)
++{
++  size_t at = 0;
++  if (!cap) return false;
++  out[0] = 0;
++  return detail::put(out, cap, at, "brhbtfw") && detail::hex(out, cap, at, rom, 2) && detail::put(out, cap, at, ".tlv");
++}
++inline bool nvmNameWcn7861(char *out, size_t cap, uint8_t rom, uint16_t bid)
++{
++  size_t at = 0;
++  if (!cap) return false;
++  out[0] = 0;
++  if (!detail::put(out, cap, at, "brhbtnv") || !detail::hex(out, cap, at, rom, 2)) return false;
++  if (bid == 0 || bid == 0xffff) return detail::put(out, cap, at, ".bin");
++  return detail::put(out, cap, at, ".b") && detail::hex(out, cap, at, bid, 2);
++}
+ 
+ // ------------------------------------------------------------------------------------------------------- firmware files
+ // The rampatch is an ELF (".mbn", WCN7860) or a TLV patch; the NVM is a TLV file of tags. Download modes (btqca.h): 0 every segment
+@@ -250,7 +266,7 @@ struct NvmInfo {
+ };
+ // Patches the tags in place. ibs / deepSleep: 1 set the bit (what Linux always does), 0 clear it, -1 leave the file's value. The
+ // baud code is the speed the host will run at (Linux writes it unconditionally). Bounds as btqca's qca_tlv_check_data.
+-inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSleep)
++inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSleep, bool wcn7861 = false)
+ {
+   NvmInfo r;
+   if (n < 4) {
+@@ -310,21 +326,37 @@ inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSle
+       r.hci = true;
+       r.hciBefore = d[0];
+       r.baudBefore = d[1];
+-      if (ibs == 1) d[0] = uint8_t(d[0] | 0x80u);
+-      else if (ibs == 0) d[0] = uint8_t(d[0] & ~0x80u);
++      if (!wcn7861) {
++        if (ibs == 1) d[0] = uint8_t(d[0] | 0x80u);
++        else if (ibs == 0) d[0] = uint8_t(d[0] & ~0x80u);
++      }
+       d[1] = baud;
+       r.hciAfter = d[0];
+       r.baudAfter = d[1];
+     } else if (id == kTagDeepSleep) {
+-      if (tagLen < 1) {
+-        r.why = "the sleep tag is empty";
+-        return r;
++      if (wcn7861) {
++        if (tagLen < 2) {
++          r.why = "WCN7861 sleep tag shorter than two bytes";
++          return r;
++        }
++        r.sleep = true;
++        r.sleepBefore = d[1];
++        if (deepSleep == 1) d[0] = uint8_t(d[0] | 0x01u);
++        else if (deepSleep == 0) d[0] = uint8_t(d[0] & ~0x01u);
++        if (ibs == 1) d[1] = uint8_t(d[1] | 0x01u);
++        else if (ibs == 0) d[1] = uint8_t(d[1] & ~0x01u);
++        r.sleepAfter = d[1];
++      } else {
++        if (tagLen < 1) {
++          r.why = "the sleep tag is empty";
++          return r;
++        }
++        r.sleep = true;
++        r.sleepBefore = d[0];
++        if (deepSleep == 1) d[0] = uint8_t(d[0] | 0x01u);
++        else if (deepSleep == 0) d[0] = uint8_t(d[0] & ~0x01u);
++        r.sleepAfter = d[0];
+       }
+-      r.sleep = true;
+-      r.sleepBefore = d[0];
+-      if (deepSleep == 1) d[0] = uint8_t(d[0] | 0x01u);
+-      else if (deepSleep == 0) d[0] = uint8_t(d[0] & ~0x01u);
+-      r.sleepAfter = d[0];
+     }
+     idx += 12 + tagLen;
+   }
+@@ -358,12 +390,14 @@ struct SetupIo {
+   int (*fwSize)(void *ctx, const char *name, uint32_t *bytes) = nullptr;       // 0, or negative when the file is not there
+   int (*fwRead)(void *ctx, const char *name, uint32_t offset, uint8_t *to, uint32_t n) = nullptr;
+   void (*step)(void *ctx, int step, const char *what) = nullptr;
++  int (*periEvent)(void *ctx, uint8_t *typeOut, uint8_t *ev, size_t cap, unsigned timeoutMs) = nullptr;
+ };
+ struct SetupOptions {
+   uint32_t operBaud = 3200000;          // 0 or 115200: stay at the initial speed
+   bool peri = true;                     // the WCN7860 peripheral baud frame
+   bool resetFirst = true;               // HCI_Reset at 115200 before the version (no answer is not fatal)
+-  bool verifyBaud = true;               // read the version again at the new speed
++  bool verifyBaud = true;
++  bool wcn7861 = false;               // read the version again at the new speed
+   int ibs = 0, deepSleep = 0;           // NVM bits: 1 set (Linux), 0 clear (the first bring-up: no in-band sleep to serve), -1 keep
+   const uint8_t *address = nullptr;     // the unit's public address, display order, from a private source; never logged
+   unsigned commandMs = 3000, finalSegmentMs = 10000;
+@@ -429,7 +463,7 @@ struct Setup {
+   int waitFor(uint16_t opcode, CommandComplete &cc, unsigned timeoutMs)
+   {
+     r.lastOpcode = opcode;
+-    for (unsigned tries = 0; tries < 64; ++tries) {
++    for (unsigned tries = 0; tries < 256; ++tries) {
+       const int n = io.event(io.ctx, ev, sizeof ev, timeoutMs);
+       if (n < 0) return kSetupTransport;
+       if (n == 0) return kSetupTimeout;
+@@ -488,6 +522,309 @@ struct Setup {
+ };
+ }  // namespace detail
+ 
++
++namespace detail {
++
++struct PeriState {
++  Setup &s;
++  uint8_t *scratch;
++  size_t scratchCap;
++  uint8_t pkt[260] = {};
++  bool supported = false;
++  bool sleeping = false;
++  uint8_t notifyMask = 0;
++
++  void recordNotify(int n)
++  {
++    if (n < 7 || pkt[0] != 0 || pkt[1] != 0xff || pkt[3] != 0xf0) return;
++    if (pkt[4] == 3 && pkt[5] == 0 && pkt[6] == 0) notifyMask |= (1u << 1);
++    if (pkt[4] == 3 && pkt[5] == 0 && pkt[6] == 3) notifyMask |= (1u << 2);
++    if (pkt[4] == 2 && pkt[5] == 1 && pkt[6] == 1) notifyMask |= (1u << 3);
++  }
++
++  // Handle controller-initiated IBS bytes (0xfd -> immediately reply 0xfc; 0xfe -> mark sleeping).
++  int handleIbs(uint8_t type)
++  {
++    if (type == kIbsWakeInd) {
++      sleeping = false;
++      const uint8_t ack = kIbsWakeAck;
++      return s.io.send(s.io.ctx, &ack, 1) ? kSetupTransport : kSetupOk;
++    }
++    if (type == kIbsSleepInd) {
++      sleeping = true;
++      return kSetupOk;
++    }
++    if (type == kIbsWakeAck) {
++      sleeping = false;
++      return kSetupOk;
++    }
++    return kSetupOk;
++  }
++
++  int wake()
++  {
++    const uint8_t b = kIbsWakeInd;
++    if (s.io.send(s.io.ctx, &b, 1)) return kSetupTransport;
++    for (unsigned tries = 0; tries < 128; ++tries) {
++      uint8_t type = 0;
++      const int n = s.io.periEvent(s.io.ctx, &type, pkt, sizeof pkt, 150);
++      if (n < 0) return kSetupTransport;
++      if (n == 0) return kSetupTimeout;
++      if (type == kIbsWakeAck) {
++        sleeping = false;
++        return kSetupOk;
++      }
++      if (isIbs(type)) {
++        const int hrc = handleIbs(type);
++        if (hrc) return hrc;
++        continue;
++      }
++      if (type == kH4PeriEvent) recordNotify(n);
++    }
++    return kSetupTimeout;
++  }
++
++  int request(const uint8_t *cmd, size_t len, uint32_t newBaud, bool waitReply, uint8_t &statusOut)
++  {
++    statusOut = 0xff;
++    if (sleeping) {
++      const int wrc = wake();
++      if (wrc) return wrc;
++    }
++    const uint16_t expOp = le16(cmd + 2);
++    const uint8_t expSub = cmd[5];
++    const uint8_t expSsid = len > 6 ? cmd[6] : 0;
++
++    if (newBaud) {
++      if (s.io.hostFlow(s.io.ctx, false)) return kSetupTransport;
++    }
++    if (s.io.send(s.io.ctx, cmd, len)) {
++      if (newBaud) s.io.hostFlow(s.io.ctx, true);
++      return kSetupTransport;
++    }
++    if (newBaud) {
++      if (s.io.drain(s.io.ctx, 100)) {
++        s.io.hostFlow(s.io.ctx, true);
++        return kSetupTransport;
++      }
++      s.io.sleepMs(s.io.ctx, 20);
++      const int brc = s.io.hostBaud(s.io.ctx, newBaud);
++      const int frc = s.io.hostFlow(s.io.ctx, true);
++      if (brc || frc) return kSetupTransport;
++      s.r.baud = newBaud;
++    }
++    if (!waitReply) return kSetupOk;
++
++    for (unsigned tries = 0; tries < 512; ++tries) {
++      uint8_t type = 0;
++      const int n = s.io.periEvent(s.io.ctx, &type, pkt, sizeof pkt, 3000);
++      if (n < 0) return kSetupTransport;
++      if (n == 0) return kSetupTimeout;
++      if (isIbs(type)) {
++        const int hrc = handleIbs(type);
++        if (hrc) return hrc;
++        continue;
++      }
++      if (type != kH4PeriEvent) continue;
++      if (n < 7 || pkt[0] != 0 || pkt[1] != 0xff || pkt[3] != 0xf0) continue;
++
++      recordNotify(n);
++
++      if (expOp == 0xfff1u && expSub == 0 && n >= 9 && pkt[4] == 0 && le16(pkt + 7) == 0xfff1u) {
++        statusOut = pkt[5];
++        return kSetupOk;
++      }
++      if (n < 10 || pkt[4] != 1 || le16(pkt + 6) != expOp || pkt[9] != expSub) continue;
++      if (expOp == 0xfff0u) {
++        if (n < 11 || pkt[10] != expSsid) continue;
++        if (expSub == 5) {
++          supported = (pkt[8] == 0) && n >= 24 && le32(pkt + 11) == 0x21u && le16(pkt + 17) == 0x200u &&
++                      le32(pkt + 19) == 0x40210200u;
++        }
++      }
++      statusOut = pkt[8];
++      return kSetupOk;
++    }
++    return kSetupTimeout;
++  }
++
++  int waitNotify(unsigned notifyKind)
++  {
++    const uint8_t bit = uint8_t(1u << notifyKind);
++    if (notifyMask & bit) return kSetupOk;
++    for (unsigned tries = 0; tries < 512; ++tries) {
++      uint8_t type = 0;
++      const int n = s.io.periEvent(s.io.ctx, &type, pkt, sizeof pkt, 3000);
++      if (n < 0) return kSetupTransport;
++      if (n == 0) return kSetupTimeout;
++      if (isIbs(type)) {
++        const int hrc = handleIbs(type);
++        if (hrc) return hrc;
++        continue;
++      }
++      if (type != kH4PeriEvent) continue;
++      recordNotify(n);
++      if (notifyMask & bit) return kSetupOk;
++    }
++    return kSetupTimeout;
++  }
++
++  int downloadFile(const char *name, unsigned kind)
++  {
++    uint32_t size = 0;
++    if (s.io.fwSize(s.io.ctx, name, &size)) return kSetupNoFile;
++    if (size < 24 || size > 65536) return kSetupBadFile;
++
++    uint8_t head[24] = {};
++    if (s.io.fwRead(s.io.ctx, name, 0, head, sizeof head)) return kSetupBadFile;
++    if (kind == 2) {
++      if (head[0] != 0x7f || head[1] != 'E' || head[2] != 'L' || head[3] != 'F' || head[4] != 1 || head[5] != 1)
++        return kSetupBadFile;
++    } else {
++      const uint8_t expectType = kind == 1 ? 2 : 1;
++      if (head[0] != expectType || (le32(head) >> 8) != size - 4) return kSetupBadFile;
++      if (kind == 0 && (le16(head + 16) != 0x21u || le16(head + 18) != 0x200u || head[14] != 3)) return kSetupBadFile;
++    }
++
++    uint8_t *nvmCopy = nullptr;
++    if (kind == 1) {
++      if (size > scratchCap) return kSetupBadFile;
++      if (s.io.fwRead(s.io.ctx, name, 0, scratch, size)) return kSetupBadFile;
++      for (size_t off = 4; off < size;) {
++        if (size - off < 12) return kSetupBadFile;
++        const uint16_t tag = le16(scratch + off);
++        const uint16_t tlen = le16(scratch + off + 2);
++        if (tlen > size - off - 12 || ((tag == 17 || tag == 27) && tlen < 2)) return kSetupBadFile;
++        if (tag == 17) scratch[off + 13] = 0x15u;
++        if (tag == 27) scratch[off + 13] |= 0x01u;
++        off += 12 + tlen;
++      }
++      nvmCopy = scratch;
++    }
++
++    uint8_t cmd[kSegmentMax + 8] = {0x31, 0x00, 0xf0, 0xff, 0x00, 0x06, uint8_t(kind == 2 ? 3 : 0), 0x00};
++    for (uint32_t off = 0; off < size;) {
++      const uint32_t len = (size - off > kSegmentMax) ? kSegmentMax : (size - off);
++      cmd[4] = uint8_t(len + 3);
++      cmd[7] = uint8_t(len);
++      if (nvmCopy) {
++        for (uint32_t i = 0; i < len; ++i) cmd[8 + i] = nvmCopy[off + i];
++      } else {
++        if (s.io.fwRead(s.io.ctx, name, off, cmd + 8, len)) return kSetupBadFile;
++      }
++      const bool wait = (kind == 1) || (off + len == size);
++      uint8_t st = 0;
++      const int rc = request(cmd, len + 8, 0, wait, st);
++      if (rc) return rc;
++      if (wait && st != 0) {
++        s.r.lastStatus = st;
++        return kSetupStatus;
++      }
++      off += len;
++    }
++    return kSetupOk;
++  }
++
++  int run()
++  {
++    static constexpr uint8_t kCmdVersion[] = {0x31, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x00};
++    static constexpr uint8_t kCmdBaud8M[] = {0x31, 0x00, 0xf1, 0xff, 0x02, 0x02, 0x15};
++    static constexpr uint8_t kCmdArbitrate[] = {0x31, 0x00, 0xf0, 0xff, 0x03, 0x08, 0x00, 0x00};
++    static constexpr uint8_t kCmdReset[] = {0x31, 0x00, 0xf1, 0xff, 0x01, 0x03};
++    static constexpr uint8_t kCmdTme[] = {0x31, 0x00, 0xf0, 0xff, 0x03, 0x08, 0x03, 0x00};
++    static constexpr uint8_t kCmdTmeVersion[] = {0x31, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x03};
++    static constexpr uint8_t kCmdActivate[] = {0x31, 0x00, 0xf1, 0xff, 0x03, 0x00, 0x01, 0x01};
++    static constexpr uint8_t kPeriPatched = 0x17;
++
++    uint8_t st = 0;
++    s.announce(kStepPeriBaud, "WCN7861: wake + version + 8 Mbps");
++    int rc = wake();
++    if (rc) return rc;
++
++    supported = false;
++    rc = request(kCmdVersion, sizeof kCmdVersion, 0, true, st);
++    if (rc) return rc;
++    if (st != 0 || !supported) {
++      s.r.lastStatus = st;
++      return kSetupBadReply;
++    }
++
++    rc = request(kCmdBaud8M, sizeof kCmdBaud8M, 8000000u, true, st);
++    if (rc) return rc;
++    if (st != 1) {
++      s.r.lastStatus = st;
++      return kSetupBaud;
++    }
++
++    s.announce(kStepPeriBaud, "WCN7861: arbitrate + peri patch/NVM + reset");
++    rc = request(kCmdArbitrate, sizeof kCmdArbitrate, 0, true, st);
++    if (rc) return rc;
++    if (st == 0) {
++      notifyMask &= uint8_t(~(1u << 1));
++      rc = downloadFile("brhperifw20.tlv", 0);
++      if (rc) return rc;
++      rc = downloadFile("brhperinv20.bin", 1);
++      if (rc) return rc;
++      rc = request(kCmdReset, sizeof kCmdReset, 0, true, st);
++      if (rc) return rc;
++      if (st != 0) {
++        s.r.lastStatus = st;
++        return kSetupStatus;
++      }
++      rc = waitNotify(1);
++      if (rc) return rc;
++    } else if (st != kPeriPatched) {
++      s.r.lastStatus = st;
++      return kSetupStatus;
++    }
++
++    s.announce(kStepPeriBaud, "WCN7861: TME-L select + version + tmel_peach_20.elf");
++    rc = wake();
++    if (rc) return rc;
++    rc = request(kCmdTme, sizeof kCmdTme, 0, true, st);
++    if (rc) return rc;
++    if (st == 0 || st == kPeriPatched) {
++      const bool tmePatched = (st == kPeriPatched);
++      supported = false;
++      rc = request(kCmdTmeVersion, sizeof kCmdTmeVersion, 0, true, st);
++      if (rc) return rc;
++      if (st != 0 || !supported) {
++        s.r.lastStatus = st;
++        return kSetupBadReply;
++      }
++      if (!tmePatched) {
++        notifyMask &= uint8_t(~(1u << 2));
++        rc = downloadFile("tmel_peach_20.elf", 2);
++        if (rc) return rc;
++        s.announce(kStepPeriBaud, "WCN7861: waiting for TME-L ready notification");
++        rc = waitNotify(2);
++        if (rc) return rc;
++      }
++    } else if (st != 5 && st != 6) {
++      s.r.lastStatus = st;
++      return kSetupStatus;
++    }
++
++    s.announce(kStepPeriBaud, "WCN7861: activate BT subsystem");
++    notifyMask &= uint8_t(~(1u << 3));
++    rc = request(kCmdActivate, sizeof kCmdActivate, 0, true, st);
++    if (rc) return rc;
++    if (st == 0) {
++      s.announce(kStepPeriBaud, "WCN7861: waiting for BT activation notification");
++      rc = waitNotify(3);
++      if (rc) return rc;
++    } else if (st != kPeriPatched) {
++      s.r.lastStatus = st;
++      return kSetupStatus;
++    }
++
++    (void)wake();
++    return kSetupOk;
++  }
++};
++
++}  // namespace detail
++
+ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, uint8_t *nvmBuffer, size_t nvmCap)
+ {
+   if (!io.send || !io.drain || !io.event || !io.hostBaud || !io.hostFlow || !io.sleepMs || !io.fwSize || !io.fwRead || !nvmBuffer)
+@@ -496,7 +833,13 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
+   CommandComplete cc;
+   int e;
+ 
+-  if (o.resetFirst) {
++  if (o.wcn7861) {
++    if (!io.periEvent) return s.fail(kStepPeriBaud, kSetupArgument);
++    s.announce(kStepPeriBaud, "WCN7861 Brahma v2 peripheral setup (8 Mbps + peri patch/NVM + TME-L + activate)");
++    detail::PeriState ps{s, nvmBuffer, nvmCap};
++    e = ps.run();
++    if (e) return s.fail(kStepPeriBaud, e);
++  } else if (o.resetFirst) {
+     s.announce(kStepReset0, "HCI_Reset at 115200 (does the ROM answer?)");
+     e = s.command(cmdPlain(s.frame, sizeof s.frame, kOpReset), kOpReset, cc, o.commandMs);
+     if (e == kSetupTransport || e == kSetupArgument) return s.fail(kStepReset0, e);
+@@ -511,8 +854,10 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
+ 
+   const uint32_t target = o.operBaud ? o.operBaud : 115200u;
+   const int code = baudCode(target);
+-  if (code < 0 || code > kBaudCodeMax) return s.fail(kStepBaud, kSetupArgument);
+-  if (target != 115200u) {
++  const int maxBaudCode = o.wcn7861 ? 0x15 : int(kBaudCodeMax);
++  if (code < 0 || code > maxBaudCode) return s.fail(kStepBaud, kSetupArgument);
++  // WCN7861 Brahma v2 already switched UART to 8 Mbps during peripheral setup; sending 0xfc48 silences the controller.
++  if (target != 115200u && !o.wcn7861) {
+     if (o.peri) {
+       s.announce(kStepPeriBaud, "WCN7860: in-band wake, then the peripheral baud frame");
+       const uint8_t wake = kIbsWakeInd;
+@@ -541,7 +886,7 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
+   }
+ 
+   s.announce(kStepRampatch, "the rampatch, read from the firmware partition");
+-  if (!rampatchName(r.rampatch, sizeof r.rampatch, r.version.romCode)) return s.fail(kStepRampatch, kSetupArgument);
++  if (!(o.wcn7861 ? rampatchNameWcn7861(r.rampatch, sizeof r.rampatch, r.version.romCode) : rampatchName(r.rampatch, sizeof r.rampatch, r.version.romCode))) return s.fail(kStepRampatch, kSetupArgument);
+   uint32_t bytes = 0;
+   if (io.fwSize(io.ctx, r.rampatch, &bytes)) return s.fail(kStepRampatch, kSetupNoFile);
+   {
+@@ -561,15 +906,15 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
+   if (!r.boardIdRead) r.boardId = 0;
+ 
+   s.announce(kStepNvm, "the NVM, read from the firmware partition and patched");
+-  if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId)) return s.fail(kStepNvm, kSetupArgument);
++  if (!(o.wcn7861 ? nvmNameWcn7861(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId) : nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId))) return s.fail(kStepNvm, kSetupArgument);
+   if (io.fwSize(io.ctx, r.nvm, &bytes)) {
+-    if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, 0)) return s.fail(kStepNvm, kSetupArgument);
++    if (!(o.wcn7861 ? nvmNameWcn7861(r.nvm, sizeof r.nvm, r.version.romCode, 0) : nvmName(r.nvm, sizeof r.nvm, r.version.romCode, 0))) return s.fail(kStepNvm, kSetupArgument);
+     r.nvmFallback = true;
+     if (io.fwSize(io.ctx, r.nvm, &bytes)) return s.fail(kStepNvm, kSetupNoFile);
+   }
+   if (bytes > nvmCap || !bytes) return s.fail(kStepNvm, kSetupBadFile);
+   if (io.fwRead(io.ctx, r.nvm, 0, nvmBuffer, bytes)) return s.fail(kStepNvm, kSetupBadFile);
+-  r.nvmInfo = patchNvm(nvmBuffer, bytes, uint8_t(code), o.ibs, o.deepSleep);
++  r.nvmInfo = patchNvm(nvmBuffer, bytes, uint8_t(code), o.ibs, o.deepSleep, o.wcn7861);
+   if (!r.nvmInfo.ok) return s.fail(kStepNvm, kSetupBadFile);
+   r.nvmPlan = planDownload(nvmBuffer, bytes, bytes, true);
+   e = s.download(r.nvm, bytes, r.nvmPlan, nvmBuffer);
+diff --git a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
+index 3fdcc30..6d42dc3 100644
+--- a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
++++ b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
+@@ -738,6 +738,9 @@ Options bringupOptions(unsigned level, bool haveAddress)
+   o.setup.operBaud = kOperBaud;
+   o.setup.peri = true;
+   o.setup.resetFirst = true;
++#ifdef ELDEN_BT_WCN7861
++  o.setup.wcn7861 = true;
++#endif
+   o.setup.ibs = 0;     // in-band sleep is no byte protocol the Apple H4 client speaks
+   o.setup.deepSleep = 0;
+   o.setup.address = haveAddress ? gAddress : nullptr;
+@@ -1020,6 +1023,14 @@ void Sm8750Bluetooth::transportResult()
+ {
+   if (!fBootError) {
+     const bool freshBringup = (gB.port.raw != gStream);
++    gB.port.rawH4Type = 0;
++    gB.port.rawH4HdrNeed = 0;
++    gB.port.rawH4HdrGot = 0;
++    gB.port.rawH4BodyNeed = 0;
++    gB.port.pendingWakeAck = false;
++#ifdef ELDEN_BT_WCN7861
++    gB.port.capturePeri = true;
++#endif
+     gB.port.raw = gStream;
+     gB.port.rawCap = sizeof gStream;
+     // Reset shim/stream state only on a fresh bring-up so a repeated healthy power query keeps live LE handles intact.
+@@ -1039,7 +1050,7 @@ void Sm8750Bluetooth::transportResult()
+   setProperty("sm8750-bt-irq-active", fUartIrq.attached);
+   qbt_transport_boot_result(fBootError, gB.setup.build, kOperBaud);
+   setProperty("sm8750-bt-host-ready", fBootError == 0);
+-  note("bt-path1: H4 controller %s error=%d (fixed 3200000, IBS disabled)", fBootError ? "unavailable" : "ready", fBootError);
++  note("bt-path1: H4 controller %s error=%d (fixed %u, IBS disabled)", fBootError ? "unavailable" : "ready", fBootError, kOperBaud);
+ }
+ 
+ // LE Meta 0x3e: [0x3e][len][subevent][status][handle lo][handle hi]...; Disconnection Complete 0x05: [05][04][status][handle][reason].
+@@ -1082,7 +1093,15 @@ void Sm8750Bluetooth::pump()
+   Port &p = gB.port;
+   const bool attached = qbt_transport_active();
+   if (attached != fSessionActive) {
+-    if (!attached) fShim->resetSession();
++    if (!attached) {
++      note("bt-diag: close lastTx=%04x(len=%u) lastVsc=%04x(p=%02x%02x%02x%02x st=%02x ev=%u) scan=%u adv=%u rxAv=%zu rfPos=%zu txPend=%u pIbs=%u",
++           fShim->lastTxOp, fShim->lastTxPlen, fShim->lastVscOp,
++           fShim->lastVscP[0], fShim->lastVscP[1], fShim->lastVscP[2], fShim->lastVscP[3],
++           fShim->lastVscStatus, fShim->lastVscEvLen,
++           unsigned(fShim->scanTrans), unsigned(fShim->advRandTrans),
++           fShim->rxAvailable(), fShim->rxFramer.pos, qbt_transport_tx_pending(), p.ibs);
++      fShim->resetSession();
++    }
+     fSessionActive = attached;
+   }
+   auto deliverToTty = [&](const uint8_t *buf, size_t len) -> size_t {
+@@ -1103,7 +1122,7 @@ void Sm8750Bluetooth::pump()
+         ++fRxPackets;
+         if (type == kH4Event && bytes >= 5 && packet[0] == kEvCommandComplete) {
+           ++fCompletions;
+-          if (fCompletions <= 24)
++          if (fCompletions <= 64)
+             note("bt-path1: command complete opcode=%04x status=%02x", le16(packet + 3), bytes > 5 ? packet[5] : 255);
+         }
+         if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
+@@ -1122,8 +1141,16 @@ void Sm8750Bluetooth::pump()
+       drainShimRx();
+     }
+   };
++  auto serviceIbs = [&]() {
++    if (p.capturePeri && p.pendingWakeAck) {
++      p.pendingWakeAck = false;
++      const uint8_t ack = kIbsWakeAck;
++      (void)portSend(p, &ack, 1, 50);
++    }
++  };
+   flush();
+   (void)portPoll(p);
++  serviceIbs();
+   flush();
+   if (!attached) {
+     qbt_transport_finish_close();
+@@ -1140,6 +1167,12 @@ void Sm8750Bluetooth::pump()
+       });
+       if (!action) break;
+       if (action == 2) {
++        if (fShim->vscCount <= 32)
++          note("bt-vsc#%llu: op=%04x plen=%u p=%02x %02x %02x %02x %02x %02x -> st=%02x ev=%u",
++               (unsigned long long)fShim->vscCount, fShim->lastVscOp, fShim->lastVscPlen,
++               fShim->lastVscP[0], fShim->lastVscP[1], fShim->lastVscP[2],
++               fShim->lastVscP[3], fShim->lastVscP[4], fShim->lastVscP[5],
++               fShim->lastVscStatus, fShim->lastVscEvLen);
+         drainShimRx();
+         continue;
+       }
+@@ -1148,6 +1181,23 @@ void Sm8750Bluetooth::pump()
+         note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)fShim->lastLeMaskFrom,
+              (unsigned long long)fShim->lastLeMaskTo);
+       ++fTxPackets;
++      if (fTxPackets >= 30 && fTxPackets <= 64 && fShim->txBuf[0] == 0x01u && n >= 4u)
++        note("bt-tx#%llu: op=%04x plen=%u scan=%u adv=%u",
++             (unsigned long long)fTxPackets,
++             unsigned(uint16_t(fShim->txBuf[1]) | (uint16_t(fShim->txBuf[2]) << 8)),
++             unsigned(fShim->txBuf[3]), unsigned(fShim->scanTrans), unsigned(fShim->advRandTrans));
++      if (p.capturePeri && p.chipSleeping) {
++        const uint8_t wake = kIbsWakeInd;
++        (void)portSend(p, &wake, 1, 50);
++        const uint64_t waitEnd = nowUs() + 50000ULL;
++        while (p.chipSleeping && nowUs() < waitEnd) {
++          (void)portPoll(p);
++          serviceIbs();
++          if (!p.chipSleeping) break;
++          IODelay(200);
++        }
++        p.chipSleeping = false;
++      }
+       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
+       const int rc = portSend(p, fShim->txBuf, n, 1000);
+       fShim->consumeForwarded();
+@@ -1168,6 +1218,7 @@ void Sm8750Bluetooth::pump()
+         return;
+       }
+       (void)portPoll(p);
++      serviceIbs();
+       flush();
+     }
+     if (__atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE)) {
+@@ -1201,6 +1252,12 @@ void Sm8750Bluetooth::pump()
+     setProperty("sm8750-bt-h4-resyncs", framing.resyncs, 64);
+     setProperty("sm8750-bt-h4-oversized", framing.oversized, 64);
+     setProperty("sm8750-bt-h4-ibs", framing.ibs, 64);
++    char diagBuf[160];
++    snprintf(diagBuf, sizeof diagBuf, "tx=%04x vsc=%04x(%02x%02x%02x%02x->%02x) scan=%u adv=%u rxAv=%zu rf=%zu pIbs=%u",
++             fShim->lastTxOp, fShim->lastVscOp, fShim->lastVscP[0], fShim->lastVscP[1], fShim->lastVscP[2], fShim->lastVscP[3],
++             fShim->lastVscStatus, unsigned(fShim->scanTrans), unsigned(fShim->advRandTrans),
++             fShim->rxAvailable(), fShim->rxFramer.pos, p.ibs);
++    setProperty("sm8750-bt-diag", diagBuf);
+     note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu IBS=%llu",
+          p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports, (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts,
+          framing.resyncs, framing.oversized, framing.ibs);
+diff --git a/drivers/soc/bluetooth/tests/hci_shim.cpp b/drivers/soc/bluetooth/tests/hci_shim.cpp
+index 325f87e..34f15b5 100644
+--- a/drivers/soc/bluetooth/tests/hci_shim.cpp
++++ b/drivers/soc/bluetooth/tests/hci_shim.cpp
+@@ -330,7 +330,7 @@ static void testHfpScoVscRoutingAndFraming()
+   struct LiveVsc { uint16_t op; uint8_t plen; };
+   const LiveVsc liveUnknowns[] = {
+       {0xfc2eu, 0}, {0xfc4cu, 36}, {0xfc4eu, 4}, {0xff5eu, 4},
+-      {0xfd3cu, 8}, {0xfce9u, 14}, {0xfce2u, 8}, {0xfd47u, 3},
++      {0xfd3cu, 8}, {0xfce9u, 14}, {0xfd47u, 3},
+   };
+   Fifo txIn;
+   for (const auto &v : liveUnknowns) {
+@@ -345,14 +345,26 @@ static void testHfpScoVscRoutingAndFraming()
+   std::vector<uint8_t> toHost;
+   drainAllTx(shim, txIn, toCtrl, toHost);
+   assert(toCtrl.empty());
+-  assert(toHost.size() == 8u * 7u);
+-  for (size_t i = 0; i < 8u; ++i) {
++  assert(toHost.size() == 7u * 7u);
++  for (size_t i = 0; i < 7u; ++i) {
+     const uint8_t *ev = toHost.data() + i * 7u;
+     assert(ev[0] == 0x04 && ev[1] == 0x0e && ev[2] == 0x04 && ev[3] == 0x01);
+     assert(ev[4] == uint8_t(liveUnknowns[i].op & 0xffu) && ev[5] == uint8_t(liveUnknowns[i].op >> 8));
+     assert(ev[6] == 0x01u);  // Unknown HCI Command
+   }
+ 
++  // 1b. Broadcom _BCM_ByteStreamEventParser VSCs (0xfce2 Olympic sub 0x42 etc.) must return status 0x01
++  // with >= 2 payload bytes after status (evLen >= 9) so bluetoothd invokes hlCb instead of 15s VSCommandStall.
++  toHost.clear();
++  txIn.push({0x01, 0xe2, 0xfc, 0x05, 0x42, 0x00, 0x00, 0x00, 0x01});
++  txIn.push({0x01, 0x07, 0xfe, 0x02, 0x01, 0x00});
++  drainAllTx(shim, txIn, toCtrl, toHost);
++  assert(toCtrl.empty());
++  assert((toHost == std::vector<uint8_t>{
++      0x04, 0x0e, 0x08, 0x01, 0xe2, 0xfc, 0x01, 0x42, 0x00, 0x00, 0x00,
++      0x04, 0x0e, 0x06, 0x01, 0x07, 0xfe, 0x01, 0x01, 0x00,
++  }));
++
+   // 2. Documented Broadcom SCO/WBS VSCs (0xfc1c/0xfc1e/0xfc7e): valid lengths return 0x00, bad lengths return 0x12.
+   toHost.clear();
+   txIn.push({0x01, 0x1c, 0xfc, 0x05, 0x01, 0x02, 0x00, 0x00, 0x00});  // valid Write_SCO_PCM_INT_Param
+diff --git a/drivers/soc/dp/EldenFsa4480.h b/drivers/soc/dp/EldenFsa4480.h
+new file mode 100644
+index 0000000..f008f07
+--- /dev/null
++++ b/drivers/soc/dp/EldenFsa4480.h
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room ON Semi FSA4480 USB-C SBU/USB2 switch register model for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// Hardware contract: QUPv3 SE5 I2C (TLMM GPIO 52 SDA / GPIO 53 SCL):
++//   0x43 = connector@0 (long-edge USB 3.2 + DP Alt-Mode)
++//   0x42 = connector@1 (short-edge USB 2.0 + 68W PD)
++// DP-0 stage is strictly READ-ONLY: zero register writes are emitted on I2C.
++#pragma once
++#include <stdint.h>
++
++namespace sm8750dp {
++
++constexpr uint32_t kEldenTlmmBase = 0x0f100000u;
++constexpr unsigned kEldenFsa4480SdaGpio = 52u;
++constexpr unsigned kEldenFsa4480SclGpio = 53u;
++constexpr uint8_t kEldenFsa4480LongAddr = 0x43u;   // connector@0 (long-edge DP + USB3)
++constexpr uint8_t kEldenFsa4480ShortAddr = 0x42u;  // connector@1 (short-edge USB2 + PD)
++
++// FSA4480 register offsets (read-only subset in DP-0)
++constexpr uint8_t kFsa4480RegDeviceId = 0x00u;
++constexpr uint8_t kFsa4480RegSwitchEnable = 0x04u;
++constexpr uint8_t kFsa4480RegSwitchSelect = 0x05u;
++constexpr uint8_t kFsa4480RegSwitchStatus0 = 0x06u;
++constexpr uint8_t kFsa4480RegSwitchStatus1 = 0x07u;
++
++// FSA4480 SWITCH_ENABLE (0x04) bits
++constexpr uint8_t kFsa4480EnableDevice = 0x80u;  // BIT(7)
++constexpr uint8_t kFsa4480EnableSbu = 0x60u;     // GENMASK(6, 5)
++constexpr uint8_t kFsa4480EnableUsb = 0x18u;     // GENMASK(4, 3)
++
++// FSA4480 SWITCH_SELECT (0x05) bits
++constexpr uint8_t kFsa4480SelSbuReverse = 0x60u; // GENMASK(6, 5): SBU1<->SBU2 swap
++constexpr uint8_t kFsa4480SelUsb = 0x18u;        // GENMASK(4, 3): DN_L/DP_R to USB
++
++struct Fsa4480Plan {
++    bool valid = false;
++    uint8_t enable = 0;
++    uint8_t select = 0;
++};
++
++// Pure state-plan calculation for FSA4480 (replaces incompatible OnePlus WCD9390-USBSS wcdPlan).
++// orientation: 0 = normal (CC1), 1 = reverse (CC2), >1 = unknown/unplugged.
++constexpr Fsa4480Plan fsa4480Plan(bool dp, uint8_t orientation) {
++    if (!dp) {
++        // USB-only safe state: DEVICE_ENABLE | USB2 D+/D-, SBU disconnected.
++        return {true, uint8_t(kFsa4480EnableDevice | kFsa4480EnableUsb), kFsa4480SelUsb};
++    }
++    if (orientation > 1u) return {};
++    // DP Alt-Mode (Pin C/D/E/F): keep USB 2.0 D+/D- enabled and route SBU1/SBU2 for AUX.
++    const uint8_t en = uint8_t(kFsa4480EnableDevice | kFsa4480EnableUsb | kFsa4480EnableSbu);
++    const uint8_t sel = uint8_t(kFsa4480SelUsb | (orientation == 1u ? kFsa4480SelSbuReverse : 0u));
++    return {true, en, sel};
++}
++
++struct Fsa4480Snapshot {
++    bool valid = false;
++    uint8_t deviceId = 0;
++    uint8_t switchEnable = 0;
++    uint8_t switchSelect = 0;
++    uint8_t switchStatus0 = 0;
++    uint8_t switchStatus1 = 0;
++};
++
++constexpr bool fsa4480SbuEnabled(const Fsa4480Snapshot &s) {
++    return s.valid && ((s.switchEnable & kFsa4480EnableDevice) != 0) &&
++           ((s.switchEnable & kFsa4480EnableSbu) == kFsa4480EnableSbu);
++}
++
++constexpr bool fsa4480SbuReversed(const Fsa4480Snapshot &s) {
++    return s.valid && ((s.switchSelect & kFsa4480SelSbuReverse) == kFsa4480SelSbuReverse);
++}
++
++constexpr bool fsa4480UsbEnabled(const Fsa4480Snapshot &s) {
++    return s.valid && ((s.switchEnable & kFsa4480EnableDevice) != 0) &&
++           ((s.switchEnable & kFsa4480EnableUsb) == kFsa4480EnableUsb) &&
++           ((s.switchSelect & kFsa4480SelUsb) == kFsa4480SelUsb);
++}
++
++constexpr bool fsa4480MatchesPlan(const Fsa4480Snapshot &s, const Fsa4480Plan &p) {
++    if (!s.valid || !p.valid) return false;
++    constexpr uint8_t kEnableMask = uint8_t(kFsa4480EnableDevice | kFsa4480EnableSbu | kFsa4480EnableUsb);
++    constexpr uint8_t kSelectMask = uint8_t(kFsa4480SelSbuReverse | kFsa4480SelUsb);
++    return (s.switchEnable & kEnableMask) == (p.enable & kEnableMask) &&
++           (s.switchSelect & kSelectMask) == (p.select & kSelectMask);
++}
++
++}  // namespace sm8750dp
+diff --git a/drivers/soc/dp/Sm8750Dp.cpp b/drivers/soc/dp/Sm8750Dp.cpp
+index 59ddb6d..c8b4c4a 100644
+--- a/drivers/soc/dp/Sm8750Dp.cpp
++++ b/drivers/soc/dp/Sm8750Dp.cpp
+@@ -4,15 +4,213 @@
+ #include <IOKit/IOLib.h>
+ #include <Sm8750AdspContract.h>
+ #include "DpPort.h"
++#if defined(ERHAI_BOARD_ELDEN)
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOLocks.h>
++#include <pexpert/pexpert.h>
++#include <Sm8750BitI2c.h>
++#include "EldenFsa4480.h"
++
++namespace {
++struct TlmmPin {
++    IOMemoryMap *map = nullptr;
++    volatile uint32_t *base = nullptr;
++    uint32_t savedCtl = 0;
++    uint32_t savedIo = 0;
++    uint32_t releasedCtl = 0;
++
++    bool open(uint32_t addr) {
++        if (base) return true;
++        auto *desc = IOMemoryDescriptor::withPhysicalAddress(addr, 4096u, kIODirectionInOut);
++        if (!desc) return false;
++        map = desc->map(kIOMapInhibitCache);
++        desc->release();
++        if (!map) return false;
++        base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++        return base != nullptr;
++    }
++    void close() {
++        if (map) { map->release(); map = nullptr; }
++        base = nullptr;
++    }
++    uint32_t rd(unsigned off) const { return base[off >> 2]; }
++    void wr(unsigned off, uint32_t v) const {
++        base[off >> 2] = v;
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++};
++
++struct FsaReadOnlyBus {
++    TlmmPin sda, scl;
++    sm8750i2c::BitI2c master;
++    bool active = false;
++
++    static void drive(TlmmPin &p, bool release) {
++        p.wr(0u, release ? p.releasedCtl : (p.releasedCtl | 0x200u));
++    }
++
++    bool open() {
++        if (!sda.open(sm8750dp::kEldenTlmmBase + sm8750dp::kEldenFsa4480SdaGpio * 0x1000u) ||
++            !scl.open(sm8750dp::kEldenTlmmBase + sm8750dp::kEldenFsa4480SclGpio * 0x1000u)) {
++            sda.close();
++            scl.close();
++            return false;
++        }
++        sda.savedCtl = sda.rd(0u);
++        sda.savedIo = sda.rd(4u) & 2u;
++        scl.savedCtl = scl.rd(0u);
++        scl.savedIo = scl.rd(4u) & 2u;
++        // Preserve upper TLMM fields; switch to GPIO input with pull-up (func=0, pull=3).
++        sda.releasedCtl = (sda.savedCtl & ~0x3ffu) | 3u | ((sda.savedCtl & 0x800u) ? 0x1000u : 0u);
++        scl.releasedCtl = (scl.savedCtl & ~0x3ffu) | 3u | ((scl.savedCtl & 0x800u) ? 0x1000u : 0u);
++        if (!((sda.rd(4u) & 1u) && (scl.rd(4u) & 1u))) {
++            sda.close();
++            scl.close();
++            return false;
++        }
++        drive(sda, true);
++        sda.wr(4u, 0u);
++        drive(scl, true);
++        scl.wr(4u, 0u);
++        active = true;
++        master.configure({
++            this,
++            [](void *c, bool rel) { drive(static_cast<FsaReadOnlyBus *>(c)->sda, rel); },
++            [](void *c, bool rel) { drive(static_cast<FsaReadOnlyBus *>(c)->scl, rel); },
++            [](void *c) { return bool(static_cast<FsaReadOnlyBus *>(c)->sda.rd(4u) & 1u); },
++            [](void *c) { return bool(static_cast<FsaReadOnlyBus *>(c)->scl.rd(4u) & 1u); },
++            [](void *, unsigned us) { IODelay(us); },
++        }, 5u, 2000u);
++        IODelay(12u);
++        return true;
++    }
++
++    void close() {
++        if (active) {
++            drive(scl, true);
++            scl.wr(4u, scl.savedIo);
++            scl.wr(0u, scl.savedCtl);
++            drive(sda, true);
++            sda.wr(4u, sda.savedIo);
++            sda.wr(0u, sda.savedCtl);
++            active = false;
++        }
++        sda.close();
++        scl.close();
++    }
++
++    // Strictly READ-ONLY: only emits I2C writeRead(reg, 1 -> val, 1). Zero register writes.
++    sm8750i2c::I2c readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
++        return master.writeRead(addr, &reg, 1u, &out, 1u);
++    }
++
++    sm8750i2c::I2c probeSnapshot(uint8_t addr, sm8750dp::Fsa4480Snapshot &snap) {
++        snap = {};
++        uint8_t id = 0, en = 0, sel = 0, st0 = 0, st1 = 0;
++        auto rc = readReg(addr, sm8750dp::kFsa4480RegDeviceId, id);
++        if (rc != sm8750i2c::I2c::ok) return rc;
++        rc = readReg(addr, sm8750dp::kFsa4480RegSwitchEnable, en);
++        if (rc != sm8750i2c::I2c::ok) return rc;
++        rc = readReg(addr, sm8750dp::kFsa4480RegSwitchSelect, sel);
++        if (rc != sm8750i2c::I2c::ok) return rc;
++        rc = readReg(addr, sm8750dp::kFsa4480RegSwitchStatus0, st0);
++        if (rc != sm8750i2c::I2c::ok) return rc;
++        rc = readReg(addr, sm8750dp::kFsa4480RegSwitchStatus1, st1);
++        if (rc != sm8750i2c::I2c::ok) return rc;
++        snap.valid = true;
++        snap.deviceId = id;
++        snap.switchEnable = en;
++        snap.switchSelect = sel;
++        snap.switchStatus0 = st0;
++        snap.switchStatus1 = st1;
++        return sm8750i2c::I2c::ok;
++    }
++};
++}  // namespace
++#endif
++
+ class Sm8750Dp : public IOService {
+     OSDeclareDefaultStructors(Sm8750Dp)
+     sm8750dp::PortState ports[sm8750dp::kPorts];
++#if defined(ERHAI_BOARD_ELDEN)
++    IOLock *probeLock = nullptr;
++    uint32_t dpMode = 0;
++
++    void publishFsaSnapshot(const char *prefix, sm8750i2c::I2c rc, const sm8750dp::Fsa4480Snapshot &s) {
++        char k[64];
++        snprintf(k, sizeof(k), "%sProbeResult", prefix);
++        setProperty(k, sm8750i2c::i2cName(rc));
++        if (!s.valid) return;
++        snprintf(k, sizeof(k), "%sDeviceID", prefix); setProperty(k, s.deviceId, 32);
++        snprintf(k, sizeof(k), "%sSwitchEnable", prefix); setProperty(k, s.switchEnable, 32);
++        snprintf(k, sizeof(k), "%sSwitchSelect", prefix); setProperty(k, s.switchSelect, 32);
++        snprintf(k, sizeof(k), "%sSwitchStatus0", prefix); setProperty(k, s.switchStatus0, 32);
++        snprintf(k, sizeof(k), "%sSwitchStatus1", prefix); setProperty(k, s.switchStatus1, 32);
++        snprintf(k, sizeof(k), "%sUsbEnabled", prefix); setProperty(k, sm8750dp::fsa4480UsbEnabled(s) ? kOSBooleanTrue : kOSBooleanFalse);
++        snprintf(k, sizeof(k), "%sSbuEnabled", prefix); setProperty(k, sm8750dp::fsa4480SbuEnabled(s) ? kOSBooleanTrue : kOSBooleanFalse);
++        snprintf(k, sizeof(k), "%sSbuReversed", prefix); setProperty(k, sm8750dp::fsa4480SbuReversed(s) ? kOSBooleanTrue : kOSBooleanFalse);
++    }
++
++    void probeFsa4480Once(bool probeBoth) {
++        if (dpMode != 1u || !probeLock) return;
++        IOLockLock(probeLock);
++        FsaReadOnlyBus bus;
++        if (!bus.open()) {
++            setProperty("Fsa4480LongProbeResult", "bus unavailable");
++            if (probeBoth) setProperty("Fsa4480ShortProbeResult", "bus unavailable");
++            IOLockUnlock(probeLock);
++            return;
++        }
++        sm8750dp::Fsa4480Snapshot longSnap, shortSnap;
++        const auto rcLong = bus.probeSnapshot(sm8750dp::kEldenFsa4480LongAddr, longSnap);
++        sm8750i2c::I2c rcShort = sm8750i2c::I2c::ok;
++        if (probeBoth) rcShort = bus.probeSnapshot(sm8750dp::kEldenFsa4480ShortAddr, shortSnap);
++        bus.close();
++        IOLockUnlock(probeLock);
++        publishFsaSnapshot("Fsa4480Long", rcLong, longSnap);
++        if (probeBoth) publishFsaSnapshot("Fsa4480Short", rcShort, shortSnap);
++    }
++
++    void publishPortState(unsigned idx, const sm8750dp::PortState &s) {
++        char k[64];
++        snprintf(k, sizeof(k), "Port%uSeen", idx); setProperty(k, s.seen ? kOSBooleanTrue : kOSBooleanFalse);
++        snprintf(k, sizeof(k), "Port%uAttached", idx); setProperty(k, s.attached ? kOSBooleanTrue : kOSBooleanFalse);
++        snprintf(k, sizeof(k), "Port%uAltMode", idx); setProperty(k, s.dp ? kOSBooleanTrue : kOSBooleanFalse);
++        snprintf(k, sizeof(k), "Port%uHPD", idx); setProperty(k, s.hpd ? kOSBooleanTrue : kOSBooleanFalse);
++        snprintf(k, sizeof(k), "Port%uMux", idx); setProperty(k, sm8750dp::muxName(s.mux));
++        snprintf(k, sizeof(k), "Port%uOrientation", idx); setProperty(k, sm8750dp::orientationName(s.orientation));
++        snprintf(k, sizeof(k), "Port%uPin", idx); setProperty(k, s.pin, 32);
++        snprintf(k, sizeof(k), "Port%uSVID", idx); setProperty(k, s.svid, 32);
++        snprintf(k, sizeof(k), "Port%uEvents", idx); setProperty(k, s.events, 32);
++        snprintf(k, sizeof(k), "Port%uPlugs", idx); setProperty(k, s.plugs, 32);
++        snprintf(k, sizeof(k), "Port%uUnplugs", idx); setProperty(k, s.unplugs, 32);
++        snprintf(k, sizeof(k), "Port%uIrqs", idx); setProperty(k, s.irqs, 32);
++    }
++#endif
+     static void event(void *ctx, const Sm8750PortEvent *raw) {
+         auto *self = static_cast<Sm8750Dp *>(ctx);
+         auto e = sm8750dp::decodePortEvent(raw->data, raw->length);
+         if (!e.valid) return;
+         auto &state = self->ports[e.port];
+-        sm8750dp::portStep(state, e);
++        const auto step = sm8750dp::portStep(state, e);
++#if defined(ERHAI_BOARD_ELDEN)
++        self->publishPortState(e.port, state);
++        if (e.port == 0u) {
++            auto plan = sm8750dp::plugPlan(state);
++            self->setProperty("HPD", state.hpd ? kOSBooleanTrue : kOSBooleanFalse);
++            self->setProperty("AltMode", state.dp ? kOSBooleanTrue : kOSBooleanFalse);
++            self->setProperty("LaneCount", plan.lanes, 32);
++            self->setProperty("Orientation", state.orientation, 32);
++            auto mux = sm8750dp::fsa4480Plan(state.dp, state.orientation);
++            self->setProperty("SBUPlanValid", (mux.valid && (!state.dp || plan.drive)) ? kOSBooleanTrue : kOSBooleanFalse);
++            self->setProperty("SBUPlanEnable", mux.enable, 32);
++            self->setProperty("SBUPlanSelect", mux.select, 32);
++            if (self->dpMode == 1u && (step.changes & (sm8750dp::kChAttach | sm8750dp::kChDetach | sm8750dp::kChDpEnter | sm8750dp::kChDpExit | sm8750dp::kChHpdUp | sm8750dp::kChHpdDown))) {
++                self->probeFsa4480Once(false);
++            }
++        }
++#else
++        (void)step;
+         auto plan = sm8750dp::plugPlan(state);
+         self->setProperty("HPD", state.hpd ? kOSBooleanTrue : kOSBooleanFalse);
+         self->setProperty("AltMode", state.dp ? kOSBooleanTrue : kOSBooleanFalse);
+@@ -20,10 +218,23 @@ class Sm8750Dp : public IOService {
+         self->setProperty("Orientation", state.orientation, 32);
+         auto mux = sm8750dp::wcdPlan(state.dp, plan.usb3, state.orientation);
+         self->setProperty("SBUPlanValid", (mux.valid && (!state.dp || plan.drive)) ? kOSBooleanTrue : kOSBooleanFalse);
++#endif
+     }
+ public:
+     bool start(IOService *provider) override {
+         if (!IOService::start(provider)) return false;
++#if defined(ERHAI_BOARD_ELDEN)
++        uint32_t arg = 0;
++        PE_parse_boot_argn("elden-dp", &arg, sizeof(arg));
++        dpMode = (arg == 1u) ? 1u : 0u;
++        probeLock = IOLockAlloc();
++        setProperty("EldenDpMode", dpMode, 32);
++        setProperty("SBUController", "FSA4480");
++        IOLog("EldenDpFsa4480: started read-only DP-0 observer (elden-dp=%u, long=0x%02x short=0x%02x, gpio=%u/%u)\n",
++              dpMode, sm8750dp::kEldenFsa4480LongAddr, sm8750dp::kEldenFsa4480ShortAddr,
++              sm8750dp::kEldenFsa4480SdaGpio, sm8750dp::kEldenFsa4480SclGpio);
++        if (dpMode == 1u) probeFsa4480Once(true);
++#endif
+         static const Sm8750PortClient client = {event};
+         if (sm8750_port_events(&client, this) < 0) return false;
+         retain(); // PortEvents has no unregister API; callback owner is resident.
+diff --git a/drivers/soc/dp/compile.py b/drivers/soc/dp/compile.py
+index 1da42c6..5a6270d 100644
+--- a/drivers/soc/dp/compile.py
++++ b/drivers/soc/dp/compile.py
+@@ -1,9 +1,14 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: BSD-2-Clause-Patent
+ """Compile the native service using the pinned build environment."""
++import os
+ from pathlib import Path
+ import runpy
++
+ here = Path(__file__).resolve().parent
+-drivers = runpy.run_path('/project/tools/build-support/drivers.py')
+-drivers['compile_driver']('Sm8750Dp', [here/'Sm8750Dp.cpp'],
+-    [here], descriptor=here/'Sm8750Dp.json')
++drivers = runpy.run_path("/project/tools/build-support/drivers.py")
++board = os.environ.get("ERHAI_BOARD", "erhai")
++defines = ["ERHAI_BOARD_ELDEN=1"] if board == "elden" else []
++includes = [here, drivers["INCLUDE"]]
++drivers["compile_driver"]("Sm8750Dp", [here / "Sm8750Dp.cpp"],
++    includes, defines=defines, descriptor=here / "Sm8750Dp.json")
+diff --git a/drivers/soc/dp/tests/elden_fsa4480_host.cpp b/drivers/soc/dp/tests/elden_fsa4480_host.cpp
+new file mode 100644
+index 0000000..d7dfcbc
+--- /dev/null
++++ b/drivers/soc/dp/tests/elden_fsa4480_host.cpp
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdio>
++#include "DpPort.h"
++#include "EldenFsa4480.h"
++
++using namespace sm8750dp;
++
++int main() {
++    // 1. USB-only plan (orientation irrelevant, SBU off, USB2 on)
++    {
++        const auto p0 = fsa4480Plan(false, 0);
++        const auto p1 = fsa4480Plan(false, 1);
++        const auto px = fsa4480Plan(false, 0xff);
++        assert(p0.valid && p1.valid && px.valid);
++        assert(p0.enable == 0x98 && p0.select == 0x18);
++        assert(p1.enable == 0x98 && p1.select == 0x18);
++        assert(px.enable == 0x98 && px.select == 0x18);
++    }
++
++    // 2. DP Alt-Mode normal (CC1) vs reverse (CC2)
++    {
++        const auto norm = fsa4480Plan(true, 0);
++        assert(norm.valid && norm.enable == 0xf8 && norm.select == 0x18);
++        const auto rev = fsa4480Plan(true, 1);
++        assert(rev.valid && rev.enable == 0xf8 && rev.select == 0x78);
++        const auto bad = fsa4480Plan(true, 2);
++        assert(!bad.valid);
++    }
++
++    // 3. Read-only snapshot decoding & plan matching
++    {
++        Fsa4480Snapshot s = {true, 0x09, 0x98, 0x18, 0x05, 0x00};
++        assert(fsa4480UsbEnabled(s));
++        assert(!fsa4480SbuEnabled(s));
++        assert(!fsa4480SbuReversed(s));
++        assert(fsa4480MatchesPlan(s, fsa4480Plan(false, 0)));
++        assert(!fsa4480MatchesPlan(s, fsa4480Plan(true, 0)));
++
++        Fsa4480Snapshot dpRev = {true, 0x09, 0xf8, 0x78, 0x05, 0x0a};
++        assert(fsa4480UsbEnabled(dpRev));
++        assert(fsa4480SbuEnabled(dpRev));
++        assert(fsa4480SbuReversed(dpRev));
++        assert(fsa4480MatchesPlan(dpRev, fsa4480Plan(true, 1)));
++        assert(!fsa4480MatchesPlan(dpRev, fsa4480Plan(true, 0)));
++    }
++
++    // 4. Dual-port PMIC-GLINK 0x800c/0x16 decoding: port 0 (long-edge DP) vs port 1 (short-edge PD)
++    {
++        uint8_t msg0[32] = {};
++        // owner=0x800c, type=2, opcode=(0xff01<<16)|0x16
++        msg0[0]=0x0c; msg0[1]=0x80; msg0[4]=2; msg0[8]=0x16; msg0[10]=0x01; msg0[11]=0xff;
++        msg0[12]=0; // port 0 (long-edge)
++        msg0[13]=1; // reverse orientation
++        msg0[14]=kMuxUsb3Dp; // 2-lane DP + USB3
++        msg0[20]=uint8_t(4u | (1u << 6)); // Pin D, HPD high
++        const auto e0 = decodePortEvent(msg0, sizeof(msg0));
++        assert(e0.valid && e0.port == 0 && e0.dp && e0.hpd && e0.pin == 4 && e0.orientation == 1);
++        PortState st0;
++        const auto step0 = portStep(st0, e0);
++        assert((step0.changes & (kChAttach | kChDpEnter | kChHpdUp)) == (kChAttach | kChDpEnter | kChHpdUp));
++        const auto pl0 = plugPlan(st0);
++        assert(pl0.drive && pl0.lanes == 2 && pl0.usb3);
++        const auto fsa0 = fsa4480Plan(st0.dp, st0.orientation);
++        assert(fsa0.valid && fsa0.enable == 0xf8 && fsa0.select == 0x78);
++
++        // Short-edge port 1 USB-only attach must decode cleanly as port 1, non-DP
++        uint8_t msg1[32] = {};
++        msg1[0]=0x0c; msg1[1]=0x80; msg1[4]=2; msg1[8]=0x16;
++        msg1[12]=1; // port 1 (short-edge)
++        msg1[13]=0; // normal
++        msg1[14]=kMuxUsb3;
++        const auto e1 = decodePortEvent(msg1, sizeof(msg1));
++        assert(e1.valid && e1.port == 1 && !e1.dp && !e1.hpd);
++    }
++
++    std::puts("EldenFsa4480 DP-0 host tests: PASSED");
++    return 0;
++}
+diff --git a/drivers/soc/gpu/erhai/StockFirmware.h b/drivers/soc/gpu/erhai/StockFirmware.h
+index d64d039..ff573e8 100644
+--- a/drivers/soc/gpu/erhai/StockFirmware.h
++++ b/drivers/soc/gpu/erhai/StockFirmware.h
+@@ -6,5 +6,5 @@ static constexpr FirmwareFile kFiles[] = {
+     {"gen80000_gmu.bin", 88896, {0x1a, 0xd8, 0x17, 0x5e, 0x6c, 0xd0, 0x1e, 0xa7, 0x6c, 0x64, 0xd2, 0x0b, 0x83, 0x60, 0x00, 0x38, 0xc5, 0x2d, 0xd2, 0x98, 0x44, 0xb4, 0x8d, 0x57, 0xb1, 0x1b, 0x76, 0x9b, 0x03, 0x88, 0x63, 0xa5}},
+     {"gen80000_sqe.fw", 111892, {0x9c, 0x8f, 0x00, 0x9b, 0xea, 0x11, 0x2d, 0x7c, 0x06, 0xdd, 0x2c, 0xcb, 0x67, 0xe8, 0x89, 0x99, 0x94, 0x59, 0xe5, 0x3b, 0x92, 0xf0, 0xf4, 0x85, 0x9f, 0x5e, 0xa0, 0xdb, 0x06, 0x7a, 0xd6, 0xb5}},
+     {"gen80000_aqe.fw", 25340, {0xf0, 0x4c, 0xb9, 0x7e, 0x1e, 0x62, 0x9b, 0x90, 0x03, 0xa2, 0x6c, 0x56, 0x70, 0xb8, 0xf7, 0xe5, 0xb7, 0xbf, 0xec, 0xa9, 0x5d, 0x35, 0xb2, 0xab, 0xd5, 0x81, 0xfd, 0x86, 0x72, 0xef, 0xed, 0x20}},
+-    {"gen80000_zap.mbn", 12088, {0x06, 0xae, 0x28, 0x4f, 0xff, 0x4c, 0x95, 0x3b, 0xdd, 0x0d, 0xa2, 0xe6, 0x28, 0xa2, 0x8d, 0x53, 0x1c, 0xfa, 0x65, 0x03, 0xe6, 0xa9, 0x82, 0xfc, 0xbc, 0x3b, 0x7f, 0x75, 0xcc, 0x6b, 0x37, 0x46}},
++    {"gen80000_zap.mbn", 12088, {0xfe, 0x46, 0x4b, 0x22, 0x49, 0xe0, 0x3f, 0xbe, 0x9a, 0x60, 0xe1, 0x4e, 0x5c, 0xc7, 0xf3, 0x74, 0x7c, 0xab, 0xce, 0xc3, 0x4d, 0x16, 0x6b, 0xda, 0x22, 0x97, 0x26, 0x78, 0xc7, 0xc2, 0xdb, 0x47}},
+ };
+diff --git a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
+index e4bf435..a25641a 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
++++ b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
+@@ -2151,6 +2151,10 @@ bool repeaterTuning(bool host)
+ bool repeaterMode(bool host)
+ {
+   using namespace sm8750hw;
++  if (!(gArgs.coldSteps & cold::kStepRepeater)) {
++    note("hand-off: eUSB2 repeater %s mode skipped (cold-steps bit 1 off)", host ? "host" : "device");
++    return true;
++  }
+   const bool tuned = repeaterTuning(host);
+   const uint8_t value = host ? kRptClk19p2 : 0;
+   int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
+index d4c9720..ceede23 100644
+--- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
++++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
+@@ -444,7 +444,8 @@ void reportRepeater()
+   uint8_t st = 0, en = 0, fe = 0, fv = 0;
+   const int a = gSpmi.repeaterApid;
+   bool ok = spmiByte(a, kRepStatus, st) && spmiByte(a, kRepEnable, en) && spmiByte(a, kRepForceEn5, fe) && spmiByte(a, kRepForceVal5, fv);
+-  for (const auto &setting : erhaiusb::repeater) {
++  for (unsigned ri = 0; ri < erhaiusb::repeaterCount; ++ri) {
++    const auto &setting = erhaiusb::repeater[ri];
+     uint8_t value;
+     if (!spmiByte(a, setting.reg, value)) { ok = false; break; }
+     note("repeater tuning [%02x] = %02x (board %02x)", setting.reg, value, setting.value);
+diff --git a/drivers/soc/usb/host/board-header.py b/drivers/soc/usb/host/board-header.py
+index 3d9fdb2..b9d5bed 100644
+--- a/drivers/soc/usb/host/board-header.py
++++ b/drivers/soc/usb/host/board-header.py
+@@ -29,7 +29,8 @@ def main():
+     for name, (first, count) in taken.items():
+         if first < trace + 4 and trace < first + count:
+             raise SystemExit(f"trace_sdam_offset {trace:#x}..{trace + 3:#x} overlaps the {name} at {first:#x}")
+-    rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in usb["repeater"]["tuning"]]
++    tuning = usb["repeater"]["tuning"]
++    rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in tuning] or ["    {0x00, 0x00},"]
+     args.output.write_text("\n".join([
+         "// SPDX-License-Identifier: BSD-2-Clause-Patent",
+         "#pragma once",
+@@ -41,6 +42,7 @@ def main():
+         f"constexpr uint16_t traceSdamPpid = {stage0['sdam_ppid']:#x};",
+         f"constexpr uint8_t traceSdamOffset = {trace:#x};",
+         f"constexpr uint16_t ponLogPpids[] = {{{', '.join(f'{v:#x}' for v in mux['pon_log_ppids'])}}};",
++        f"constexpr unsigned repeaterCount = {len(tuning)};",
+         "constexpr struct { uint8_t reg, value; } repeater[] = {",
+         *rows, "};", "}", "",
+     ]))
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
+index 444b2cc..17bce4c 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
+@@ -435,7 +435,7 @@ struct VdevStart {
+ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start, bool restart)
+ {
+   wmiBegin(w, buffer, capacity, restart ? kWmiCmdVdevRestart : kWmiCmdVdevStart);
+-  uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, kWmiVdevStartWords);
++  uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, 32);
+   if (cmd) {
+     wmiPut(cmd, 0, start.vdevId);
+     wmiPut(cmd, 2, start.beaconIntervalTu);
+@@ -469,6 +469,10 @@ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t ca
+     wmiPut(channel, 5, power << 8);
+   }
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no notice-of-absence descriptors
++  // TB322FC OEM vdev_start_add_mlo_params: 12-byte disabled non-MLO structure (tag 0x3d6) + empty partner array
++  uint8_t *mlo = wmiTlv(w, kWmiTagArrayStruct, 12);
++  if (mlo) wmiPut(mlo, 0, (0x3d6u << 16) | 8u);
++  (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no partner links
+   return wmiEnd(w);
+ }
+ 
+@@ -500,7 +504,7 @@ inline uint32_t assocBuildVdevUp(WmiWriter &w, uint8_t *buffer, uint32_t capacit
+                                  const uint8_t *bssid)
+ {
+   wmiBegin(w, buffer, capacity, kWmiCmdVdevUp);
+-  uint8_t *cmd = wmiStruct(w, kWmiTagVdevUpCmd, kWmiVdevUpWords);
++  uint8_t *cmd = wmiStruct(w, kWmiTagVdevUpCmd, 9);
+   if (cmd) {
+     wmiPut(cmd, 0, vdevId);
+     wmiPut(cmd, 1, aid);
+@@ -693,7 +697,7 @@ struct PeerAssoc {
+ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const PeerAssoc &assoc)
+ {
+   wmiBegin(w, buffer, capacity, kWmiCmdPeerAssoc);
+-  uint8_t *cmd = wmiStruct(w, kWmiTagPeerAssocCmd, kWmiPeerAssocWords);
++  uint8_t *cmd = wmiStruct(w, kWmiTagPeerAssocCmd, 62);
+   if (cmd) {
+     for (unsigned i = 0; i < 6; ++i) cmd[0 * 4 + i] = assoc.peer[i];
+     wmiPut(cmd, 2, assoc.vdevId);
+@@ -753,9 +757,12 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
+     wmiPut(heSets, 3u * i + 1, assoc.heRxMcs[i]);
+     wmiPut(heSets, 3u * i + 2, assoc.heTxMcs[i]);
+   }
+-  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link parameters
++  // TB322FC OEM peer_assoc_add_mlo_params: 68-byte disabled non-MLO structure (tag 0x3d0)
++  uint8_t *mlo = wmiTlv(w, kWmiTagArrayStruct, 68);
++  if (mlo) wmiPut(mlo, 0, (0x3d0u << 16) | 64u);
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no EHT rate sets
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link partners
++  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no TID-to-link map
+   return wmiEnd(w);
+ }
+ 
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
+index 0b9262a..617f95d 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
+@@ -147,7 +147,7 @@ struct DpStats {
+ };
+ 
+ struct Dp {
+-  CeRing tcl, txComp, reo, reoExc, rel3, idle, linkReturn;
++  CeRing tcl, txComp, tcl1, txComp1, tcl2, txComp2, reo, reoExc, rel3, idle, linkReturn;
+   uint8_t *linkVa = nullptr;
+   uint64_t linkBus = 0;
+   uint32_t linkDescs = 0;
+@@ -267,11 +267,26 @@ inline uint32_t cookieOf(const uint8_t *e) { return get32(e + 4) >> 12; }
+ inline uint32_t rbmOf(const uint8_t *e) { return (get32(e + 4) >> 8) & 0xfu; }
+ inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(get32(e + 4) & 0xffu) << 32; }
+ 
++// WCN7861 idle-link cookie layout (matches idle-list population):
++//   cookie = (((index / 32) + 0x400) << 9) | (index & 31)
++inline bool decodeLinkCookie(uint32_t cookie, uint32_t linkDescs, uint32_t &indexOut)
++{
++  const uint32_t page = cookie >> 9;
++  if (page < 0x400u) return false;
++  const uint32_t slot = cookie & 0x1ffu;
++  if (slot >= 32u) return false;
++  const uint32_t index = (page - 0x400u) * 32u + slot;
++  if (index >= linkDescs) return false;
++  indexOut = index;
++  return true;
++}
++
+ inline bool isOwnedLinkDesc(const Dp &dp, const uint8_t *e)
+ {
+   if (!(get32(e + 28) & kDpReoBufTypeLinkDesc) || !dp.linkVa) return false;
+-  const uint32_t index = cookieOf(e);
+-  return index < dp.linkDescs && rbmOf(e) == kDpRbmIdleDescDev0 &&
++  uint32_t index = 0;
++  if (!decodeLinkCookie(cookieOf(e), dp.linkDescs, index)) return false;
++  return rbmOf(e) == kDpRbmIdleDescDev0 &&
+          addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
+ }
+ 
+@@ -292,8 +307,9 @@ inline bool reoExcPending(const Dp &dp)
+ inline bool isOwnedLinkAddr(const Dp &dp, const uint8_t *bufAddr)
+ {
+   if (!dp.linkVa || !bufAddr) return false;
+-  const uint32_t index = cookieOf(bufAddr);
+-  return index < dp.linkDescs && rbmOf(bufAddr) == kDpRbmIdleDescDev0 &&
++  uint32_t index = 0;
++  if (!decodeLinkCookie(cookieOf(bufAddr), dp.linkDescs, index)) return false;
++  return rbmOf(bufAddr) == kDpRbmIdleDescDev0 &&
+          addrOf(bufAddr) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
+ }
+ 
+@@ -302,7 +318,9 @@ inline uint32_t countOwnedLinkChain(const Dp &dp, const uint8_t *firstBufAddr)
+ {
+   auto nextOf = [&](const uint8_t *p) -> const uint8_t * {
+     if (!p || !isOwnedLinkAddr(dp, p)) return nullptr;
+-    return dp.linkVa + uint64_t(cookieOf(p)) * kDpLinkDescBytes + kDpLinkNextAt;
++    uint32_t index = 0;
++    if (!decodeLinkCookie(cookieOf(p), dp.linkDescs, index)) return nullptr;
++    return dp.linkVa + uint64_t(index) * kDpLinkDescBytes + kDpLinkNextAt;
+   };
+   const uint8_t *slow = firstBufAddr;
+   const uint8_t *fast = nextOf(firstBufAddr);
+@@ -357,12 +375,19 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
+   renew(dp);
+   dp.rx = rx;
+   uint64_t pointersBus = 0;
+-  uint8_t *pointers = arenaAlloc(arena, 4 * 8, &pointersBus);
++  uint8_t *pointers = arenaAlloc(arena, 4 * 16, &pointersBus);
+   if (!pointers) return false;
+   uint32_t index = 0;
+   if (!plan(dp.tcl, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0, kDpTcl1R2, 0, pointers, pointersBus, index) ||
+       !plan(dp.txComp, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0, kDpWbm2Sw0R2, kDpRingIdWbm2Sw0, pointers,
+             pointersBus, index) ||
++      !plan(dp.tcl1, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 0x78, kDpTcl1R2 + 8, 0, pointers, pointersBus, index) ||
++      !plan(dp.txComp1, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 4 * kDpWbm2SwR0Stride,
++            kDpWbm2Sw0R2 + 4 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 4, pointers, pointersBus, index) ||
++      !plan(dp.tcl2, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 2 * 0x78, kDpTcl1R2 + 2 * 8, 0, pointers, pointersBus,
++            index) ||
++      !plan(dp.txComp2, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 2 * kDpWbm2SwR0Stride,
++            kDpWbm2Sw0R2 + 2 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 2, pointers, pointersBus, index) ||
+       !plan(dp.reo, arena, kDpReoEntries, kDpReoEntryWords, kDpReo2Sw1R0, kDpReo2Sw1R2, kDpRingIdReo2Sw1, pointers, pointersBus,
+             index) ||
+       !plan(dp.reoExc, arena, kDpReoExcEntries, kDpReoEntryWords, kDpReo2Sw0R0, kDpReo2Sw0R2, kDpRingIdReo2Sw0, pointers,
+@@ -370,7 +395,7 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
+       !plan(dp.rel3, arena, kDpRelEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 3 * kDpWbm2SwR0Stride,
+             kDpWbm2Sw0R2 + 3 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 3, pointers, pointersBus, index) ||
+       !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index) ||
+-      !plan(dp.linkReturn, arena, kDpLinkReturnEntries, kDpWbmEntryWords, kDpSw2Wbm0R0, kDpSw2Wbm0R2, 0, pointers,
++      !plan(dp.linkReturn, arena, 128, kDpWbmEntryWords, kDpSw2Wbm0R0, kDpSw2Wbm0R2, 121, pointers,
+             pointersBus, index))
+     return false;
+   dp.linkDescs = kDpIdleEntries - 1;
+@@ -454,16 +479,27 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace
+   dp.rxInContinuation = false;
+   dp.rxAmsduActive = false;
+   dp.rxAmsduMpdu = DpMpduMeta{};
+-  for (uint32_t block = 0; block < kDpBlocks; ++block) {
+-    if (block > lastBlock) return;
++  const uint32_t order[kDpBlocks] = {kDpBlockProbe, kDpBlockIdle, kDpBlockTcl, kDpBlockTxComp, kDpBlockReo,
++                                     kDpBlockReoExc, kDpBlockRel, kDpBlockReoSetup};
++  for (uint32_t position = 0; position < kDpBlocks; ++position) {
++    const uint32_t block = order[position];
++    if (position > lastBlock) return;
+     trace(block);
+     switch (block) {
+     case kDpBlockProbe:
+       dp.probeGen = io.read(io.ctx, kDpReoGenEnable);
+       dp.probeIdleMisc = io.read(io.ctx, kDpIdleLinkR0 + kRingMisc);
+       break;
+-    case kDpBlockTcl: program(dp, io, dp.tcl, true); break;
+-    case kDpBlockTxComp: program(dp, io, dp.txComp, false); break;
++    case kDpBlockTcl:
++      program(dp, io, dp.tcl, true);
++      program(dp, io, dp.tcl1, true);
++      program(dp, io, dp.tcl2, true);
++      break;
++    case kDpBlockTxComp:
++      program(dp, io, dp.txComp, false);
++      program(dp, io, dp.txComp1, false);
++      program(dp, io, dp.txComp2, false);
++      break;
+     case kDpBlockReo: program(dp, io, dp.reo, false); break;
+     case kDpBlockReoExc: program(dp, io, dp.reoExc, false); break;
+     case kDpBlockRel: program(dp, io, dp.rel3, false); break;
+@@ -474,7 +510,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace
+         uint8_t *e = dp.idle.va + i * dp.idle.words * 4;
+         const uint64_t bus = dp.linkBus + uint64_t(i) * kDpLinkDescBytes;
+         put32(e, uint32_t(bus & 0xffffffffu));
+-        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);
++        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | ((((i / 32u) + 0x400u) << 9) | (i & 31u)) << 12);
+       }
+       dp.idle.ours = dp.linkDescs;
+       dmaWmb();
+@@ -500,7 +536,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace
+     }
+     default: break;
+     }
+-    dp.blocksDone = block + 1;
++    dp.blocksDone = position + 1;
+   }
+   dp.programmed = true;
+ }
+@@ -593,10 +629,11 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
+     } else {
+       ++dp.st.txOtherRelease;
+     }
+-    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+-      dp.tx[cookie].busy = false;
+-      dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
+-      dp.freeTx = cookie;
++    if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && addrOf(e) == dp.tx[cookie - 1u].bus) {
++      const uint32_t idx = cookie - 1u;
++      dp.tx[idx].busy = false;
++      dp.tx[idx].nextFree = uint16_t(dp.freeTx);
++      dp.freeTx = idx;
+     } else ++dp.st.txBadCookie;
+     r.ours = (r.ours + 1) % r.entries;
+     moved = true;
+@@ -671,11 +708,11 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
+   b.busy = true;
+   uint8_t *e = r.va + r.ours * r.words * 4;
+   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
+-  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
++  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer + 1u) & 0xfffffu) << 12);
+   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
+   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
+   put32(e + 16, (length & 0xffffu) | dpTclCksumBits(csumFlags));               // no offset, not to the firmware
+-  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
++  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | ((dp.pdevId & 0x3u) << kDpTclPmacShift) | (dp.vdevId & 0xffu) << kDpTclVdevShift);
+   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
+   put32(e + 28, 0);
+   r.ours = (r.ours + 1) % r.entries;
+@@ -1087,7 +1124,11 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
+         continue;
+       }
+       ++dp.st.excLinks;
+-      const uint32_t index = cookieOf(e);
++      uint32_t index = 0;
++      if (!decodeLinkCookie(cookieOf(e), dp.linkDescs, index)) {
++        ++dp.st.excLinkForeign;
++        continue;
++      }
+       const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+       for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+         const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+@@ -1192,7 +1233,8 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
+         bool contFirst = false;
+         bool contPoisoned = false;
+         for (uint32_t hop = 0; hop < ownedChain; ++hop) {
+-          const uint32_t index = curHi >> 12;
++          uint32_t index = 0;
++          if (!decodeLinkCookie(curHi >> 12, dp.linkDescs, index)) break;
+           const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+           const uint32_t nextLo = get32(link + kDpLinkNextAt + 0);
+           const uint32_t nextHi = get32(link + kDpLinkNextAt + 4);
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
+index d7f437b..8239925 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
+@@ -201,7 +201,8 @@ inline void httFill(HttRx &rx)
+ inline uint32_t httBuildSrngSetup(uint8_t *at, uint32_t capacity, const HttRing &r)
+ {
+   using namespace httdetail;
+-  const uint32_t bytes = kHttSrngSetupWords * 4;
++  // TB322FC (elden) amss20.bin expects 56-byte htt_srng_setup (word 13 = 0).
++  const uint32_t bytes = (kHttSrngSetupWords + 1) * 4;
+   if (!at || capacity < bytes || !r.planned) return 0;
+   for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+   put32(at + 0, kHttMsgSrngSetup | (r.radio & 0xffu) << 8 | (r.htt & 0xffu) << 16 | (r.kind & 0xffu) << 24);
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
+index 17dd484..8e4575f 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
+@@ -1078,7 +1078,8 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
+ constexpr uint32_t kDpTclBankConfig = 0x00a4408c;
+ constexpr uint32_t kDpBankEncapEthernet = 2u << 1, kDpBankIndexLookup = 1u << 9, kDpBankAddrY = 1u << 11,
+                    kDpBankVdevCheck = 1u << 14;
+-constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup | kDpBankAddrY | kDpBankVdevCheck;
++// TB322FC (elden) OEM STA index bank 0x00000204 (clears AddrY & VdevCheck per elden r92/r98).
++constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup;
+ // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
+ // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
+ // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
+index e316a3d..27750c6 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
+@@ -342,7 +342,9 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask)
+   wmiPut(cfg, 43, kWmiCfgFlag1);
+   wmiPut(cfg, 53, kWmiCfgUsePdevId);
+   wmiPut(cfg, 56, kWmiCfgPeerMapUnmapVersion);
+-  wmiPut(cfg, 67, kWmiCfgFlags2);
++  // TB322FC (elden r55/r98): flags2 = CALC_NEXT_DTIM(1<<9) | PEER_METADATA_V1B(2<<4), hostSvc = REG_CC_EXT(1<<4)
++  wmiPut(cfg, 67, (1u << 9) | (2u << 4));
++  wmiPut(cfg, 68, 1u << 4);
+ }
+ 
+ // The initialisation command: the fixed structure (its host interface versions are all zero, which is what this firmware's own
+@@ -450,6 +452,8 @@ inline uint32_t wmiBuildVdevCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t
+       wmiPut(entry + 4, 1, chains ? chains : 1);
+       wmiPut(entry + 4, 2, chains ? chains : 1);
+     }
++  // TB322FC (elden r55): trailing empty array TLV on VDEV_CREATE
++  (void)wmiTlv(w, kWmiTagArrayStruct, 0);
+   return wmiEnd(w);
+ }
+ 
