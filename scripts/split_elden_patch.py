@@ -18,7 +18,13 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("01-board-and-pins.patch", ("boards/", "pins/", "image/")),
     (
         "02-display-dpu-backlight.patch",
-        ("drivers/board/erhai/backlight/", "drivers/soc/display/", "userland/gop-shot/"),
+        (
+            "drivers/board/erhai/backlight/",
+            "drivers/common/include/",
+            "drivers/soc/display/",
+            "drivers/soc/frametrace/",
+            "userland/gop-shot/",
+        ),
     ),
     ("03-touch-pen-vkbd.patch", ("drivers/board/erhai/touch/",)),
     (

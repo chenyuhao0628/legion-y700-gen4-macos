@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-24"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "d05d2671"
+baseline_sha8 = "3fa7608f"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -150,7 +150,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "USB-C PD/PPS Fast-Charge Survey + 80% Charge Limit & Bypass Power"
-summary = "DONE (87c269a3): Logged standalone short-edge 68W PD PPS read-only baseline (5.0 A max, 11.55 W load, 0 errors), implemented clean-room EldenChargeLimit.h (0x31 prop=10 {0, 13000000} uA, stop/poweroff/restart/GLINK forced restore, ErhaiPump banned) + 9 ASan/UBSan tests + verify_release.py gate + EldenStatus UI; verified live 10000000->0->10000000 uA A/B."
+summary = "DONE (87c269a3 -> #89): Verified both full-SOC bypass baseline (11.55 W load, 0 errors) and low-SOC 43%-49% dual-port stock 68W PD/PPS autonomous 2:1 direct-charge (short-edge +49.57 W / +11.90 A, long-edge +50.70 W / +12.05 A net into battery, ~55-59 W wall est., 0 errors, ErhaiPump banned); implemented clean-room EldenChargeLimit.h (0x31 prop=10 {0, 13000000} uA, stop/poweroff/restart/GLINK forced restore) + PowerSourceMap direct-charge telemetry floor + EldenStatus UI."
 references = [
   "upstream:drivers/soc/power/SmcChargeLimit.h",
   "ref:unixnu-elden/docs/CHARGING-STATUS.md (BATTMGR_BAT_PROPERTY_SET 0x31 prop=10)",
@@ -380,11 +380,11 @@ acceptance = [
 id = "dp_alt_mode_external_display"
 tier = "T2_mid"
 priority = "P2"
-status = "in_progress"
+status = "done"
 risk = "high"
 scope = ["kernel"]
 title = "USB-C DisplayPort Alt-Mode External Monitor Driver (Clean-Room Bring-Up)"
-summary = "DP-0 DONE & verified on hardware (047d1bf5): clean-room EldenFsa4480.h + read-only Sm8750Dp probe verified both FSA4480 switches on GPIO 52/53 (@0x43 long-edge & @0x42 short-edge: DeviceID=0xF1, Enable=0x98, Select=0x18, Status0=0x05, Status1=0x00) and enabled dual-port PMIC-GLINK 0x800c/0x16 observer (gated by erhai-port-events=1 + elden-dp=1 + EldenDpFsa4480: marker) with zero WCD9390-USBSS writes and full USB Host coexistence; DP-1..DP-4 (external monitor HPD/AUX/EDID/QMP PHY/MDSS DP0 scanout) next."
+summary = "DONE (047d1bf5 -> 3fa7608f): Complete DP-0..DP-4 clean-room bring-up on long-edge USB-C (FSA4480 @0x43 break-before-make SBU, QMP DP PLL + HBR2x2 TPS3 link training, disjoint SM8750 DPU 12.0 CTL1+LM4+DMA0+INTF0 pipeline with 3-slot LRU hardware UBWC 5.0 '&BGA' + linear zero-copy flip, direct-child external NativeGopDisplay under AppleParavirtGPU with real EDID, boot plug-and-play elden-dp-mode=6, physical hotplug, HDMI 1.4 TMDS <=297 MHz filter, Sm8750DisplayFollow, and Sm8750Policy docked kIOPMSleepNow guard). Verified live 2560x1440@59.96Hz dual-display (100% zero-copy UBWC, 0 underruns, 0 SMMU faults) + undocked s2idle state=3 (cxsd/ddr 22 entries / 27.5s, 0.55s wake)."
 references = [
   "upstream:drivers/soc/dp (DpEdid/DpLinkTrain/DpQmpPhy models; note Sm8750Dp.cpp has no MMIO writes yet)",
   "ref:elden-linux/kernel/display & kernel/usb (long-edge USB3 + QMP DP PHY + FSA4480 @0x42/0x43)",

@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android at any time.  
-> Verified `KNOWN_GOOD` build: **`d05d2671`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.15.0` TurnipMetal · 100% DPU UBWC 5.0 compressed flip + 2-LM singlePair HW cursor with 0 underruns · 6 MiB Adreno 830 LLCC + IFPC · Wi-Fi PCIe0 MSI zero-loss IRQs · -20.7% touch SPI latency · 2× ARM NEON camera ISP · zero-churn `elden-refreshd` lockscreen sync · atomic `elden-ota` + UEFI rollback · dual AW86937 haptics · 2-ch `0x09` 500 mA rear torch · RO SDCC2 microSD · dual AW88461 speakers + WCD9395 mics · 80%/40–60%/bypass + 45°C charge protection · AP501U stylus · Dual Cameras GC08A8 + S5KJNS 30 fps CMIO · `asmb` SIP `0x86f` / `csrutil disabled`)
+> Verified `KNOWN_GOOD` build: **`3fa7608f`** (`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.15.0` TurnipMetal · **USB-C DP Alt-Mode 2K 60Hz native dual-display plug-and-play / 100% hardware UBWC 5.0 zero-copy / physical hotplug / docked sleep guard** · PD PPS direct-charge power telemetry fix · 100% DPU UBWC 5.0 compressed flip + 2-LM singlePair HW cursor with 0 underruns · 6 MiB Adreno 830 LLCC + IFPC · Wi-Fi PCIe0 MSI zero-loss IRQs · -20.7% touch SPI latency · 2× ARM NEON camera ISP · zero-churn `elden-refreshd` lockscreen sync · atomic `elden-ota` + UEFI rollback · dual AW86937 haptics · 2-ch `0x09` 500 mA rear torch · RO SDCC2 microSD · dual AW88461 speakers + WCD9395 mics · 80%/40–60%/bypass + 45°C charge protection · AP501U stylus · Dual Cameras GC08A8 + S5KJNS 30 fps CMIO · `asmb` SIP `0x86f` / `csrutil disabled`)
 
 ---
 
@@ -48,7 +48,7 @@
 | **Deep Sleep, Charge Protection & Buttons** | ✅ Works | One-press power-button deep sleep & wake (measured ~3% drain over 7h49m overnight with 87% CXSD/DDR residency), zero-sudo 80% / 40–60% / bypass + 45°C/42°C over-temp hold charge protection in EldenStatus, dual USB-C temperature telemetry, 16 s cold boot |
 | **Built-in Stereo Speakers & Dual Mics** | ✅ Works | Dual AW88461 SmartPAs over Secondary MI2S SD1 (48 kHz L/R stereo, anti-burnout attenuation `atten=110 ≥ 107`) + WCD9395 built-in dual analog mics (AMIC1 + AMIC4 over SoundWire `swr2/swr1`, 48 kHz stereo capture) |
 | **Cameras** | ✅ Dual Cameras | Both Front **GC08A8** (8 MP `3264×2448` RGGB10 · CSIPHY4) and Rear **S5KJNS** (50 MP / 12.5 MP 4-in-1 `4080×3072` GRBG10 · CSIPHY3) work natively at 30 fps via the Apple-signed Lenovo-branded CMIO system extension in `graphics.trustcache` (`Front Camera` & `Rear Camera` · `Lenovo Legion Y700 Gen 4`, AMFI-enforced): 36 MiB SMMU ping-pong DMA + smooth AE / 50·60 Hz anti-banding + per-channel highlight-clip recovery + seamless back-to-back switching and zero-leak stop/sleep teardown (`EndEnable=0x80`, `AW99706 err=0`) |
-| **Proprietary Fast-Charge Pump** | ❌ Not supported | Incompatible charge pumps banned; standard USB PD/PPS power (verified with stock 68W charger) and safe 80%/bypass charge limiting work natively |
+| **PD/PPS Fast Charge & Charge Limiting** | ✅ ~50 W Dual-Port | Incompatible OnePlus charge pumps remain banned while TB322FC ADSP autonomously runs PD/PPS 2:1 direct-charge: measured with stock 68W charger at 43%–49% SOC up to **49.6 W (short-edge) / 50.7 W (long-edge) net into battery** (~55–59 W wall input, 0 errors), plus safe 80% / 40–60% / bypass limiting |
 
 ---
 

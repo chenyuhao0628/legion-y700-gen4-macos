@@ -603,3 +603,25 @@ guards = [
   "scripts/ota_push.sh::token:except OSError",
   "test_elden_ota.py::test_ota_push_dbg3_reboot_handles_enxio_cleanly",
 ]
+
+[[pitfalls]]
+id = 49
+workspace_ids = [51]
+severity = "P0"
+subsystem = "dp_alt_mode_dual_display_ubwc_tmds"
+summary = "macOS 27.3 IOMobileFramebuffer requires the external NativeGopDisplay (elden-dpout=1) to attach directly under AppleParavirtGPU (an intermediate nub stalls WindowServer), requires FrameTrace.h erhaiTraceOn() null-safety and non-null fTrace, requires hardware UBWC 5.0 ('&BGA') DMA0 zero-copy flip on dedicated gDpLock (WindowServer submits compressed surfaces when flip-lossless=1), and requires filtering pixel clocks >297 MHz on TMDS HDMI 1.4 bridges (downstream==3) plus post-plug mode-switch debounce to prevent 75 Hz blackout thrash loops."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants",
+]
+
+[[pitfalls]]
+id = 50
+workspace_ids = [52]
+severity = "P0"
+subsystem = "dp_hotplug_and_docked_xhci_s2idle_guard"
+summary = "Sm8750Dp hot-unplug/replug must dispatch for all streaming modes (mode >= 4, not mode == 4 only) and track panel sleep via Sm8750DisplayFollow; because AppleUSBXHCI (Sm8750XhciHost) lacks SM8750 DWC3 s2idle suspend/resume, sending kIOPMSleepNow while a USB host or DP dock is attached hangs setPowerState(0) until the 32 s watchdog resets, so Sm8750Policy must downgrade kIOPMSleepNow to display-only sleep while usbHostOrDpDockActive() is true while preserving full s2idle state=3 when undocked."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants",
+]

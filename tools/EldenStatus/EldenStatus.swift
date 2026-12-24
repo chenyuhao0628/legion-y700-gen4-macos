@@ -127,7 +127,7 @@ struct EldenSnapshot {
     var activeDisplayPowerW: Double {
         if isCharging {
             let inW = max(systemInW, max(shortPowerW, longPowerW))
-            return inW >= 0.5 ? inW : max(0, packPowerW)
+            return max(inW, max(0, packPowerW))
         } else if externalConnected && systemInW >= 0.5 {
             return systemInW
         } else {

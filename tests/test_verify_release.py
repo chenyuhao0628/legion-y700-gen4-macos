@@ -1767,6 +1767,37 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         ufs_sec = vr._extract_patch_section(patch_text, "drivers/soc/ufs/NativeUfs.cpp") or ""
         self.assertIn("native_ufs_esp_rw_active", ufs_sec, "v0.15.0 NativeUfs.cpp missing OTA lease export")
 
+    def test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants(self) -> None:
+        """Pitfall #49 & #50 guards: DP Alt-Mode direct-child NativeGopDisplay, FrameTrace null-safety, DMA0 UBWC 5.0 flip on gDpLock, TMDS <=297 MHz filter, mode>=4 hotplug, DisplayFollow, and Sm8750Policy docked kIOPMSleepNow guard."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        ngd = vr._extract_patch_section(patch_text, "drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp") or ""
+        ft = vr._extract_patch_section(patch_text, "drivers/soc/frametrace/FrameTrace.h") or ""
+        dpu = vr._extract_patch_section(patch_text, "drivers/soc/display/Sm8750Dpu/DpuFlip.cpp") or ""
+        dp = vr._extract_patch_section(patch_text, "drivers/soc/dp/Sm8750Dp.cpp") or ""
+        pol = vr._extract_patch_section(patch_text, "drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp") or ""
+
+        for tok in ("elden-dpout", "spawnDpOutThread", "dpOutFlip", "kSm8750DpuDpOpFlipIosurface"):
+            self.assertIn(tok, ngd, f"NativeGopDisplay.cpp missing DP-4 dual-display invariant: {tok}")
+        self.assertNotIn("NativeDpOutNub", ngd, "NativeGopDisplay.cpp must attach external display directly under AppleParavirtGPU")
+        self.assertIn("ring &&", ft, "FrameTrace.h erhaiTraceOn() must guard against null ring")
+
+        for tok in ("gDpLock", "kSm8750DpuDpOpFlipIosurface", "sm8750-dpu-dpout-info", "kOpModeDecompress"):
+            self.assertIn(tok, dpu, f"DpuFlip.cpp missing DP-4 DMA0 UBWC 5.0 flip invariant: {tok}")
+
+        for tok in (
+            "EldenDpFsa4480:",
+            "elden-dp-mode",
+            "297000000u",
+            "mode >= 4",
+            "m >= 4",
+            "Sm8750DisplayFollow.h",
+            "onDisplayPower",
+        ):
+            self.assertIn(tok, dp, f"Sm8750Dp.cpp missing DP hotplug/TMDS/DisplayFollow invariant: {tok}")
+
+        for tok in ("usbHostOrDpDockActive", "sm8750-usbhost-role", "downgraded kIOPMSleepNow"):
+            self.assertIn(tok, pol, f"Sm8750Policy.cpp missing Pitfall #50 docked sleep guard: {tok}")
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

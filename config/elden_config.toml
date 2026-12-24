@@ -2970,6 +2970,7 @@ extra_boot_args = [
   "sm8750-power-delay=20",
   "erhai-port-events=1",
   "elden-dp=1",
+  "elden-dp-mode=6",
   "erhai-ucsi-observe=1",
   "elden-charge-ctrl=1",
   "sm8750-usbhost=4",

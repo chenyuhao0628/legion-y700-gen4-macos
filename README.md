@@ -29,7 +29,7 @@
 </div>
 
 > **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  
-> 当前已验证稳定版本：**`d05d2671`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.15.0` TurnipMetal · 100% DPU UBWC 5.0 压缩零拷贝与零欠载光标 · 6 MiB GPU LLCC+IFPC · Wi-Fi PCIe0 MSI 中断零丢包 · 触控 SPI -20.7% · 相机 ISP NEON 2× · `elden-refreshd` 0 写盘与锁屏分辨率同步 · 原子级 `elden-ota` · 双马达/手电/SDCC2 · 双外放+双麦 · 充放保护 · AP501U 主动笔 · 前后双摄 30 fps CMIO · `asmb` SIP `0x86f` 一致）
+> 当前稳定版本：**`3fa7608f`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.15.0` TurnipMetal · **USB-C DP 2K 60Hz 原生双屏即插即用 / UBWC 5.0 零拷贝 / 热插拔** · PD PPS 功率遥测 · DPU UBWC 与零欠载光标 · GPU LLCC+IFPC · Wi-Fi MSI · 原子 `elden-ota` · 双外放/双麦/双马达/手电/SDCC2 · 充放保护 · AP501U 笔 · 双摄 CMIO · SIP `0x86f`）
 
 ---
 
@@ -48,7 +48,7 @@
 | **深度休眠、充放电保护 & 实体按键** | ✅ 可用 | 电源键一键深睡 / 秒唤醒（整夜 7.8 h 实测掉电 ~3%、CXSD/DDR 87% 深睡驻留）；支持 80% / 40–60% / 旁路 + 45°C/42°C 过温滞回充放保护（状态栏免 sudo 切换）、双 USB-C 接口温度监控与 16 秒冷开机 |
 | **内置双扬声器 & 双麦克风** | ✅ 可用 | 双 AW88461 立体声功放（Secondary MI2S SD1 · 48 kHz · 防烧毁衰减 `atten=110 ≥ 107`）+ WCD9395 内置模拟双麦（AMIC1 + AMIC4 经 SoundWire `swr2/swr1` 48 kHz 立体声采集） |
 | **前后摄像头** | ✅ 前后双摄可用 | 前摄 **GC08A8**（8 MP `3264×2448` RGGB10 · CSIPHY4）与后摄 **S5KJNS**（50 MP / 12.5 MP 四合一 `4080×3072` GRBG10 · CSIPHY3）均已完成 30 fps 实时流与原厂签名入 `graphics.trustcache` 的联想品牌 CMIO 扩展（`Front Camera` + `Rear Camera` · `Lenovo Legion Y700 Gen 4`）：36 MiB SMMU 双缓冲 Ping-Pong DMA + 自动曝光 / 50·60 Hz 抗频闪 + 逐通道高光饱和防粉偏 + 前后无缝切流与停流/休眠零漏电（`EndEnable=0x80`、`AW99706 err=0`） |
-| **原厂超级快充协议** | ❌ 暂不支持 | 禁用不兼容快充泵，支持标准 USB PD/PPS 供电（实测短边 68W 原厂充电器稳定供电）与安全 80%/旁路限流控制 |
+| **PD/PPS 快充 & 充放电限流** | ✅ 双口 ~50W 直充 | 禁用不兼容的一加快充泵，由本机 ADSP 固件自主协商 PD/PPS 2:1 直充：低电量（43%–49%）实测原厂 68W 充电器**短边峰值 49.6 W / 长边峰值 50.7 W 入电池**（整机输入约 55–59 W，0 错误），同时支持安全 80% / 40–60% / 旁路限流控制 |
 
 ---
 
