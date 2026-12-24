@@ -1,77 +1,84 @@
 <div align="center">
 
-# 联想拯救者 Y700 四代原生 macOS
+# 联想拯救者 Y700 四代 · 原生 macOS
 
-**把满血桌面级原生 macOS 27.3，塞进 8.8 英寸 · 3K 165Hz 骁龙 8 至尊版旗舰小平板**
+**把满血桌面级 macOS 27.3，装进 8.8 英寸 · 3K 165Hz 骁龙 8 至尊版掌机平板**
 
-[English](README.en.md) · [安全红线](SECURITY.md) · [开发者与结构化架构索引](docs/DEVELOPERS.md)
+[English](README.en.md) · [下载预编译工具包 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [安全红线](SECURITY.md) · [开发者文档](docs/DEVELOPERS.md)
 
 <table>
   <tr>
     <td align="center" width="58%">
       <img src="docs/images/hero-handheld-landscape.webp" alt="联想拯救者 Y700 四代横屏原生 macOS 27.3" width="100%" /><br/>
-      <b>横屏生产力形态（3040×1904 · 60–165Hz 自适应）</b><br/>
-      <sub>屏幕内为实机直出截图 · <a href="docs/images/desktop-showcase.png">查看无损原图</a></sub>
+      <b>横屏桌面形态（3040×1904 · 60–165Hz 自适应）</b><br/>
+      <sub>真机直出截图 · <a href="docs/images/desktop-showcase.png">查看原图</a></sub>
     </td>
     <td align="center" width="42%">
       <img src="docs/images/hero-handheld-portrait.webp" alt="联想拯救者 Y700 四代竖屏掌持与液态玻璃软键盘" width="100%" /><br/>
-      <b>竖屏掌持形态（裸机触控 · 液态玻璃软键盘）</b><br/>
-      <sub>屏幕内为实机直出截图 · <a href="docs/images/portrait-keyboard.png">查看无损原图</a></sub>
+      <b>竖屏掌持形态（直接触控 · 液态玻璃软键盘）</b><br/>
+      <sub>真机直出截图 · <a href="docs/images/portrait-keyboard.png">查看原图</a></sub>
     </td>
   </tr>
 </table>
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="系统设置关于本机实机截图" width="88%" /><br/>
-  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · 14.94 GB · 9 英寸 3040×1904 · 60 Hz 静置 3.0 W</sub>
+  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · 14.94 GB · 3040×1904</sub>
 </p>
 
 </div>
 
-> **无需解锁 Bootloader（保留原厂绿锁）**，不修改原厂系统保护分区，随时可一键无损还原回原厂安卓。  
-> 当前稳定版本：**`3fa7608f`**（`gpu_touch_wifi_usb_s4b6b_dpuflip` · `v0.15.0` TurnipMetal · **USB-C DP 2K 60Hz 原生双屏即插即用 / UBWC 5.0 零拷贝 / 热插拔** · PD PPS 功率遥测 · DPU UBWC 与零欠载光标 · GPU LLCC+IFPC · Wi-Fi MSI · 原子 `elden-ota` · 双外放/双麦/双马达/手电/SDCC2 · 充放保护 · AP501U 笔 · 双摄 CMIO · SIP `0x86f`）
+> **保留原厂 Bootloader 绿锁**，不解锁、不动原厂保护分区，随时一键无损回原厂安卓。  
+> 当前最新稳定版：**`3fa7608f`**（基于上游 `v0.15.0` TurnipMetal · 配置 `gpu_touch_wifi_usb_s4b6b_dpuflip`）
 
 ---
 
-## 现在能用什么？
+## 用起来怎么样？
 
-| 功能体验 | 状态 | 说明 |
+- **出门掌持，回家一线连 2K 双屏**：长边 Type-C 插上扩展坞或显示器即插即用，2K 60Hz 硬件直出原生扩展屏，拔线自动切回单屏、插回自动亮屏，完全不用敲命令。
+- **3K 165Hz 高刷 + 满血 GPU 加速**：原生 16:10 视网膜屏支持 60–165Hz 切换与静置自动降帧省电；Adreno 830 现已跑上 `v0.15.0` **TurnipMetal**（实测 1.88 TFLOPS FP32），日常操作和 4K 视频硬解都很跟手。
+- **不带键鼠也能顺手操作**：直接多点触控、专为 8.8 寸屏设计的 6 行液态玻璃软键盘、免蓝牙直连的 AP501U 压感手写笔，加上双扬声器、双麦克风、前后双摄和双线性马达，开会、看片、写字、码代码都够用。
+- **真正省心的续航与快充**：16 秒冷开机，电源键一键深度休眠/秒唤醒（整夜掉电约 3%）；插原厂 68W 充电器双口直充可达 ~50W 入电池，状态栏还能一键切 80% / 旁路供电保护电池。
+
+---
+
+## 功能支持一览
+
+| 模块 | 状态 | 实际体验 |
 | --- | :---: | --- |
-| **3K 16:10 视网膜屏幕 & 60–165 Hz 自适应高刷** | ✅ 可用 | 原生 `3040×1904` 16:10 Retina + 全屏 DPU 硬件零拷贝 Flip + 2-LM `singlePair` 硬件光标（零欠载、零闪屏），支持 60–165 Hz 切换及静置自动降 60 Hz 省电 |
-| **夜览护眼 & 自动亮度 & 四向自动旋屏** | ✅ 可用 | 硬件级夜览暖色温（休眠唤醒保持）、环境光自动调节亮度、四向重力自动旋转（右手系 `a-x+y-z` 全方向正向，状态栏支持一键旋转锁） |
-| **GPU 硬件加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 原生 **TurnipMetal**（冷启动 45 ms、提交延迟 21.9 µs -88.7%、实测 1.88 TFLOPS FP32 FMA +75.1%、6 MiB LLCC + IFPC）与 Iris VPU 3.5 视频硬编解码 |
-| **原生多点触控、软键盘 & 手写笔** | ✅ 可用 | 支持原生手指直触、内置 **EldenKeyboard `v3.4`** 与 **EldenStatus**；**AP501U** 主动笔 SPI HID（`19040×30400` / 4095 级压感 / ±60° 倾角，免蓝牙配对实笔落屏书写验证通过） |
-| **双线性马达、后置手电筒 & 机内安全更新** | ✅ 可用 | 双 AW86937 线性马达（`0x5A/0x5B`、`0x9370`、7.0V 升压上限、`elden-haptic` 免 sudo 触发）；后置 PM8550 手电筒（TB322FC `led-sources=<1 4>` 2 路 `0x09`、500 mA 硬顶、`EldenStatus` 四档免 sudo 开关）；硬件围栏 `EldenEspDisk` + 原子级 `elden-ota`（UEFI `BOOT.PREV.BIN` 自动回滚） |
-| **microSD / TF 读卡器（SDCC2）** | 🚧 只读就绪 | 源码级 `EldenSdhcDisk`（`ldob9`/`ldob8`、SDHCI-MSM v5 `0x7202`、默认只读 `elden-sdhc=1`、双边缘热插拔 + 空槽零空转锁存）已实机上线，待实体 TF 卡插卡验读盘 |
-| **Wi-Fi 6 & 蓝牙耳机 / 外设** | ✅ 可用 | 支持 5 GHz WPA3 Wi-Fi 6、自动选优漫游、Finder 原生 SMB 局域网共享，以及蓝牙耳机/键鼠连接 |
-| **USB-C 扩展坞 & 外接存储** | ✅ 可用 | 长边口支持即插即用扩展坞、无线鼠标、读卡器与外置硬盘；支持同时用短边口供电，拔线自动回退调试口 |
-| **深度休眠、充放电保护 & 实体按键** | ✅ 可用 | 电源键一键深睡 / 秒唤醒（整夜 7.8 h 实测掉电 ~3%、CXSD/DDR 87% 深睡驻留）；支持 80% / 40–60% / 旁路 + 45°C/42°C 过温滞回充放保护（状态栏免 sudo 切换）、双 USB-C 接口温度监控与 16 秒冷开机 |
-| **内置双扬声器 & 双麦克风** | ✅ 可用 | 双 AW88461 立体声功放（Secondary MI2S SD1 · 48 kHz · 防烧毁衰减 `atten=110 ≥ 107`）+ WCD9395 内置模拟双麦（AMIC1 + AMIC4 经 SoundWire `swr2/swr1` 48 kHz 立体声采集） |
-| **前后摄像头** | ✅ 前后双摄可用 | 前摄 **GC08A8**（8 MP `3264×2448` RGGB10 · CSIPHY4）与后摄 **S5KJNS**（50 MP / 12.5 MP 四合一 `4080×3072` GRBG10 · CSIPHY3）均已完成 30 fps 实时流与原厂签名入 `graphics.trustcache` 的联想品牌 CMIO 扩展（`Front Camera` + `Rear Camera` · `Lenovo Legion Y700 Gen 4`）：36 MiB SMMU 双缓冲 Ping-Pong DMA + 自动曝光 / 50·60 Hz 抗频闪 + 逐通道高光饱和防粉偏 + 前后无缝切流与停流/休眠零漏电（`EndEnable=0x80`、`AW99706 err=0`） |
-| **PD/PPS 快充 & 充放电限流** | ✅ 双口 ~50W 直充 | 禁用不兼容的一加快充泵，由本机 ADSP 固件自主协商 PD/PPS 2:1 直充：低电量（43%–49%）实测原厂 68W 充电器**短边峰值 49.6 W / 长边峰值 50.7 W 入电池**（整机输入约 55–59 W，0 错误），同时支持安全 80% / 40–60% / 旁路限流控制 |
+| **外接 2K 显示器（USB-C DP 双屏）** | ✅ 可用 | 长边 Type-C 接扩展坞/显示器即插即用，原生 `2560×1440@60Hz` 硬件零拷贝双屏扩展，支持物理热插拔，插坞锁屏不死机 |
+| **3K 165Hz 内屏 & 护眼 / 旋屏** | ✅ 可用 | 原生 `3040×1904` 视网膜屏 + 硬件零拷贝显示与硬件光标，支持 60–165Hz 自适应高刷、硬件夜览、自动亮度与四向自动旋屏（可一键锁定） |
+| **GPU 加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 原生 **TurnipMetal**（冷启动 45 ms、提交延迟 21.9 µs、1.88 TFLOPS）与 Iris VPU 3.5 硬件编解码 |
+| **触控、软键盘 & 压感手写笔** | ✅ 可用 | 原生多点触控 + **EldenKeyboard `v3.4`** 浮动软键盘；支持联想 **AP501U** 主动笔（4095 级压感、±60° 倾角，免蓝牙配对落屏即写） |
+| **扬声器、麦克风 & 前后双摄** | ✅ 可用 | 双立体声扬声器 + 内置双麦录音；前后双摄（前 8MP / 后 12.5MP 四合一）30 fps 实时流，原生系统相机扩展，切镜流畅、停流不漏电 |
+| **Wi-Fi 6 & 蓝牙 6** | ✅ 可用 | 5 GHz WPA3 Wi-Fi 6（支持漫游与 Finder SMB 局域网共享）及蓝牙耳机、键鼠外设 |
+| **USB-C 扩展坞 & 双口快充** | ✅ 可用 | 长边口支持扩展坞、键鼠、U 盘、移动硬盘与外接显示器；双口均支持原厂 68W PD/PPS 快充（实测约 50W 入电池），可边用扩展坞边充电 |
+| **深度休眠、充放保护 & 机内更新** | ✅ 可用 | 电源键一键深睡秒醒；菜单栏免密码切换 80% / 40–60% / 旁路充放保护与温控显示；支持免 9008 机内原子级 OTA 更新与自动回滚 |
+| **双线性马达 & 后置手电筒** | ✅ 可用 | 双 X 轴线性马达震动反馈（免密码触发）与四档亮度后置手电筒（菜单栏一键开关） |
+| **内置 microSD 读卡器** | 🚧 驱动就绪 | 只读存储驱动与热插拔检测已上线，待实体 TF 卡完成挂载验盘 |
 
 ---
 
-## 安全须知（刷机前必读）
+## 刷机前请先确认
 
 > [!CAUTION]
-> 本项目面向有一定折腾经验的玩家。操作前请确认：
-> 1. **仅限联想拯救者 Y700 四代（`TB322FC`）**，请勿直接刷入其他型号；
-> 2. **刷机前务必完整备份**原厂 `boot_a`、`vbmeta_a` 与 LUN0 分区表，且保持设备电量 **≥ 50%**；
-> 3. 本仓库**不包含任何苹果 macOS 镜像或联想/高通专有固件**，所有固件均需从你自己的设备提取；
-> 4. 刷写脚本内置多重安全门禁，严格禁止写入原厂保护分区（`sda1..sda15`），详见 [SECURITY.md](SECURITY.md)。
+> 本项目适合有基础折腾经验的玩家，动手前务必留意以下四点：
+> 1. **仅适配联想拯救者 Y700 四代（`TB322FC`）**，切勿跨机型刷入；
+> 2. **先备份再操作**：务必备份原厂 `boot_a`、`vbmeta_a` 与 LUN0 分区表，刷写时保持电量 **≥ 50%**；
+> 3. **零专有文件分发**：本仓库不含任何苹果 macOS 镜像或联想/高通专有固件，所需固件均从你自己的平板提取；
+> 4. 所有刷写脚本都内置防呆红线，禁止触碰原厂保护分区（`sda1..sda15`），详见 [SECURITY.md](SECURITY.md)。
 
 ---
 
-## 快速上手（4 步）
+## 4 步快速上手
 
-完整构建与分区细节请参阅 [docs/DEVELOPERS.md](docs/DEVELOPERS.md)。
+日常只想安装配套桌面工具的，可以直接去 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) 下载预编译工具包；需要从源码完整构建的按下面 4 步即可（详细说明见 [docs/DEVELOPERS.md](docs/DEVELOPERS.md)）：
 
-1. **提取本机固件并校验**：从自己的 `TB322FC` 提取 GPU、触控、Wi-Fi、视频、音频功放（`aw882xx_acf.bin`）与传感器固件，运行校验器确认无误：
+1. **提取并校验本机固件**：
    ```bash
    python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video --require-audio
    ```
-2. **拉取上游源码（`v0.15.0`）、应用 `elden` 补丁并构建**：
+2. **拉取上游源码（`v0.15.0`）、打入 `elden` 补丁并打包**：
    ```bash
    git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
    git checkout c5dee36
@@ -79,41 +86,40 @@
    cp -r <本仓库>/boards/elden boards/
    <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project
    ```
-3. **刷前自动体检并写入启动分区（约 6 秒；日常迭代可直接用 `scripts/ota_push.sh` 免 9008 更新）**：
+3. **刷前自动体检并写入启动分区**（约 6 秒；装好系统后日常升级可直接用 `scripts/ota_push.sh` 免 9008 更新）：
    ```bash
    scripts/stage_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
    scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
    ```
-   > 进入 9008 手法：彻底关机黑屏后，**仅按住音量+键**插入长边 USB-C 线 3～5 秒。
+   > 进 9008 方法：彻底关机后，**只按住音量+键**，插上长边 USB-C 数据线 3～5 秒。
 4. **随时一键无损还原原厂安卓**：
    ```bash
    scripts/restore_android_boot.sh --boot-img <原厂boot_a.img> [--restore-gpt <原厂gpt_main0.bin>]
    ```
-   脚本会自动校验原厂 AVB 绿锁参数（96 MiB 大小、`rb=0`、公钥指纹），并在刷写后逐字节回读核验（含可选 GPT 备份）。
 
 ---
 
 ## 配套桌面工具
 
-- **EldenKeyboard `v3.4`**（[tools/EldenKeyboard](tools/EldenKeyboard)）：专为 8.8 英寸小屏设计的 MacBook 6 行液态玻璃软键盘，通过内核虚拟硬件键盘直接输入，免辅助功能弹窗。
-- **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心，一站式切换 60–165 Hz 自适应刷新率、80%/旁路充电保护、一键锁定自动旋转、查看双 USB-C 端口状态与整机温控功耗。
-- **EldenOta**（[tools/EldenOta](tools/EldenOta)）：免 9008 机内 `BOOT.BIN` 安全更新与一键回滚工具（`verify`/`apply`/`rollback`，租约围栏 + `F_FULLFSYNC`/`F_NOCACHE` 落盘核验 + 原子 `rename`）。
-- **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）：免 sudo 双 AW86937 线性马达触控震动命令行工具（`elden-haptic`），及触控锁屏插件 **EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）。
+- **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心，一键切 60–165Hz 刷新率、80%/旁路充电保护、四档手电筒、旋转锁，实时看双口功率与整机温度。
+- **EldenKeyboard `v3.4`**（[tools/EldenKeyboard](tools/EldenKeyboard)）：适配 8.8 寸小屏的 6 行液态玻璃软键盘，走内核虚拟硬件键盘，不弹辅助功能权限窗。
+- **EldenOta**（[tools/EldenOta](tools/EldenOta)）：机内 `BOOT.BIN` 安全更新与一键回滚工具，彻底告别反复进 9008。
+- **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）& **EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）：双线性马达触控震动工具与触控 PIN 锁屏解锁插件。
 
 ---
 
-## 开发者与技术索引
+## 开发者与技术文档
 
-面向贡献者与 AI 协作的硬件参数、踩坑门禁与试验数据均已结构化沉淀为代码与配置，不再维护冗长散文文档：
+全部硬件参数、分区表、50 条实机踩坑自动化守卫与实验记录均已结构化沉淀，方便二次开发与排障：
 
-- **开发者速查入口**：[docs/DEVELOPERS.md](docs/DEVELOPERS.md)
-- **板级硬件定义**：[boards/elden/board.toml](boards/elden/board.toml) · **单一配置真源**：[config/elden_config.toml](config/elden_config.toml)
-- **可执行踩坑门禁注册表**：[config/pitfall_registry.toml](config/pitfall_registry.toml) · **结构化试验台账**：[config/experiments.jsonl](config/experiments.jsonl)
-- **自动化门禁与回归测试**：`python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests`
+- **开发者入口**：[docs/DEVELOPERS.md](docs/DEVELOPERS.md)
+- **板级配置与真源**：[boards/elden/board.toml](boards/elden/board.toml) · [config/elden_config.toml](config/elden_config.toml)
+- **踩坑守卫与实验台账**：[config/pitfall_registry.toml](config/pitfall_registry.toml) · [config/experiments.jsonl](config/experiments.jsonl)
+- **本地门禁与回归测试**：`python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests`
 
 ---
 
-## 致谢与协议
+## 致谢与开源协议
 
-- 衷心感谢上游项目 **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** 以及 UniXNU / Snapdragon SM8750 开源社区的开创性工作。
-- 本仓库原创脚本、工具、配置与补丁采用 **BSD-2-Clause-Patent** 协议开源，完整声明见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+- 感谢上游项目 **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** 以及 UniXNU / Snapdragon SM8750 开源社区的探索与贡献。
+- 本仓库原创代码、脚本、工具与补丁采用 **BSD-2-Clause-Patent** 协议开源，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

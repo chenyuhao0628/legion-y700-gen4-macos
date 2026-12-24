@@ -163,19 +163,21 @@ PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.15.0-elden/*.patc
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
 
-Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal)** and verified against hardware baseline **\`d05d2671\`** (**29/29 live selfcheck PASS, 0 FAIL, kernel SIP \`0x86f\` / \`csrutil disabled\`**).
+Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal)** and verified against hardware baseline **\`3fa7608f\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, kernel SIP \`0x86f\` / \`csrutil disabled\`**).
 
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, and pure-text subsystem patches. It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
-### Highlights Since \`toolkit1\`
-- **Dual Cameras Full Bring-Up (Front GC08A8 8 MP + Rear S5KJNS 12.5 MP 4-in-1)**:
-  - Native macOS CoreMediaIO system extension (\`Front Camera\` & \`Rear Camera\` · \`Lenovo Legion Y700 Gen 4\`, Apple-signed in \`graphics.trustcache\` under AMFI), 30 fps ping-pong DMA (36 MiB SMMU window), smooth AE + 50/60 Hz anti-banding, non-spinning poll loop (0 XNU spin warnings), per-channel saturated highlight recovery (eliminates pink/magenta ceiling lights), and verified zero-leak teardown (\`WL2868C EndEnable=0x80\`, \`AW99706 err=0\`, \`ldof1\` ON-only Wi-Fi safe).
-- **TB322FC 2-Channel Rear Torch (\`0x09\`, 500 mA hard cap)** with zero-sudo 4-level control integrated directly in \`EldenStatus.app\`.
-- **Source-Level RO-First SDCC2 microSD Controller** (\`EldenSdhcDisk\`, dual-edge hotplug + 0-power empty-slot latch).
+### What's New Since \`v0.14.1-elden-toolkit2\`
+- **USB-C DisplayPort Alt-Mode Native 2K Dual-Display (Boot Plug-and-Play)**:
+  - Clean-room long-edge USB-C DP bring-up (FSA4480 break-before-make SBU + QMP DP PLL + HBR2×2 TPS3 link training + disjoint DPU \`CTL1+LM4+DMA0+INTF0\` pipeline) with **100% hardware UBWC 5.0 zero-copy direct flip** at \`2560×1440@60Hz\`, physical hot-unplug/replug, HDMI 1.4 TMDS \`<=297 MHz\` filtering, \`Sm8750DisplayFollow\`, and \`Sm8750Policy\` docked sleep guard (prevents \`AppleUSBXHCI\` 32 s WDT hang while preserving full undocked \`s2idle state=3\` deep sleep: 29.46 s, \`cxsd/ddr\` 22 entries / 27.5 s, 0.55 s wake).
+- **Upstream \`v0.15.0\` TurnipMetal Rebase (\`c5dee36\`)**:
+  - Adreno 830 TurnipMetal (45 ms cold open, 21.9 µs submit, **1.88 TFLOPS** FP32 FMA, 6 MiB LLCC + IFPC), 100% DPU UBWC 5.0 compressed scanout with 0 underruns, Wi-Fi PCIe0 MSI zero-loss IRQs, \`asmb\` SIP \`0x86f\` parity, and 30 MB smaller \`BOOT.BIN\`.
+- **PD/PPS 68 W Direct-Charge Power Telemetry Fix**:
+  - Fixed \`PowerSourceMap.h\` and \`EldenStatus.app\` so ADSP 2:1 charge-pump direct-charge reports real battery/adapter wattage (verified up to ~50 W net battery charge on both USB-C ports).
 
 ### What's Included
 - **5 Pre-built macOS arm64 Companion Utilities** (ad-hoc signed):
-  - \`EldenStatus.app\` + \`elden-refreshd\` (60–165 Hz adaptive refresh, 80%/40–60%/bypass charge limit, 4-level rear torch, rotation lock, dual USB-C & thermal monitor)
+  - \`EldenStatus.app\` + \`elden-refreshd\` (60–165 Hz adaptive refresh, 80%/40–60%/bypass charge limit, 4-level rear torch, rotation lock, live PD/PPS dual-port power & thermal readout)
   - \`EldenKeyboard.app\` v3.4 (6-row Liquid Glass floating keyboard via Kernel Virtual HID)
   - \`elden-ota\` + \`org.elden.boot-healthy.plist\` (atomic on-device ESP updater with UEFI \`BOOT.PREV.BIN\` auto-rollback)
   - \`elden-haptic\` (zero-sudo dual AW86937 linear haptics CLI)

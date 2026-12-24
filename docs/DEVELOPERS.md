@@ -11,7 +11,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 50 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, `elden-pack-boot.sh`, `tests/test_verify_release.py`, and `tests/test_elden_ota.py` |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
-| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | Subsystem-split pure-text patch series (8 patches, 138 files, 0-fuzz, zero binary placeholders) on top of upstream `v0.15.0` (`c5dee36`, TurnipMetal) |
+| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | Subsystem-split pure-text patch series (8 patches, 146 files, 0-fuzz, zero binary placeholders) on top of upstream `v0.15.0` (`c5dee36`, TurnipMetal) |
 | [`SECURITY.md`](../SECURITY.md) | Hardware safety redlines, banned modules, and lossless stock Android recovery |
 
 ## Standard Build, Gate & Flash Workflow
