@@ -184,7 +184,7 @@ PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.15.0-elden/*.patc
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代 (\`TB322FC\` / \`elden\`) 工具包发布 — \`${VERSION}\`
 
-基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + 精选补丁）** 构建，实机验收基线 **\`636d5575\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`32/32\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`）。
+基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–16）** 构建，实机验收基线 **\`c07917cb\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`）。
 
 > **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置和纯文本补丁，**不含**任何苹果 macOS 镜像或联想/高通专有固件。
 
@@ -203,7 +203,7 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
 
-Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + curated backports)** and verified against hardware baseline **\`636d5575\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`32/32\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`**).
+Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–16)** and verified against hardware baseline **\`c07917cb\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`**).
 
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, and pure-text subsystem patches. It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 

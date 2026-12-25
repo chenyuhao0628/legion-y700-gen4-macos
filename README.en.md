@@ -119,7 +119,7 @@ First read SECURITY.md, docs/DEVELOPERS.md, config/elden_config.toml, and config
 
 ## Developers & Structured Specs
 
-Hardware specs, partition layouts, all 55 automated hardware-pitfall guards, 112 experiment records, and 92+9 gate unit tests are maintained as structured configs:
+Hardware specs, partition layouts, all 60 automated hardware-pitfall guards, 112 experiment records, and 98+13 gate unit tests are maintained as structured configs:
 
 - **Developer guide**: [docs/DEVELOPERS.md](docs/DEVELOPERS.md)
 - **Board spec & single source of truth**: [boards/elden/board.toml](boards/elden/board.toml) · [config/elden_config.toml](config/elden_config.toml)

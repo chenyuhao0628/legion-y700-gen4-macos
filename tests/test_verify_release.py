@@ -362,7 +362,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("+gpio_vol_up_bit = 0x01", bt)
 
     def test_selfcheck_dbg3_chunks_stay_under_serial_buffer_limit(self) -> None:
-        """Pitfall: Single DBG3 lines > ~300 chars get truncated by USB CDC-ACM line buffer."""
+        """Pitfall: Single DBG3 wrapped wire lines >= 220 chars risk USB CDC-ACM truncation; never invoke python3 on tablet."""
         import ast
         src = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
         tree = ast.parse(src)
@@ -376,16 +376,32 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                         for elt in node.value.elts:
                             if isinstance(elt, ast.Tuple) and len(elt.elts) == 2:
                                 key_node, cmd_node = elt.elts
-                                if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
-                                    seen_keys.add(key_node.value)
+                                key_str = key_node.value if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str) else ""
+                                if key_str:
+                                    seen_keys.add(key_str)
                                 if isinstance(cmd_node, ast.Constant) and isinstance(cmd_node.value, str):
-                                    self.assertLess(
-                                        len(cmd_node.value),
-                                        220,
-                                        f"DBG3 chunk too long ({len(cmd_node.value)} chars): {cmd_node.value}",
-                                    )
+                                    cmd_eval = cmd_node.value
+                                elif isinstance(cmd_node, ast.JoinedStr):
+                                    parts = [
+                                        v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "255.255.255.255"
+                                        for v in cmd_node.values
+                                    ]
+                                    cmd_eval = "".join(parts)
+                                else:
+                                    continue
+                                self.assertNotIn(
+                                    "python3",
+                                    cmd_eval,
+                                    f"DBG3 chunk '{key_str}' violates AGENTS.md redline by invoking python3 on tablet: {cmd_eval}",
+                                )
+                                wire_line = f"echo '@@{key_str}@@'; {cmd_eval}; printf 'SC_%s_END\\n' 99999\r"
+                                self.assertLess(
+                                    len(wire_line),
+                                    220,
+                                    f"DBG3 wrapped wire line for '{key_str}' too long ({len(wire_line)} >= 220 chars): {wire_line}",
+                                )
         self.assertTrue(found_chunks, "Expected chunked DBG3 commands in tablet_selfcheck.py")
-        for req_key in ("THERM", "BT", "BL", "LOCK", "TOUCH_BB", "RESET", "VKBD", "VPU", "ISC", "SIP"):
+        for req_key in ("THERM", "BT", "BL", "LOCK", "TOUCH_BB", "RESET", "VKBD", "VPU", "ISC", "SIP", "REFRESHD", "UNLOCK"):
             self.assertIn(req_key, seen_keys, f"tablet_selfcheck.py missing live check chunk {req_key}")
 
     def test_sqe_aqe_pins_match_stock_firmware_header(self) -> None:
@@ -1986,6 +2002,401 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             bad_dlv.write_bytes(base_blob.replace(b"native-ufs-deliver=1", b"native-ufs-deliver=3"))
             berrs_dlv, _, _ = vr.check_boot_bin(bad_dlv, self.cfg, "minimal_9")
             self.assertTrue(any("unsupported native-ufs-deliver=3" in e for e in berrs_dlv), f"Bad native-ufs-deliver=3 not blocked: {berrs_dlv}")
+
+    def test_boot_arg_allowlist_blocks_near_miss_typos_and_presleep_safety_helper(self) -> None:
+        """Pitfall #56 guard: enforce allowlist + edit-distance typo detection across ALL boot-arg prefixes and pre-sleep safety check."""
+        # 1. Every profile in config/elden_config.toml must pass with zero false positives.
+        all_cfg_tokens = list(self.cfg["modules"].get("required_boot_args", []))
+        for pname, prof in self.cfg["profiles"].items():
+            toks = list(self.cfg["modules"].get("required_boot_args", [])) + list(prof.get("extra_boot_args", []))
+            self.assertEqual(vr.check_boot_arg_keys(toks), [], f"Profile '{pname}' failed boot-arg allowlist")
+            all_cfg_tokens.extend(prof.get("extra_boot_args", []))
+        self.assertEqual(vr.check_boot_arg_keys(all_cfg_tokens), [])
+
+        # 2. Negative tests: misspelled keys across sm8750-*/elden-*/erhai-*/native-ufs-*/native-gop-*/ml-* MUST FAIL in check_boot_bin.
+        typo_cases = (
+            ("sm8750-sleep-max-s=20", "sm8750-sleep-max"),
+            ("sm8750-gpu-llc=1", "sm8750-gpu-llcc"),
+            ("elden-touch-dma-mhz=16000000", "elden-touch-dma-hz"),
+            ("native-ufs-delver=1", "native-ufs-deliver"),
+            ("native-gop-display-builitin=1", "native-gop-display-builtin"),
+            ("ml-timeout-debug-acks=0", "ml-timeout-debug-ack"),
+            ("erhai-boot-gaurd=300", "erhai-boot-guard"),
+        )
+        base_args = " ".join(self.cfg["modules"]["required_boot_args"] + ["erhai-boot-guard=300"])
+        base_drivers = (
+            b"org.erhai.driver.ARMPlatformStandIn\0org.erhai.driver.NativeUfs\0"
+            b"org.erhai.driver.NativeRamBlock\0org.erhai.driver.NativeGopDisplay\0"
+            b"org.erhai.driver.Sm8750Gpu\0"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for bad_tok, expected_hint in typo_cases:
+                with self.subTest(typo=bad_tok):
+                    p = Path(td) / "BOOT.BIN"
+                    p.write_bytes(base_drivers + f"{base_args} {bad_tok}\0".encode("ascii"))
+                    errs, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+                    self.assertTrue(
+                        any(bad_tok.split("=")[0] in e and expected_hint in e for e in errs),
+                        f"Typo '{bad_tok}' not caught with hint '{expected_hint}': {errs}",
+                    )
+
+        # 3. Pre-sleep safety check helper in both verify_release.py and scripts/tablet_selfcheck.py
+        sc_spec = importlib.util.spec_from_file_location("pub_tablet_selfcheck", REPO_ROOT / "scripts/tablet_selfcheck.py")
+        assert sc_spec and sc_spec.loader
+        sc = importlib.util.module_from_spec(sc_spec)
+        sc_spec.loader.exec_module(sc)
+
+        ok, msg = sc.parse_and_assert_pre_sleep_safety(
+            "sheng-smp=1 sm8750-sleep=1 sm8750-sleep-state=3 sm8750-sleep-max=20",
+            "on; state 3, poll 250 ms, wake mask 0x1, max 20 s; suspends 0",
+        )
+        self.assertTrue(ok, f"Valid pre-sleep state rejected: {msg}")
+
+        # Real #130 failure mode: typo sm8750-sleep-max-s=20 leaving live max 0 s
+        for label, bargs, sysctl_str, expect_sub in (
+            (
+                "real_130_typo_max_0",
+                "sheng-smp=1 sm8750-sleep=1 sm8750-sleep-max-s=20",
+                "on; state 3, poll 250 ms, wake mask 0x1, max 0 s;",
+                "sm8750-sleep-max-s",
+            ),
+            (
+                "missing_sleep_max",
+                "sheng-smp=1 sm8750-sleep=1 sm8750-sleep-state=3",
+                "on; state 3, poll 250 ms, wake mask 0x1, max 0 s;",
+                "missing from boot-args",
+            ),
+            (
+                "zero_sleep_max",
+                "sheng-smp=1 sm8750-sleep=1 sm8750-sleep-max=0",
+                "on; state 3, poll 250 ms, wake mask 0x1, max 0 s;",
+                "must be > 0",
+            ),
+            (
+                "live_sysctl_zero",
+                "sheng-smp=1 sm8750-sleep=1 sm8750-sleep-max=20",
+                "on; state 3, poll 250 ms, wake mask 0x1, max 0 s;",
+                "max 0 s",
+            ),
+            (
+                "sleep_disabled",
+                "sheng-smp=1 sm8750-sleep=1 sm8750-sleep-max=20",
+                "off; state 3, poll 250 ms, wake mask 0x1, max 20 s;",
+                "not 'on;'",
+            ),
+        ):
+            with self.subTest(case=label):
+                ok_bad, msg_bad = sc.parse_and_assert_pre_sleep_safety(bargs, sysctl_str)
+                self.assertFalse(ok_bad, f"Pre-sleep safety case '{label}' should have FAILED")
+                self.assertIn(expect_sub, msg_bad)
+
+    def test_cross_doc_drift_gate_blocks_stale_counts_sha_and_cli_syntax(self) -> None:
+        """Pitfall #57 guard: cross-doc consistency gate catches stale SHA-8, pitfall/patch/exp/test counts, CLI syntax, and DEVELOPERS.zh bloat."""
+        import shutil
+        checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"
+        cspec = importlib.util.spec_from_file_location("check_docs_drift", checker_path)
+        assert cspec and cspec.loader
+        checker = importlib.util.module_from_spec(cspec)
+        cspec.loader.exec_module(checker)
+
+        exp_num, latest_kg, exp_errs = checker.parse_experiments_jsonl(REPO_ROOT / "config/experiments.jsonl")
+        self.assertEqual(exp_errs, [])
+        reg = tomllib.loads((REPO_ROOT / "config/pitfall_registry.toml").read_text())
+        pitfall_count = len(reg["pitfalls"])
+        patch_file_count = checker.count_patch_files(REPO_ROOT)
+        repo_test_count = checker.count_repo_unit_tests(REPO_ROOT)
+        m_ws = re.search(r"\d+\+(\d+)\s*项门禁单测", (REPO_ROOT / "README.md").read_text())
+        self.assertIsNotNone(m_ws, "README.md missing '<repo>+<ws> 项门禁单测' marker")
+        ws_test_count = int(m_ws.group(1))
+
+        # Clean repo MUST pass (including ws_test_count and bloat caps)
+        self.assertEqual(checker.check_doc_bloat_caps(REPO_ROOT), [])
+        self.assertEqual(
+            checker.check_cross_doc_consistency(
+                REPO_ROOT,
+                latest_kg=latest_kg,
+                exp_num=exp_num,
+                pitfall_count=pitfall_count,
+                patch_file_count=patch_file_count,
+                repo_test_count=repo_test_count,
+                ws_test_count=ws_test_count,
+            ),
+            [],
+        )
+
+        # Inject every real-world drift bug into an isolated temp doc mirror and prove each one FAILS
+        doc_rels = (
+            "README.md",
+            "README.en.md",
+            "docs/DEVELOPERS.md",
+            "docs/DEVELOPERS.zh.md",
+            "docs/PERFORMANCE_OPTIMIZATION_SPEC.md",
+            "docs/CAMERA_GC08A8_SPEC.md",
+            "NOTICE",
+            "CONTRIBUTING.md",
+            "scripts/package_toolkit_release.sh",
+        )
+        mutations = (
+            ("stale_readme_sha", "README.md", latest_kg, "636d5575", "KNOWN_GOOD"),
+            ("stale_readme_pitfalls", "README.md", f"{pitfall_count} 条实机踩坑", "54 条实机踩坑", "pitfall count"),
+            ("stale_readme_ws_tests", "README.md", f"{repo_test_count}+{ws_test_count} 项门禁单测", f"{repo_test_count}+9 项门禁单测", "workspace test count"),
+            ("stale_readme_en_patches", "README.en.md", f"{patch_file_count}-file patch series", "193-file patch series", "patch file count"),
+            ("stale_dev_zh_pitfalls", "docs/DEVELOPERS.zh.md", f"全部 {pitfall_count} 条实机踩坑", "全部 54 条实机踩坑", "pitfall count"),
+            ("stale_dev_md_tests", "docs/DEVELOPERS.md", f"`{repo_test_count}` repo unit tests", "`91` repo unit tests", "repo unit test count"),
+            ("stale_dev_md_ws_tests", "docs/DEVELOPERS.md", f"+ `{ws_test_count}` workspace guards", "+ `9` workspace guards", "workspace test count"),
+            ("stale_perf_spec_exp", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", f"(`#{exp_num}`)** : `{latest_kg}`".replace("** :", "**:"), "(`#106`)**: `636d5575`", "header exp"),
+            ("stale_cam_spec_sha", "docs/CAMERA_GC08A8_SPEC.md", f"current `KNOWN_GOOD` `{latest_kg}`", "current `KNOWN_GOOD` `636d5575`", "CAMERA_GC08A8_SPEC.md"),
+            ("stale_notice_patches", "NOTICE", f"8 patches, {patch_file_count} files", "8 patches, 193 files", "NOTICE"),
+            ("stale_contrib_sha", "CONTRIBUTING.md", f"(`{latest_kg}`", "(`636d5575`", "CONTRIBUTING.md"),
+            ("stale_pkg_release_sha", "scripts/package_toolkit_release.sh", latest_kg, "636d5575", "package_toolkit_release.sh"),
+            ("bad_cli_dump_eeprom_cam", "docs/CAMERA_GC08A8_SPEC.md", "erhai-camera --dump-eeprom rear|front [OUT.bin]", "[--dump-eeprom OUT]", "CLI SYNTAX DRIFT"),
+            ("bad_cli_dump_eeprom_dev", "docs/DEVELOPERS.md", "erhai-camera --dump-eeprom rear|front [OUT.bin]", "[--dump-eeprom OUT]", "CLI SYNTAX DRIFT"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            troot = Path(td)
+            for rel in doc_rels:
+                dst = troot / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            for name, rel, old, new, expect in mutations:
+                with self.subTest(drift=name):
+                    p = troot / rel
+                    orig = p.read_text()
+                    self.assertIn(old, orig, f"Mutation precondition failed for {name}: {old!r} not in {rel}")
+                    p.write_text(orig.replace(old, new, 1))
+                    try:
+                        errs = checker.check_cross_doc_consistency(
+                            troot,
+                            latest_kg=latest_kg,
+                            exp_num=exp_num,
+                            pitfall_count=pitfall_count,
+                            patch_file_count=patch_file_count,
+                            repo_test_count=repo_test_count,
+                            ws_test_count=ws_test_count,
+                        )
+                        self.assertTrue(
+                            any(expect in e for e in errs),
+                            f"Drift '{name}' was not blocked (expected '{expect}'), got: {errs}",
+                        )
+                    finally:
+                        p.write_text(orig)
+
+            # Negative bloat-cap test on docs/DEVELOPERS.zh.md (> 6,000 B MUST FAIL)
+            with self.subTest(drift="bloat_cap_dev_zh"):
+                dz_p = troot / "docs/DEVELOPERS.zh.md"
+                orig_dz = dz_p.read_text()
+                dz_p.write_text(orig_dz + ("\n" + "x" * 7000))
+                try:
+                    berrs = checker.check_doc_bloat_caps(troot)
+                    self.assertTrue(
+                        any("BLOAT CAP: docs/DEVELOPERS.zh.md" in e for e in berrs),
+                        f"Oversized docs/DEVELOPERS.zh.md was not blocked: {berrs}",
+                    )
+                finally:
+                    dz_p.write_text(orig_dz)
+
+    def test_static_patch_license_redlines_and_xnu_macro_collision_guards(self) -> None:
+        """Pitfall #58 guard: statically block GPL/MPL/AGPL contamination, BATTMGR 0x61/boot-auto-clear, touch 0x0300006e/CB0, Aw88261/ErhaiPump, and XNU CacheClean macro collisions."""
+        notice_txt = (REPO_ROOT / "NOTICE").read_text()
+        self.assertEqual(
+            vr.check_patch_license_and_redlines(self.patch_text, tools_dir=REPO_ROOT / "tools", notice_text=notice_txt),
+            [],
+        )
+        self.assertEqual(vr.check_xnu_macro_collisions_patch(self.patch_text), [])
+
+        # (a1) GPL-2.0 added to a non-allowlisted patch file MUST FAIL
+        bad_gpl = self.patch_text + "\ndiff --git a/drivers/soc/ufs/Bad.h b/drivers/soc/ufs/Bad.h\n+// SPDX-License-Identifier: GPL-2.0-only\n"
+        self.assertTrue(any("LICENSE REDLINE" in e and "Bad.h" in e for e in vr.check_patch_license_and_redlines(bad_gpl)))
+
+        # (a2) MPL-2.0, GPL-2.0-or-later, or GPLv2 even inside an allowlisted GPL-2.0-only header MUST FAIL
+        for lic_bad in ("MPL-2.0", "GPL-2.0-or-later", "GPLv2"):
+            with self.subTest(allowlist_bad_lic=lic_bad):
+                bad_hdr = self.patch_text.replace(
+                    "drivers/soc/camera/Gc08a8Regs.h\n",
+                    f"drivers/soc/camera/Gc08a8Regs.h\n+// SPDX-License-Identifier: {lic_bad}\n",
+                    1,
+                )
+                self.assertTrue(
+                    any(lic_bad in e for e in vr.check_patch_license_and_redlines(bad_hdr)),
+                    f"Failed to block {lic_bad} inside allowlisted Gc08a8Regs.h",
+                )
+
+        # (a3) AGPL/GPL contamination in tools/ MUST FAIL
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            (tdir / "bad_tool.swift").write_text("// SPDX-License-Identifier: AGPL-3.0\n")
+            errs_tools = vr.check_patch_license_and_redlines(self.patch_text, tools_dir=tdir)
+            self.assertTrue(any("LICENSE REDLINE in tools/bad_tool.swift" in e for e in errs_tools))
+
+        # (b1) Lenovo OEM 0x61 (including 0x61U / 0x0061) write smuggled into EldenChargeLimit.h MUST FAIL
+        for lit61 in ("0x61u", "0x61U", "0x0061"):
+            with self.subTest(oem61=lit61):
+                bad_61 = self.patch_text.replace(
+                    "kEldenBattChgCtrlDisable = 0u",
+                    f"kEldenBattChgCtrlDisable = 0u; static constexpr uint32_t kBadOp = {lit61}",
+                    1,
+                )
+                self.assertTrue(
+                    any("0x61" in e for e in vr.check_patch_license_and_redlines(bad_61)),
+                    f"Failed to block OEM literal {lit61}",
+                )
+
+        # (b2) Boot-time auto-clear eldenFwCtrlClearReq = true (in static init, start(), or reset()) MUST FAIL
+        for label, old_tok, new_tok in (
+            ("static_init", "static bool eldenFwCtrlClearReq;", "static bool eldenFwCtrlClearReq = true;"),
+            (
+                "start_fn",
+                "@@ -915,6 +1134,18 @@ static bool start(IOService *service) {\n",
+                "@@ -915,6 +1134,18 @@ static bool start(IOService *service) {\n+    __atomic_store_n(&eldenFwCtrlClearReq, true, __ATOMIC_RELEASE);\n",
+            ),
+            (
+                "reset_fn",
+                "__atomic_store_n(&eldenFwCtrlClearReq, false, __ATOMIC_RELEASE);",
+                "__atomic_store_n(&eldenFwCtrlClearReq, true, __ATOMIC_RELEASE);",
+            ),
+        ):
+            with self.subTest(boot_clear=label):
+                self.assertTrue(old_tok in self.patch_text, f"Precondition failed for {label}")
+                bad_boot_clr = self.patch_text.replace(old_tok, new_tok, 1)
+                self.assertTrue(
+                    any("eldenFwCtrlClearReq" in e for e in vr.check_patch_license_and_redlines(bad_boot_clr)),
+                    f"Failed to block non-setProperties eldenFwCtrlClearReq=true in {label}",
+                )
+
+        # (c) Hardcoded apps-smmu 0x0300006e or CB0 reuse in touch SE-DMA code MUST FAIL
+        sm_sec = vr._extract_patch_section(self.patch_text, "drivers/board/erhai/touch/TouchDmaSmmu.h") or ""
+        self.assertTrue(sm_sec)
+        for label, inject, expect in (
+            ("hardcoded_0300006e", "\n+    wr(0x100u, 0x0300006eu);\n", "0x0300006e"),
+            ("hardcoded_cb0", "\n+    const uint32_t off = cbOffset(0u);\n", "CB0"),
+            ("hardcoded_slot7", "\n+    wr(s2crOffset(7u), 0u);\n", "slot 7"),
+        ):
+            with self.subTest(touch_redline=label):
+                bad_sm = self.patch_text.replace(sm_sec, sm_sec + inject, 1)
+                errs_sm = vr.check_patch_license_and_redlines(bad_sm)
+                self.assertTrue(any(expect in e for e in errs_sm), f"Failed to catch {label}: {errs_sm}")
+
+        # (d) Re-introducing Aw88261.cpp, dropping ErhaiPump ban, or dropping compile.py/collection.py sections MUST FAIL
+        bad_aud_py = self.patch_text.replace("local/'audio/Aw88461.cpp'", "local/'audio/Aw88461.cpp', local/'audio/Aw88261.cpp'", 1)
+        self.assertTrue(any("Aw88261" in e for e in vr.check_patch_license_and_redlines(bad_aud_py)))
+        bad_col_py = self.patch_text.replace("'ErhaiPump'", "'RemovedGuard'", 1)
+        self.assertTrue(any("ErhaiPump" in e for e in vr.check_patch_license_and_redlines(bad_col_py)))
+        for missing_rel, expect_msg in (
+            ("drivers/soc/audio/compile.py", "missing drivers/soc/audio/compile.py"),
+            ("tools/build-support/collection.py", "missing tools/build-support/collection.py"),
+        ):
+            with self.subTest(missing_sec=missing_rel):
+                sec_rm = vr._extract_patch_section(self.patch_text, missing_rel) or ""
+                self.assertTrue(sec_rm)
+                errs_rm = vr.check_patch_license_and_redlines(self.patch_text.replace(sec_rm, "", 1))
+                self.assertTrue(any(expect_msg in e for e in errs_rm), f"Missing {missing_rel} not caught: {errs_rm}")
+
+        # (e) XNU osfmk/arm/machine_routines.h macro collisions (all 10 macros + by-value params) MUST FAIL
+        for macro_decl in (
+            "template <typename CacheClean>",
+            "template <typename CacheInval>",
+            "template <typename CacheControlEnable>",
+            "struct CacheConfigCCSIDR {};",
+            "struct CacheCleanFlush {};",
+            "void foo(CacheClean fn);",
+            "void bar(int x, CacheConfigSize sz);",
+        ):
+            with self.subTest(macro=macro_decl):
+                bad_macro = self.patch_text + f"\ndiff --git a/drivers/board/erhai/touch/GeniBad.h b/drivers/board/erhai/touch/GeniBad.h\n+{macro_decl}\n"
+                errs_m = vr.check_xnu_macro_collisions_patch(bad_macro)
+                self.assertTrue(any("XNU MACRO COLLISION REDLINE" in e for e in errs_m), f"Failed to catch {macro_decl}: {errs_m}")
+
+    def test_build_script_arg_validation_multikext_reminders_and_launchd_btm_safety(self) -> None:
+        """Pitfall #59 guard: elden-compile-driver.sh arg-3 .json validation, ERHAI_BOARD forwarding, multi-kext guards, and zero plist rm."""
+        import subprocess
+        script = REPO_ROOT / "scripts/builder/elden-compile-driver.sh"
+        r_syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(r_syntax.returncode, 0, r_syntax.stderr)
+        stxt = script.read_text()
+        self.assertIn("ERHAI_BOARD=", stxt)
+        self.assertIn("*.json", stxt)
+
+        # Positive --validate-only on clean single-kext invocation passes
+        r_ok = subprocess.run(
+            ["bash", str(script), "--validate-only", "ErhaiTouch", "drivers/board/erhai/touch/Nt36536.cpp", "drivers/board/erhai/touch/ErhaiTouch.json"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+        # Negative #132: swapped arg 3 (.cpp instead of .json) MUST FAIL with exit 2
+        r_bad_arg3 = subprocess.run(
+            ["bash", str(script), "--validate-only", "Sm8750Wifi", "drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp", "drivers/soc/wifi/Sm8750Wifi/WifiFirmware.cpp", "drivers/soc/wifi/Sm8750Wifi.json"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_bad_arg3.returncode, 2)
+        self.assertIn("must end in '.json'", r_bad_arg3.stderr)
+
+        # Negative: multi-kext / board-flag drivers refuse accidental single-object compile without override
+        for drv, cpp, desc, expect in (
+            ("NativeUfs", "drivers/soc/ufs/NativeUfs.cpp", "drivers/soc/ufs/NativeUfs.json", "persistent=False"),
+            ("Sm8750Dpu", "drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp", "drivers/soc/display/Sm8750Dpu.json", "SM8750_DPU_IOSURFACE_CACHE_MODE=1"),
+            ("ErhaiAudio", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/ErhaiAudio.json", "Aw88461.o"),
+            ("Sm8750Bluetooth", "drivers/soc/bluetooth/Sm8750Bluetooth.cpp", "drivers/soc/bluetooth/Sm8750Bluetooth.json", "ELDEN_BT_WCN7861=1"),
+            ("Sm8750WifiEthernet", "drivers/soc/wifi/Sm8750WifiEthernet/Sm8750WifiEthernet.cpp", "drivers/soc/wifi/Sm8750WifiEthernet.json", "wifi-kexts.py"),
+        ):
+            with self.subTest(multi_kext=drv):
+                r_mk = subprocess.run(["bash", str(script), "--validate-only", drv, cpp, desc], capture_output=True, text=True)
+                self.assertEqual(r_mk.returncode, 2, f"{drv} should refuse unsafe single-object compile")
+                self.assertIn(expect, r_mk.stderr)
+
+        # LaunchAgents / LaunchDaemons BTM-safe in-place update guard
+        self.assertEqual(vr.check_launchd_inplace_update_safety([REPO_ROOT / "scripts", REPO_ROOT / "tools"]), [])
+        with tempfile.TemporaryDirectory() as td:
+            bad_sh = Path(td) / "bad_deploy.sh"
+            bad_sh.write_text("#!/usr/bin/env bash\nrm -f /Library/LaunchAgents/org.elden.boot-healthy.plist\n")
+            errs_l = vr.check_launchd_inplace_update_safety([bad_sh])
+            self.assertTrue(any("LAUNCHD BTM REDLINE" in e for e in errs_l), f"Failed to block plist rm: {errs_l}")
+
+    def test_wave_concurrency_teardown_fixes_and_embedded_regression_tests(self) -> None:
+        """Pitfall #60 guard: ensure Waves 1-16 concurrency/teardown fixes (#10/#12/#49/#122/#132/#133) and embedded host regression tests cannot be silently dropped."""
+        self.assertEqual(vr.check_wave_concurrency_and_regression_tests_patch(self.patch_text), [])
+
+        regressions = (
+            ("revert_122_thermal_latch", "zone.anyPassiveReached() || zone.anyInstanceActive()", "zone.anyPassiveReached() || (smoothDamped && zone.anyInstanceActive())", "cooldown latch bug"),
+            ("drop_132_wifi_armLocked", "void armLocked(", "void armUnlocked(", "armLocked"),
+            ("drop_133_dpu_sync_bw", "dpuSlicesSyncSurveyBandwidth", "dpuSlicesDroppedSync", "dpuSlicesSyncSurveyBandwidth"),
+            ("drop_10_ufs_wb_sync", "UfsWbResumeSync", "UfsWbUnsynced", "UfsWbResumeSync"),
+            ("drop_12_smmu_reclaim", "ClearedOrReclaimed", "StaleKilled", "ClearedOrReclaimed"),
+            ("drop_11_dekker_test", "testMultiThreadedDekkerStress", "testRemovedStress", "testMultiThreadedDekkerStress"),
+            ("drop_122_test_file", "diff --git a/drivers/soc/thermal/tests/thermal_tuning.cpp b/drivers/soc/thermal/tests/thermal_tuning.cpp", "diff --git a/drivers/soc/thermal/tests/removed.cpp b/drivers/soc/thermal/tests/removed.cpp", "thermal_tuning.cpp"),
+        )
+        for label, old, new, expect in regressions:
+            with self.subTest(regression=label):
+                self.assertIn(old, self.patch_text, f"Precondition failed for {label}")
+                mut = self.patch_text.replace(old, new)
+                errs = vr.check_wave_concurrency_and_regression_tests_patch(mut)
+                self.assertTrue(any(expect in e for e in errs), f"Regression '{label}' was not caught: {errs}")
+
+    def test_selfcheck_unlock_hygiene_and_presleep_cli_flags(self) -> None:
+        """Pitfalls #56/#60 guard: verify tablet_selfcheck.py exposes --assert-sleep-max and UNLOCK hygiene evaluator."""
+        sc_path = REPO_ROOT / "scripts/tablet_selfcheck.py"
+        sc_txt = sc_path.read_text()
+        self.assertIn("--assert-sleep-max", sc_txt)
+        sc_spec = importlib.util.spec_from_file_location("pub_sc_unlock", sc_path)
+        assert sc_spec and sc_spec.loader
+        sc = importlib.util.module_from_spec(sc_spec)
+        sc_spec.loader.exec_module(sc)
+
+        self.assertEqual(sc.evaluate_unlock_hygiene("NO_UNLOCK")[0], "skip")
+        self.assertEqual(sc.evaluate_unlock_hygiene('  "vaultPresent": false\n')[0], "ok")
+        self.assertEqual(
+            sc.evaluate_unlock_hygiene(
+                '  "authdbEnabled": true,\n  "autoLoginEnabled": false,\n  "vaultPresent": true,\n  "vaultCorrupt": false,\nlock=1'
+            )[0],
+            "ok",
+        )
+        # Left paused after unattended testing -> MUST WARN
+        self.assertEqual(
+            sc.evaluate_unlock_hygiene(
+                '  "authdbEnabled": false,\n  "autoLoginEnabled": true,\n  "vaultPresent": true,\n  "vaultCorrupt": false,\nlock=0'
+            )[0],
+            "warn",
+        )
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

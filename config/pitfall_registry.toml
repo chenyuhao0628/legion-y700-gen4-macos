@@ -687,5 +687,75 @@ summary = "XNU Sm8750Sleep parses exact boot-arg 'sm8750-sleep-max=<seconds>' (N
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_boot_bin",
+  "verify_release.py::check_boot_arg_keys",
+  "verify_release.py::check_pre_sleep_safety",
   "test_verify_release.py::test_sleep_max_bootarg_typo_and_ufs_deliver_mode_invariants",
+]
+
+[[pitfalls]]
+id = 56
+workspace_ids = [58]
+severity = "P0"
+subsystem = "bootarg_allowlist_and_presleep_guard"
+summary = "Any misspelled sm8750-*/elden-*/erhai-*/native-ufs-*/native-gop-*/ml-* boot-arg key is silently ignored by XNU (generalizing #130 sm8750-sleep-max-s across the entire key space). Enforce verified allowlist + Levenshtein edit-distance typo detection in verify_release.py::check_boot_arg_keys across BOOT.BIN and all elden_config.toml profiles, and run tablet_selfcheck.py --assert-sleep-max (asserting sm8750-sleep-max>0 in live kern.bootargs AND positive 'max <N> s;' in machdep.sm8750_sleep) before any automated pmset sleepnow."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_arg_keys",
+  "verify_release.py::check_pre_sleep_safety",
+  "tablet_selfcheck.py::parse_and_assert_pre_sleep_safety",
+  "tablet_selfcheck.py::token:--assert-sleep-max",
+  "test_verify_release.py::test_boot_arg_allowlist_blocks_near_miss_typos_and_presleep_safety_helper",
+]
+
+[[pitfalls]]
+id = 57
+workspace_ids = [59]
+severity = "P1"
+subsystem = "cross_doc_metric_and_cli_drift"
+summary = "Cross-doc metadata drift (KNOWN_GOOD SHA-8, pitfall count, patch file count, experiment count, unit test count, and standalone 'erhai-camera --dump-eeprom rear|front [OUT.bin]' CLI syntax) caused repeated manual cleanup passes (#62, #126, #148). Mechanically verify consistency across README.md, README.en.md, docs/DEVELOPERS.md, docs/DEVELOPERS.zh.md (including 6,000 B cap), docs/PERFORMANCE_OPTIMIZATION_SPEC.md, docs/CAMERA_GC08A8_SPEC.md, NOTICE, CONTRIBUTING.md, scripts/package_toolkit_release.sh, config/roadmap.toml, and elden_state.toml in check_docs_and_pitfalls.py."
+enforcement = "automated_guard"
+guards = [
+  "check_docs_and_pitfalls.py::check_cross_doc_consistency",
+  "check_docs_and_pitfalls.py::check_doc_bloat_caps",
+  "test_verify_release.py::test_cross_doc_drift_gate_blocks_stale_counts_sha_and_cli_syntax",
+]
+
+[[pitfalls]]
+id = 58
+workspace_ids = [60]
+severity = "P0"
+subsystem = "license_redlines_and_xnu_macro_collisions"
+summary = "Statically reject (a) GPL-2.0/GPLv2/GPL-3.0/MPL-2.0/AGPL/LGPL contamination in added lines of patches/v0.15.0-elden/ (outside the exact 3 NOTICE-disclosed GPL-2.0-only camera register headers EldenCamssC2.h/Gc08a8Regs.h/S5kjnsRegs.h) and tools/, (b) forbidden BATTMGR OEM 0x61 writes or boot-time auto 0x31 prop=24=0 clears across drivers/soc/power/, (c) hardcoded apps-smmu 0x0300006e or CB0/slot-7 bypass hacks in touch SE-DMA code, (d) Aw88261.o or ErhaiPump re-introduction in compile.py/collection.py, and (e) XNU osfmk/arm/machine_routines.h macro collisions (typename CacheClean/CacheInval/CacheCleanInv/CacheConfig/CacheControl/CacheShutdown) in C++ patches."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_patch_license_and_redlines",
+  "verify_release.py::check_xnu_macro_collisions_patch",
+  "check_docs_and_pitfalls.py::run_checks",
+  "test_verify_release.py::test_static_patch_license_redlines_and_xnu_macro_collision_guards",
+]
+
+[[pitfalls]]
+id = 59
+workspace_ids = [61]
+severity = "P1"
+subsystem = "build_script_arg_order_multikext_and_btm_plists"
+summary = "Build & deploy script safety (#120, #124, #132, #136, #140): elden-compile-driver.sh must validate arg 3 ends in .json (preventing swapped .cpp/.json args), forward ERHAI_BOARD=elden into Docker, and enforce/remind multi-kext & custom-flag rebuild rules (NativeUfs dual persistent=False/True + _native_ufs_esp_rw_active, Sm8750Wifi+Sm8750WifiEthernet via wifi-kexts.py, Sm8750Bluetooth ELDEN_BT_WCN7861=1 via drivers.py --groups bluetooth, Sm8750Dpu/NativeGopDisplay SM8750_DPU_IOSURFACE_CACHE_MODE=1 & NATIVE_GOP_IOMFB_ABI=2 via drivers.py --groups backlight, ErhaiAudio Aw88461.o-only, ErhaiPower ELDEN_POWER_READONLY=1); deploy/update scripts must replace binaries in-place + launchctl kickstart -k and NEVER rm/unlink installed LaunchAgents/LaunchDaemons plists (which breaks macOS BTM UUID)."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-compile-driver.sh::token:*.json",
+  "verify_release.py::check_launchd_inplace_update_safety",
+  "test_verify_release.py::test_build_script_arg_validation_multikext_reminders_and_launchd_btm_safety",
+]
+
+[[pitfalls]]
+id = 60
+workspace_ids = [62]
+severity = "P1"
+subsystem = "wave_concurrency_teardown_bench_and_unlock_hygiene"
+summary = "Waves 1-16 concurrency, teardown, benchmark methodology, and lockscreen-restore invariants (#10, #12, #49, #89/#90/#147, #118, #122, #132, #133): verify patches/v0.15.0-elden/ preserves all concurrency/teardown fixes and embedded ASan/UBSan/TSan regression tests (UfsWbResumeSync + TsfEchoesReqLen255 in write_booster.cpp, Dekker stress in deliver_pool.cpp, ClearedOrReclaimed + cbMatchesTable in touch_dma_host.cpp, Lenovo prop=29/28 + batteryFull in elden_charge_limit.cpp, #122 smoothDamped 1->0 cooldown release in ThermalEnvelope.h + thermal_tuning.cpp, #132 armLocked()/quiesceCalls() in Sm8750Wifi80211.h + wifi_perf_host.cpp, #133 gModeLock/dpuSlicesSyncSurveyBandwidth in DpuSlices.cpp + dpu_refresh_host.cpp); never benchmark Wi-Fi throughput with 1 KB-buffered nc (use >=64 KiB socket buffers); and check EldenUnlock restore state in live selfcheck (UNLOCK chunk) so paused lockscreens are never left disabled."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_wave_concurrency_and_regression_tests_patch",
+  "tablet_selfcheck.py::chunk:UNLOCK",
+  "test_verify_release.py::test_wave_concurrency_teardown_fixes_and_embedded_regression_tests",
 ]

@@ -38,6 +38,448 @@ _ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = _ROOT / "config/elden_config.toml" if (_ROOT / "config/elden_config.toml").is_file() else _ROOT / "elden_config.toml"
 DRIVER_RE = re.compile(rb"org\.erhai\.driver\.[A-Za-z0-9_]+")
 
+KNOWN_BOARD_BOOT_ARG_PREFIXES = (
+    "sm8750-",
+    "elden-",
+    "erhai-",
+    "native-ufs-",
+    "native-gop-",
+    "ml-",
+)
+
+# Verified board/driver/XNU boot-arg allowlist for KNOWN_BOARD_BOOT_ARG_PREFIXES (Pitfall #56).
+# Any unknown or misspelled key under these prefixes is silently ignored by XNU (e.g. #130 sm8750-sleep-max-s).
+KNOWN_BOARD_BOOT_ARG_KEYS = frozenset({
+    "elden-audio",
+    "elden-audio-atten",
+    "elden-audio-mic",
+    "elden-cam",
+    "elden-cam-af",
+    "elden-cam-c2",
+    "elden-cam-c2-thumb",
+    "elden-cam-probe",
+    "elden-charge-ctrl",
+    "elden-charge-mode",
+    "elden-dp",
+    "elden-dp-audio",
+    "elden-dp-mode",
+    "elden-dpout",
+    "elden-haptics",
+    "elden-pen",
+    "elden-pen-palm",
+    "elden-pen-palm-grace-ms",
+    "elden-sdhc",
+    "elden-touch-dma",
+    "elden-touch-dma-hz",
+    "erhai-backlight",
+    "erhai-backlight-keys",
+    "erhai-battery-percent",
+    "erhai-boot-guard",
+    "erhai-boot-guard-cpus",
+    "erhai-boot-guard-exec",
+    "erhai-boot-guard-ping",
+    "erhai-boot-guard-test",
+    "erhai-buttons",
+    "erhai-charge-limit",
+    "erhai-fbdump",
+    "erhai-keyboard-lid",
+    "erhai-keyboard-sim",
+    "erhai-keyboard-trace",
+    "erhai-panel-reset-reg",
+    "erhai-panic-record",
+    "erhai-panic-test",
+    "erhai-port-events",
+    "erhai-reset-after",
+    "erhai-reset-cause-sdam",
+    "erhai-reset-to",
+    "erhai-tc-trace",
+    "erhai-touch",
+    "erhai-touch-fixed-rotate",
+    "erhai-touch-geni-spi",
+    "erhai-touch-inject",
+    "erhai-ucsi-connector",
+    "erhai-ucsi-observe",
+    "ml-timeout-debug-ack",
+    "native-gop-display",
+    "native-gop-display-bars",
+    "native-gop-display-builtin",
+    "native-gop-display-color-log",
+    "native-gop-display-copy",
+    "native-gop-display-copy-ab",
+    "native-gop-display-copy-threads",
+    "native-gop-display-cursor",
+    "native-gop-display-damage",
+    "native-gop-display-damage-full",
+    "native-gop-display-defer",
+    "native-gop-display-fill",
+    "native-gop-display-flip",
+    "native-gop-display-flip-lossless",
+    "native-gop-display-hw-cursor",
+    "native-gop-display-mm",
+    "native-gop-display-night-shift",
+    "native-gop-display-refresh",
+    "native-gop-display-rotate",
+    "native-gop-display-shot",
+    "native-gop-display-status",
+    "native-gop-display-thumb",
+    "native-gop-display-thumbs",
+    "native-gop-display-vbl",
+    "native-ufs-deliver",
+    "native-ufs-diagnostics",
+    "native-ufs-fault-test",
+    "native-ufs-gdsc-sleep",
+    "native-ufs-perf",
+    "native-ufs-root",
+    "native-ufs-suspend",
+    "native-ufs-suspend-abort-test",
+    "native-ufs-suspend-cancel",
+    "native-ufs-wb",
+    "sm8750-bt",
+    "sm8750-cpuidle",
+    "sm8750-cpuidle-pc",
+    "sm8750-cpuidle-pd",
+    "sm8750-cpuidle-period",
+    "sm8750-dpu",
+    "sm8750-dpu-ahb-vote",
+    "sm8750-dpu-cadence",
+    "sm8750-dpu-cold",
+    "sm8750-dpu-delay",
+    "sm8750-dpu-flip",
+    "sm8750-dpu-flush",
+    "sm8750-dpu-measure",
+    "sm8750-dpu-mode",
+    "sm8750-dpu-panel",
+    "sm8750-dpu-panel-engines",
+    "sm8750-dpu-pcc",
+    "sm8750-dpu-repeat",
+    "sm8750-dpu-samples",
+    "sm8750-dpu-sleep-scanout",
+    "sm8750-dpu-smmu",
+    "sm8750-dpu-status",
+    "sm8750-dpu-watch",
+    "sm8750-glink-intent-grant",
+    "sm8750-gpu",
+    "sm8750-gpu-boost",
+    "sm8750-gpu-cohtest",
+    "sm8750-gpu-delay",
+    "sm8750-gpu-fault-test",
+    "sm8750-gpu-idle",
+    "sm8750-gpu-idle-ddr",
+    "sm8750-gpu-idle-ms",
+    "sm8750-gpu-ifpc",
+    "sm8750-gpu-llcc",
+    "sm8750-gpu-logger-ms",
+    "sm8750-gpu-mem",
+    "sm8750-gpu-mem-ws-reserve-mib",
+    "sm8750-gpu-stop",
+    "sm8750-gpu-survey",
+    "sm8750-gpu-suspend",
+    "sm8750-gpu-suspend-display-ms",
+    "sm8750-gpu-suspend-fail-test",
+    "sm8750-gpu-suspend-rails",
+    "sm8750-gpu-suspend-wake",
+    "sm8750-gpu-suspend-wake-ms",
+    "sm8750-gpu-trace",
+    "sm8750-gpu-user-vm",
+    "sm8750-gpu-wire-workers",
+    "sm8750-llcc-audit",
+    "sm8750-llcc-early",
+    "sm8750-llcc-island",
+    "sm8750-llcc-island-live",
+    "sm8750-llcc-island-ok",
+    "sm8750-pm-probe",
+    "sm8750-policy",
+    "sm8750-policy-display-tick",
+    "sm8750-policy-kbd",
+    "sm8750-policy-kbd-holdoff",
+    "sm8750-policy-lid",
+    "sm8750-policy-lid-arm",
+    "sm8750-policy-lid-sleep-ac",
+    "sm8750-policy-powerkey",
+    "sm8750-power",
+    "sm8750-power-delay",
+    "sm8750-power-fw",
+    "sm8750-reboot-grace",
+    "sm8750-rotate",
+    "sm8750-rotate-cover",
+    "sm8750-rotate-map",
+    "sm8750-rotate-test",
+    "sm8750-rtc",
+    "sm8750-rtc-offset",
+    "sm8750-rtc-sdam-offset",
+    "sm8750-sensors",
+    "sm8750-sensors-accel-batch",
+    "sm8750-sensors-accel-cover",
+    "sm8750-sensors-accel-hz",
+    "sm8750-sensors-als",
+    "sm8750-sensors-axes",
+    "sm8750-sensors-bank",
+    "sm8750-sensors-channel",
+    "sm8750-sensors-condition-trace",
+    "sm8750-sensors-delay",
+    "sm8750-sensors-log",
+    "sm8750-sensors-nopack",
+    "sm8750-sensors-rotate",
+    "sm8750-sensors-rpc-deadline",
+    "sm8750-sensors-rpc-frame",
+    "sm8750-sensors-rpc-ladder",
+    "sm8750-sensors-rpc-pa",
+    "sm8750-sensors-settle",
+    "sm8750-sensors-smmu",
+    "sm8750-sleep",
+    "sm8750-sleep-cancel",
+    "sm8750-sleep-cancel-test",
+    "sm8750-sleep-hall-gpio",
+    "sm8750-sleep-kbd-gpio",
+    "sm8750-sleep-max",
+    "sm8750-sleep-park",
+    "sm8750-sleep-poll",
+    "sm8750-sleep-state",
+    "sm8750-sleep-test",
+    "sm8750-sleep-test-count",
+    "sm8750-sleep-wake",
+    "sm8750-sleep-wdt",
+    "sm8750-thermal",
+    "sm8750-thermal-gpu-mhz",
+    "sm8750-torch",
+    "sm8750-usb",
+    "sm8750-usb-cold",
+    "sm8750-usb-cold-sim",
+    "sm8750-usb-cold-steps",
+    "sm8750-usb-cold-wait",
+    "sm8750-usb-delay",
+    "sm8750-usb-handoff",
+    "sm8750-usb-hid",
+    "sm8750-usb-hid-hold",
+    "sm8750-usb-net",
+    "sm8750-usb-net-fifo",
+    "sm8750-usb-net-txflow",
+    "sm8750-usb-phy",
+    "sm8750-usb-phyread",
+    "sm8750-usb-pid",
+    "sm8750-usb-poke",
+    "sm8750-usb-replay",
+    "sm8750-usb-shell",
+    "sm8750-usb-smmu",
+    "sm8750-usb-spmi",
+    "sm8750-usb-trace",
+    "sm8750-usb-utmi",
+    "sm8750-usb-wedge-sim",
+    "sm8750-usbhost",
+    "sm8750-usbhost-a2",
+    "sm8750-usbhost-attach",
+    "sm8750-usbhost-back",
+    "sm8750-usbhost-csr",
+    "sm8750-usbhost-debounce",
+    "sm8750-usbhost-delay",
+    "sm8750-usbhost-diagnostic-seconds",
+    "sm8750-usbhost-handoff",
+    "sm8750-usbhost-irq",
+    "sm8750-usbhost-period",
+    "sm8750-usbhost-probe",
+    "sm8750-usbhost-qmp",
+    "sm8750-usbhost-reset",
+    "sm8750-usbhost-slots",
+    "sm8750-usbhost-smmu",
+    "sm8750-usbhost-spmi",
+    "sm8750-usbhost-test-loan",
+    "sm8750-usbhost-uor",
+    "sm8750-usbhost-utmi",
+    "sm8750-usbhost-watch",
+    "sm8750-usbhost-xhci",
+    "sm8750-uva47",
+    "sm8750-video",
+    "sm8750-video-carveout",
+    "sm8750-video-cc",
+    "sm8750-video-unload",
+    "sm8750-video-vt",
+    "sm8750-wake-log",
+    "sm8750-wifi",
+    "sm8750-wifi-apple80211",
+    "sm8750-wifi-apple80211-accept",
+    "sm8750-wifi-apple80211-gaps",
+    "sm8750-wifi-apple80211-uc",
+    "sm8750-wifi-band",
+    "sm8750-wifi-bgscan",
+    "sm8750-wifi-boot-on",
+    "sm8750-wifi-bssid",
+    "sm8750-wifi-clientwait",
+    "sm8750-wifi-cmddb",
+    "sm8750-wifi-country",
+    "sm8750-wifi-crashtest",
+    "sm8750-wifi-ctxearly",
+    "sm8750-wifi-deadline",
+    "sm8750-wifi-defer",
+    "sm8750-wifi-delay",
+    "sm8750-wifi-dma",
+    "sm8750-wifi-droptest",
+    "sm8750-wifi-fastrestart",
+    "sm8750-wifi-fwtimeout",
+    "sm8750-wifi-gen",
+    "sm8750-wifi-haltwatch",
+    "sm8750-wifi-hwcg",
+    "sm8750-wifi-idle-tick",
+    "sm8750-wifi-iova",
+    "sm8750-wifi-join-current",
+    "sm8750-wifi-kickout-ends",
+    "sm8750-wifi-l6hold",
+    "sm8750-wifi-l6pace",
+    "sm8750-wifi-l6pre",
+    "sm8750-wifi-l6regwait",
+    "sm8750-wifi-l7",
+    "sm8750-wifi-l7cands",
+    "sm8750-wifi-l7file",
+    "sm8750-wifi-l7frame",
+    "sm8750-wifi-l7hold",
+    "sm8750-wifi-l7scans",
+    "sm8750-wifi-l7step",
+    "sm8750-wifi-l7tries",
+    "sm8750-wifi-l7wait",
+    "sm8750-wifi-l8",
+    "sm8750-wifi-l8blocks",
+    "sm8750-wifi-l8status",
+    "sm8750-wifi-l8tracems",
+    "sm8750-wifi-mode",
+    "sm8750-wifi-native-boot",
+    "sm8750-wifi-noc",
+    "sm8750-wifi-phy",
+    "sm8750-wifi-physeq",
+    "sm8750-wifi-poll-adapt",
+    "sm8750-wifi-ps",
+    "sm8750-wifi-psidle",
+    "sm8750-wifi-qmitimeout",
+    "sm8750-wifi-ras",
+    "sm8750-wifi-rcg",
+    "sm8750-wifi-rddm",
+    "sm8750-wifi-rejoin",
+    "sm8750-wifi-reopool",
+    "sm8750-wifi-repeat",
+    "sm8750-wifi-restart",
+    "sm8750-wifi-restarts",
+    "sm8750-wifi-rxba",
+    "sm8750-wifi-samples",
+    "sm8750-wifi-scanwait",
+    "sm8750-wifi-shadow",
+    "sm8750-wifi-sheng",
+    "sm8750-wifi-sleepoff",
+    "sm8750-wifi-smmu",
+    "sm8750-wifi-socreset",
+    "sm8750-wifi-spmi",
+    "sm8750-wifi-stop",
+    "sm8750-wifi-tx-opt",
+    "sm8750-wifi-txerr",
+    "sm8750-wifi-wake",
+    "sm8750-wifi-wmitimeout",
+})
+
+# Exact 3 NOTICE-disclosed GPL-2.0-only camera register/CSIPHY headers permitted in patches/v0.15.0-elden/ (Pitfall #58).
+GPL_2_0_ONLY_ALLOWLIST = frozenset({
+    "drivers/soc/camera/EldenCamssC2.h",
+    "drivers/soc/camera/Gc08a8Regs.h",
+    "drivers/soc/camera/S5kjnsRegs.h",
+})
+
+
+def _edit_distance(a: str, b: str) -> int:
+    """Compute Levenshtein edit distance between two ASCII boot-arg keys."""
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+        prev = cur
+    return prev[-1]
+
+
+def check_boot_arg_keys(tokens: list[str] | set[str]) -> list[str]:
+    """Reject unknown or misspelled board/driver boot-arg keys under KNOWN_BOARD_BOOT_ARG_PREFIXES (Pitfall #56)."""
+    errors: list[str] = []
+    seen_bad: set[str] = set()
+    for tok in sorted(tokens):
+        key = tok.split("=", 1)[0]
+        if not key.startswith(KNOWN_BOARD_BOOT_ARG_PREFIXES):
+            continue
+        if key in KNOWN_BOARD_BOOT_ARG_KEYS or key in seen_bad:
+            continue
+        seen_bad.add(key)
+        if key == "sm8750-sleep-max-s":
+            errors.append(
+                "FORBIDDEN: boot-arg typo 'sm8750-sleep-max-s=...' is silently ignored by XNU "
+                "(leaves max=0 s unlimited sleep); use exact 'sm8750-sleep-max=<seconds>'"
+            )
+            continue
+        best_dist = 999
+        best_key = ""
+        for cand in KNOWN_BOARD_BOOT_ARG_KEYS:
+            d = _edit_distance(key, cand)
+            if d < best_dist or (d == best_dist and cand < best_key):
+                best_dist = d
+                best_key = cand
+        if best_key and best_dist <= 4:
+            errors.append(
+                f"FORBIDDEN: unknown/misspelled boot-arg key '{key}' "
+                f"(closest valid key: '{best_key}', edit distance {best_dist}; "
+                f"XNU silently ignores unrecognized boot-args!)"
+            )
+        else:
+            errors.append(
+                f"FORBIDDEN: unknown boot-arg key '{key}' not in verified allowlist "
+                f"(XNU silently ignores unrecognized boot-args!)"
+            )
+    return errors
+
+
+def check_pre_sleep_safety(boot_args: str, sleep_sysctl: str | None = None) -> tuple[bool, str]:
+    """Assert sm8750-sleep-max > 0 in boot-args (and live machdep.sm8750_sleep if provided) before unattended pmset sleepnow."""
+    tokens = boot_args.split()
+    key_errs = check_boot_arg_keys(tokens)
+    if key_errs:
+        return False, "; ".join(key_errs)
+    max_vals = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-sleep-max=")]
+    if not max_vals:
+        return (
+            False,
+            "PRE-SLEEP SAFETY BLOCK: 'sm8750-sleep-max=<seconds>' missing from boot-args "
+            "(unattended pmset sleepnow would enter unlimited s2idle!)",
+        )
+    try:
+        boot_max = int(max_vals[-1], 0)
+    except ValueError:
+        return False, f"PRE-SLEEP SAFETY BLOCK: unparseable sm8750-sleep-max={max_vals[-1]!r}"
+    if boot_max <= 0:
+        return (
+            False,
+            f"PRE-SLEEP SAFETY BLOCK: sm8750-sleep-max={boot_max} must be > 0 before unattended pmset sleepnow",
+        )
+    if sleep_sysctl is not None:
+        s = sleep_sysctl.strip()
+        if not re.search(r"\bon\s*;", s):
+            return False, f"PRE-SLEEP SAFETY BLOCK: machdep.sm8750_sleep is not 'on;': {s[:120]}"
+        m_max = re.search(r"\bmax\s+(\d+)\s+s\b", s)
+        if not m_max:
+            return False, f"PRE-SLEEP SAFETY BLOCK: could not parse 'max <N> s' from machdep.sm8750_sleep: {s[:120]}"
+        live_max = int(m_max.group(1))
+        if live_max <= 0:
+            return (
+                False,
+                f"PRE-SLEEP SAFETY BLOCK: live machdep.sm8750_sleep reports max {live_max} s "
+                f"(unlimited sleep — unattended pmset sleepnow refused!)",
+            )
+        if live_max != boot_max:
+            return (
+                False,
+                f"PRE-SLEEP SAFETY BLOCK: boot-arg sm8750-sleep-max={boot_max} s != live machdep.sm8750_sleep max {live_max} s",
+            )
+        return True, f"PRE-SLEEP SAFE: sm8750-sleep-max={boot_max} s (live machdep.sm8750_sleep max {live_max} s)"
+    return True, f"PRE-SLEEP SAFE: sm8750-sleep-max={boot_max} s"
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -301,13 +743,9 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                 except ValueError:
                     errors.append(f"Unparseable sm8750-sleep-wake={wake_toks[0]}")
 
-        # Hard invariant (Pitfall #55): block known boot-arg typo 'sm8750-sleep-max-s=...'
-        # (XNU parses 'sm8750-sleep-max=<seconds>'; '-s' silently leaves max=0 s unlimited sleep!).
-        if any(t.startswith("sm8750-sleep-max-s=") for t in tokens):
-            errors.append(
-                "FORBIDDEN: boot-arg typo 'sm8750-sleep-max-s=...' is silently ignored by XNU "
-                "(leaves max=0 s unlimited sleep); use exact 'sm8750-sleep-max=<seconds>'"
-            )
+        # Hard invariant (Pitfalls #55/#56): reject ANY unknown/misspelled board/driver boot-arg key
+        # (generalizes 'sm8750-sleep-max-s=' to all sm8750-*/elden-*/erhai-*/native-ufs-*/native-gop-*/ml-* keys).
+        errors.extend(check_boot_arg_keys(info["boot_args_tokens"]))
 
         # Hard invariant (Wave 11 UFS 4.1 delivery pool): validate native-ufs-deliver mode in {0, 1, 2}.
         ufs_dlv_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("native-ufs-deliver=")]
@@ -1417,6 +1855,294 @@ def check_touch_se4_dma_patch(patch_text: str) -> list[str]:
             errors.append(f"TOUCH DMA PATCH REDLINE: Nt36536.cpp missing {tok}")
     return errors
 
+
+
+def _iter_patch_sections(patch_text: str) -> list[tuple[str, str]]:
+    """Split unified diff text into [(rel_path, section_text), ...]."""
+    sections: list[tuple[str, str]] = []
+    matches = list(re.finditer(r"^diff --git a/([^\n]+) b/([^\n]+)$", patch_text, re.M))
+    for i, m in enumerate(matches):
+        rel_path = m.group(2)
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(patch_text)
+        sections.append((rel_path, patch_text[start:end]))
+    return sections
+
+
+def _active_diff_code(section: str, *, added_only: bool = False) -> str:
+    """Extract active (or added-only) lines from a unified diff section with C/C++ comments stripped."""
+    lines: list[str] = []
+    for line in section.splitlines():
+        if added_only:
+            if line.startswith("+") and not line.startswith("+++"):
+                lines.append(line[1:])
+        else:
+            if line.startswith("-") and not line.startswith("---"):
+                continue
+            if line.startswith("+") and not line.startswith("+++"):
+                lines.append(line[1:])
+            elif line.startswith(" "):
+                lines.append(line[1:])
+            elif not line.startswith(("diff --git ", "index ", "--- ", "+++ ", "@@ ")):
+                lines.append(line)
+    raw = "\n".join(lines)
+    raw = re.sub(r"/\*[\s\S]*?\*/", "", raw)
+    return re.sub(r"//[^\n]*", "", raw)
+
+
+def check_patch_license_and_redlines(
+    patch_text: str,
+    *,
+    tools_dir: Path | None = None,
+    notice_text: str | None = None,
+) -> list[str]:
+    """Static license & hardware redline scan across patches/v0.15.0-elden/ and tools/ (Pitfall #58).
+
+    Enforces:
+      (a) Zero GPL-2.0/GPLv2/GPL-3.0/MPL-2.0/AGPL/LGPL contamination in added lines of patches
+          (outside the exact 3 NOTICE-disclosed GPL-2.0-only camera register headers) and tools/.
+      (b) Zero Lenovo BATTMGR OEM 0x61 / PBM_OP_LENOVO_SET writes across all drivers/soc/power/
+          and zero boot-time auto-clear of 0x31 prop=24=0 (eldenFwCtrlClearReq).
+      (c) Zero hardcoded apps-smmu 0x0300006e or CB0/slot-7 bypass hacks in touch SE-DMA code.
+      (d) Zero Aw88261.o / ErhaiPump re-introduction in drivers/soc/audio/compile.py or collection.py.
+    """
+    errors: list[str] = []
+    forbidden_any_re = re.compile(
+        r"\b(?:GPL-3\.0(?:-only|-or-later)?|GPLv3|MPL-2\.0|AGPL(?:v3|-3\.0)?|LGPL-?[23](?:\.[01])?)\b",
+        re.I,
+    )
+    gpl2_re = re.compile(r"\b(?:GPL-2\.0(?:-only|-or-later)?|GPLv2)\b", re.I)
+    gpl2_non_only_re = re.compile(r"\b(?:GPL-2\.0-or-later|GPLv2|GPL-2\.0(?!-only\b))\b", re.I)
+
+    sections = _iter_patch_sections(patch_text)
+    sec_map = {p: s for p, s in sections}
+
+    # (a) Added-line license scan on all patch sections
+    for rel_path, sec in sections:
+        added_lines = [l[1:] for l in sec.splitlines() if l.startswith("+") and not l.startswith("+++")]
+        added_text = "\n".join(added_lines)
+        m_any = forbidden_any_re.search(added_text)
+        if m_any:
+            errors.append(
+                f"LICENSE REDLINE in patch {rel_path}: forbidden license marker '{m_any.group(0)}' in added lines"
+            )
+        if rel_path in GPL_2_0_ONLY_ALLOWLIST:
+            m_non_only = gpl2_non_only_re.search(added_text)
+            if m_non_only:
+                errors.append(
+                    f"LICENSE REDLINE in allowlisted {rel_path}: found '{m_non_only.group(0)}' "
+                    f"(only exact 'GPL-2.0-only' is permitted in NOTICE-disclosed camera register headers)"
+                )
+        else:
+            m_gpl2 = gpl2_re.search(added_text)
+            if m_gpl2:
+                errors.append(
+                    f"LICENSE REDLINE in patch {rel_path}: unexpected '{m_gpl2.group(0)}' in added lines "
+                    f"(only NOTICE-disclosed {sorted(GPL_2_0_ONLY_ALLOWLIST)} may carry GPL-2.0-only)"
+                )
+
+    if tools_dir is not None and tools_dir.is_dir():
+        skip_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".icns", ".ico", ".pdf", ".o", ".dylib"}
+        for p in sorted(tools_dir.rglob("*")):
+            if not p.is_file() or p.suffix.lower() in skip_exts or ".build" in p.parts or "build" in p.parts:
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            m = forbidden_any_re.search(txt) or gpl2_re.search(txt)
+            if m:
+                errors.append(
+                    f"LICENSE REDLINE in tools/{p.relative_to(tools_dir)}: forbidden license marker '{m.group(0)}'"
+                )
+
+    if notice_text is not None:
+        for rel_path in sorted(GPL_2_0_ONLY_ALLOWLIST):
+            base = Path(rel_path).name
+            if base not in notice_text:
+                errors.append(f"LICENSE DISCLOSURE REDLINE: NOTICE missing GPL-2.0-only disclosure for {base}")
+
+    # (b) BATTMGR OEM 0x61 writes & boot-time auto 0x31 prop=24=0 clears across all drivers/soc/power/
+    oem61_re = re.compile(r"\b(?:PBM_OP_LENOVO_SET|0x0*61(?:u|ul|ull)?)\b", re.I)
+    clear_true_re = re.compile(
+        r"\beldenFwCtrlClearReq\s*(?:=\s*true|\{\s*true\s*\})"
+        r"|__atomic_store_n\s*\(\s*&\s*(?:erhaipower::)?eldenFwCtrlClearReq\s*,\s*true\b"
+    )
+    non_setprop_fn_re = re.compile(r"\b(?:bool\s+start|void\s+(?:stop|reset|worker|charge))\s*\(")
+    for rel_path, sec in sections:
+        if not rel_path.startswith("drivers/soc/power/") or "/tests/" in rel_path:
+            continue
+        code = _active_diff_code(sec)
+        if oem61_re.search(code):
+            errors.append(
+                f"POWER REDLINE in {rel_path}: forbidden Lenovo OEM BATTMGR 0x61 / PBM_OP_LENOVO_SET write marker"
+            )
+        if rel_path == "drivers/soc/power/ErhaiPower.cpp":
+            for hunk in re.split(r"(?m)^(?=@@ )", sec):
+                if not hunk.startswith("@@ "):
+                    continue
+                hunk_code = _active_diff_code(hunk)
+                sp_idx = hunk_code.find("setProperties(")
+                for m_true in clear_true_re.finditer(hunk_code):
+                    in_setprops = (
+                        sp_idx >= 0
+                        and m_true.start() > sp_idx
+                        and not non_setprop_fn_re.search(hunk_code[sp_idx : m_true.start()])
+                    )
+                    if not in_setprops:
+                        errors.append(
+                            "POWER REDLINE in drivers/soc/power/ErhaiPower.cpp: "
+                            "eldenFwCtrlClearReq may ONLY be set true inside ErhaiPower::setProperties() "
+                            "(never at boot/start/reset/stop/worker)"
+                        )
+                        break
+
+    # (c) Hardcoded apps-smmu 0x0300006e / CB0 / slot-7 bypass hacks in touch SE-DMA code
+    for rel_path, sec in sections:
+        if not rel_path.startswith("drivers/board/erhai/touch/") or "/tests/" in rel_path:
+            continue
+        code = _active_diff_code(sec)
+        for pat, desc in (
+            (r"\b0x0?300006eu?\b", "hardcoded opaque firmware S2CR 0x0300006e (triggers TB322FC external abort panic)"),
+            (r"\bcbOffset\s*\(\s*0u?\s*\)", "hardcoded SMMU CB0 reuse (forbidden; must allocate unused bank >= 1)"),
+            (r"\b(?:s2crOffset|smrOffset)\s*\(\s*7u?\s*\)", "hardcoded SMMU slot 7 hack (must dynamically allocate unused slot)"),
+            (r"\bkS2crTypeBypass\b", "hardcoded SMMU bypass S2CR hack (must use isolated Stage-1 CB)"),
+        ):
+            if re.search(pat, code, re.I):
+                errors.append(f"TOUCH SMMU REDLINE in {rel_path}: {desc}")
+
+    # (d) Aw88261.o / ErhaiPump re-introduction in compile.py / collection.py (both sections mandatory)
+    if "drivers/soc/audio/compile.py" not in sec_map:
+        errors.append("AUDIO BUILD REDLINE: missing drivers/soc/audio/compile.py in patch")
+    else:
+        ac_code = _active_diff_code(sec_map["drivers/soc/audio/compile.py"])
+        m_elden_aud = re.search(
+            r"if\s+(?:board|os\.environ\.get\(['\"]ERHAI_BOARD['\"][^)]*\))\s*==\s*['\"]elden['\"]:([\s\S]*?)(?:\n\s*else:|$)",
+            ac_code,
+        )
+        if not m_elden_aud:
+            errors.append("AUDIO BUILD REDLINE: drivers/soc/audio/compile.py missing explicit board == 'elden' branch")
+        else:
+            eb = m_elden_aud.group(1)
+            if "Aw88461.cpp" not in eb:
+                errors.append("AUDIO BUILD REDLINE: drivers/soc/audio/compile.py elden branch missing Aw88461.cpp")
+            if "Aw88261" in eb:
+                errors.append("AUDIO BUILD REDLINE: drivers/soc/audio/compile.py elden branch must NEVER compile Aw88261!")
+    if "tools/build-support/collection.py" not in sec_map:
+        errors.append("COLLECTION REDLINE: missing tools/build-support/collection.py in patch")
+    else:
+        col_code = _active_diff_code(sec_map["tools/build-support/collection.py"])
+        m_ban = re.search(r"_ELDEN_BANNED\s*=\s*frozenset\(\{([^}]*)\}\)", col_code)
+        if not m_ban or "ErhaiPump" not in m_ban.group(1):
+            errors.append("COLLECTION REDLINE: tools/build-support/collection.py missing 'ErhaiPump' inside _ELDEN_BANNED")
+        for tok, desc in (
+            ("(_aud_dir / 'Aw88261.o').exists()", "Aw88261.o link refusal"),
+            ("(_aud_dir / 'Aw88461.o').is_file()", "Aw88461.o presence check"),
+        ):
+            if tok not in col_code:
+                errors.append(f"COLLECTION REDLINE: tools/build-support/collection.py missing {desc}")
+
+    return errors
+
+
+def check_xnu_macro_collisions_patch(patch_text: str) -> list[str]:
+    """Reject XNU osfmk/arm/machine_routines.h macro collisions (e.g. typename CacheClean/CacheInval) in C++ patches (#22, Pitfall #58)."""
+    errors: list[str] = []
+    macros = (
+        r"(?:CacheConfig(?:CCSIDR|Size)?|CacheControl(?:Enable)?|"
+        r"CacheClean(?:Inv|Region|Flush|FlushRegion)?|CacheInval|CacheShutdown)"
+    )
+    decl_re = re.compile(rf"\b(?:typename|class|struct|enum|using)\s+({macros})\b")
+    param_re = re.compile(
+        rf"[(,]\s*(?:const\s+)?({macros})(?:\s+const)?(?:\s*[&*]+|\s+)[A-Za-z_][A-Za-z0-9_]*\s*(?:[,)=]|$)"
+    )
+    for rel_path, sec in _iter_patch_sections(patch_text):
+        if not rel_path.startswith("drivers/") or "/tests/" in rel_path:
+            continue
+        if not rel_path.endswith((".h", ".hpp", ".c", ".cc", ".cpp", ".mm")):
+            continue
+        code = _active_diff_code(sec, added_only=True)
+        for pat in (decl_re, param_re):
+            m = pat.search(code)
+            if m:
+                errors.append(
+                    f"XNU MACRO COLLISION REDLINE in {rel_path}: identifier '{m.group(1)}' collides with "
+                    f"XNU osfmk/arm/machine_routines.h #define macro (rename e.g. CleanFn/InvFn)"
+                )
+                break
+    return errors
+
+
+def check_launchd_inplace_update_safety(roots: list[Path]) -> list[str]:
+    """Ensure deploy/build/update scripts never rm/unlink installed LaunchAgents/LaunchDaemons plists (breaks macOS BTM UUID, Pitfall #59)."""
+    errors: list[str] = []
+    scan_exts = {".sh", ".py", ".swift", ".c", ".m", ".mm"}
+    rm_re = re.compile(r"(?:\brm\s+(?:-[A-Za-z]+\s+)*|\bunlink\s*\(|\bremoveItem\s*\(|\bos\.remove\s*\(|\bos\.unlink\s*\(|\.unlink\s*\()")
+    plist_re = re.compile(r"""(?:LaunchAgents|LaunchDaemons)/[^\s"']*\.plist""")
+    for root in roots:
+        if not root.exists():
+            continue
+        files = [root] if root.is_file() else sorted(root.rglob("*"))
+        for p in files:
+            if not p.is_file() or p.suffix.lower() not in scan_exts:
+                continue
+            if ".git" in p.parts or "__pycache__" in p.parts or "tests" in p.parts:
+                continue
+            for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith(("#", "//", "/*", "*")):
+                    continue
+                if plist_re.search(stripped) and rm_re.search(stripped):
+                    errors.append(
+                        f"LAUNCHD BTM REDLINE in {p.name}:{lineno}: never delete/unlink LaunchAgents/LaunchDaemons plist "
+                        f"(breaks macOS BTM UUID; update binary in-place + launchctl kickstart -k)"
+                    )
+    return errors
+
+
+def check_wave_concurrency_and_regression_tests_patch(patch_text: str) -> list[str]:
+    """Verify Waves 1-16 concurrency/teardown fixes and embedded host regression tests stay intact in patches/v0.15.0-elden/ (Pitfall #60)."""
+    errors: list[str] = []
+    sec_map = {p: s for p, s in _iter_patch_sections(patch_text)}
+
+    required_tokens: tuple[tuple[str, tuple[str, ...], str], ...] = (
+        ("drivers/soc/ufs/WriteBooster.h", ("UfsWbResumeSync", "ufsWbRunSerializedResume"), "Wave 1 (#10) UFS WB resume serialization"),
+        ("drivers/soc/ufs/NativeUfs.cpp", ("gWbRecoverCall", "gWbReportLock"), "Wave 1 (#10) async recovery WB restore"),
+        ("drivers/soc/ufs/tests/write_booster.cpp", ("SimMode::TsfEchoesReqLen255", "testHibern8ResumeRestoresWbAndNeverHangsApfs"), "Wave 1 (#10) UFS WB regression test"),
+        ("drivers/board/erhai/touch/TouchDmaSmmu.h", ("cbMatchesTable", "ClearedOrReclaimed"), "Wave 3 (#12) SMMU CX-collapse ownership/rebind"),
+        ("drivers/board/erhai/touch/tests/touch_dma_host.cpp", ("ClearedOrReclaimed", "testSmmuNegativeGuards"), "Wave 3 (#12) Touch SMMU regression test"),
+        ("drivers/soc/power/EldenChargeLimit.h", ("batteryFull", "LenovoNormalWindow"), "Wave 6 (#49) Lenovo window & batteryFull guard"),
+        ("drivers/soc/power/tests/elden_charge_limit.cpp", ("176080u", "batteryFull"), "Wave 6 (#49) charge-limit regression test"),
+        ("drivers/soc/ufs/UfsDeliverPool.h", ("UfsDeliverPool",), "Wave 11 UFS pri-93 delivery pool"),
+        ("drivers/soc/ufs/tests/deliver_pool.cpp", ("testMultiThreadedDekkerStress", "testSingleSlotClearMmioPerSubmit", "testMcqCapDecode"), "Wave 11 UFS Dekker/MMIO/MCQ regression test"),
+        ("drivers/soc/thermal/tests/thermal_tuning.cpp", ("zRoll.smoothDamped = false;", "testDampedThermalControllerInvariants"), "Wave 12 (#122) thermal smoothDamped rollback test"),
+        ("drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h", ("void armLocked(", "__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)", "thread_call_cancel_wait("), "Wave 13 (#132) Wi-Fi teardown/armLocked race fix"),
+        ("drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp", ("testDirectDmaParityAndRollback", "testRingFullRetainsDmaBufAndMidSliceReap"), "Wave 13 (#132) Wi-Fi perf regression test"),
+        ("drivers/soc/display/Sm8750Dpu/DpuSlices.cpp", ("gModeLock", "gDpuModeSwitched", "dpuSlicesSyncSurveyBandwidth"), "Wave 16 (#133) DPU survey bandwidth gModeLock fix"),
+        ("drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp", ("testPanelModes",), "Wave 16 (#133) DPU 5-Hz refresh regression test"),
+    )
+    for rel_path, toks, label in required_tokens:
+        sec = sec_map.get(rel_path)
+        if not sec:
+            errors.append(f"CONCURRENCY/TEST COVERAGE REDLINE: missing {rel_path} ({label})")
+            continue
+        for tok in toks:
+            if tok not in sec:
+                errors.append(f"CONCURRENCY/TEST COVERAGE REDLINE: {rel_path} missing '{tok}' ({label})")
+
+    # Wave 12 (#122) exact regression check: ThermalEnvelope.h must NOT re-introduce smoothDamped && zone.anyInstanceActive()
+    te_sec = sec_map.get("drivers/soc/thermal/ThermalEnvelope.h")
+    if not te_sec:
+        errors.append("CONCURRENCY/TEST COVERAGE REDLINE: missing drivers/soc/thermal/ThermalEnvelope.h (Wave 12 #122)")
+    else:
+        te_code = _active_diff_code(te_sec)
+        if "zone.anyPassiveReached() || zone.anyInstanceActive()" not in te_code:
+            errors.append(
+                "CONCURRENCY/TEST COVERAGE REDLINE: ThermalEnvelope.h missing 'zone.anyPassiveReached() || zone.anyInstanceActive()' (Wave 12 #122)"
+            )
+        if re.search(r"smoothDamped\s*&&\s*zone\.anyInstanceActive\s*\(", te_code):
+            errors.append(
+                "CONCURRENCY/TEST COVERAGE REDLINE: ThermalEnvelope.h re-introduced 'smoothDamped && zone.anyInstanceActive()' cooldown latch bug (#122)!"
+            )
+
+    return errors
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Hard pre-flash safety gate for Lenovo Legion Y700 Gen 4 (elden) macOS 27.3")

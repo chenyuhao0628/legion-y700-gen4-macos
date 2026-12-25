@@ -10,7 +10,7 @@
 | --- | --- |
 | [`boards/elden/board.toml`](../boards/elden/board.toml) + [`gop.toml`](../boards/elden/gop.toml) | TB322FC 实机硬件定义：CSOT 3K 屏（`1904×3040` / 16:10 HiDPI、`v0.15.0` `gop.toml`）、双 USB-C 热敏电阻（`0x747`/`0x147`）、传感器轴向（`a-x+y-z`）、RTC（`0xb0`）、SIP（`0x86f`）、WCD9395 双麦、前后双摄（`WL2868C`/`GC08A8`/`S5KJNS`） |
 | [`config/elden_config.toml`](../config/elden_config.toml) | 分区 LBA（`sda1..sda15` 禁写红线、`sda17..sda19` macOS 布局）、AVB 绿锁校验参数、联想固件 SHA-256 指纹、禁用模块黑名单及构建 Profile |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 55 条实机踩坑记录的机器可校验索引，1:1 映射到 `verify_release.py`、`tablet_selfcheck.py`、`elden-pack-boot.sh` 与 `tests/` 中的自动化守卫 |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 60 条实机踩坑记录的机器可校验索引，1:1 映射到 `verify_release.py`、`tablet_selfcheck.py`、`elden-pack-boot.sh` 与 `tests/` 中的自动化守卫 |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | 结构化实机试验台账（`#1..#N`、Profile、8 位 SHA-256、状态与实测结果） |
 | [`config/roadmap.toml`](../config/roadmap.toml) | 项目路线图规范（`T1_near` / `T2_mid` / `T3_long`）：已完成与待推进轨道、上游参考、安全门禁与验收标准 |
 | [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | 按子系统拆分的纯文本补丁集（8 份补丁、219 个文件、0-fuzz、零二进制占位），基于上游 `v0.15.0`（`c5dee36`，TurnipMetal） |
@@ -47,7 +47,7 @@
    - 存储 / 触控 / CPU / 自动对焦：`native-ufs-wb=1 native-ufs-deliver=1`、`elden-touch-dma=1 elden-touch-dma-hz=16000000`、`ml-timeout-debug-ack=0`、`elden-cam-af=1`。
    - 运行时调优 sysctl：`machdep.native_ufs_deliver={0,1,2}`、`kern.erhai_cpu.{interactive_floor_mode,up_rate_limit_us,down_rate_limit_us,thermal_smooth}`、`machdep.sm8750_wifi_{tx_opt,idle_tick,ps,poll_adapt}`、`kern.elden_dp_audio={0,1}`。
    - 相机 CLI：`erhai-camera --rear|--front OUT.png [--frames N] [--focus 0..1023|--af] [--no-cal] [--no-chromatix]`，独立只读导出 `erhai-camera --dump-eeprom rear|front [OUT.bin]`；CMIO plist 开关：`org.erhai.camera.extension` 下 `EepromCalibration` 与 `ChromatixPipeline`。
-7. **提交前必跑全部门禁与单测**（92 项仓库单测 + 9 项工作区守卫）：
+7. **提交前必跑全部门禁与单测**（98 项仓库单测 + 13 项工作区守卫）：
    ```bash
    python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests
    ```

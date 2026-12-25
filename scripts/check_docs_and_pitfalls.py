@@ -224,6 +224,233 @@ def check_markdown_cli_flags(md_path: Path, repo_root: Path, script_flags: dict[
     return errors
 
 
+def count_repo_unit_tests(repo_root: Path) -> int:
+    """Count all unittest test_* methods across tests/test_*.py."""
+    tests_dir = repo_root / "tests"
+    if not tests_dir.is_dir():
+        return 0
+    total = 0
+    for p in sorted(tests_dir.glob("test_*.py")):
+        names, _ = parse_ast_symbols(p)
+        total += len([n for n in names if n.startswith("test_")])
+    return total
+
+
+def count_patch_files(repo_root: Path) -> int:
+    """Count total patched files across patches/v0.15.0-elden/series."""
+    pdir = repo_root / "patches/v0.15.0-elden"
+    series_file = pdir / "series"
+    if not series_file.is_file():
+        return 0
+    total = 0
+    for line in series_file.read_text(encoding="utf-8").splitlines():
+        name = line.strip()
+        if not name or name.startswith("#"):
+            continue
+        pf = pdir / name
+        if pf.is_file():
+            total += sum(1 for l in pf.read_text(errors="replace").splitlines() if l.startswith("diff --git "))
+    return total
+
+
+def check_cross_doc_consistency(
+    repo_root: Path,
+    *,
+    latest_kg: str,
+    exp_num: int,
+    pitfall_count: int,
+    patch_file_count: int,
+    repo_test_count: int,
+    ws_test_count: int | None = None,
+) -> list[str]:
+    """Mechanically verify cross-doc SHA, pitfall/patch/experiment/test counts, and CLI syntax parity (Pitfall #57)."""
+    errors: list[str] = []
+
+    def _read(rel: str) -> str | None:
+        p = repo_root / rel
+        if not p.is_file():
+            errors.append(f"CROSS-DOC DRIFT: missing required doc '{rel}'")
+            return None
+        return p.read_text(errors="replace")
+
+    def _check_num(rel: str, txt: str, pattern: str, expected: int, label: str) -> None:
+        m = re.search(pattern, txt)
+        if not m:
+            errors.append(f"CROSS-DOC DRIFT in {rel}: missing {label} marker (expected {expected})")
+        elif int(m.group(1)) != expected:
+            errors.append(f"CROSS-DOC DRIFT in {rel}: {label} is {m.group(1)}, expected {expected}")
+
+    def _check_ws_num(rel: str, txt: str, pattern: str) -> None:
+        if ws_test_count is None:
+            return
+        m = re.search(pattern, txt)
+        if m and int(m.group(1)) != ws_test_count:
+            errors.append(
+                f"CROSS-DOC DRIFT in {rel}: workspace test count is {m.group(1)}, expected {ws_test_count}"
+            )
+
+    # README.md
+    rz = _read("README.md")
+    if rz is not None:
+        if latest_kg:
+            m_rz_ban = re.search(r"当前最新稳定版：\*\*`([0-9a-f]{8})`\*\*", rz)
+            if not m_rz_ban or m_rz_ban.group(1) != latest_kg:
+                errors.append(
+                    f"CROSS-DOC DRIFT in README.md: banner KNOWN_GOOD '{m_rz_ban.group(1) if m_rz_ban else 'missing'}' != '{latest_kg}'"
+                )
+            m_rz_ai = re.search(r"v0\.15\.0\s*/\s*([0-9a-f]{8})", rz)
+            if not m_rz_ai or m_rz_ai.group(1) != latest_kg:
+                errors.append(
+                    f"CROSS-DOC DRIFT in README.md: AI-agent prompt KNOWN_GOOD '{m_rz_ai.group(1) if m_rz_ai else 'missing'}' != '{latest_kg}'"
+                )
+        _check_num("README.md", rz, r"(\d+)\s*文件分包", patch_file_count, "patch file count")
+        _check_num("README.md", rz, r"(\d+)\s*条实机踩坑", pitfall_count, "pitfall count")
+        _check_num("README.md", rz, r"(\d+)\s*条实机台账", exp_num, "experiment count")
+        _check_num("README.md", rz, r"(\d+)\+\d+\s*项门禁单测", repo_test_count, "repo unit test count")
+        _check_ws_num("README.md", rz, r"\d+\+(\d+)\s*项门禁单测")
+
+    # README.en.md
+    re_txt = _read("README.en.md")
+    if re_txt is not None:
+        if latest_kg:
+            m_re_ban = re.search(r"Latest verified build:\s*\*\*`([0-9a-f]{8})`\*\*", re_txt)
+            if not m_re_ban or m_re_ban.group(1) != latest_kg:
+                errors.append(
+                    f"CROSS-DOC DRIFT in README.en.md: banner KNOWN_GOOD '{m_re_ban.group(1) if m_re_ban else 'missing'}' != '{latest_kg}'"
+                )
+            m_re_ai = re.search(r"v0\.15\.0\s*/\s*([0-9a-f]{8})", re_txt)
+            if not m_re_ai or m_re_ai.group(1) != latest_kg:
+                errors.append(
+                    f"CROSS-DOC DRIFT in README.en.md: AI-agent prompt KNOWN_GOOD '{m_re_ai.group(1) if m_re_ai else 'missing'}' != '{latest_kg}'"
+                )
+        _check_num("README.en.md", re_txt, r"(\d+)-file patch series", patch_file_count, "patch file count")
+        _check_num("README.en.md", re_txt, r"all\s+(\d+)\s+automated hardware-pitfall guards", pitfall_count, "pitfall count")
+        _check_num("README.en.md", re_txt, r"(\d+)\s+experiment records", exp_num, "experiment count")
+        _check_num("README.en.md", re_txt, r"(\d+)\+\d+\s+gate unit tests", repo_test_count, "repo unit test count")
+        _check_ws_num("README.en.md", re_txt, r"\d+\+(\d+)\s+gate unit tests")
+
+    # docs/DEVELOPERS.md
+    dm = _read("docs/DEVELOPERS.md")
+    if dm is not None:
+        if latest_kg and latest_kg not in dm:
+            errors.append(f"CROSS-DOC DRIFT in docs/DEVELOPERS.md: missing latest KNOWN_GOOD '{latest_kg}'")
+        _check_num("docs/DEVELOPERS.md", dm, r"\ball\s+(\d+)\s+real-hardware pitfalls\b", pitfall_count, "pitfall count")
+        _check_num("docs/DEVELOPERS.md", dm, r"8 patches,\s*(\d+)\s+files", patch_file_count, "patch file count")
+        _check_num("docs/DEVELOPERS.md", dm, r"`(\d+)`\s+repo unit tests", repo_test_count, "repo unit test count")
+        _check_ws_num("docs/DEVELOPERS.md", dm, r"\+\s*`(\d+)`\s+workspace guards")
+
+    # docs/DEVELOPERS.zh.md
+    dz = _read("docs/DEVELOPERS.zh.md")
+    if dz is not None:
+        if latest_kg and latest_kg not in dz:
+            errors.append(f"CROSS-DOC DRIFT in docs/DEVELOPERS.zh.md: missing latest KNOWN_GOOD '{latest_kg}'")
+        _check_num("docs/DEVELOPERS.zh.md", dz, r"全部\s*(\d+)\s*条实机踩坑", pitfall_count, "pitfall count")
+        _check_num("docs/DEVELOPERS.zh.md", dz, r"8 份补丁、(\d+)\s*个文件", patch_file_count, "patch file count")
+        _check_num("docs/DEVELOPERS.zh.md", dz, r"(\d+)\s*项仓库单测", repo_test_count, "repo unit test count")
+        _check_ws_num("docs/DEVELOPERS.zh.md", dz, r"\+\s*(\d+)\s*项工作区守卫")
+
+    # docs/PERFORMANCE_OPTIMIZATION_SPEC.md
+    ps = _read("docs/PERFORMANCE_OPTIMIZATION_SPEC.md")
+    if ps is not None:
+        m_hdr = re.search(r"Current Promoted `KNOWN_GOOD` \(`#(\d+)`\)(?:\*\*)?:\s*`([0-9a-f]{8})`", ps)
+        if not m_hdr:
+            errors.append("CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: missing Current Promoted KNOWN_GOOD header")
+        else:
+            if int(m_hdr.group(1)) != exp_num:
+                errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: header exp #{m_hdr.group(1)} != #{exp_num}")
+            if latest_kg and m_hdr.group(2) != latest_kg:
+                errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: header sha8 '{m_hdr.group(2)}' != '{latest_kg}'")
+        _check_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"`(\d+)`-file patch series", patch_file_count, "patch file count")
+        _check_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"`(\d+)` files 100% byte-identical", patch_file_count, "Section 4 patch file count")
+        _check_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"Pitfalls\s+`#1[–-]#?(\d+)`", pitfall_count, "pitfall count")
+        _check_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"`(\d+)\+\d+`\s+gate unit tests", repo_test_count, "repo unit test count")
+        _check_ws_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"`\d+\+(\d+)`\s+gate unit tests")
+        m_sec4 = re.search(r"Empirical Verification Ledger \(`#\d+`[–-]`#(\d+)`,\s*Live\s+`([0-9a-f]{8})`\)", ps)
+        if not m_sec4:
+            errors.append("CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: missing Section 4 ledger header")
+        else:
+            if int(m_sec4.group(1)) != exp_num:
+                errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: Section 4 exp #{m_sec4.group(1)} != #{exp_num}")
+            if latest_kg and m_sec4.group(2) != latest_kg:
+                errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: Section 4 sha8 '{m_sec4.group(2)}' != '{latest_kg}'")
+
+    # docs/CAMERA_GC08A8_SPEC.md
+    cs = _read("docs/CAMERA_GC08A8_SPEC.md")
+    if cs is not None:
+        m_ckg = re.search(r"current\s+`KNOWN_GOOD`\s+`([0-9a-f]{8})`", cs)
+        if not m_ckg:
+            errors.append("CROSS-DOC DRIFT in docs/CAMERA_GC08A8_SPEC.md: missing current KNOWN_GOOD sha8")
+        elif latest_kg and m_ckg.group(1) != latest_kg:
+            errors.append(f"CROSS-DOC DRIFT in docs/CAMERA_GC08A8_SPEC.md: current KNOWN_GOOD '{m_ckg.group(1)}' != '{latest_kg}'")
+
+    # NOTICE
+    nt = _read("NOTICE")
+    if nt is not None:
+        _check_num("NOTICE", nt, r"8 patches,\s*(\d+)\s+files", patch_file_count, "patch file count")
+
+    # CONTRIBUTING.md
+    ct = _read("CONTRIBUTING.md")
+    if ct is not None:
+        m_ct = re.search(r"Verified `KNOWN_GOOD` baseline \(`([0-9a-f]{8})`", ct)
+        if not m_ct:
+            errors.append("CROSS-DOC DRIFT in CONTRIBUTING.md: missing Verified KNOWN_GOOD baseline sha8")
+        elif latest_kg and m_ct.group(1) != latest_kg:
+            errors.append(f"CROSS-DOC DRIFT in CONTRIBUTING.md: baseline '{m_ct.group(1)}' != '{latest_kg}'")
+        _check_num("CONTRIBUTING.md", ct, r"`(\d+)`-file patch series", patch_file_count, "patch file count")
+
+    # scripts/package_toolkit_release.sh
+    pk = _read("scripts/package_toolkit_release.sh")
+    if pk is not None and latest_kg:
+        for pat, desc in (
+            (r"实机验收基线 \*\*\\`([0-9a-f]{8})\\`\*\*", "ZH release notes baseline sha8"),
+            (r"verified against hardware baseline \*\*\\`([0-9a-f]{8})\\`\*\*", "EN release notes baseline sha8"),
+        ):
+            m_pk = re.search(pat, pk)
+            if not m_pk:
+                errors.append(f"CROSS-DOC DRIFT in scripts/package_toolkit_release.sh: missing {desc}")
+            elif m_pk.group(1) != latest_kg:
+                errors.append(
+                    f"CROSS-DOC DRIFT in scripts/package_toolkit_release.sh: {desc} '{m_pk.group(1)}' != '{latest_kg}'"
+                )
+
+    # erhai-camera --dump-eeprom CLI syntax parity (#62): must document standalone 'erhai-camera --dump-eeprom rear|front'
+    for rel in ("docs/CAMERA_GC08A8_SPEC.md", "docs/DEVELOPERS.md", "docs/DEVELOPERS.zh.md"):
+        doc_txt = _read(rel)
+        if doc_txt is None:
+            continue
+        if re.search(r"\[--dump-eeprom\b", doc_txt):
+            errors.append(
+                f"CLI SYNTAX DRIFT in {rel}: '[--dump-eeprom ...]' is invalid; "
+                f"must document standalone 'erhai-camera --dump-eeprom rear|front [OUT.bin]' (#62)"
+            )
+        if "erhai-camera --dump-eeprom rear|front" not in doc_txt:
+            errors.append(
+                f"CLI SYNTAX DRIFT in {rel}: missing standalone 'erhai-camera --dump-eeprom rear|front' syntax (#62)"
+            )
+
+    return errors
+
+
+def check_doc_bloat_caps(repo_root: Path) -> list[str]:
+    """Enforce anti-bloat byte budgets on user-facing READMEs and developer docs."""
+    errors: list[str] = []
+    size_caps = (
+        ("README.md", MAX_README_ZH_BYTES),
+        ("README.en.md", MAX_README_EN_BYTES),
+        ("docs/DEVELOPERS.md", MAX_DEVELOPERS_MD_BYTES),
+        ("docs/DEVELOPERS.zh.md", MAX_DEVELOPERS_MD_BYTES),
+    )
+    for rel, cap in size_caps:
+        p = repo_root / rel
+        if not p.is_file():
+            errors.append(f"Missing required doc: {rel}")
+            continue
+        sz = p.stat().st_size
+        if sz > cap:
+            errors.append(f"BLOAT CAP: {rel} is {sz:,} B (cap {cap:,} B); move technical prose to structured configs/tests")
+    return errors
+
+
 def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[list[str], dict]:
     errors: list[str] = []
     stats: dict = {}
@@ -239,8 +466,14 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     exp_num, latest_kg, exp_errs = parse_experiments_jsonl(repo_root / "config/experiments.jsonl")
     errors.extend(exp_errs)
 
-    test_names, _ = parse_ast_symbols(repo_root / "tests/test_verify_release.py")
-    test_count = len([n for n in test_names if n.startswith("test_")])
+    test_count = count_repo_unit_tests(repo_root)
+    patch_file_count = count_patch_files(repo_root)
+    ws_test_count: int | None = None
+    if workspace_root is not None:
+        ws_tests_path = workspace_root.resolve() / "elden-9008/scripts/test_workspace_guards.py"
+        if ws_tests_path.is_file():
+            ws_names, _ = parse_ast_symbols(ws_tests_path)
+            ws_test_count = len([n for n in ws_names if n.startswith("test_")])
 
     # 2. Pitfall registry: contiguous IDs + 100% executable guard resolution
     reg_ids = [int(p["id"]) for p in pitfalls]
@@ -270,6 +503,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
         "registered_pitfalls": len(pitfalls),
         "code_guarded_pitfalls": code_guarded,
         "public_unit_tests": test_count,
+        "patch_files": patch_file_count,
     })
 
     # 2b. Structured roadmap spec (config/roadmap.toml)
@@ -373,21 +607,13 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
 
     # 4. Lean user-facing READMEs & DEVELOPERS.md: links, HTML assets, CLI flags, milestone sync, bloat caps
     script_flags = collect_script_cli_flags(repo_root)
-    size_caps = (
-        ("README.md", MAX_README_ZH_BYTES),
-        ("README.en.md", MAX_README_EN_BYTES),
-        ("docs/DEVELOPERS.md", MAX_DEVELOPERS_MD_BYTES),
-    )
-    for rel, cap in size_caps:
+    errors.extend(check_doc_bloat_caps(repo_root))
+    for rel in ("README.md", "README.en.md", "docs/DEVELOPERS.md", "docs/DEVELOPERS.zh.md"):
         p = repo_root / rel
         if not p.is_file():
-            errors.append(f"Missing required doc: {rel}")
             continue
         errors.extend(check_markdown_links(p, repo_root))
         errors.extend(check_markdown_cli_flags(p, repo_root, script_flags))
-        sz = p.stat().st_size
-        if sz > cap:
-            errors.append(f"BLOAT CAP: {rel} is {sz:,} B (cap {cap:,} B); move technical prose to structured configs/tests")
         txt = p.read_text(errors="replace")
         for phrase in STALE_STATUS_PHRASES:
             if phrase in txt:
@@ -418,19 +644,51 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             if old_v in txt:
                 errors.append(f"{label}: stale EldenKeyboard version '{old_v}' (expected v{kb_ver})")
 
-    # 4b. Verify DEVELOPERS.md pitfall count parity and builder script ELDEN_HIDPI_PORTRAIT invariant
-    dev_md = (repo_root / "docs/DEVELOPERS.md").read_text(errors="replace")
-    m_pcount = re.search(r"\ball\s+(\d+)\s+real-hardware pitfalls\b", dev_md)
-    if m_pcount and int(m_pcount.group(1)) != len(pitfalls):
-        errors.append(
-            f"docs/DEVELOPERS.md claims 'all {m_pcount.group(1)} real-hardware pitfalls', "
-            f"but pitfall_registry.toml has {len(pitfalls)}"
+    # 4b. Cross-doc metric/SHA/CLI syntax parity (Pitfall #57) and builder script invariants
+    errors.extend(
+        check_cross_doc_consistency(
+            repo_root,
+            latest_kg=latest_kg,
+            exp_num=exp_num,
+            pitfall_count=len(pitfalls),
+            patch_file_count=patch_file_count,
+            repo_test_count=test_count,
+            ws_test_count=ws_test_count,
         )
+    )
     pack_sh = repo_root / "scripts/builder/elden-pack-boot.sh"
     if pack_sh.is_file():
         ptxt = pack_sh.read_text(errors="replace")
         if "ELDEN_HIDPI_PORTRAIT" not in ptxt:
             errors.append("scripts/builder/elden-pack-boot.sh missing ELDEN_HIDPI_PORTRAIT derivation/forwarding")
+
+    # 4c. Static patch license, hardware redline, XNU macro collision, boot-arg allowlist, launchd BTM, and concurrency guards (Pitfalls #56, #58-#60)
+    vr_path = repo_root / "scripts/verify_release.py"
+    if vr_path.is_file():
+        import importlib.util
+        _vr_spec = importlib.util.spec_from_file_location("check_verify_release", vr_path)
+        assert _vr_spec and _vr_spec.loader
+        _vr = importlib.util.module_from_spec(_vr_spec)
+        _vr_spec.loader.exec_module(_vr)
+        cfg_boot_tokens = list(cfg.get("modules", {}).get("required_boot_args", []))
+        for prof in cfg.get("profiles", {}).values():
+            cfg_boot_tokens.extend(prof.get("extra_boot_args", []))
+        errors.extend(_vr.check_boot_arg_keys(cfg_boot_tokens))
+
+        pub_patch_dir_static = repo_root / "patches/v0.15.0-elden"
+        if pub_patch_dir_static.is_dir():
+            patch_all = _vr.load_elden_patch_text(pub_patch_dir_static)
+            notice_txt = (repo_root / "NOTICE").read_text(errors="replace") if (repo_root / "NOTICE").is_file() else None
+            errors.extend(_vr.check_patch_license_and_redlines(patch_all, tools_dir=repo_root / "tools", notice_text=notice_txt))
+            errors.extend(_vr.check_xnu_macro_collisions_patch(patch_all))
+            errors.extend(_vr.check_elden_charge_limit_patch(patch_all))
+            errors.extend(_vr.check_touch_se4_dma_patch(patch_all))
+            errors.extend(_vr.check_aw88461_audio_patch(patch_all))
+            errors.extend(_vr.check_wave_concurrency_and_regression_tests_patch(patch_all))
+        launchd_roots = [repo_root / "scripts", repo_root / "tools"]
+        if workspace_root is not None:
+            launchd_roots.append(workspace_root.resolve() / "elden-9008/scripts")
+        errors.extend(_vr.check_launchd_inplace_update_safety(launchd_roots))
 
     # 5. Public repo privacy scan (includes this script itself; zero personal paths/serials/SSIDs/IPs/MACs)
     tok_re = re.compile(r"[A-Za-z0-9._/-]{4,}")

@@ -9,6 +9,7 @@ Usage:
   python3 scripts/tablet_selfcheck.py --keep-awake                  # disable idle display sleep + start caffeinate
   python3 scripts/tablet_selfcheck.py --rotate 90                   # rotate display + touch synchronously (0/90/180/270)
   python3 scripts/tablet_selfcheck.py --sync                        # flush APFS cleanly before reboot/9008
+  python3 scripts/tablet_selfcheck.py --assert-sleep-max            # verify live sm8750-sleep-max > 0 before unattended pmset sleepnow
 """
 from __future__ import annotations
 
@@ -222,6 +223,39 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
             rep.fail(f"build host ({build_ssh}) integrity", (p.stdout + p.stderr).strip()[:200])
 
 
+def parse_and_assert_pre_sleep_safety(boot_args: str, sleep_sysctl: str) -> tuple[bool, str]:
+    """Verify sm8750-sleep-max > 0 in live boot-args AND machdep.sm8750_sleep before unattended pmset sleepnow (Pitfall #56)."""
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location("verify_release", VERIFY_SCRIPT)
+    assert _spec and _spec.loader
+    _vr = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_vr)
+    return _vr.check_pre_sleep_safety(boot_args, sleep_sysctl)
+
+
+def evaluate_unlock_hygiene(raw: str) -> tuple[str, str]:
+    """Audit live EldenUnlock restore state so lockscreen is not accidentally left paused after unattended tests (Pitfall #60)."""
+    txt = raw.strip()
+    if not txt or "NO_UNLOCK" in txt:
+        return "skip", "EldenUnlock not installed"
+    if '"vaultPresent": false' in txt:
+        return "ok", "no PIN vault enrolled"
+    if '"vaultCorrupt": true' in txt:
+        return "warn", "EldenUnlock vault corrupt!"
+    if '"vaultPresent": true' in txt:
+        auth_ok = '"authdbEnabled": true' in txt
+        auto_off = '"autoLoginEnabled": false' in txt
+        lock_off = bool(re.search(r"(?:^|\s)lock=0(?:\s|$)", txt))
+        if auth_ok and auto_off and not lock_off:
+            return "ok", "EldenUnlock active (authdbEnabled=true, autoLoginEnabled=false)"
+        return (
+            "warn",
+            "EldenUnlock vault present but left paused/disabled after testing "
+            "(restore via elden-unlock-ctl enable-authdb + /Users/Shared/elden-lock-on-sleep=1)",
+        )
+    return "skip", txt[:120]
+
+
 def usb_shell_exec(dev: str, cmd: str, timeout: float = 20.0) -> str:
     if not os.path.exists(dev):
         raise FileNotFoundError(f"{dev} not present")
@@ -295,11 +329,12 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("CHG_CTRL", "ioreg -rc ErhaiPower -d 1 | grep -E 'EldenChargeCtrlEnabled|EldenChargeWritesFailed' | head -n 4"),
         ("OTA_GUARD", "ls /Library/LaunchAgents/org.*.boot-healthy.plist 2>/dev/null | head -n 2; ioreg -rc ErhaiBootMailbox -d 1 | grep -c ErhaiBootMailbox"),
         ("GPU_PERF", "sysctl -n machdep.sm8750_gpu_recovery 2>/dev/null; ioreg -rc Sm8750Gpu -d 1 | grep -E 'llcc-island|gpu-suspend' | head -n 4"),
-        ("REFRESHD", "pgrep -x elden-refreshd >/dev/null && echo REFRESHD_UP || echo REFRESHD_DOWN; plutil -p /Library/Preferences/com.apple.windowserver.displays.plist | grep -E '\"Hz\" =>' | head -n 4"),
+        ("REFRESHD", "pgrep -x elden-refreshd >/dev/null&&echo REFRESHD_UP||echo REFRESHD_DOWN;plutil -p /Library/Preferences/com.apple.windowserver.displays.plist|grep -m4 '\"Hz\" =>'"),
         ("EN0", "ifconfig en0 2>&1 | grep -E 'inet |status:'"),
         ("EN1", "ifconfig en1 2>&1 | grep -E 'status:|ether '"),
         ("PING", f"ping -c 2 -W 2000 {ping_target} 2>&1 | tail -n 2"),
         ("FAULTS", "dmesg | grep -c 'the chip died' || true; dmesg | grep -c 'SMMU bank 81' || true"),
+        ("UNLOCK", "u=/usr/local/bin/elden-unlock-ctl;[ -x $u ]&&$u status 2>/dev/null&&echo lock=$(cat /Users/Shared/elden-lock-on-sleep 2>/dev/null)||echo NO_UNLOCK"),
     ]
     sections: dict[str, str] = {}
     for key, cmd in chunks:
@@ -563,6 +598,12 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
     else:
         rep.warn("Wi-Fi kernel fault audit", f"could not parse counters: {section('FAULTS')!r}")
 
+    unlock_state, unlock_detail = evaluate_unlock_hygiene(section("UNLOCK"))
+    if unlock_state == "ok":
+        rep.ok("Lockscreen restore hygiene (EldenUnlock)", unlock_detail)
+    elif unlock_state == "warn":
+        rep.warn("Lockscreen restore hygiene (EldenUnlock)", unlock_detail)
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -577,6 +618,11 @@ def main() -> int:
     ap.add_argument("--keep-awake", action="store_true", help="Apply pmset displaysleep=0 sleep=0 and start caffeinate")
     ap.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], help="Rotate display + touch synchronously")
     ap.add_argument("--sync", action="store_true", help="Flush tablet APFS cleanly before shutdown/9008")
+    ap.add_argument(
+        "--assert-sleep-max",
+        action="store_true",
+        help="Assert live sm8750-sleep-max > 0 in kern.bootargs & machdep.sm8750_sleep before automated pmset sleepnow",
+    )
     args = ap.parse_args()
 
     if args.keep_awake:
@@ -606,6 +652,17 @@ def main() -> int:
         )
         print("PASS: cleared autoLoginUserScreenLocked & synced tablet APFS cleanly.")
         return 0
+    if args.assert_sleep_max:
+        raw_args = usb_shell_exec(args.dbg3, "echo '@@BARGS@@'; sysctl -n kern.bootargs", timeout=10.0)
+        raw_slp = usb_shell_exec(args.dbg3, "echo '@@SLEEP@@'; sysctl -n machdep.sm8750_sleep 2>/dev/null || true", timeout=10.0)
+        m_a = re.search(r"@@BARGS@@\r?\n(.*?)(?=SC_\d+_END|\Z)", raw_args, re.S)
+        m_s = re.search(r"@@SLEEP@@\r?\n(.*?)(?=SC_\d+_END|\Z)", raw_slp, re.S)
+        ok, msg = parse_and_assert_pre_sleep_safety(
+            m_a.group(1).strip() if m_a else "",
+            m_s.group(1).strip() if m_s else "",
+        )
+        print(("PASS: " if ok else "FAIL: ") + msg)
+        return 0 if ok else 1
 
     do_offline = args.offline or not args.live
     do_live = args.live or (not args.offline and os.path.exists(args.dbg3))

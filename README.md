@@ -119,7 +119,7 @@
 
 ## 开发者与技术文档
 
-全部硬件参数、分区表、55 条实机踩坑自动化守卫、112 条实机台账与 92+9 项门禁单测均已结构化沉淀：
+全部硬件参数、分区表、60 条实机踩坑自动化守卫、112 条实机台账与 98+13 项门禁单测均已结构化沉淀：
 
 - **开发者入口**：[docs/DEVELOPERS.zh.md](docs/DEVELOPERS.zh.md)（[English](docs/DEVELOPERS.md)）
 - **板级配置与真源**：[boards/elden/board.toml](boards/elden/board.toml) · [config/elden_config.toml](config/elden_config.toml)

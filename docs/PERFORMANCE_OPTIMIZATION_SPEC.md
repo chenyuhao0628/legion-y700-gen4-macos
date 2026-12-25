@@ -2,7 +2,7 @@
 
 > **Target**: Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`, SM8750P 16 GB + 512 GB, macOS 27.3)
 > **Original Pre-Optimization Baseline (`#78`)**: `062b5775` (`27/27` live selfcheck PASS, cold boot to Dock `15.96 s`, `s2idle state=3` `~0.38%/hr`, 60 Hz idle `3.02 W` / 165 Hz `5.78 W`, Adreno 830 Metal `1,757 GFLOPS` / `45.3 GB/s`, AP501U SPI read mean `1008 us`, touch cold-wake reload `357-451 ms`)
-> **Current Promoted `KNOWN_GOOD` (`#112`)**: `c07917cb` (`v0.15.0` TurnipMetal `c5dee36` + Waves 1–16, `gpu_touch_wifi_usb_s4b6b_dpuflip`, `33/33` live selfcheck PASS, `219`-file patch series, `92+9` gate unit tests, Pitfalls `#1–#55`)
+> **Current Promoted `KNOWN_GOOD` (`#112`)**: `c07917cb` (`v0.15.0` TurnipMetal `c5dee36` + Waves 1–16, `gpu_touch_wifi_usb_s4b6b_dpuflip`, `33/33` live selfcheck PASS, `219`-file patch series, `98+13` gate unit tests, Pitfalls `#1–#60`)
 > **Machine-Checked Truth**: `config/roadmap.toml` (`perf_refreshd_wakeups` .. `perf_dpu_ubwc_overlay`), `elden_state.toml` (`[[roadmap]]`), `config/experiments.jsonl`, `config/pitfall_registry.toml`.
 > **Discipline**: Single-variable A/B validation on hardware, strict compliance with `config/pitfall_registry.toml`, ASan/UBSan host unit tests where applicable, and ledger recording in `config/experiments.jsonl`.
 
