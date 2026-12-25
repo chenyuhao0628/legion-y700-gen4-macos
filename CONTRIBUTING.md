@@ -10,10 +10,10 @@ Thank you for helping bring up native macOS 27.3 on the Lenovo Legion Y700 Gen 4
 Full machine-readable track specs, safety gates, and acceptance criteria live in [`config/roadmap.toml`](config/roadmap.toml).  
 完整的路线图、安全门禁与验收标准见 [`config/roadmap.toml`](config/roadmap.toml)。
 
-- **Verified `KNOWN_GOOD` baseline (`97fb4dea`, upstream `v0.15.0` `c5dee36` TurnipMetal, `32/32` live selfcheck, `176`-file patch series)**:
+- **Verified `KNOWN_GOOD` baseline (`636d5575`, upstream `v0.15.0` `c5dee36` TurnipMetal + curated backports, `32/32` live selfcheck, `193`-file patch series)**:
   - USB-C DisplayPort Alt-Mode native 2K 60Hz dual-display (`elden-dp-mode=6`, 100% hardware UBWC 5.0 zero-copy, physical hotplug, `Sm8750Policy` docked sleep guard)
-  - 3K 60–165 Hz DPU UBWC 5.0 zero-copy flip + 2-LM `singlePair` HW cursor, Adreno 830 TurnipMetal (`1.88 TFLOPS`) + 6 MiB LLCC/IFPC, Wi-Fi 6 PCIe0 MSI, Bluetooth 6, Iris VPU 3.5, UFS 4.1 runtime WriteBooster (`native-ufs-wb=1`) + Hibern8 resume guard
-  - Hardware QUPv3 GENI SE4 SE-DMA touch (`elden-touch-dma=1`, 15 KiB burst + XDATA page cache: `127 µs` read / `206 ms` cold-wake reload, `AP501U` active stylus + 200 ms palm rejection)
+  - 3K 60–165 Hz DPU UBWC 5.0 zero-copy flip + direct location-9 Night Shift + 2-LM `singlePair` HW cursor, Adreno 830 TurnipMetal (`device_type="sgx"`, `1.88 TFLOPS`) + 6 MiB LLCC/IFPC, Wi-Fi 6 PCIe0 MSI + DTIM stick PS fix, Bluetooth 6 (BLE subrating disabled), Iris VPU 3.5 (Open-GOP seek fix), KeyStore/SecureToken fixes, +7 on-demand Apple KC kexts, `ml-timeout-debug-ack=0`, UFS 4.1 runtime WriteBooster (`native-ufs-wb=1`) + Hibern8 resume guard
+  - Hardware QUPv3 GENI SE4 SE-DMA 16 MHz touch (`elden-touch-dma=1 elden-touch-dma-hz=16000000`, `101 µs` read / `131 ms` cold-wake reload, `AP501U` active stylus + 200 ms palm rejection)
   - Front `GC08A8` + Rear `S5KJNS` dual 30 fps CMIO cameras with Rear GT9764 VCM autofocus (`elden-cam-af=1`, NEON CDAF), runtime per-unit EEPROM LSC/AWB/AF calibration, and 5-CCT NEON Chromatix color pipeline
   - Dual `AW88461` speakers + `WCD9395` dual mics, dual `AW86937` haptics, 2-ch rear torch, ~50 W dual-port PD/PPS charging, firmware 80% charge-limit observer + explicit clear (`0x31 prop=24=0`), zero-spam UCSI/thermal debounce & low-wakeup `EldenStatus`, atomic `elden-ota`, and `s2idle state=3` deep sleep.
 - **Open for contribution / 欢迎参与的方向**:

@@ -613,6 +613,28 @@ index aae1a09..bf052ee 100644
              fi
          fi
      fi
+diff --git a/kernel/config/desktop-kc-keep.txt b/kernel/config/desktop-kc-keep.txt
+index 4086581..6478b3c 100644
+--- a/kernel/config/desktop-kc-keep.txt
++++ b/kernel/config/desktop-kc-keep.txt
+@@ -17,6 +17,8 @@ com.apple.driver.AppleTopCaseHIDEventDriver
+ com.apple.driver.AppleUSBTopCaseDriver
+ com.apple.driver.AppleHIDKeyboard
+ com.apple.driver.AppleBluetoothMultitouch
++com.apple.iokit.IOGameControllerFamily
++com.apple.driver.AppleGameControllerPersonality
+ com.apple.filesystems.lifs
+ com.apple.driver.DiskImages
+ com.apple.driver.DiskImages.FileBackingStore
+@@ -39,3 +41,8 @@ com.apple.driver.FairPlayIOKit
+ com.apple.filesystems.smbfs
+ com.apple.filesystems.nfs
+ com.apple.filesystems.autofs
++com.apple.filesystems.webdav
++com.apple.filesystems.cd9660
++com.apple.filesystems.udf
++com.apple.nke.l2tp
++com.apple.nke.pppoe
 diff --git a/pins/audio.lock.toml b/pins/audio.lock.toml
 index 4a98c7b..c3c96d7 100644
 --- a/pins/audio.lock.toml

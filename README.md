@@ -29,7 +29,7 @@
 </div>
 
 > **保留原厂 Bootloader 绿锁**，不解锁、不动原厂保护分区，随时一键无损回原厂安卓。  
-> 当前最新稳定版：**`97fb4dea`**（上游 `v0.15.0` TurnipMetal · 176 文件分包补丁 · 实机自检 `32/32` PASS）
+> 当前最新稳定版：**`636d5575`**（上游 `v0.15.0` TurnipMetal + 精选补丁 · 193 文件分包 · 实机自检 `32/32` PASS）
 
 ---
 
@@ -48,10 +48,10 @@
 | --- | :---: | --- |
 | **外接 2K 显示器（USB-C DP 双屏）** | ✅ 可用 | 长边 Type-C 接扩展坞/显示器即插即用，原生 `2560×1440@60Hz` 硬件零拷贝双屏扩展，支持物理热插拔，插坞锁屏不死机 |
 | **3K 165Hz 内屏 & 护眼 / 旋屏** | ✅ 可用 | 原生 `3040×1904` 视网膜屏 + 硬件零拷贝显示与硬件光标，支持 60–165Hz 自适应高刷、硬件夜览、自动亮度与四向自动旋屏（可一键锁定） |
-| **GPU 加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 原生 **TurnipMetal**（冷启动 45 ms、提交延迟 21.9 µs、1.88 TFLOPS）与 Iris VPU 3.5 硬件编解码 |
-| **触控、软键盘 & 压感手写笔** | ✅ 可用 | 硬件 **QUPv3 GENI SE4 SE-DMA**（页缓存 + 15 KiB 突发，读包 `1058→127 µs`，冷唤醒 `408→206 ms`，防误触，深睡零回退）+ **EldenKeyboard `v3.4`** + **AP501U** 主动笔（4095 级压感、±60° 倾角） |
+| **GPU 加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 原生 **TurnipMetal**（`device_type=sgx`、冷启动 45 ms、1.88 TFLOPS）与 Iris VPU 3.5 4K 10-bit HEVC 硬解（含 Open-GOP 拖动修复） |
+| **触控、软键盘 & 压感手写笔** | ✅ 可用 | 硬件 **QUPv3 GENI SE4 SE-DMA 16 MHz**（读包 `1058→101 µs`，冷唤醒 `408→131 ms`，防误触，深睡零回退）+ **EldenKeyboard `v3.4`** + **AP501U** 压感笔 |
 | **扬声器、麦克风 & 前后双摄** | ✅ 可用 | 双扬声器 + 双麦；前后双摄（8MP/12.5MP）30 fps 原生 CMIO 扩展，支持**后置 GT9764 自动对焦（NEON CDAF）**、**动态读取本机 EEPROM 校准**与 **5 色温 NEON Chromatix 色彩管线**，停流零漏电 |
-| **Wi-Fi 6、蓝牙 6 & UFS 4.1 存储** | ✅ 可用 | 5 GHz WPA3 Wi-Fi 6（PCIe0 MSI 零丢包、SMB 共享）与蓝牙 6；UFS 4.1 启用运行时 **WriteBooster** 及 Hibern8 深睡恢复守卫（实测顺序写 `2.10–2.35 GB/s`） |
+| **Wi-Fi 6、蓝牙 6 & UFS 4.1 存储** | ✅ 可用 | 5 GHz WPA3 Wi-Fi 6（PCIe0 MSI + DTIM 省电不丢包）与蓝牙 6（禁 BLE Subrating 防断连）；UFS 4.1 **WriteBooster** + Hibern8 守卫（`2.10–2.35 GB/s`） |
 | **USB-C 扩展坞 & 双口快充** | ✅ 可用 | 长边口支持扩展坞、键鼠、U 盘、移动硬盘与外接显示器；双口均支持原厂 68W PD/PPS 快充（实测约 50W 入电池），可边用扩展坞边充电 |
 | **深度休眠、充放保护 & 机内更新** | ✅ 可用 | 电源键一键深睡秒醒；UCSI/温控消抖零刷屏；菜单栏低唤醒切换 80% / 旁路充放保护与固件限充一键解除；支持免 9008 机内原子 OTA 与自动回滚 |
 | **双线性马达 & 后置手电筒** | ✅ 可用 | 双 X 轴线性马达震动反馈（免密码触发）与四档亮度后置手电筒（菜单栏一键开关） |
@@ -102,7 +102,7 @@
 在用 Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI？直接把下面这段话发给它，它会自动读完本仓库的硬件红线和校验脚本，一步步带你体检、构建或安全更新：
 
 ```text
-请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.15.0 / 97fb4dea）。
+请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.15.0 / 636d5575）。
 先阅读 SECURITY.md、docs/DEVELOPERS.zh.md、config/elden_config.toml 和 config/pitfall_registry.toml，严格遵守 LUN0 保护分区 sda1..sda15 禁写红线，刷写前必须通过 check_firmware_pins.py 与 verify_release.py 门禁，再一步步引导我操作。
 ```
 
@@ -119,7 +119,7 @@
 
 ## 开发者与技术文档
 
-全部硬件参数、分区表、54 条实机踩坑自动化守卫、102 条实机台账与 91+9 项门禁单测均已结构化沉淀：
+全部硬件参数、分区表、54 条实机踩坑自动化守卫、106 条实机台账与 91+9 项门禁单测均已结构化沉淀：
 
 - **开发者入口**：[docs/DEVELOPERS.zh.md](docs/DEVELOPERS.zh.md)（[English](docs/DEVELOPERS.md)）
 - **板级配置与真源**：[boards/elden/board.toml](boards/elden/board.toml) · [config/elden_config.toml](config/elden_config.toml)

@@ -421,7 +421,7 @@ index b1c86dd..9470bfc 100644
  // answers; no gap between the two enable pins (its gpio_enable_delay is 0 for this part). Ubuntu runs Bluetooth with no RF
  // clock vote on the PMU (K:f46f8386ed88).
 diff --git a/drivers/soc/bluetooth/ErhaiBtHciShim.h b/drivers/soc/bluetooth/ErhaiBtHciShim.h
-index 8bc3672..165c689 100644
+index 8bc3672..ad007e1 100644
 --- a/drivers/soc/bluetooth/ErhaiBtHciShim.h
 +++ b/drivers/soc/bluetooth/ErhaiBtHciShim.h
 @@ -109,6 +109,13 @@ struct ErhaiBtHciShim {
@@ -438,7 +438,18 @@ index 8bc3672..165c689 100644
    uint64_t leAclPbFixed = 0;
    uint64_t leReadySynth = 0;
  
-@@ -1075,12 +1082,38 @@ struct ErhaiBtHciShim {
+@@ -559,6 +566,10 @@ struct ErhaiBtHciShim {
+       }
+     } else if (f.patchCmdMask && f.pos == 25) {
+       b = uint8_t(b | 0x0cu);
++    } else if (f.watchLeFeat && f.pos == 11) {
++      // Connection Subrating (LE feature 37): a peripheral that changes its connection parameters while a subrate factor is in
++      // use is lost a supervision timeout later, over and over. Without the feature bluetoothd keeps the plain interval.
++      b = uint8_t(b & ~0x20u);
+     } else if (f.watchBufSize && f.pos == 9 && self) {
+       self->scoMtu = b;
+     }
+@@ -1075,12 +1086,38 @@ struct ErhaiBtHciShim {
          evLen = 7u;
        }
        break;
@@ -477,7 +488,7 @@ index 8bc3672..165c689 100644
      if (!enqueueRx(ev, evLen)) return false;
      ++vscCount;
      return true;
-@@ -1206,6 +1239,10 @@ struct ErhaiBtHciShim {
+@@ -1206,6 +1243,10 @@ struct ErhaiBtHciShim {
          txNeed = 0;
          continue;
        }
@@ -1141,7 +1152,7 @@ index f08fe12..dc4e0c2 100644
           p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports, (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts,
           framing.resyncs, framing.oversized, framing.ibs);
 diff --git a/drivers/soc/bluetooth/tests/hci_shim.cpp b/drivers/soc/bluetooth/tests/hci_shim.cpp
-index 552cd7d..436b209 100644
+index 552cd7d..ea94254 100644
 --- a/drivers/soc/bluetooth/tests/hci_shim.cpp
 +++ b/drivers/soc/bluetooth/tests/hci_shim.cpp
 @@ -330,7 +330,7 @@ static void testHfpScoVscRoutingAndFraming()
@@ -1182,6 +1193,37 @@ index 552cd7d..436b209 100644
    // 2. Documented Broadcom SCO/WBS VSCs (0xfc1c/0xfc1e/0xfc7e): valid lengths return 0x00, bad lengths return 0x12.
    toHost.clear();
    txIn.push({0x01, 0x1c, 0xfc, 0x05, 0x01, 0x02, 0x00, 0x00, 0x00});  // valid Write_SCO_PCM_INT_Param
+@@ -608,6 +620,22 @@ static void testLeAclPacketBoundarySanitization()
+   assert(shim.leHandleCount == 0u);
+ }
+ 
++static void testConnectionSubratingIsNotOffered()
++{
++  ErhaiBtHciShim shim;
++  shim.resetController();
++  const uint8_t features[15] = {
++      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
++      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++  };
++  std::vector<uint8_t> host;
++  shim.forwardRealRx(features, sizeof(features), [&](const uint8_t *p, size_t n) { host.insert(host.end(), p, p + n); return n; });
++  std::vector<uint8_t> want(features, features + sizeof(features));
++  want[11] = 0xdf;
++  assert(host == want);
++  assert(shim.hasLeFeatures && shim.leFeatures[4] == 0xdfu && shim.leFeatures[0] == 0xffu && shim.leFeatures[7] == 0xffu);
++}
++
+ static void testLeEventMaskAndLinkReadySynthesis()
+ {
+   ErhaiBtHciShim shim;
+@@ -1327,6 +1355,7 @@ int main()
+   testHfpScoVscRoutingAndFraming();
+   testVoiceLinkCommands();
+   testLeAclPacketBoundarySanitization();
++  testConnectionSubratingIsNotOffered();
+   testLeEventMaskAndLinkReadySynthesis();
+   testPlacementNewAndPassiveBle50();
+   testSrsAtomicScanTranslation();
 diff --git a/drivers/soc/dp/EldenDpS1.h b/drivers/soc/dp/EldenDpS1.h
 new file mode 100644
 index 0000000..a78a056
@@ -3933,6 +3975,57 @@ index 0000000..2200ea7
 +    std::puts("EldenFsa4480 + EldenDpS1 + EldenDpS2 host tests: ALL PASSED");
 +    return 0;
 +}
+diff --git a/drivers/soc/gpu/Sm8750Gpu.json b/drivers/soc/gpu/Sm8750Gpu.json
+index 77c5c34..42cac17 100644
+--- a/drivers/soc/gpu/Sm8750Gpu.json
++++ b/drivers/soc/gpu/Sm8750Gpu.json
+@@ -6,6 +6,7 @@
+   "start": "_native_kext_start",
+   "stop": "_native_kext_stop",
+   "libraries": {
++    "org.erhai.driver.ARMPlatformStandIn": "1.0.0",
+     "com.apple.iokit.IOGraphicsFamily": "1.0.0b1",
+     "com.apple.iokit.IOSurface": "1.0",
+     "com.apple.kpi.bsd": "18.0.0",
+diff --git a/drivers/soc/gpu/Sm8750Gpu/core/GpuUserClient.cpp b/drivers/soc/gpu/Sm8750Gpu/core/GpuUserClient.cpp
+index a78b2a1..a3b7965 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/core/GpuUserClient.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/core/GpuUserClient.cpp
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "GpuUserClient.h"
+ #include "Adreno830Status.h"
++#include "AppleARMIODevice.h"
+ #include "GpuSurfaceCache.h"
+ #include "NativeAdrenoPciIdentity.h"
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -234,14 +235,15 @@ IOReturn GpuNewUserClient(IOService *provider,task_t task,void *security,uint32_
+     return kIOReturnSuccess;
+ }
+ 
+-/* What the accelerator (AGXAccelerator, the board's) matches on. */
+-class NativeAdrenoGpuPublished final : public IOService {
++/* What the accelerator (AGXAccelerator, the board's) matches on. An Apple GPU is an AppleARMIODevice of the type "sgx", and
++ * Unreal Engine looks for one as that. */
++class NativeAdrenoGpuPublished final : public AppleARMIODevice {
+     OSDeclareFinalStructors(NativeAdrenoGpuPublished)
+ public:
+     IOReturn newUserClient(task_t task,void *security,UInt32 type,OSDictionary *properties,IOUserClient **handler) APPLE_KEXT_OVERRIDE
+     {return GpuNewUserClient(this,task,security,type,properties,handler);}
+ };
+-OSDefineMetaClassAndFinalStructors(NativeAdrenoGpuPublished,IOService)
++OSDefineMetaClassAndFinalStructors(NativeAdrenoGpuPublished,AppleARMIODevice)
+ 
+ static void setBytes(const char *key,const void *bytes,unsigned count)
+ {
+@@ -261,6 +263,7 @@ IOReturn GpuPublish(GpuDevice *device,GpuDeviceConfig config)
+     const NativeAdrenoPciBytes vendor=NativeAdrenoPciLe32(NativeAdrenoPciVendorQualcomm),chip=NativeAdrenoPciLe32(config.info.chip_id);
+     setBytes(NativeAdrenoPciVendorKey,vendor.b,sizeof vendor.b);
+     setBytes(NativeAdrenoPciDeviceKey,chip.b,sizeof chip.b);
++    setBytes("device_type","sgx",sizeof "sgx");
+     __atomic_store_n(&gDevice,device,__ATOMIC_RELEASE);
+     service->registerService();
+     return kIOReturnSuccess;
 diff --git a/drivers/soc/gpu/erhai/StockFirmware.h b/drivers/soc/gpu/erhai/StockFirmware.h
 index d64d039..ff573e8 100644
 --- a/drivers/soc/gpu/erhai/StockFirmware.h
@@ -4267,8 +4360,301 @@ index 3aba9b0..7f49b39 100644
      if (gFailures) return 1;
      std::printf("usb-host-lpm-ucsi: ok\n");
      return 0;
+diff --git a/drivers/soc/video/VideoSession.h b/drivers/soc/video/VideoSession.h
+index 9ff8a8e..61e8805 100644
+--- a/drivers/soc/video/VideoSession.h
++++ b/drivers/soc/video/VideoSession.h
+@@ -522,7 +522,9 @@ public:
+             continue;
+           if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
+             frameError = true;
+-            fail(kErrHfi, type, flags, port, p[5], b[2]);
++            // Corrupt data and an overflow are about one picture (iris_hfi_gen2_response.c:208-215): the stream goes on.
++            if (type == 0x06000001 || !streaming)
++              fail(kErrHfi, type, flags, port, p[5], b[2]);
+           }
+           if (type == 0x06000006) {
+             if (!drainSent)
+@@ -762,13 +764,24 @@ public:
+     const bool isAvc = !layout.general || layout.codec == caps::CodecId::Avc;
+     const bool isVp9OrAv1 = layout.general && (layout.codec == caps::CodecId::Vp9 || layout.codec == caps::CodecId::Av1);
+     const bool noShow = streaming && !isAvc && (picture & hfi::kHfiPictureNoshow);
++    if (streaming && !cleanup && frameError && !(isVp9OrAv1 && noShow) && !(v[10] & 0x10000000)) {
++      // An unusable picture (V4L2_BUF_FLAG_ERROR in iris_hfi_gen2_response.c:113): the frame completes without an image.
++      const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
++      if (!rawStarted || v[6] || b->readonly || outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
++        fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
++      }
++      outputs[(outputHead + outputCount) % stream::Credits] = {returnedToken, b->index, 0, b->extSlot};
++      ++outputCount; ++r.decoded;
++      deadline = o.hw.nowUs() + 5000000;
++      return;
++    }
+     if (!v[7] && !noShow) {
+       if (v[10] & 0x10000000)
+         return;
+       if (streaming && !cleanup) {
+         const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
+         const auto *rec = ledger.find(returnedToken);
+-        if (!rawStarted || v[6] || b->readonly || frameError) {
++        if (!rawStarted || v[6] || b->readonly) {
+           fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
+         }
+         if (isVp9OrAv1 && rec && (rec->flags & stream::kFlagNoShow)) {
+@@ -794,7 +807,7 @@ public:
+       const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
+       if (isVp9OrAv1 && noShow) {
+         const auto *rec = ledger.find(returnedToken);
+-        if (!rawStarted || v[6] || b->readonly || frameError || !rec) {
++        if (!rawStarted || v[6] || b->readonly || !rec) {
+           fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
+         }
+         if (rec->flags & stream::kFlagNoShow) {
+diff --git a/drivers/soc/video/tests/stream_host.cpp b/drivers/soc/video/tests/stream_host.cpp
+index d1c410f..a51c2a2 100644
+--- a/drivers/soc/video/tests/stream_host.cpp
++++ b/drivers/soc/video/tests/stream_host.cpp
+@@ -94,7 +94,7 @@ struct Peer {
+     inputPending[index]=false;reply({packet(Buffers,0,1,5,b)});
+   }
+   unsigned freeRaw() const {for(unsigned i=0;i<n;++i)if(rawPending[i])return i;return 64;}
+-  void output(uint64_t token,uint32_t picture=2,uint32_t flags=0,unsigned index=64,bool unknown=false) {
++  void output(uint64_t token,uint32_t picture=2,uint32_t flags=0,unsigned index=64,bool unknown=false,uint32_t info=0) {
+     if(index==64)index=freeRaw();
+     CHECK(index<raws.size()&&!raws[index].empty());
+     if(index>=raws.size()||raws[index].empty())return;
+@@ -105,7 +105,9 @@ struct Peer {
+     auto *base=arena.data()+b[2]-kArenaBase;
+     for(unsigned y=0;y<240;++y)for(unsigned x=0;x<320;++x)base[y*384+x]=uint8_t(token+x+y);
+     for(unsigned y=0;y<120;++y)for(unsigned x=0;x<320;++x)base[kUvOffset+y*384+x]=uint8_t((token>>8)+x+y);
+-    reply({packet(Buffers,0,2,5,b),packet(0x03000162,0,2,1,{picture})});
++    std::vector<Words> packets={packet(Buffers,0,2,5,b),packet(0x03000162,0,2,1,{picture})};
++    if(info)packets.push_back(packet(info,2,2,0));
++    reply(packets);
+   }
+   void emptyLast() {
+     const unsigned index=freeRaw();CHECK(index<raws.size());if(index>=raws.size())return;
+@@ -500,6 +502,20 @@ static void noOutputTests() {
+   CHECK(f.tx.retireNoOutput(999)==-22&&f.tx.retireNoOutput(81)==0&&f.tx.retireNoOutput(81)==-22);
+   CHECK(f.tx.drainStatus()==1&&f.tx.ledger.pending==0);f.close();
+ }
++// Data corrupt (0x06000002) and overflow (0x06000004) spoil one picture, as the RASL pictures after a jump to a CRA.
++static void corruptPictureTests() {
++  for(uint32_t info:{0x06000002u,0x06000004u}) {
++    Fixture f;f.start(91);f.peer.output(91,2);f.pump();f.releaseAll();
++    const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};SelfTest<Peer>::OutputFrame out;
++    CHECK(f.tx.streamSubmit(au,sizeof au,92)==0&&f.tx.streamSubmit(au,sizeof au,93)==0);f.pump();
++    f.peer.output(92,2,0,64,false,info);f.pump();
++    CHECK(f.tx.popOutput(out)&&out.token==92&&out.index!=~0u&&!out.bytes&&f.tx.releaseOutput(out.index,out.token)==0);
++    f.peer.output(93,2);f.pump();
++    CHECK(f.tx.popOutput(out)&&out.token==93&&out.bytes&&f.tx.releaseOutput(out.index,out.token)==0);
++    CHECK(!f.tx.r.error&&f.tx.ledger.pending==0);f.drain();f.close();
++  }
++  Fixture f;f.start(94);f.peer.output(94,2,0,64,false,0x06000001);CHECK(f.tx.pump()!=0&&f.tx.r.error);f.tx.shutdown();
++}
+ static void capacityTests() {
+   Fixture f;f.start(1);f.pump();const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
+   for(unsigned token=2;token<=8;++token){CHECK(f.tx.streamSubmit(au,sizeof au,token)==0);f.pump();}
+@@ -671,7 +687,7 @@ int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTest
+   finishDispositionTests();
+   admissionPublication();
+   profileAbiTests();
+-  ledgerTests();guestTests();ownerTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();capacityTests();
++  ledgerTests();guestTests();ownerTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();corruptPictureTests();capacityTests();
+   for(unsigned i=0;i<16;++i)negativeTests(i);
+   staleRetiredTests();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
+   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;
+diff --git a/drivers/soc/video/tests/vt_contract_host.cpp b/drivers/soc/video/tests/vt_contract_host.cpp
+index 94157b8..3200dd5 100644
+--- a/drivers/soc/video/tests/vt_contract_host.cpp
++++ b/drivers/soc/video/tests/vt_contract_host.cpp
+@@ -518,6 +518,38 @@ static void chromiumAndSafariSampleTests() {
+     CHECK(written == out.size() && codec::normalized(out.data(), written, hevcCfg));
+   }
+ 
++  // The first sample after a jump, its attachments as CoreMedia 27.3.1 writes them: ResetDecoderBeforeDecoding (10) and
++  // ResumeOutput (13). Its CRA goes to the firmware as BLA_W_LP.
++  for (uint8_t set : {uint8_t(9), uint8_t(8)}) {
++    hevcfixture::Fixture f(8);
++    codec::Config hevcCfg;
++    CHECK(codec::parseHevc(f.hvcc.data(), uint32_t(f.hvcc.size()), hevcCfg));
++    std::vector<uint8_t> boolean = {'b', 'p', 'l', 'i', 's', 't', '0', '0', set, 8, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0,
++                                    0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9};
++    const uint8_t resetKey[2] = {10, 0}, resumeKey[2] = {13, 0};
++    std::vector<uint8_t> resetPair, resumePair, dict, satt, au, body;
++    appendAtom(resetPair, cc("idxk"), resetKey, 2);
++    appendAtom(resetPair, cc("bulv"), boolean.data(), uint32_t(boolean.size()));
++    appendAtom(resumePair, cc("idxk"), resumeKey, 2);
++    appendAtom(resumePair, cc("nmbv"), boolean.data(), uint32_t(boolean.size()));
++    appendAtom(dict, cc("keyv"), resetPair.data(), uint32_t(resetPair.size()));
++    appendAtom(dict, cc("keyv"), resumePair.data(), uint32_t(resumePair.size()));
++    appendAtom(satt, cc("dict"), dict.data(), uint32_t(dict.size()));
++    hevcfixture::append(au, f.slice(21, 2));
++    appendAtom(body, cc("satt"), satt.data(), uint32_t(satt.size()));
++    appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
++    auto req = wrapDfrm(body, 1, true, false);
++    vtcontract::InputReport r;
++    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &hevcCfg));
++    CHECK(r.picture.nalType == 21 && r.restart == (set == 9));
++    std::vector<uint8_t> out(au.size() + hevcCfg.parameterBytes());
++    const uint32_t written = vtcontract::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), hevcCfg, true);
++    sm8750video::hevc::craAsBla(r.data, r.bytes, out.data() + hevcCfg.parameterBytes());
++    codec::Picture bla;
++    CHECK(written == out.size() && codec::normalized(out.data(), written, hevcCfg, &bla) && bla.nalType == 16 &&
++          bla.pocLsb == r.picture.pocLsb);
++  }
++
+   // Safari H.264 sample shape: nsmp=1, ssiz, 72-byte stia, 24-byte opts, fdsc,
+   // AUD+SEI+IDR sdat, dfl=9 (EnableAsynchronousDecompression | EnableTemporalProcessing).
+   {
+diff --git a/drivers/soc/video/vt/Sm8750VideoHEVC.h b/drivers/soc/video/vt/Sm8750VideoHEVC.h
+index 7141241..f48f85b 100644
+--- a/drivers/soc/video/vt/Sm8750VideoHEVC.h
++++ b/drivers/soc/video/vt/Sm8750VideoHEVC.h
+@@ -538,4 +538,11 @@ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t c
+   }
+   return at;
+ }
++// HandleCraAsBlaFlag (H.265 8.1.3): the CRA of access unit [p, p + n) as BLA_W_LP in out, its normalised copy without parameter sets.
++inline void craAsBla(const uint8_t *p, uint32_t n, uint8_t *out) {
++  for (uint32_t in = 0; in < n;) {
++    if ((p[in + 4] >> 1 & 63) == 21) out[in + 4] = uint8_t((p[in + 4] & 0x81) | 16 << 1);
++    in += 4 + (uint32_t(p[in]) << 24 | uint32_t(p[in + 1]) << 16 | uint32_t(p[in + 2]) << 8 | p[in + 3]);
++  }
++}
+ } }
+diff --git a/drivers/soc/video/vt/Sm8750VideoVTContract.h b/drivers/soc/video/vt/Sm8750VideoVTContract.h
+index d3b5eca..86bbc6e 100644
+--- a/drivers/soc/video/vt/Sm8750VideoVTContract.h
++++ b/drivers/soc/video/vt/Sm8750VideoVTContract.h
+@@ -296,6 +296,7 @@ struct InputReport {
+   int64_t token = 0;
+   bool hasToken = false, transportReject = false;
+   uint32_t flags = 0;
++  bool restart = false;   // the first sample after a jump
+   codec::Picture picture;
+   uint32_t parameterType = 0, bytes = 0;
+   const uint8_t *data = nullptr;
+@@ -369,6 +370,12 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
+     r.decision = "sample-format-change";
+     if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("fdsc"),atom) &&
+         (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),atom) || !sampleFormat(atom,*cfg))) return false;
++    // kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding, known key 10 (_sbufAtom_InitializeKnownKeys); a true
++    // boolean's property list has 9 for its object.
++    vtwire::Atom keys, reset;
++    r.restart = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("satt"),atom) && vtwire::find(atom.body,atom.size,vtwire::cc("dict"),keys) &&
++                dictionaryEntry(keys.body,keys.size,10,"ResetDecoderBeforeDecoding",reset) && reset.type == vtwire::cc("bulv") &&
++                reset.size > 8 && reset.body[8] == 9;
+     r.decision = "sample-not-qualified";
+     if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture)) return false;
+   } else if (!sample(r.data,r.bytes)) return false;
+diff --git a/drivers/soc/video/vt/Sm8750VideoVTHost.cpp b/drivers/soc/video/vt/Sm8750VideoVTHost.cpp
+index 78bb8cf..332d884 100644
+--- a/drivers/soc/video/vt/Sm8750VideoVTHost.cpp
++++ b/drivers/soc/video/vt/Sm8750VideoVTHost.cpp
+@@ -82,6 +82,7 @@ struct Session {
+     sm8750video::vtsurface::Caller surface;   // held from its Dbuf reply until the frame is emitted
+   } zcRaw[sm8750video::stream::Raws];
+   bool frameDbufSent[sm8750video::stream::Credits] = {};
++  unsigned spareSurfaces = 0; // surfaces the firmware holds beyond one for each frame: a frame that asked for one had no picture
+   uint64_t currentToken=0;
+   bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
+   int currentError=0;
+@@ -453,6 +454,7 @@ void worker(void *arg,wait_result_t){
+           }else if(s->frame.zeroCopySlot>=0){failure(s,75,kBadData);break;}
+           const int released=sm8750_video_native_frame_release_ext(s->native,&s->frame,nextIova,nextSlot,requeue);
+           if(released){failure(s,74,released);break;}
++          if(!(flags&2)&&!s->tiles&&s->frameDbufSent[fIdx])++s->spareSurfaces;
+           if(s->tiles)emitTile(s,unsigned(fIdx),0,false);else emitFrame(s,0);
+         }else if(s->frame.index<sm8750video::stream::Raws&&s->zcRaw[s->frame.index].active){
+           auto &zr=s->zcRaw[s->frame.index];
+@@ -496,7 +498,6 @@ void worker(void *arg,wait_result_t){
+           if(fIdx>=0&&!s->frameDbufSent[fIdx]){
+             s->frameDbufSent[fIdx]=true;
+           }else{
+-            dbufTok=0;
+             int bestIdx=-1;uint64_t bestSerial=UINT64_MAX;
+             for(unsigned i=0;i<sm8750video::stream::Credits;++i){
+               const auto &lf=s->frames.frames[i];
+@@ -507,19 +508,16 @@ void worker(void *arg,wait_result_t){
+               }
+             }
+             if(bestIdx>=0){s->frameDbufSent[bestIdx]=true;dbufTok=s->frames.frames[bestIdx].token;}
++            else{dbufTok=s->currentToken;++s->spareSurfaces;}
+           }
+           IOLockUnlock(s->lock);
+-          if(dbufTok){
+-            sendDbuf(s,dbufTok);
+-          }else{
+-            failure(s,75,kBadState);break;
+-          }
++          sendDbuf(s,dbufTok);
+         }
+       }
+     }
+     if(s->zcReady&&!s->current&&!s->zcDbufPending&&!s->frame.hasFrame()){
+       const int freeIdx=sm8750_video_native_raw_free_index(s->native);
+-      if(freeIdx>=0){
++      if(freeIdx>=0||s->spareSurfaces){
+         IOLockLock(s->lock);
+         int pickIdx=-1;uint64_t pickSerial=UINT64_MAX,pickTok=0;bool pickNoOut=false;
+         for(unsigned i=0;i<sm8750video::stream::Credits;++i){
+@@ -529,13 +527,17 @@ void worker(void *arg,wait_result_t){
+             pickSerial=f.serial;pickIdx=int(i);pickTok=f.token;pickNoOut=(f.flags&2)!=0||s->tiles; // a tile's place is known: no Dbuf
+           }
+         }
++        const bool spare=pickIdx>=0&&!pickNoOut&&s->spareSurfaces;
++        if(freeIdx<0&&!spare)pickIdx=-1;
+         if(pickIdx>=0){
+           s->frameDbufSent[pickIdx]=true;
+-          if(!pickNoOut){s->zcDbufPending=true;s->zcDbufToken=pickTok;s->zcDbufFrameIdx=pickIdx;}
++          if(spare)--s->spareSurfaces;
++          else if(!pickNoOut){s->zcDbufPending=true;s->zcDbufToken=pickTok;s->zcDbufFrameIdx=pickIdx;}
+         }
+         IOLockUnlock(s->lock);
+         if(pickIdx>=0){
+           progress=true;
++          if(spare)continue;
+           if(pickNoOut){
+             const int rrc=sm8750_video_native_raw_requeue(s->native,uint32_t(freeIdx),0,-1);
+             if(rrc){failure(s,74,rrc);break;}
+@@ -689,6 +691,7 @@ void worker(void *arg,wait_result_t){
+   releaseSurfaces(s);
+   s->zcReady=false;s->zcDbufPending=false;s->zcDbufToken=0;s->zcDbufFrameIdx=-1;
+   for(unsigned i=0;i<sm8750video::stream::Credits;++i)s->frameDbufSent[i]=false;
++  s->spareSurfaces=0;
+   for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,in.allocBytes);in={};}
+   if(finish){Header h;h.type=s->finishType;h.request=finishID;memcpy(h.uuid,s->uuid,16);status(s->client,h,kDecodeError);}
+   const uint64_t sessionIrqs=sm8750_video_native_irq_count()-irqStart;
+@@ -767,14 +770,16 @@ int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsu
+   if(!s->started||s->stopping||s->firstError||s->finishWanted||s->frames.pending==sm8750video::stream::Credits||s->frames.find(uint64_t(r.token))){
+     IOLockUnlock(s->lock);r.decision="state-or-credit-or-duplicate";return kBadState;
+   }
+-  bool dropNoOutput=false;
++  bool dropNoOutput=false,craRestart=false;
+   uint32_t hevcType=0;
+   int32_t hevcPoc=0;
+   auto nextHevcPoc=s->hevcPoc;
+   uint64_t nextDecodeOrder=s->hevcDecodeOrder;
+   if(s->config.isHevc()){
+     if(!r.picture.hasPoc){IOLockUnlock(s->lock);r.decision="hevc-poc-invalid";return kBadData;}
+-    hevcType=r.picture.nalType;
++    // After a jump a CRA starts a new sequence, as at the start of a session: its RASL pictures have no references.
++    craRestart=r.restart&&r.picture.nalType==21;
++    hevcType=craRestart?16:r.picture.nalType;
+     const bool irap=hevcType>=16&&hevcType<=21;
+     const bool firstIrap=s->hevcAccess.phase()==sm8750video::hevcra::Phase::WaitingFirstIrap;
+     const bool resetMsb=irap&&(firstIrap||hevcType!=21);
+@@ -803,6 +808,7 @@ int admit(Session *s,uint64_t request,contract::InputReport &r,sm8750video::vtsu
+     if(!input){IOLockUnlock(s->lock);r.decision="no-memory";return kNoMemory;}
+     normalized = contract::normalize(r.data, r.bytes, input, allocSize, s->config, first);
+     if(!normalized){IOLockUnlock(s->lock);IOFree(input,allocSize);r.decision="normalize-failed";return kBadData;}
++    if(craRestart)sm8750video::hevc::craAsBla(r.data,r.bytes,input+extra);
+   }
+   auto *record=s->frames.accept(uint64_t(r.token),r.flags,false);
+   if(!record){IOLockUnlock(s->lock);if(input)IOFree(input,allocSize);r.decision="credit-or-duplicate";return kBadState;}
 diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-index ccaa554..890d8df 100644
+index ccaa554..ca4b921 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 +++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 @@ -99,6 +99,7 @@ using sm8750smmu::planSmmuStream;
@@ -4343,7 +4729,27 @@ index ccaa554..890d8df 100644
  }
  
  void registerJoinSysctl()
-@@ -6675,6 +6710,8 @@ void level8Turn(uint64_t now)
+@@ -5864,6 +5899,8 @@ __attribute__((noinline)) void psTurn()
+   WmiWriter w;
+   uint32_t n = 0;
+   if (want && gPs.step == 0)
++    n = assocBuildVdevSetParam(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, kWmiVdevParamDtimPolicy, kWmiDtimPolicyStick);
++  else if (want && gPs.step == 1)
+     n = assocBuildStaPsParam(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, kWmiStaPsParamInactivityTime, gArgs.psIdleMs);
+   else
+     n = assocBuildPowersaveMode(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, want ? kWmiStaPsOn : kWmiStaPsOff);
+@@ -5875,8 +5912,8 @@ __attribute__((noinline)) void psTurn()
+     gPs.applied = want;   // not tried again until the next change
+     return;
+   }
+-  if (want && gPs.step == 0) {
+-    gPs.step = 1;   // the inactivity time first, then the mode
++  if (want && gPs.step < 2) {
++    ++gPs.step;   // the DTIM policy and the inactivity time first, then the mode
+     return;
+   }
+   gPs.step = 0;
+@@ -6675,6 +6712,8 @@ void level8Turn(uint64_t now)
      level8EarlyInput(batch);
      // AWDL's receive (the MD/MO selection on or being taken back) puts en0 behind dpAllowEn0Frame; otherwise the station's
      // data path alone.
@@ -4352,7 +4758,7 @@ index ccaa554..890d8df 100644
      const bool awdlRx = gAwdlBridge && gAwdlBridge->rxActive();
      const bool strictEn0 = awdlRx || (gAwdlBridge && gAwdlBridge->rxFilterDirty());
      dpAwdlRx(gDp, strictEn0);
-@@ -6693,6 +6730,7 @@ void level8Turn(uint64_t now)
+@@ -6693,6 +6732,7 @@ void level8Turn(uint64_t now)
          level8Deliver(kind, frame, length, csumValid, now, batch);
        });
      }
@@ -4629,10 +5035,20 @@ index 1816f7e..1524381 100644
    for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
    put32(at + 0, kHttMsgSrngSetup | (r.radio & 0xffu) << 8 | (r.htt & 0xffu) << 16 | (r.kind & 0xffu) << 24);
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
-index 786771c..2cd9d71 100644
+index 786771c..620e157 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiHw.h
-@@ -1096,7 +1096,8 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
+@@ -996,6 +996,9 @@ constexpr uint32_t kAssocFrameBuffers = 4, kAssocFrameBytes = 1024;
+ // the receive decapsulation (2 = 802.3: en1 is an Ethernet interface), the stream count, three power-save parameters (wake on
+ // receive, wake on every transmit, no PS-Poll limit) and power save off.
+ constexpr uint32_t kWmiVdevParamTxEncapType = 0x30, kWmiVdevParamRxDecapType = 0x5b;
++// Linux ath12k_bss_assoc: awake for every DTIM beacon, which the access point's group frames follow. Otherwise the firmware dozes for
++// the listen interval, loses them and delays the rest by up to kAssocListenInterval beacons.
++constexpr uint32_t kWmiVdevParamDtimPolicy = 0x47, kWmiDtimPolicyStick = 3;
+ constexpr uint32_t kWmiTxRxRaw = 0, kWmiTxRxNativeWifi = 1, kWmiTxRxEthernet = 2;
+ constexpr uint32_t kWmiCmdStaPowersaveParam = 0x09002, kWmiTagStaPowersaveParamCmd = 0x06d;
+ constexpr uint32_t kWmiStaPsParamRxWakePolicy = 0, kWmiStaPsParamTxWakeThreshold = 1, kWmiStaPsParamPspollCount = 2;
+@@ -1096,7 +1099,8 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
  constexpr uint32_t kDpTclBankConfig = 0x00a4408c;
  constexpr uint32_t kDpBankEncapEthernet = 2u << 1, kDpBankIndexLookup = 1u << 9, kDpBankAddrY = 1u << 11,
                     kDpBankVdevCheck = 1u << 14;
@@ -4705,6 +5121,23 @@ index e316a3d..27750c6 100644
    return wmiEnd(w);
  }
  
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
+index c5d49ec..061e91e 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
+@@ -335,6 +335,12 @@ static void testVdev()
+   CHECK(psLength && commandOf(ps) == uint32_t(kWmiCmdStaPowersaveMode));
+   const uint8_t *psCmd = fixedOf(ps, psLength, kWmiTagStaPowersaveModeCmd, &size);
+   CHECK(psCmd && size == 2 * 4 && wmiGet(psCmd, 1) == kWmiStaPsOff);
++  WmiWriter wDtim;
++  uint8_t dtim[64] = {};
++  const uint32_t dtimLen = assocBuildVdevSetParam(wDtim, dtim, sizeof dtim, 0, kWmiVdevParamDtimPolicy, kWmiDtimPolicyStick);
++  CHECK(dtimLen && commandOf(dtim) == uint32_t(kWmiCmdVdevSetParam));
++  const uint8_t *dtimCmd = fixedOf(dtim, dtimLen, kWmiTagVdevSetParamCmd, &size);
++  CHECK(dtimCmd && size == 3 * 4 && wmiGet(dtimCmd, 0) == 0 && wmiGet(dtimCmd, 1) == 0x47u && wmiGet(dtimCmd, 2) == 3u);
+ 
+   // The radio's own set-up of P22, built by the same header.
+   WmiWriter w8;
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
 new file mode 100644
 index 0000000..702e9f1
@@ -4753,5 +5186,141 @@ index 0000000..702e9f1
 +  assert(wifiAdaptivePollUs(true, t0 + 60000000, t0, false, false, true) == kWifiPollIdleUs);
 +
 +  printf("WIFI_POLL_ADAPT_HOST_PASS\n");
++  return 0;
++}
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
+new file mode 100644
+index 0000000..a7a42b5
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit test for Sm8750Wifi station power-save DTIM stick policy (upstream bc04a876).
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <vector>
++#include "WifiAssoc.h"
++
++using namespace sm8750wifi;
++
++namespace {
++struct BuiltCmd {
++  uint32_t cmdId = 0;
++  uint32_t tag = 0;
++  uint32_t w0 = 0, w1 = 0, w2 = 0;
++};
++
++static BuiltCmd parseCmd(const uint8_t *buf, uint32_t len)
++{
++  assert(len >= kWmiCmdHeaderBytes + 8);
++  BuiltCmd out;
++  out.cmdId = wmiGet(buf, 0);
++  const uint32_t tlvHdr = wmiGet(buf + kWmiCmdHeaderBytes, 0);
++  out.tag = tlvHdr >> 16;
++  const uint32_t bodyLen = tlvHdr & 0xffffu;
++  const uint8_t *body = buf + kWmiCmdHeaderBytes + 4;
++  assert(kWmiCmdHeaderBytes + 4 + bodyLen <= len);
++  if (bodyLen >= 4) out.w0 = wmiGet(body, 0);
++  if (bodyLen >= 8) out.w1 = wmiGet(body, 1);
++  if (bodyLen >= 12) out.w2 = wmiGet(body, 2);
++  return out;
++}
++
++// Mirrors Sm8750Wifi.cpp psTurn() 3-step sequence for want=1 and 1-step for want=0.
++struct PsState {
++  uint32_t generation = 0;
++  uint32_t applied = 0;
++  uint32_t step = 0;
++  uint32_t changes = 0;
++};
++
++static void runPsTurn(PsState &ps, uint32_t netGen, bool awdlActive, uint32_t wanted, uint32_t vdevId,
++                      uint32_t psIdleMs, int sendRc, std::vector<BuiltCmd> &sent)
++{
++  if (ps.generation != netGen) {
++    ps.generation = netGen;
++    ps.applied = 0;
++    ps.step = 0;
++  }
++  const uint32_t want = (!awdlActive && wanted) ? 1u : 0u;
++  if (want == ps.applied) {
++    if (!want) ps.step = 0;
++    if (ps.step == 0) return;
++  }
++  uint8_t buf[64] = {};
++  WmiWriter w;
++  uint32_t n = 0;
++  if (want && ps.step == 0)
++    n = assocBuildVdevSetParam(w, buf, sizeof buf, vdevId, kWmiVdevParamDtimPolicy, kWmiDtimPolicyStick);
++  else if (want && ps.step == 1)
++    n = assocBuildStaPsParam(w, buf, sizeof buf, vdevId, kWmiStaPsParamInactivityTime, psIdleMs);
++  else
++    n = assocBuildPowersaveMode(w, buf, sizeof buf, vdevId, want ? kWmiStaPsOn : kWmiStaPsOff);
++  assert(n > 0);
++  if (sendRc == 0) return;  // busy: retry same step next turn
++  if (sendRc < 0) {
++    ps.step = 0;
++    ps.applied = want;
++    return;
++  }
++  sent.push_back(parseCmd(buf, n));
++  if (want && ps.step < 2) {
++    ++ps.step;
++    return;
++  }
++  ps.step = 0;
++  ps.applied = want;
++  ++ps.changes;
++}
++}  // namespace
++
++int main()
++{
++  // 1. Verify exact ath12k WMI constants.
++  static_assert(kWmiVdevParamDtimPolicy == 0x47u, "WMI_VDEV_PARAM_DTIM_POLICY");
++  static_assert(kWmiDtimPolicyStick == 3u, "WMI_VDEV_DTIM_POLICY_STICK");
++
++  // 2. Full 3-step enable sequence: DTIM stick -> inactivity time -> PS on.
++  PsState ps;
++  std::vector<BuiltCmd> sent;
++  runPsTurn(ps, 1, false, 1, 0, 200, 1, sent);
++  assert(ps.step == 1 && ps.applied == 0 && ps.changes == 0 && sent.size() == 1);
++  assert(sent[0].cmdId == kWmiCmdVdevSetParam && sent[0].tag == kWmiTagVdevSetParamCmd &&
++         sent[0].w0 == 0 && sent[0].w1 == 0x47u && sent[0].w2 == 3u);
++
++  // Busy transport retries step 1 without advancing.
++  runPsTurn(ps, 1, false, 1, 0, 200, 0, sent);
++  assert(ps.step == 1 && sent.size() == 1);
++
++  runPsTurn(ps, 1, false, 1, 0, 200, 1, sent);
++  assert(ps.step == 2 && ps.applied == 0 && sent.size() == 2);
++  assert(sent[1].cmdId == kWmiCmdStaPowersaveParam && sent[1].tag == kWmiTagStaPowersaveParamCmd &&
++         sent[1].w0 == 0 && sent[1].w1 == kWmiStaPsParamInactivityTime && sent[1].w2 == 200u);
++
++  runPsTurn(ps, 1, false, 1, 0, 200, 1, sent);
++  assert(ps.step == 0 && ps.applied == 1 && ps.changes == 1 && sent.size() == 3);
++  assert(sent[2].cmdId == kWmiCmdStaPowersaveMode && sent[2].tag == kWmiTagStaPowersaveModeCmd &&
++         sent[2].w0 == 0 && sent[2].w1 == kWmiStaPsOn);
++
++  // Steady-state no-op.
++  runPsTurn(ps, 1, false, 1, 0, 200, 1, sent);
++  assert(sent.size() == 3);
++
++  // 3. AWDL active disables PS in one step.
++  runPsTurn(ps, 1, true, 1, 0, 200, 1, sent);
++  assert(ps.step == 0 && ps.applied == 0 && ps.changes == 2 && sent.size() == 4);
++  assert(sent[3].cmdId == kWmiCmdStaPowersaveMode && sent[3].w1 == kWmiStaPsOff);
++
++  // 4. New association generation resets applied/step and re-sends DTIM stick first.
++  runPsTurn(ps, 2, false, 1, 0, 200, 1, sent);
++  assert(ps.step == 1 && ps.applied == 0 && sent.size() == 5 &&
++         sent[4].cmdId == kWmiCmdVdevSetParam && sent[4].w1 == 0x47u && sent[4].w2 == 3u);
++
++  // 5. Hard send error aborts cleanly without infinite loop.
++  runPsTurn(ps, 2, false, 1, 0, 200, -1, sent);
++  assert(ps.step == 0 && ps.applied == 1 && sent.size() == 5);
++
++  puts("WIFI_PS_DTIM_HOST_PASS");
 +  return 0;
 +}

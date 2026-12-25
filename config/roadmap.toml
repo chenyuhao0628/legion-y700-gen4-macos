@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-25"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "97fb4dea"
+baseline_sha8 = "636d5575"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -21,7 +21,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "8.8-Inch 3K 16:10 Retina Display, 60-165 Hz Adaptive VRR & Hardware Night Shift"
-summary = "DONE (64ad04b7 -> ee5d8b62): CSOT PP8807HB1-1 (1904x3040 DSC 1.2 dual-DSI C-PHY) native 3040x1904 16:10 Retina HiDPI, AW99706 12-bit I2C10 backlight, 60/90/120/144/165 Hz adaptive VRR (elden-refreshd idle drop to 60 Hz), hardware DSPP0/DSPP1 Night Shift (persists across s2idle), ALS auto-brightness, and 4-way IMU auto-rotation (right-handed a-x+y-z)."
+summary = "DONE (64ad04b7 -> 636d5575 #106): CSOT PP8807HB1-1 (1904x3040 DSC 1.2 dual-DSI C-PHY) native 3040x1904 16:10 Retina HiDPI, AW99706 12-bit I2C10 backlight, 60/90/120/144/165 Hz adaptive VRR (elden-refreshd idle drop to 60 Hz), direct location-9 hardware DSPP0/DSPP1 Night Shift (zero >1.0 blue overshoot, persists across s2idle), ALS auto-brightness, and 4-way IMU auto-rotation (right-handed a-x+y-z)."
 references = [
   "repo:boards/elden/board.toml ([display.panel], [display.hidpi], [display.backlight])",
   "upstream:drivers/soc/display/Sm8750Dpu",
@@ -43,7 +43,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "firmware"]
 title = "WCN7851 Wi-Fi 6 (WPA3 / Roaming / SMB) & WCN7861 Bluetooth 6 Bring-Up"
-summary = "DONE (e2c5c2a4 -> 062b5775): WCN7851 5 GHz WPA3 Wi-Fi 6 with Lenovo TB322FC bdwlan.elf (125,420 B, opd2415 variant stripped), native 5 GHz roaming, Finder SMB sharing, and WCN7861 Bluetooth 6 (H4 active, audio & peripherals) verified with 0 firmware crashes and 0 SMMU bank 81 faults."
+summary = "DONE (e2c5c2a4 -> ce1871a4 #104): WCN7851 5 GHz WPA3 Wi-Fi 6 with Lenovo TB322FC bdwlan.elf (125,420 B, opd2415 stripped), PCIe0 MSI, WMI DTIM stick power-save fix (bc04a876, 0% PS ping loss), native 5 GHz roaming, Finder SMB sharing, and WCN7861 Bluetooth 6 (H4 active, BLE Connection Subrating disabled via 9663fb7c preventing BLE mouse disconnects) verified with 0 firmware crashes and 0 SMMU bank 81 faults."
 references = [
   "upstream:drivers/soc/wifi (Sm8750Wifi + Sm8750WifiEthernet + SoftwareAES)",
   "upstream:drivers/soc/bluetooth (Sm8750Bluetooth, ELDEN_BT_WCN7861=1)",
@@ -65,7 +65,7 @@ status = "done"
 risk = "low"
 scope = ["kernel", "firmware"]
 title = "Iris VPU 3.5 Hardware Video Decode & Encode (VideoToolbox)"
-summary = "DONE (64ad04b7 -> 062b5775): SM8750 Iris VPU 3.5 (TB322FC vpu35_4v.mbn pinned at carveout 0x9c300000/8 MiB) wired into macOS VideoToolbox (kern.sm8750_video_vt=2) for hardware 4K decode/encode with zero memory overlap."
+summary = "DONE (64ad04b7 -> 636d5575 #106): SM8750 Iris VPU 3.5 (TB322FC vpu35_4v.mbn pinned at carveout 0x9c300000/8 MiB) wired into macOS VideoToolbox (kern.sm8750_video_vt=2) with Open-GOP CRA->BLA seek & single-picture error recovery (32a9fa3d) for hardware 4K 10-bit HEVC zero-copy decode/encode."
 references = [
   "repo:boards/elden/board.toml ([video])",
   "upstream:drivers/soc/video (Sm8750Video)",
@@ -199,7 +199,7 @@ status = "in_progress"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "Apple ID / iCloud / App Store & Native AirDrop (awdl0) Verification"
-summary = "Per-device DRID v2 IDENTITY.BIN persistence (verified 7/7 in IODeviceTree/NVRAM and persisted across 5 consecutive ESP flashes), 8/8 Apple service daemons UP (akd/appstored/apsd/cloudd/identityservicesd/sharingd/bird/nsurlsessiond), and native bidirectional AirDrop (awdl0 ch 149/6 Everyone mode) are DONE; optional secondary Apple ID / App Store interactive sign-in left to user discretion."
+summary = "Per-device DRID v2 IDENTITY.BIN persistence, 8/8 Apple service daemons UP, native AirDrop (awdl0 + PINPairingAirDrop=false), and Wave 10B KeyStore/SecureToken fixes (e0115d5c..ff9e80ec + UID 501 ;DisabledTags;SecureToken cleared) are DONE; optional secondary Apple ID / App Store interactive sign-in left to user discretion."
 references = [
   "upstream:tools/project_identity.py",
   "ref:OPPO-Pad-Mini-macOS-Release/CHANGELOG.md (v0.3.0 per-device identity & AirDrop)",
@@ -432,7 +432,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "GPU Shader Cache, Parallel Compilation, AMP Scheduling & NativeMetal Tracking"
-summary = "DONE (d2e53f90 / c7af8daa): Verified Adreno 830 Metal stack on hardware (1,757 GFLOPS FP32 FMA, 45.3 GB/s LPDDR5X Triad, 6.88x 8-core AMP scaling, shared shader cache 717x lib speedup 344.19->0.48 ms & 9.2x PSO speedup 3.58->0.39 ms) and enabled sm8750-gpu-wire-workers=4 (-12.0% 8x32 MiB BO wiring latency, split=23 parts=115 failed=0 from boot) while keeping Lenovo gen80000_zap.mbn CA1 pin and 85C thermal cap intact."
+summary = "DONE (d2e53f90 -> 636d5575 #106): Verified Adreno 830 TurnipMetal stack (1.88 TFLOPS FP32, 6 MiB LLCC/IFPC, wire-workers=4), published NativeAdrenoGpu under AppleARMIODevice with device_type='sgx' (d98fc4b7, Unreal Engine Metal discovery), and preserved Lenovo gen80000_zap.mbn CA1 pin and 85C thermal cap."
 references = [
   "ref:OPPO-Pad-Mini-macOS-Release/CHANGELOG.md (v0.3.0 Wave 1-4B & v0.5.2 AdrenoMetal fixes)",
   "ref:UniXNU-drivers/NativeMetal",
@@ -663,7 +663,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel"]
 title = "P6: NT36536 / AP501U Hardware QUPv3 GENI SE4 SPI Migration"
-summary = "DONE (73b76233 -> 97fb4dea #97/#102): Migrated NT36536 touch & AP501U stylus SPI4 to SM8750 hardware QUPv3_1 GENI SE4 SE-DMA (9.6 MHz BI_TCXO/2) via isolated dynamic Stage-1 ARM SMMUv2 CB (slot=127, bank=3, asid=3, Sm8750AppsSmmuGuard, zero CB0 reuse, zero S2CR write on detach avoiding TB322FC 0x0300006e panic) with 100% automatic GPIO bit-bang + CRC-32 fallback, then added 15 KiB SE-DMA burst FW reload, XDATA page caching (99.4% hits, 3,087/3,105), AP501U clean-room 200 ms palm rejection, and TouchGeniDfs readout (FP_ARITH_OPS=0). Cut TouchSpiReadMeanUs 1058->219->127 us (-88.0%, 8.33x vs bit-bang), MaxUs 1751->276->166 us, and cold-wake FW reload 408->251->205-206 ms (-49.5%), verified across 10+1 s2idle state=3 CXSD+DDR cold wakes (3,105 real touches, 3,197 DMA xfers, 0 fails, badcsum=0)."
+summary = "DONE (73b76233 -> 7a12fa1c #97/#102/#103): Migrated NT36536 touch & AP501U stylus SPI4 to SM8750 hardware QUPv3_1 GENI SE4 SE-DMA over isolated dynamic Stage-1 ARM SMMUv2 CB (slot=127, bank=3, asid=3, Sm8750AppsSmmuGuard, zero CB0 reuse, zero S2CR write on detach avoiding TB322FC 0x0300006e panic) with 100% automatic 2-tier step-down (9.6 MHz -> GPIO bit-bang + CRC-32 fallback), 15 KiB SE-DMA burst FW reload, XDATA page caching (99.4%), AP501U clean-room 200 ms palm rejection, and elden-touch-dma-hz=16000000 (DFS l=1: 32 MHz / 2 = 16.0 MHz). Cut TouchSpiReadMeanUs 1058->219->127->101 us (-90.5%, 10.48x vs bit-bang), MaxUs 1751->139 us, and cold-wake FW reload 408->251->206->131-134 ms (-67.9%), verified across 3/3 consecutive s2idle state=3 CXSD+DDR cold wakes (0 step-downs, 0 fails, badcsum=0)."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P6)",
   "repo:patches/v0.15.0-elden/03-touch-pen-vkbd.patch",

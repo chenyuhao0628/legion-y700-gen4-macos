@@ -15,7 +15,7 @@ from pathlib import Path
 DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
 
 SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("01-board-and-pins.patch", ("boards/", "pins/", "image/")),
+    ("01-board-and-pins.patch", ("boards/", "pins/", "image/", "kernel/config/")),
     (
         "02-display-dpu-backlight.patch",
         (
@@ -36,6 +36,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "drivers/soc/power/",
             "drivers/common/policy/",
+            "drivers/common/platform/",
             "drivers/soc/thermal/",
             "drivers/soc/sensors/",
         ),
@@ -48,6 +49,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "drivers/soc/usb/",
             "drivers/soc/dp/",
             "drivers/soc/gpu/",
+            "drivers/soc/video/",
         ),
     ),
     (

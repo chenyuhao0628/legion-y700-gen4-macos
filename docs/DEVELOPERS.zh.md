@@ -13,7 +13,7 @@
 | [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 54 条实机踩坑记录的机器可校验索引，1:1 映射到 `verify_release.py`、`tablet_selfcheck.py`、`elden-pack-boot.sh` 与 `tests/` 中的自动化守卫 |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | 结构化实机试验台账（`#1..#N`、Profile、8 位 SHA-256、状态与实测结果） |
 | [`config/roadmap.toml`](../config/roadmap.toml) | 项目路线图规范（`T1_near` / `T2_mid` / `T3_long`）：已完成与待推进轨道、上游参考、安全门禁与验收标准 |
-| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | 按子系统拆分的纯文本补丁集（8 份补丁、176 个文件、0-fuzz、零二进制占位），基于上游 `v0.15.0`（`c5dee36`，TurnipMetal） |
+| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | 按子系统拆分的纯文本补丁集（8 份补丁、193 个文件、0-fuzz、零二进制占位），基于上游 `v0.15.0`（`c5dee36`，TurnipMetal） |
 | [`SECURITY.md`](../SECURITY.md) | 硬件安全红线、禁用驱动清单与无损还原原厂安卓流程 |
 
 ## 标准构建、门禁与刷写流程
@@ -42,8 +42,8 @@
    bash tools/EldenOta/build_elden_ota.sh && bash tools/EldenHaptics/build_elden_haptic.sh && bash tools/EldenStatus/build_elden_status.sh
    ```
    `EldenStatus` 自动监测固件 80% 充放保护（`0x30 prop=24..26`）并提供显式一键解除（`elden-clear-fw-charge-ctrl=1` -> `0x31 prop=24=0`，开机零自动写入）。原地升级 `EldenStatus.app` / `elden-refreshd` / `elden-ota` 时直接覆盖文件并用 `launchctl kickstart -k` 重启，避免删除重装 plist 导致系统重复弹窗。
-6. **核心板级 boot-args 与相机 CLI（`KNOWN_GOOD 97fb4dea`，`32/32` 实机自检）**：
-   - 存储 / 触控 / 自动对焦：`native-ufs-wb=1`（0/1/2）、`elden-touch-dma=1`（0/1/2/3）、`elden-cam-af=1`（0/1）。
+6. **核心板级 boot-args 与相机 CLI（`KNOWN_GOOD 636d5575`，`32/32` 实机自检）**：
+   - 存储 / 触控 / CPU / 自动对焦：`native-ufs-wb=1`、`elden-touch-dma=1 elden-touch-dma-hz=16000000`、`ml-timeout-debug-ack=0`、`elden-cam-af=1`。
    - 相机 CLI：`erhai-camera --rear|--front OUT.png [--frames N] [--focus 0..1023|--af] [--no-cal] [--no-chromatix]`，独立只读导出 `erhai-camera --dump-eeprom rear|front [OUT.bin]`；CMIO plist 开关：`org.erhai.camera.extension` 下 `EepromCalibration` 与 `ChromatixPipeline`。
 7. **提交前必跑全部门禁与单测**（91 项仓库单测 + 9 项工作区守卫）：
    ```bash
