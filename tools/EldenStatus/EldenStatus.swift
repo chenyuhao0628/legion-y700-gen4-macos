@@ -103,6 +103,10 @@ struct EldenSnapshot {
     var chargeModeCode: Int = 0
     var chargeHeld: Bool = false
     var chargeLimitPct: Int = 0
+    var fwChargeActive: Bool = false
+    var fwChargeHeld: Bool = false
+    var fwChargeLimitPct: Int = 0
+    var fwChargeSource: String = "none"
     var torchAvailable: Bool = false
     var torchLit: Bool = false
     var torchMa: Int = 0
@@ -145,6 +149,10 @@ struct EldenSnapshot {
             if chargeModeCode == 1 { return "旁路供电" }
             if chargeLimitPct > 0 { return "限充 \(chargeLimitPct)%" }
             return "暂停充电"
+        }
+        if fwChargeHeld && externalConnected {
+            if fwChargeLimitPct > 0 { return "固件限充 \(fwChargeLimitPct)%" }
+            return "固件停充"
         }
         if isCharging { return "充电中" }
         if externalConnected { return percent >= 99 ? "已充满" : "外接供电" }
@@ -210,6 +218,10 @@ struct EldenSnapshot {
             s.chargeModeCode = Int(IOKitReader.int64(ep, "EldenChargeModeCode") ?? 0)
             s.chargeHeld = IOKitReader.bool(ep, "EldenChargeHeld") ?? false
             s.chargeLimitPct = Int(IOKitReader.int64(ep, "EldenChargeLimitPercent") ?? 0)
+            s.fwChargeActive = IOKitReader.bool(ep, "EldenFirmwareProtectionActive") ?? false
+            s.fwChargeHeld = IOKitReader.bool(ep, "EldenFirmwareProtectionHeld") ?? false
+            s.fwChargeLimitPct = Int(IOKitReader.int64(ep, "EldenFirmwareProtectionEndPct") ?? 0)
+            s.fwChargeSource = IOKitReader.string(ep, "EldenFirmwareProtectionSource") ?? "none"
         }
 
         if let uh = IOKitReader.properties(ofClass: "Sm8750UsbHost") {
@@ -526,11 +538,13 @@ final class StatusPopoverController: NSViewController {
 
     private let chargeSeg = NSSegmentedControl(labels: ["标准", "80%", "40–60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
     private let torchSeg = NSSegmentedControl(labels: ["关", "低", "中", "高"], trackingMode: .selectOne, target: nil, action: nil)
+    private let fwUnlockLabel = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private lazy var fwUnlockRow = makeFwUnlockRow()
     private lazy var chargeRow = controlRow("充电保护", symbol: "battery.75percent", control: chargeSeg,
                                             action: #selector(chargeModeChanged(_:)))
     private lazy var torchRow = controlRow("手电筒", symbol: "flashlight.on.fill", control: torchSeg,
                                            action: #selector(torchLevelChanged(_:)))
-    private lazy var controls = PanelSection(rows: [chargeRow, torchRow])
+    private lazy var controls = PanelSection(rows: [chargeRow, fwUnlockRow, torchRow])
 
     private let lockOnSleepTile = ShortcutButton("熄屏上锁", symbol: "moon.fill", toggle: true)
     private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
@@ -619,6 +633,16 @@ final class StatusPopoverController: NSViewController {
         let daily = Theme.label("日常", size: 12, color: .secondaryLabelColor)
         let idle = Theme.label("静置降至 60 Hz", size: 12, color: .secondaryLabelColor)
         return Theme.row([daily, dailySeg, Theme.spacer(), idle, idleDrop], spacing: 7)
+    }
+
+    private func makeFwUnlockRow() -> NSStackView {
+        let btn = NSButton(title: "解除限充", target: self, action: #selector(clearFwChargeCtrl))
+        btn.bezelStyle = .rounded
+        btn.controlSize = .small
+        btn.font = .systemFont(ofSize: 12, weight: .medium)
+        let row = Theme.row([Theme.icon("bolt.circle", size: 13), fwUnlockLabel, Theme.spacer(), btn], spacing: 7)
+        row.isHidden = true
+        return row
     }
 
     private func controlRow(_ title: String, symbol: String, control: NSSegmentedControl, action: Selector) -> NSStackView {
@@ -734,6 +758,15 @@ final class StatusPopoverController: NSViewController {
         uptime.stringValue = s.uptimeStr
         percent.stringValue = "\(s.percent)%"
         powerState.stringValue = s.powerState
+        if s.fwChargeHeld && s.externalConnected {
+            powerState.toolTip = s.fwChargeLimitPct > 0
+                ? "固件/Android 充电保护（上限 \(s.fwChargeLimitPct)%）正在限制充电"
+                : "固件/Android 充电保护正在暂停充电"
+        } else if s.fwChargeActive && s.fwChargeLimitPct > 0 {
+            powerState.toolTip = "固件/Android 充电保护已启用（上限 \(s.fwChargeLimitPct)%）"
+        } else {
+            powerState.toolTip = nil
+        }
         power.stringValue = String(format: "%.1f W", s.activeDisplayPowerW)
         let tint: NSColor = s.isCharging
             ? NSColor(srgbRed: 0, green: 0.72, blue: 0.5, alpha: 1)
@@ -763,6 +796,14 @@ final class StatusPopoverController: NSViewController {
             let segIdx: Int = (s.chargeModeCode == 2) ? 1 : (s.chargeModeCode == 3 ? 2 : (s.chargeModeCode == 1 ? 3 : 0))
             chargeSeg.selectedSegment = segIdx
         }
+        let showFwUnlock = s.chargeCtrlEnabled && s.fwChargeActive &&
+                           s.fwChargeSource == "battmgr-ctrl" && s.chargeModeCode == 0
+        fwUnlockRow.isHidden = !showFwUnlock
+        if showFwUnlock {
+            fwUnlockLabel.stringValue = s.fwChargeLimitPct > 0
+                ? "检测到固件 \(s.fwChargeLimitPct)% 充电保护"
+                : "检测到固件充电保护"
+        }
         torchRow.isHidden = !s.torchAvailable
         if s.torchAvailable {
             let tIdx: Int = (!s.torchLit || s.torchMa <= 0) ? 0 : (s.torchMa <= 140 ? 1 : (s.torchMa <= 320 ? 2 : 3))
@@ -783,6 +824,21 @@ final class StatusPopoverController: NSViewController {
         let modeCode = modeMap[idx]
         IOKitReader.setProperty(ofClass: "ErhaiPower", key: "elden-charge-mode", value: NSNumber(value: modeCode))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+        if modeCode == 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.update(with: EldenSnapshot.collect())
+            }
+        }
+    }
+
+    @objc private func clearFwChargeCtrl() {
+        IOKitReader.setProperty(ofClass: "ErhaiPower", key: "elden-clear-fw-charge-ctrl", value: NSNumber(value: 1))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
         }
     }

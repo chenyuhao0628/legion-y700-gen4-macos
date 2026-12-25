@@ -1421,6 +1421,39 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             f"Missing evaluateThermalHold must be rejected: {errs2}",
         )
 
+        # Counterexample 3: Option 2A prop=24 value!=0 refusal stripped from BatteryBattmgr.c
+        broken_val = patch_text.replace(
+            "PbmPropBattChgCtrlEn && value != 0u) return -2",
+            "PbmPropBattChgCtrlEn && value != 99u) return -2",
+        )
+        errs3 = vr.check_elden_charge_limit_patch(broken_val)
+        self.assertTrue(
+            any("value != 0u refusal" in e for e in errs3),
+            f"Stripped prop=24 value!=0 refusal must be rejected: {errs3}",
+        )
+
+        # Counterexample 4: Lenovo OEM 0x61 SET smuggled into BatteryWire.h
+        broken_61 = patch_text.replace(
+            "op == PBM_OP_LENOVO_GET)",
+            "op == PBM_OP_LENOVO_GET || op == 0x61)",
+        )
+        errs4 = vr.check_elden_charge_limit_patch(broken_61)
+        self.assertTrue(
+            any("0x61 SET" in e for e in errs4),
+            f"Lenovo 0x61 SET in BatteryWire.h must be rejected: {errs4}",
+        )
+
+        # Counterexample 5: auto-clearing BATT_CHG_CTRL_EN unconditionally on boot
+        broken_boot = patch_text.replace(
+            "static bool eldenFwCtrlClearReq;",
+            "static bool eldenFwCtrlClearReq = true;",
+        )
+        errs5 = vr.check_elden_charge_limit_patch(broken_boot)
+        self.assertTrue(
+            any("never auto-write on boot" in e for e in errs5),
+            f"Auto-write on boot must be rejected: {errs5}",
+        )
+
     def test_elden_wcd9395_mic_binary_gate_and_patch_invariants(self) -> None:
         """Pitfall #37 guard: elden-audio-mic binary gate + GPIO-101 reset retry + raw PCM peak telemetry."""
         base_args = (

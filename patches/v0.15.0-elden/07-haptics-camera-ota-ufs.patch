@@ -6182,6 +6182,695 @@ index 0000000..29988ba
 +#ifdef __cplusplus
 +}
 +#endif
+diff --git a/drivers/soc/camera/ErhaiCameraChromatix.h b/drivers/soc/camera/ErhaiCameraChromatix.h
+new file mode 100644
+index 0000000..b12616f
+--- /dev/null
++++ b/drivers/soc/camera/ErhaiCameraChromatix.h
+@@ -0,0 +1,683 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room Userland Chromatix Color Pipeline (Phase 2C) for Lenovo Legion Y700 Gen 4
++// (TB322FC / elden) Rear S5KJNS and Front GC08A8 cameras:
++//   1. Per-sensor 10-point Planckian/daylight illuminant locus grounded in TB322FC optical
++//      characterization, affinely warped at runtime by each unit's verified EEPROM AWB ratio.
++//   2. 16x12 multi-zone locus-weighted AWB with off-locus dominant-color rejection,
++//      Planckian corridor clamping, pleasing warm-indoor/cool-shade ambience curve,
++//      and dual-rate deadband temporal smoothing (30 fps flicker-free).
++//   3. Continuous 5-CCT (2850K, 4000K, 5000K, 6500K, 7500K) 3x3 CCM interpolation with
++//      strict Q8 row-sum == 256 invariance so neutral gray never shifts hue.
++//   4. 257-knot monotonic tone/gamma curve (ISO-adaptive subtle shadow lift + IEC sRGB +
++//      C1 cubic Hermite highlight shoulder into ERHAI_ISP_LUT_HEADROOM) baked into a cached
++//      4096-entry uint8_t LUT for zero added per-pixel NEON latency.
++#pragma once
++
++#include "CameraIsp.h"
++#include "ErhaiCameraEepromCal.h"
++#include "Sm8750CameraABI.h"
++
++#include <math.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++  ERHAI_CHROMATIX_LOCUS_PTS = 10u,
++  ERHAI_CHROMATIX_CCM_ANCHORS = 5u,
++  ERHAI_CHROMATIX_TONE_KNOTS = 257u,
++  ERHAI_CHROMATIX_ZONE_COLS = 16u,
++  ERHAI_CHROMATIX_ZONE_ROWS = 12u,
++  ERHAI_CHROMATIX_ZONE_COUNT = ERHAI_CHROMATIX_ZONE_COLS * ERHAI_CHROMATIX_ZONE_ROWS,
++  ERHAI_CHROMATIX_CCT_MIN = 2300u,
++  ERHAI_CHROMATIX_CCT_MAX = 7500u,
++  ERHAI_CHROMATIX_CCT_D50 = 5000u,
++  /* Q10 chromaticity distance thresholds for locus weighting and corridor clamping. */
++  ERHAI_CHROMATIX_LOCUS_CORE_Q10 = 48u,     /* <= 0.047: full weight 256 */
++  ERHAI_CHROMATIX_LOCUS_CUTOFF_Q10 = 168u,  /* > 0.164: rejected (saturated color) */
++  ERHAI_CHROMATIX_LOCUS_CLAMP_Q10 = 92u     /* max perp deviation +-0.090 from locus */
++};
++
++typedef struct {
++  uint16_t cctK;
++  uint16_t rgQ10; /* (R / G) * 1024 */
++  uint16_t bgQ10; /* (B / G) * 1024 */
++} ErhaiChromatixLocusPt;
++
++typedef struct {
++  uint16_t cctK;
++  int16_t mQ10[9]; /* Row-major 3x3 Q10 matrix; every row sums strictly to 1024. */
++} ErhaiChromatixCcmAnchor;
++
++typedef struct {
++  uint32_t active;
++  uint32_t estCctK;
++  uint32_t locusZones;
++  float gainR;
++  float gainB;
++  float digital;
++  int32_t ccmRowSum[3];
++  uint32_t clipSamples;
++  uint32_t totalSamples;
++} ErhaiChromatixTelemetry;
++
++typedef struct {
++  int initialized;
++  uint32_t sensor;
++  float smoothCctK;
++  uint32_t lastLocusZones;
++  uint32_t lastClipSamples;
++  uint32_t lastTotalSamples;
++  /* Cached 257-knot -> 4096-entry tone LUT (rebuilt only on sensor or noise bucket change). */
++  int lutValid;
++  uint32_t lutSensor;
++  uint32_t lutNoiseBucket;
++  uint16_t knots257[ERHAI_CHROMATIX_TONE_KNOTS];
++  uint8_t toneLut4096[4096];
++} ErhaiChromatixState;
++
++static inline void erhaiChromatixReset(ErhaiChromatixState *st)
++{
++  if (!st) return;
++  memset(st, 0, sizeof(*st));
++}
++
++static inline uint32_t erhaiChromatixIsqrtU64(uint64_t x)
++{
++  if (x == 0ULL) return 0u;
++  uint64_t r = 0ULL;
++  uint64_t bit = 1ULL << 62;
++  while (bit > x) bit >>= 2;
++  while (bit != 0ULL) {
++    if (x >= r + bit) {
++      x -= r + bit;
++      r = (r >> 1) + bit;
++    } else {
++      r >>= 1;
++    }
++    bit >>= 2;
++  }
++  return (uint32_t)r;
++}
++
++/*
++ * TB322FC per-sensor 10-point golden Planckian / daylight / office-FL illuminant locus
++ * ordered high CCT (7500K Shade) -> low CCT (2300K Horizon).
++ * Grounded in TB322FC S5KJNS (rear) and GC08A8 (front) optical calibration anchors
++ * (including exact 5000K golden D50: Rear 0.670/0.608, Front 0.547/0.595).
++ */
++static inline const ErhaiChromatixLocusPt *erhaiChromatixGoldenLocus(uint32_t sensor)
++{
++  static const ErhaiChromatixLocusPt kRearS5kjnsLocus[ERHAI_CHROMATIX_LOCUS_PTS] = {
++      {7500u, 367u, 1102u},  /* Shade / D75  (0.3585, 1.0763) */
++      {6500u, 538u, 827u},   /* D65 Daylight (0.5258, 0.8073) */
++      {5800u, 578u, 783u},   /* D55/D60      (0.5641, 0.7648) */
++      {5500u, 635u, 691u},   /* Neutral Day  (0.6199, 0.6752) */
++      {5000u, 686u, 622u},   /* Golden D50   (0.6698, 0.6075) */
++      {4100u, 720u, 556u},   /* TL84 Office  (0.7027, 0.5431) */
++      {3800u, 746u, 552u},   /* CWF / F2     (0.7282, 0.5394) */
++      {3200u, 895u, 493u},   /* Warm LED U30 (0.8742, 0.4812) */
++      {2850u, 1095u, 432u},  /* Tungsten A   (1.0693, 0.4215) */
++      {2300u, 1386u, 343u},  /* Horizon      (1.3532, 0.3347) */
++  };
++  static const ErhaiChromatixLocusPt kFrontGc08a8Locus[ERHAI_CHROMATIX_LOCUS_PTS] = {
++      {7500u, 237u, 1076u},  /* Shade / D75  (0.2311, 1.0510) */
++      {6500u, 342u, 897u},   /* D65 Daylight (0.3339, 0.8756) */
++      {5800u, 374u, 801u},   /* D55/D60      (0.3650, 0.7818) */
++      {5500u, 450u, 694u},   /* Neutral Day  (0.4391, 0.6782) */
++      {5000u, 561u, 610u},   /* Golden D50   (0.5474, 0.5953) */
++      {4100u, 537u, 515u},   /* TL84 Office  (0.5240, 0.5025) */
++      {3800u, 564u, 510u},   /* CWF / F2     (0.5505, 0.4985) */
++      {3200u, 733u, 398u},   /* Warm LED U30 (0.7159, 0.3889) */
++      {2850u, 918u, 312u},   /* Tungsten A   (0.8960, 0.3046) */
++      {2300u, 1153u, 201u},  /* Horizon      (1.1259, 0.1965) */
++  };
++  if (sensor == kSm8750CameraFront) return kFrontGc08a8Locus;
++  return kRearS5kjnsLocus;
++}
++
++/*
++ * Affinely warp the factory golden illuminant locus to THIS physical unit's CFA sensitivity
++ * using the runtime-verified EEPROM (unitRg/goldenRg, unitBg/goldenBg) ratios.
++ */
++static inline void erhaiChromatixBuildUnitLocus(uint32_t sensor, const ErhaiCameraCalibration *cal,
++                                                ErhaiChromatixLocusPt out[ERHAI_CHROMATIX_LOCUS_PTS])
++{
++  const ErhaiChromatixLocusPt *base = erhaiChromatixGoldenLocus(sensor);
++  uint32_t scaleRgQ10 = 1024u;
++  uint32_t scaleBgQ10 = 1024u;
++  if (cal && cal->awb.valid && cal->awb.goldenRg > 0.1f && cal->awb.goldenBg > 0.1f &&
++      cal->awb.unitRg > 0.1f && cal->awb.unitBg > 0.1f) {
++    float sr = cal->awb.unitRg / cal->awb.goldenRg;
++    float sb = cal->awb.unitBg / cal->awb.goldenBg;
++    if (sr < 0.75f) sr = 0.75f;
++    if (sr > 1.33f) sr = 1.33f;
++    if (sb < 0.75f) sb = 0.75f;
++    if (sb > 1.33f) sb = 1.33f;
++    scaleRgQ10 = (uint32_t)lrintf(sr * 1024.0f);
++    scaleBgQ10 = (uint32_t)lrintf(sb * 1024.0f);
++  }
++  for (unsigned i = 0u; i < ERHAI_CHROMATIX_LOCUS_PTS; ++i) {
++    uint32_t rg = ((uint32_t)base[i].rgQ10 * scaleRgQ10 + 512u) >> 10;
++    uint32_t bg = ((uint32_t)base[i].bgQ10 * scaleBgQ10 + 512u) >> 10;
++    if (rg < 128u) rg = 128u;
++    if (rg > 3072u) rg = 3072u;
++    if (bg < 128u) bg = 128u;
++    if (bg > 3072u) bg = 3072u;
++    out[i].cctK = base[i].cctK;
++    out[i].rgQ10 = (uint16_t)rg;
++    out[i].bgQ10 = (uint16_t)bg;
++  }
++}
++
++/*
++ * Pure-integer piecewise-linear projection of chromaticity (rgQ10, bgQ10) onto the
++ * 10-point illuminant locus. Returns Euclidean distance in Q10 and writes projected
++ * CCT, projected (rg, bg) on the locus, and signed perpendicular offset.
++ */
++static inline uint32_t erhaiChromatixProjectLocus(const ErhaiChromatixLocusPt locus[ERHAI_CHROMATIX_LOCUS_PTS],
++                                                  uint32_t rgQ10, uint32_t bgQ10,
++                                                  uint32_t *outCctK,
++                                                  uint32_t *outProjRgQ10,
++                                                  uint32_t *outProjBgQ10)
++{
++  uint64_t bestD2 = ~0ULL;
++  uint32_t bestCct = ERHAI_CHROMATIX_CCT_D50;
++  uint32_t bestPx = locus[4].rgQ10;
++  uint32_t bestPy = locus[4].bgQ10;
++
++  for (unsigned i = 0u; i + 1u < ERHAI_CHROMATIX_LOCUS_PTS; ++i) {
++    const int64_t x0 = (int64_t)locus[i].rgQ10;
++    const int64_t y0 = (int64_t)locus[i].bgQ10;
++    const int64_t x1 = (int64_t)locus[i + 1u].rgQ10;
++    const int64_t y1 = (int64_t)locus[i + 1u].bgQ10;
++    const int64_t dx = x1 - x0;
++    const int64_t dy = y1 - y0;
++    const int64_t len2 = dx * dx + dy * dy;
++    if (len2 <= 0) continue;
++
++    const int64_t vx = (int64_t)rgQ10 - x0;
++    const int64_t vy = (int64_t)bgQ10 - y0;
++    int64_t tQ10 = ((vx * dx + vy * dy) * 1024LL) / len2;
++    if (tQ10 < 0) tQ10 = 0;
++    if (tQ10 > 1024) tQ10 = 1024;
++
++    const int64_t px = x0 + ((dx * tQ10 + 512LL) >> 10);
++    const int64_t py = y0 + ((dy * tQ10 + 512LL) >> 10);
++    const int64_t ex = (int64_t)rgQ10 - px;
++    const int64_t ey = (int64_t)bgQ10 - py;
++    const uint64_t d2 = (uint64_t)(ex * ex + ey * ey);
++
++    if (d2 < bestD2) {
++      bestD2 = d2;
++      const int64_t c0 = (int64_t)locus[i].cctK;
++      const int64_t c1 = (int64_t)locus[i + 1u].cctK;
++      bestCct = (uint32_t)(c0 + (((c1 - c0) * tQ10 + 512LL) >> 10));
++      bestPx = (uint32_t)(px < 128 ? 128 : px);
++      bestPy = (uint32_t)(py < 128 ? 128 : py);
++    }
++  }
++
++  if (outCctK) *outCctK = bestCct;
++  if (outProjRgQ10) *outProjRgQ10 = bestPx;
++  if (outProjBgQ10) *outProjBgQ10 = bestPy;
++  return erhaiChromatixIsqrtU64(bestD2);
++}
++
++/*
++ * TB322FC 5-CCT 3x3 CCM anchors (2850K A, 4000K TL84, 5000K D50, 6500K D65, 7500K Shade).
++ * Grounded in TB322FC S5KJNS / GC08A8 color matrices with skin-tone & dim-light blue-noise
++ * moderation; every anchor row sums strictly to 1024 (Q10 == 1.000).
++ */
++static inline const ErhaiChromatixCcmAnchor *erhaiChromatixCcmAnchors(uint32_t sensor)
++{
++  static const ErhaiChromatixCcmAnchor kRearS5kjnsCcm[ERHAI_CHROMATIX_CCM_ANCHORS] = {
++      {2850u, {2069, -1137, 92, -317, 1321, 20, -246, -1147, 2417}},
++      {4000u, {2089, -1208, 143, -184, 1300, -92, 61, -1393, 2356}},
++      {5000u, {2110, -1060, -26, -287, 1337, -26, -61, -1372, 2457}},
++      {6500u, {2130, -1065, -41, -317, 1351, -10, -56, -1367, 2447}},
++      {7500u, {2170, -1126, -20, -266, 1413, -123, -31, -1219, 2274}},
++  };
++  static const ErhaiChromatixCcmAnchor kFrontGc08a8Ccm[ERHAI_CHROMATIX_CCM_ANCHORS] = {
++      {2850u, {2027, -911, -92, -389, 1290, 123, -10, -1208, 2242}},
++      {4000u, {1905, -901, 20, -297, 1280, 41, -67, -1193, 2284}},
++      {5000u, {2012, -916, -72, -154, 1198, -20, 31, -1014, 2007}},
++      {6500u, {2171, -1137, -10, -210, 1367, -133, 148, -1326, 2202}},
++      {7500u, {2202, -1229, 51, -241, 1306, -41, 102, -1393, 2315}},
++  };
++  if (sensor == kSm8750CameraFront) return kFrontGc08a8Ccm;
++  return kRearS5kjnsCcm;
++}
++
++/*
++ * Interpolate a 3x3 Q8 CCM continuously across the sensor's 5 CCT anchors.
++ * Quantizes off-diagonals and sets each diagonal to (256 - off1 - off2) so every
++ * row sum is mathematically guaranteed == 256 (neutral gray hue invariance).
++ */
++static inline void erhaiChromatixInterpCcmQ8(uint32_t sensor, uint32_t cctK, int32_t outQ8[9])
++{
++  const ErhaiChromatixCcmAnchor *anc = erhaiChromatixCcmAnchors(sensor);
++  int32_t q10[9];
++
++  if (cctK <= anc[0].cctK) {
++    for (unsigned k = 0u; k < 9u; ++k) q10[k] = anc[0].mQ10[k];
++  } else if (cctK >= anc[ERHAI_CHROMATIX_CCM_ANCHORS - 1u].cctK) {
++    for (unsigned k = 0u; k < 9u; ++k) q10[k] = anc[ERHAI_CHROMATIX_CCM_ANCHORS - 1u].mQ10[k];
++  } else {
++    unsigned idx = 0u;
++    for (unsigned i = 0u; i + 1u < ERHAI_CHROMATIX_CCM_ANCHORS; ++i) {
++      if (cctK >= anc[i].cctK && cctK <= anc[i + 1u].cctK) {
++        idx = i;
++        break;
++      }
++    }
++    const int32_t span = (int32_t)anc[idx + 1u].cctK - (int32_t)anc[idx].cctK;
++    const int32_t num = (int32_t)cctK - (int32_t)anc[idx].cctK;
++    for (unsigned k = 0u; k < 9u; ++k) {
++      const int32_t a = anc[idx].mQ10[k];
++      const int32_t b = anc[idx + 1u].mQ10[k];
++      const int32_t diff = b - a;
++      const int32_t half = diff >= 0 ? (span / 2) : -(span / 2);
++      q10[k] = a + (diff * num + half) / span;
++    }
++  }
++
++  /* Convert Q10 -> Q8 with exact diagonal remainder compensation (row sums == 256). */
++  for (unsigned r = 0u; r < 3u; ++r) {
++    int32_t row[3];
++    for (unsigned c = 0u; c < 3u; ++c) {
++      const int32_t v = q10[r * 3u + c];
++      row[c] = (v >= 0) ? ((v + 2) / 4) : -((-v + 2) / 4);
++    }
++    if (r == 0u) row[0] = 256 - row[1] - row[2];
++    else if (r == 1u) row[1] = 256 - row[0] - row[2];
++    else row[2] = 256 - row[0] - row[1];
++    outQ8[r * 3u + 0u] = row[0];
++    outQ8[r * 3u + 1u] = row[1];
++    outQ8[r * 3u + 2u] = row[2];
++  }
++}
++
++/*
++ * Build a strictly monotonic 257-knot 12-bit tone curve [0..4095] across [0..headroom]
++ * linear input (headroom = 1.36 matching ERHAI_ISP_LUT_HEADROOM).
++ * - Subtle shadow lift at low ISO for indoor/backlit portrait clarity, tapered to 0 at high ISO.
++ * - IEC 61966-2-1 sRGB OETF + gentle micro-contrast S-curve.
++ * - C1 cubic Hermite highlight roll-off above knee=0.70 into [0.70..1.00] preserving speculars.
++ */
++static inline void erhaiChromatixBuildToneKnots257(uint32_t sensor, uint32_t noiseLevel,
++                                                   uint16_t knots[ERHAI_CHROMATIX_TONE_KNOTS])
++{
++  if (noiseLevel > 256u) noiseLevel = 256u;
++  const double headroom = 1.36;
++  const double knee = 0.70;
++  const double span = headroom - knee;
++  const double outSpan = 1.0 - knee;
++  const double flareFloor = 0.0025;
++
++  /* Front camera uses a slightly gentler contrast S-curve for flattering skin tones. */
++  const double isoT = (double)noiseLevel / 256.0;
++  const double baseLift = (sensor == kSm8750CameraFront) ? 0.050 : 0.042;
++  const double shadowLift = baseLift * (1.0 - isoT);
++  const double baseSCurve = (sensor == kSm8750CameraFront) ? 0.055 : 0.075;
++  const double sCurve = baseSCurve - 0.020 * isoT;
++
++  for (unsigned k = 0u; k < ERHAI_CHROMATIX_TONE_KNOTS; ++k) {
++    double x = headroom * ((double)k / 256.0);
++    x = (x <= flareFloor) ? 0.0 : (x - flareFloor) / (1.0 - flareFloor);
++    if (x > headroom) x = headroom;
++
++    if (x > 0.0 && x < 0.45 && shadowLift > 0.0) {
++      const double u = x / 0.45;
++      const double om = 1.0 - u;
++      x += shadowLift * x * om * om * 3.5;
++      if (x > headroom) x = headroom;
++    }
++
++    double t;
++    if (x <= knee) {
++      t = x;
++    } else {
++      const double u = (x - knee) / span;
++      const double h = ((span - 2.0 * outSpan) * u + (3.0 * outSpan - 2.0 * span)) * u * u + span * u;
++      t = knee + h;
++    }
++    if (t < 0.0) t = 0.0;
++    if (t > 1.0) t = 1.0;
++
++    const double s = (double)sm8750SrgbOetf((float)t);
++    const double sc = s * s * (3.0 - 2.0 * s);
++    const double y = (1.0 - sCurve) * s + sCurve * sc;
++    int v = (int)lrint(y * 4095.0);
++    if (v < 0) v = 0;
++    if (v > 4095) v = 4095;
++    knots[k] = (uint16_t)v;
++  }
++
++  knots[0] = 0u;
++  knots[ERHAI_CHROMATIX_TONE_KNOTS - 1u] = 4095u;
++  /* Enforce strict non-decreasing monotonicity across all 257 knots. */
++  for (unsigned k = 1u; k < ERHAI_CHROMATIX_TONE_KNOTS; ++k) {
++    if (knots[k] < knots[k - 1u]) knots[k] = knots[k - 1u];
++  }
++}
++
++/*
++ * Expand a 257-knot 12-bit tone curve into a 4096-entry uint8_t LUT via exact integer
++ * piecewise-linear interpolation (each knot span = 16 LUT entries).
++ */
++static inline void erhaiChromatixBakeLut4096(const uint16_t knots[ERHAI_CHROMATIX_TONE_KNOTS],
++                                             uint8_t lut[4096])
++{
++  for (unsigned i = 0u; i < 4096u; ++i) {
++    /* Map i in [0..4095] -> knot position u = i * 256 / 4095 (exact endpoint 256 at 4095). */
++    const uint32_t scaled = (i * 256u * 16u + 2047u) / 4095u; /* 0 .. 4096 */
++    uint32_t idx = scaled >> 4;
++    uint32_t frac = scaled & 15u;
++    if (idx >= ERHAI_CHROMATIX_TONE_KNOTS - 1u) {
++      idx = ERHAI_CHROMATIX_TONE_KNOTS - 2u;
++      frac = 16u;
++    }
++    const uint32_t k0 = knots[idx];
++    const uint32_t k1 = knots[idx + 1u];
++    const uint32_t v12 = (k0 * (16u - frac) + k1 * frac + 8u) >> 4;
++    uint32_t v8 = (v12 * 255u + 2047u) / 4095u;
++    if (v8 > 255u) v8 = 255u;
++    lut[i] = (uint8_t)v8;
++  }
++  lut[0] = 0u;
++  lut[4095] = 255u;
++  for (unsigned i = 1u; i < 4096u; ++i) {
++    if (lut[i] < lut[i - 1u]) lut[i] = lut[i - 1u];
++  }
++}
++
++/* Return cached 4096-entry tone LUT (rebuilt only when sensor or quantized ISO bucket changes). */
++static inline const uint8_t *erhaiChromatixToneLut4096(ErhaiChromatixState *st, uint32_t sensor,
++                                                       uint32_t noiseLevel)
++{
++  if (noiseLevel > 256u) noiseLevel = 256u;
++  const uint32_t bucket = (noiseLevel + 16u) >> 5; /* 9 discrete buckets [0..8] */
++  if (!st->lutValid || st->lutSensor != sensor || st->lutNoiseBucket != bucket) {
++    const uint32_t qNoise = bucket * 32u > 256u ? 256u : bucket * 32u;
++    erhaiChromatixBuildToneKnots257(sensor, qNoise, st->knots257);
++    erhaiChromatixBakeLut4096(st->knots257, st->toneLut4096);
++    st->lutSensor = sensor;
++    st->lutNoiseBucket = bucket;
++    st->lutValid = 1;
++  }
++  return st->toneLut4096;
++}
++
++/*
++ * Multi-zone (16x12) Planckian-locus-weighted AWB + highlight-safe exposure digital gain
++ * + dual-rate deadband temporal smoothing.
++ * Read-only on `lin[]` (never modifies unpacked sensor pixels or focus sharpness input).
++ */
++static inline uint32_t erhaiChromatixUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_t srcH,
++                                               uint32_t sensor, uint32_t effBayer, uint32_t black,
++                                               float sensorGain,
++                                               const ErhaiCameraCalibration *cal,
++                                               const ErhaiIspLscGrid *lsc,
++                                               ErhaiChromatixState *cx,
++                                               float *ioGainR, float *ioGainB,
++                                               float *ioDigital, int *ioInitialized)
++{
++  const uint32_t full = 1023u - black;
++  const uint32_t clipLo = (full * 13u) >> 4;
++  uint32_t rRow = 0u, rCol = 0u;
++  sm8750BayerRedOffset(effBayer, &rRow, &rCol);
++  const uint32_t bRow = rRow ^ 1u;
++  const uint32_t bCol = rCol ^ 1u;
++
++  const uint32_t roiX0 = srcW / 4u;
++  const uint32_t roiX1 = (srcW * 3u) / 4u;
++  const uint32_t roiY0 = (srcH * 3u) / 20u;
++  const uint32_t roiY1 = (srcH * 3u) / 4u;
++
++  uint64_t zSumR[ERHAI_CHROMATIX_ZONE_COUNT];
++  uint64_t zSumG[ERHAI_CHROMATIX_ZONE_COUNT];
++  uint64_t zSumB[ERHAI_CHROMATIX_ZONE_COUNT];
++  uint32_t zCnt[ERHAI_CHROMATIX_ZONE_COUNT];
++  memset(zSumR, 0, sizeof(zSumR));
++  memset(zSumG, 0, sizeof(zSumG));
++  memset(zSumB, 0, sizeof(zSumB));
++  memset(zCnt, 0, sizeof(zCnt));
++
++  uint64_t allR = 0ULL, allG = 0ULL, allB = 0ULL;
++  uint64_t roiSumY = 0ULL, roiN = 0ULL;
++  uint32_t hist[256];
++  memset(hist, 0, sizeof(hist));
++  uint64_t samples = 0ULL;
++  uint32_t clipSamples = 0u;
++
++  for (uint32_t y = 2u; y + 2u < srcH; y += 8u) {
++    const uint16_t *row0 = lin + (size_t)y * srcW;
++    const uint16_t *row1 = row0 + srcW;
++    const int inRoiY = (y >= roiY0 && y < roiY1);
++    const uint32_t zr = (y * ERHAI_CHROMATIX_ZONE_ROWS) / srcH;
++    const uint32_t zRowBase = (zr < ERHAI_CHROMATIX_ZONE_ROWS ? zr : (ERHAI_CHROMATIX_ZONE_ROWS - 1u)) *
++                              ERHAI_CHROMATIX_ZONE_COLS;
++    uint16_t lscRowR[ERHAI_CAL_LSC_W], lscRowG[ERHAI_CAL_LSC_W], lscRowB[ERHAI_CAL_LSC_W];
++    if (lsc) erhaiIspLscInterpRow(lsc, y, srcH, lscRowR, lscRowG, lscRowB);
++
++    for (uint32_t x = 2u; x + 2u < srcW; x += 8u) {
++      const uint32_t rawR = (rRow ? row1 : row0)[x + rCol];
++      const uint32_t rawB = (bRow ? row1 : row0)[x + bCol];
++      const uint32_t g0 = (rRow ? row1 : row0)[x + (rCol ^ 1u)];
++      const uint32_t g1 = (bRow ? row1 : row0)[x + (bCol ^ 1u)];
++      const uint32_t rawG = (g0 + g1) >> 1;
++
++      if (rawR > clipLo || rawG > clipLo || rawB > clipLo) ++clipSamples;
++
++      uint32_t r = rawR, g = rawG, b = rawB;
++      if (lsc) {
++        uint8_t ix = 0u;
++        uint16_t fx = 0u;
++        erhaiIspLscCoord(x, srcW, ERHAI_CAL_LSC_W - 1u, &ix, &fx);
++        r = (r * erhaiIspLscInterpCol(lscRowR, ix, fx) + 128u) >> 8;
++        g = (g * erhaiIspLscInterpCol(lscRowG, ix, fx) + 128u) >> 8;
++        b = (b * erhaiIspLscInterpCol(lscRowB, ix, fx) + 128u) >> 8;
++        if (r > full) r = full;
++        if (g > full) g = full;
++        if (b > full) b = full;
++      }
++
++      allR += r;
++      allG += g;
++      allB += b;
++
++      /* Accumulate valid non-dark, non-saturated pixels within physical 2300K..7500K
++       * neutral-surface chromaticity bounds (prevents saturated-object boundary pixels
++       * from blending with adjacent gray pixels inside a zone to spoof low-CCT light). */
++      if (g > full / 20u && g < (full * 7u) / 8u && rawR <= clipLo && rawG <= clipLo && rawB <= clipLo &&
++          r * 4u <= g * 7u && b * 4u <= g * 7u && r * 6u >= g && b * 6u >= g) {
++        const uint32_t zc = (x * ERHAI_CHROMATIX_ZONE_COLS) / srcW;
++        const uint32_t zi = zRowBase + (zc < ERHAI_CHROMATIX_ZONE_COLS ? zc : (ERHAI_CHROMATIX_ZONE_COLS - 1u));
++        zSumR[zi] += r;
++        zSumG[zi] += g;
++        zSumB[zi] += b;
++        ++zCnt[zi];
++      }
++
++      const uint32_t yEst = (r * 54u + g * 183u + b * 19u) >> 8;
++      if (inRoiY && x >= roiX0 && x < roiX1) {
++        roiSumY += yEst;
++        ++roiN;
++      }
++      uint32_t bin = (yEst * 255u) / (full ? full : 1u);
++      if (bin > 255u) bin = 255u;
++      hist[bin]++;
++      ++samples;
++    }
++  }
++
++  ErhaiChromatixLocusPt locus[ERHAI_CHROMATIX_LOCUS_PTS];
++  erhaiChromatixBuildUnitLocus(sensor, cal, locus);
++
++  /* Score every spatial zone by distance to the sensor's unit-warped Planckian locus. */
++  uint64_t wRgSum = 0ULL, wBgSum = 0ULL, wTotal = 0ULL;
++  uint32_t locusZones = 0u;
++  for (uint32_t zi = 0u; zi < ERHAI_CHROMATIX_ZONE_COUNT; ++zi) {
++    if (zCnt[zi] == 0u || zSumG[zi] == 0ULL) continue;
++    const uint32_t rgQ10 = (uint32_t)((zSumR[zi] * 1024ULL + (zSumG[zi] >> 1)) / zSumG[zi]);
++    const uint32_t bgQ10 = (uint32_t)((zSumB[zi] * 1024ULL + (zSumG[zi] >> 1)) / zSumG[zi]);
++    if (rgQ10 < 128u || rgQ10 > 2560u || bgQ10 < 128u || bgQ10 > 2560u) continue;
++
++    uint32_t zCct = ERHAI_CHROMATIX_CCT_D50;
++    uint32_t projRg = rgQ10, projBg = bgQ10;
++    const uint32_t dist = erhaiChromatixProjectLocus(locus, rgQ10, bgQ10, &zCct, &projRg, &projBg);
++    if (dist > ERHAI_CHROMATIX_LOCUS_CUTOFF_Q10) continue;
++
++    /* Smooth locus proximity weight: 256 inside core, quadratic taper to 0 at cutoff. */
++    uint32_t wLoc = 256u;
++    if (dist > ERHAI_CHROMATIX_LOCUS_CORE_Q10) {
++      const uint32_t rem = ERHAI_CHROMATIX_LOCUS_CUTOFF_Q10 - dist;
++      const uint32_t span = ERHAI_CHROMATIX_LOCUS_CUTOFF_Q10 - ERHAI_CHROMATIX_LOCUS_CORE_Q10;
++      const uint32_t linW = (rem * 256u) / span;
++      wLoc = (linW * linW) >> 8;
++    }
++    if (wLoc == 0u) continue;
++
++    /* Gentle center-weighted spatial prior + brightness preference for crisp neutral patches. */
++    const uint32_t zr = zi / ERHAI_CHROMATIX_ZONE_COLS;
++    const uint32_t zc = zi % ERHAI_CHROMATIX_ZONE_COLS;
++    const uint32_t wSpat = (zr >= 2u && zr <= 9u && zc >= 3u && zc <= 12u) ? 6u :
++                           (zr >= 1u && zr <= 10u && zc >= 1u && zc <= 14u) ? 4u : 3u;
++    const uint32_t meanG = (uint32_t)(zSumG[zi] / zCnt[zi]);
++    const uint32_t wLuma = (meanG >= full / 3u) ? 3u : 2u;
++    const uint64_t w = (uint64_t)wLoc * (uint64_t)wSpat * (uint64_t)wLuma;
++
++    wRgSum += (uint64_t)rgQ10 * w;
++    wBgSum += (uint64_t)bgQ10 * w;
++    wTotal += w;
++    ++locusZones;
++  }
++
++  /* Fallback/prior: unit-warped D50 anchor on the locus (index 4). */
++  uint32_t estRgQ10 = locus[4].rgQ10;
++  uint32_t estBgQ10 = locus[4].bgQ10;
++  if (wTotal > 0ULL && locusZones > 0u) {
++    estRgQ10 = (uint32_t)((wRgSum + (wTotal >> 1)) / wTotal);
++    estBgQ10 = (uint32_t)((wBgSum + (wTotal >> 1)) / wTotal);
++    /* When very few zones match the locus (< 8), blend smoothly toward D50 prior to stop
++     * solid-colored close-ups from pulling white balance off the physical illuminant curve. */
++    if (locusZones < 8u) {
++      const uint32_t keep = locusZones; /* 1..7 out of 8 */
++      estRgQ10 = (estRgQ10 * keep + (uint32_t)locus[4].rgQ10 * (8u - keep) + 4u) >> 3;
++      estBgQ10 = (estBgQ10 * keep + (uint32_t)locus[4].bgQ10 * (8u - keep) + 4u) >> 3;
++    }
++  } else if (allR > 0ULL && allG > 0ULL && allB > 0ULL) {
++    /* Complete off-locus scene (e.g. uniform colored wall): blend 30% scene + 70% D50 anchor. */
++    const uint32_t rawRg = (uint32_t)((allR * 1024ULL + (allG >> 1)) / allG);
++    const uint32_t rawBg = (uint32_t)((allB * 1024ULL + (allG >> 1)) / allG);
++    estRgQ10 = (rawRg * 3u + (uint32_t)locus[4].rgQ10 * 7u + 5u) / 10u;
++    estBgQ10 = (rawBg * 3u + (uint32_t)locus[4].bgQ10 * 7u + 5u) / 10u;
++  }
++
++  /* Project & hard-clamp final illuminant estimate within Planckian corridor (+-0.090 Q10). */
++  uint32_t estCctK = ERHAI_CHROMATIX_CCT_D50;
++  uint32_t projRgQ10 = locus[4].rgQ10;
++  uint32_t projBgQ10 = locus[4].bgQ10;
++  const uint32_t finalDist = erhaiChromatixProjectLocus(locus, estRgQ10, estBgQ10, &estCctK, &projRgQ10, &projBgQ10);
++  if (finalDist > ERHAI_CHROMATIX_LOCUS_CLAMP_Q10 && finalDist > 0u) {
++    const int64_t dr = (int64_t)estRgQ10 - (int64_t)projRgQ10;
++    const int64_t db = (int64_t)estBgQ10 - (int64_t)projBgQ10;
++    const int64_t clR = (int64_t)projRgQ10 + (dr * (int64_t)ERHAI_CHROMATIX_LOCUS_CLAMP_Q10) / (int64_t)finalDist;
++    const int64_t clB = (int64_t)projBgQ10 + (db * (int64_t)ERHAI_CHROMATIX_LOCUS_CLAMP_Q10) / (int64_t)finalDist;
++    estRgQ10 = (uint32_t)(clR < 128 ? 128 : clR);
++    estBgQ10 = (uint32_t)(clB < 128 ? 128 : clB);
++  }
++
++  float tR = 1024.0f / (float)(estRgQ10 ? estRgQ10 : 1024u);
++  float tB = 1024.0f / (float)(estBgQ10 ? estBgQ10 : 1024u);
++
++  /*
++   * Pleasing perceptual ambience curve:
++   * - Warm indoor tungsten/LED (< 4200K): retain up to 14% warm atmosphere so rooms & skin stay inviting.
++   * - Neutral daylight (4200K..6200K): pure neutral (zero false warm cast on S5KJNS daylight!).
++   * - Cool open shade (> 6200K): gentle up to +4% warmth so faces in shadow never look cold/blue.
++   */
++  if (estCctK < 4200u) {
++    float warmFrac = (float)(4200u - estCctK) / 1400.0f;
++    if (warmFrac > 1.0f) warmFrac = 1.0f;
++    const float keepWarm = 0.14f * warmFrac;
++    const float d50R = 1024.0f / (float)locus[4].rgQ10;
++    const float d50B = 1024.0f / (float)locus[4].bgQ10;
++    tR = tR + keepWarm * (d50R - tR);
++    tB = tB + keepWarm * (d50B - tB);
++  } else if (estCctK > 6200u) {
++    float coolFrac = (float)(estCctK - 6200u) / 1300.0f;
++    if (coolFrac > 1.0f) coolFrac = 1.0f;
++    tR *= (1.0f + 0.04f * coolFrac);
++    tB *= (1.0f - 0.03f * coolFrac);
++  }
++
++  if (tR < 0.65f) tR = 0.65f;
++  if (tR > 3.20f) tR = 3.20f;
++  if (tB < 0.65f) tB = 0.65f;
++  if (tB > 3.20f) tB = 3.20f;
++
++  /* Dual-anchor highlight-safe digital exposure gain (matches baseline headroom discipline). */
++  float tDig = 1.0f;
++  if (samples > 0ULL) {
++    const uint64_t targetRank = samples - samples / 50u; /* p98 */
++    uint64_t acc = 0ULL;
++    uint32_t p98 = 255u;
++    for (uint32_t i = 0u; i < 256u; ++i) {
++      acc += hist[i];
++      if (acc >= targetRank) {
++        p98 = i;
++        break;
++      }
++    }
++    const float hiCap = (1.18f * 255.0f) / (float)(p98 + 1u);
++    float roiGain = hiCap;
++    if (roiN > 0ULL && roiSumY > 0ULL) {
++      const float roiMean = (float)roiSumY / (float)roiN;
++      roiGain = (0.19f * (float)full) / roiMean;
++    }
++    const float maxDig = sensorGain >= 8.0f ? 2.15f : 3.00f;
++    tDig = roiGain < hiCap ? roiGain : hiCap;
++    if (tDig < 0.85f) tDig = 0.85f;
++    if (tDig > maxDig) tDig = maxDig;
++  }
++
++  /* Dual-rate deadband temporal smoothing for rock-solid 30 fps stability under mixed lighting. */
++  if (!(*ioInitialized) || !cx->initialized || cx->sensor != sensor) {
++    *ioGainR = tR;
++    *ioGainB = tB;
++    *ioDigital = tDig;
++    *ioInitialized = 1;
++    cx->smoothCctK = (float)estCctK;
++    cx->sensor = sensor;
++    cx->initialized = 1;
++  } else {
++    const float dCct = fabsf((float)estCctK - cx->smoothCctK);
++    const float dR = fabsf(tR - *ioGainR) / (*ioGainR > 0.1f ? *ioGainR : 1.0f);
++    const float dB = fabsf(tB - *ioGainB) / (*ioGainB > 0.1f ? *ioGainB : 1.0f);
++    const float maxDelta = dR > dB ? dR : dB;
++    const float alpha = (dCct < 80.0f && maxDelta < 0.015f) ? 0.08f :
++                        (dCct >= 250.0f || maxDelta >= 0.06f) ? 0.22f : 0.14f;
++    *ioGainR = (1.0f - alpha) * (*ioGainR) + alpha * tR;
++    *ioGainB = (1.0f - alpha) * (*ioGainB) + alpha * tB;
++    *ioDigital = 0.85f * (*ioDigital) + 0.15f * tDig;
++    cx->smoothCctK = (1.0f - alpha) * cx->smoothCctK + alpha * (float)estCctK;
++  }
++
++  uint32_t outCct = (uint32_t)lrintf(cx->smoothCctK);
++  if (outCct < ERHAI_CHROMATIX_CCT_MIN) outCct = ERHAI_CHROMATIX_CCT_MIN;
++  if (outCct > ERHAI_CHROMATIX_CCT_MAX) outCct = ERHAI_CHROMATIX_CCT_MAX;
++  cx->lastLocusZones = locusZones;
++  cx->lastClipSamples = clipSamples;
++  cx->lastTotalSamples = (uint32_t)(samples > UINT32_MAX ? UINT32_MAX : samples);
++  return outCct;
++}
++
++#ifdef __cplusplus
++}
++#endif
 diff --git a/drivers/soc/camera/ErhaiCameraEepromCal.h b/drivers/soc/camera/ErhaiCameraEepromCal.h
 new file mode 100644
 index 0000000..b30db00
@@ -6638,18 +7327,19 @@ index 0000000..b30db00
 +}
 +#endif
 diff --git a/drivers/soc/camera/ErhaiCameraIsp.h b/drivers/soc/camera/ErhaiCameraIsp.h
-index a1a6e06..292c0fa 100644
+index a1a6e06..a80a0f5 100644
 --- a/drivers/soc/camera/ErhaiCameraIsp.h
 +++ b/drivers/soc/camera/ErhaiCameraIsp.h
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
  #pragma once
  
  #include "CameraIsp.h"
 +#include "ErhaiCameraEepromCal.h"
++#include "ErhaiCameraChromatix.h"
  #include "Sm8750CameraABI.h"
  
  #include <math.h>
-@@ -20,6 +21,10 @@
+@@ -20,6 +22,10 @@
  #include <dispatch/dispatch.h>
  #endif
  
@@ -6660,7 +7350,7 @@ index a1a6e06..292c0fa 100644
  typedef struct {
    float gainR;
    float gainB;
-@@ -176,7 +181,11 @@ static inline const ErhaiIspSensorParams *erhaiIspSensorParams(uint32_t sensor)
+@@ -176,7 +182,11 @@ static inline const ErhaiIspSensorParams *erhaiIspSensorParams(uint32_t sensor)
  {
    static const ErhaiIspSensorParams kParams[3] = {
        {0, {0, 0, 0, 0, 0, 0, 0, 0, 0}},
@@ -6672,7 +7362,7 @@ index a1a6e06..292c0fa 100644
        {1, ERHAI_ISP_DEFAULT_CCM}, /* kSm8750CameraFront (2) */
    };
    if (sensor != kSm8750CameraRear && sensor != kSm8750CameraFront) return NULL;
-@@ -295,12 +304,36 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
+@@ -295,12 +305,36 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
    const uint32_t h = job->srcH;
    const uint32_t groups = w >> 2;
    const uint32_t blk = job->black;
@@ -6710,7 +7400,7 @@ index a1a6e06..292c0fa 100644
          uint32_t v[4];
          sm8750Raw10Group(line + (size_t)g * 5u, v);
          dst[g * 4u + 0u] = (uint16_t)(v[0] > blk ? v[0] - blk : 0u);
-@@ -309,7 +342,23 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
+@@ -309,7 +343,23 @@ static inline void erhaiIspUnpackRows(const ErhaiIspUnpackJob *job, uint32_t y0,
          dst[g * 4u + 3u] = (uint16_t)(v[3] > blk ? v[3] - blk : 0u);
        }
      } else {
@@ -6735,7 +7425,7 @@ index a1a6e06..292c0fa 100644
          uint32_t v[4];
          sm8750Raw10Group(line + (size_t)g * 5u, v);
          const uint32_t rx = w - 1u - g * 4u;
-@@ -333,9 +382,12 @@ static inline void erhaiIspUnpackStrip(void *ctx, size_t idx)
+@@ -333,9 +383,12 @@ static inline void erhaiIspUnpackStrip(void *ctx, size_t idx)
  #endif
  
  // Estimate AWB gains (R, B relative to G) and center-weighted highlight-safe digital gain.
@@ -6751,7 +7441,7 @@ index a1a6e06..292c0fa 100644
  {
    const uint32_t full = 1023u - black;
    uint32_t rRow = 0, rCol = 0;
-@@ -359,12 +411,26 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
+@@ -359,12 +412,26 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
      const uint16_t *row0 = lin + (size_t)y * srcW;
      const uint16_t *row1 = row0 + srcW;
      const int inRoiY = (y >= roiY0 && y < roiY1);
@@ -6781,7 +7471,7 @@ index a1a6e06..292c0fa 100644
  
        sumR += r;
        sumG += g;
-@@ -395,17 +461,37 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
+@@ -395,17 +462,37 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
    }
  
    float tR = 1.0f, tB = 1.0f, tDig = 1.0f;
@@ -6823,7 +7513,7 @@ index a1a6e06..292c0fa 100644
    tR *= 1.035f;
    tB *= 0.965f;
    if (tR < 0.65f) tR = 0.65f;
-@@ -453,6 +539,13 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
+@@ -453,6 +540,13 @@ static inline void erhaiIspUpdateAwb(const uint16_t *lin, uint32_t srcW, uint32_
    }
  }
  
@@ -6837,7 +7527,7 @@ index a1a6e06..292c0fa 100644
  // Fast low-noise 3x3 bilinear demosaic used at high ISO (no high-pass Laplacian noise boost).
  static inline void erhaiIspSampleRgbBilinear(const uint16_t *lin, uint32_t srcW, uint32_t sx, uint32_t sy,
                                               uint32_t effBayer, uint32_t *outR, uint32_t *outG, uint32_t *outB)
-@@ -540,12 +633,14 @@ static inline void erhaiIspSampleRgb(const uint16_t *lin, uint32_t srcW, uint32_
+@@ -540,12 +634,14 @@ static inline void erhaiIspSampleRgb(const uint16_t *lin, uint32_t srcW, uint32_
    *outB = erhaiIspClampU32(bv, 0u, 1023u);
  }
  
@@ -6857,7 +7547,7 @@ index a1a6e06..292c0fa 100644
  {
    int32_t ar = (int32_t)((lr * mulR) >> 10);
    int32_t ag = (int32_t)((lg * mulG) >> 10);
-@@ -554,6 +649,30 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+@@ -554,6 +650,30 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
    if (ag > 4095) ag = 4095;
    if (ab > 4095) ab = 4095;
  
@@ -6888,7 +7578,7 @@ index a1a6e06..292c0fa 100644
    const int32_t cr = erhaiIspClampI32((ccm->rr * ar + ccm->rg * ag + ccm->rb * ab + 128) >> 8, 0, 4095);
    const int32_t cg = erhaiIspClampI32((ccm->gr * ar + ccm->gg * ag + ccm->gb * ab + 128) >> 8, 0, 4095);
    const int32_t cb = erhaiIspClampI32((ccm->br * ar + ccm->bg * ag + ccm->bb * ab + 128) >> 8, 0, 4095);
-@@ -562,6 +681,14 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
+@@ -562,6 +682,14 @@ static inline void erhaiIspShadePixelCcm(uint32_t lr, uint32_t lg, uint32_t lb,
    *b8 = lut[cb];
  }
  
@@ -6903,7 +7593,7 @@ index a1a6e06..292c0fa 100644
  static inline void erhaiIspShadePixel(uint32_t lr, uint32_t lg, uint32_t lb,
                                        uint32_t mulR, uint32_t mulG, uint32_t mulB,
                                        const uint8_t *lut,
-@@ -594,9 +721,194 @@ typedef struct {
+@@ -594,9 +722,194 @@ typedef struct {
    uint32_t strips;
    int is420v;
    int useBilinear;
@@ -7099,7 +7789,7 @@ index a1a6e06..292c0fa 100644
  {
    const uint32_t dstW = job->dstW;
    const uint32_t dstH = job->dstH;
-@@ -607,11 +919,39 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -607,11 +920,39 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
    const uint32_t mulR = job->mulR, mulG = job->mulG, mulB = job->mulB;
    const ErhaiIspCcm ccm = job->ccm;
    const int useBilinear = job->useBilinear;
@@ -7139,7 +7829,7 @@ index a1a6e06..292c0fa 100644
    for (uint32_t by = by0; by < by1; ++by) {
      const uint32_t oy0 = by * 2u;
      const uint32_t oy1 = oy0 + 1u;
-@@ -622,6 +962,25 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -622,6 +963,25 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
      if (sy0 < minS) sy0 = minS; else if (sy0 > maxSy) sy0 = maxSy;
      if (sy1 < minS) sy1 = minS; else if (sy1 > maxSy) sy1 = maxSy;
  
@@ -7165,7 +7855,7 @@ index a1a6e06..292c0fa 100644
      uint64_t xPos = baseX;
      if (job->is420v) {
        uint8_t *yRow0 = job->plane0 + (size_t)oy0 * job->stride0;
-@@ -631,43 +990,81 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -631,43 +991,81 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
        for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
          const uint32_t ox0 = bx * 2u;
          const uint32_t ox1 = ox0 + 1u;
@@ -7281,7 +7971,7 @@ index a1a6e06..292c0fa 100644
          const int32_t cb = ((-26 * ra - 86 * ga + 112 * ba + 128) >> 8) + 128;
          const int32_t cr = ((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128;
          uvRow[ox0] = erhaiIspClampU8(cb, 16, 240);
-@@ -679,27 +1076,76 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -679,27 +1077,76 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
        for (uint32_t bx = 0; bx < dstW / 2u; ++bx) {
          const uint32_t ox0 = bx * 2u;
          const uint32_t ox1 = ox0 + 1u;
@@ -7377,7 +8067,7 @@ index a1a6e06..292c0fa 100644
            dsts[k][3] = 255u;
          }
        }
-@@ -707,6 +1153,11 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
+@@ -707,6 +1154,11 @@ static inline void erhaiIspRenderBlocks(const ErhaiIspRenderJob *job, uint32_t b
    }
  }
  
@@ -7389,7 +8079,7 @@ index a1a6e06..292c0fa 100644
  #ifdef __APPLE__
  static inline void erhaiIspRenderStrip(void *ctx, size_t idx)
  {
-@@ -716,6 +1167,15 @@ static inline void erhaiIspRenderStrip(void *ctx, size_t idx)
+@@ -716,6 +1168,15 @@ static inline void erhaiIspRenderStrip(void *ctx, size_t idx)
    const uint32_t by1 = (uint32_t)((uint64_t)(idx + 1u) * totalBlocks / job->strips);
    erhaiIspRenderBlocks(job, by0, by1);
  }
@@ -7405,7 +8095,7 @@ index a1a6e06..292c0fa 100644
  #endif
  
  // ----------------------------------------------------------------------------- 2D + 3D Denoise (420v)
-@@ -777,6 +1237,224 @@ static inline int32_t erhaiIspSigmaY5(const uint8_t *srcM2, const uint8_t *srcM1
+@@ -777,6 +1238,224 @@ static inline int32_t erhaiIspSigmaY5(const uint8_t *srcM2, const uint8_t *srcM1
    return (sum * (int32_t)recip[wSum] + 16384) >> 15;
  }
  
@@ -7630,7 +8320,7 @@ index a1a6e06..292c0fa 100644
  static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t by0, uint32_t by1)
  {
    // Q15 reciprocals for 13-tap 5x5 diamond weight sums in [1..20].
-@@ -801,6 +1479,10 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
+@@ -801,6 +1480,10 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
    const int32_t ySlope = job->yBlkSlope;
    const int32_t uvSlope = job->uvBlkSlope;
    const int prevValid = job->prevValid;
@@ -7641,7 +8331,7 @@ index a1a6e06..292c0fa 100644
  
    for (uint32_t by = by0; by < by1; ++by) {
      const uint32_t oy0 = by * 2u;
-@@ -832,6 +1514,96 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
+@@ -832,6 +1515,96 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
      const int innerY1 = (oy1 >= 2u && oy1 + 2u < h);
      const int innerUvY = (by >= 2u && by + 2u < uvH);
  
@@ -7738,7 +8428,7 @@ index a1a6e06..292c0fa 100644
      for (uint32_t bx = 0; bx < uvW; ++bx) {
        const uint32_t ox0 = bx * 2u;
        const uint32_t ox1 = ox0 + 1u;
-@@ -946,19 +1718,21 @@ static inline void erhaiIspDenoiseStrip(void *ctx, size_t idx)
+@@ -946,20 +1719,27 @@ static inline void erhaiIspDenoiseStrip(void *ctx, size_t idx)
  #endif
  
  // Render a MIPI RAW10 frame into 420v (is420v=1) or 32BGRA (is420v=0) with gain-adaptive
@@ -7755,25 +8445,31 @@ index a1a6e06..292c0fa 100644
 -                                     uint8_t *plane0, size_t stride0,
 -                                     uint8_t *plane1, size_t stride1,
 -                                     uint32_t dstW, uint32_t dstH)
-+// demosaic, CCM, optional EEPROM LSC + AWB calibration (`cal`), and optional 2D+3D denoise.
-+// When `cal` is NULL or `!cal->valid`, output is bit-exact identical to uncalibrated baseline.
-+static inline int erhaiIspRenderCoreCal(const uint8_t *raw, size_t rawBytes,
-+                                        uint32_t srcW, uint32_t srcH, uint32_t srcStride,
-+                                        uint32_t bayer, uint32_t black, int rotate180,
-+                                        ErhaiIspCcm baseCcm,
-+                                        const ErhaiCameraCalibration *cal,
-+                                        uint16_t *lin, size_t linCount,
-+                                        ErhaiIspAwbState *awb,
-+                                        float sensorGain,
-+                                        ErhaiIspDenoiseBuf *dn,
-+                                        int is420v,
-+                                        uint8_t *plane0, size_t stride0,
-+                                        uint8_t *plane1, size_t stride1,
-+                                        uint32_t dstW, uint32_t dstH)
++// demosaic, CCM, optional EEPROM LSC + AWB calibration (`cal`), optional Phase 2C Chromatix
++// color pipeline (`cx`: multi-zone Planckian AWB + 5-CCT 3x3 CCM + 257-knot tone LUT), and
++// optional 2D+3D denoise. When `cal` and `cx` are NULL, output is bit-exact with baseline.
++static inline int erhaiIspRenderCoreChromatix(uint32_t sensor,
++                                              const uint8_t *raw, size_t rawBytes,
++                                              uint32_t srcW, uint32_t srcH, uint32_t srcStride,
++                                              uint32_t bayer, uint32_t black, int rotate180,
++                                              ErhaiIspCcm baseCcm,
++                                              const ErhaiCameraCalibration *cal,
++                                              ErhaiChromatixState *cx,
++                                              ErhaiChromatixTelemetry *outTel,
++                                              uint16_t *lin, size_t linCount,
++                                              ErhaiIspAwbState *awb,
++                                              float sensorGain,
++                                              ErhaiIspDenoiseBuf *dn,
++                                              int is420v,
++                                              uint8_t *plane0, size_t stride0,
++                                              uint8_t *plane1, size_t stride1,
++                                              uint32_t dstW, uint32_t dstH)
  {
++  if (outTel) memset(outTel, 0, sizeof(*outTel));
    if (!raw || !lin || !awb || !plane0 || bayer > 3u || black >= 1023u) return -1;
    if (srcW < 8 || srcH < 8 || (srcW & 3u) || (srcH & 1u)) return -1;
-@@ -991,7 +1765,24 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
+   if (srcStride < (uint64_t)(srcW / 4u) * 5u) return -1;
+@@ -991,7 +1771,31 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
  #endif
  
    const uint32_t effBayer = rotate180 ? (bayer ^ 3u) : bayer;
@@ -7795,11 +8491,18 @@ index a1a6e06..292c0fa 100644
 +    }
 +  }
 +
-+  erhaiIspUpdateAwbCal(lin, srcW, srcH, effBayer, black, sensorGain, activeCal, awbLsc, awb);
++  uint32_t estCctK = ERHAI_CHROMATIX_CCT_D50;
++  if (cx) {
++    estCctK = erhaiChromatixUpdateAwb(lin, srcW, srcH, sensor, effBayer, black, sensorGain,
++                                      activeCal, awbLsc, cx,
++                                      &awb->gainR, &awb->gainB, &awb->digital, &awb->initialized);
++  } else {
++    erhaiIspUpdateAwbCal(lin, srcW, srcH, effBayer, black, sensorGain, activeCal, awbLsc, awb);
++  }
  
    // Map effective total gain (analogue * digital) into noiseLevel [0..256].
    const float effGain = sensorGain * awb->digital;
-@@ -1002,6 +1793,12 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
+@@ -1002,6 +1806,38 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
      noiseLevel = (uint32_t)lrintf(norm * 256.0f);
    }
  
@@ -7809,10 +8512,36 @@ index a1a6e06..292c0fa 100644
 +    renderLsc = &lscGrid;
 +  }
 +
++  ErhaiIspCcm activeBaseCcm = baseCcm;
++  const uint8_t *toneLut = erhaiIspToneLut4096();
++  if (cx) {
++    int32_t q8[9];
++    erhaiChromatixInterpCcmQ8(sensor, estCctK, q8);
++    activeBaseCcm.rr = q8[0]; activeBaseCcm.rg = q8[1]; activeBaseCcm.rb = q8[2];
++    activeBaseCcm.gr = q8[3]; activeBaseCcm.gg = q8[4]; activeBaseCcm.gb = q8[5];
++    activeBaseCcm.br = q8[6]; activeBaseCcm.bg = q8[7]; activeBaseCcm.bb = q8[8];
++    toneLut = erhaiChromatixToneLut4096(cx, sensor, noiseLevel);
++  }
++  const ErhaiIspCcm finalCcm = erhaiIspAdaptCcm(activeBaseCcm, noiseLevel);
++
++  if (outTel) {
++    outTel->active = cx ? 1u : 0u;
++    outTel->estCctK = cx ? estCctK : 0u;
++    outTel->locusZones = cx ? cx->lastLocusZones : 0u;
++    outTel->gainR = awb->gainR;
++    outTel->gainB = awb->gainB;
++    outTel->digital = awb->digital;
++    outTel->ccmRowSum[0] = finalCcm.rr + finalCcm.rg + finalCcm.rb;
++    outTel->ccmRowSum[1] = finalCcm.gr + finalCcm.gg + finalCcm.gb;
++    outTel->ccmRowSum[2] = finalCcm.br + finalCcm.bg + finalCcm.bb;
++    outTel->clipSamples = cx ? cx->lastClipSamples : 0u;
++    outTel->totalSamples = cx ? cx->lastTotalSamples : 0u;
++  }
++
    const int runDenoise = (is420v && dn != NULL && noiseLevel > 0u && erhaiIspDenoiseEnsure(dn, dstW, dstH) == 0);
    if (dn && !runDenoise) {
      // Keep temporal history invalidated whenever denoise is bypassed or format is BGRA.
-@@ -1018,20 +1815,24 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
+@@ -1018,20 +1854,24 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
    const size_t rStride0 = runDenoise ? (size_t)dstW : stride0;
    const size_t rStride1 = runDenoise ? (size_t)dstW : stride1;
  
@@ -7824,11 +8553,11 @@ index a1a6e06..292c0fa 100644
 -      strips, is420v,                noiseLevel >= 96u ? 1 : 0,
 +  ErhaiIspRenderCalJob rjob = {
 +      {
-+          lin,    erhaiIspToneLut4096(), rPlane0, rPlane1, rStride0, rStride1,
-+          srcW,   srcH,                  cropX,   cropY,   cropW,    cropH,
-+          dstW,   dstH,                  effBayer,
-+          mulR,   mulG,                  mulB,    erhaiIspAdaptCcm(baseCcm, noiseLevel),
-+          strips, is420v,                noiseLevel >= 96u ? 1 : 0,
++          lin,    toneLut, rPlane0, rPlane1, rStride0, rStride1,
++          srcW,   srcH,    cropX,   cropY,   cropW,    cropH,
++          dstW,   dstH,    effBayer,
++          mulR,   mulG,    mulB,    finalCcm,
++          strips, is420v,  noiseLevel >= 96u ? 1 : 0,
 +          1023u - black,
 +      },
 +      renderLsc,
@@ -7846,10 +8575,30 @@ index a1a6e06..292c0fa 100644
  #endif
  
    if (runDenoise) {
-@@ -1067,6 +1868,24 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
+@@ -1067,6 +1907,44 @@ static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
    return 0;
  }
  
++static inline int erhaiIspRenderCoreCal(const uint8_t *raw, size_t rawBytes,
++                                        uint32_t srcW, uint32_t srcH, uint32_t srcStride,
++                                        uint32_t bayer, uint32_t black, int rotate180,
++                                        ErhaiIspCcm baseCcm,
++                                        const ErhaiCameraCalibration *cal,
++                                        uint16_t *lin, size_t linCount,
++                                        ErhaiIspAwbState *awb,
++                                        float sensorGain,
++                                        ErhaiIspDenoiseBuf *dn,
++                                        int is420v,
++                                        uint8_t *plane0, size_t stride0,
++                                        uint8_t *plane1, size_t stride1,
++                                        uint32_t dstW, uint32_t dstH)
++{
++  return erhaiIspRenderCoreChromatix(cal ? cal->sensor : kSm8750CameraRear,
++                                     raw, rawBytes, srcW, srcH, srcStride, bayer, black, rotate180, baseCcm,
++                                     cal, NULL, NULL, lin, linCount, awb, sensorGain, dn, is420v,
++                                     plane0, stride0, plane1, stride1, dstW, dstH);
++}
++
 +static inline int erhaiIspRenderCore(const uint8_t *raw, size_t rawBytes,
 +                                     uint32_t srcW, uint32_t srcH, uint32_t srcStride,
 +                                     uint32_t bayer, uint32_t black, int rotate180,
@@ -7871,10 +8620,34 @@ index a1a6e06..292c0fa 100644
  static inline int erhaiIspRenderEx(const uint8_t *raw, size_t rawBytes,
                                     uint32_t srcW, uint32_t srcH, uint32_t srcStride,
                                     uint32_t bayer, uint32_t black, int rotate180,
-@@ -1084,6 +1903,27 @@ static inline int erhaiIspRenderEx(const uint8_t *raw, size_t rawBytes,
+@@ -1084,6 +1962,49 @@ static inline int erhaiIspRenderEx(const uint8_t *raw, size_t rawBytes,
                              lin, linCount, awb, sensorGain, dn, is420v, plane0, stride0, plane1, stride1, dstW, dstH);
  }
  
++static inline int erhaiIspRenderSensorChromatix(uint32_t sensor,
++                                                const uint8_t *raw, size_t rawBytes,
++                                                uint32_t srcW, uint32_t srcH, uint32_t srcStride,
++                                                uint32_t bayer, uint32_t black,
++                                                const ErhaiCameraCalibration *cal,
++                                                ErhaiChromatixState *cx,
++                                                ErhaiChromatixTelemetry *outTel,
++                                                uint16_t *lin, size_t linCount,
++                                                ErhaiIspAwbState *awb,
++                                                float sensorGain,
++                                                ErhaiIspDenoiseBuf *dn,
++                                                int is420v,
++                                                uint8_t *plane0, size_t stride0,
++                                                uint8_t *plane1, size_t stride1,
++                                                uint32_t dstW, uint32_t dstH)
++{
++  const ErhaiIspSensorParams *sp = erhaiIspSensorParams(sensor);
++  if (!sp) return -1;
++  return erhaiIspRenderCoreChromatix(sensor, raw, rawBytes, srcW, srcH, srcStride, bayer, black,
++                                     sp->rotate180, sp->ccm, cal, cx, outTel,
++                                     lin, linCount, awb, sensorGain, dn, is420v,
++                                     plane0, stride0, plane1, stride1, dstW, dstH);
++}
++
 +static inline int erhaiIspRenderSensorCal(uint32_t sensor,
 +                                          const uint8_t *raw, size_t rawBytes,
 +                                          uint32_t srcW, uint32_t srcH, uint32_t srcStride,
@@ -7889,17 +8662,15 @@ index a1a6e06..292c0fa 100644
 +                                          uint8_t *plane1, size_t stride1,
 +                                          uint32_t dstW, uint32_t dstH)
 +{
-+  const ErhaiIspSensorParams *sp = erhaiIspSensorParams(sensor);
-+  if (!sp) return -1;
-+  return erhaiIspRenderCoreCal(raw, rawBytes, srcW, srcH, srcStride, bayer, black, sp->rotate180, sp->ccm,
-+                               cal, lin, linCount, awb, sensorGain, dn, is420v,
-+                               plane0, stride0, plane1, stride1, dstW, dstH);
++  return erhaiIspRenderSensorChromatix(sensor, raw, rawBytes, srcW, srcH, srcStride, bayer, black,
++                                       cal, NULL, NULL, lin, linCount, awb, sensorGain, dn, is420v,
++                                       plane0, stride0, plane1, stride1, dstW, dstH);
 +}
 +
  static inline int erhaiIspRenderSensor(uint32_t sensor,
                                         const uint8_t *raw, size_t rawBytes,
                                         uint32_t srcW, uint32_t srcH, uint32_t srcStride,
-@@ -1097,10 +1937,9 @@ static inline int erhaiIspRenderSensor(uint32_t sensor,
+@@ -1097,10 +2018,9 @@ static inline int erhaiIspRenderSensor(uint32_t sensor,
                                         uint8_t *plane1, size_t stride1,
                                         uint32_t dstW, uint32_t dstH)
  {
@@ -7913,7 +8684,7 @@ index a1a6e06..292c0fa 100644
  }
  
  static inline int erhaiIspRender(const uint8_t *raw, size_t rawBytes,
-@@ -1116,3 +1955,127 @@ static inline int erhaiIspRender(const uint8_t *raw, size_t rawBytes,
+@@ -1116,3 +2036,127 @@ static inline int erhaiIspRender(const uint8_t *raw, size_t rawBytes,
    return erhaiIspRenderEx(raw, rawBytes, srcW, srcH, srcStride, bayer, black, rotate180,
                            lin, linCount, awb, 1.0f, NULL, is420v, plane0, stride0, plane1, stride1, dstW, dstH);
  }
@@ -10086,6 +10857,438 @@ index 0000000..cda1d46
 +    }
 +
 +    puts("elden_camera_c2_host: ALL PASS (Front GC08A8 C2/C3 + Rear S5KJNS R1/R2/R3 4080x3072 ping-pong live + AE, quarantine fence)");
++    return 0;
++}
+diff --git a/drivers/soc/camera/tests/elden_camera_chromatix_host.cpp b/drivers/soc/camera/tests/elden_camera_chromatix_host.cpp
+new file mode 100644
+index 0000000..0701b27
+--- /dev/null
++++ b/drivers/soc/camera/tests/elden_camera_chromatix_host.cpp
+@@ -0,0 +1,426 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan/UBSan unit tests for Phase 2C Userland Chromatix Color Pipeline:
++// - All 5 CCT anchors (2850K, 4000K, 5000K, 6500K, 7500K) on Rear S5KJNS & Front GC08A8
++// - EEPROM unit-to-golden affine locus warping & off-locus dominant-color rejection
++// - Planckian corridor clamping & dual-rate deadband temporal smoothing
++// - 5-CCT 3x3 CCM interpolation strict Q8 row-sum == 256 invariance & neutral-gray check
++// - 257-knot tone curve & 4096-entry LUT strict monotonicity & ISO-adaptive shadow lift
++// - P-NEG-6 ceiling-light highlight recovery regression (<= 0.02% magenta across all 5 CCTs + LSC)
++// - NEON == scalar bit-exactness & legacy cal==NULL/cx==NULL bit-exact parity
++
++#include <assert.h>
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "ErhaiCameraChromatix.h"
++#include "ErhaiCameraEepromCal.h"
++#include "ErhaiCameraIsp.h"
++#include "CameraFrame.h"
++
++namespace {
++
++void packRaw10Row(uint8_t *dst, const uint16_t *px, uint32_t w) {
++    for (uint32_t x = 0u; x < w; x += 4u) {
++        uint8_t lo = 0u;
++        for (uint32_t k = 0u; k < 4u; ++k) {
++            const uint16_t v = px[x + k] & 0x3ffu;
++            dst[(x / 4u) * 5u + k] = static_cast<uint8_t>(v >> 2);
++            lo |= static_cast<uint8_t>((v & 3u) << (2u * k));
++        }
++        dst[(x / 4u) * 5u + 4u] = lo;
++    }
++}
++
++void writeBe16(uint8_t *p, uint16_t v) {
++    p[0] = static_cast<uint8_t>(v >> 8);
++    p[1] = static_cast<uint8_t>(v & 0xffu);
++}
++
++ErhaiCameraCalibration makeSyntheticRearCal() {
++    uint8_t buf[2048];
++    memset(buf, 0xff, sizeof(buf));
++    memset(buf, 0x00, 0x25);
++    writeBe16(buf + 0x0025u, erhaiCalCrc16Buypass(buf, 0x25u));
++    writeBe16(buf + 0x0027u, 100u);
++    writeBe16(buf + 0x0029u, static_cast<uint16_t>(757u << 6));
++    writeBe16(buf + 0x002bu, 10000u);
++    writeBe16(buf + 0x002du, static_cast<uint16_t>(513u << 6));
++    writeBe16(buf + 0x003fu, erhaiCalCrc16Buypass(buf + 0x0027u, 0x18u));
++    memset(buf + 0x0041u, 0x00, 0x2bu);
++    writeBe16(buf + 0x0053u, 11040u); // Golden R/G
++    writeBe16(buf + 0x0055u, 10119u); // Golden B/G
++    writeBe16(buf + 0x0057u, 16326u);
++    writeBe16(buf + 0x0061u, 11525u); // Unit R/G (+4.4% warmer CFA)
++    writeBe16(buf + 0x0063u, 9892u);  // Unit B/G (-2.2% blue CFA)
++    writeBe16(buf + 0x0065u, 16307u);
++    writeBe16(buf + 0x006cu, erhaiCalCrc16Buypass(buf + 0x0041u, 0x2bu));
++    const double cornerMin[4] = {284.0, 294.0, 295.0, 306.0};
++    for (unsigned ch = 0u; ch < 4u; ++ch) {
++        uint8_t *plane = buf + 0x00f7u + ch * (ERHAI_CAL_LSC_N * 2u);
++        for (unsigned r = 0u; r < ERHAI_CAL_LSC_H; ++r) {
++            const double dy = (static_cast<double>(r) - 6.0) / 6.0;
++            for (unsigned c = 0u; c < ERHAI_CAL_LSC_W; ++c) {
++                const double dx = (static_cast<double>(c) - 8.0) / 8.0;
++                const double r2 = 0.5 * (dx * dx + dy * dy);
++                writeBe16(plane + (r * ERHAI_CAL_LSC_W + c) * 2u,
++                          static_cast<uint16_t>(lrint(1023.0 - (1023.0 - cornerMin[ch]) * r2)));
++            }
++        }
++    }
++    writeBe16(buf + 0x07dfu, erhaiCalCrc16Buypass(buf + 0x00f7u, 1768u));
++    ErhaiCameraCalibration cal{};
++    assert(erhaiCalParseRear(buf, sizeof(buf), &cal) == 1);
++    return cal;
++}
++
++void synthesizeUniformRaw(uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride,
++                          uint32_t bayer, uint32_t black, double rSig, double gSig, double bSig) {
++    uint16_t *row = static_cast<uint16_t *>(malloc(w * sizeof(uint16_t)));
++    assert(row);
++    for (uint32_t y = 0u; y < h; ++y) {
++        for (uint32_t x = 0u; x < w; ++x) {
++            const uint32_t phase = sm8750BayerPhase(bayer, y, x);
++            const double sig = (phase == 0u) ? rSig : (phase == 3u) ? bSig : gSig;
++            uint32_t v = black + static_cast<uint32_t>(lrint(sig));
++            if (v > 1023u) v = 1023u;
++            row[x] = static_cast<uint16_t>(v);
++        }
++        packRaw10Row(raw + static_cast<size_t>(y) * stride, row, w);
++    }
++    free(row);
++}
++
++void testAllFiveCctAnchorsBothSensors() {
++    const uint32_t sensors[2] = {kSm8750CameraRear, kSm8750CameraFront};
++    const uint32_t bayers[2] = {kSm8750CameraGRBG, kSm8750CameraRGGB};
++    const uint32_t anchorIdx[5] = {8u, 5u, 4u, 1u, 0u}; // 2850K, 4100K, 5000K, 6500K, 7500K
++    const uint32_t w = 256u, h = 192u, stride = (w / 4u) * 5u, black = 64u;
++    const uint32_t dw = 128u, dh = 96u;
++    uint8_t *raw = static_cast<uint8_t *>(calloc(1, static_cast<size_t>(stride) * h));
++    uint16_t *lin = static_cast<uint16_t *>(calloc(static_cast<size_t>(w) * h, sizeof(uint16_t)));
++    uint8_t *bgra = static_cast<uint8_t *>(calloc(static_cast<size_t>(dw) * dh * 4u, 1));
++    assert(raw && lin && bgra);
++
++    for (unsigned si = 0u; si < 2u; ++si) {
++        const uint32_t sensor = sensors[si];
++        const ErhaiChromatixLocusPt *locus = erhaiChromatixGoldenLocus(sensor);
++        for (unsigned ai = 0u; ai < 5u; ++ai) {
++            const ErhaiChromatixLocusPt pt = locus[anchorIdx[ai]];
++            const double gSig = 360.0;
++            const double rSig = gSig * (static_cast<double>(pt.rgQ10) / 1024.0);
++            const double bSig = gSig * (static_cast<double>(pt.bgQ10) / 1024.0);
++            synthesizeUniformRaw(raw, w, h, stride, bayers[si], black, rSig, gSig, bSig);
++
++            ErhaiIspAwbState awb{};
++            ErhaiChromatixState cx{};
++            ErhaiChromatixTelemetry tel{};
++            assert(erhaiIspRenderSensorChromatix(sensor, raw, static_cast<size_t>(stride) * h,
++                                                 w, h, stride, bayers[si], black,
++                                                 nullptr, &cx, &tel, lin, static_cast<size_t>(w) * h,
++                                                 &awb, 1.0f, nullptr, 0,
++                                                 bgra, dw * 4u, nullptr, 0, dw, dh) == 0);
++            assert(tel.active == 1u);
++            assert(tel.locusZones >= 150u);
++            assert(abs(static_cast<int>(tel.estCctK) - static_cast<int>(pt.cctK)) <= 120);
++            assert(tel.ccmRowSum[0] == 256 && tel.ccmRowSum[1] == 256 && tel.ccmRowSum[2] == 256);
++
++            // Center pixel on a neutral D50/D65 anchor must be closely neutral!
++            if (pt.cctK == 5000u || pt.cctK == 6500u) {
++                const uint8_t *px = bgra + (static_cast<size_t>(dh / 2u) * dw + dw / 2u) * 4u;
++                assert(abs(static_cast<int>(px[2]) - static_cast<int>(px[1])) <= 6);
++                assert(abs(static_cast<int>(px[0]) - static_cast<int>(px[1])) <= 6);
++            }
++        }
++    }
++    free(bgra); free(lin); free(raw);
++}
++
++void testEepromWarpDominantColorRejectionAndClamping() {
++    const ErhaiCameraCalibration rearCal = makeSyntheticRearCal();
++    ErhaiChromatixLocusPt unitLocus[ERHAI_CHROMATIX_LOCUS_PTS];
++    erhaiChromatixBuildUnitLocus(kSm8750CameraRear, &rearCal, unitLocus);
++
++    // Unit D50 anchor must project to exact 5000K with distance <= 10 Q10.
++    const uint32_t unitRgQ10 = static_cast<uint32_t>(lrintf(rearCal.awb.unitRg * 1024.0f));
++    const uint32_t unitBgQ10 = static_cast<uint32_t>(lrintf(rearCal.awb.unitBg * 1024.0f));
++    uint32_t cct = 0u, pr = 0u, pb = 0u;
++    const uint32_t dist = erhaiChromatixProjectLocus(unitLocus, unitRgQ10, unitBgQ10, &cct, &pr, &pb);
++    assert(abs(static_cast<int>(cct) - 5000) <= 80);
++    assert(dist <= 20u);
++
++    // Dominant-color rejection: 65% bright saturated red sweater + 35% neutral gray wall under D50.
++    // Disable synthetic LSC mismatch here (flat synthetic frame has no lens vignette) so pure
++    // EEPROM-warped locus + multi-zone AWB rejection is tested cleanly.
++    ErhaiCameraCalibration rearAwbOnly = rearCal;
++    rearAwbOnly.lsc.valid = 0u;
++    const uint32_t w = 256u, h = 192u, stride = (w / 4u) * 5u, black = 64u;
++    const uint32_t dw = 128u, dh = 96u;
++    uint8_t *raw = static_cast<uint8_t *>(calloc(1, static_cast<size_t>(stride) * h));
++    uint16_t *lin = static_cast<uint16_t *>(calloc(static_cast<size_t>(w) * h, sizeof(uint16_t)));
++    uint8_t *bgra = static_cast<uint8_t *>(calloc(static_cast<size_t>(dw) * dh * 4u, 1));
++    uint16_t *row = static_cast<uint16_t *>(malloc(w * sizeof(uint16_t)));
++    assert(raw && lin && bgra && row);
++
++    const double d50R = 360.0 * (static_cast<double>(unitLocus[4].rgQ10) / 1024.0);
++    const double d50B = 360.0 * (static_cast<double>(unitLocus[4].bgQ10) / 1024.0);
++    for (uint32_t y = 0u; y < h; ++y) {
++        for (uint32_t x = 0u; x < w; ++x) {
++            const uint32_t phase = sm8750BayerPhase(kSm8750CameraGRBG, y, x);
++            const bool redZone = (x < (w * 65u) / 100u);
++            double sig = 360.0;
++            if (redZone) {
++                // Strongly saturated red (far off Planckian locus: R/G ~ 2.4x, B/G ~ 0.15x)
++                sig = (phase == 0u) ? 580.0 : (phase == 3u) ? 40.0 : 240.0;
++            } else {
++                sig = (phase == 0u) ? d50R : (phase == 3u) ? d50B : 360.0;
++            }
++            uint32_t v = black + static_cast<uint32_t>(lrint(sig));
++            row[x] = static_cast<uint16_t>(v > 1023u ? 1023u : v);
++        }
++        packRaw10Row(raw + static_cast<size_t>(y) * stride, row, w);
++    }
++
++    ErhaiIspAwbState awb{};
++    ErhaiChromatixState cx{};
++    ErhaiChromatixTelemetry tel{};
++    assert(erhaiIspRenderSensorChromatix(kSm8750CameraRear, raw, static_cast<size_t>(stride) * h,
++                                         w, h, stride, kSm8750CameraGRBG, black,
++                                         &rearAwbOnly, &cx, &tel, lin, static_cast<size_t>(w) * h,
++                                         &awb, 1.0f, nullptr, 0,
++                                         bgra, dw * 4u, nullptr, 0, dw, dh) == 0);
++    // Red sweater zones must be rejected (locusZones << 192) and CCT must lock near 5000K!
++    assert(tel.locusZones >= 30u && tel.locusZones <= 95u);
++    assert(abs(static_cast<int>(tel.estCctK) - 5000) <= 150);
++
++    // Extreme off-locus pure magenta scene must stay clamped safely within [2300K..7500K] and sane gains.
++    synthesizeUniformRaw(raw, w, h, stride, kSm8750CameraGRBG, black, 620.0, 180.0, 620.0);
++    ErhaiIspAwbState awbMag{};
++    ErhaiChromatixState cxMag{};
++    ErhaiChromatixTelemetry telMag{};
++    assert(erhaiIspRenderSensorChromatix(kSm8750CameraRear, raw, static_cast<size_t>(stride) * h,
++                                         w, h, stride, kSm8750CameraGRBG, black,
++                                         &rearCal, &cxMag, &telMag, lin, static_cast<size_t>(w) * h,
++                                         &awbMag, 1.0f, nullptr, 0,
++                                         bgra, dw * 4u, nullptr, 0, dw, dh) == 0);
++    assert(telMag.locusZones == 0u);
++    assert(telMag.estCctK >= ERHAI_CHROMATIX_CCT_MIN && telMag.estCctK <= ERHAI_CHROMATIX_CCT_MAX);
++    assert(telMag.gainR >= 0.65f && telMag.gainR <= 3.20f);
++    assert(telMag.gainB >= 0.65f && telMag.gainB <= 3.20f);
++
++    free(row); free(bgra); free(lin); free(raw);
++}
++
++void testTemporalSmoothingAndCcmRowSumInvariance() {
++    // 1) Exhaustive 5-CCT CCM row-sum == 256 invariance across 2000K..9000K and noiseLevel 0..256.
++    const uint8_t *lut = erhaiIspToneLut4096();
++    for (uint32_t sensor = kSm8750CameraRear; sensor <= kSm8750CameraFront; ++sensor) {
++        for (uint32_t cct = 2000u; cct <= 9000u; cct += 50u) {
++            int32_t q8[9];
++            erhaiChromatixInterpCcmQ8(sensor, cct, q8);
++            assert(q8[0] + q8[1] + q8[2] == 256);
++            assert(q8[3] + q8[4] + q8[5] == 256);
++            assert(q8[6] + q8[7] + q8[8] == 256);
++            ErhaiIspCcm base{q8[0], q8[1], q8[2], q8[3], q8[4], q8[5], q8[6], q8[7], q8[8]};
++            for (uint32_t nl = 0u; nl <= 256u; nl += 32u) {
++                const ErhaiIspCcm m = erhaiIspAdaptCcm(base, nl);
++                assert(m.rr + m.rg + m.rb == 256);
++                assert(m.gr + m.gg + m.gb == 256);
++                assert(m.br + m.bg + m.bb == 256);
++                uint8_t r8 = 0, g8 = 0, b8 = 0;
++                erhaiIspShadePixelCcmFull(400u, 400u, 400u, 3200u, 3200u, 3200u, 959u, &m, lut, &r8, &g8, &b8);
++                assert(r8 == g8 && g8 == b8); // Exact neutral gray hue invariance!
++            }
++        }
++    }
++
++    // 2) Dual-rate temporal convergence: snap at 2850K, then step to 6500K -> smooth monotonic climb.
++    const uint32_t w = 128u, h = 96u, stride = (w / 4u) * 5u, black = 64u;
++    uint8_t *rawA = static_cast<uint8_t *>(calloc(1, static_cast<size_t>(stride) * h));
++    uint8_t *rawD65 = static_cast<uint8_t *>(calloc(1, static_cast<size_t>(stride) * h));
++    uint16_t *lin = static_cast<uint16_t *>(calloc(static_cast<size_t>(w) * h, sizeof(uint16_t)));
++    uint8_t *bgra = static_cast<uint8_t *>(calloc(static_cast<size_t>(64u) * 48u * 4u, 1));
++    assert(rawA && rawD65 && lin && bgra);
++
++    const ErhaiChromatixLocusPt *locus = erhaiChromatixGoldenLocus(kSm8750CameraRear);
++    synthesizeUniformRaw(rawA, w, h, stride, kSm8750CameraGRBG, black,
++                         360.0 * locus[8].rgQ10 / 1024.0, 360.0, 360.0 * locus[8].bgQ10 / 1024.0);
++    synthesizeUniformRaw(rawD65, w, h, stride, kSm8750CameraGRBG, black,
++                         360.0 * locus[1].rgQ10 / 1024.0, 360.0, 360.0 * locus[1].bgQ10 / 1024.0);
++
++    ErhaiIspAwbState awb{};
++    ErhaiChromatixState cx{};
++    ErhaiChromatixTelemetry tel{};
++    assert(erhaiIspRenderSensorChromatix(kSm8750CameraRear, rawA, static_cast<size_t>(stride) * h,
++                                         w, h, stride, kSm8750CameraGRBG, black,
++                                         nullptr, &cx, &tel, lin, static_cast<size_t>(w) * h,
++                                         &awb, 1.0f, nullptr, 0, bgra, 64u * 4u, nullptr, 0, 64u, 48u) == 0);
++    uint32_t prevCct = tel.estCctK;
++    assert(abs(static_cast<int>(prevCct) - 2850) <= 100);
++
++    for (unsigned f = 0u; f < 25u; ++f) {
++        assert(erhaiIspRenderSensorChromatix(kSm8750CameraRear, rawD65, static_cast<size_t>(stride) * h,
++                                             w, h, stride, kSm8750CameraGRBG, black,
++                                             nullptr, &cx, &tel, lin, static_cast<size_t>(w) * h,
++                                             &awb, 1.0f, nullptr, 0, bgra, 64u * 4u, nullptr, 0, 64u, 48u) == 0);
++        assert(tel.estCctK >= prevCct);
++        prevCct = tel.estCctK;
++    }
++    assert(prevCct >= 6200u && prevCct <= 6650u);
++
++    free(bgra); free(lin); free(rawD65); free(rawA);
++}
++
++void testTone257KnotsAndPneg6CeilingLights() {
++    // 1) 257-knot monotonicity, endpoint bounds, and low-ISO shadow lift > high-ISO.
++    for (uint32_t sensor = kSm8750CameraRear; sensor <= kSm8750CameraFront; ++sensor) {
++        ErhaiChromatixState cxLo{}, cxHi{};
++        const uint8_t *lutLo = erhaiChromatixToneLut4096(&cxLo, sensor, 0u);
++        const uint8_t *lutHi = erhaiChromatixToneLut4096(&cxHi, sensor, 256u);
++        assert(cxLo.knots257[0] == 0u && cxLo.knots257[256] == 4095u);
++        assert(cxHi.knots257[0] == 0u && cxHi.knots257[256] == 4095u);
++        for (unsigned k = 1u; k < ERHAI_CHROMATIX_TONE_KNOTS; ++k) {
++            assert(cxLo.knots257[k] >= cxLo.knots257[k - 1u]);
++            assert(cxHi.knots257[k] >= cxHi.knots257[k - 1u]);
++        }
++        assert(lutLo[0] == 0u && lutLo[4095] == 255u);
++        assert(lutHi[0] == 0u && lutHi[4095] == 255u);
++        for (unsigned i = 1u; i < 4096u; ++i) {
++            assert(lutLo[i] >= lutLo[i - 1u]);
++            assert(lutHi[i] >= lutHi[i - 1u]);
++        }
++        // Low-ISO gentle shadow lift must be strictly brighter in deep shadow than high-ISO.
++        assert(cxLo.knots257[12] > cxHi.knots257[12]);
++        // Cache hit verification for same bucket:
++        const uint8_t *lutLo2 = erhaiChromatixToneLut4096(&cxLo, sensor, 8u);
++        assert(lutLo2 == lutLo);
++    }
++
++    // 2) P-NEG-6 Ceiling-Light Highlight-Clip Regression across ALL 5 CCTs with LSC active!
++    const ErhaiCameraCalibration rearCal = makeSyntheticRearCal();
++    const ErhaiChromatixLocusPt *locus = erhaiChromatixGoldenLocus(kSm8750CameraRear);
++    const uint32_t anchorIdx[5] = {8u, 5u, 4u, 1u, 0u};
++    const uint32_t w = 256u, h = 192u, stride = (w / 4u) * 5u, black = 64u;
++    const uint32_t dw = 128u, dh = 96u;
++    uint8_t *raw = static_cast<uint8_t *>(calloc(1, static_cast<size_t>(stride) * h));
++    uint16_t *lin = static_cast<uint16_t *>(calloc(static_cast<size_t>(w) * h, sizeof(uint16_t)));
++    uint8_t *bgra = static_cast<uint8_t *>(calloc(static_cast<size_t>(dw) * dh * 4u, 1));
++    uint16_t *row = static_cast<uint16_t *>(malloc(w * sizeof(uint16_t)));
++    assert(raw && lin && bgra && row);
++
++    for (unsigned ai = 0u; ai < 5u; ++ai) {
++        const ErhaiChromatixLocusPt pt = locus[anchorIdx[ai]];
++        const double rSig = 300.0 * pt.rgQ10 / 1024.0;
++        const double bSig = 300.0 * pt.bgQ10 / 1024.0;
++        for (uint32_t y = 0u; y < h; ++y) {
++            for (uint32_t x = 0u; x < w; ++x) {
++                const bool centerLamp = (x >= 100u && x < 156u && y >= 72u && y < 120u);
++                const bool cornerLamp = (x < 32u && y < 32u);
++                if (centerLamp || cornerLamp) {
++                    // Clipped ceiling lamp (photodiode saturated at 1023 across all Bayer sites)
++                    row[x] = 1023u;
++                } else {
++                    const uint32_t phase = sm8750BayerPhase(kSm8750CameraGRBG, y, x);
++                    const double sig = (phase == 0u) ? rSig : (phase == 3u) ? bSig : 300.0;
++                    row[x] = static_cast<uint16_t>(black + static_cast<uint32_t>(lrint(sig)));
++                }
++            }
++            packRaw10Row(raw + static_cast<size_t>(y) * stride, row, w);
++        }
++
++        ErhaiIspAwbState awb{};
++        ErhaiChromatixState cx{};
++        ErhaiChromatixTelemetry tel{};
++        assert(erhaiIspRenderSensorChromatix(kSm8750CameraRear, raw, static_cast<size_t>(stride) * h,
++                                             w, h, stride, kSm8750CameraGRBG, black,
++                                             &rearCal, &cx, &tel, lin, static_cast<size_t>(w) * h,
++                                             &awb, 1.0f, nullptr, 0,
++                                             bgra, dw * 4u, nullptr, 0, dw, dh) == 0);
++        assert(tel.clipSamples > 0u && tel.totalSamples > 0u);
++
++        // Count magenta-cast clipped pixels (P-NEG-6 requires <= 0.02% whole-frame, and 0 inside lamp interiors!).
++        uint32_t magentaClip = 0u;
++        uint32_t interiorMagenta = 0u;
++        const int rot180 = erhaiIspSensorParams(kSm8750CameraRear)->rotate180;
++        const uint32_t totalPx = dw * dh;
++        for (uint32_t i = 0u; i < totalPx; ++i) {
++            const uint32_t x = i % dw;
++            const uint32_t y = i / dw;
++            const uint8_t b = bgra[i * 4u + 0u];
++            const uint8_t g = bgra[i * 4u + 1u];
++            const uint8_t r = bgra[i * 4u + 2u];
++            if ((r >= 220u || b >= 220u) && (static_cast<int>(r) - static_cast<int>(g) > 15) &&
++                (static_cast<int>(b) - static_cast<int>(g) > 15)) {
++                ++magentaClip;
++                const uint32_t sx = rot180 ? (dw - 1u - x) : x;
++                const uint32_t sy = rot180 ? (dh - 1u - y) : y;
++                const bool inCenter = (sx >= 52u && sx < 76u && sy >= 38u && sy < 58u);
++                const bool inCorner = (sx >= 2u && sx < 14u && sy >= 2u && sy < 14u);
++                if (inCenter || inCorner) ++interiorMagenta;
++            }
++        }
++        assert(interiorMagenta == 0u);
++        assert(static_cast<uint64_t>(magentaClip) * 10000ULL <= static_cast<uint64_t>(totalPx) * 2ULL);
++    }
++
++    // 3) NEON erhaiIspShade4PixelsLsc == scalar erhaiIspShadePixelCcmFull bit-exact check with 257-knot LUT!
++    ErhaiChromatixState cxLut{};
++    const uint8_t *lut257 = erhaiChromatixToneLut4096(&cxLut, kSm8750CameraRear, 64u);
++    int32_t q8[9];
++    erhaiChromatixInterpCcmQ8(kSm8750CameraRear, 4200u, q8);
++    const ErhaiIspCcm ccm{q8[0], q8[1], q8[2], q8[3], q8[4], q8[5], q8[6], q8[7], q8[8]};
++    const uint32_t full = 959u;
++    const uint32_t clipLo = (full * 13u) >> 4;
++    const uint32_t clipSpan = full - clipLo;
++    uint16_t clipT[1024];
++    for (uint32_t v = 0u; v < 1024u; ++v) {
++        if (v <= clipLo) clipT[v] = 0u;
++        else {
++            uint32_t t = ((v - clipLo) * 256u) / clipSpan;
++            clipT[v] = static_cast<uint16_t>(t > 256u ? 256u : t);
++        }
++    }
++    const uint32_t lr[4] = {90u, 380u, 820u, 959u};
++    const uint32_t lg[4] = {140u, 420u, 959u, 959u};
++    const uint32_t lb[4] = {110u, 290u, 760u, 959u};
++    const uint32_t mR[4] = {4100u, 7500u, 6200u, 9800u};
++    const uint32_t mG[4] = {3300u, 6100u, 4900u, 7400u};
++    const uint32_t mB[4] = {5200u, 8700u, 7100u, 10500u};
++    uint8_t nr[4], ng[4], nb[4];
++    erhaiIspShade4PixelsLsc(lr, lg, lb, mR, mG, mB, clipLo, clipT, &ccm, lut257, nr, ng, nb);
++    for (unsigned k = 0u; k < 4u; ++k) {
++        uint8_t sr = 0, sg = 0, sb = 0;
++        erhaiIspShadePixelCcmFull(lr[k], lg[k], lb[k], mR[k], mG[k], mB[k], full, &ccm, lut257, &sr, &sg, &sb);
++        assert(nr[k] == sr && ng[k] == sg && nb[k] == sb);
++    }
++
++    // 4) Legacy cal==NULL && cx==NULL bit-exact parity check.
++    uint8_t *bgraBase = static_cast<uint8_t *>(calloc(static_cast<size_t>(dw) * dh * 4u, 1));
++    assert(bgraBase);
++    ErhaiIspAwbState awb1{}, awb2{};
++    assert(erhaiIspRenderSensor(kSm8750CameraRear, raw, static_cast<size_t>(stride) * h,
++                                w, h, stride, kSm8750CameraGRBG, black,
++                                lin, static_cast<size_t>(w) * h, &awb1, 2.0f, nullptr, 0,
++                                bgraBase, dw * 4u, nullptr, 0, dw, dh) == 0);
++    assert(erhaiIspRenderSensorChromatix(kSm8750CameraRear, raw, static_cast<size_t>(stride) * h,
++                                         w, h, stride, kSm8750CameraGRBG, black,
++                                         nullptr, nullptr, nullptr, lin, static_cast<size_t>(w) * h,
++                                         &awb2, 2.0f, nullptr, 0,
++                                         bgra, dw * 4u, nullptr, 0, dw, dh) == 0);
++    assert(memcmp(bgraBase, bgra, static_cast<size_t>(dw) * dh * 4u) == 0);
++
++    free(bgraBase); free(row); free(bgra); free(lin); free(raw);
++}
++
++} // namespace
++
++int main() {
++    testAllFiveCctAnchorsBothSensors();
++    testEepromWarpDominantColorRejectionAndClamping();
++    testTemporalSmoothingAndCcmRowSumInvariance();
++    testTone257KnotsAndPneg6CeilingLights();
++    puts("ELDEN_CAMERA_CHROMATIX_HOST_ASAN_PASS");
 +    return 0;
 +}
 diff --git a/drivers/soc/camera/tests/elden_camera_eeprom_cal_host.cpp b/drivers/soc/camera/tests/elden_camera_eeprom_cal_host.cpp
@@ -12647,7 +13850,7 @@ index 0000000..473370e
 +  return 0;
 +}
 diff --git a/userland/camera-extension/ErhaiCameraExtension.m b/userland/camera-extension/ErhaiCameraExtension.m
-index 5e8dc02..feee1f1 100644
+index 5e8dc02..5233c3d 100644
 --- a/userland/camera-extension/ErhaiCameraExtension.m
 +++ b/userland/camera-extension/ErhaiCameraExtension.m
 @@ -17,6 +17,7 @@
@@ -12658,7 +13861,7 @@ index 5e8dc02..feee1f1 100644
  #include "Sm8750CameraABI.h"
  
  static os_log_t gLog;
-@@ -109,6 +110,28 @@ static uint32_t erhaiPreferredAntiBandingHz(void)
+@@ -109,6 +110,50 @@ static uint32_t erhaiPreferredAntiBandingHz(void)
    return 50u;
  }
  
@@ -12684,10 +13887,32 @@ index 5e8dc02..feee1f1 100644
 +#endif
 +}
 +
++static BOOL erhaiPreferredChromatixPipeline(void)
++{
++  // Explicit system-wide override: /Library/Preferences/org.erhai.camera.extension.plist (ChromatixPipeline: bool).
++  CFPropertyListRef pref = CFPreferencesCopyValue(CFSTR("ChromatixPipeline"), CFSTR("org.erhai.camera.extension"),
++                                                  kCFPreferencesAnyUser, kCFPreferencesAnyHost);
++  if (pref) {
++    BOOL enabled = NO;
++    if (CFGetTypeID(pref) == CFBooleanGetTypeID()) enabled = CFBooleanGetValue((CFBooleanRef)pref) ? YES : NO;
++    else if (CFGetTypeID(pref) == CFNumberGetTypeID()) {
++      int64_t v = 0;
++      if (CFNumberGetValue((CFNumberRef)pref, kCFNumberSInt64Type, &v)) enabled = (v != 0);
++    }
++    CFRelease(pref);
++    return enabled;
++  }
++#ifdef ERHAI_BOARD_ELDEN
++  return YES;
++#else
++  return NO;
++#endif
++}
++
  static uint64_t erhaiTicksToNs(uint64_t ticks)
  {
    static mach_timebase_info_data_t tb = {0, 0};
-@@ -198,6 +221,10 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -198,6 +243,10 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
    _Atomic(uint64_t) _activeGen;
    dispatch_queue_t _captureQueue;
    dispatch_group_t _captureGroup;
@@ -12698,7 +13923,7 @@ index 5e8dc02..feee1f1 100644
  }
  
  @synthesize stream = _stream;
-@@ -212,6 +239,9 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -212,6 +261,9 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
    _sensor = sensor;
    _stateLock = [NSObject new];
    _lifecycleLock = [NSObject new];
@@ -12708,7 +13933,7 @@ index 5e8dc02..feee1f1 100644
    _activeFormatIndex = kErhaiFormat720p420v;
    _frameDuration = CMTimeMake(1, kErhaiFps);
    _maxFrameDuration = CMTimeMake(1, kErhaiFps);
-@@ -370,6 +400,69 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -370,6 +422,69 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
    return [self isActiveGeneration:gen];
  }
  
@@ -12778,7 +14003,7 @@ index 5e8dc02..feee1f1 100644
  - (BOOL)openLiveSession:(ErhaiLiveSession *)outSession error:(NSError **)outError
  {
    memset(outSession, 0, sizeof(*outSession));
-@@ -400,6 +493,8 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -400,6 +515,8 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
      os_log(gLog, "AntiBandingHz=%u property not applied (0x%x); continuing with kernel default", antiBandingHz, propKr);
    }
  
@@ -12787,10 +14012,15 @@ index 5e8dc02..feee1f1 100644
    Sm8750CameraLiveStartArgs startArgs = {kSm8750CameraLiveVersion, _sensor};
    kr = IOConnectCallStructMethod(conn, kSm8750CameraLiveStart, &startArgs, sizeof(startArgs), NULL, NULL);
    if (kr != KERN_SUCCESS) {
-@@ -493,6 +588,32 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -493,6 +610,37 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
  
      ErhaiIspAwbState awb = {0};
      erhaiIspDenoiseReset(&denoiseBuf);
++    ErhaiChromatixState cxState = {0};
++    erhaiChromatixReset(&cxState);
++    const BOOL useChromatix = erhaiPreferredChromatixPipeline();
++    ErhaiChromatixState *cxPtr = useChromatix ? &cxState : NULL;
++    ErhaiChromatixTelemetry lastTel = {0};
 +    ErhaiCameraCalibration sessionCal = {0};
 +    if (erhaiPreferredEepromCalibration()) {
 +      @synchronized(_calLock) {
@@ -12820,16 +14050,16 @@ index 5e8dc02..feee1f1 100644
      uint64_t sessionSent = 0;
      uint64_t prevSeq = 0;
      BOOL haveSeq = NO;
-@@ -569,11 +690,30 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -569,11 +717,30 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
  
                const uint8_t *rawPtr = (const uint8_t *)(uintptr_t)(ringAddr + offset);
                const float sensorGain = erhaiIspSensorGain(f.gain, f.gainUnit);
 -              int ispRc = erhaiIspRenderSensor(_sensor, rawPtr, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
 -                                               linBuf, linCap, &awb, sensorGain, &denoiseBuf,
 -                                               spec->is420v, p0, s0, p1, s1, spec->width, spec->height);
-+              int ispRc = erhaiIspRenderSensorCal(_sensor, rawPtr, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
-+                                                  calPtr, linBuf, linCap, &awb, sensorGain, &denoiseBuf,
-+                                                  spec->is420v, p0, s0, p1, s1, spec->width, spec->height);
++              int ispRc = erhaiIspRenderSensorChromatix(_sensor, rawPtr, f.bytes, f.width, f.height, f.stride, f.bayer, f.black,
++                                                        calPtr, cxPtr, &lastTel, linBuf, linCap, &awb, sensorGain, &denoiseBuf,
++                                                        spec->is420v, p0, s0, p1, s1, spec->width, spec->height);
                CVPixelBufferUnlockBaseAddress(pb, 0);
  
 +              if (ispRc == 0 && afActive) {
@@ -12854,7 +14084,24 @@ index 5e8dc02..feee1f1 100644
                if (ispRc == 0) {
                  uint64_t hostNs = f.sofTicks ? erhaiTicksToNs(f.sofTicks) : erhaiTicksToNs(mach_absolute_time());
                  if (hostNs <= lastPtsNs) hostNs = lastPtsNs + 1000ULL;
-@@ -758,7 +898,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+@@ -600,12 +767,14 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
+                   ++totalSent;
+                   consecutiveReconnects = 0;
+                   if (sessionSent == 1 || (sessionSent % 150) == 0) {
++                    const double clipPct = lastTel.totalSamples ?
++                        (100.0 * (double)lastTel.clipSamples / (double)lastTel.totalSamples) : 0.0;
+                     os_log_debug(gLog,
+                                  "delivered frames=%llu sensor=%u src=%ux%u dst=%ux%u fmt=%lu exp=%u gain=%u(%.2fx) "
+-                                 "awb=%.2f/%.2f dig=%.2f",
++                                 "awb=%.2f/%.2f dig=%.2f cx=%u cct=%uK zones=%u clip=%.2f%%",
+                                  (unsigned long long)totalSent, _sensor, f.width, f.height, spec->width, spec->height,
+                                  (unsigned long)fmtIdx, f.exposure, f.gain, (double)sensorGain, awb.gainR, awb.gainB,
+-                                 awb.digital);
++                                 awb.digital, lastTel.active, lastTel.estCctK, lastTel.locusZones, clipPct);
+                   }
+                 } else {
+                   hadDrop = YES;
+@@ -758,7 +927,11 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
  {
    (void)outError;
    CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
@@ -12866,7 +14113,7 @@ index 5e8dc02..feee1f1 100644
    if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
      p.transportType = @(_transportType);
    if ([properties containsObject:CMIOExtensionPropertyDeviceIsSuspended]) p.suspended = @NO;
-@@ -868,8 +1012,13 @@ static const ErhaiDeviceSpec kDevices[] = {
+@@ -868,8 +1041,13 @@ static const ErhaiDeviceSpec kDevices[] = {
  {
    (void)outError;
    CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
@@ -12969,13 +14216,14 @@ index e853c70..8f6a125 100644
              BOOL previewShown=NO;
              while (ready && generation==atomic_load(&self->_generation)) {
 diff --git a/userland/camera/CameraClient.h b/userland/camera/CameraClient.h
-index 3fd5958..db68483 100644
+index 3fd5958..6a41688 100644
 --- a/userland/camera/CameraClient.h
 +++ b/userland/camera/CameraClient.h
-@@ -1,11 +1,24 @@
+@@ -1,11 +1,28 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  #import <AppKit/AppKit.h>
  #import <IOKit/IOKitLib.h>
++#include "ErhaiCameraChromatix.h"
 +#include "ErhaiCameraEepromCal.h"
  #include "Sm8750CameraABI.h"
  @interface CameraClient : NSObject
@@ -12983,6 +14231,9 @@ index 3fd5958..db68483 100644
 +@property(nonatomic, readonly) uint64_t lastFocusScore;
 +@property(nonatomic, readonly) uint32_t lastFocusLuma;
 +@property(nonatomic, readonly) BOOL calibrationActive;
++@property(nonatomic) BOOL chromatixEnabled;
++@property(nonatomic, readonly) ErhaiChromatixTelemetry lastTelemetry;
++@property(nonatomic, readonly) uint32_t lastIspTimeUs;
  - (BOOL)open;
 +- (BOOL)loadCalibrationForSensor:(unsigned)sensor;
 +- (const ErhaiCameraCalibration *)calibration;
@@ -12998,10 +14249,15 @@ index 3fd5958..db68483 100644
  - (void)close;
  @end
 diff --git a/userland/camera/CameraClient.m b/userland/camera/CameraClient.m
-index e246542..9eaa94c 100644
+index e246542..446282d 100644
 --- a/userland/camera/CameraClient.m
 +++ b/userland/camera/CameraClient.m
-@@ -5,6 +5,8 @@
+@@ -1,10 +1,13 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #import "CameraClient.h"
+ #import <CoreGraphics/CoreGraphics.h>
++#import <mach/mach_time.h>
+ #include "CameraFrame.h"
  #include <stdlib.h>
  _Static_assert(sizeof(Sm8750CameraLiveFrame)==72, "Camera response ABI");
  _Static_assert(sizeof(Sm8750CameraLiveStartArgs)==8 && sizeof(Sm8750CameraLiveReleaseArgs)==16, "Camera request ABI");
@@ -13010,7 +14266,7 @@ index e246542..9eaa94c 100644
  
  static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
      static CGColorSpaceRef space;
-@@ -24,8 +26,15 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -24,8 +27,33 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
      uint8_t *_bgraBuf;
      size_t _bgraCap;
      ErhaiIspAwbState _awb;
@@ -13018,15 +14274,33 @@ index e246542..9eaa94c 100644
 +    uint32_t _lastFocusLuma;
 +    ErhaiCameraCalibration _cal;
 +    BOOL _calActive;
++    BOOL _chromatixEnabled;
++    ErhaiChromatixState _chromatix;
++    ErhaiChromatixTelemetry _lastTelemetry;
++    uint32_t _lastIspTimeUs;
  }
  @synthesize lastError = _lastError;
 +@synthesize lastFocusScore = _lastFocusScore;
 +@synthesize lastFocusLuma = _lastFocusLuma;
 +@synthesize calibrationActive = _calActive;
++@synthesize chromatixEnabled = _chromatixEnabled;
++@synthesize lastTelemetry = _lastTelemetry;
++@synthesize lastIspTimeUs = _lastIspTimeUs;
++- (instancetype)init {
++    self = [super init];
++    if (self) {
++#ifdef ERHAI_BOARD_ELDEN
++        _chromatixEnabled = YES;
++#else
++        _chromatixEnabled = NO;
++#endif
++    }
++    return self;
++}
  - (BOOL)open {
      io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Camera"));
      if (!service) { _lastError = kIOReturnNotFound; return NO; }
-@@ -33,6 +42,44 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -33,8 +61,49 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
      IOObjectRelease(service);
      return !_lastError;
  }
@@ -13070,8 +14344,13 @@ index e246542..9eaa94c 100644
 +}
  - (BOOL)start:(unsigned)sensor {
      _awb = (ErhaiIspAwbState){0};
++    erhaiChromatixReset(&_chromatix);
++    memset(&_lastTelemetry, 0, sizeof(_lastTelemetry));
++    _lastIspTimeUs = 0u;
      Sm8750CameraLiveStartArgs args = {kSm8750CameraLiveVersion, sensor};
-@@ -43,6 +90,56 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+     _lastError = IOConnectCallStructMethod(_connection, kSm8750CameraLiveStart, &args, sizeof args, NULL, NULL);
+     if (_lastError) return NO;
+@@ -43,6 +112,56 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
                                      kIOMapAnywhere | kIOMapReadOnly);
      return !_lastError;
  }
@@ -13128,40 +14407,98 @@ index e246542..9eaa94c 100644
  - (NSBitmapImageRep *)frame {
      Sm8750CameraLiveFrame f = {0}; size_t size = sizeof f;
      _lastError = IOConnectCallStructMethod(_connection, kSm8750CameraLiveWait, NULL, 0, &f, &size);
-@@ -64,8 +161,12 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+@@ -63,20 +182,35 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+             uint8_t *next = (uint8_t *)realloc(_bgraBuf, needBgra);
              if (next) { _bgraBuf = next; _bgraCap = needBgra; }
          }
-         if (_linBuf && _linCap >= needLin && _bgraBuf && _bgraCap >= needBgra &&
+-        if (_linBuf && _linCap >= needLin && _bgraBuf && _bgraCap >= needBgra &&
 -            erhaiCameraRenderBgra(&f, (const uint8_t *)(uintptr_t)(_ring + offset), (size_t)(_length - offset),
 -                                  _linBuf, _linCap, &_awb, _bgraBuf, (size_t)w * 4u, w, h) == 0) {
-+            erhaiCameraRenderBgraCal(&f, (const uint8_t *)(uintptr_t)(_ring + offset), (size_t)(_length - offset),
-+                                     (_calActive && _cal.sensor == f.sensor) ? &_cal : NULL,
-+                                     _linBuf, _linCap, &_awb, _bgraBuf, (size_t)w * 4u, w, h) == 0) {
-+            uint32_t luma = 0;
-+            _lastFocusScore = erhaiIspFocusScoreCenter(_linBuf, f.width, f.height, &luma);
-+            _lastFocusLuma = luma;
-             CFDataRef data = CFDataCreate(kCFAllocatorDefault, _bgraBuf, (CFIndex)needBgra);
-             CGDataProviderRef provider = data ? CGDataProviderCreateWithCFData(data) : NULL;
-             CGColorSpaceRef srgb = erhaiCameraSrgbSpace();
-@@ -96,6 +197,8 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
+-            CFDataRef data = CFDataCreate(kCFAllocatorDefault, _bgraBuf, (CFIndex)needBgra);
+-            CGDataProviderRef provider = data ? CGDataProviderCreateWithCFData(data) : NULL;
+-            CGColorSpaceRef srgb = erhaiCameraSrgbSpace();
+-            const CGBitmapInfo info = (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst;
+-            CGImageRef cg = (provider && srgb)
+-                ? CGImageCreate(w, h, 8, 32, (size_t)w * 4u, srgb, info, provider, NULL, false, kCGRenderingIntentDefault)
+-                : NULL;
+-            if (cg) image = [[NSBitmapImageRep alloc] initWithCGImage:cg];
+-            if (cg) CGImageRelease(cg);
+-            if (provider) CGDataProviderRelease(provider);
+-            if (data) CFRelease(data);
++        if (_linBuf && _linCap >= needLin && _bgraBuf && _bgraCap >= needBgra) {
++            static mach_timebase_info_data_t tb = {0, 0};
++            if (!tb.denom) mach_timebase_info(&tb);
++            const uint64_t t0 = mach_absolute_time();
++            ErhaiChromatixTelemetry tel = {0};
++            const int rc = erhaiCameraRenderBgraChromatix(
++                &f, (const uint8_t *)(uintptr_t)(_ring + offset), (size_t)(_length - offset),
++                (_calActive && _cal.sensor == f.sensor) ? &_cal : NULL,
++                _chromatixEnabled ? &_chromatix : NULL,
++                &tel, _linBuf, _linCap, &_awb, _bgraBuf, (size_t)w * 4u, w, h);
++            const uint64_t dt = mach_absolute_time() - t0;
++            _lastIspTimeUs = tb.denom ? (uint32_t)((((__uint128_t)dt * tb.numer) / tb.denom) / 1000ULL) : 0u;
++            _lastTelemetry = tel;
++            if (rc == 0) {
++                uint32_t luma = 0;
++                _lastFocusScore = erhaiIspFocusScoreCenter(_linBuf, f.width, f.height, &luma);
++                _lastFocusLuma = luma;
++                CFDataRef data = CFDataCreate(kCFAllocatorDefault, _bgraBuf, (CFIndex)needBgra);
++                CGDataProviderRef provider = data ? CGDataProviderCreateWithCFData(data) : NULL;
++                CGColorSpaceRef srgb = erhaiCameraSrgbSpace();
++                const CGBitmapInfo info = (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst;
++                CGImageRef cg = (provider && srgb)
++                    ? CGImageCreate(w, h, 8, 32, (size_t)w * 4u, srgb, info, provider, NULL, false, kCGRenderingIntentDefault)
++                    : NULL;
++                if (cg) image = [[NSBitmapImageRep alloc] initWithCGImage:cg];
++                if (cg) CGImageRelease(cg);
++                if (provider) CGDataProviderRelease(provider);
++                if (data) CFRelease(data);
++            }
+         }
+         if (!image) _lastError = kIOReturnNoMemory;
+     } else _lastError = kIOReturnBadArgument;
+@@ -96,6 +230,11 @@ static CGColorSpaceRef erhaiCameraSrgbSpace(void) {
      free(_linBuf); _linBuf = NULL; _linCap = 0;
      free(_bgraBuf); _bgraBuf = NULL; _bgraCap = 0;
      _awb = (ErhaiIspAwbState){0};
++    erhaiChromatixReset(&_chromatix);
++    memset(&_lastTelemetry, 0, sizeof(_lastTelemetry));
++    _lastIspTimeUs = 0u;
 +    _calActive = NO;
 +    memset(&_cal, 0, sizeof(_cal));
  }
  - (void)dealloc { [self close]; }
  @end
 diff --git a/userland/camera/CameraFrame.h b/userland/camera/CameraFrame.h
-index 4fe5cea..5505610 100644
+index 4fe5cea..b0e353e 100644
 --- a/userland/camera/CameraFrame.h
 +++ b/userland/camera/CameraFrame.h
-@@ -34,7 +34,24 @@ static inline int erhaiCameraDefaultSize(const Sm8750CameraLiveFrame *f, uint32_
+@@ -34,7 +34,39 @@ static inline int erhaiCameraDefaultSize(const Sm8750CameraLiveFrame *f, uint32_
  }
  
  // Validate a live frame description and render its MIPI RAW10 payload into 32BGRA using the
 -// single shared ErhaiCameraIsp.h pipeline with the same parameters as ErhaiCameraExtension.
-+// single shared ErhaiCameraIsp.h pipeline with optional EEPROM calibration (`cal`).
++// single shared ErhaiCameraIsp.h pipeline with optional EEPROM calibration (`cal`) and
++// Phase 2C Chromatix state (`cx`) + telemetry (`outTel`).
++static inline int erhaiCameraRenderBgraChromatix(const Sm8750CameraLiveFrame *f,
++                                                 const uint8_t *raw, size_t rawAvail,
++                                                 const ErhaiCameraCalibration *cal,
++                                                 ErhaiChromatixState *cx,
++                                                 ErhaiChromatixTelemetry *outTel,
++                                                 uint16_t *lin, size_t linCap,
++                                                 ErhaiIspAwbState *awb,
++                                                 uint8_t *bgra, size_t bgraStride,
++                                                 uint32_t dstW, uint32_t dstH)
++{
++  if (!raw || !lin || !awb || !bgra || !erhaiCameraFrameValid(f, rawAvail)) return -1;
++  if (dstW < 4u || dstH < 4u || (dstW & 1u) != 0u || (dstH & 1u) != 0u) return -1;
++  if (bgraStride < (uint64_t)dstW * 4u) return -1;
++  const float sensorGain = erhaiIspSensorGain(f->gain, f->gainUnit);
++  return erhaiIspRenderSensorChromatix(f->sensor, raw, f->bytes, f->width, f->height, f->stride, f->bayer, f->black,
++                                       cal, cx, outTel, lin, linCap, awb, sensorGain, NULL,
++                                       0 /* BGRA */, bgra, bgraStride, NULL, 0, dstW, dstH);
++}
++
 +static inline int erhaiCameraRenderBgraCal(const Sm8750CameraLiveFrame *f,
 +                                           const uint8_t *raw, size_t rawAvail,
 +                                           const ErhaiCameraCalibration *cal,
@@ -13170,19 +14507,14 @@ index 4fe5cea..5505610 100644
 +                                           uint8_t *bgra, size_t bgraStride,
 +                                           uint32_t dstW, uint32_t dstH)
 +{
-+  if (!raw || !lin || !awb || !bgra || !erhaiCameraFrameValid(f, rawAvail)) return -1;
-+  if (dstW < 4u || dstH < 4u || (dstW & 1u) != 0u || (dstH & 1u) != 0u) return -1;
-+  if (bgraStride < (uint64_t)dstW * 4u) return -1;
-+  const float sensorGain = erhaiIspSensorGain(f->gain, f->gainUnit);
-+  return erhaiIspRenderSensorCal(f->sensor, raw, f->bytes, f->width, f->height, f->stride, f->bayer, f->black,
-+                                 cal, lin, linCap, awb, sensorGain, NULL,
-+                                 0 /* BGRA */, bgra, bgraStride, NULL, 0, dstW, dstH);
++  return erhaiCameraRenderBgraChromatix(f, raw, rawAvail, cal, NULL, NULL,
++                                        lin, linCap, awb, bgra, bgraStride, dstW, dstH);
 +}
 +
  static inline int erhaiCameraRenderBgra(const Sm8750CameraLiveFrame *f,
                                          const uint8_t *raw, size_t rawAvail,
                                          uint16_t *lin, size_t linCap,
-@@ -42,11 +59,5 @@ static inline int erhaiCameraRenderBgra(const Sm8750CameraLiveFrame *f,
+@@ -42,11 +74,5 @@ static inline int erhaiCameraRenderBgra(const Sm8750CameraLiveFrame *f,
                                          uint8_t *bgra, size_t bgraStride,
                                          uint32_t dstW, uint32_t dstH)
  {
@@ -13209,10 +14541,10 @@ index f192228..8fafbe0 100644
          subprocess.run([cc, *flags, '-c', str(source / (name + '.m')), '-o', str(output / (name + '.o'))], check=True)
      app = output / 'install/Applications/ErhaiCamera.app/Contents'
 diff --git a/userland/camera/main.m b/userland/camera/main.m
-index 9e5eb29..e666fbf 100644
+index 9e5eb29..d3892b6 100644
 --- a/userland/camera/main.m
 +++ b/userland/camera/main.m
-@@ -1,45 +1,174 @@
+@@ -1,45 +1,186 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  #import "CameraClient.h"
 +#include "ErhaiCameraAf.h"
@@ -13225,7 +14557,7 @@ index 9e5eb29..e666fbf 100644
 +    fprintf(stderr,
 +            "Usage:\n"
 +            "  erhai-camera --probe\n"
-+            "  erhai-camera --rear PNG | --front PNG [--frames N] [--focus 0..1023 | --af] [--no-cal]\n"
++            "  erhai-camera --rear PNG | --front PNG [--frames N] [--focus 0..1023 | --af] [--no-cal] [--no-chromatix]\n"
 +            "  erhai-camera --dump-eeprom rear|front [OUT.bin]\n");
 +}
 +
@@ -13250,8 +14582,10 @@ index 9e5eb29..e666fbf 100644
 +    BOOL probe = NO, autoAf = NO, hasFocus = NO, dumpEeprom = NO;
 +#ifdef ERHAI_BOARD_ELDEN
 +    BOOL useCal = YES;
++    BOOL useChromatix = YES;
 +#else
 +    BOOL useCal = NO;
++    BOOL useChromatix = NO;
 +#endif
 +    uint32_t focusDac = 0;
 +    NSString *path = nil;
@@ -13277,6 +14611,8 @@ index 9e5eb29..e666fbf 100644
 +            autoAf = YES;
 +        } else if (!strcmp(argv[i], "--no-cal")) {
 +            useCal = NO;
++        } else if (!strcmp(argv[i], "--no-chromatix")) {
++            useChromatix = NO;
 +        } else if (!strcmp(argv[i], "--dump-eeprom") && i + 1 < argc) {
 +            const char *which = argv[++i];
 +            if (!strcmp(which, "rear")) sensor = kSm8750CameraRear;
@@ -13332,6 +14668,7 @@ index 9e5eb29..e666fbf 100644
      for (unsigned s = probe ? 1 : sensor; s <= (probe ? 2 : sensor); ++s) {
          [client close];
 -        if (![client open] || ![client start:s]) { fprintf(stderr,"Camera start: 0x%x\n",client.lastError); return 1; }
++        client.chromatixEnabled = (!probe && useChromatix);
 +        if (![client open]) { fprintf(stderr, "Camera open: 0x%x\n", client.lastError); return 1; }
 +        if (!probe && useCal) {
 +            if ([client loadCalibrationForSensor:s]) {
@@ -13387,6 +14724,13 @@ index 9e5eb29..e666fbf 100644
 +                       fi.supported, fi.enabled, fi.curDac, fi.targetDac, fi.moveCount, fi.i2cErrors,
 +                       (unsigned long long)client.lastFocusScore, (unsigned)af.phase);
 +            }
++            const ErhaiChromatixTelemetry tel = client.lastTelemetry;
++            const double clipPct = tel.totalSamples ? (100.0 * (double)tel.clipSamples / (double)tel.totalSamples) : 0.0;
++            printf("chromatix active=%u cct=%uK zones=%u/192 awb=%.3f/%.3f dig=%.3f ccm_sum=%d/%d/%d clip=%.2f%% isp_ms=%.2f\n",
++                   tel.active, tel.estCctK, tel.locusZones,
++                   (double)tel.gainR, (double)tel.gainB, (double)tel.digital,
++                   tel.ccmRowSum[0], tel.ccmRowSum[1], tel.ccmRowSum[2],
++                   clipPct, (double)client.lastIspTimeUs / 1000.0);
              NSError *error = nil;
              NSData *data = [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
              if (!data || ![data writeToFile:path options:NSDataWritingAtomic error:&error]) {

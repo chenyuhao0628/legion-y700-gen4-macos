@@ -1182,7 +1182,8 @@ def check_aw88461_audio_patch(patch_text: str) -> list[str]:
 
 
 def check_elden_charge_limit_patch(patch_text: str) -> list[str]:
-    """Verify Lenovo TB322FC BATTMGR charge-limit & bypass patch enforces 0x31 prop=10 only,
+    """Verify Lenovo TB322FC BATTMGR charge-limit & Option 2A patch enforces 0x31 prop=10 ({0, 13000000} uA)
+    plus explicit one-shot 0x31 prop=24 = 0 (BATT_CHG_CTRL_EN disable only; value!=0 and 0x61 strictly refused),
     13000000 uA forced restore on stop/poweroff/restart/transport-reset, 45C/42C thermal hold,
     real PE_parse_boot_argn('elden-charge-ctrl') parsing (not comments), and keeps ELDEN_POWER_READONLY."""
     errors: list[str] = []
@@ -1193,13 +1194,16 @@ def check_elden_charge_limit_patch(patch_text: str) -> list[str]:
         for tok in (
             "kEldenFccStockUA = 13000000u",
             "kEldenFccHoldUA = 0u",
+            "kEldenBattChgCtrlDisable = 0u",
             "PBM_OP_BATTERY_SET",
             "PbmPropChargeControlLimit",
+            "PbmPropBattChgCtrlEn",
             "onTransportReset(",
             "kEldenEmergencySocCenti = 1000u",
             "kEldenOverTempHoldCentiC",
             "kEldenOverTempResumeCentiC",
             "evaluateThermalHold(",
+            "evaluateFirmwareProtection(",
         ):
             if tok not in hdr:
                 errors.append(f"CHARGE LIMIT PATCH REDLINE: EldenChargeLimit.h missing {tok}")
@@ -1221,6 +1225,9 @@ def check_elden_charge_limit_patch(patch_text: str) -> list[str]:
             "eldenForceRestoreSync(",
             "kIOMessageSystemWillPowerOff",
             "kIOMessageSystemWillRestart",
+            "elden-clear-fw-charge-ctrl",
+            "eldenFwCtrlClearReq",
+            "kEldenBattChgCtrlDisable",
         ):
             if tok not in ep_code:
                 errors.append(f"CHARGE LIMIT PATCH REDLINE: ErhaiPower.cpp missing {tok}")
@@ -1228,6 +1235,42 @@ def check_elden_charge_limit_patch(patch_text: str) -> list[str]:
             errors.append(
                 'CHARGE LIMIT PATCH REDLINE: ErhaiPower.cpp missing active PE_parse_boot_argn("elden-charge-ctrl", ...) '
                 '(comment-only mention does not enable charge control!)'
+            )
+        if re.search(r"static\s+bool\s+eldenFwCtrlClearReq\s*=\s*true\b", ep_code):
+            errors.append(
+                "CHARGE LIMIT PATCH REDLINE: eldenFwCtrlClearReq must NOT default to true (never auto-write on boot)"
+            )
+    bm = _extract_patch_section(patch_text, "drivers/soc/power/protocol/BatteryBattmgr.c")
+    if not bm:
+        errors.append("CHARGE LIMIT PATCH REDLINE: missing drivers/soc/power/protocol/BatteryBattmgr.c in source patch")
+    else:
+        bm_active = "\n".join(
+            l[1:] if l.startswith("+") and not l.startswith("+++") else l
+            for l in bm.splitlines()
+            if not (l.startswith("-") and not l.startswith("---"))
+        )
+        bm_code = re.sub(r"/\*[\s\S]*?\*/", "", bm_active)
+        bm_code = re.sub(r"//[^\n]*", "", bm_code)
+        if "PbmPropBattChgCtrlEn && value != 0u) return -2" not in bm_code:
+            errors.append(
+                "CHARGE LIMIT PATCH REDLINE: BatteryBattmgr.c missing value != 0u refusal (-2) for PbmPropBattChgCtrlEn"
+            )
+        if re.search(r"0x61\b|PBM_OP_LENOVO_SET", bm_code):
+            errors.append(
+                "CHARGE LIMIT PATCH REDLINE: BatteryBattmgr.c must NEVER enable Lenovo OEM 0x61 SET"
+            )
+    bw = _extract_patch_section(patch_text, "drivers/soc/power/BatteryWire.h")
+    if bw:
+        bw_active = "\n".join(
+            l[1:] if l.startswith("+") and not l.startswith("+++") else l
+            for l in bw.splitlines()
+            if not (l.startswith("-") and not l.startswith("---"))
+        )
+        bw_code = re.sub(r"/\*[\s\S]*?\*/", "", bw_active)
+        bw_code = re.sub(r"//[^\n]*", "", bw_code)
+        if re.search(r"0x61\b|PBM_OP_LENOVO_SET", bw_code):
+            errors.append(
+                "CHARGE LIMIT PATCH REDLINE: BatteryWire.h must NEVER accept Lenovo OEM 0x61 SET"
             )
     return errors
 
@@ -1279,7 +1322,7 @@ def check_ufs_write_booster_patch(patch_text: str) -> list[str]:
 
 
 def check_cam_af_patch(patch_text: str) -> list[str]:
-    """Enforce Track 2 / Pitfall #53 invariants: GT9764 WL2868C LDO5 under hwLock, AN971 100ms hold, RO EEPROM, NEON CDAF + P-NEG-6."""
+    """Enforce Track 2 / Pitfall #53 invariants: GT9764 WL2868C LDO5 under hwLock, AN971 100ms hold, RO EEPROM, NEON CDAF + Phase 2B/2C Chromatix & P-NEG-6."""
     errors: list[str] = []
     wl = _extract_patch_section(patch_text, "drivers/board/erhai/backlight/EldenWl2868c.h") or ""
     gt = _extract_patch_section(patch_text, "drivers/soc/camera/Gt9764.h") or ""
@@ -1287,13 +1330,19 @@ def check_cam_af_patch(patch_text: str) -> list[str]:
     isp = _extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraIsp.h") or ""
     af = _extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraAf.h") or ""
     cal = _extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraEepromCal.h") or ""
+    cx = _extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraChromatix.h") or ""
+    cli = _extract_patch_section(patch_text, "userland/camera/main.m") or ""
+    ext = _extract_patch_section(patch_text, "userland/camera-extension/ErhaiCameraExtension.m") or ""
     for name, sec, toks in (
         ("EldenWl2868c.h", wl, ("kRegLdo5Vaf", "kSelRearVaf", "powerOnRearWithAf", "powerOffAfOnly")),
         ("Gt9764.h", gt, ("kPowerOffHoldUs", "kAacModeElden", "kAacTimingElden", "softLandAndStandby")),
         ("EldenEeprom.h", ee, ("dumpReadOnly",)),
-        ("ErhaiCameraIsp.h", isp, ("erhaiIspShadePixelCcmFull", "erhaiIspFocusScoreCenter", "erhaiIspRenderSensorCal")),
+        ("ErhaiCameraIsp.h", isp, ("erhaiIspShadePixelCcmFull", "erhaiIspFocusScoreCenter", "erhaiIspRenderSensorCal", "erhaiIspRenderSensorChromatix")),
         ("ErhaiCameraAf.h", af, ("erhaiAfUpdate",)),
         ("ErhaiCameraEepromCal.h", cal, ("erhaiCalCrc16Buypass", "erhaiCalSumMod255", "erhaiCalParseRear", "erhaiCalFinalizeLsc")),
+        ("ErhaiCameraChromatix.h", cx, ("BSD-2-Clause-Patent", "erhaiChromatixBuildUnitLocus", "erhaiChromatixUpdateAwb", "erhaiChromatixInterpCcmQ8", "erhaiChromatixToneLut4096")),
+        ("userland/camera/main.m", cli, ("--no-chromatix",)),
+        ("userland/camera-extension/ErhaiCameraExtension.m", ext, ("ChromatixPipeline",)),
     ):
         if not sec:
             errors.append(f"CAMERA AF PATCH REDLINE: missing {name}")

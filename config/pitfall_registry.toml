@@ -447,7 +447,7 @@ id = 36
 workspace_ids = [38]
 severity = "P0"
 subsystem = "charge_limit_parse_and_thermal"
-summary = "EldenChargeLimit must restrict writes to standard BATTMGR 0x31 prop=10 ({0, 13000000} uA), enforce 45C/42C host thermal hold hysteresis and 13 A forced restore on stop/poweroff/restart/GLINK reset, and verify an active PE_parse_boot_argn(\"elden-charge-ctrl\", ...) call with C/C++ comments stripped (preventing comment-only mentions from silently skipping boot-arg parsing)"
+summary = "EldenChargeLimit must restrict writes to standard BATTMGR 0x31 prop=10 ({0, 13000000} uA) plus explicit one-shot 0x31 prop=24 = 0 (BATT_CHG_CTRL_EN disable only; value!=0 and Lenovo 0x61 SET strictly refused; never auto-written on boot), enforce 45C/42C host thermal hold hysteresis and 13 A forced restore on stop/poweroff/restart/GLINK reset, and verify an active PE_parse_boot_argn(\"elden-charge-ctrl\", ...) call with C/C++ comments stripped (preventing comment-only mentions from silently skipping boot-arg parsing)"
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_elden_charge_limit_patch",

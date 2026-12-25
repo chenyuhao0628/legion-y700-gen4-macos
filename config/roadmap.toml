@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-25"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "d8a1f462"
+baseline_sha8 = "eeb80024"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -150,7 +150,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "USB-C PD/PPS Fast-Charge Survey + 80% Charge Limit & Bypass Power"
-summary = "DONE (87c269a3 -> #89): Verified both full-SOC bypass baseline (11.55 W load, 0 errors) and low-SOC 43%-49% dual-port stock 68W PD/PPS autonomous 2:1 direct-charge (short-edge +49.57 W / +11.90 A, long-edge +50.70 W / +12.05 A net into battery, ~55-59 W wall est., 0 errors, ErhaiPump banned); implemented clean-room EldenChargeLimit.h (0x31 prop=10 {0, 13000000} uA, stop/poweroff/restart/GLINK forced restore) + PowerSourceMap direct-charge telemetry floor + EldenStatus UI."
+summary = "DONE (87c269a3 -> eeb80024 #100): Verified full-SOC bypass, dual-port stock 68W PD/PPS direct-charge (~50W net, ErhaiPump banned), EldenChargeLimit.h (0x31 prop=10 {0, 13000000} uA + forced restore), RO firmware protection observer (0x30 24..26 + 0x60 28..30), Option 2A explicit one-shot 0x31 prop=24=0 clear (0 boot auto-writes, 0x61 refused), and EldenStatus 解除限充 UI (+2.33 A / +9.87 W past 80%->81% & persisted across reboot + s2idle state=3)."
 references = [
   "upstream:drivers/soc/power/SmcChargeLimit.h",
   "ref:unixnu-elden/docs/CHARGING-STATUS.md (BATTMGR_BAT_PROPERTY_SET 0x31 prop=10)",
@@ -454,7 +454,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
-summary = "DONE & verified on hardware (2241dacd -> d8a1f462 #98, 32/32 live selfcheck PASS): BOTH Front GC08A8 (8 MP) AND Rear S5KJNS (12.5 MP 4-in-1) stream at 30 fps via unified Sm8750Camera ABI v2 + Rear GT9764 VCM autofocus (CCI0 m0 @0x0c, WL2868C LDO7/LDO5 under ErhaiBacklight::hwLock, AN971 100 ms, NEON Tenengrad CDAF) + runtime per-unit EEPROM LSC/AWB/AF calibration (ErhaiCameraEepromCal.h: CRC-16/BUYPASS Rear + (sum%255)+1 Front; Rear corner/center 0.473->0.659 +39.3% & AF range 465..805; Front corner/center 0.676->0.992 +46.7%; P-NEG-6 intact; ZeroLeak=Yes 0x80, AW99706 err=0, Wi-Fi 0 faults)."
+summary = "DONE & verified on hardware (2241dacd -> 64d1164e #99, 32/32 live selfcheck PASS): BOTH Front GC08A8 (8 MP) AND Rear S5KJNS (12.5 MP 4-in-1) stream at 30 fps via unified Sm8750Camera ABI v2 + Rear GT9764 VCM autofocus (CCI0 m0 @0x0c, WL2868C LDO7/LDO5 under ErhaiBacklight::hwLock, AN971 100 ms, NEON Tenengrad CDAF) + runtime per-unit EEPROM LSC/AWB/AF calibration (ErhaiCameraEepromCal.h: Rear corner/center +39.3%, Front +46.7%) + Phase 2C userland NEON Chromatix color pipeline (ErhaiCameraChromatix.h: 10-pt EEPROM-warped locus, 16x12 multi-zone AWB, 5-CCT CCM rowSum==256, 257-knot ISO-adaptive 4096 tone LUT; Rear 5698K/Front 5269K, pneg6_mag<=0.0003%, ZeroLeak=Yes 0x80, AW99706 err=0, Wi-Fi 0 faults)."
 references = [
   "ref:elden-linux/kernel/camera (GC08A8, S5KJNS, GT9764 VCM, WL2868C)",
   "ref:unixnu-elden/drivers/EldenCamera",

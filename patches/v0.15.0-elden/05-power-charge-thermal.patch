@@ -552,15 +552,16 @@ index 7a2315b..ac4e3a4 100644
    return 0;
  }
 diff --git a/drivers/soc/power/BatteryWire.h b/drivers/soc/power/BatteryWire.h
-index a413e7c..29a9c1e 100644
+index a413e7c..970dfe3 100644
 --- a/drivers/soc/power/BatteryWire.h
 +++ b/drivers/soc/power/BatteryWire.h
-@@ -22,7 +22,7 @@ static inline int erhai_battery_receive(PbmState *state, const uint8_t *data, ui
+@@ -22,7 +22,8 @@ static inline int erhai_battery_receive(PbmState *state, const uint8_t *data, ui
          if (op == PBM_OP_NOTIFY && type == PBM_TYPE_NOTIFY && length == 16)
              return pagani_bm_receive(state, data, length);
          if (type == PBM_TYPE_REQUEST && length == PBM_REQUEST_BYTES) {
 -            if (op == PBM_OP_BATTERY_GET || op == PBM_OP_USB_GET)
-+            if (op == PBM_OP_BATTERY_GET || op == PBM_OP_USB_GET || op == PBM_OP_WLS_GET)
++            if (op == PBM_OP_BATTERY_GET || op == PBM_OP_USB_GET || op == PBM_OP_WLS_GET ||
++                op == PBM_OP_LENOVO_GET)
                  return pagani_bm_receive(state, data, length);
              if ((op == PBM_OP_BATTERY_SET || op == PBM_OP_USB_SET) &&
                  state->set_in_flight && pbat_le32(data + 12) == state->flight.property)
@@ -579,21 +580,24 @@ index 52222b5..463d9a1 100644
      bool chargeTime(uint64_t now) {
 diff --git a/drivers/soc/power/EldenChargeLimit.h b/drivers/soc/power/EldenChargeLimit.h
 new file mode 100644
-index 0000000..2998b3e
+index 0000000..fe00013
 --- /dev/null
 +++ b/drivers/soc/power/EldenChargeLimit.h
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,517 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room Lenovo TB322FC (elden) charge-limit & bypass state machine over standard
 +// Qualcomm BATTMGR PBM_OP_BATTERY_SET (0x31) prop=10 (BATT_CHG_CTRL_LIM, uA).
 +//
 +// Hard safety invariants:
 +//   - NEVER touches OPlus vendor opcodes, USB SETs, or ErhaiPump (SC8547A stays permanently banned).
-+//   - ONLY ever emits {opcode=0x31, property=10, value in {0, 13000000}}.
++//   - NEVER emits Lenovo OEM 0x61 SETs (stays refused in BatteryBattmgr.c & BatteryWire.h).
++//   - ONLY ever emits {opcode=0x31, property=10, value in {0, 13000000}} for host charge control, OR
++//     {opcode=0x31, property=24, value=0} (standard BATT_CHG_CTRL_EN disable) on an explicit one-shot
++//     user action in Stock mode when hardware readback proves 0x30 prop=24 is latched != 0.
 +//   - Stock FCC ceiling (13000000 uA) preserves stock ADSP StepChgJeit (10000 mA) thermal/JEITA protection.
 +//   - Forces restore to 13000000 uA on stop/reboot/poweroff, PMIC-GLINK disconnect/reconnect,
 +//     return to Stock mode, or emergency low SOC (<= 10.00%).
-+//   - Zero writes in Stock mode when never dirtied.
++//   - Zero automatic writes on boot in Stock mode when never dirtied.
 +#pragma once
 +#include <stdint.h>
 +#include "BatteryBattmgr.h"
@@ -603,12 +607,14 @@ index 0000000..2998b3e
 +
 +constexpr uint32_t kEldenFccStockUA = 13000000u;
 +constexpr uint32_t kEldenFccHoldUA = 0u;
++constexpr uint32_t kEldenBattChgCtrlDisable = 0u;     // 0x31 prop=24 = 0 disables latched FW charge-control
 +constexpr uint32_t kEldenEmergencySocCenti = 1000u;   // 10.00% hard floor: always allow charging
 +constexpr uint32_t kEldenDefaultHysteresisCenti = 400u; // 4.00% band (e.g., 76-80%)
 +constexpr int32_t kEldenOverTempHoldCentiC = 4500;    // 45.00 C host-side secondary thermal hold (backs ADSP JEITA)
 +constexpr int32_t kEldenOverTempResumeCentiC = 4200;  // 42.00 C release hysteresis
 +constexpr uint64_t kEldenWriteCooldownMs = 10000u;
-+constexpr uint32_t kEldenChargeWriteTag = 0x454c444eu; // "ELDN"
++constexpr uint32_t kEldenChargeWriteTag = 0x454c444eu;    // "ELDN"
++constexpr uint32_t kEldenFwCtrlClearWriteTag = 0x454c4657u; // "ELFW"
 +
 +enum class EldenChargeMode : uint8_t {
 +    Stock = 0,       // Stock charging (or custom AppleSMC CHLS / erhai-charge-limit 55..99%)
@@ -641,6 +647,9 @@ index 0000000..2998b3e
 +    int32_t tempCentiC = 2500;      // hundredths of a degree C
 +    EldenChargeMode mode = EldenChargeMode::Stock;
 +    unsigned smcLimit = 0;          // 0, 55..100 from AppleSMC CHLS / erhai-charge-limit
++    bool hasBattCtrlEn = false;     // 0x30 prop=24 readback valid
++    uint32_t battCtrlEn = 0;        // 0x30 prop=24 value (1 = firmware charge-control latched)
++    bool clearFwCtrlRequested = false; // explicit one-shot user request (never set at boot)
 +};
 +
 +struct EldenChargeWrite {
@@ -648,6 +657,7 @@ index 0000000..2998b3e
 +    uint32_t opcode = 0;
 +    uint32_t property = 0;
 +    uint32_t value = 0;
++    uint32_t tag = kEldenChargeWriteTag;
 +};
 +
 +struct EldenChargeControlRequest {
@@ -655,6 +665,8 @@ index 0000000..2998b3e
 +    uint64_t modeValue = 0;
 +    bool hasLimit = false, limitNumber = false;
 +    uint64_t limitValue = 0;
++    bool hasClearFwCtrl = false, clearFwCtrlNumber = false;
++    uint64_t clearFwCtrlValue = 0;  // Must be 1 (explicit one-shot clear of 0x31 prop=24)
 +    bool hasSuspend = false;        // Always rejected on elden (no OPlus input-suspend)
 +};
 +
@@ -662,12 +674,14 @@ index 0000000..2998b3e
 +
 +inline EldenControlAnswer judgeEldenControls(const EldenChargeControlRequest &r, bool ctrlEnabled, bool privileged) {
 +    if (!ctrlEnabled || r.hasSuspend) return EldenControlAnswer::Unsupported;
-+    if (!r.hasMode && !r.hasLimit) return EldenControlAnswer::BadArgument;
++    if (!r.hasMode && !r.hasLimit && !r.hasClearFwCtrl) return EldenControlAnswer::BadArgument;
 +    if (!privileged) return EldenControlAnswer::NotPrivileged;
 +    if (r.hasMode && (!r.modeNumber || !validEldenChargeMode(r.modeValue)))
 +        return EldenControlAnswer::BadArgument;
 +    if (r.hasLimit && (!r.limitNumber || r.limitValue > ChargeModel::kLimitMax ||
 +                       !ChargeModel::validLimit(unsigned(r.limitValue))))
++        return EldenControlAnswer::BadArgument;
++    if (r.hasClearFwCtrl && (!r.clearFwCtrlNumber || r.clearFwCtrlValue != 1u))
 +        return EldenControlAnswer::BadArgument;
 +    return EldenControlAnswer::Apply;
 +}
@@ -679,6 +693,7 @@ index 0000000..2998b3e
 +    bool dirty = false;             // True whenever FCC=0 was sent or may be active in ADSP
 +    bool restorePending = false;    // Sticky restore request after transport reset
 +    bool inFlight = false;
++    uint32_t pendingProperty = PbmPropChargeControlLimit;
 +    uint32_t pendingValue = kEldenFccStockUA;
 +    uint32_t appliedFccUA = kEldenFccStockUA;
 +    uint32_t targetFccUA = kEldenFccStockUA;
@@ -688,16 +703,25 @@ index 0000000..2998b3e
 +    uint32_t writesOk = 0;
 +    uint32_t writesFailed = 0;
 +    int32_t lastResult = 0;
++    uint32_t fwClearWritesSent = 0;
++    uint32_t fwClearWritesOk = 0;
++    uint32_t fwClearWritesFailed = 0;
++    int32_t fwClearLastResult = 0;
 +    EldenChargeMode lastMode = EldenChargeMode::Stock;
 +
 +    bool isHeld() const { return held && dirty && appliedFccUA == kEldenFccHoldUA; }
-+    bool needsRestore() const { return dirty || restorePending || (inFlight && pendingValue == kEldenFccHoldUA); }
++    bool needsRestore() const {
++        return dirty || restorePending ||
++               (inFlight && pendingProperty == PbmPropChargeControlLimit && pendingValue == kEldenFccHoldUA);
++    }
 +
 +    // Called on PMIC-GLINK link drop or charger PD restart.
 +    // Never silently re-latches Bypass across a broken transport; arms restore if dirty.
 +    void onTransportReset(bool /*newPd*/) {
-+        if (inFlight && pendingValue == kEldenFccHoldUA) dirty = true;
++        if (inFlight && pendingProperty == PbmPropChargeControlLimit && pendingValue == kEldenFccHoldUA)
++            dirty = true;
 +        inFlight = false;
++        pendingProperty = PbmPropChargeControlLimit;
 +        backoffUntilMs = 0;
 +        if (dirty) restorePending = true;
 +        held = false;
@@ -818,24 +842,58 @@ index 0000000..2998b3e
 +            if (nowMs < backoffUntilMs) return w;
 +            return emitWrite(kEldenFccHoldUA);
 +        } else {
-+            // Zero writes in Stock when never dirtied.
-+            if (!dirty) return w;
-+            if (nowMs < backoffUntilMs) return w;
-+            return emitWrite(kEldenFccStockUA);
++            // Restore dirty FCC=0 back to 13 A before considering any optional FW clear.
++            if (dirty) {
++                if (nowMs < backoffUntilMs) return w;
++                return emitWrite(kEldenFccStockUA);
++            }
++            // Option 2A: explicit one-shot clear of latched standard BATTMGR 0x30/0x31 prop=24
++            // in unrestricted Stock mode ONLY (never automatic at boot, never during thermal hold/stop).
++            if (in.clearFwCtrlRequested &&
++                in.mode == EldenChargeMode::Stock &&
++                effectiveLimitPct == 0u &&
++                !thermalHeld &&
++                in.telemetryValid &&
++                in.hasBattCtrlEn && in.battCtrlEn != 0u) {
++                if (nowMs < backoffUntilMs) return w;
++                return emitFwCtrlClear();
++            }
++            // Zero writes in Stock when never dirtied and no explicit clear is pending.
++            return w;
 +        }
 +    }
 +
 +    void onSendFailed(uint64_t nowMs) {
 +        if (!inFlight) return;
++        const uint32_t prop = pendingProperty;
 +        inFlight = false;
-+        ++writesFailed;
-+        lastResult = -1;
++        pendingProperty = PbmPropChargeControlLimit;
++        if (prop == PbmPropBattChgCtrlEn) {
++            ++fwClearWritesFailed;
++            fwClearLastResult = -1;
++        } else {
++            ++writesFailed;
++            lastResult = -1;
++        }
 +        backoffUntilMs = nowMs + kEldenWriteCooldownMs;
 +    }
 +
 +    void onAck(int32_t result, uint64_t nowMs) {
 +        if (!inFlight) return;
++        const uint32_t prop = pendingProperty;
 +        inFlight = false;
++        pendingProperty = PbmPropChargeControlLimit;
++        if (prop == PbmPropBattChgCtrlEn) {
++            fwClearLastResult = result;
++            if (result == 0) {
++                ++fwClearWritesOk;
++                backoffUntilMs = 0;
++            } else {
++                ++fwClearWritesFailed;
++                backoffUntilMs = nowMs + kEldenWriteCooldownMs;
++            }
++            return;
++        }
 +        lastResult = result;
 +        if (result == 0) {
 +            ++writesOk;
@@ -863,17 +921,188 @@ index 0000000..2998b3e
 +        w.opcode = PBM_OP_BATTERY_SET;
 +        w.property = PbmPropChargeControlLimit;
 +        w.value = safeVal;
++        w.tag = kEldenChargeWriteTag;
 +        inFlight = true;
++        pendingProperty = PbmPropChargeControlLimit;
 +        pendingValue = safeVal;
 +        if (safeVal == kEldenFccHoldUA) dirty = true;
 +        ++writesSent;
 +        return w;
 +    }
++
++    EldenChargeWrite emitFwCtrlClear() {
++        EldenChargeWrite w = {};
++        w.valid = true;
++        w.opcode = PBM_OP_BATTERY_SET;
++        w.property = PbmPropBattChgCtrlEn;
++        w.value = kEldenBattChgCtrlDisable;
++        w.tag = kEldenFwCtrlClearWriteTag;
++        inFlight = true;
++        pendingProperty = PbmPropBattChgCtrlEn;
++        pendingValue = kEldenBattChgCtrlDisable;
++        ++fwClearWritesSent;
++        return w;
++    }
 +};
++
++// Read-only decoder for TB322FC autonomous firmware charge-protection state:
++//   - Lenovo/Huaqin OEM GET (0x60) prop=28 (charging_enable), prop=29 (normal window), prop=30 (EU window)
++//     where window encoding is enabled*100000 + low*1000 + high (e.g., 176080 = ON 76-80%, 095100 = OFF).
++//   - Standard Qualcomm BATTMGR GET (0x30) prop=24 (BATT_CHG_CTRL_EN), prop=25 (START_THR), prop=26 (END_THR).
++// On TB322FC ADSP, GET 0x60 prop=28 reports effective charging permission (0 whenever an active window holds
++// charging off at or above its start threshold). Active windows are therefore evaluated before falling back to
++// LenovoManualInhibit so prop=28 == 0 inside/above a band preserves the window source and endPct.
++struct EldenLenovoWindow {
++    bool valid = false;
++    bool enabled = false;
++    uint32_t startPct = 0;
++    uint32_t endPct = 0;
++};
++
++inline EldenLenovoWindow decodeLenovoProtectionWindow(uint32_t raw) {
++    EldenLenovoWindow w;
++    const uint32_t en = raw / 100000u;
++    const uint32_t lo = (raw / 1000u) % 100u;
++    const uint32_t hi = raw % 1000u;
++    if (en > 1u || hi > 100u) return w;
++    if (en ? (lo >= hi) : (lo > hi)) return w;
++    w.valid = true;
++    w.enabled = (en == 1u);
++    w.startPct = lo;
++    w.endPct = hi;
++    return w;
++}
++
++enum class EldenFirmwareProtectionSource : uint8_t {
++    None = 0,
++    LenovoManualInhibit = 1,
++    LenovoNormalWindow = 2,
++    LenovoEuWindow = 3,
++    BattmgrChargeCtrl = 4,
++};
++
++inline const char *eldenFirmwareProtectionSourceName(EldenFirmwareProtectionSource src) {
++    switch (src) {
++    case EldenFirmwareProtectionSource::LenovoManualInhibit: return "lenovo-inhibit";
++    case EldenFirmwareProtectionSource::LenovoNormalWindow: return "lenovo-window";
++    case EldenFirmwareProtectionSource::LenovoEuWindow: return "lenovo-eu";
++    case EldenFirmwareProtectionSource::BattmgrChargeCtrl: return "battmgr-ctrl";
++    case EldenFirmwareProtectionSource::None:
++    default: return "none";
++    }
++}
++
++struct EldenFirmwareProtectionInput {
++    bool online = false;
++    bool hostHeld = false;          // EldenChargeLimit::isHeld() (0x31 prop=10 = 0)
++    bool batteryFull = false;       // BatteryStatus == 4 (FULL) or pack naturally full
++    uint32_t socCenti = 0;          // 0..10000 (ADSP compares truncated integer %)
++    int64_t netCurrentUA = 0;       // positive = charging, <= 0 = not charging
++    uint32_t chargeType = 0;        // 1 = POWER_SUPPLY_CHARGE_TYPE_NONE
++    bool hasBattCtrlEn = false;
++    uint32_t battCtrlEn = 0;
++    bool hasBattCtrlStart = false;
++    uint32_t battCtrlStart = 0;
++    bool hasBattCtrlEnd = false;
++    uint32_t battCtrlEnd = 0;
++    bool hasLenovoChgEn = false;
++    uint32_t lenovoChgEn = 1;
++    bool hasLenovoNormal = false;
++    uint32_t lenovoNormalRaw = 0;
++    bool hasLenovoEu = false;
++    uint32_t lenovoEuRaw = 0;
++};
++
++struct EldenFirmwareProtectionState {
++    bool configured = false;        // Firmware protection switch/window is armed in ADSP/gauge
++    bool held = false;              // Firmware protection is actively holding charging off right now
++    uint32_t startPct = 0;
++    uint32_t endPct = 0;
++    EldenFirmwareProtectionSource source = EldenFirmwareProtectionSource::None;
++};
++
++inline EldenFirmwareProtectionState evaluateFirmwareProtection(const EldenFirmwareProtectionInput &in) {
++    EldenFirmwareProtectionState st;
++    const bool socValid = in.socCenti <= 10000u;
++    const uint32_t socPct = socValid ? (in.socCenti / 100u) : 0u;
++    const bool fullNow = in.batteryFull || (socValid && socPct >= 100u);
++    const bool notChargingNow = in.online && !in.hostHeld && !fullNow && in.netCurrentUA <= 0 &&
++                                (in.chargeType == 1u || in.chargeType == 0u);
++    const bool lenovoInhibited = in.hasLenovoChgEn && in.lenovoChgEn == 0u && !fullNow;
++
++    // 1. Lenovo normal protection window (0x60 prop=29).
++    if (in.hasLenovoNormal) {
++        const EldenLenovoWindow w = decodeLenovoProtectionWindow(in.lenovoNormalRaw);
++        if (w.valid && w.enabled && w.endPct < 100u) {
++            if (lenovoInhibited && socValid && socPct < w.startPct) {
++                st.configured = true;
++                st.source = EldenFirmwareProtectionSource::LenovoManualInhibit;
++                st.held = notChargingNow;
++                return st;
++            }
++            st.configured = true;
++            st.startPct = w.startPct;
++            st.endPct = w.endPct;
++            st.source = EldenFirmwareProtectionSource::LenovoNormalWindow;
++            st.held = notChargingNow && socValid && socPct >= w.startPct;
++            return st;
++        }
++    }
++
++    // 2. Lenovo EU protection window (0x60 prop=30).
++    if (in.hasLenovoEu) {
++        const EldenLenovoWindow w = decodeLenovoProtectionWindow(in.lenovoEuRaw);
++        if (w.valid && w.enabled && w.endPct < 100u) {
++            if (lenovoInhibited && socValid && socPct < w.startPct) {
++                st.configured = true;
++                st.source = EldenFirmwareProtectionSource::LenovoManualInhibit;
++                st.held = notChargingNow;
++                return st;
++            }
++            st.configured = true;
++            st.startPct = w.startPct;
++            st.endPct = w.endPct;
++            st.source = EldenFirmwareProtectionSource::LenovoEuWindow;
++            st.held = notChargingNow && socValid && socPct >= w.startPct;
++            return st;
++        }
++    }
++
++    // 3. Standard Qualcomm BATTMGR charge-control switch (0x30 prop=24..26).
++    if (in.hasBattCtrlEn && in.battCtrlEn != 0u && in.hasBattCtrlEnd &&
++        in.battCtrlEnd >= ChargeModel::kLimitMin && in.battCtrlEnd < ChargeModel::kLimitMax) {
++        const uint32_t endPct = in.battCtrlEnd;
++        const uint32_t startPct = (in.hasBattCtrlStart && in.battCtrlStart < endPct)
++                                      ? in.battCtrlStart
++                                      : (endPct > 5u ? endPct - 5u : 0u);
++        if (lenovoInhibited && socValid && socPct < startPct) {
++            st.configured = true;
++            st.source = EldenFirmwareProtectionSource::LenovoManualInhibit;
++            st.held = notChargingNow;
++            return st;
++        }
++        st.configured = true;
++        st.startPct = startPct;
++        st.endPct = endPct;
++        st.source = EldenFirmwareProtectionSource::BattmgrChargeCtrl;
++        st.held = notChargingNow && socValid && socPct >= startPct;
++        return st;
++    }
++
++    // 4. Standalone Lenovo manual inhibit (0x60 prop=28 == 0) with no window armed and pack not full.
++    if (lenovoInhibited) {
++        st.configured = true;
++        st.source = EldenFirmwareProtectionSource::LenovoManualInhibit;
++        st.held = notChargingNow;
++        return st;
++    }
++
++    return st;
++}
 +
 +} // namespace erhaipower
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
-index 1287eca..95dc630 100644
+index 1287eca..dc87c22 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
 +++ b/drivers/soc/power/ErhaiPower.cpp
 @@ -14,6 +14,8 @@
@@ -885,7 +1114,7 @@ index 1287eca..95dc630 100644
  #include <libkern/c++/OSData.h>
  #include <libkern/c++/OSNumber.h>
  #include <libkern/c++/OSDictionary.h>
-@@ -41,6 +43,11 @@ struct Runtime {
+@@ -41,6 +43,12 @@ struct Runtime {
  };
  static Runtime runtime;
  static bool portEvents;
@@ -893,11 +1122,12 @@ index 1287eca..95dc630 100644
 +static uint8_t ucsiConnector = ERHAI_UCSI_CONNECTOR;
 +static bool eldenChargeCtrl;
 +static uint32_t eldenChargeMode;
++static bool eldenFwCtrlClearReq;   // One-shot explicit clear for 0x31 prop=24 = 0 (always false at boot)
 +static IONotifier *powerNotifier;
  // Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
  // keeps the SMC pair in one snapshot.
  static uint64_t chargeState;
-@@ -248,6 +255,7 @@ struct Session {
+@@ -248,6 +256,7 @@ struct Session {
      Sm8750ChargeContract contract;
      UsbcPanState port;
      ChargeModel model;
@@ -905,7 +1135,7 @@ index 1287eca..95dc630 100644
  };
  static Session session;
  static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
-@@ -263,19 +271,28 @@ static void connector(uint64_t now);
+@@ -263,19 +272,29 @@ static void connector(uint64_t now);
  static Facts facts(uint64_t now);
  static void reset(uint32_t epoch, uint32_t pd, bool ready) {
      ChargeModel model = session.model;
@@ -916,6 +1146,7 @@ index 1287eca..95dc630 100644
 -    else model.transportReset();
 +    if (pd != session.pd) { model.firmwareReset(); eldenCharge.onTransportReset(true); }
 +    else { model.transportReset(); eldenCharge.onTransportReset(false); }
++    __atomic_store_n(&eldenFwCtrlClearReq, false, __ATOMIC_RELEASE);
 +    const auto curMode = EldenChargeMode(__atomic_load_n(&eldenChargeMode, __ATOMIC_RELAXED));
 +    const auto nextMode = EldenChargeLimit::modeAfterTransportReset(curMode);
 +    if (nextMode != curMode) __atomic_store_n(&eldenChargeMode, uint32_t(nextMode), __ATOMIC_RELAXED);
@@ -937,7 +1168,7 @@ index 1287eca..95dc630 100644
      session.port.enable = ready && portEvents;
      ++observationGeneration;
      session.subscribe = ready; session.firstQuery = true;
-@@ -321,6 +338,10 @@ static const struct { const char *name; int id; bool signedValue; } measurements
+@@ -321,11 +340,28 @@ static const struct { const char *name; int id; bool signedValue; } measurements
      {"FirmwareChargeLimitUA", PbmChargeLimit, false},
      {"PPSStatusRaw", PbmUsbPpsStatus, false},
      {"PPSGrantMA", PbmUsbPpsMax, false},
@@ -945,10 +1176,28 @@ index 1287eca..95dc630 100644
 +    {"ShortPortVoltageUV", PbmWlsVoltage, false},
 +    {"ShortPortCurrentUA", PbmWlsCurrent, true},
 +    {"ShortPortCurrentMaxUA", PbmWlsCurrentMax, false},
++    {"FirmwareChargeCtrlEnable", PbmChgCtrlEn, false},
++    {"FirmwareChargeCtrlStartPct", PbmChgCtrlStart, false},
++    {"FirmwareChargeCtrlEndPct", PbmChgCtrlEnd, false},
++    {"LenovoChargingEnable", PbmLenovoChgEn, false},
++    {"LenovoProtectionWindow", PbmLenovoBpNormal, false},
++    {"LenovoProtectionWindowEu", PbmLenovoBpEu, false},
  };
  static void clearMeasurements() {
      for (const auto &f : measurements) runtime.service->removeProperty(f.name);
-@@ -344,6 +365,7 @@ static void connector(uint64_t now) {
+     runtime.service->removeProperty("NetChargeCurrentUA");
+     runtime.service->removeProperty("PPSSourceMV"); runtime.service->removeProperty("PPSSourceMA");
++#ifdef ELDEN_POWER_READONLY
++    runtime.service->removeProperty("EldenFirmwareProtectionActive");
++    runtime.service->removeProperty("EldenFirmwareProtectionHeld");
++    runtime.service->removeProperty("EldenFirmwareProtectionStartPct");
++    runtime.service->removeProperty("EldenFirmwareProtectionEndPct");
++    runtime.service->removeProperty("EldenFirmwareProtectionSource");
++#endif
+ }
+ // USB property 33, the PPS source's status as PD reports it: output voltage in 20 mV (bits 15:0) and current in
+ // 50 mA (bits 23:16), all ones when the source does not report it.
+@@ -344,6 +380,7 @@ static void connector(uint64_t now) {
      flag("ConnectorStatusKnown", status); flag("AdapterContractKnown", known);
      number("SourcePDOOrigin", c.pdo_origin); number("UCSIStage", c.stage); number("UCSIError", (uint32_t)c.last_error);
      number("UCSITimeouts", c.timeouts); number("UCSIReadReplies", c.read_replies);
@@ -956,19 +1205,47 @@ index 1287eca..95dc630 100644
      number("UCSIStatusUptimeMS", c.updated_ms, 64);
      if (status) {
          flag("USBConnected", c.connected); flag("USBSink", c.connected && c.sink);
-@@ -383,7 +405,11 @@ static void sample(uint64_t now) {
+@@ -383,7 +420,39 @@ static void sample(uint64_t now) {
      view.modelKnown = usbDecided;
      view.online = m.online;
      view.holding = m.holdSince;
 +#ifdef ELDEN_POWER_READONLY
-+    view.limitHeld = eldenChargeCtrl ? session.eldenCharge.isHeld() : false;
++    number("FirmwareProtectionProbeErrors", b.optional_errors);
++    const bool hostHeld = eldenChargeCtrl ? session.eldenCharge.isHeld() : false;
++    EldenFirmwareProtectionInput fwIn;
++    fwIn.online = (pagani_bm_has(&b, PbmUsbOnline) && b.value[PbmUsbOnline] != 0) ||
++                  (pagani_bm_has(&b, PbmWlsOnline) && b.value[PbmWlsOnline] != 0);
++    fwIn.hostHeld = hostHeld;
++    fwIn.batteryFull = pagani_bm_has(&b, PbmStatus) && b.value[PbmStatus] == 4;
++    fwIn.socCenti = (pagani_bm_has(&b, PbmCapacity) && b.value[PbmCapacity] >= 0) ? uint32_t(b.value[PbmCapacity]) : 10001u;
++    fwIn.netCurrentUA = pagani_bm_has(&b, PbmCurrent) ? -(int64_t)b.value[PbmCurrent] : 0;
++    fwIn.chargeType = pagani_bm_has(&b, PbmChargeType) ? uint32_t(b.value[PbmChargeType]) : 0u;
++    fwIn.hasBattCtrlEn = pagani_bm_has(&b, PbmChgCtrlEn) != 0;
++    fwIn.battCtrlEn = fwIn.hasBattCtrlEn ? uint32_t(b.value[PbmChgCtrlEn]) : 0u;
++    fwIn.hasBattCtrlStart = pagani_bm_has(&b, PbmChgCtrlStart) != 0;
++    fwIn.battCtrlStart = fwIn.hasBattCtrlStart ? uint32_t(b.value[PbmChgCtrlStart]) : 0u;
++    fwIn.hasBattCtrlEnd = pagani_bm_has(&b, PbmChgCtrlEnd) != 0;
++    fwIn.battCtrlEnd = fwIn.hasBattCtrlEnd ? uint32_t(b.value[PbmChgCtrlEnd]) : 0u;
++    fwIn.hasLenovoChgEn = pagani_bm_has(&b, PbmLenovoChgEn) != 0;
++    fwIn.lenovoChgEn = fwIn.hasLenovoChgEn ? uint32_t(b.value[PbmLenovoChgEn]) : 1u;
++    fwIn.hasLenovoNormal = pagani_bm_has(&b, PbmLenovoBpNormal) != 0;
++    fwIn.lenovoNormalRaw = fwIn.hasLenovoNormal ? uint32_t(b.value[PbmLenovoBpNormal]) : 0u;
++    fwIn.hasLenovoEu = pagani_bm_has(&b, PbmLenovoBpEu) != 0;
++    fwIn.lenovoEuRaw = fwIn.hasLenovoEu ? uint32_t(b.value[PbmLenovoBpEu]) : 0u;
++    const EldenFirmwareProtectionState fwProt = evaluateFirmwareProtection(fwIn);
++    flag("EldenFirmwareProtectionActive", fwProt.configured);
++    flag("EldenFirmwareProtectionHeld", fwProt.held);
++    number("EldenFirmwareProtectionStartPct", fwProt.startPct);
++    number("EldenFirmwareProtectionEndPct", fwProt.endPct);
++    runtime.service->setProperty("EldenFirmwareProtectionSource", eldenFirmwareProtectionSourceName(fwProt.source));
++    view.limitHeld = hostHeld || fwProt.held;
 +#else
      view.limitHeld = m.held;
 +#endif
      static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
                    uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
                    uint8_t(Supply::Qc9) == PathQc9, "ChargePath matches Supply::Path");
-@@ -603,7 +629,7 @@ static void keepAwake(bool want) {
+@@ -603,7 +672,7 @@ static void keepAwake(bool want) {
  
  /* One decision per finished battery manager cycle, never with a write in
   * flight, and only on a cycle that started after the last write ended. */
@@ -977,7 +1254,7 @@ index 1287eca..95dc630 100644
      Session &s = session;
      PbmState &b = s.battery;
      ChargeModel &m = s.model;
-@@ -633,6 +659,104 @@ static void charge(uint64_t now) {
+@@ -633,6 +702,131 @@ static void charge(uint64_t now) {
      telemetry(clock);
  }
  
@@ -997,6 +1274,11 @@ index 1287eca..95dc630 100644
 +    number("EldenChargeWritesOk", ec.writesOk);
 +    number("EldenChargeWritesFailed", ec.writesFailed);
 +    number("EldenChargeLastResult", uint64_t(int64_t(ec.lastResult)), 64);
++    flag("EldenFwCtrlClearPending", __atomic_load_n(&eldenFwCtrlClearReq, __ATOMIC_RELAXED));
++    number("EldenFwCtrlClearWritesSent", ec.fwClearWritesSent);
++    number("EldenFwCtrlClearWritesOk", ec.fwClearWritesOk);
++    number("EldenFwCtrlClearWritesFailed", ec.fwClearWritesFailed);
++    number("EldenFwCtrlClearLastResult", uint64_t(int64_t(ec.fwClearLastResult)), 64);
 +}
 +
 +static void eldenChargeStep(uint64_t now) {
@@ -1006,11 +1288,19 @@ index 1287eca..95dc630 100644
 +    if (b.last_set_done != s.setDone) {
 +        s.setDone = b.last_set_done;
 +        const PbmSet &w = b.last_set;
-+        if (w.tag == kEldenChargeWriteTag &&
-+            w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropChargeControlLimit) {
++        const bool isEldenFccAck = (w.tag == kEldenChargeWriteTag &&
++                                    w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropChargeControlLimit);
++        const bool isEldenFwClearAck = (w.tag == kEldenFwCtrlClearWriteTag &&
++                                        w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropBattChgCtrlEn);
++        if (isEldenFccAck || isEldenFwClearAck) {
 +            ec.onAck(b.last_set_result, now);
-+            IOLog("EldenChargeLimit: ack fcc=%u uA result=%d dirty=%d held=%d\n",
-+                  w.value, b.last_set_result, ec.dirty ? 1 : 0, ec.isHeld() ? 1 : 0);
++            IOLog("EldenChargeLimit: ack prop=%u val=%u result=%d dirty=%d held=%d\n",
++                  w.property, w.value, b.last_set_result, ec.dirty ? 1 : 0, ec.isHeld() ? 1 : 0);
++            if (isEldenFwClearAck) {
++                pagani_bm_refresh(&b, 1);
++                s.slowRefresh = 0;
++                s.refresh = 0;
++            }
 +            IOLockLock(runtime.lock);
 +            IOLockWakeup(runtime.lock, &pdStop, false);
 +            IOLockUnlock(runtime.lock);
@@ -1029,6 +1319,13 @@ index 1287eca..95dc630 100644
 +    const bool hasVolt = pagani_bm_has(&b, PbmVoltage) && v[PbmVoltage] > 0;
 +    const bool usbOn = pagani_bm_has(&b, PbmUsbOnline) && v[PbmUsbOnline] != 0;
 +    const bool wlsOn = pagani_bm_has(&b, PbmWlsOnline) && v[PbmWlsOnline] != 0;
++    const bool hasBattCtrlEn = pagani_bm_has(&b, PbmChgCtrlEn) != 0;
++    const uint32_t battCtrlEn = hasBattCtrlEn ? uint32_t(v[PbmChgCtrlEn]) : 0u;
++    bool clearFwReq = __atomic_load_n(&eldenFwCtrlClearReq, __ATOMIC_ACQUIRE);
++    if (clearFwReq && hasBattCtrlEn && battCtrlEn == 0u) {
++        __atomic_store_n(&eldenFwCtrlClearReq, false, __ATOMIC_RELEASE);
++        clearFwReq = false;
++    }
 +
 +    EldenChargeInput in;
 +    in.enabled = eldenChargeCtrl;
@@ -1040,15 +1337,22 @@ index 1287eca..95dc630 100644
 +    in.tempCentiC = pagani_bm_has(&b, PbmTemperature) ? v[PbmTemperature] : 2500;
 +    in.mode = EldenChargeMode(__atomic_load_n(&eldenChargeMode, __ATOMIC_RELAXED));
 +    in.smcLimit = chargeLimitNow();
++    in.hasBattCtrlEn = hasBattCtrlEn;
++    in.battCtrlEn = battCtrlEn;
++    in.clearFwCtrlRequested = clearFwReq;
 +
 +    const EldenChargeWrite w = ec.decide(in, now);
-+    if (w.valid && w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropChargeControlLimit &&
-+        (w.value == kEldenFccHoldUA || w.value == kEldenFccStockUA)) {
-+        if (pagani_bm_set(&b, w.opcode, w.property, w.value, kEldenChargeWriteTag)) {
++    const bool fccWrite = (w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropChargeControlLimit &&
++                           (w.value == kEldenFccHoldUA || w.value == kEldenFccStockUA));
++    const bool fwClearWrite = (w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropBattChgCtrlEn &&
++                               w.value == kEldenBattChgCtrlDisable);
++    if (w.valid && (fccWrite || fwClearWrite)) {
++        if (fwClearWrite) __atomic_store_n(&eldenFwCtrlClearReq, false, __ATOMIC_RELEASE);
++        if (pagani_bm_set(&b, w.opcode, w.property, w.value, w.tag)) {
 +            ec.onSendFailed(now);
 +        } else {
-+            IOLog("EldenChargeLimit: set fcc=%u uA mode=%s soc=%u online=%d stop=%d\n",
-+                  w.value, eldenChargeModeName(in.mode), in.socCenti, in.online ? 1 : 0, in.stopping ? 1 : 0);
++            IOLog("EldenChargeLimit: set prop=%u val=%u mode=%s soc=%u online=%d stop=%d\n",
++                  w.property, w.value, eldenChargeModeName(in.mode), in.socCenti, in.online ? 1 : 0, in.stopping ? 1 : 0);
 +        }
 +    }
 +    publishEldenChargeTelemetry();
@@ -1082,7 +1386,19 @@ index 1287eca..95dc630 100644
  static void pump(uint64_t now) {
      Session &s = session;
      PbmState &b = s.battery;
-@@ -686,7 +810,7 @@ static void pump(uint64_t now) {
+@@ -644,7 +838,10 @@ static void pump(uint64_t now) {
+     pumpLink.recheck = false;
+     refreshNow = false;
+     IOLockUnlock(runtime.lock);
+-    if (recheck) s.refresh = 0;
++    if (recheck) {
++        s.refresh = 0;
++        s.slowRefresh = 0;
++    }
+     if (portEvents) {
+         uint8_t pending = s.port.pending;
+         uint8_t enable = s.port.enable;
+@@ -686,7 +883,7 @@ static void pump(uint64_t now) {
          }
          if (now >= relinkAt) {
              sm8750_contract_link(&c, true);
@@ -1091,7 +1407,7 @@ index 1287eca..95dc630 100644
              ++relinks; relinkAt = 0;
          }
      } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
-@@ -697,6 +821,17 @@ static void pump(uint64_t now) {
+@@ -697,6 +894,17 @@ static void pump(uint64_t now) {
      // Decide first, so what is published is what was decided on this cycle.
      const bool completed = b.cycles_done != s.completed;
      s.completed = b.cycles_done;
@@ -1109,7 +1425,7 @@ index 1287eca..95dc630 100644
      charge(now);
      if (completed) sample(now);
      /* If UCSI lacks GET_PDOS, read the board's source objects between two
-@@ -715,6 +850,7 @@ static void pump(uint64_t now) {
+@@ -715,6 +923,7 @@ static void pump(uint64_t now) {
          unsigned n = sm8750_contract_next(&c, now, bytes);
          if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
      }
@@ -1117,7 +1433,7 @@ index 1287eca..95dc630 100644
      if (!s.readingPdos && (!verify || s.attemptedPdos)) {
          unsigned n = pagani_bm_next(&b, bytes);
          if (n) {
-@@ -733,7 +869,7 @@ static void pump(uint64_t now) {
+@@ -733,7 +942,7 @@ static void pump(uint64_t now) {
   * percent, the temperature rounded to 0.1 C; no voltage, an impossible
   * capacity or the firmware's invalid current is no reading). A changed want
   * wakes the pump thread, outside the lock. */
@@ -1126,7 +1442,7 @@ index 1287eca..95dc630 100644
      const PbmState &b = session.battery;
      const int32_t *v = b.value;
      auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
-@@ -776,7 +912,7 @@ static void publishPresence() {
+@@ -776,7 +985,7 @@ static void publishPresence() {
      port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
  }
  
@@ -1135,7 +1451,7 @@ index 1287eca..95dc630 100644
      IOLockLock(runtime.lock);
      const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
      IOLockUnlock(runtime.lock);
-@@ -832,12 +968,14 @@ static void worker(void *, wait_result_t) {
+@@ -832,12 +1041,14 @@ static void worker(void *, wait_result_t) {
          }
          uint64_t now = uptimeMs();
          if (ready) pump(now);
@@ -1151,7 +1467,7 @@ index 1287eca..95dc630 100644
              observation = sm8750_usbc_observe(&session.contract, true, ready, now);
              observation.generation = observationGeneration;
              observationPD = session.pd;
-@@ -896,7 +1034,7 @@ static void worker(void *, wait_result_t) {
+@@ -896,7 +1107,7 @@ static void worker(void *, wait_result_t) {
                  if (c.reset_ms) c.reset_ms += slept;
                  if (ready && c.quarantined) {
                      sm8750_contract_link(&c, true);
@@ -1160,7 +1476,7 @@ index 1287eca..95dc630 100644
                  }
                  session.refresh = 0;
                  session.slowRefresh = 0;
-@@ -915,6 +1053,18 @@ static bool start(IOService *service) {
+@@ -915,6 +1126,18 @@ static bool start(IOService *service) {
      uint32_t events = 1;
      PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
      portEvents = events != 0;
@@ -1179,7 +1495,7 @@ index 1287eca..95dc630 100644
      unsigned bootLimit = 0;
      PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
      chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
-@@ -944,6 +1094,15 @@ static bool start(IOService *service) {
+@@ -944,6 +1167,15 @@ static bool start(IOService *service) {
      service->registerService();
      if (!erhai_smc_start(service))
          IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
@@ -1195,7 +1511,7 @@ index 1287eca..95dc630 100644
      return true;
  }
  }
-@@ -960,11 +1119,53 @@ class ErhaiPower : public IOService {
+@@ -960,11 +1192,69 @@ class ErhaiPower : public IOService {
      OSDeclareDefaultStructors(ErhaiPower)
  public:
      void stop(IOService *provider) override {
@@ -1217,14 +1533,18 @@ index 1287eca..95dc630 100644
 +        if (!ed) return kIOReturnBadArgument;
 +        OSObject *modeObj = ed->getObject("elden-charge-mode");
 +        OSObject *limObj = ed->getObject("erhai-charge-limit");
++        OSObject *clearFwObj = ed->getObject("elden-clear-fw-charge-ctrl");
 +        OSObject *suspObj = ed->getObject("erhai-input-suspend");
 +        OSNumber *modeNum = OSDynamicCast(OSNumber, modeObj);
 +        OSNumber *limNum = OSDynamicCast(OSNumber, limObj);
++        OSNumber *clearFwNum = OSDynamicCast(OSNumber, clearFwObj);
 +        erhaipower::EldenChargeControlRequest req;
 +        req.hasMode = modeObj != nullptr; req.modeNumber = modeNum != nullptr;
 +        req.modeValue = modeNum ? modeNum->unsigned64BitValue() : 0;
 +        req.hasLimit = limObj != nullptr; req.limitNumber = limNum != nullptr;
 +        req.limitValue = limNum ? limNum->unsigned64BitValue() : 0;
++        req.hasClearFwCtrl = clearFwObj != nullptr; req.clearFwCtrlNumber = clearFwNum != nullptr;
++        req.clearFwCtrlValue = clearFwNum ? clearFwNum->unsigned64BitValue() : 0;
 +        req.hasSuspend = suspObj != nullptr;
 +        const bool priv = callerPrivilege(current_task()) != CallerPrivilege::None;
 +        switch (erhaipower::judgeEldenControls(req, erhaipower::eldenChargeCtrl, priv)) {
@@ -1243,6 +1563,18 @@ index 1287eca..95dc630 100644
 +            }
 +        }
 +        if (req.hasLimit) erhaipower::storeChargeLimit(unsigned(req.limitValue));
++        const auto curMode = erhaipower::EldenChargeMode(__atomic_load_n(&erhaipower::eldenChargeMode, __ATOMIC_RELAXED));
++        const unsigned curLim = erhaipower::chargeLimitNow();
++        const bool unrestrictedStock = (curMode == erhaipower::EldenChargeMode::Stock) &&
++                                       (curLim == 0u || curLim == erhaipower::ChargeModel::kLimitMax);
++        const bool explicitStockAction = req.hasClearFwCtrl ||
++                                         (req.hasMode && curMode == erhaipower::EldenChargeMode::Stock) ||
++                                         (req.hasLimit && (req.limitValue == 0u || req.limitValue == erhaipower::ChargeModel::kLimitMax));
++        if (explicitStockAction && unrestrictedStock) {
++            __atomic_store_n(&erhaipower::eldenFwCtrlClearReq, true, __ATOMIC_RELEASE);
++        } else {
++            __atomic_store_n(&erhaipower::eldenFwCtrlClearReq, false, __ATOMIC_RELEASE);
++        }
 +        erhaipower::wakeWorker();
 +        return kIOReturnSuccess;
 +#endif
@@ -1549,10 +1881,18 @@ index 66dba9b..4480d5e 100644
 +    defines=power_defs,
      descriptor=here/'ErhaiPower.json')
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.c b/drivers/soc/power/protocol/BatteryBattmgr.c
-index f4b2352..a434def 100644
+index f4b2352..a5cab12 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.c
 +++ b/drivers/soc/power/protocol/BatteryBattmgr.c
-@@ -35,7 +35,11 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
+@@ -11,6 +11,7 @@
+ #define F_SLOW 1u        /* only in slow cycles (values that hardly change) */
+ #define F_PROBE 2u       /* only while the layout is not known for certain */
+ #define F_LAYOUT 4u      /* the number depends on the layout: not read while it is unknown */
++#define F_OPTIONAL 8u    /* optional read-only telemetry: non-zero firmware result tracks optional_errors only */
+ #define NO_CYCLE 0xffu
+ #define UNDECIDED_LIMIT 3u
+ 
+@@ -35,7 +36,11 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
      [PbmChargeCounter] = {PBM_OP_BATTERY_GET, 14, 15, F_LAYOUT},
      [PbmTimeToFull] = {PBM_OP_BATTERY_GET, 19, 20, F_LAYOUT},
      [PbmTimeToEmpty] = {PBM_OP_BATTERY_GET, 20, 21, F_LAYOUT},
@@ -1564,7 +1904,7 @@ index f4b2352..a434def 100644
      [PbmCycles] = {PBM_OP_BATTERY_GET, 15, 16, F_LAYOUT | F_SLOW},
      [PbmDesign] = {PBM_OP_BATTERY_GET, 16, 17, F_LAYOUT | F_SLOW},
      [PbmFull] = {PBM_OP_BATTERY_GET, 17, 18, F_LAYOUT | F_SLOW},
-@@ -50,12 +54,29 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
+@@ -50,12 +55,42 @@ static const struct {uint8_t opcode, oplus, qti, flags;} kFields[PbmFields] = {
      [PbmProbe12] = {PBM_OP_BATTERY_GET, 12, 12, F_PROBE},
      [PbmProbe13] = {PBM_OP_BATTERY_GET, 13, 13, F_PROBE},
      [PbmChargeLimitMax] = {PBM_OP_BATTERY_GET, 11, 11, F_SLOW},
@@ -1579,6 +1919,13 @@ index f4b2352..a434def 100644
 +    [PbmWlsVoltage] = {PBM_OP_WLS_GET, 1, 1, 0},
 +    [PbmWlsCurrent] = {PBM_OP_WLS_GET, 3, 3, 0},
 +    [PbmWlsCurrentMax] = {PBM_OP_WLS_GET, 8, 8, 0},
++    /* Read-only TB322FC firmware charge-protection telemetry (standard 0x30 props 24..26 + Lenovo 0x60 props 28..30). */
++    [PbmChgCtrlEn] = {PBM_OP_BATTERY_GET, 24, 24, F_SLOW | F_OPTIONAL},
++    [PbmChgCtrlStart] = {PBM_OP_BATTERY_GET, 25, 25, F_SLOW | F_OPTIONAL},
++    [PbmChgCtrlEnd] = {PBM_OP_BATTERY_GET, 26, 26, F_SLOW | F_OPTIONAL},
++    [PbmLenovoChgEn] = {PBM_OP_LENOVO_GET, 28, 28, F_SLOW | F_OPTIONAL},
++    [PbmLenovoBpNormal] = {PBM_OP_LENOVO_GET, 29, 29, F_SLOW | F_OPTIONAL},
++    [PbmLenovoBpEu] = {PBM_OP_LENOVO_GET, 30, 30, F_SLOW | F_OPTIONAL},
 +#else
      [PbmAuth] = {PBM_OP_BATTERY_GET, 30, NA, F_LAYOUT | F_SLOW},
      [PbmHmac] = {PBM_OP_BATTERY_GET, 40, NA, F_LAYOUT | F_SLOW},
@@ -1590,36 +1937,94 @@ index f4b2352..a434def 100644
 +    [PbmWlsVoltage] = {PBM_OP_WLS_GET, NA, NA, 0},
 +    [PbmWlsCurrent] = {PBM_OP_WLS_GET, NA, NA, 0},
 +    [PbmWlsCurrentMax] = {PBM_OP_WLS_GET, NA, NA, 0},
++    [PbmChgCtrlEn] = {PBM_OP_BATTERY_GET, NA, NA, F_SLOW | F_OPTIONAL},
++    [PbmChgCtrlStart] = {PBM_OP_BATTERY_GET, NA, NA, F_SLOW | F_OPTIONAL},
++    [PbmChgCtrlEnd] = {PBM_OP_BATTERY_GET, NA, NA, F_SLOW | F_OPTIONAL},
++    [PbmLenovoChgEn] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
++    [PbmLenovoBpNormal] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
++    [PbmLenovoBpEu] = {PBM_OP_LENOVO_GET, NA, NA, F_SLOW | F_OPTIONAL},
 +#endif
  };
  
  static void header(uint8_t *out, uint32_t type, uint32_t opcode)
+@@ -191,6 +226,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
+                           property == PbmPropOplusOtgVbus || property == PbmPropOplusOtgCurrent));
+     if (opcode != PBM_OP_BATTERY_SET) return 0;
+     if (property == PbmPropFloatVoltage || property == PbmPropChargeControlLimit) return 1;
++#ifdef ELDEN_POWER_READONLY
++    /* TB322FC Option 2A: allow clearing standard Qualcomm BATT_CHG_CTRL_EN (value==0 checked in pagani_bm_set). */
++    if (property == PbmPropBattChgCtrlEn) return 1;
++#endif
+     return oplus && (property == PbmPropOplusChargeEnable || property == PbmPropOplusSetPdo ||
+                      property == PbmPropOplusFullPara || property == PbmPropOplusSetFull ||
+                      property == PbmPropOplusSetQc || property == PbmPropOplusFastchgAllow);
+@@ -199,6 +238,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
+ int pagani_bm_set(PbmState *b, uint32_t opcode, uint32_t property, uint32_t value, uint32_t tag)
+ {
+     if (!set_allowed(b, opcode, property)) return -2;
++#ifdef ELDEN_POWER_READONLY
++    /* TB322FC safety redline: BATT_CHG_CTRL_EN (0x31 prop=24) may ONLY be cleared (value == 0). */
++    if (opcode == PBM_OP_BATTERY_SET && property == PbmPropBattChgCtrlEn && value != 0u) return -2;
++#endif
+     if (b->queued >= PBM_PENDING_SETS) {b->sets_dropped++; return -1;}
+     PbmSet *s = &b->queue[b->queued++];
+     s->opcode = opcode;
+@@ -282,7 +325,8 @@ int pagani_bm_receive(PbmState *b, const uint8_t *data, uint32_t length)
+     if (opcode != kFields[b->cursor].opcode || property != pagani_bm_property(b, b->cursor)) {b->ignored++; return PbmIgnored;}
+     b->responses++;
+     if (result) {
+-        b->errors++;
++        if (kFields[b->cursor].flags & F_OPTIONAL) b->optional_errors++;
++        else b->errors++;
+         b->valid &= ~pagani_bm_bit(b->cursor);
+     } else {
+         b->value[b->cursor] = (int32_t)value;
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.h b/drivers/soc/power/protocol/BatteryBattmgr.h
-index 57a98f6..c29aa84 100644
+index 57a98f6..07b0e75 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.h
 +++ b/drivers/soc/power/protocol/BatteryBattmgr.h
-@@ -33,6 +33,7 @@ extern "C" {
+@@ -33,6 +33,8 @@ extern "C" {
  #define PBM_OP_BATTERY_SET 0x31u
  #define PBM_OP_USB_GET 0x32u
  #define PBM_OP_USB_SET 0x33u
 +#define PBM_OP_WLS_GET 0x34u
++#define PBM_OP_LENOVO_GET 0x60u     /* read-only Lenovo/Huaqin OEM GET channel on TB322FC (0x61 SET stays refused) */
  #define PBM_REQUEST_BYTES 24u
  #define PBM_NOTIFY_REQUEST_BYTES 28u
  #define PBM_MESSAGE_MAX 64u         /* the longest message this codec reads (answers are 24 bytes, notifications 16) */
-@@ -74,6 +75,7 @@ enum {
+@@ -45,6 +47,7 @@ enum {PbmLayoutUnknown = 0, PbmLayoutOplus = 1, PbmLayoutQti = 2};
+ enum {
+     PbmPropFloatVoltage = 8,        /* battery: float voltage, mV */
+     PbmPropChargeControlLimit = 10, /* battery: charge current limit, uA (the kernel's "charge control limit" in microamperes) */
++    PbmPropBattChgCtrlEn = 24,      /* battery, QTI/TB322FC standard: BATT_CHG_CTRL_EN (0 disables latched FW charge-control) */
+     PbmPropOplusChargeEnable = 24,  /* battery, OPLUS layout only: BATT_CHG_EN 0/1 */
+     PbmPropOplusSetPdo = 25,        /* battery, OPLUS layout only: fixed PDO voltage, mV */
+     PbmPropOplusFullPara = 48,      /* battery, OPLUS layout only: gauge full parameters (temperature region, FFC stage) */
+@@ -74,6 +77,9 @@ enum {
      PbmTemperature, PbmChargeCounter, PbmTimeToFull, PbmTimeToEmpty, PbmChargeEnable, PbmCycles, PbmDesign, PbmFull,
      PbmUsbOnline, PbmUsbVoltage, PbmUsbCurrent, PbmUsbCurrentMax, PbmUsbInputLimit, PbmUsbType, PbmUsbAdapter, PbmUsbRealType,
      PbmProbe12, PbmProbe13, PbmChargeLimitMax, PbmAuth, PbmHmac, PbmUsbCid, PbmUsbFastType, PbmUsbPpsStatus, PbmUsbPpsMax,
 +    PbmWlsOnline, PbmWlsVoltage, PbmWlsCurrent, PbmWlsCurrentMax,
++    PbmChgCtrlEn, PbmChgCtrlStart, PbmChgCtrlEnd,
++    PbmLenovoChgEn, PbmLenovoBpNormal, PbmLenovoBpEu,
      PbmFields
  };
  
+@@ -87,7 +93,7 @@ typedef struct {
+     uint64_t valid;                 /* bit per field: answered without error in the last cycle that read it */
+     uint8_t cursor, in_flight, slow_due, layout, layout_assumed, enabled;
+     uint32_t refresh_wanted;        /* a notification or a set asked for a new cycle while one ran (2: a slow one) */
+-    uint32_t cycles_done, responses, notifications, errors, timeouts, ignored, undecided_cycles;
++    uint32_t cycles_done, responses, notifications, errors, optional_errors, timeouts, ignored, undecided_cycles;
+     int last_timeout;               /* the field the last timeout skipped, -1 none */
+     uint32_t last_notification;
+     /* writes: queued, then one in flight (fields wait meanwhile) */
 diff --git a/drivers/soc/power/tests/elden_charge_limit.cpp b/drivers/soc/power/tests/elden_charge_limit.cpp
 new file mode 100644
-index 0000000..d2ebe4c
+index 0000000..80f0a37
 --- /dev/null
 +++ b/drivers/soc/power/tests/elden_charge_limit.cpp
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,530 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for Lenovo TB322FC EldenChargeLimit (0x31 prop=10) state machine.
 +// Build: c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I.. -I../protocol elden_charge_limit.cpp -o /tmp/test_elden_charge_limit && /tmp/test_elden_charge_limit
@@ -1910,7 +2315,244 @@ index 0000000..d2ebe4c
 +        assert(!ctrl.isHeld() && !ctrl.thermalHeld);
 +    }
 +
-+    printf("PASS: all 10 EldenChargeLimit host unit test suites passed!\n");
++    // 11. TB322FC Lenovo protection window decoding (en*100000 + low*1000 + high).
++    {
++        auto off = decodeLenovoProtectionWindow(95100u);
++        assert(off.valid && !off.enabled && off.startPct == 95u && off.endPct == 100u);
++
++        auto lim80 = decodeLenovoProtectionWindow(176080u);
++        assert(lim80.valid && lim80.enabled && lim80.startPct == 76u && lim80.endPct == 80u);
++
++        auto w4060 = decodeLenovoProtectionWindow(140060u);
++        assert(w4060.valid && w4060.enabled && w4060.startPct == 40u && w4060.endPct == 60u);
++
++        // Invalid encodings rejected
++        assert(!decodeLenovoProtectionWindow(276080u).valid); // en=2
++        assert(!decodeLenovoProtectionWindow(180080u).valid); // enabled with low==high
++        assert(!decodeLenovoProtectionWindow(185080u).valid); // enabled with low>high
++        assert(!decodeLenovoProtectionWindow(176105u).valid); // high>100
++        assert(!decodeLenovoProtectionWindow(99090u).valid);  // disabled with low>high
++    }
++
++    // 12. Autonomous TB322FC firmware protection evaluation (matches live #38/#40/#44 signature).
++    {
++        // Real TB322FC hardware case: Lenovo 76-80% normal window holding at 79% reports BOTH
++        // prop=29=176080 AND prop=28=0 (effective charging permission), ChargeType=1 (NONE), net=0 mA.
++        // Must classify as LenovoNormalWindow (endPct=80, held=true), NOT LenovoManualInhibit!
++        EldenFirmwareProtectionInput fi;
++        fi.online = true;
++        fi.socCenti = 7900u;
++        fi.netCurrentUA = 0;
++        fi.chargeType = 1u;
++        fi.hasLenovoChgEn = true; fi.lenovoChgEn = 0u;
++        fi.hasLenovoNormal = true; fi.lenovoNormalRaw = 176080u;
++        auto st = evaluateFirmwareProtection(fi);
++        assert(st.configured && st.held);
++        assert(st.source == EldenFirmwareProtectionSource::LenovoNormalWindow);
++        assert(st.startPct == 76u && st.endPct == 80u);
++
++        // Same normal window with prop=28=0 BELOW start threshold (50% < 76%) -> LenovoManualInhibit!
++        fi.socCenti = 5000u;
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && st.held);
++        assert(st.source == EldenFirmwareProtectionSource::LenovoManualInhibit);
++        assert(st.startPct == 0u && st.endPct == 0u);
++
++        // While actively charging up to 80% (79%, +1500 mA, ChargeType=3 FAST, prop=28=1): configured=true, held=false!
++        fi.socCenti = 7900u;
++        fi.lenovoChgEn = 1u;
++        fi.netCurrentUA = 1500000;
++        fi.chargeType = 3u;
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && !st.held && st.endPct == 80u);
++        assert(st.source == EldenFirmwareProtectionSource::LenovoNormalWindow);
++
++        // Below start threshold (72%, not charging, prop=28=1): configured=true, held=false
++        fi.socCenti = 7200u;
++        fi.netCurrentUA = 0;
++        fi.chargeType = 1u;
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && !st.held && st.source == EldenFirmwareProtectionSource::LenovoNormalWindow);
++
++        // Host EldenChargeLimit holding takes visual precedence (fwProt.held=false so UI doesn't mislabel)
++        fi.socCenti = 7900u;
++        fi.lenovoChgEn = 0u;
++        fi.hostHeld = true;
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && !st.held && st.source == EldenFirmwareProtectionSource::LenovoNormalWindow);
++        fi.hostHeld = false;
++
++        // Normal window disabled (095100), EU window enabled (175080) with prop=28=0 at 79% -> EU window holds
++        fi.lenovoNormalRaw = 95100u;
++        fi.hasLenovoEu = true; fi.lenovoEuRaw = 175080u;
++        fi.socCenti = 7900u;
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && st.held);
++        assert(st.source == EldenFirmwareProtectionSource::LenovoEuWindow);
++        assert(st.startPct == 75u && st.endPct == 80u);
++
++        // Same EU window with prop=28=0 at 50% (< 75%) -> LenovoManualInhibit
++        fi.socCenti = 5000u;
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && st.held);
++        assert(st.source == EldenFirmwareProtectionSource::LenovoManualInhibit);
++
++        // Both Lenovo windows disabled (095100), standard BATTMGR 0x30 prop=24=1 (70/80) holds at 79% (even if prop=28=0)
++        fi.lenovoEuRaw = 95100u;
++        fi.hasBattCtrlEn = true; fi.battCtrlEn = 1u;
++        fi.hasBattCtrlStart = true; fi.battCtrlStart = 70u;
++        fi.hasBattCtrlEnd = true; fi.battCtrlEnd = 80u;
++        fi.socCenti = 7900u;
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && st.held);
++        assert(st.source == EldenFirmwareProtectionSource::BattmgrChargeCtrl);
++        assert(st.startPct == 70u && st.endPct == 80u);
++
++        // Standalone manual inhibit (no window armed, battCtrlEn=0, prop=28=0, 60% not full) -> LenovoManualInhibit
++        fi.battCtrlEn = 0u;
++        fi.socCenti = 6000u;
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && st.held && st.source == EldenFirmwareProtectionSource::LenovoManualInhibit);
++
++        // Naturally full battery (BatteryStatus == 4 or socPct >= 100) with prop=28=0 must NOT be mislabeled as held/inhibit
++        fi.batteryFull = true;
++        st = evaluateFirmwareProtection(fi);
++        assert(!st.configured && !st.held && st.source == EldenFirmwareProtectionSource::None);
++        fi.batteryFull = false;
++        fi.socCenti = 10000u;
++        st = evaluateFirmwareProtection(fi);
++        assert(!st.configured && !st.held && st.source == EldenFirmwareProtectionSource::None);
++
++        // Full battery with a window still armed reports configured=true, held=false (UI still shows full)
++        fi.lenovoNormalRaw = 176080u;
++        fi.batteryFull = true;
++        fi.socCenti = 9950u;
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && !st.held && st.source == EldenFirmwareProtectionSource::LenovoNormalWindow);
++
++        // Standard BATTMGR switch OFF + Lenovo OFF + prop=28=1 -> None
++        fi.batteryFull = false;
++        fi.lenovoNormalRaw = 95100u;
++        fi.lenovoChgEn = 1u;
++        fi.socCenti = 7900u;
++        st = evaluateFirmwareProtection(fi);
++        assert(!st.configured && !st.held && st.source == EldenFirmwareProtectionSource::None);
++
++        // UBSan hygiene: int64_t netCurrentUA handles -INT32_MIN (+2147483648) cleanly
++        fi.lenovoNormalRaw = 176080u;
++        fi.netCurrentUA = -int64_t(INT32_MIN);
++        st = evaluateFirmwareProtection(fi);
++        assert(st.configured && !st.held);
++    }
++
++    // 13. Stage 2 Option 2A: explicit one-shot clear of latched 0x30/0x31 prop=24 (BATT_CHG_CTRL_EN = 0).
++    {
++        EldenChargeLimit ctrl;
++        EldenChargeInput in;
++        in.enabled = true;
++        in.ready = true;
++        in.telemetryValid = true;
++        in.online = true;
++        in.socCenti = 8000u;
++        in.tempCentiC = 2810;
++        in.mode = EldenChargeMode::Stock;
++        in.hasBattCtrlEn = true;
++        in.battCtrlEn = 1u;
++        in.clearFwCtrlRequested = false;
++
++        // 13a. Cold boot in Stock with prop=24=1 latched MUST emit ZERO automatic writes!
++        auto w = ctrl.decide(in, 1000);
++        assert(!w.valid);
++        assert(ctrl.writesSent == 0 && ctrl.fwClearWritesSent == 0 && !ctrl.dirty);
++
++        // 13b. Explicit user clear request emits ONLY {0x31, prop=24, val=0, tag=ELFW} without dirtying FCC!
++        in.clearFwCtrlRequested = true;
++        w = ctrl.decide(in, 2000);
++        assert(w.valid);
++        assert(w.opcode == PBM_OP_BATTERY_SET && w.property == PbmPropBattChgCtrlEn &&
++               w.value == kEldenBattChgCtrlDisable && w.tag == kEldenFwCtrlClearWriteTag);
++        assert(ctrl.fwClearWritesSent == 1 && ctrl.writesSent == 0);
++        assert(!ctrl.dirty && !ctrl.needsRestore());
++        ctrl.onAck(0, 2050);
++        assert(ctrl.fwClearWritesOk == 1 && ctrl.fwClearWritesFailed == 0 && !ctrl.inFlight);
++
++        // 13c. If prop=24 is already 0, explicit clear request emits ZERO writes!
++        in.battCtrlEn = 0u;
++        in.clearFwCtrlRequested = true;
++        w = ctrl.decide(in, 3000);
++        assert(!w.valid && ctrl.fwClearWritesSent == 1);
++
++        // 13d. Dirty FCC=0 (from Limit80) returning to Stock with prop=24=1 latched:
++        //      MUST restore FCC=13 A FIRST, then emit prop=24=0 on the following cycle!
++        in.battCtrlEn = 1u;
++        in.mode = EldenChargeMode::Limit80;
++        in.clearFwCtrlRequested = false;
++        w = ctrl.decide(in, 4000);
++        assertWireSafe(w);
++        assert(w.property == PbmPropChargeControlLimit && w.value == kEldenFccHoldUA);
++        ctrl.onAck(0, 4050);
++        assert(ctrl.dirty && ctrl.isHeld());
++
++        in.mode = EldenChargeMode::Stock;
++        in.clearFwCtrlRequested = true;
++        w = ctrl.decide(in, 5000);
++        assertWireSafe(w);
++        assert(w.property == PbmPropChargeControlLimit && w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 5050);
++        assert(!ctrl.dirty && !ctrl.isHeld());
++
++        w = ctrl.decide(in, 5100);
++        assert(w.valid && w.opcode == PBM_OP_BATTERY_SET &&
++               w.property == PbmPropBattChgCtrlEn && w.value == 0u);
++        ctrl.onAck(0, 5150);
++        assert(ctrl.fwClearWritesSent == 2 && ctrl.fwClearWritesOk == 2);
++
++        // 13e. Thermal hold (>= 45 C) or stopping MUST block prop=24=0!
++        in.tempCentiC = 4550;
++        in.clearFwCtrlRequested = true;
++        w = ctrl.decide(in, 6000);
++        assertWireSafe(w);
++        assert(w.property == PbmPropChargeControlLimit && w.value == kEldenFccHoldUA);
++        ctrl.onAck(0, 6050);
++
++        in.stopping = true;
++        w = ctrl.decide(in, 6500);
++        assertWireSafe(w);
++        assert(w.property == PbmPropChargeControlLimit && w.value == kEldenFccStockUA);
++        ctrl.onAck(0, 6550);
++        // Still stopping with dirty==false: must NOT emit prop=24=0 during shutdown
++        w = ctrl.decide(in, 6600);
++        assert(!w.valid && ctrl.fwClearWritesSent == 2);
++        in.stopping = false;
++        in.tempCentiC = 2800;
++
++        // 13f. Transport reset during in-flight prop=24 clear does NOT arm FCC restore (dirty stays false)
++        w = ctrl.decide(in, 7000);
++        assert(w.valid && w.property == PbmPropBattChgCtrlEn && w.value == 0u);
++        ctrl.onTransportReset(true);
++        assert(!ctrl.inFlight && !ctrl.dirty && !ctrl.needsRestore());
++
++        // 13g. Send/ACK failure tracks fwClearWritesFailed cleanly without dirtying FCC
++        w = ctrl.decide(in, 8000);
++        assert(w.valid && w.property == PbmPropBattChgCtrlEn);
++        ctrl.onAck(-60, 8100);
++        assert(ctrl.fwClearWritesFailed == 1 && ctrl.fwClearLastResult == -60 && !ctrl.dirty);
++
++        // 13h. judgeEldenControls validation for elden-clear-fw-charge-ctrl
++        EldenChargeControlRequest req;
++        req.hasClearFwCtrl = true; req.clearFwCtrlNumber = true; req.clearFwCtrlValue = 1u;
++        assert(judgeEldenControls(req, true, true) == EldenControlAnswer::Apply);
++        assert(judgeEldenControls(req, true, false) == EldenControlAnswer::NotPrivileged);
++        assert(judgeEldenControls(req, false, true) == EldenControlAnswer::Unsupported);
++        req.clearFwCtrlValue = 0u;
++        assert(judgeEldenControls(req, true, true) == EldenControlAnswer::BadArgument);
++        req.clearFwCtrlValue = 2u;
++        assert(judgeEldenControls(req, true, true) == EldenControlAnswer::BadArgument);
++        req.clearFwCtrlNumber = false; req.clearFwCtrlValue = 1u;
++        assert(judgeEldenControls(req, true, true) == EldenControlAnswer::BadArgument);
++    }
++
++    printf("PASS: all 13 EldenChargeLimit host unit test suites passed!\n");
 +    return 0;
 +}
 diff --git a/drivers/soc/power/tests/reserve.cpp b/drivers/soc/power/tests/reserve.cpp
@@ -2026,10 +2668,10 @@ index 750618d..83c70f2 100644
      testSupervoocPump();
      testPpsPump();
 diff --git a/drivers/soc/power/tests/wire.c b/drivers/soc/power/tests/wire.c
-index d67be22..b40a54e 100644
+index d67be22..d88b2f7 100644
 --- a/drivers/soc/power/tests/wire.c
 +++ b/drivers/soc/power/tests/wire.c
-@@ -54,5 +54,22 @@ int main(void)
+@@ -54,5 +54,95 @@ int main(void)
      pbat_put32(r+524, 12); pbat_put32(r+20, 0);
      assert(erhai_source_pdos(r, 528, pdos) == 0);
      puts("PASS board frame validation, scalar and SET correlation, OPLUS source PDOs");
@@ -2049,6 +2691,79 @@ index d67be22..b40a54e 100644
 +        pbat_put32(wr + 20, 0);
 +        assert(erhai_battery_receive(&wb, wr, sizeof wr) == PbmAnswer);
 +        assert(wb.ignored == 0 && wb.value[PbmWlsOnline] == 1);
++    }
++
++    /* Read-only TB322FC protection telemetry (0x30 props 24..26 + 0x60 props 28..30);
++     * OEM SET (0x61) must remain strictly refused in both pagani_bm_set and wire RX. */
++    {
++        PbmState lb;
++        erhai_battery_init(&lb);
++        /* 0x61 SET must NEVER be accepted by pagani_bm_set() */
++        assert(pagani_bm_set(&lb, 0x61u, 29u, 95100u, 1u) == -2);
++        assert(pagani_bm_set(&lb, 0x61u, 28u, 1u, 1u) == -2);
++        assert(lb.queued == 0);
++#ifdef ELDEN_POWER_READONLY
++        lb.slow_due = 1;
++        lb.cursor = PbmChgCtrlEn;
++        uint8_t lq[PBM_REQUEST_BYTES] = {0}, lr[PBM_REQUEST_BYTES] = {0};
++        const struct { uint32_t op, prop, val, res; int field; } steps[6] = {
++            {PBM_OP_BATTERY_GET, 24u, 1u,      0u, PbmChgCtrlEn},
++            {PBM_OP_BATTERY_GET, 25u, 70u,     0u, PbmChgCtrlStart},
++            {PBM_OP_BATTERY_GET, 26u, 80u,     0u, PbmChgCtrlEnd},
++            {PBM_OP_LENOVO_GET,  28u, 1u,      0u, PbmLenovoChgEn},
++            {PBM_OP_LENOVO_GET,  29u, 176080u, 0u, PbmLenovoBpNormal},
++            {PBM_OP_LENOVO_GET,  30u, 0u,      1u, PbmLenovoBpEu},
++        };
++        for (int i = 0; i < 6; ++i) {
++            assert(pagani_bm_next(&lb, lq) == PBM_REQUEST_BYTES);
++            assert(pbat_le32(lq + 8) == steps[i].op);
++            assert(pbat_le32(lq + 16) == steps[i].prop);
++            pbat_put32(lr, PBM_OWNER);
++            pbat_put32(lr + 4, PBM_TYPE_REQUEST);
++            pbat_put32(lr + 8, steps[i].op);
++            pbat_put32(lr + 12, steps[i].prop);
++            pbat_put32(lr + 16, steps[i].val);
++            pbat_put32(lr + 20, steps[i].res);
++            int rc = erhai_battery_receive(&lb, lr, sizeof lr);
++            assert(rc == (i == 5 ? PbmCycleDone : PbmAnswer));
++            if (steps[i].res == 0) {
++                assert(pagani_bm_has(&lb, steps[i].field));
++                assert(lb.value[steps[i].field] == (int32_t)steps[i].val);
++            } else {
++                assert(!pagani_bm_has(&lb, steps[i].field));
++            }
++        }
++        /* Non-zero firmware result on optional field must NOT inflate BatteryErrors */
++        assert(lb.ignored == 0 && lb.errors == 0 && lb.optional_errors == 1);
++
++        /* Option 2A wire redline: 0x31 prop=24 ONLY accepts value==0 (disable), even on QTI layout;
++         * value!=0 MUST be refused with -2! */
++        lb.layout = PbmLayoutQti;
++        assert(pagani_bm_set(&lb, PBM_OP_BATTERY_SET, PbmPropBattChgCtrlEn, 1u, 0x454c4657u) == -2);
++        assert(pagani_bm_set(&lb, PBM_OP_BATTERY_SET, PbmPropBattChgCtrlEn, 2u, 0x454c4657u) == -2);
++        assert(lb.queued == 0);
++        assert(pagani_bm_set(&lb, PBM_OP_BATTERY_SET, PbmPropBattChgCtrlEn, 0u, 0x454c4657u) == 0);
++        assert(pagani_bm_next(&lb, lq) == PBM_REQUEST_BYTES);
++        assert(pbat_le32(lq + 8) == PBM_OP_BATTERY_SET);
++        assert(pbat_le32(lq + 16) == PbmPropBattChgCtrlEn);
++        assert(pbat_le32(lq + 20) == 0u);
++        pbat_put32(lr, PBM_OWNER);
++        pbat_put32(lr + 4, PBM_TYPE_REQUEST);
++        pbat_put32(lr + 8, PBM_OP_BATTERY_SET);
++        pbat_put32(lr + 12, PbmPropBattChgCtrlEn);
++        pbat_put32(lr + 16, 0u);
++        pbat_put32(lr + 20, 0u);
++        assert(erhai_battery_receive(&lb, lr, sizeof lr) == PbmSetDone);
++        assert(lb.sets_ok == 1 && lb.last_set.property == PbmPropBattChgCtrlEn && lb.last_set.value == 0u);
++#endif
++        /* Stray 0x61 reply is always ignored by BatteryWire.h */
++        uint8_t bad[PBM_REQUEST_BYTES] = {0};
++        pbat_put32(bad, PBM_OWNER);
++        pbat_put32(bad + 4, PBM_TYPE_REQUEST);
++        pbat_put32(bad + 8, 0x61u);
++        pbat_put32(bad + 12, 29u);
++        assert(erhai_battery_receive(&lb, bad, sizeof bad) == PbmIgnored);
++        puts("PASS TB322FC read-only observer + Option 2A prop=24=0 wire tests");
 +    }
      return 0;
  }
