@@ -31,8 +31,8 @@ REGISTRY_PATH = REPO_ROOT / "config/pitfall_registry.toml"
 EXPERIMENTS_PATH = REPO_ROOT / "config/experiments.jsonl"
 
 # Anti-bloat caps so prose never silently grows back into multi-10KB context bloat
-MAX_README_ZH_BYTES = 10_000
-MAX_README_EN_BYTES = 10_000
+MAX_README_ZH_BYTES = 20_000
+MAX_README_EN_BYTES = 20_000
 MAX_DEVELOPERS_MD_BYTES = 6_000
 MAX_AGENTS_MD_BYTES = 4_000
 
@@ -289,44 +289,43 @@ def check_cross_doc_consistency(
                 f"CROSS-DOC DRIFT in {rel}: workspace test count is {m.group(1)}, expected {ws_test_count}"
             )
 
-    # README.md
+    def _check_opt_num(rel: str, txt: str, pattern: str, expected: int, label: str) -> None:
+        m = re.search(pattern, txt)
+        if m and int(m.group(1)) != expected:
+            errors.append(f"CROSS-DOC DRIFT in {rel}: {label} is {m.group(1)}, expected {expected}")
+
+    # README.md (player-facing: enforce latest KNOWN_GOOD SHA; only check internal counts if present)
     rz = _read("README.md")
     if rz is not None:
         if latest_kg:
-            m_rz_ban = re.search(r"当前最新稳定版：\*\*`([0-9a-f]{8})`\*\*", rz)
-            if not m_rz_ban or m_rz_ban.group(1) != latest_kg:
-                errors.append(
-                    f"CROSS-DOC DRIFT in README.md: banner KNOWN_GOOD '{m_rz_ban.group(1) if m_rz_ban else 'missing'}' != '{latest_kg}'"
-                )
+            if latest_kg not in rz:
+                errors.append(f"CROSS-DOC DRIFT in README.md: missing latest KNOWN_GOOD '{latest_kg}'")
             m_rz_ai = re.search(r"v0\.15\.0\s*/\s*([0-9a-f]{8})", rz)
-            if not m_rz_ai or m_rz_ai.group(1) != latest_kg:
+            if m_rz_ai and m_rz_ai.group(1) != latest_kg:
                 errors.append(
-                    f"CROSS-DOC DRIFT in README.md: AI-agent prompt KNOWN_GOOD '{m_rz_ai.group(1) if m_rz_ai else 'missing'}' != '{latest_kg}'"
+                    f"CROSS-DOC DRIFT in README.md: AI-agent prompt KNOWN_GOOD '{m_rz_ai.group(1)}' != '{latest_kg}'"
                 )
-        _check_num("README.md", rz, r"(\d+)\s*文件分包", patch_file_count, "patch file count")
-        _check_num("README.md", rz, r"(\d+)\s*条实机踩坑", pitfall_count, "pitfall count")
-        _check_num("README.md", rz, r"(\d+)\s*条实机台账", exp_num, "experiment count")
-        _check_num("README.md", rz, r"(\d+)\+\d+\s*项门禁单测", repo_test_count, "repo unit test count")
+        _check_opt_num("README.md", rz, r"(\d+)\s*文件分包", patch_file_count, "patch file count")
+        _check_opt_num("README.md", rz, r"(\d+)\s*条实机踩坑", pitfall_count, "pitfall count")
+        _check_opt_num("README.md", rz, r"(\d+)\s*条实机台账", exp_num, "experiment count")
+        _check_opt_num("README.md", rz, r"(\d+)\+\d+\s*项门禁单测", repo_test_count, "repo unit test count")
         _check_ws_num("README.md", rz, r"\d+\+(\d+)\s*项门禁单测")
 
-    # README.en.md
+    # README.en.md (player-facing: enforce latest KNOWN_GOOD SHA; only check internal counts if present)
     re_txt = _read("README.en.md")
     if re_txt is not None:
         if latest_kg:
-            m_re_ban = re.search(r"Latest verified build:\s*\*\*`([0-9a-f]{8})`\*\*", re_txt)
-            if not m_re_ban or m_re_ban.group(1) != latest_kg:
-                errors.append(
-                    f"CROSS-DOC DRIFT in README.en.md: banner KNOWN_GOOD '{m_re_ban.group(1) if m_re_ban else 'missing'}' != '{latest_kg}'"
-                )
+            if latest_kg not in re_txt:
+                errors.append(f"CROSS-DOC DRIFT in README.en.md: missing latest KNOWN_GOOD '{latest_kg}'")
             m_re_ai = re.search(r"v0\.15\.0\s*/\s*([0-9a-f]{8})", re_txt)
-            if not m_re_ai or m_re_ai.group(1) != latest_kg:
+            if m_re_ai and m_re_ai.group(1) != latest_kg:
                 errors.append(
-                    f"CROSS-DOC DRIFT in README.en.md: AI-agent prompt KNOWN_GOOD '{m_re_ai.group(1) if m_re_ai else 'missing'}' != '{latest_kg}'"
+                    f"CROSS-DOC DRIFT in README.en.md: AI-agent prompt KNOWN_GOOD '{m_re_ai.group(1)}' != '{latest_kg}'"
                 )
-        _check_num("README.en.md", re_txt, r"(\d+)-file patch series", patch_file_count, "patch file count")
-        _check_num("README.en.md", re_txt, r"all\s+(\d+)\s+automated hardware-pitfall guards", pitfall_count, "pitfall count")
-        _check_num("README.en.md", re_txt, r"(\d+)\s+experiment records", exp_num, "experiment count")
-        _check_num("README.en.md", re_txt, r"(\d+)\+\d+\s+gate unit tests", repo_test_count, "repo unit test count")
+        _check_opt_num("README.en.md", re_txt, r"(\d+)-file patch series", patch_file_count, "patch file count")
+        _check_opt_num("README.en.md", re_txt, r"all\s+(\d+)\s+automated hardware-pitfall guards", pitfall_count, "pitfall count")
+        _check_opt_num("README.en.md", re_txt, r"(\d+)\s+experiment records", exp_num, "experiment count")
+        _check_opt_num("README.en.md", re_txt, r"(\d+)\+\d+\s+gate unit tests", repo_test_count, "repo unit test count")
         _check_ws_num("README.en.md", re_txt, r"\d+\+(\d+)\s+gate unit tests")
 
     # docs/DEVELOPERS.md

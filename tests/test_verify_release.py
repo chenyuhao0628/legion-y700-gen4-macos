@@ -2105,8 +2105,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         pitfall_count = len(reg["pitfalls"])
         patch_file_count = checker.count_patch_files(REPO_ROOT)
         repo_test_count = checker.count_repo_unit_tests(REPO_ROOT)
-        m_ws = re.search(r"\d+\+(\d+)\s*项门禁单测", (REPO_ROOT / "README.md").read_text())
-        self.assertIsNotNone(m_ws, "README.md missing '<repo>+<ws> 项门禁单测' marker")
+        m_ws = re.search(r"\+\s*(\d+)\s*项工作区守卫", (REPO_ROOT / "docs/DEVELOPERS.zh.md").read_text())
+        self.assertIsNotNone(m_ws, "docs/DEVELOPERS.zh.md missing '+ <ws> 项工作区守卫' marker")
         ws_test_count = int(m_ws.group(1))
 
         # Clean repo MUST pass (including ws_test_count and bloat caps)
@@ -2137,10 +2137,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "scripts/package_toolkit_release.sh",
         )
         mutations = (
-            ("stale_readme_sha", "README.md", latest_kg, "636d5575", "KNOWN_GOOD"),
-            ("stale_readme_pitfalls", "README.md", f"{pitfall_count} 条实机踩坑", "54 条实机踩坑", "pitfall count"),
-            ("stale_readme_ws_tests", "README.md", f"{repo_test_count}+{ws_test_count} 项门禁单测", f"{repo_test_count}+9 项门禁单测", "workspace test count"),
-            ("stale_readme_en_patches", "README.en.md", f"{patch_file_count}-file patch series", "193-file patch series", "patch file count"),
+            ("stale_readme_sha", "README.md", f"v0.15.0 / {latest_kg}", "v0.15.0 / 636d5575", "KNOWN_GOOD"),
+            ("stale_readme_en_sha", "README.en.md", f"v0.15.0 / {latest_kg}", "v0.15.0 / 636d5575", "KNOWN_GOOD"),
             ("stale_dev_zh_pitfalls", "docs/DEVELOPERS.zh.md", f"全部 {pitfall_count} 条实机踩坑", "全部 54 条实机踩坑", "pitfall count"),
             ("stale_dev_md_tests", "docs/DEVELOPERS.md", f"`{repo_test_count}` repo unit tests", "`91` repo unit tests", "repo unit test count"),
             ("stale_dev_md_ws_tests", "docs/DEVELOPERS.md", f"+ `{ws_test_count}` workspace guards", "+ `9` workspace guards", "workspace test count"),
