@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Route 1 (Locked Bootloader / Verified Green) AVB v1.0 boot_a signer & strict guard for TB322FC (elden).
+"""Route 1 (Locked Bootloader / Verified Green) AVB v1.0 boot_a inspector, verifier & signer for TB322FC (elden).
 
-Hard safety invariants enforced on both sign and verify:
+Hard safety invariants enforced on sign (and verify by default):
   - Partition size MUST be exactly 100,663,296 bytes (96 MiB = LUN4:113318+24576).
   - Algorithm MUST be SHA256_RSA4096 (alg=2) with AOSP testkey SHA-1 2597c218aae470a130f61162feaae70afd97f011.
-  - rollback_index MUST equal 0 (refuses > 0 to prevent permanently raising RPMB anti-rollback floor!).
-  - flags MUST equal 0 and rollback_index_location MUST equal 0 (chained by vbmeta parent location 3).
+  - flags MUST equal 0 and footer rollback_index_location MUST equal 0 (chained by vbmeta parent location 3).
+  - Default rollback_index is 0 (ZUXOS 1.5.10.096 baseline). Never sign a rollback_index higher than the device's
+    stock reference boot_a. Use --match-reference-rollback to inherit a non-zero stock rollback_index (e.g. 1738713600
+    on Android 16 ZUXOS 1.5.10.259/.358) only when the stock reference itself is AOSP testkey-signed.
   - Hash descriptor digest MUST match payload bytes, and boot properties MUST match reference stock boot.img.
+
+Diagnostic behavior:
+  - `inspect` and `verify` parse and display ALL metadata fields (including pubkey_sha1, signature validity,
+    rollback_index, and boot props) instead of aborting early on the first mismatch, and print actionable hints.
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
-import math
+import json
 from pathlib import Path
 import struct
 import sys
@@ -26,6 +34,7 @@ EXPECTED_FLAGS = 0
 EXPECTED_LOCATION = 0
 EXPECTED_ALG = 2  # AVB_ALGORITHM_TYPE_SHA256_RSA4096
 BLOCK_SIZE = 4096
+TROUBLESHOOTING_REF = "docs/TROUBLESHOOTING.md#avb-rollback-index"
 
 
 def round_up(val: int, align: int) -> int:
@@ -44,28 +53,117 @@ def encode_avb_pubkey(pub: rsa.RSAPublicKey) -> bytes:
     return struct.pack(">II", 4096, n0inv) + n_bytes + rr
 
 
-def parse_avb_boot(path: Path) -> dict:
+def _issue(code: str, message: str, hint: str) -> dict:
+    return {"code": code, "message": message, "hint": hint}
+
+
+def inspect_avb_boot(
+    path: Path,
+    expected_rollback_index: int | None = EXPECTED_ROLLBACK_INDEX,
+) -> dict:
+    """Parse an Android boot_a AVB v1.0 image without early-exiting on policy mismatches.
+
+    Always populates as much metadata as structurally readable (especially rollback_index,
+    pubkey_sha1, pubkey_matches_aosp_testkey, signature_valid, payload_hash_valid, and props)
+    and records every violation with an actionable troubleshooting hint in `issues`.
+    """
     data = path.read_bytes()
     size = len(data)
+    issues: list[dict] = []
+
+    info: dict = {
+        "path": str(path),
+        "size": size,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "original_image_size": None,
+        "vbmeta_offset": None,
+        "vbmeta_size": None,
+        "algorithm": None,
+        "rollback_index": None,
+        "flags": None,
+        "location": None,
+        "pubkey_sha1": None,
+        "pubkey_matches_aosp_testkey": False,
+        "signature_valid": False,
+        "payload_hash_valid": False,
+        "props": {},
+        "boot_hash": None,
+        "issues": issues,
+        "passed": False,
+    }
+
     if size != PARTITION_BYTES:
-        raise ValueError(f"Unexpected boot image size {size} (expected {PARTITION_BYTES})")
+        issues.append(_issue(
+            "partition_size_mismatch",
+            f"Unexpected boot image size {size} (expected {PARTITION_BYTES})",
+            "TB322FC boot_a is exactly 96 MiB (24576 x 4096B sectors on LUN4). "
+            "Verify you dumped the full raw boot_a partition rather than a truncated or unpacked image.",
+        ))
+
+    if size < 64:
+        issues.append(_issue(
+            "image_too_small",
+            f"Image is too small ({size} bytes) to hold an AVB footer",
+            "Re-dump the full 96 MiB boot_a partition from the tablet via EDL/9008.",
+        ))
+        return info
+
     footer = data[-64:]
     if footer[:4] != b"AVBf":
-        raise ValueError("Missing AVBf footer")
+        issues.append(_issue(
+            "missing_avb_footer",
+            "Missing AVBf footer",
+            "This image does not have an Android Verified Boot (AVB) footer at the end of the 96 MiB partition. "
+            "Locked-BL green boot requires a signed AVB boot_a image.",
+        ))
+        return info
+
     f_maj, f_min, orig_size, vb_off, vb_len = struct.unpack_from(">IIQQQ", footer, 4)
+    info["original_image_size"] = orig_size
+    info["vbmeta_offset"] = vb_off
+    info["vbmeta_size"] = vb_len
+
     if (f_maj, f_min) != (1, 0):
-        raise ValueError(f"Unsupported footer version {f_maj}.{f_min}")
+        issues.append(_issue(
+            "unsupported_footer_version",
+            f"Unsupported footer version {f_maj}.{f_min}",
+            "TB322FC ABL expects AVB footer v1.0.",
+        ))
+        return info
+
     if not (256 <= vb_len <= (1 << 20) and orig_size <= vb_off and vb_off + vb_len <= size - 64):
-        raise ValueError("Invalid AVB footer bounds")
+        issues.append(_issue(
+            "invalid_footer_bounds",
+            f"Invalid AVB footer bounds (orig={orig_size}, vb_off={vb_off}, vb_len={vb_len}, size={size})",
+            "The AVB footer offsets point outside the image; the dump may be corrupted or truncated.",
+        ))
+        return info
+
     blob = data[vb_off : vb_off + vb_len]
     if blob[:4] != b"AVB0":
-        raise ValueError("Missing AVB0 header")
+        issues.append(_issue(
+            "missing_avb0_header",
+            "Missing AVB0 header",
+            "VBMeta block referenced by AVB footer does not start with 'AVB0'.",
+        ))
+        return info
+
     auth_sz, aux_sz = struct.unpack_from(">QQ", blob, 12)
     alg = struct.unpack_from(">I", blob, 28)[0]
+    info["algorithm"] = alg
     if alg != EXPECTED_ALG:
-        raise ValueError(f"Algorithm {alg} != SHA256_RSA4096 (2)")
+        issues.append(_issue(
+            "unexpected_algorithm",
+            f"Algorithm {alg} != SHA256_RSA4096 (2)",
+            "TB322FC Route 1 green-lock expects SHA256_RSA4096 (alg=2).",
+        ))
     if 256 + auth_sz + aux_sz > len(blob):
-        raise ValueError("AVB auth/aux extends past metadata")
+        issues.append(_issue(
+            "avb_block_overflow",
+            "AVB auth/aux extends past metadata",
+            "Corrupt AVB metadata block; re-dump boot_a and check transfer integrity.",
+        ))
+        return info
 
     auth = blob[256 : 256 + auth_sz]
     aux = blob[256 + auth_sz : 256 + auth_sz + aux_sz]
@@ -75,77 +173,170 @@ def parse_avb_boot(path: Path) -> dict:
     rb = struct.unpack_from(">Q", blob, 112)[0]
     flags, loc = struct.unpack_from(">II", blob, 120)
 
-    if flags != EXPECTED_FLAGS:
-        raise ValueError(f"Refusing non-zero AVB flags={flags}")
-    if loc != EXPECTED_LOCATION:
-        raise ValueError(f"Refusing non-zero footer rollback_index_location={loc}")
-    if rb != EXPECTED_ROLLBACK_INDEX:
-        raise ValueError(f"REFUSING rollback_index={rb} (must be {EXPECTED_ROLLBACK_INDEX} to protect RPMB floor!)")
+    info["rollback_index"] = rb
+    info["flags"] = flags
+    info["location"] = loc
 
     stored_hash = auth[h_off : h_off + h_len]
     signature = auth[s_off : s_off + s_len]
     pk = aux[pk_off : pk_off + pk_len]
-    pk_sha1 = hashlib.sha1(pk).hexdigest()
-    if pk_sha1 != EXPECTED_PUBKEY_SHA1:
-        raise ValueError(f"Public key SHA-1 {pk_sha1} != expected testkey {EXPECTED_PUBKEY_SHA1}")
+    pk_sha1 = hashlib.sha1(pk).hexdigest() if pk else ""
+    pk_is_testkey = pk_sha1 == EXPECTED_PUBKEY_SHA1
+    info["pubkey_sha1"] = pk_sha1
+    info["pubkey_matches_aosp_testkey"] = pk_is_testkey
+
+    if flags != EXPECTED_FLAGS:
+        issues.append(_issue(
+            "nonzero_avb_flags",
+            f"Refusing non-zero AVB flags={flags}",
+            "Locked-BL green boot requires flags=0 (do not disable verification/hashtree flags).",
+        ))
+    if loc != EXPECTED_LOCATION:
+        issues.append(_issue(
+            "nonzero_rollback_location",
+            f"Refusing non-zero footer rollback_index_location={loc}",
+            "TB322FC boot_a footer must keep rollback_index_location=0 (parent vbmeta chains boot at location 3).",
+        ))
+
+    if not pk_is_testkey:
+        issues.append(_issue(
+            "pubkey_mismatch",
+            f"Public key SHA-1 {pk_sha1} != expected AOSP testkey {EXPECTED_PUBKEY_SHA1}",
+            "This boot_a is NOT signed with the standard AOSP testkey (2597c218...). "
+            "Check your vbmeta_a chain key or 9008 full-flash ZUXOS 1.5.10.096 (verified AOSP testkey green-lock baseline). "
+            f"See {TROUBLESHOOTING_REF}.",
+        ))
+
+    if expected_rollback_index is not None and rb != expected_rollback_index:
+        if pk_is_testkey and expected_rollback_index == 0 and rb > 0:
+            rb_hint = (
+                f"Good news: public key IS standard AOSP testkey ({EXPECTED_PUBKEY_SHA1[:12]}...), so locked-BL green boot is still viable! "
+                f"Your stock ZUXOS (typically Android 16 1.5.10.259/.358+) sets rollback_index={rb}, while this repo's default baseline "
+                f"(ZUXOS 1.5.10.096) uses 0. Two options: "
+                f"(A) Recommended / zero code edits: 9008 full-flash official ZUXOS 1.5.10.096 (TB322FC Gen4 has no rollback-index downgrade block; "
+                f"include matching GPT); OR "
+                f"(B) Stay on your current ZUXOS: pass --expected-rollback-index {rb} to verify and --match-reference-rollback to sign "
+                f"(never exceed your stock boot_a rollback_index), and sync any differing zap/vpu35 hashes. "
+                f"See {TROUBLESHOOTING_REF}."
+            )
+        else:
+            rb_hint = (
+                f"Got rollback_index={rb}, expected {expected_rollback_index}. Never sign a boot_a with a rollback_index "
+                f"higher than your tablet's stock boot_a. Check `inspect` output and see {TROUBLESHOOTING_REF}."
+            )
+        issues.append(_issue(
+            "rollback_index_mismatch",
+            f"REFUSING rollback_index={rb} (expected {expected_rollback_index} to protect rollback floor)",
+            rb_hint,
+        ))
 
     signed_payload = blob[:256] + aux
     calc_hash = hashlib.sha256(signed_payload).digest()
     if calc_hash != stored_hash:
-        raise ValueError("AVB header+aux SHA-256 mismatch")
+        issues.append(_issue(
+            "avb_header_hash_mismatch",
+            "AVB header+aux SHA-256 mismatch",
+            "VBMeta auth hash does not match header+aux bytes; the image may be corrupted or modified without re-signing.",
+        ))
 
-    n_bits = struct.unpack_from(">I", pk, 0)[0]
-    if n_bits != 4096 or len(pk) != 1032:
-        raise ValueError("Invalid RSA-4096 public key blob")
-    pub = rsa.RSAPublicNumbers(65537, int.from_bytes(pk[8:520], "big")).public_key()
-    pub.verify(signature, signed_payload, padding.PKCS1v15(), hashes.SHA256())
+    if len(pk) == 1032 and struct.unpack_from(">I", pk, 0)[0] == 4096:
+        try:
+            pub = rsa.RSAPublicNumbers(65537, int.from_bytes(pk[8:520], "big")).public_key()
+            pub.verify(signature, signed_payload, padding.PKCS1v15(), hashes.SHA256())
+            info["signature_valid"] = True
+        except Exception as exc:
+            issues.append(_issue(
+                "rsa_signature_invalid",
+                f"AVB RSA-4096 signature verification failed: {exc}",
+                "Embedded signature does not validate against the embedded public key.",
+            ))
+    else:
+        issues.append(_issue(
+            "invalid_pubkey_blob",
+            f"Invalid RSA-4096 public key blob (len={len(pk)})",
+            "Expected a 1032-byte AVB RSA-4096 public key structure.",
+        ))
 
     desc = aux[desc_off : desc_off + desc_len]
     cur = 0
-    props = {}
-    hashes_map = {}
-    while cur < len(desc):
+    props: dict[str, str] = {}
+    hashes_map: dict[str, dict] = {}
+    while cur + 16 <= len(desc):
         tag, flen = struct.unpack_from(">QQ", desc, cur)
+        if flen % 8 != 0 or cur + 16 + flen > len(desc):
+            issues.append(_issue(
+                "corrupt_descriptor",
+                f"Corrupt AVB descriptor at offset {cur} (tag={tag}, len={flen})",
+                "Re-dump boot_a and verify file integrity.",
+            ))
+            break
         d = desc[cur : cur + 16 + flen]
-        if tag == 0:
+        if tag == 0 and len(d) >= 32:
             kl, vl = struct.unpack_from(">QQ", d, 16)
-            k = d[32 : 32 + kl].decode("ascii")
-            v = d[32 + kl + 1 : 32 + kl + 1 + vl].decode("ascii")
+            k = d[32 : 32 + kl].decode("ascii", "replace")
+            v = d[32 + kl + 1 : 32 + kl + 1 + vl].decode("ascii", "replace")
             props[k] = v
-        elif tag == 2:
+        elif tag == 2 and len(d) >= 132:
             img_sz = struct.unpack_from(">Q", d, 16)[0]
-            alg_name = d[24:56].rstrip(b"\0").decode("ascii")
-            nl, sl, dl, hflags = struct.unpack_from(">IIII", d, 56)
-            pname = d[132 : 132 + nl].decode("ascii")
+            alg_name = d[24:56].rstrip(b"\0").decode("ascii", "replace")
+            nl, sl, dl, _hflags = struct.unpack_from(">IIII", d, 56)
+            pname = d[132 : 132 + nl].decode("ascii", "replace")
             salt = d[132 + nl : 132 + nl + sl]
             digest = d[132 + nl + sl : 132 + nl + sl + dl]
             if alg_name != "sha256" or dl != 32:
-                raise ValueError(f"Unsupported hash descriptor alg={alg_name}")
-            actual = hashlib.sha256(salt + data[:img_sz]).digest()
-            if actual != digest:
-                raise ValueError(f"Payload hash mismatch for partition {pname}")
-            hashes_map[pname] = {"size": img_sz, "salt": salt.hex(), "digest": digest.hex()}
+                issues.append(_issue(
+                    "unsupported_hash_alg",
+                    f"Unsupported hash descriptor alg={alg_name} (digest_len={dl})",
+                    "Expected SHA-256 (32-byte) boot hash descriptor.",
+                ))
+            else:
+                actual = hashlib.sha256(salt + data[:img_sz]).digest()
+                valid = actual == digest
+                if not valid:
+                    issues.append(_issue(
+                        "payload_hash_mismatch",
+                        f"Payload hash mismatch for partition {pname}",
+                        "boot payload bytes were modified without re-computing the AVB hash descriptor.",
+                    ))
+                hashes_map[pname] = {
+                    "size": img_sz,
+                    "salt": salt.hex(),
+                    "digest": digest.hex(),
+                    "valid": valid,
+                }
         cur += 16 + flen
 
+    info["props"] = props
     if "boot" not in hashes_map:
-        raise ValueError("Missing boot hash descriptor")
-    if hashes_map["boot"]["size"] != orig_size:
-        raise ValueError("Footer original_image_size != hash descriptor image_size")
+        issues.append(_issue(
+            "missing_boot_hash_descriptor",
+            "Missing boot hash descriptor",
+            "AVB aux descriptors do not contain a 'boot' hash descriptor.",
+        ))
+    else:
+        info["boot_hash"] = {
+            "size": hashes_map["boot"]["size"],
+            "salt": hashes_map["boot"]["salt"],
+            "digest": hashes_map["boot"]["digest"],
+        }
+        info["payload_hash_valid"] = bool(hashes_map["boot"]["valid"])
+        if hashes_map["boot"]["size"] != orig_size:
+            issues.append(_issue(
+                "orig_size_mismatch",
+                f"Footer original_image_size ({orig_size}) != hash descriptor image_size ({hashes_map['boot']['size']})",
+                "AVB footer and hash descriptor disagree on payload length.",
+            ))
 
-    return {
-        "path": str(path),
-        "size": size,
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "original_image_size": orig_size,
-        "vbmeta_offset": vb_off,
-        "vbmeta_size": vb_len,
-        "rollback_index": rb,
-        "flags": flags,
-        "location": loc,
-        "pubkey_sha1": pk_sha1,
-        "props": props,
-        "boot_hash": hashes_map["boot"],
-    }
+    info["passed"] = len(issues) == 0
+    return info
+
+
+def parse_avb_boot(path: Path, expected_rollback_index: int = EXPECTED_ROLLBACK_INDEX) -> dict:
+    info = inspect_avb_boot(path, expected_rollback_index=expected_rollback_index)
+    if not info["passed"]:
+        summary = "; ".join(it["message"] for it in info["issues"])
+        raise ValueError(summary)
+    return info
 
 
 def make_prop_desc(key: str, val: str) -> bytes:
@@ -169,8 +360,23 @@ def make_hash_desc(pname: str, payload: bytes, salt: bytes) -> bytes:
     return struct.pack(">QQ", 2, len(body)) + body
 
 
-def sign_boot(raw_path: Path, out_path: Path, key_path: Path, ref_path: Path) -> dict:
-    ref = parse_avb_boot(ref_path)
+def sign_boot(
+    raw_path: Path,
+    out_path: Path,
+    key_path: Path,
+    ref_path: Path,
+    match_reference_rollback: bool = False,
+) -> dict:
+    if match_reference_rollback:
+        ref = inspect_avb_boot(ref_path, expected_rollback_index=None)
+        if not ref["passed"]:
+            summary = "; ".join(it["message"] for it in ref["issues"])
+            raise ValueError(f"Reference stock boot_a failed AVB validation: {summary}")
+        target_rb = int(ref["rollback_index"])
+    else:
+        ref = parse_avb_boot(ref_path, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
+        target_rb = EXPECTED_ROLLBACK_INDEX
+
     priv = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
     pk_blob = encode_avb_pubkey(priv.public_key())
     if hashlib.sha1(pk_blob).hexdigest() != EXPECTED_PUBKEY_SHA1:
@@ -203,7 +409,7 @@ def sign_boot(raw_path: Path, out_path: Path, key_path: Path, ref_path: Path) ->
         h_off, h_len, s_off, s_len,
         pk_off, pk_len, 0, 0,
         desc_off, desc_len,
-        EXPECTED_ROLLBACK_INDEX, EXPECTED_FLAGS, EXPECTED_LOCATION,
+        target_rb, EXPECTED_FLAGS, EXPECTED_LOCATION,
         release, b"\0" * 80,
     )
     assert len(header) == 256
@@ -229,41 +435,105 @@ def sign_boot(raw_path: Path, out_path: Path, key_path: Path, ref_path: Path) ->
     out[-64:] = footer
     out_path.write_bytes(out)
 
-    # Mandatory self-verification
-    verified = parse_avb_boot(out_path)
+    # Mandatory self-verification (rollback_index MUST match reference exactly)
+    verified = parse_avb_boot(out_path, expected_rollback_index=target_rb)
     if verified["props"] != ref["props"]:
         raise ValueError("Signed image props mismatch reference stock boot.img")
     return verified
 
 
-def main():
-    import json
+def _print_diagnostics(info: dict) -> None:
+    for it in info.get("issues", []):
+        print(f"FAIL [{it['code']}]: {it['message']}", file=sys.stderr)
+        if it.get("hint"):
+            print(f"  Hint: {it['hint']}", file=sys.stderr)
+
+
+def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    v = sub.add_parser("verify", help="Strictly verify a 96 MiB signed boot_a image")
+
+    i = sub.add_parser("inspect", help="Read-only full AVB inspection (never aborts early on rollback/key mismatch)")
+    i.add_argument("image", type=Path)
+
+    v = sub.add_parser("verify", help="Verify a 96 MiB signed boot_a image and show full diagnostics + hints")
     v.add_argument("image", type=Path)
     v.add_argument("--reference", type=Path, help="Optional stock boot.img to enforce identical props")
-    s = sub.add_parser("sign", help="Sign a raw Android boot image for Route 1 locked BL (rb=0)")
+    v.add_argument(
+        "--expected-rollback-index",
+        type=int,
+        default=EXPECTED_ROLLBACK_INDEX,
+        help="Expected AVB rollback_index (default: 0 for ZUXOS 1.5.10.096; pass stock value e.g. 1738713600 on Android 16)",
+    )
+    v.add_argument(
+        "--match-reference-rollback",
+        action="store_true",
+        help="When --reference is supplied, expect rollback_index to match --reference instead of 0",
+    )
+
+    s = sub.add_parser("sign", help="Sign a raw Android boot image for Route 1 locked BL")
     s.add_argument("--input", type=Path, required=True)
     s.add_argument("--output", type=Path, required=True)
     s.add_argument("--key", type=Path, required=True)
     s.add_argument("--reference", type=Path, required=True)
+    s.add_argument(
+        "--match-reference-rollback",
+        action="store_true",
+        help="Inherit stock rollback_index from --reference (e.g. 1738713600 on Android 16) instead of requiring 0",
+    )
+
     args = ap.parse_args()
     try:
+        if args.cmd == "inspect":
+            info = inspect_avb_boot(args.image, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
+            print(json.dumps(info, indent=2))
+            if info["issues"]:
+                _print_diagnostics(info)
+            return 0
+
         if args.cmd == "verify":
-            info = parse_avb_boot(args.image)
+            exp_rb = args.expected_rollback_index
+            ref_info = None
             if args.reference:
-                ref = parse_avb_boot(args.reference)
-                if info["props"] != ref["props"]:
-                    raise ValueError("boot props differ from reference stock boot.img")
+                ref_info = inspect_avb_boot(
+                    args.reference,
+                    expected_rollback_index=None if args.match_reference_rollback else exp_rb,
+                )
+                if not ref_info["passed"]:
+                    print(json.dumps(ref_info, indent=2))
+                    _print_diagnostics(ref_info)
+                    return 1
+                if args.match_reference_rollback:
+                    exp_rb = int(ref_info["rollback_index"])
+
+            info = inspect_avb_boot(args.image, expected_rollback_index=exp_rb)
+            if ref_info and info["props"] != ref_info["props"]:
+                info["issues"].append(_issue(
+                    "props_mismatch",
+                    "boot props differ from reference stock boot.img",
+                    "Re-sign using the exact stock boot_a.img from this tablet as --reference.",
+                ))
+                info["passed"] = False
+
             print(json.dumps(info, indent=2))
-        else:
-            info = sign_boot(args.input, args.output, args.key, args.reference)
-            print(json.dumps(info, indent=2))
+            if not info["passed"]:
+                _print_diagnostics(info)
+                return 1
+            return 0
+
+        info = sign_boot(
+            args.input,
+            args.output,
+            args.key,
+            args.reference,
+            match_reference_rollback=args.match_reference_rollback,
+        )
+        print(json.dumps(info, indent=2))
+        return 0
     except Exception as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
-        sys.exit(1)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -4,7 +4,7 @@
 
 **Full bare-metal desktop macOS 27.3 on an 8.8-inch · 3K 165Hz Snapdragon 8 Elite compact tablet**
 
-[中文](README.md) · [Download Toolkit (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Safety Redlines](SECURITY.md) · [Developer Guide](docs/DEVELOPERS.md)
+[中文](README.md) · [Download Toolkit (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Safety Redlines](SECURITY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Developer Guide](docs/DEVELOPERS.md)
 
 <table>
   <tr>
@@ -119,7 +119,7 @@ First read SECURITY.md, docs/DEVELOPERS.md, config/elden_config.toml, and config
 
 ## Developers & Structured Specs
 
-Hardware specs, partition layouts, all 60 automated hardware-pitfall guards, 112 experiment records, and 98+13 gate unit tests are maintained as structured configs:
+Hardware specs, partition layouts, all 60 automated hardware-pitfall guards, 112 experiment records, and 104+13 gate unit tests are maintained as structured configs:
 
 - **Developer guide**: [docs/DEVELOPERS.md](docs/DEVELOPERS.md)
 - **Board spec & single source of truth**: [boards/elden/board.toml](boards/elden/board.toml) · [config/elden_config.toml](config/elden_config.toml)

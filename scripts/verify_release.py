@@ -2144,6 +2144,70 @@ def check_wave_concurrency_and_regression_tests_patch(patch_text: str) -> list[s
 
     return errors
 
+def format_error_hints(errors: list[str]) -> list[str]:
+    """Return deduplicated, actionable troubleshooting hints for common verify_release.py failures."""
+    hints: list[str] = []
+
+    def add(msg: str) -> None:
+        if msg not in hints:
+            hints.append(msg)
+
+    for e in errors:
+        if "rollback_index=" in e:
+            add(
+                "AVB rollback_index: Repo default baseline is ZUXOS 1.5.10.096 (rollback_index=0). "
+                "Android 16 builds (e.g. 1.5.10.259/.358) use 1738713600. Run "
+                "`python3 scripts/elden-sign-boot.py inspect <stock_boot_a.img>` to check pubkey_sha1 first "
+                "(docs/TROUBLESHOOTING.md#avb-rollback-index)."
+            )
+        if "pubkey SHA-1=" in e:
+            add(
+                "AVB pubkey: Route 1 locked-BL green boot requires standard AOSP testkey (2597c218...). "
+                "Inspect your stock boot_a / vbmeta_a or 9008 full-flash ZUXOS 1.5.10.096 "
+                "(docs/TROUBLESHOOTING.md#avb-rollback-index)."
+            )
+        if "overlapping protected sda1..sda15" in e:
+            add(
+                "LUN0 redline: Never write to protected Lenovo partitions sda1..sda15 (LBA 6..5,972,391). "
+                "Place macos_esp at LBA >= 6,000,000 inside the resized userdata tail "
+                "(docs/TROUBLESHOOTING.md#qdl-xml-lba)."
+            )
+        if "XML <program" in e and ("mismatch:" in e or "NOT in allowed_targets" in e):
+            add(
+                "Partition LBA mismatch (256GB / custom GPT): Update BOTH config/elden_config.toml "
+                "([partitions.allowed_targets.*]) AND templates/qdl/*.xml to match your tablet's actual LUN0/LUN4 GPT "
+                "(docs/TROUBLESHOOTING.md#qdl-xml-lba)."
+            )
+        if "file_sector_offset" in e:
+            add(
+                "qdl XML schema: Every <program> element must include file_sector_offset=\"0\" for qdl v2.9.1+ "
+                "(docs/TROUBLESHOOTING.md#qdl-xml-lba)."
+            )
+        if "BANNED" in e and ("driver" in e.lower() or "module" in e.lower() or "aw88261" in e.lower() or "erhaipump" in e.lower()):
+            add(
+                "Banned OnePlus hardware driver: ErhaiPump, ErhaiPenCharger, ErhaiKeyboard, and OnePlus AW88261 "
+                "target OnePlus Pad 2 Pro PMIC/I2C rails and are strictly blocked on TB322FC "
+                "(docs/TROUBLESHOOTING.md#banned-modules)."
+            )
+        if (
+            "gen80000_zap.mbn" in e
+            or "vpu35_4v.mbn" in e
+            or "novatek_ts_csot_3k_fw.bin" in e
+            or "amss20.bin" in e
+            or "aw882xx_acf.bin" in e
+        ):
+            add(
+                "Firmware pin mismatch: Run `python3 scripts/check_firmware_pins.py --fw-root <dir> --require-video --require-audio` "
+                "and rebuild affected drivers with ERHAI_BOARD=elden (docs/TROUBLESHOOTING.md#firmware-pins)."
+            )
+        if "UNKNOWN BOOT-ARG" in e:
+            add(
+                "Boot-arg typo guard: Check the exact boot-arg spelling against config/elden_config.toml "
+                "(docs/TROUBLESHOOTING.md#boot-args)."
+            )
+    return hints
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Hard pre-flash safety gate for Lenovo Legion Y700 Gen 4 (elden) macOS 27.3")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
@@ -2231,6 +2295,8 @@ def main() -> int:
             print(f"  [WARN] {w}")
         for e in all_errors:
             print(f"  [FAIL] {e}")
+        for h in format_error_hints(all_errors):
+            print(f"  [HINT] {h}")
         print("RESULT:", "PASS ✅" if report["passed"] else "FAIL ❌ (FLASH BLOCKED)")
 
     return 0 if report["passed"] else 1
