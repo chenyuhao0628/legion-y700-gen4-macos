@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import re
 import tempfile
 import tomllib
 import unittest
@@ -1797,6 +1798,134 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
         for tok in ("usbHostOrDpDockActive", "sm8750-usbhost-role", "downgraded kIOPMSleepNow"):
             self.assertIn(tok, pol, f"Sm8750Policy.cpp missing Pitfall #50 docked sleep guard: {tok}")
+
+    def test_dpu_vsync_irq_off_no_iolog_invariant(self) -> None:
+        """Pitfall #51 guard: Sm8750Dpu vsyncFunction() must use irqLiveLocked() inside withIntrLock (interrupts disabled) and defer note()/IOLog() until after releasing gIntrLock."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        dpu = vr._extract_patch_section(patch_text, "drivers/soc/display/Sm8750Dpu/DpuFlip.cpp") or ""
+        # Extract active (added/context) lines of DpuFlip.cpp
+        active_lines = [
+            l[1:] if l.startswith("+") and not l.startswith("+++") else (l[1:] if l.startswith(" ") else l)
+            for l in dpu.splitlines()
+            if not (l.startswith("-") and not l.startswith("---"))
+        ]
+        active = "\n".join(active_lines)
+        self.assertIn("irqLiveLocked(", active, "DpuFlip.cpp missing Pitfall #51 irqLiveLocked() helper")
+        self.assertIn("gHw.irqLiveLocked(&irqRecovered", active, "vsyncFunction() must call irqLiveLocked() under withIntrLock")
+        self.assertNotIn("&& gHw.irqLive();", active, "vsyncFunction() must NOT call logging irqLive() under withIntrLock")
+
+        # Verify irqLiveLocked() itself never calls note()/vlog()/IOLog()
+        m_locked = re.search(r"bool irqLiveLocked\([^)]*\)\s*\{(.*?)\n  \}", active, re.S)
+        self.assertIsNotNone(m_locked, "Could not locate irqLiveLocked() body in DpuFlip.cpp")
+        locked_body = m_locked.group(1)
+        for bad in ("note(", "vlog(", "IOLog("):
+            self.assertNotIn(bad, locked_body, f"irqLiveLocked() must NEVER call {bad} while interrupts are disabled")
+
+    def test_ufs_write_booster_runtime_only_and_resume_invariants(self) -> None:
+        """Pitfall #52 guard: NativeUfs WriteBooster must enforce runtime-only flags (0x0e/0x0f/0x10),
+        forbid WRITE DESCRIPTOR (0x02), run Hibern8 resume re-check without sticking gPolledOutstanding,
+        and gate native-ufs-wb in verify_release.py."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_ufs_write_booster_patch(patch_text), [])
+        # Counterexample: injecting WRITE DESCRIPTOR opcode 0x02 must be blocked.
+        bad_patch = patch_text.replace("ucd[12] = 0x01;", "ucd[12] = 0x02;", 1)
+        errs = vr.check_ufs_write_booster_patch(bad_patch)
+        self.assertTrue(any("WRITE DESCRIPTOR" in e for e in errs), f"Expected WRITE DESCRIPTOR block, got: {errs}")
+        # Binary gate checks for native-ufs-wb=1/2/3.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            base_args = " ".join(
+                self.cfg["modules"]["required_boot_args"]
+                + ["erhai-boot-guard=300", "native-ufs-suspend=1", "native-ufs-wb=1"]
+            )
+            p.write_bytes(
+                b"org.erhai.driver.ARMPlatformStandIn\0org.erhai.driver.NativeUfs\0"
+                b"org.erhai.driver.NativeRamBlock\0org.erhai.driver.NativeGopDisplay\0"
+                b"org.erhai.driver.Sm8750Gpu\0"
+                + base_args.encode("ascii")
+                + b"\0"
+            )
+            berrs, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertTrue(any("NativeUfs: wb" in e for e in berrs), f"Missing WB marker not blocked: {berrs}")
+            self.assertTrue(any("UfsWbResumeChecks" in e for e in berrs), f"Missing resume check not blocked: {berrs}")
+            p.write_bytes(p.read_bytes() + b"NativeUfs: wb\0UfsWbResumeChecks\0")
+            berrs2, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertEqual(berrs2, [], f"Valid WB BOOT.BIN rejected: {berrs2}")
+            bad_p = Path(td) / "BOOT_BAD.BIN"
+            bad_p.write_bytes(p.read_bytes().replace(b"native-ufs-wb=1", b"native-ufs-wb=3"))
+            berrs3, _, _ = vr.check_boot_bin(bad_p, self.cfg, "minimal_9")
+            self.assertTrue(any("unsupported native-ufs-wb=3" in e for e in berrs3), f"Bad wb mode not blocked: {berrs3}")
+
+    def test_elden_camera_gt9764_af_and_ro_eeprom_invariants(self) -> None:
+        """Pitfall #53 guard: Rear GT9764 VCM AF + RO EEPROM + NEON CDAF patch & binary gate checks."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_cam_af_patch(patch_text), [])
+        # Counterexample: injecting i2c.write() into EldenEeprom.h must be blocked.
+        ee_sec = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenEeprom.h") or ""
+        self.assertTrue(ee_sec, "Missing EldenEeprom.h section")
+        bad_ee = patch_text.replace(ee_sec, ee_sec + "\n+  i2c.write(0x50);\n", 1)
+        errs = vr.check_cam_af_patch(bad_ee)
+        self.assertTrue(any("read-only" in e for e in errs), f"Expected RO EEPROM block, got: {errs}")
+        # Binary gate checks for elden-cam-af=1 / 2.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            base_args = " ".join(
+                self.cfg["modules"]["required_boot_args"]
+                + ["erhai-boot-guard=300", "elden-cam=1", "elden-cam-c2=1", "elden-cam-af=1"]
+            )
+            base_blob = (
+                b"org.erhai.driver.ARMPlatformStandIn\0org.erhai.driver.NativeUfs\0"
+                b"org.erhai.driver.NativeRamBlock\0org.erhai.driver.NativeGopDisplay\0"
+                b"org.erhai.driver.Sm8750Gpu\0org.erhai.driver.Sm8750Camera\0"
+                b"EldenCameraGC08A8:\0EldenCamC2:\0"
+                + base_args.encode("ascii")
+                + b"\0"
+            )
+            p.write_bytes(base_blob)
+            berrs, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertTrue(any("EldenCameraGT9764:" in e for e in berrs), f"Missing GT9764 marker not blocked: {berrs}")
+            p.write_bytes(base_blob + b"EldenCameraGT9764:\0")
+            berrs2, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertEqual(berrs2, [], f"Valid cam-af BOOT.BIN rejected: {berrs2}")
+            bad_p = Path(td) / "BOOT_BAD.BIN"
+            bad_p.write_bytes(p.read_bytes().replace(b"elden-cam-af=1", b"elden-cam-af=2"))
+            berrs3, _, _ = vr.check_boot_bin(bad_p, self.cfg, "minimal_9")
+            self.assertTrue(any("unsupported elden-cam-af=2" in e for e in berrs3), f"Bad cam-af mode not blocked: {berrs3}")
+
+    def test_touch_se4_dma_smmu_safety_and_fallback_invariants(self) -> None:
+        """Pitfall #54 guard: ErhaiTouch QUPv3_1 GENI SE4 SE-DMA must use Sm8750AppsSmmuGuard + dynamic Stage-1 CB
+        (never CB0), never write S2CR (0x0300006e panic) on detach, and gate elden-touch-dma in verify_release.py."""
+        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_touch_se4_dma_patch(patch_text), [])
+        # Counterexample: writing S2CR inside detach() must be blocked.
+        sm_sec = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/TouchDmaSmmu.h") or ""
+        bad_sm = sm_sec.replace("inline bool detach(", "inline bool detach(/*s2crOffset(p.slot)*/", 1)
+        errs = vr.check_touch_se4_dma_patch(patch_text.replace(sm_sec, bad_sm, 1))
+        self.assertTrue(any("S2CR" in e for e in errs), f"Expected S2CR detach block, got: {errs}")
+        # Binary gate checks for elden-touch-dma=1 / 4.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            base_args = " ".join(
+                self.cfg["modules"]["required_boot_args"]
+                + ["erhai-boot-guard=300", "elden-touch-dma=1"]
+            )
+            base_blob = (
+                b"org.erhai.driver.ARMPlatformStandIn\0org.erhai.driver.NativeUfs\0"
+                b"org.erhai.driver.NativeRamBlock\0org.erhai.driver.NativeGopDisplay\0"
+                b"org.erhai.driver.Sm8750Gpu\0org.erhai.driver.ErhaiTouch\0"
+                + base_args.encode("ascii")
+                + b"\0"
+            )
+            p.write_bytes(base_blob)
+            berrs, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertTrue(any("geni-se4-dma" in e for e in berrs), f"Missing SE-DMA marker not blocked: {berrs}")
+            p.write_bytes(base_blob + b"geni-se4-dma\0TouchDmaSurvey\0")
+            berrs2, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertEqual(berrs2, [], f"Valid touch-dma BOOT.BIN rejected: {berrs2}")
+            bad_p = Path(td) / "BOOT_BAD.BIN"
+            bad_p.write_bytes(p.read_bytes().replace(b"elden-touch-dma=1", b"elden-touch-dma=4"))
+            berrs3, _, _ = vr.check_boot_bin(bad_p, self.cfg, "minimal_9")
+            self.assertTrue(any("unsupported elden-touch-dma=4" in e for e in berrs3), f"Bad touch-dma mode not blocked: {berrs3}")
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

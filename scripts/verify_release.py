@@ -563,6 +563,17 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                     errors.append(f"CAMERA C2 REDLINE: elden-cam-c2=1 requires org.erhai.driver.Sm8750Camera in {path.name}")
                 if b"EldenCamC2:" not in data:
                     errors.append(f"CAMERA C2 REDLINE: elden-cam-c2=1 requires 'EldenCamC2:' marker in {path.name}")
+        ecam_af_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-cam-af=")]
+        if ecam_af_vals:
+            if ecam_af_vals[0] not in ("0", "1"):
+                errors.append(f"CAMERA AF REDLINE: unsupported elden-cam-af={ecam_af_vals[0]} (must be 0 or 1)")
+            elif ecam_af_vals[0] == "1":
+                if not ecam_vals or ecam_vals[0] != "1" or not ecam_c2_vals or ecam_c2_vals[0] != "1":
+                    errors.append(f"CAMERA AF REDLINE: elden-cam-af=1 requires elden-cam=1 and elden-cam-c2=1 in {path.name}")
+                if not has_sm8750_cam:
+                    errors.append(f"CAMERA AF REDLINE: elden-cam-af=1 requires org.erhai.driver.Sm8750Camera in {path.name}")
+                if b"EldenCameraGT9764:" not in _kernel_payload_slice(data):
+                    errors.append(f"CAMERA AF REDLINE: elden-cam-af=1 requires 'EldenCameraGT9764:' marker in {path.name}")
 
     # TB322FC rear torch gate: require ERHAI_BOARD_ELDEN=1 (0x09 2-ch / 500 mA cap) marker whenever Sm8750Torch is enabled.
     has_sm8750_torch = "org.erhai.driver.Sm8750Torch" in info["drivers"]
@@ -591,6 +602,47 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                     f"SDHC REDLINE: elden-sdhc={sdhc_vals[0]} requires 'EldenSdhc:' marker in {path.name} "
                     f"(rebuild NativeRamBlock with EldenSdhc.h)"
                 )
+
+        # Track perf_ufs_sdhc_storage (P4 / Pitfall #52): runtime-only UFS WriteBooster gate.
+        wb_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("native-ufs-wb=")]
+        if wb_vals:
+            if wb_vals[0] not in ("0", "1", "2"):
+                errors.append(
+                    f"UFS WB REDLINE: unsupported native-ufs-wb={wb_vals[0]} (must be 0=off, 1=enable, or 2=probe)"
+                )
+            elif wb_vals[0] in ("1", "2"):
+                if b"NativeUfs: wb" not in data:
+                    errors.append(
+                        f"UFS WB REDLINE: native-ufs-wb={wb_vals[0]} requires 'NativeUfs: wb' marker in {path.name} "
+                        f"(rebuild persistent NativeUfs with WriteBooster.h)"
+                    )
+                if (
+                    wb_vals[0] == "1"
+                    and "native-ufs-suspend=1" in info["boot_args_tokens"]
+                    and b"UfsWbResumeChecks" not in data
+                ):
+                    errors.append(
+                        f"UFS WB REDLINE (P-NEG-4): native-ufs-wb=1 with native-ufs-suspend=1 requires "
+                        f"Hibern8 resume re-check ('UfsWbResumeChecks') in {path.name}"
+                    )
+
+        # Track perf_touch_geni_spi (P6 / Pitfall #54): QUPv3_1 GENI SE4 SE-DMA gate.
+        tdma_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-touch-dma=")]
+        if tdma_vals:
+            if tdma_vals[0] not in ("0", "1", "2", "3"):
+                errors.append(
+                    f"TOUCH DMA REDLINE: unsupported elden-touch-dma={tdma_vals[0]} (must be 0, 1, 2, or 3)"
+                )
+            elif tdma_vals[0] in ("1", "2", "3"):
+                if "org.erhai.driver.ErhaiTouch" not in drivers_set:
+                    errors.append(
+                        f"TOUCH DMA REDLINE: elden-touch-dma={tdma_vals[0]} requires org.erhai.driver.ErhaiTouch in {path.name}"
+                    )
+                if b"geni-se4-dma" not in data or b"TouchDmaSurvey" not in data:
+                    errors.append(
+                        f"TOUCH DMA REDLINE: elden-touch-dma={tdma_vals[0]} requires 'geni-se4-dma' & 'TouchDmaSurvey' "
+                        f"markers in {path.name} (rebuild ErhaiTouch with TouchDmaSmmu.h)"
+                    )
 
     summary = {k: v for k, v in info.items() if k != "raw"}
     summary["caution_drivers"] = caution
@@ -1177,6 +1229,128 @@ def check_elden_charge_limit_patch(patch_text: str) -> list[str]:
                 'CHARGE LIMIT PATCH REDLINE: ErhaiPower.cpp missing active PE_parse_boot_argn("elden-charge-ctrl", ...) '
                 '(comment-only mention does not enable charge control!)'
             )
+    return errors
+
+
+def check_ufs_write_booster_patch(patch_text: str) -> list[str]:
+    """Enforce runtime-only UFS WriteBooster invariants (0x0e/0x0f/0x10 whitelist, zero WRITE_DESCRIPTOR, P-NEG-4)."""
+    errors: list[str] = []
+    wb = _extract_patch_section(patch_text, "drivers/soc/ufs/WriteBooster.h") or ""
+    rc = _extract_patch_section(patch_text, "drivers/soc/ufs/RootCommands.h") or ""
+    rp = _extract_patch_section(patch_text, "drivers/soc/ufs/RootPower.h") or ""
+    nu = _extract_patch_section(patch_text, "drivers/soc/ufs/NativeUfs.cpp") or ""
+    if not wb:
+        return ["UFS WB REDLINE: missing drivers/soc/ufs/WriteBooster.h"]
+    for tok in (
+        "kUfsWbFlagEnable = 0x0eU",
+        "kUfsWbFlagFlush = 0x0fU",
+        "kUfsWbFlagFlushHibernate = 0x10U",
+        "ufsWbFlagAllowed",
+        "ufsWbParseDeviceDesc",
+        "ufsWbDescriptorEligible",
+        "ufsWbHealthValid",
+        "ufsWbResumeCheck",
+    ):
+        if tok not in wb:
+            errors.append(f"UFS WB REDLINE: WriteBooster.h missing invariant {tok}")
+    if "hostQueryReadDescOn" not in rc or "hostQuerySetWbFlagOn" not in rc:
+        errors.append("UFS WB REDLINE: RootCommands.h missing hostQueryReadDescOn or hostQuerySetWbFlagOn")
+    rc_active = "\n".join(
+        l[1:] if l.startswith("+") and not l.startswith("+++") else l
+        for l in rc.splitlines()
+        if not (l.startswith("-") and not l.startswith("---"))
+    )
+    rc_code = re.sub(r"/\*[\s\S]*?\*/", "", rc_active)
+    rc_code = re.sub(r"//[^\n]*", "", rc_code)
+    if re.search(r"ucd\[12\]\s*=\s*0x0?2\b", rc_code):
+        errors.append("UFS WB REDLINE: RootCommands.h must NEVER emit WRITE DESCRIPTOR (opcode 0x02)")
+    if "hostPowerResumeWriteBooster ();" not in rp:
+        errors.append("UFS WB REDLINE (P-NEG-4): RootPower.h hostResume() must call hostPowerResumeWriteBooster()")
+    nu_active = "\n".join(
+        l[1:] if l.startswith("+") and not l.startswith("+++") else l
+        for l in nu.splitlines()
+        if not (l.startswith("-") and not l.startswith("---"))
+    )
+    nu_code = re.sub(r"/\*[\s\S]*?\*/", "", nu_active)
+    nu_code = re.sub(r"//[^\n]*", "", nu_code)
+    if not re.search(r'PE_parse_boot_argn\s*\(\s*"native-ufs-wb"', nu_code):
+        errors.append('UFS WB REDLINE: NativeUfs.cpp missing active PE_parse_boot_argn("native-ufs-wb", ...)')
+    return errors
+
+
+def check_cam_af_patch(patch_text: str) -> list[str]:
+    """Enforce Track 2 / Pitfall #53 invariants: GT9764 WL2868C LDO5 under hwLock, AN971 100ms hold, RO EEPROM, NEON CDAF + P-NEG-6."""
+    errors: list[str] = []
+    wl = _extract_patch_section(patch_text, "drivers/board/erhai/backlight/EldenWl2868c.h") or ""
+    gt = _extract_patch_section(patch_text, "drivers/soc/camera/Gt9764.h") or ""
+    ee = _extract_patch_section(patch_text, "drivers/soc/camera/EldenEeprom.h") or ""
+    isp = _extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraIsp.h") or ""
+    af = _extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraAf.h") or ""
+    cal = _extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraEepromCal.h") or ""
+    for name, sec, toks in (
+        ("EldenWl2868c.h", wl, ("kRegLdo5Vaf", "kSelRearVaf", "powerOnRearWithAf", "powerOffAfOnly")),
+        ("Gt9764.h", gt, ("kPowerOffHoldUs", "kAacModeElden", "kAacTimingElden", "softLandAndStandby")),
+        ("EldenEeprom.h", ee, ("dumpReadOnly",)),
+        ("ErhaiCameraIsp.h", isp, ("erhaiIspShadePixelCcmFull", "erhaiIspFocusScoreCenter", "erhaiIspRenderSensorCal")),
+        ("ErhaiCameraAf.h", af, ("erhaiAfUpdate",)),
+        ("ErhaiCameraEepromCal.h", cal, ("erhaiCalCrc16Buypass", "erhaiCalSumMod255", "erhaiCalParseRear", "erhaiCalFinalizeLsc")),
+    ):
+        if not sec:
+            errors.append(f"CAMERA AF PATCH REDLINE: missing {name}")
+            continue
+        for tok in toks:
+            if tok not in sec:
+                errors.append(f"CAMERA AF PATCH REDLINE: {name} missing invariant {tok}")
+    if ee:
+        ee_active = "\n".join(
+            l[1:] if l.startswith("+") and not l.startswith("+++") else l
+            for l in ee.splitlines()
+            if not (l.startswith("-") and not l.startswith("---"))
+        )
+        ee_code = re.sub(r"/\*[\s\S]*?\*/", "", ee_active)
+        ee_code = re.sub(r"//[^\n]*", "", ee_code)
+        if ".write(" in ee_code:
+            errors.append("CAMERA AF PATCH REDLINE: EldenEeprom.h must be strictly read-only (no i2c .write() calls)")
+    return errors
+
+
+def check_touch_se4_dma_patch(patch_text: str) -> list[str]:
+    """Enforce Track 3 / Pitfall #54 invariants: isolated Stage-1 SMMU CB (never CB0), zero S2CR write on detach, GCC serialization, automatic bit-bang fallback."""
+    errors: list[str] = []
+    ej = _extract_patch_section(patch_text, "drivers/board/erhai/touch/ErhaiTouch.json") or ""
+    sm = _extract_patch_section(patch_text, "drivers/board/erhai/touch/TouchDmaSmmu.h") or ""
+    gs = _extract_patch_section(patch_text, "drivers/board/erhai/touch/GeniSpi.h") or ""
+    nt = _extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp") or ""
+    if '"org.erhai.driver.ARMPlatformStandIn": "1.0.0"' not in ej:
+        errors.append("TOUCH DMA PATCH REDLINE: ErhaiTouch.json missing ARMPlatformStandIn dependency")
+    if not sm:
+        return errors + ["TOUCH DMA PATCH REDLINE: missing drivers/board/erhai/touch/TouchDmaSmmu.h"]
+    for tok in (
+        "kTouchSeDmaSid = 0x00a3u",
+        "minBank = p.firstS1Bank > 1u ? p.firstS1Bank : 1u",
+        "asidInUse(",
+        "verifyPageTables(",
+        "kGuardIova",
+    ):
+        if tok not in sm:
+            errors.append(f"TOUCH DMA PATCH REDLINE: TouchDmaSmmu.h missing invariant {tok}")
+    if "inline bool detach(" in sm and "inline FaultInfo readFault(" in sm:
+        detach_body = sm.split("inline bool detach(", 1)[1].split("inline FaultInfo readFault(", 1)[0]
+        if "s2crOffset(p.slot)" in detach_body:
+            errors.append("TOUCH DMA PATCH REDLINE: detach() must NEVER write S2CR (0x0300006e TB322FC panic)")
+    for tok in ("kSpiCmdDmaTxRx", "chooseDmaSpiClock(", "dmaConfigureSe(", "dmaTransfer(", "dmaQuiesce("):
+        if tok not in gs:
+            errors.append(f"TOUCH DMA PATCH REDLINE: GeniSpi.h missing {tok}")
+    for tok in (
+        "#include <Sm8750SmmuLock.h>",
+        "Sm8750AppsSmmuGuard",
+        'bootArgU32("elden-touch-dma", 0u)',
+        "smmuMmioWr(",
+        "fallbackToBitbang(",
+        "dmaEnsureSmmuReady(",
+    ):
+        if tok not in nt:
+            errors.append(f"TOUCH DMA PATCH REDLINE: Nt36536.cpp missing {tok}")
     return errors
 
 

@@ -287,9 +287,11 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("AUDIO", "ioreg -rc ErhaiAudio -d 1 | grep -E 'EldenAudio|PlaybackAmplifiers|PlaybackLastDroppedFrames' | head -n 6"),
         ("DPU_FLIP", "ioreg -rc Sm8750Dpu -d 1 | grep -E 'dpu-underruns|cursor-ready|compressed-flips|dpu-flips' | head -n 6"),
         ("WIFI_MSI", "sysctl -n machdep.sm8750_wifi_datapath 2>/dev/null || true"),
+        ("UFS_WB", "ioreg -rc NativeUfs -d 1 | grep -E 'UfsWb(Summary|State|LastError|ResumeErrors)' | head -n 6"),
         ("CAM_C1", "ioreg -rc Sm8750Camera -d 1 | grep -E 'EldenCamC1|ZeroLeak|EndEnable' | head -n 6"),
         ("HAPTICS", "ioreg -rc ErhaiButtons -d 1 | grep -E 'EldenHapticsReadyMask|EldenHapticsErrors' | head -n 4"),
         ("PEN", "ioreg -rc ErhaiTouch -d 1 | grep -E 'EldenPenEnabled|EldenPenRangeDrops' | head -n 4"),
+        ("TOUCH_DMA", "ioreg -rn ErhaiTouchHID | grep -E 'TouchSpiMode|TouchSpiReadMeanUs|TouchLastReloadMs|TouchDmaFails' | head -n 6"),
         ("CHG_CTRL", "ioreg -rc ErhaiPower -d 1 | grep -E 'EldenChargeCtrlEnabled|EldenChargeWritesFailed' | head -n 4"),
         ("OTA_GUARD", "ls /Library/LaunchAgents/org.*.boot-healthy.plist 2>/dev/null | head -n 2; ioreg -rc ErhaiBootMailbox -d 1 | grep -c ErhaiBootMailbox"),
         ("GPU_PERF", "sysctl -n machdep.sm8750_gpu_recovery 2>/dev/null; ioreg -rc Sm8750Gpu -d 1 | grep -E 'llcc-island|gpu-suspend' | head -n 4"),
@@ -444,6 +446,19 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
             else:
                 rep.warn("Wi-Fi PCIe0 MSI (WifiIrq)", f"irq=0 (polling fallback? {wmsi[:100]})")
 
+    uwb = section("UFS_WB")
+    if uwb:
+        m_sum = re.search(r'"UfsWbSummary"\s*=\s*"([^"]+)"', uwb)
+        sum_s = m_sum.group(1) if m_sum else ""
+        err_ok = ('"UfsWbLastError" = 0' in uwb or "err=0x0" in sum_s)
+        rerr_ok = ('"UfsWbResumeErrors" = 0' in uwb or bool(re.search(r"resume=\d+/\d+/\d+/0\b", sum_s)))
+        if '"UfsWbState" = "enabled"' in uwb and err_ok and rerr_ok:
+            rep.ok("UFS 4.1 WriteBooster (NativeUfs)", sum_s[:120] if sum_s else "enabled, err=0")
+        elif not err_ok or not rerr_ok:
+            rep.fail("UFS 4.1 WriteBooster (NativeUfs)", uwb.replace("\n", " | ")[:140])
+        else:
+            rep.warn("UFS 4.1 WriteBooster (NativeUfs)", uwb.replace("\n", " | ")[:140])
+
     cam = section("CAM_C1")
     if cam:
         if '"EldenCamWl2868cZeroLeak" = Yes' in cam and ('"EldenCamC1Error" = "none"' in cam or "EldenCamC1Error" not in cam):
@@ -462,6 +477,22 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
     if '"EldenPenEnabled" = Yes' in pen:
         m_dr = re.search(r'"EldenPenRangeDrops"\s*=\s*(\d+)', pen)
         rep.ok("Active Stylus (AP501U SPI HID)", f"enabled, RangeDrops={m_dr.group(1) if m_dr else '0'}")
+
+    tdma = section("TOUCH_DMA")
+    if tdma:
+        m_mode = re.search(r'"TouchSpiMode"\s*=\s*"([^"]+)"', tdma)
+        m_mean = re.search(r'"TouchSpiReadMeanUs"\s*=\s*(\d+)', tdma)
+        m_rel = re.search(r'"TouchLastReloadMs"\s*=\s*(\d+)', tdma)
+        m_fail = re.search(r'"TouchDmaFails"\s*=\s*(\d+)', tdma)
+        if m_mode and m_mode.group(1) == "geni-se4-dma" and (not m_fail or int(m_fail.group(1)) == 0):
+            rep.ok(
+                "Touch GENI SE4 SE-DMA (ErhaiTouch)",
+                f"mode={m_mode.group(1)}, mean={m_mean.group(1) if m_mean else '?'}us, reload={m_rel.group(1) if m_rel else '?'}ms, fails=0",
+            )
+        elif m_fail and int(m_fail.group(1)) > 0:
+            rep.fail("Touch GENI SE4 SE-DMA (ErhaiTouch)", tdma.replace("\n", " | ")[:140])
+        else:
+            rep.warn("Touch GENI SE4 SE-DMA (ErhaiTouch)", tdma.replace("\n", " | ")[:140])
 
     chg = section("CHG_CTRL")
     if '"EldenChargeCtrlEnabled" = Yes' in chg:

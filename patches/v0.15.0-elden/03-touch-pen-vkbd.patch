@@ -252,20 +252,21 @@ index f6f208b..7cabfd2 100644
  };
  }
 diff --git a/drivers/board/erhai/touch/ErhaiTouch.json b/drivers/board/erhai/touch/ErhaiTouch.json
-index c5d9854..dcc540e 100644
+index c5d9854..aecbcca 100644
 --- a/drivers/board/erhai/touch/ErhaiTouch.json
 +++ b/drivers/board/erhai/touch/ErhaiTouch.json
-@@ -14,8 +14,7 @@
+@@ -14,8 +14,8 @@
      "com.apple.kpi.mach": "18.0.0",
      "com.apple.kpi.private": "18.0.0",
      "com.apple.kpi.unsupported": "18.0.0",
 -    "org.erhai.driver.Sm8750Gpu": "1.0.0",
 -    "org.erhai.driver.Sm8750Thermal": "1.0.0"
++    "org.erhai.driver.ARMPlatformStandIn": "1.0.0",
 +    "org.erhai.driver.Sm8750Gpu": "1.0.0"
    },
    "personalities": {
      "ErhaiTouch": {
-@@ -43,6 +42,14 @@
+@@ -43,6 +43,14 @@
        "IOProbeScore": 3000,
        "DigitizerCollectionDispatch": true,
        "DisplayIntegrated": true
@@ -280,7 +281,7 @@ index c5d9854..dcc540e 100644
      }
    },
    "vtable": [
-@@ -63,6 +70,24 @@
+@@ -63,6 +71,24 @@
        "ignore_slots": [
          16
        ]
@@ -334,14 +335,15 @@ index 5b98a4e..c8eda0a 100644
  
 diff --git a/drivers/board/erhai/touch/GeniSpi.h b/drivers/board/erhai/touch/GeniSpi.h
 new file mode 100644
-index 0000000..3eef19f
+index 0000000..e4063cc
 --- /dev/null
 +++ b/drivers/board/erhai/touch/GeniSpi.h
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,622 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// Clean-room SM8750 QUPv3_1 SE4 (spi@a90000) hardware SPI FIFO helper for ErhaiTouch.
++// Clean-room SM8750 QUPv3_1 SE4 (spi@a90000) hardware SPI FIFO & SE-DMA helper for ErhaiTouch.
 +// Register/clock facts from Linux mainline drivers/clk/qcom/gcc-sm8750.c,
-+// drivers/spi/spi-geni-qcom.c, drivers/soc/qcom/qcom-geni-se.c, and sm8750.dtsi.
++// drivers/spi/spi-geni-qcom.c, drivers/soc/qcom/qcom-geni-se.c, sm8750.dtsi,
++// and UniXNU/QcomGeniSpi (BSD-2-Clause-Patent).
 +#pragma once
 +#include <stdint.h>
 +#include <stddef.h>
@@ -383,7 +385,12 @@ index 0000000..3eef19f
 +constexpr uint32_t kRcgCmd = 0x00u, kRcgCfg = 0x04u, kRcgM = 0x08u, kRcgN = 0x0cu, kRcgD = 0x10u;
 +constexpr uint32_t kRcgDfsCmd = 0x14u, kRcgDfsPerf = 0x1cu, kRcgDfsM = 0x5cu, kRcgDfsN = 0x9cu;
 +constexpr uint32_t kRcgCmdUpdate = 1u << 0;
++constexpr uint32_t kRcgCmdRootEn = 1u << 1;
++constexpr uint32_t kRcgCmdRootOff = 1u << 31;
++constexpr uint32_t kRcgCfgRateMask = (7u << 8) | (3u << 12) | 0x1fu;
 +constexpr uint32_t kRcgDfsLevels = 8u;
++constexpr uint32_t kTcxoHz = 19200000u;
++constexpr uint32_t kDmaTargetSpiHz = 9600000u;  // 19.2 MHz TCXO / 2 = 9.6 MHz SPI
 +
 +// GENI SE common + SPI-specific register offsets
 +constexpr uint32_t kForceDefault = 0x020u, kOutputCtrl = 0x024u, kCgcCtrl = 0x028u;
@@ -402,21 +409,37 @@ index 0000000..3eef19f
 +constexpr uint32_t kTxFifo = 0x700u, kRxFifo = 0x780u;
 +constexpr uint32_t kTxFifoStatus = 0x800u, kRxFifoStatus = 0x804u;
 +constexpr uint32_t kTxWatermark = 0x80cu, kRxWatermark = 0x810u, kRxRfrWatermark = 0x814u;
-+constexpr uint32_t kDmaTxIrqClr = 0xc44u, kDmaRxIrqClr = 0xd44u;
++constexpr uint32_t kDmaTxPtrL = 0xc30u, kDmaTxPtrH = 0xc34u, kDmaTxAttr = 0xc38u, kDmaTxLen = 0xc3cu;
++constexpr uint32_t kDmaTxIrqStat = 0xc40u, kDmaTxIrqClr = 0xc44u, kDmaTxIrqEn = 0xc48u;
++constexpr uint32_t kDmaTxIrqEnSet = 0xc4cu, kDmaTxIrqEnClr = 0xc50u, kDmaTxLenIn = 0xc54u, kDmaTxFsmRst = 0xc58u;
++constexpr uint32_t kDmaRxPtrL = 0xd30u, kDmaRxPtrH = 0xd34u, kDmaRxAttr = 0xd38u, kDmaRxLen = 0xd3cu;
++constexpr uint32_t kDmaRxIrqStat = 0xd40u, kDmaRxIrqClr = 0xd44u, kDmaRxIrqEn = 0xd48u;
++constexpr uint32_t kDmaRxIrqEnSet = 0xd4cu, kDmaRxIrqEnClr = 0xd50u, kDmaRxLenIn = 0xd54u, kDmaRxFsmRst = 0xd58u;
 +constexpr uint32_t kGsiEventEn = 0xe18u, kSeIrqEn = 0xe1cu;
-+constexpr uint32_t kHwParam0 = 0xe24u, kHwParam1 = 0xe28u, kDmaGeneralCfg = 0xe30u;
++constexpr uint32_t kHwParam0 = 0xe24u, kHwParam1 = 0xe28u, kDmaGeneralCfg = 0xe30u, kDmaDebug = 0xe40u;
 +
 +constexpr uint32_t kProtoSpi = 1u;
 +constexpr uint32_t kFifoIfDisable = 1u << 0;
++constexpr uint32_t kDmaModeEnable = 1u << 0;
 +constexpr uint32_t kMCmdActive = 1u << 0;
 +constexpr uint32_t kCmdAbort = 1u << 1, kCmdCancel = 1u << 2;
 +constexpr uint32_t kMCmdDone = 1u << 0, kMCmdCancel = 1u << 4, kMCmdAbort = 1u << 5;
++constexpr uint32_t kMCmdErrors = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
 +constexpr uint32_t kMCommonIrqs = 0x7eu | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
++constexpr uint32_t kMFifoIrqs = kMCmdDone | (1u << 26) | (1u << 27) | (1u << 30);
 +constexpr uint32_t kDefaultCgc = 0x7fu, kDefaultOutputCtrl = 0x7fu, kDmaCgcOn = 0xfu;
++constexpr uint32_t kSeIrqDmaRx = 1u << 0, kSeIrqDmaTx = 1u << 1, kSeIrqM = 1u << 2, kSeIrqS = 1u << 3;
++constexpr uint32_t kSeIrqAll = kSeIrqDmaRx | kSeIrqDmaTx | kSeIrqM | kSeIrqS;
++constexpr uint32_t kDmaDone = 1u << 0, kDmaEot = 1u << 1, kDmaAhbErr = 1u << 2, kDmaResetDone = 1u << 3;
++constexpr uint32_t kDmaTxAttrEotBuf = 1u << 0;
++constexpr uint32_t kDmaDebugTxActive = 1u << 0, kDmaDebugRxActive = 1u << 1;
 +constexpr uint32_t kSerClkEnable = 1u << 0, kClkDivShift = 4u, kClkDivMax = 0xfffu;
 +constexpr uint32_t kTxWordsMask = 0x0fffffffu, kRxWordsMask = 0x01ffffffu;
 +constexpr uint32_t kOpcodeShift = 27u;
++constexpr uint32_t kMParamFragmentation = 1u << 2;
 +constexpr uint32_t kSpiCmdTxOnly = 1u, kSpiCmdRxOnly = 2u, kSpiCmdTxRx = 7u;
++// Full-duplex opcode in Linux spi-geni-qcom.c & UniXNU/QcomGeniSpi: SPI_TX_ONLY | SPI_RX_ONLY = 3.
++constexpr uint32_t kSpiCmdDmaTxRx = kSpiCmdTxOnly | kSpiCmdRxOnly;
 +
 +// 8-bit MSB-first, 4 bytes per 32-bit FIFO word (geni_se_config_packing(8, 4, true))
 +constexpr uint32_t kSpiPackCfg0 = 0x0007f8feu;
@@ -624,16 +647,338 @@ index 0000000..3eef19f
 +    }
 +}
 +
++// Prefer BI_TCXO (19.2 MHz / 2 = 9.6 MHz) for SE-DMA SPI so we never depend on shared GPLL0 or SM8550 DFS writes.
++inline ClockChoice chooseDmaSpiClock(uint32_t maxSpiHz, const uint32_t *levels, unsigned count, bool isDfs) {
++    if (!maxSpiHz || !levels || !count) return ClockChoice{};
++    for (unsigned i = 0; i < count; ++i) {
++        if (levels[i] == kTcxoHz) {
++            uint32_t div = (kTcxoHz + maxSpiHz - 1u) / maxSpiHz;
++            if (div < 1u) div = 1u;
++            if (div > kClkDivMax) div = kClkDivMax;
++            const uint32_t actual = kTcxoHz / div;
++            if (actual && actual <= maxSpiHz) {
++                ClockChoice c{};
++                c.ok = true;
++                c.dfs = isDfs;
++                c.level = i;
++                c.sourceHz = kTcxoHz;
++                c.divider = div;
++                c.actualHz = actual;
++                c.serClkCfg = (div << kClkDivShift) | kSerClkEnable;
++                return c;
++            }
++        }
++    }
++    return chooseSpiClock(maxSpiHz, levels, count, isDfs);
++}
++
++struct DmaDiag {
++    uint32_t txIrq = 0;
++    uint32_t rxIrq = 0;
++    uint32_t mIrq = 0;
++    uint32_t geniStatus = 0;
++    uint32_t txLenIn = 0;
++    uint32_t rxLenIn = 0;
++    uint32_t dmaDebug = 0;
++    bool timedOut = false;
++    bool ahbErr = false;
++    bool mErr = false;
++    bool precheckFailed = false;
++};
++
++// Cancel/abort any active master command and reset TX/RX DMA FSMs cleanly.
++// Returns true iff both the master sequencer and DMA TX/RX engines confirm idle.
++template <typename Rd, typename Wr, typename NowUs, typename DelayUs>
++inline bool dmaQuiesce(Rd &&rd, Wr &&wr, NowUs &&nowUs, DelayUs &&delayUs, uint32_t timeoutUs = 2000u) {
++    if (rd(kGeniStatus) & kMCmdActive) {
++        wr(kMCmdCtrl, kCmdCancel);
++        const uint64_t tCancel = nowUs();
++        while ((rd(kGeniStatus) & kMCmdActive) && (nowUs() - tCancel < timeoutUs)) {
++            const uint32_t st = rd(kMIrqStatus);
++            if (st) wr(kMIrqClear, st);
++            if (st & (kMCmdCancel | kMCmdDone)) break;
++            delayUs(1u);
++        }
++        if (rd(kGeniStatus) & kMCmdActive) {
++            wr(kMCmdCtrl, kCmdAbort);
++            const uint64_t tAbort = nowUs();
++            while ((rd(kGeniStatus) & kMCmdActive) && (nowUs() - tAbort < timeoutUs)) {
++                const uint32_t st = rd(kMIrqStatus);
++                if (st) wr(kMIrqClear, st);
++                if (st & (kMCmdAbort | kMCmdDone)) break;
++                delayUs(1u);
++            }
++        }
++    }
++
++    wr(kDmaTxFsmRst, 1u);
++    const uint64_t tTx = nowUs();
++    while (!(rd(kDmaTxIrqStat) & kDmaResetDone) && (nowUs() - tTx < timeoutUs)) delayUs(1u);
++    wr(kDmaTxIrqClr, 0xffffffffu);
++
++    wr(kDmaRxFsmRst, 1u);
++    const uint64_t tRx = nowUs();
++    while (!(rd(kDmaRxIrqStat) & kDmaResetDone) && (nowUs() - tRx < timeoutUs)) delayUs(1u);
++    wr(kDmaRxIrqClr, 0xffffffffu);
++
++    wr(kMIrqClear, 0xffffffffu);
++    wr(kSIrqClear, 0xffffffffu);
++
++    return !(rd(kGeniStatus) & kMCmdActive) &&
++           !(rd(kDmaDebug) & (kDmaDebugTxActive | kDmaDebugRxActive));
++}
++
++// Configure GENI SE4 for polled SE-DMA Mode 0 8-bit MSB-first SPI (works with TZ FIFO_IF_DISABLE=1).
++// Clears SE_GSI_EVENT_EN=0 and enforces SE_GENI_DMA_MODE_EN=1 with readback checks.
++template <typename Rd, typename Wr, typename NowUs, typename DelayUs>
++inline bool dmaConfigureSe(Rd &&rd, Wr &&wr, NowUs &&nowUs, DelayUs &&delayUs,
++                           const ClockChoice &clk, uint32_t fifoDepth) {
++    if (!clk.ok || fifoDepth < 4u) return false;
++    if ((rd(kGeniStatus) & kMCmdActive) || (rd(kDmaDebug) & (kDmaDebugTxActive | kDmaDebugRxActive))) {
++        if (!dmaQuiesce(rd, wr, nowUs, delayUs)) return false;
++    }
++
++    wr(kGsiEventEn, 0u);
++    wr(kMIrqClear, 0xffffffffu);
++    wr(kSIrqClear, 0xffffffffu);
++    wr(kDmaTxIrqClr, 0xffffffffu);
++    wr(kDmaRxIrqClr, 0xffffffffu);
++    wr(kCgcCtrl, rd(kCgcCtrl) | kDefaultCgc);
++    wr(kDmaGeneralCfg, rd(kDmaGeneralCfg) | kDmaCgcOn);
++    wr(kOutputCtrl, rd(kOutputCtrl) | kDefaultOutputCtrl);
++    wr(kForceDefault, 1u);
++    wr(kSeIrqEn, kSeIrqAll);
++    wr(kRxWatermark, fifoDepth > 3u ? fifoDepth - 3u : 1u);
++    wr(kRxRfrWatermark, fifoDepth > 2u ? fifoDepth - 2u : 1u);
++    wr(kMIrqEn, (rd(kMIrqEn) | kMCommonIrqs) & ~kMFifoIrqs);
++    wr(kSIrqEn, 0u);
++    wr(kDmaModeEn, rd(kDmaModeEn) | kDmaModeEnable);
++
++    wr(kTxPack0, kSpiPackCfg0);
++    wr(kTxPack1, kSpiPackCfg1);
++    wr(kRxPack0, kSpiPackCfg0);
++    wr(kRxPack1, kSpiPackCfg1);
++    wr(kByteGran, kSpiByteGran);
++    wr(kSpiWordLen, kSpiWordLen8);
++    wr(kSpiLoopback, 0u);
++    wr(kSpiDemuxSel, 0u);
++    wr(kSpiCpha, 0u);
++    wr(kSpiCpol, 0u);
++    wr(kSpiDemuxOutInv, 0u);
++    wr(kSpiTransCfg, 0u);  // CS_TOGGLE=0: hardware CS0 held low for entire command
++    wr(kSpiPrePostDly, 0u);
++    wr(kSpiDelayCnt, 0u);
++    wr(kClkSel, clk.level & 7u);
++    wr(kSerMClkCfg, clk.serClkCfg);
++
++    return rd(kGsiEventEn) == 0u &&
++           (rd(kDmaModeEn) & kDmaModeEnable) == kDmaModeEnable &&
++           (rd(kClkSel) & 7u) == (clk.level & 7u) &&
++           rd(kSerMClkCfg) == clk.serClkCfg;
++}
++
++// Pure-logic SE-DMA transfer engine supporting TX-only, RX-only, and full-duplex TX+RX,
++// with automatic chunking up to dmaBufBytes via GENI_M_PARAM_FRAGMENTATION and explicit cache ops.
++template <typename Rd, typename Wr, typename NowUs, typename DelayUs,
++          typename CleanFn, typename CleanInvalFn, typename InvalFn>
++inline bool dmaTransfer(Rd &&rd, Wr &&wr, NowUs &&nowUs, DelayUs &&delayUs,
++                        CleanFn &&cacheClean, CleanInvalFn &&cacheCleanInval, InvalFn &&cacheInval,
++                        uint8_t *txVirt, uint64_t txIova, uint8_t *rxVirt, uint64_t rxIova, uint32_t dmaBufBytes,
++                        const uint8_t *txPrefix, unsigned txPrefixLen,
++                        const uint8_t *txData, unsigned txDataLen,
++                        uint8_t *rxOut, unsigned rxSkip, unsigned rxWant,
++                        DmaDiag *diagOut = nullptr,
++                        uint32_t timeoutUs = 50000u) {
++    DmaDiag diag{};
++    auto finish = [&](bool ok) {
++        if (diagOut) *diagOut = diag;
++        return ok;
++    };
++
++    const unsigned txTotal = txPrefixLen + txDataLen;
++    const unsigned rxTotal = rxWant ? (rxSkip + rxWant) : 0u;
++    if (!txTotal && !rxTotal) return finish(true);
++    if ((txPrefixLen && !txPrefix) || (txDataLen && !txData)) {
++        diag.precheckFailed = true;
++        return finish(false);
++    }
++    if (!txVirt || !rxVirt || !txIova || !rxIova || !dmaBufBytes) {
++        diag.precheckFailed = true;
++        return finish(false);
++    }
++    const bool doTx = txTotal > 0u;
++    const bool doRx = rxTotal > 0u;
++    if (doRx && !rxOut) {
++        diag.precheckFailed = true;
++        return finish(false);
++    }
++    const unsigned totalLen = (txTotal > rxTotal) ? txTotal : rxTotal;
++    if (totalLen > 0xffffffu) {
++        diag.precheckFailed = true;
++        return finish(false);
++    }
++
++    // Verify SE4 is still in SE-DMA mode with GSI disabled before touching DMA triggers.
++    if (rd(kGsiEventEn) != 0u || !(rd(kDmaModeEn) & kDmaModeEnable)) {
++        diag.precheckFailed = true;
++        return finish(false);
++    }
++
++    auto txByteAt = [&](unsigned idx) -> uint8_t {
++        if (idx < txPrefixLen) return txPrefix[idx];
++        const unsigned di = idx - txPrefixLen;
++        if (txData && di < txDataLen) return txData[di];
++        return 0u;
++    };
++
++    unsigned offset = 0u;
++    while (offset < totalLen) {
++        const unsigned rem = totalLen - offset;
++        const unsigned chunk = rem < dmaBufBytes ? rem : dmaBufBytes;
++        const bool keepCs = (offset + chunk) < totalLen;
++
++        const uint64_t tStart = nowUs();
++        while (rd(kGeniStatus) & kMCmdActive) {
++            if (nowUs() - tStart > 5000u) {
++                diag.timedOut = true;
++                diag.geniStatus = rd(kGeniStatus);
++                (void)dmaQuiesce(rd, wr, nowUs, delayUs);
++                return finish(false);
++            }
++            delayUs(1u);
++        }
++
++        if (doTx) {
++            for (unsigned i = 0; i < chunk; ++i) txVirt[i] = txByteAt(offset + i);
++            cacheClean(txVirt, chunk);
++            wr(kSpiTxTransLen, chunk);
++        }
++        if (doRx) {
++            for (unsigned i = 0; i < chunk; ++i) rxVirt[i] = 0x5au;
++            cacheCleanInval(rxVirt, chunk);
++            wr(kSpiRxTransLen, chunk);
++        }
++
++        wr(kMIrqClear, 0xffffffffu);
++        wr(kDmaTxIrqClr, 0xffffffffu);
++        wr(kDmaRxIrqClr, 0xffffffffu);
++
++        const uint32_t opcode = (doTx && doRx) ? kSpiCmdDmaTxRx : (doTx ? kSpiCmdTxOnly : kSpiCmdRxOnly);
++        wr(kMCmd0, (opcode << kOpcodeShift) | (keepCs ? kMParamFragmentation : 0u));
++
++        // Arm RX DMA before TX DMA so RX is ready before the first SCLK edge.
++        if (doRx) {
++            wr(kDmaRxIrqEnSet, kDmaDone | kDmaEot | kDmaAhbErr);
++            wr(kDmaRxPtrL, uint32_t(rxIova));
++            wr(kDmaRxPtrH, uint32_t(rxIova >> 32));
++            wr(kDmaRxAttr, 0u);
++            wr(kDmaRxLen, chunk);
++        }
++        if (doTx) {
++            wr(kDmaTxIrqEnSet, kDmaDone | kDmaEot | kDmaAhbErr);
++            wr(kDmaTxPtrL, uint32_t(txIova));
++            wr(kDmaTxPtrH, uint32_t(txIova >> 32));
++            wr(kDmaTxAttr, kDmaTxAttrEotBuf);
++            wr(kDmaTxLen, chunk);
++        }
++
++        bool txDone = !doTx;
++        bool rxDone = !doRx;
++        bool chunkOk = false;
++        while (true) {
++            const uint32_t ts = doTx ? rd(kDmaTxIrqStat) : 0u;
++            const uint32_t rs = doRx ? rd(kDmaRxIrqStat) : 0u;
++            const uint32_t ms = rd(kMIrqStatus);
++            if (ts) wr(kDmaTxIrqClr, ts);
++            if (rs) wr(kDmaRxIrqClr, rs);
++            if (ms) wr(kMIrqClear, ms);
++            diag.txIrq |= ts;
++            diag.rxIrq |= rs;
++            diag.mIrq |= ms;
++
++            if ((ts & kDmaAhbErr) || (rs & kDmaAhbErr)) {
++                diag.ahbErr = true;
++                break;
++            }
++            if (ms & kMCmdErrors) {
++                diag.mErr = true;
++                break;
++            }
++            if (ts & kDmaDone) txDone = true;
++            if (rs & kDmaDone) rxDone = true;
++            if (txDone && rxDone && !(rd(kGeniStatus) & kMCmdActive)) {
++                // Re-check for late errors after master sequencer retires.
++                const uint32_t lateTs = doTx ? rd(kDmaTxIrqStat) : 0u;
++                const uint32_t lateRs = doRx ? rd(kDmaRxIrqStat) : 0u;
++                const uint32_t lateMs = rd(kMIrqStatus);
++                if (lateTs) wr(kDmaTxIrqClr, lateTs);
++                if (lateRs) wr(kDmaRxIrqClr, lateRs);
++                if (lateMs) wr(kMIrqClear, lateMs);
++                diag.txIrq |= lateTs;
++                diag.rxIrq |= lateRs;
++                diag.mIrq |= lateMs;
++                if ((lateTs & kDmaAhbErr) || (lateRs & kDmaAhbErr)) {
++                    diag.ahbErr = true;
++                    break;
++                }
++                if (lateMs & kMCmdErrors) {
++                    diag.mErr = true;
++                    break;
++                }
++                chunkOk = true;
++                break;
++            }
++            if (nowUs() - tStart > timeoutUs) {
++                diag.timedOut = true;
++                break;
++            }
++            delayUs(1u);
++        }
++
++        diag.txLenIn = doTx ? rd(kDmaTxLenIn) : 0u;
++        diag.rxLenIn = doRx ? rd(kDmaRxLenIn) : 0u;
++        diag.geniStatus = rd(kGeniStatus);
++        diag.dmaDebug = rd(kDmaDebug);
++
++        if (!chunkOk) {
++            (void)dmaQuiesce(rd, wr, nowUs, delayUs);
++            return finish(false);
++        }
++
++        if (doRx) {
++            cacheInval(rxVirt, chunk);
++            for (unsigned i = 0; i < chunk; ++i) {
++                const unsigned gIdx = offset + i;
++                if (gIdx >= rxSkip && gIdx - rxSkip < rxWant) {
++                    rxOut[gIdx - rxSkip] = rxVirt[i];
++                }
++            }
++        }
++        offset += chunk;
++    }
++
++    return finish(true);
++}
++
 +}  // namespace erhaitouch::genispi
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index 1288c84..d60b39f 100644
+index 1288c84..e199cc1 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
-@@ -38,15 +38,19 @@
+@@ -19,6 +19,7 @@
+ #include "../../../common/tlmm/Sm8750TlmmIrq.h"
+ #include "../../../common/privilege/CallerPrivilege.h"
+ #include <Sm8750DisplayFollow.h>
++#include <Sm8750SmmuLock.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/hid/IOHIDDevice.h>
+@@ -38,15 +39,20 @@
  #include "TouchNative.h"
  #include "TouchInject.h"
  #include "TouchSpiTiming.h"
 +#include "GeniSpi.h"
++#include "TouchDmaSmmu.h"
  #include "StylusHid.h"
 +#include "EldenPen.h"
 +#include "VirtualKbdHid.h"
@@ -651,7 +996,7 @@ index 1288c84..d60b39f 100644
                "NT36536 sensor axes must match board.toml panel active size");
  
  namespace {
-@@ -67,6 +71,10 @@ struct Pin {
+@@ -67,6 +73,10 @@ struct Pin {
          regs[0] = (control & ~0x3ffu) | (drive << 6) | (unsigned(out) << 9) |
                    ((control & (1u << 11)) ? (1u << 12) : 0u);
      }
@@ -662,7 +1007,7 @@ index 1288c84..d60b39f 100644
      void set(bool high) {
          regs[1] = high ? 2 : 0;
          __builtin_arm_dsb(0xf);
-@@ -94,6 +102,12 @@ uint64_t nowMs() {
+@@ -94,6 +104,12 @@ uint64_t nowMs() {
      return ns / 1000000;
  }
  
@@ -675,7 +1020,7 @@ index 1288c84..d60b39f 100644
  uint32_t bootArgU32(const char *name, uint32_t fallback) {
      uint32_t value = fallback;
      return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : fallback;
-@@ -130,13 +144,21 @@ constexpr uint32_t kStylusVendorId = 0x1af4, kStylusProductId = 0x5055;
+@@ -130,13 +146,21 @@ constexpr uint32_t kStylusVendorId = 0x1af4, kStylusProductId = 0x5055;
  class ErhaiStylusHID : public IOHIDDevice {
      OSDeclareDefaultStructors(ErhaiStylusHID)
  public:
@@ -698,7 +1043,7 @@ index 1288c84..d60b39f 100644
      OSNumber *newVendorIDNumber() const override{return OSNumber::withNumber(kStylusVendorId,32);}
      OSNumber *newProductIDNumber() const override{return OSNumber::withNumber(kStylusProductId,32);}
      OSNumber *newPrimaryUsagePageNumber() const override{return OSNumber::withNumber(0x0d,32);}
-@@ -145,18 +167,22 @@ public:
+@@ -145,18 +169,22 @@ public:
  OSDefineMetaClassAndStructors(ErhaiStylusHID,IOHIDDevice)
  
  // Standard HID Digitizer / Touch Screen (TouchScreenHid.h) for macOS 27.3's direct-touch stack.
@@ -725,7 +1070,7 @@ index 1288c84..d60b39f 100644
      OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(kScreenVendorId, 32); }
      OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(kScreenProductId, 32); }
      OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kScreenLocationId, 32); }
-@@ -165,6 +191,349 @@ public:
+@@ -165,6 +193,349 @@ public:
  };
  OSDefineMetaClassAndStructors(ErhaiTouchScreenHID, IOHIDDevice)
  
@@ -1075,7 +1420,7 @@ index 1288c84..d60b39f 100644
  class ErhaiTouchHID : public IOService {
      OSDeclareDefaultStructors(ErhaiTouchHID)
      Pin bus[4]{}, interrupt{};
-@@ -173,7 +542,8 @@ class ErhaiTouchHID : public IOService {
+@@ -173,7 +544,8 @@ class ErhaiTouchHID : public IOService {
      IONotifier *sleepNotifier = nullptr;
      void *pendingSleepRef = nullptr;
      volatile uint32_t stopping = 0, running = 0;
@@ -1085,7 +1430,7 @@ index 1288c84..d60b39f 100644
      bool configured = false, wide = false, recoveryPending = false;
      uint8_t bootFwVer = 0;
      erhaitouch::TouchWakeMachine wakeState{};
-@@ -203,6 +573,8 @@ class ErhaiTouchHID : public IOService {
+@@ -203,6 +575,8 @@ class ErhaiTouchHID : public IOService {
      PatRotation rotation{};
      bool contactsDown = false;
      ErhaiStylusHID *pen=nullptr;
@@ -1094,7 +1439,7 @@ index 1288c84..d60b39f 100644
      erhaitouch::stylus::NtPen penCodec{};
      uint32_t penWanted=0;
      uint8_t penApplied=0;
-@@ -210,15 +582,29 @@ class ErhaiTouchHID : public IOService {
+@@ -210,15 +584,45 @@ class ErhaiTouchHID : public IOService {
      uint8_t penReport[10]={1};
      uint32_t penAngle=0;
      IOBufferMemoryDescriptor *screenReportBuf = nullptr, *penReportBuf = nullptr;
@@ -1111,12 +1456,28 @@ index 1288c84..d60b39f 100644
 +    uint32_t eldenPenRangeDrops = 0;
 +    uint8_t eldenPenBatteryRaw = 0;
 +
-+    // Hardware QUPv3_1 GENI SE4 SPI4 (0x00a90000) with automatic GPIO bit-bang fallback (P-NEG-5).
++    // Hardware QUPv3_1 GENI SE4 SPI4 (0x00a90000) FIFO + SE-DMA with automatic GPIO bit-bang fallback (P-NEG-5).
 +    IOMemoryMap *geniGccMap = nullptr, *geniQupMap = nullptr, *geniSeMap = nullptr;
 +    volatile uint32_t *geniGcc = nullptr, *geniQup = nullptr, *geniSe = nullptr;
 +    bool geniRequested = true, geniActive = false, geniFallback = false;
 +    uint32_t geniFifoDepth = 0, geniClockHz = 0, geniFailCount = 0;
-+    char geniInfo[128]{};
++    char geniInfo[160]{};
++
++    // SE-DMA + dedicated Stage-1 apps-smmu@15000000 domain (SID 0x00a3, elden-touch-dma=0|1|2|3).
++    IOMemoryMap *smmuMap = nullptr;
++    uintptr_t smmuVa = 0;
++    IOBufferMemoryDescriptor *dmaMem = nullptr;
++    uint64_t *dmaPtVirt = nullptr;
++    uint8_t *dmaTxVirt = nullptr, *dmaRxVirt = nullptr;
++    uint64_t dmaAllocPa = 0;
++    erhaitouch::dmasmmu::Plan dmaSmmuPlan{};
++    erhaitouch::dmasmmu::ApplyState dmaSmmuState{};
++    erhaitouch::genispi::ClockChoice dmaClk{};
++    uint32_t dmaBootArg = 0;
++    bool geniDmaActive = false, dmaSmmuInstalled = false, dmaSmmuPinRetained = false, dmaSeClocked = false;
++    uint64_t dmaXferCount = 0;
++    uint32_t dmaFailCount = 0, dmaWakeRebinds = 0;
++    char dmaSurvey[220]{}, dmaDomain[220]{}, dmaFallbackReason[96]{};
  
      // Native multi-touch screen (TouchScreenHid.h, TouchNative.h) and dev-only injection
      // (lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311, 8 ms frame step).
@@ -1125,7 +1486,7 @@ index 1288c84..d60b39f 100644
      static constexpr uint32_t injectPeriodMs = 8;
      ErhaiTouchScreenHID *screen = nullptr;
      IOService *eventService = nullptr;
-@@ -319,25 +705,250 @@ class ErhaiTouchHID : public IOService {
+@@ -319,25 +723,782 @@ class ErhaiTouchHID : public IOService {
          __builtin_arm_dsb(0xf);
          waitHalfCycleQueued();
      }
@@ -1178,13 +1539,55 @@ index 1288c84..d60b39f 100644
 +        void paceLow() const { self->waitHalfCycleFastTx(); }
 +        void paceHigh() const { self->waitHalfCycleFastTx(); }
 +    };
-+    void begin() { bus[cs-miso].set(false); IODelay(geniActive ? 1 : 2); }
-+    void end() { if (!geniActive) waitHalfCycle(); bus[cs-miso].set(true); IODelay(geniActive ? 1 : 2); }
++    void begin() { if (geniDmaActive) return; bus[cs-miso].set(false); IODelay(geniActive ? 1 : 2); }
++    void end() { if (geniDmaActive) return; if (!geniActive) waitHalfCycle(); bus[cs-miso].set(true); IODelay(geniActive ? 1 : 2); }
 +
 +    static uint32_t mmioRd(volatile uint32_t *base, uint32_t off) { return base[off >> 2]; }
 +    static void mmioWr(volatile uint32_t *base, uint32_t off, uint32_t v) {
 +        base[off >> 2] = v;
 +        __builtin_arm_dsb(0xf);
++    }
++    // Qualcomm trapped apps-smmu MMIO: force GPR source register ("r"), never wzr.
++    static uint32_t smmuMmioRd(uintptr_t base, uint32_t off) {
++        uint32_t v = 0;
++        __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(base + off) : "memory");
++        return v;
++    }
++    static void smmuMmioWr(uintptr_t base, uint32_t off, uint32_t v) {
++        __asm__ volatile("str %w0, [%1]\n dsb sy" :: "r"(v), "r"(base + off) : "memory");
++    }
++    static uintptr_t dcacheLineBytes() {
++        uint64_t ctr = 0;
++        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++        const unsigned shift = unsigned((ctr >> 16) & 0xfu);
++        return uintptr_t(4u) << shift;
++    }
++    static void dmaCacheClean(void *ptr, size_t len) {
++        if (!ptr || !len) return;
++        const uintptr_t line = dcacheLineBytes();
++        const uintptr_t start = uintptr_t(ptr) & ~(line - 1u);
++        const uintptr_t end = uintptr_t(ptr) + len;
++        for (uintptr_t a = start; a < end; a += line)
++            __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++    static void dmaCacheCleanInval(void *ptr, size_t len) {
++        if (!ptr || !len) return;
++        const uintptr_t line = dcacheLineBytes();
++        const uintptr_t start = uintptr_t(ptr) & ~(line - 1u);
++        const uintptr_t end = uintptr_t(ptr) + len;
++        for (uintptr_t a = start; a < end; a += line)
++            __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++    static void dmaCacheInval(void *ptr, size_t len) {
++        if (!ptr || !len) return;
++        const uintptr_t line = dcacheLineBytes();
++        const uintptr_t start = uintptr_t(ptr) & ~(line - 1u);
++        const uintptr_t end = uintptr_t(ptr) + len;
++        for (uintptr_t a = start; a < end; a += line)
++            __asm__ volatile("dc ivac, %0" :: "r"(a) : "memory");
++        __asm__ volatile("dsb sy" ::: "memory");
 +    }
 +    bool geniVoteGcc(uint32_t bits) {
 +        if (!geniGcc) return false;
@@ -1199,14 +1602,18 @@ index 1288c84..d60b39f 100644
 +            }
 +            IODelay(10);
 +        }
++        if (!locked) {
++            IOLog("ErhaiTouch: GCC vote lock timeout (owner=%#x)\n",
++                  __atomic_load_n(&sm8750_gcc_vote_owner, __ATOMIC_ACQUIRE));
++            return false;
++        }
 +        const uint32_t cur = mmioRd(geniGcc, erhaitouch::genispi::kGccQup1Vote);
 +        if ((cur & bits) != bits) mmioWr(geniGcc, erhaitouch::genispi::kGccQup1Vote, cur | bits);
-+        if (locked) {
-+            uint32_t expected = kTag;
-+            __atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &expected, 0u, 0,
-+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-+        }
-+        return true;
++        const bool ok = (mmioRd(geniGcc, erhaitouch::genispi::kGccQup1Vote) & bits) == bits;
++        uint32_t expected = kTag;
++        __atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &expected, 0u, 0,
++                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++        return ok;
 +    }
 +    bool geniWaitCbcr(uint32_t cbcr, bool hwcg) {
 +        for (unsigned i = 0; i < 2000; ++i) {
@@ -1240,18 +1647,39 @@ index 1288c84..d60b39f 100644
 +        }
 +        __builtin_arm_dsb(0xf);
 +    }
++    void configureGeniDmaPins() {
++        // SM8750 qup_spi4_{data_clk,cs}: GPIO48..51 func=1, 6 mA (drive=2), bias-disable (pull=0).
++        for (unsigned i = 0; i < 4; ++i) {
++            bus[i].configureFunc(1u, 2u, 0u);
++            bus[i].regs[2] = bus[i].intr & ~0x81u;
++        }
++        __builtin_arm_dsb(0xf);
++    }
 +    void geniPublishMode() {
-+        const char *mode = geniActive ? "geni-se4-fifo" : (geniFallback ? "bitbang-fallback" : "bitbang");
++        const char *mode = geniDmaActive ? "geni-se4-dma"
++                         : geniActive    ? "geni-se4-fifo"
++                         : geniFallback  ? "bitbang-fallback"
++                                         : "bitbang";
 +        setProperty("TouchSpiMode", mode);
-+        setProperty("TouchSpiClockHz", uint64_t(geniActive ? geniClockHz : 0u), 32);
++        setProperty("TouchSpiClockHz", uint64_t((geniDmaActive || geniActive) ? geniClockHz : 0u), 32);
++        setProperty("TouchDmaBootArg", uint64_t(dmaBootArg), 32);
++        setProperty("TouchDmaXfers", dmaXferCount, 64);
++        setProperty("TouchDmaFails", uint64_t(dmaFailCount), 32);
++        setProperty("TouchDmaWakeRebinds", uint64_t(dmaWakeRebinds), 32);
 +        if (geniInfo[0]) setProperty("TouchGeniInfo", geniInfo);
++        if (dmaSurvey[0]) setProperty("TouchDmaSurvey", dmaSurvey);
++        if (dmaDomain[0]) setProperty("TouchDmaDomain", dmaDomain);
++        if (dmaFallbackReason[0]) setProperty("TouchDmaFallbackReason", dmaFallbackReason);
 +    }
 +    bool geniConfigureHw() {
 +        using namespace erhaitouch::genispi;
 +        if (!geniGcc || !geniQup || !geniSe) return false;
 +        // 1. Vote QUP1 wrapper clocks first
 +        const uint32_t wrapBits = kVoteMAhb | kVoteSAhb | kVoteCore | kVoteCore2x;
-+        geniVoteGcc(wrapBits);
++        if (!geniVoteGcc(wrapBits)) {
++            snprintf(geniInfo, sizeof(geniInfo), "gcc-lock-timeout:wrap");
++            return false;
++        }
 +        for (unsigned i = 0; i < 4; ++i) {
 +            if (!geniWaitCbcr(kBranches[i].cbcr, kBranches[i].hwcg)) {
 +                snprintf(geniInfo, sizeof(geniInfo), "cbcr-timeout:%s", kBranches[i].name);
@@ -1292,7 +1720,10 @@ index 1288c84..d60b39f 100644
 +            return false;
 +        }
 +        // 3. Vote S4 branch clock and wait for CLK_OFF == 0
-+        geniVoteGcc(kVoteS4);
++        if (!geniVoteGcc(kVoteS4)) {
++            snprintf(geniInfo, sizeof(geniInfo), "gcc-lock-timeout:s4");
++            return false;
++        }
 +        if (!geniWaitCbcr(kBranches[4].cbcr, kBranches[4].hwcg)) {
 +            snprintf(geniInfo, sizeof(geniInfo), "cbcr-timeout:s4");
 +            return false;
@@ -1366,6 +1797,468 @@ index 1288c84..d60b39f 100644
 +        }
 +        return geniConfigureHw();
 +    }
++    bool dmaMapMmio() {
++        using namespace erhaitouch::genispi;
++        using namespace erhaitouch::dmasmmu;
++        auto mapReg = [](uint64_t phys, uint64_t len, IOMemoryMap *&map, volatile uint32_t *&va) -> bool {
++            if (map && va) return true;
++            auto *mem = IODeviceMemory::withRange(phys, len);
++            map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++            OSSafeReleaseNULL(mem);
++            if (!map) return false;
++            va = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++            return true;
++        };
++        if (!mapReg(kGccBase, kGccBytes, geniGccMap, geniGcc) ||
++            !mapReg(kQup1Base, kQup1Bytes, geniQupMap, geniQup) ||
++            !mapReg(kSe4Base, kSe4Bytes, geniSeMap, geniSe)) {
++            snprintf(geniInfo, sizeof(geniInfo), "dma-mmio-map-failed");
++            return false;
++        }
++        if (!smmuMap || !smmuVa) {
++            auto *mem = IODeviceMemory::withRange(kAppsSmmuBase, kAppsSmmuSize);
++            smmuMap = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++            OSSafeReleaseNULL(mem);
++            if (!smmuMap) {
++                snprintf(dmaSurvey, sizeof(dmaSurvey), "smmu-mmio-map-failed");
++                return false;
++            }
++            smmuVa = smmuMap->getVirtualAddress();
++        }
++        return true;
++    }
++    bool dmaAllocBacking() {
++        using namespace erhaitouch::dmasmmu;
++        if (dmaMem && dmaPtVirt && dmaTxVirt && dmaRxVirt && dmaAllocPa) return true;
++        if (dmaSmmuPinRetained) return false;
++        dmaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++            kernel_task,
++            IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous),
++            kAllocBytes,
++            0x0000000ffffff000ULL);
++        if (!dmaMem) {
++            snprintf(dmaFallbackReason, sizeof(dmaFallbackReason), "dma-alloc-failed");
++            return false;
++        }
++        if (dmaMem->prepare() != kIOReturnSuccess) {
++            OSSafeReleaseNULL(dmaMem);
++            snprintf(dmaFallbackReason, sizeof(dmaFallbackReason), "dma-prepare-failed");
++            return false;
++        }
++        IOByteCount span = 0;
++        const uint64_t pa = dmaMem->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
++        auto *base = static_cast<uint8_t *>(dmaMem->getBytesNoCopy());
++        if (!base || !pa || (pa & 0xfffULL) || span < kAllocBytes || pa > (1ULL << 36) - kAllocBytes) {
++            dmaMem->complete();
++            OSSafeReleaseNULL(dmaMem);
++            snprintf(dmaFallbackReason, sizeof(dmaFallbackReason), "dma-pa-invalid");
++            return false;
++        }
++        bzero(base, kAllocBytes);
++        auto *pt = reinterpret_cast<uint64_t *>(base);
++        if (!erhaitouch::dmasmmu::buildPageTables(pt, pa, 36u)) {
++            dmaMem->complete();
++            OSSafeReleaseNULL(dmaMem);
++            snprintf(dmaFallbackReason, sizeof(dmaFallbackReason), "dma-pt-selfcheck-failed");
++            return false;
++        }
++        dmaPtVirt = pt;
++        dmaTxVirt = base + kTxPageOffset;
++        dmaRxVirt = base + kRxPageOffset;
++        dmaAllocPa = pa;
++        dmaCacheClean(dmaPtVirt, kTablePages * kPageSize);
++        dmaCacheCleanInval(dmaTxVirt, kDmaBufBytes);
++        dmaCacheCleanInval(dmaRxVirt, kDmaBufBytes);
++        return true;
++    }
++    void dmaDropBackingIfSafe() {
++        if (dmaSmmuInstalled || dmaSmmuPinRetained) return;
++        if (dmaMem) {
++            dmaMem->complete();
++            OSSafeReleaseNULL(dmaMem);
++        }
++        dmaPtVirt = nullptr;
++        dmaTxVirt = nullptr;
++        dmaRxVirt = nullptr;
++        dmaAllocPa = 0;
++    }
++    // Caller MUST already hold Sm8750AppsSmmuGuard.
++    bool dmaDetachSmmuLocked() {
++        using namespace erhaitouch::dmasmmu;
++        if (!dmaSmmuInstalled && !dmaSmmuState.bankTouched && !dmaSmmuState.smrTouched) return true;
++        if (!smmuVa) {
++            dmaSmmuPinRetained = true;
++            return false;
++        }
++        const uint64_t deadline = nowMs() + 100u;
++        const bool detached = erhaitouch::dmasmmu::detach(
++            dmaSmmuPlan, kTouchSeDmaSid, dmaAllocPa,
++            [&](uint32_t off) { return smmuMmioRd(smmuVa, off); },
++            [&](uint32_t off, uint32_t v) { smmuMmioWr(smmuVa, off, v); },
++            [&]() { return nowMs() >= deadline; },
++            dmaSmmuState);
++        if (detached) {
++            dmaSmmuInstalled = false;
++            dmaSmmuPinRetained = false;
++        } else {
++            dmaSmmuPinRetained = true;
++        }
++        return detached;
++    }
++    bool dmaDetachSmmu() {
++        using namespace erhaitouch::dmasmmu;
++        if (!dmaSmmuInstalled && !dmaSmmuState.bankTouched && !dmaSmmuState.smrTouched) return true;
++        bool detached = false;
++        {
++            Sm8750AppsSmmuGuard guard(kTouchSmmuLockTag);
++            if (guard.held) detached = dmaDetachSmmuLocked();
++            else dmaSmmuPinRetained = true;
++        }
++        if (!detached) {
++            IOLog("ErhaiTouch: SMMU detach unconfirmed; retaining DMA backing pinned\n");
++        }
++        return detached;
++    }
++    // Caller MUST already hold Sm8750AppsSmmuGuard and have valid cleaned page tables in dmaAllocPa.
++    const char *dmaInstallSmmuLocked(bool &rolledBackOut) {
++        using namespace erhaitouch::dmasmmu;
++        rolledBackOut = false;
++        auto rd = [&](uint32_t off) { return smmuMmioRd(smmuVa, off); };
++        auto wr = [&](uint32_t off, uint32_t v) { smmuMmioWr(smmuVa, off, v); };
++        dmaSmmuPlan = erhaitouch::dmasmmu::plan(kTouchSeDmaSid, kAppsSmmuSize, rd);
++        snprintf(dmaSurvey, sizeof(dmaSurvey),
++                 "sid=%#x groups=%u banks=%u valid=%u occ=%u slot=%u bank=%u asid=%u old-smr=%#x old-s2cr=%#x err=%s",
++                 kTouchSeDmaSid, dmaSmmuPlan.rawGroups, dmaSmmuPlan.banks, dmaSmmuPlan.validSmrs,
++                 dmaSmmuPlan.occupiedBanks, dmaSmmuPlan.slot, dmaSmmuPlan.bank, dmaSmmuPlan.asid,
++                 dmaSmmuPlan.oldSmr, dmaSmmuPlan.oldS2cr, dmaSmmuPlan.error ? dmaSmmuPlan.error : "ok");
++        if (!dmaSmmuPlan.ok()) return dmaSmmuPlan.error ? dmaSmmuPlan.error : "plan-failed";
++        dmaSmmuState = ApplyState{};
++        const uint64_t deadline = nowMs() + 100u;
++        const char *err = erhaitouch::dmasmmu::apply(dmaSmmuPlan, kTouchSeDmaSid, dmaAllocPa, rd, wr,
++                                                     [&]() { return nowMs() >= deadline; }, dmaSmmuState);
++        if (err) {
++            const uint64_t dEnd = nowMs() + 100u;
++            rolledBackOut = erhaitouch::dmasmmu::detach(dmaSmmuPlan, kTouchSeDmaSid, dmaAllocPa, rd, wr,
++                                                        [&]() { return nowMs() >= dEnd; }, dmaSmmuState);
++            return err;
++        }
++        snprintf(dmaDomain, sizeof(dmaDomain),
++                 "smr=%#x s2cr=%#x cb=%u asid=%u sctlr=%#x pt=%#llx tx=%#x rx=%#x",
++                 rd(smrOffset(dmaSmmuPlan.slot)), rd(s2crOffset(dmaSmmuPlan.slot)),
++                 dmaSmmuPlan.bank, dmaSmmuPlan.asid,
++                 rd(dmaSmmuPlan.cbOffset + kCbSctlr),
++                 (unsigned long long)dmaAllocPa, kTxIovaBase, kRxIovaBase);
++        dmaSmmuInstalled = true;
++        return nullptr;
++    }
++    bool dmaInstallSmmu() {
++        using namespace erhaitouch::dmasmmu;
++        if (!smmuVa) return false;
++        if (!dmaAllocBacking()) return false;
++        dmaCacheClean(dmaPtVirt, kTablePages * kPageSize);
++        const char *err = nullptr;
++        bool rolledBack = false;
++        {
++            Sm8750AppsSmmuGuard guard(kTouchSmmuLockTag);
++            if (!guard.held) err = "apps-smmu-lock-timeout";
++            else err = dmaInstallSmmuLocked(rolledBack);
++        }
++        IOLog("ErhaiTouch: SMMU survey %s\n", dmaSurvey);
++        if (err) {
++            snprintf(dmaFallbackReason, sizeof(dmaFallbackReason), "%s", err);
++            IOLog("ErhaiTouch: SMMU apply failed (%s, rollback=%u)\n", err, rolledBack ? 1u : 0u);
++            if (!rolledBack && (dmaSmmuState.bankTouched || dmaSmmuState.smrTouched)) {
++                dmaSmmuPinRetained = true;
++            } else {
++                dmaDropBackingIfSafe();
++            }
++            return false;
++        }
++        IOLog("ErhaiTouch: SMMU domain ready %s\n", dmaDomain);
++        return true;
++    }
++    bool dmaEnsureSmmuReady() {
++        using namespace erhaitouch::dmasmmu;
++        if (!smmuVa || !dmaAllocPa || !dmaPtVirt) return false;
++        if (!dmaSmmuInstalled) return dmaInstallSmmu();
++        // Pre-clean retained page tables before taking the SMMU lock so lock hold time stays minimal.
++        dmaCacheClean(dmaPtVirt, kTablePages * kPageSize);
++        RouteState rs = RouteState::Intact;
++        bool detachedPartial = true;
++        const char *err = nullptr;
++        bool rolledBack = false;
++        {
++            // Hold Sm8750AppsSmmuGuard continuously across verify -> conditional detach -> re-plan -> apply (zero TOCTOU).
++            Sm8750AppsSmmuGuard guard(kTouchSmmuLockTag);
++            if (!guard.held) {
++                err = "apps-smmu-lock-timeout";
++            } else {
++                auto rd = [&](uint32_t off) { return smmuMmioRd(smmuVa, off); };
++                rs = erhaitouch::dmasmmu::classifyRouteState(dmaSmmuPlan, kTouchSeDmaSid, dmaAllocPa, rd);
++                if (rs != RouteState::Intact) {
++                    if (rs == RouteState::OursPartial) {
++                        detachedPartial = dmaDetachSmmuLocked();
++                        if (!detachedPartial) err = "wake-partial-detach-failed";
++                    } else {
++                        // Cleared by CX collapse (or slot/bank legitimately reclaimed by another waking driver).
++                        // Never touch the reclaimed slot/bank; re-plan fresh resources below.
++                        dmaSmmuInstalled = false;
++                        dmaSmmuState = ApplyState{};
++                    }
++                    if (!err) err = dmaInstallSmmuLocked(rolledBack);
++                }
++            }
++        }
++        if (rs == RouteState::Intact && !err) return true;
++        if (err) {
++            snprintf(dmaFallbackReason, sizeof(dmaFallbackReason), "%s", err);
++            IOLog("ErhaiTouch: wake SMMU rebind failed (state=%u err=%s detached=%u rollback=%u)\n",
++                  unsigned(rs), err, detachedPartial ? 1u : 0u, rolledBack ? 1u : 0u);
++            if (!rolledBack && (dmaSmmuState.bankTouched || dmaSmmuState.smrTouched)) {
++                dmaSmmuPinRetained = true;
++            } else {
++                dmaDropBackingIfSafe();
++            }
++            return false;
++        }
++        ++dmaWakeRebinds;
++        IOLog("ErhaiTouch: wake SMMU rebind succeeded (state=%u rebinds=%u) %s\n",
++              unsigned(rs), dmaWakeRebinds, dmaDomain);
++        return true;
++    }
++    bool geniDmaConfigureClockAndProbe(bool programSe) {
++        using namespace erhaitouch::genispi;
++        dmaSeClocked = false;
++        if (!geniGcc || !geniQup || !geniSe) return false;
++        const uint32_t wrapBits = kVoteMAhb | kVoteSAhb | kVoteCore | kVoteCore2x;
++        if (!geniVoteGcc(wrapBits)) {
++            snprintf(geniInfo, sizeof(geniInfo), "dma-gcc-lock-timeout:wrap");
++            return false;
++        }
++        for (unsigned i = 0; i < 4; ++i) {
++            if (!geniWaitCbcr(kBranches[i].cbcr, kBranches[i].hwcg)) {
++                snprintf(geniInfo, sizeof(geniInfo), "dma-cbcr-timeout:%s", kBranches[i].name);
++                return false;
++            }
++        }
++        const uint32_t dfsCmd = mmioRd(geniGcc, kRcgS4 + kRcgDfsCmd);
++        const bool dfsOn = (dfsCmd & 1u) != 0u;
++        uint32_t levels[kRcgDfsLevels]{};
++        unsigned levelCount = 0;
++        if (dfsOn) {
++            for (unsigned l = 0; l < kRcgDfsLevels; ++l) {
++                const uint32_t cfg = mmioRd(geniGcc, kRcgS4 + kRcgDfsPerf + 4u * l);
++                const uint32_t m = mmioRd(geniGcc, kRcgS4 + kRcgDfsM + 4u * l);
++                const uint32_t n = mmioRd(geniGcc, kRcgS4 + kRcgDfsN + 4u * l);
++                levels[l] = decodeDfsLevelHz(cfg, m, n);
++            }
++            levelCount = kRcgDfsLevels;
++        } else {
++            if (programSe) {
++                const uint32_t curCmd = mmioRd(geniGcc, kRcgS4 + kRcgCmd);
++                if (curCmd & kRcgCmdUpdate) {
++                    snprintf(geniInfo, sizeof(geniInfo), "dma-rcg-busy");
++                    return false;
++                }
++                const uint32_t curCfg = mmioRd(geniGcc, kRcgS4 + kRcgCfg);
++                mmioWr(geniGcc, kRcgS4 + kRcgM, 0u);
++                mmioWr(geniGcc, kRcgS4 + kRcgN, 0u);
++                mmioWr(geniGcc, kRcgS4 + kRcgD, 0u);
++                mmioWr(geniGcc, kRcgS4 + kRcgCfg, (curCfg & ~kRcgCfgRateMask) | 1u);  // BI_TCXO 19.2 MHz / 1
++                mmioWr(geniGcc, kRcgS4 + kRcgCmd, curCmd | kRcgCmdRootEn | kRcgCmdUpdate);
++                bool updated = false;
++                for (unsigned i = 0; i < 500; ++i) {
++                    const uint32_t v = mmioRd(geniGcc, kRcgS4 + kRcgCmd);
++                    if (!(v & kRcgCmdUpdate) && !(v & kRcgCmdRootOff)) { updated = true; break; }
++                    IODelay(1);
++                }
++                if (!updated || ((mmioRd(geniGcc, kRcgS4 + kRcgCfg) & kRcgCfgRateMask) != 1u)) {
++                    snprintf(geniInfo, sizeof(geniInfo), "dma-rcg-tcxo-failed");
++                    return false;
++                }
++            }
++            levels[0] = kTcxoHz;
++            levelCount = 1u;
++        }
++        const ClockChoice clk = erhaitouch::genispi::chooseDmaSpiClock(kDmaTargetSpiHz, levels, levelCount, dfsOn);
++        if (!clk.ok) {
++            snprintf(geniInfo, sizeof(geniInfo), "dma-no-clk dfs=%u l0=%u", dfsOn ? 1u : 0u, levels[0]);
++            return false;
++        }
++        if (!geniVoteGcc(kVoteS4)) {
++            snprintf(geniInfo, sizeof(geniInfo), "dma-gcc-lock-timeout:s4");
++            return false;
++        }
++        if (!geniWaitCbcr(kBranches[4].cbcr, kBranches[4].hwcg)) {
++            snprintf(geniInfo, sizeof(geniInfo), "dma-cbcr-timeout:s4");
++            return false;
++        }
++        dmaSeClocked = true;
++        const uint32_t qupVer = mmioRd(geniQup, kQupHwVer);
++        const uint32_t fwRev = mmioRd(geniSe, kFwRevision);
++        const uint32_t proto = decodeProto(fwRev);
++        const uint32_t ifDis = mmioRd(geniSe, kIfDisable);
++        const uint32_t hw0 = mmioRd(geniSe, kHwParam0);
++        const uint32_t gsiEn = mmioRd(geniSe, kGsiEventEn);
++        const uint32_t dmaEn = mmioRd(geniSe, kDmaModeEn);
++        const uint32_t depth = decodeFifoDepth(hw0, qupVer);
++        const uint32_t width = decodeFifoWidth(hw0);
++        snprintf(geniInfo, sizeof(geniInfo),
++                 "ver=%08x fw=%08x proto=%u ifdis=%x fifo=%ux%ub clk=%u/%u(dfs=%u,l=%u) gsi=%x dma=%x",
++                 qupVer, fwRev, proto, ifDis, depth, width, clk.sourceHz, clk.divider,
++                 dfsOn ? 1u : 0u, clk.level, gsiEn, dmaEn);
++        IOLog("ErhaiTouch: GENI SE4 DMA probe %s\n", geniInfo);
++        if (proto != kProtoSpi || depth < 8u || width != 32u) return false;
++        geniFifoDepth = depth;
++        geniClockHz = clk.actualHz;
++        dmaClk = clk;
++        if (!programSe) return true;
++        return erhaitouch::genispi::dmaConfigureSe(
++            [&](uint32_t off) { return mmioRd(geniSe, off); },
++            [&](uint32_t off, uint32_t v) { mmioWr(geniSe, off, v); },
++            []() { return nowUs(); },
++            [](uint32_t us) { IODelay(us); },
++            clk, depth);
++    }
++    bool geniDmaQuiesceSe() {
++        if (!geniSe || !dmaSeClocked) return true;
++        const bool ok = erhaitouch::genispi::dmaQuiesce(
++            [&](uint32_t off) { return mmioRd(geniSe, off); },
++            [&](uint32_t off, uint32_t v) { mmioWr(geniSe, off, v); },
++            []() { return nowUs(); },
++            [](uint32_t us) { IODelay(us); });
++        mmioWr(geniSe, erhaitouch::genispi::kSeIrqEn, 0u);
++        return ok;
++    }
++    bool geniDmaEnsureReady() {
++        if (!geniDmaActive) return false;
++        if (!dmaEnsureSmmuReady()) return false;
++        if (!geniDmaConfigureClockAndProbe(true)) return false;
++        configureGeniDmaPins();
++        return true;
++    }
++    void fallbackToBitbang(const char *reason) {
++        if (!geniDmaActive && !geniActive) return;
++        const bool wasDma = geniDmaActive;
++        geniDmaActive = false;
++        geniActive = false;
++        geniFallback = true;
++        if (reason && reason[0]) strlcpy(dmaFallbackReason, reason, sizeof(dmaFallbackReason));
++        IOLog("ErhaiTouch: %s fallback to GPIO bit-bang (%s, dmaFails=%u, badcsum=%u)\n",
++              wasDma ? "SE-DMA" : "GENI", reason ? reason : "unknown", dmaFailCount, badChecksums);
++        if (wasDma) {
++            const bool quiesced = geniDmaQuiesceSe();
++            if (quiesced) {
++                if (dmaDetachSmmu()) dmaDropBackingIfSafe();
++            } else {
++                dmaSmmuPinRetained = true;
++                IOLog("ErhaiTouch: SE4 quiesce unconfirmed during fallback; retaining SMMU/DMA backing\n");
++            }
++        }
++        configureBitbangPins();
++        geniPublishMode();
++    }
++    bool geniDmaXfer(const uint8_t *txPrefix, unsigned txPrefixLen,
++                     const uint8_t *txData, unsigned txDataLen,
++                     uint8_t *rxOut, unsigned rxSkip, unsigned rxWant) {
++        using namespace erhaitouch::genispi;
++        using namespace erhaitouch::dmasmmu;
++        if (!geniSe || !dmaTxVirt || !dmaRxVirt || !dmaSmmuInstalled) return false;
++        DmaDiag diag{};
++        const bool ok = erhaitouch::genispi::dmaTransfer(
++            [&](uint32_t off) { return mmioRd(geniSe, off); },
++            [&](uint32_t off, uint32_t v) { mmioWr(geniSe, off, v); },
++            []() { return nowUs(); },
++            [](uint32_t us) { IODelay(us); },
++            [](void *p, size_t n) { dmaCacheClean(p, n); },
++            [](void *p, size_t n) { dmaCacheCleanInval(p, n); },
++            [](void *p, size_t n) { dmaCacheInval(p, n); },
++            dmaTxVirt, kTxIovaBase, dmaRxVirt, kRxIovaBase, kDmaBufBytes,
++            txPrefix, txPrefixLen, txData, txDataLen, rxOut, rxSkip, rxWant, &diag);
++        if (ok) {
++            ++dmaXferCount;
++            return true;
++        }
++        ++dmaFailCount;
++        FaultInfo fault{};
++        if (smmuVa && dmaSmmuPlan.ok()) {
++            fault = erhaitouch::dmasmmu::readFault(dmaSmmuPlan, [&](uint32_t off) { return smmuMmioRd(smmuVa, off); });
++            if (fault.hasFault()) {
++                setProperty("TouchDmaFaultStatus", uint64_t(fault.fsr), 32);
++                setProperty("TouchDmaFaultAddress", fault.far(), 64);
++            }
++        }
++        IOLog("ErhaiTouch: SE-DMA xfer err (pre=%u to=%u ahb=%u m=%u txIrq=%x rxIrq=%x mIrq=%x st=%x txIn=%u rxIn=%u fsr=%x far=%llx)\n",
++              diag.precheckFailed ? 1u : 0u, diag.timedOut ? 1u : 0u, diag.ahbErr ? 1u : 0u, diag.mErr ? 1u : 0u,
++              diag.txIrq, diag.rxIrq, diag.mIrq, diag.geniStatus, diag.txLenIn, diag.rxLenIn,
++              fault.fsr, (unsigned long long)fault.far());
++        return false;
++    }
++    void runDmaSurveyOrProbe(bool probeId) {
++        using namespace erhaitouch::dmasmmu;
++        if (!dmaMapMmio()) {
++            setProperty("TouchDmaProbeOk", false);
++            return;
++        }
++        if (!probeId) {
++            // Mode 3: strictly read-only SMMU + SE4 clock/register survey, zero SMMU/SE4 writes.
++            (void)geniDmaConfigureClockAndProbe(false);
++            Sm8750AppsSmmuGuard guard(kTouchSmmuLockTag);
++            if (guard.held) {
++                dmaSmmuPlan = erhaitouch::dmasmmu::plan(kTouchSeDmaSid, kAppsSmmuSize,
++                                                        [&](uint32_t off) { return smmuMmioRd(smmuVa, off); });
++                snprintf(dmaSurvey, sizeof(dmaSurvey),
++                         "sid=%#x groups=%u banks=%u valid=%u occ=%u slot=%u bank=%u asid=%u old-smr=%#x old-s2cr=%#x err=%s",
++                         kTouchSeDmaSid, dmaSmmuPlan.rawGroups, dmaSmmuPlan.banks, dmaSmmuPlan.validSmrs,
++                         dmaSmmuPlan.occupiedBanks, dmaSmmuPlan.slot, dmaSmmuPlan.bank, dmaSmmuPlan.asid,
++                         dmaSmmuPlan.oldSmr, dmaSmmuPlan.oldS2cr, dmaSmmuPlan.error ? dmaSmmuPlan.error : "ok");
++                IOLog("ErhaiTouch: read-only SMMU survey %s\n", dmaSurvey);
++            } else {
++                snprintf(dmaSurvey, sizeof(dmaSurvey), "apps-smmu-lock-timeout");
++            }
++            return;
++        }
++
++        // Mode 2: SMMU+SE4 survey + one-shot SE-DMA NT36536 trim-ID probe + panic-safe detach.
++        bool probeOk = false;
++        uint8_t id[6]{};
++        if (dmaInstallSmmu() && geniDmaConfigureClockAndProbe(true)) {
++            configureGeniDmaPins();
++            geniDmaActive = true;
++            const uint8_t zeros[6]{}, expected[] = {0x15, 0x0e, 0x00, 0x23, 0x65, 0x03};
++            const uint8_t pReset[3] = {0xffu, uint8_t(0x1fb43eu >> 15), uint8_t(0x1fb43eu >> 7)};
++            const uint8_t wReset[2] = {uint8_t(0x80u | (0x1fb43eu & 0x7fu)), 0x69u};
++            const uint8_t pTrim[3] = {0xffu, uint8_t(0x1fb104u >> 15), uint8_t(0x1fb104u >> 7)};
++            const uint8_t wTrimHdr = uint8_t(0x80u | (0x1fb104u & 0x7fu));
++            const uint8_t rTrimHdr[2] = {0x04u, 0x00u};
++            uint8_t rxAll[8]{};
++            for (unsigned attempt = 0; attempt < 8u && !probeOk; ++attempt) {
++                if (attempt) IOSleep(15);
++                if (!geniDmaXfer(pReset, 3u, nullptr, 0u, nullptr, 0u, 0u) ||
++                    !geniDmaXfer(wReset, 2u, nullptr, 0u, nullptr, 0u, 0u)) break;
++                IOSleep(5);
++                if (!geniDmaXfer(pTrim, 3u, nullptr, 0u, nullptr, 0u, 0u) ||
++                    !geniDmaXfer(&wTrimHdr, 1u, zeros, sizeof(zeros), nullptr, 0u, 0u) ||
++                    !geniDmaXfer(rTrimHdr, 2u, nullptr, 0u, rxAll, 0u, 8u)) break;
++                memcpy(id, rxAll + 2, 6);
++                probeOk = (id[0] == expected[0] && memcmp(id + 3, expected + 3, 3) == 0);
++            }
++            geniDmaActive = false;
++        }
++        const bool quiesced = geniDmaQuiesceSe();
++        const bool detached = quiesced ? dmaDetachSmmu() : false;
++        if (detached) dmaDropBackingIfSafe();
++        else if (dmaSmmuInstalled || dmaSmmuState.bankTouched || dmaSmmuState.smrTouched) dmaSmmuPinRetained = true;
++
++        char idStr[32]{};
++        snprintf(idStr, sizeof(idStr), "%02x %02x %02x %02x %02x %02x",
++                 id[0], id[1], id[2], id[3], id[4], id[5]);
++        setProperty("TouchDmaProbeOk", probeOk);
++        setProperty("TouchDmaProbeId", idStr);
++        setProperty("TouchDmaDetachOk", detached);
++        IOLog("ErhaiTouch: SE-DMA mode=2 probe ok=%u id=[%s] quiesced=%u detached=%u (steady-state bit-bang)\n",
++              probeOk ? 1u : 0u, idStr, quiesced ? 1u : 0u, detached ? 1u : 0u);
++    }
 +    bool geniXfer(const uint8_t *txPrefix, unsigned txPrefixLen,
 +                  const uint8_t *txData, unsigned txDataLen,
 +                  uint8_t *rxOut, unsigned rxSkip, unsigned rxWant) {
@@ -1381,10 +2274,15 @@ index 1288c84..d60b39f 100644
  
      // Physical input samples during the trim address byte, including idle CS.
      // Each bit corresponds to MISO, MOSI, CLK or CS in ascending pin order.
-@@ -365,6 +976,13 @@ class ErhaiTouchHID : public IOService {
+@@ -365,6 +1526,18 @@ class ErhaiTouchHID : public IOService {
          return rx;
      }
      void selectPage(uint32_t address) {
++        if (geniDmaActive) {
++            const uint8_t p[3] = {0xffu, uint8_t(address >> 15), uint8_t(address >> 7)};
++            if (geniDmaXfer(p, 3u, nullptr, 0u, nullptr, 0u, 0u)) return;
++            fallbackToBitbang("select-page-dma-error");
++        }
 +        if (geniActive) {
 +            const uint8_t p[3] = {0xffu, uint8_t(address >> 15), uint8_t(address >> 7)};
 +            begin();
@@ -1395,10 +2293,16 @@ index 1288c84..d60b39f 100644
          begin();
          FastSpiTxOps ops{{this}};
          bool mosiHigh = true;
-@@ -376,6 +994,13 @@ class ErhaiTouchHID : public IOService {
+@@ -376,6 +1549,19 @@ class ErhaiTouchHID : public IOService {
      }
      void write(uint32_t addr, const uint8_t *data, unsigned size) {
          selectPage(addr);
++        if (geniDmaActive) {
++            const uint8_t hdr = uint8_t(0x80u | (addr & 0x7fu));
++            if (geniDmaXfer(&hdr, 1u, data, size, nullptr, 0u, 0u)) return;
++            fallbackToBitbang("write-dma-error");
++            selectPage(addr);
++        }
 +        if (geniActive) {
 +            const uint8_t hdr = uint8_t(0x80u | (addr & 0x7fu));
 +            begin();
@@ -1409,12 +2313,12 @@ index 1288c84..d60b39f 100644
          begin();
          FastSpiTxOps ops{{this}};
          bool mosiHigh = true;
-@@ -384,6 +1009,20 @@ class ErhaiTouchHID : public IOService {
+@@ -384,6 +1570,20 @@ class ErhaiTouchHID : public IOService {
          for (unsigned n = 0; n < size; ++n) spiWriteByte(ops, data[n], mosiHigh);
          end();
      }
 +    void writeFast(uint32_t addr, const uint8_t *data, unsigned size) {
-+        if (geniActive) {
++        if (geniDmaActive || geniActive) {
 +            write(addr, data, size);
 +            return;
 +        }
@@ -1430,10 +2334,16 @@ index 1288c84..d60b39f 100644
      void word(uint32_t addr, uint32_t value, unsigned size = 1) {
          uint8_t data[4];
          for (unsigned i = 0; i < size; ++i) data[i] = value >> (8*i);
-@@ -391,6 +1030,13 @@ class ErhaiTouchHID : public IOService {
+@@ -391,6 +1591,19 @@ class ErhaiTouchHID : public IOService {
      }
      void read(uint32_t addr, uint8_t *data, unsigned size) {
          selectPage(addr);
++        if (geniDmaActive) {
++            const uint8_t hdr[2] = {uint8_t(addr & 0x7fu), 0u};
++            if (geniDmaXfer(hdr, 2u, nullptr, 0u, data, 2u, size)) return;
++            fallbackToBitbang("read-dma-error");
++            selectPage(addr);
++        }
 +        if (geniActive) {
 +            const uint8_t hdr[2] = {uint8_t(addr & 0x7fu), 0u};
 +            begin();
@@ -1444,7 +2354,7 @@ index 1288c84..d60b39f 100644
          begin();
          FastSpiOps ops{this};
          bool mosiHigh = false;
-@@ -525,6 +1171,7 @@ void ErhaiTouchHID::publishNativeProps() {
+@@ -525,6 +1738,7 @@ void ErhaiTouchHID::publishNativeProps() {
      setProperty("ErhaiTouchNativeCancels", uint64_t(nativeRouter.cancels), 64);
      setProperty("ErhaiTouchNativePalms", uint64_t(nativeRouter.palms), 64);
      setProperty("ErhaiTouchNativeMaxFingers", uint64_t(nativeRouter.maxFingers), 64);
@@ -1452,7 +2362,7 @@ index 1288c84..d60b39f 100644
      setProperty("ErhaiTouchInjectEnabled", injectEnabled);
      if (injectEnabled) {
          setProperty("ErhaiTouchInjectPlayed", uint64_t(injectPlayed), 64);
-@@ -593,6 +1240,7 @@ bool ErhaiTouchHID::publishNative() {
+@@ -593,6 +1807,7 @@ bool ErhaiTouchHID::publishNative() {
          IOLog("ErhaiTouch: native screen init failed\n");
          return false;
      }
@@ -1460,7 +2370,7 @@ index 1288c84..d60b39f 100644
      s->setProperty("Built-In", true);
      s->setProperty("DisplayIntegrated", true);
      s->setProperty("DigitizerCollectionDispatch", true);
-@@ -750,17 +1398,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+@@ -750,17 +1965,28 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
      unsigned mask = 0;
      NativeContact nc[10];
      unsigned outCount = 0;
@@ -1491,7 +2401,7 @@ index 1288c84..d60b39f 100644
      deliverNative(no);
  }
  
-@@ -868,73 +1527,147 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
+@@ -868,73 +2094,164 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
  }
  
  bool ErhaiTouchHID::download(const uint8_t *image) {
@@ -1526,7 +2436,18 @@ index 1288c84..d60b39f 100644
 +            IOSleep(5);
 +            write(0x1fb104, zeros, sizeof(zeros));
 +            // Linux leaves the trim page selected between the dummy write and read.
-+            if (geniActive) {
++            if (geniDmaActive) {
++                const uint8_t hdr[2] = {0x04u, 0x00u};
++                uint8_t rxAll[8]{};
++                if (geniDmaXfer(hdr, 2u, nullptr, 0u, rxAll, 0u, 8u)) {
++                    addressRx = rxAll[0];
++                    dummyRx = rxAll[1];
++                    memcpy(id, rxAll + 2, 6);
++                } else {
++                    fallbackToBitbang("trim-read-dma-error");
++                    return false;
++                }
++            } else if (geniActive) {
 +                const uint8_t hdr[2] = {0x04u, 0x00u};
 +                uint8_t rxAll[8]{};
 +                begin();
@@ -1619,8 +2540,14 @@ index 1288c84..d60b39f 100644
 -    if (state<0xa0 || state>0xaf) return readFailed("boot state", &state, 1);
 +    bool usedFastTx = true;
 +    if (!uploadAndVerifyCrc(true, txMs, sramMs, state)) {
-+        IOLog("ErhaiTouch: fast TX SRAM CRC failed (state %02x, tx=%llu ms), falling back to safe TX\n",
-+              state, (unsigned long long)txMs);
++        if (geniDmaActive) {
++            IOLog("ErhaiTouch: SE-DMA SRAM CRC failed (state %02x, tx=%llu ms), falling back to GPIO bit-bang\n",
++                  state, (unsigned long long)txMs);
++            fallbackToBitbang("sram-crc-failed");
++        } else {
++            IOLog("ErhaiTouch: fast TX SRAM CRC failed (state %02x, tx=%llu ms), falling back to safe TX\n",
++                  state, (unsigned long long)txMs);
++        }
 +        usedFastTx = false;
 +        if (!uploadAndVerifyCrc(false, txMs, sramMs, state))
 +            return readFailed("SRAM copy", &state, 1);
@@ -1686,8 +2613,19 @@ index 1288c84..d60b39f 100644
      const uint64_t t0 = mach_absolute_time();
      read(0x130900, frame, frameBytes);
      uint64_t ns = 0;
-@@ -962,7 +1695,32 @@ bool ErhaiTouchHID::report() {
+@@ -946,6 +2263,7 @@ bool ErhaiTouchHID::report() {
+     if (spiReadCount == 1 || (spiReadCount & 63u) == 0) {
+         setProperty("TouchSpiReadMeanUs", uint64_t(spiReadTotalUs / spiReadCount), 32);
+         setProperty("TouchSpiReadMaxUs", uint64_t(spiReadMaxUs), 32);
++        if (geniDmaActive) setProperty("TouchDmaXfers", dmaXferCount, 64);
+     }
+     // Linux nt36536.c nvt_fw_recovery: six 0x77 bytes request firmware recovery.
+     if (erhaitouch::isRecoveryFrame(frame, frameBytes)) {
+@@ -960,9 +2278,35 @@ bool ErhaiTouchHID::report() {
+     for (unsigned i=0; i<65; ++i) sum+=frame[i];
+     if (sum) {
          ++badChecksums;
++        if (geniDmaActive) fallbackToBitbang("bad-checksum");
          return true;
      }
 -    if(penActive){
@@ -1720,7 +2658,7 @@ index 1288c84..d60b39f 100644
          const uint8_t penId = frame[65];
          erhaitouch::stylus::PenSample sample;
          const auto kind = penCodec.decodeFrame(frame, sizeof(frame), sample);
-@@ -990,7 +1748,7 @@ bool ErhaiTouchHID::report() {
+@@ -990,7 +2334,7 @@ bool ErhaiTouchHID::report() {
          int y = wide ? ((p[3] << 8) | p[4]) / 10 : (p[2] << 4) | (p[3] & 15);
          if (x >= width || y >= height) continue;
          mask |= 1u << (id - 1);
@@ -1729,7 +2667,7 @@ index 1288c84..d60b39f 100644
      }
      processContacts(pts, count);
      return true;
-@@ -1023,7 +1781,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -1023,7 +2367,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
          self->kickWorker();
          break;
      case kIOMessageSystemWillNotSleep:
@@ -1742,14 +2680,34 @@ index 1288c84..d60b39f 100644
          __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
          self->kickWorker();
          break;
-@@ -1054,7 +1817,25 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
+@@ -1043,6 +2392,9 @@ void ErhaiTouchHID::ackPendingSleep() {
+ }
+ 
+ bool ErhaiTouchHID::checkFirmwareAlive() {
++    if (geniDmaActive && !geniDmaEnsureReady()) {
++        fallbackToBitbang("wake-alive-rebind-failed");
++    }
+     uint8_t resetState = 0;
+     read(0x130960, &resetState, 1);
+     uint8_t fwPair[2]{};
+@@ -1054,7 +2406,35 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
      IOBufferMemoryDescriptor *owned = nullptr;
      IOBufferMemoryDescriptor *img = firmware;
      if (!img) img = owned = loadImage();
 -    const bool ok = img && download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
 +    bool ok = false;
 +    if (img) {
-+        if (geniActive) {
++        if (geniDmaActive) {
++            if (geniDmaEnsureReady()) {
++                ok = download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
++            }
++            if (!ok) {
++                if (geniDmaActive) fallbackToBitbang("cold-wake-reload-failed");
++                else configureBitbangPins();
++                ok = download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
++            }
++            geniPublishMode();
++        } else if (geniActive) {
 +            if (geniConfigureHw()) {
 +                configureGeniPins();
 +                ok = download(static_cast<const uint8_t *>(img->getBytesNoCopy()));
@@ -1769,7 +2727,18 @@ index 1288c84..d60b39f 100644
      OSSafeReleaseNULL(owned);
      if (ok && irqPin.ok) irqPin.clear();
      recoveryPending = !ok;
-@@ -1101,6 +1882,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -1072,6 +2452,10 @@ uint32_t ErhaiTouchHID::serviceStep() {
+             if (self->irqPin.ok) self->irqPin.mask();
+             self->releasePen();
+             self->cancelAllTouches();
++            if (self->geniDmaActive) {
++                (void)self->geniDmaQuiesceSe();
++                self->dmaSeClocked = false;
++            }
+             self->ackPendingSleep();
+         }
+         void syncPen() {
+@@ -1101,6 +2485,8 @@ uint32_t ErhaiTouchHID::serviceStep() {
          }
      } ops{this};
  
@@ -1778,7 +2747,7 @@ index 1288c84..d60b39f 100644
      if (recoveryPending) wakeState.requestRecovery();
      const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live());
      recoveryPending = wakeState.forceReload;
-@@ -1226,6 +2009,17 @@ void ErhaiTouchHID::releaseBus() {
+@@ -1226,7 +2612,29 @@ void ErhaiTouchHID::releaseBus() {
      if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
      if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
      if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
@@ -1794,12 +2763,25 @@ index 1288c84..d60b39f 100644
 +        vkbd = nullptr;
 +    }
      if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
++    if (geniDmaActive || dmaSmmuInstalled || dmaSmmuState.bankTouched || dmaSmmuState.smrTouched) {
++        geniDmaActive = false;
++        const bool quiesced = geniDmaQuiesceSe();
++        if (quiesced) {
++            if (dmaDetachSmmu()) dmaDropBackingIfSafe();
++        } else {
++            dmaSmmuPinRetained = true;
++        }
++    } else {
++        dmaDropBackingIfSafe();
++    }
      if (configured) {
          // INTR_CFG stays masked: an enabled pin without a slot would hold the line that the other drivers share.
-@@ -1234,14 +2028,22 @@ void ErhaiTouchHID::releaseBus() {
+         interrupt.regs[0]=interrupt.control;
+@@ -1234,14 +2642,23 @@ void ErhaiTouchHID::releaseBus() {
          configured=false;
      }
      OSSafeReleaseNULL(interrupt.map);
++    OSSafeReleaseNULL(smmuMap); smmuVa = 0;
 +    OSSafeReleaseNULL(geniSeMap); geniSe = nullptr;
 +    OSSafeReleaseNULL(geniQupMap); geniQup = nullptr;
 +    OSSafeReleaseNULL(geniGccMap); geniGcc = nullptr;
@@ -1819,7 +2801,7 @@ index 1288c84..d60b39f 100644
      screenReportBuf = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone);
      if (screenReportBuf) screenReportBuf->setLength(kScreenReportBytes);
      penReportBuf = IOBufferMemoryDescriptor::withCapacity(sizeof(penReport), kIODirectionNone);
-@@ -1253,17 +2055,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1253,17 +2670,8 @@ bool ErhaiTouchHID::start(IOService *provider) {
      for (unsigned i=0; ready && i<4; ++i) ready=bus[i].open(miso+i);
      if (ready) {
          configured=true;
@@ -1835,19 +2817,58 @@ index 1288c84..d60b39f 100644
 -        bus[clk-miso].configure(2,true);
 -        bus[mosi-miso].configure(1,true);
 +        geniRequested = bootArgU32("erhai-touch-geni-spi", 1) != 0;
++        dmaBootArg = bootArgU32("elden-touch-dma", 0u);
          interrupt.configure(3,false);
          __builtin_arm_dsb(0xf);
          // This publishes the interrupt table that the keyboard, the charge pump and the pen charger match on. They must not go
-@@ -1271,10 +2063,25 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1271,25 +2679,106 @@ bool ErhaiTouchHID::start(IOService *provider) {
          irqOk = irqPin.open("ErhaiTouch", irq, reinterpret_cast<uintptr_t>(interrupt.regs),
                              sm8750irq::tlmm::Trigger::falling, why, sizeof why, false);
          ready = interrupt.hasDirection(false);
 -        for (unsigned i=0; i<4; ++i) ready &= bus[i].hasDirection(i!=0);
 -        if (!ready) IOLog("ErhaiTouch: GPIO mux/direction readback failed\n");
-+        if (ready && geniRequested && geniInit()) {
+-    }
+-    if (ready) {
+-        firmware = loadImage();
+-        if (!firmware) IOLog("ErhaiTouch: missing or invalid %s\n", firmwarePath);
+-        ready = firmware && download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
++        if (ready) {
++            firmware = loadImage();
++            if (!firmware) {
++                IOLog("ErhaiTouch: missing or invalid %s\n", firmwarePath);
++                ready = false;
++            }
++        }
++        bool downloaded = false;
++        if (ready && dmaBootArg >= 2u) {
++            runDmaSurveyOrProbe(dmaBootArg == 2u);
++        } else if (ready && dmaBootArg == 1u) {
++            if (dmaMapMmio() && dmaInstallSmmu() && geniDmaConfigureClockAndProbe(true)) {
++                geniDmaActive = true;
++                configureGeniDmaPins();
++                if (download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()))) {
++                    downloaded = true;
++                } else {
++                    if (geniDmaActive) fallbackToBitbang("startup-download-failed");
++                }
++            } else {
++                const bool quiesced = geniDmaQuiesceSe();
++                if (quiesced) {
++                    if (dmaDetachSmmu()) dmaDropBackingIfSafe();
++                } else if (dmaSmmuInstalled || dmaSmmuState.bankTouched || dmaSmmuState.smrTouched) {
++                    dmaSmmuPinRetained = true;
++                    IOLog("ErhaiTouch: SE4 quiesce unconfirmed during startup abort; retaining SMMU/DMA backing\n");
++                }
++                geniFallback = true;
++                if (!dmaFallbackReason[0]) strlcpy(dmaFallbackReason, "startup-init-failed", sizeof(dmaFallbackReason));
++                IOLog("ErhaiTouch: SE-DMA unavailable (%s), using GPIO bit-bang\n", dmaFallbackReason);
++            }
++        } else if (ready && geniRequested && geniInit()) {
 +            geniActive = true;
 +            configureGeniPins();
-+            if (!download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()))) {
++            if (download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()))) {
++                downloaded = true;
++            } else {
 +                IOLog("ErhaiTouch: GENI SE4 download failed (fails=%u), falling back to GPIO bit-bang\n", geniFailCount);
 +                geniActive = false;
 +                geniFallback = true;
@@ -1856,18 +2877,17 @@ index 1288c84..d60b39f 100644
 +            IOLog("ErhaiTouch: GENI SE4 unavailable (%s), using GPIO bit-bang\n", geniInfo[0] ? geniInfo : "init-failed");
 +            geniFallback = true;
 +        }
-+        if (ready && !geniActive) {
++        if (ready && !downloaded && !geniDmaActive && !geniActive) {
 +            configureBitbangPins();
 +            for (unsigned i=0; i<4; ++i) ready &= bus[i].hasDirection(i!=0);
 +            if (!ready) IOLog("ErhaiTouch: GPIO mux/direction readback failed\n");
 +        }
++        if (ready && !downloaded) {
++            ready = firmware && download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
++        }
      }
--    if (ready) {
-+    if (ready && !geniActive) {
-         firmware = loadImage();
-         if (!firmware) IOLog("ErhaiTouch: missing or invalid %s\n", firmwarePath);
-         ready = firmware && download(static_cast<const uint8_t *>(firmware->getBytesNoCopy()));
-@@ -1284,12 +2091,47 @@ bool ErhaiTouchHID::start(IOService *provider) {
+     if (!ready) { dumpPins(); releaseBus(); IOLog("ErhaiTouch: controller startup failed\n"); return false; }
+     interrupt.regs[3]=0;
      nativeReset(nativeRouter);
      setProperty(PAT_PROPERTY, 0ULL, 32);
      setProperty("Built-In",true);
@@ -1915,6 +2935,624 @@ index 1288c84..d60b39f 100644
  
      screenLock = IOLockAlloc();
      if (!screenLock) { releaseBus(); IOService::stop(provider); return false; }
+diff --git a/drivers/board/erhai/touch/TouchDmaSmmu.h b/drivers/board/erhai/touch/TouchDmaSmmu.h
+new file mode 100644
+index 0000000..766005e
+--- /dev/null
++++ b/drivers/board/erhai/touch/TouchDmaSmmu.h
+@@ -0,0 +1,612 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room ARM SMMUv2 Stage-1 IOVA domain manager for SM8750 QUPv3_1 GENI SE4
++// touch SE-DMA (SID 0x00a3) on apps-smmu@15000000.
++//
++// Architectural facts:
++// - ARM SMMUv2 Architecture Specification (ARM IHI 0062D.c) & VMSAv8-64 4 KiB pages.
++// - Coexists with NativeUfs, Sm8750Dpu, Sm8750Wifi, Sm8750Video, Sm8750Camera,
++//   Sm8750Sensors, ErhaiAudio, and Sm8750UsbHost via Sm8750AppsSmmuGuard
++//   (sm8750_apps_smmu_owner). NEVER reuses CB0 or hardcoded SMR slots.
++// - Panic-safe detach: NEVER writes back opaque firmware S2CR reset readouts
++//   (such as 0x0300006e on TB322FC) that trigger trapped-MMIO external aborts.
++//   Only invalidates SMR=0, syncs TLB, and disables the privately owned bank.
++//
++// Freestanding & -mgeneral-regs-only safe (zero FP/SIMD, zero IOKit headers).
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++
++namespace erhaitouch::dmasmmu {
++
++// SM8750 apps-smmu@15000000 and QUPv3_1 SE4 SE-DMA stream ID.
++constexpr uint64_t kAppsSmmuBase = 0x15000000ULL;
++constexpr uint64_t kAppsSmmuSize = 0x00100000ULL;
++constexpr uint16_t kTouchSeDmaSid = 0x00a3u;
++constexpr uint32_t kTouchSmmuLockTag = 0x54434830u;  // "TCH0"
++
++// Dedicated 4 KiB-aligned page tables + disjoint TX/RX DMA buffers (11 pages = 44 KiB):
++//   Pages 0..2  : L1, L2, L3 Stage-1 translation tables (T0SZ=32, 4 KiB granule)
++//   Pages 3..6  : 16 KiB TX DMA buffer -> IOVA 0x40000000..0x40003fff
++//   Unmapped    : 4 KiB guard page     -> IOVA 0x40004000..0x40004fff
++//   Pages 7..10 : 16 KiB RX DMA buffer -> IOVA 0x40005000..0x40008fff
++//   Unmapped    : post-RX guard page   -> IOVA 0x40009000..
++constexpr uint32_t kPageSize = 4096u;
++constexpr uint32_t kTablePages = 3u;
++constexpr uint32_t kDmaBufPages = 4u;
++constexpr uint32_t kDmaBufBytes = kDmaBufPages * kPageSize;  // 16384 B
++constexpr uint32_t kAllocPages = kTablePages + 2u * kDmaBufPages;  // 11 pages
++constexpr uint32_t kAllocBytes = kAllocPages * kPageSize;          // 45056 B
++constexpr uint32_t kTxPageOffset = kTablePages * kPageSize;
++constexpr uint32_t kRxPageOffset = (kTablePages + kDmaBufPages) * kPageSize;
++
++constexpr uint32_t kTxIovaBase = 0x40000000u;
++constexpr uint32_t kGuardIova = kTxIovaBase + kDmaBufBytes;            // 0x40004000 (unmapped)
++constexpr uint32_t kRxIovaBase = kGuardIova + kPageSize;               // 0x40005000
++constexpr uint32_t kPostGuardIova = kRxIovaBase + kDmaBufBytes;        // 0x40009000 (unmapped)
++
++// ARM SMMUv2 global register offsets.
++constexpr uint32_t kScr0 = 0x000u;
++constexpr uint32_t kIdr0 = 0x020u;
++constexpr uint32_t kIdr1 = 0x024u;
++constexpr uint32_t kIdr2 = 0x028u;
++constexpr uint32_t kGfsr = 0x048u;
++constexpr uint32_t kTlbiAllNsNh = 0x068u;
++constexpr uint32_t kTlbGSync = 0x070u;
++constexpr uint32_t kTlbGStatus = 0x074u;
++
++constexpr uint32_t smrOffset(unsigned slot) { return 0x800u + 4u * slot; }
++constexpr uint32_t s2crOffset(unsigned slot) { return 0xc00u + 4u * slot; }
++constexpr uint32_t cbarOffset(unsigned bank) { return 0x1000u + 4u * bank; }
++constexpr uint32_t cbfrsynraOffset(unsigned bank) { return 0x1400u + 4u * bank; }
++constexpr uint32_t cba2rOffset(unsigned bank) { return 0x1800u + 4u * bank; }
++
++// ARM SMMUv2 context bank register offsets.
++constexpr uint32_t kCbSctlr = 0x000u;
++constexpr uint32_t kCbTcr2 = 0x010u;
++constexpr uint32_t kCbTtbr0Lo = 0x020u;
++constexpr uint32_t kCbTtbr0Hi = 0x024u;
++constexpr uint32_t kCbTtbr1Lo = 0x028u;
++constexpr uint32_t kCbTtbr1Hi = 0x02cu;
++constexpr uint32_t kCbTcr = 0x030u;
++constexpr uint32_t kCbContextIdr = 0x034u;
++constexpr uint32_t kCbMair0 = 0x038u;
++constexpr uint32_t kCbMair1 = 0x03cu;
++constexpr uint32_t kCbFsr = 0x058u;
++constexpr uint32_t kCbFarLo = 0x060u;
++constexpr uint32_t kCbFarHi = 0x064u;
++constexpr uint32_t kCbFsynr0 = 0x068u;
++constexpr uint32_t kCbTlbiAll = 0x618u;
++constexpr uint32_t kCbTlbSync = 0x7f0u;
++constexpr uint32_t kCbTlbStatus = 0x7f4u;
++
++// Register bit definitions.
++constexpr uint32_t kScr0ClientPd = 1u << 0;
++constexpr uint32_t kScr0ExidEnable = 1u << 3;
++constexpr uint32_t kIdr0Exids = 1u << 8;
++constexpr uint32_t kIdr0S1ts = 1u << 30;
++constexpr uint32_t kIdr1PageSize64k = 1u << 31;
++constexpr uint32_t kIdr2Ptfs4k = 1u << 12;
++
++constexpr uint32_t kSmrValid = 0x80000000u;
++constexpr uint32_t kS2crTypeShift = 16u;
++constexpr uint32_t kS2crTypeMask = 3u;
++constexpr uint32_t kS2crBankMask = 0xffu;
++constexpr uint32_t kS2crFieldsMask = 0x300ffu;
++
++// SCTLR: M | TRE | AFE | CFRE (record & terminate faults, no stall/IRQ) | ASIDPNE (optional readback).
++constexpr uint32_t kSctlrM = 1u << 0;
++constexpr uint32_t kSctlrTre = 1u << 1;
++constexpr uint32_t kSctlrAfe = 1u << 2;
++constexpr uint32_t kSctlrCfre = 1u << 5;
++constexpr uint32_t kSctlrCfie = 1u << 6;
++constexpr uint32_t kSctlrCfcfg = 1u << 7;
++constexpr uint32_t kSctlrHupcf = 1u << 8;
++constexpr uint32_t kSctlrAsidpne = 1u << 12;
++constexpr uint32_t kSctlrWindow = kSctlrM | kSctlrTre | kSctlrAfe | kSctlrCfre | kSctlrAsidpne;
++constexpr uint32_t kSctlrRequired = kSctlrWindow & ~kSctlrAsidpne;
++constexpr uint32_t kSctlrMustClear = kSctlrCfie | kSctlrCfcfg | kSctlrHupcf;
++
++// Stage-1 context with stage-2 bypass; MemAttr=0xf, BPSHCFG=3 (NSH).
++constexpr uint32_t kCbarStage1 = (1u << 16) | (0xfu << 12) | (3u << 8);
++constexpr uint32_t kCba2rVa64 = 1u;
++constexpr uint32_t kFsrFaults = 0xc00001feu;
++
++// Non-coherent QUPv3 DMA: 32-bit IA (T0SZ=32, walk starts at L1), 4 KiB granule,
++// NC page-table walks, EPD1=1, MAIR0 attr0 = 0x44 (Normal Inner/Outer Non-Cacheable).
++constexpr uint32_t kT0sz = 32u;
++constexpr uint32_t kTcrWindow = kT0sz | (1u << 23);
++constexpr uint32_t kMair0Nc = 0x44u;
++constexpr uint32_t kTcr2Sep7 = 7u << 15;
++
++constexpr uint32_t tcr2Window(unsigned pasize) { return (pasize & 7u) | kTcr2Sep7; }
++constexpr unsigned idr2Oas(uint32_t idr2) { return (idr2 >> 4) & 0xfu; }
++constexpr unsigned kPaBits[6] = {32u, 36u, 40u, 42u, 44u, 48u};
++
++// Shared ASID space when ASIDPNE=0: unique 8-bit ASID equals the private bank index.
++constexpr uint32_t asidForBank(unsigned bank) { return bank & 0xffu; }
++constexpr uint32_t ttbr0Hi(uint64_t tablePa, unsigned bank) {
++    return (uint32_t(tablePa >> 32) & 0xffffu) | (asidForBank(bank) << 16);
++}
++constexpr uint32_t ttbr1Hi(unsigned bank) { return asidForBank(bank) << 16; }
++
++// VMSAv8-64 4 KiB descriptors: Normal NC (AttrIndx 0), AP=EL0/EL1 RW, AF=1, UXN=1, PXN=1.
++constexpr uint64_t kOutMask = 0x0000fffffffff000ULL;
++constexpr uint64_t kDescTable = 3ULL;
++constexpr uint64_t kDescPage = 3ULL;
++constexpr uint64_t kLeafAf = 1ULL << 10;
++constexpr uint64_t kLeafApRw = 1ULL << 6;
++constexpr uint64_t kLeafPxn = 1ULL << 53;
++constexpr uint64_t kLeafUxn = 1ULL << 54;
++constexpr uint64_t kLeafRwNc = kLeafAf | kLeafApRw | kLeafPxn | kLeafUxn;
++
++constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
++constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRwNc | kDescPage; }
++
++// Walk the 3-level 4 KiB Stage-1 table (T0SZ=32 -> L1[31:30], L2[29:21], L3[20:12]).
++// Returns true and outputs translated PA + raw L3 descriptor if mapped; false on fault.
++inline bool walkPageTable(const uint64_t *ptBase, uint64_t iova, uint64_t &paOut, uint64_t *leafOut = nullptr) {
++    if (!ptBase || (iova >> 32) != 0ULL) return false;
++    const uint64_t *l1 = ptBase;
++    const uint64_t *l2 = ptBase + 512u;
++    const uint64_t *l3 = ptBase + 1024u;
++    const uint64_t d1 = l1[(iova >> 30) & 3u];
++    if ((d1 & 3ULL) != kDescTable) return false;
++    const uint64_t d2 = l2[(iova >> 21) & 511u];
++    if ((d2 & 3ULL) != kDescTable) return false;
++    const uint64_t d3 = l3[(iova >> 12) & 511u];
++    if ((d3 & 3ULL) != kDescPage) return false;
++    paOut = (d3 & kOutMask) | (iova & 0xfffULL);
++    if (leafOut) *leafOut = d3;
++    return true;
++}
++
++// Verify every mapped TX/RX page translates to its exact PA and every guard page faults.
++inline bool verifyPageTables(const uint64_t *ptBase, uint64_t allocPa) {
++    if (!ptBase || !allocPa || (allocPa & 0xfffULL)) return false;
++    const uint64_t txBasePa = allocPa + kTxPageOffset;
++    const uint64_t rxBasePa = allocPa + kRxPageOffset;
++    uint64_t pa = 0, leaf = 0;
++    for (uint32_t i = 0; i < kDmaBufPages; ++i) {
++        if (!walkPageTable(ptBase, uint64_t(kTxIovaBase) + uint64_t(i) * kPageSize, pa, &leaf)) return false;
++        if (pa != txBasePa + uint64_t(i) * kPageSize) return false;
++        if ((leaf & kLeafRwNc) != kLeafRwNc) return false;
++        if (!walkPageTable(ptBase, uint64_t(kRxIovaBase) + uint64_t(i) * kPageSize, pa, &leaf)) return false;
++        if (pa != rxBasePa + uint64_t(i) * kPageSize) return false;
++        if ((leaf & kLeafRwNc) != kLeafRwNc) return false;
++    }
++    // Guard pages before TX, between TX and RX, and after RX must be unmapped.
++    if (walkPageTable(ptBase, uint64_t(kTxIovaBase) - kPageSize, pa)) return false;
++    if (walkPageTable(ptBase, uint64_t(kGuardIova), pa)) return false;
++    if (walkPageTable(ptBase, uint64_t(kPostGuardIova), pa)) return false;
++    if (walkPageTable(ptBase, 0ULL, pa)) return false;
++    return true;
++}
++
++// Populate the 3-page Stage-1 table mapping ONLY the dedicated 16 KiB TX and 16 KiB RX buffers.
++inline bool buildPageTables(uint64_t *ptBase, uint64_t allocPa, unsigned pasizeBits = 36u) {
++    if (!ptBase || !allocPa || (allocPa & 0xfffULL) || pasizeBits < 32u || pasizeBits > 48u) return false;
++    const uint64_t limit = (pasizeBits >= 64u) ? ~0ULL : (1ULL << pasizeBits);
++    if (allocPa >= limit || kAllocBytes > limit - allocPa) return false;
++
++    for (unsigned i = 0; i < kTablePages * 512u; ++i) ptBase[i] = 0ULL;
++
++    uint64_t *l1 = ptBase;
++    uint64_t *l2 = ptBase + 512u;
++    uint64_t *l3 = ptBase + 1024u;
++
++    l1[(kTxIovaBase >> 30) & 3u] = tableDesc(allocPa + kPageSize);
++    l2[(kTxIovaBase >> 21) & 511u] = tableDesc(allocPa + 2ULL * kPageSize);
++
++    const uint32_t txL3Start = (kTxIovaBase >> 12) & 511u;
++    const uint32_t rxL3Start = (kRxIovaBase >> 12) & 511u;
++    for (uint32_t i = 0; i < kDmaBufPages; ++i) {
++        l3[txL3Start + i] = pageDesc(allocPa + kTxPageOffset + uint64_t(i) * kPageSize);
++        l3[rxL3Start + i] = pageDesc(allocPa + kRxPageOffset + uint64_t(i) * kPageSize);
++    }
++    return verifyPageTables(ptBase, allocPa);
++}
++
++// Scan all active Stage-1 context banks (except skipBank) for an ASID collision.
++template <class Read>
++inline bool asidInUse(unsigned pages, unsigned banks, unsigned skipBank, unsigned asid, Read &&rd) {
++    for (unsigned b = 0; b < banks; ++b) {
++        if (b == skipBank) continue;
++        const uint32_t cb = (pages + b) * kPageSize;
++        const uint32_t sctlr = rd(cb + kCbSctlr);
++        const uint32_t cbar = rd(cbarOffset(b));
++        if (!(sctlr & kSctlrM) || !((cbar >> 16) & 3u)) continue;
++        const uint32_t t0h = rd(cb + kCbTtbr0Hi);
++        const uint32_t t1h = rd(cb + kCbTtbr1Hi);
++        if ((t0h >> 16) == asid || (t1h >> 16) == asid) return true;
++    }
++    return false;
++}
++
++struct Plan {
++    unsigned rawGroups = 0;
++    unsigned allocGroups = 0;
++    unsigned banks = 0;
++    unsigned firstS1Bank = 0;
++    unsigned pages = 0;
++    unsigned pasize = 0;
++    unsigned validSmrs = 0;
++    unsigned occupiedBanks = 0;
++    unsigned slot = ~0u;
++    unsigned bank = ~0u;
++    unsigned asid = 0;
++    uint32_t cbOffset = 0;
++    uint32_t scr0 = 0;
++    uint32_t idr0 = 0;
++    uint32_t idr1 = 0;
++    uint32_t idr2 = 0;
++    uint32_t oldSmr = 0;
++    uint32_t oldS2cr = 0;
++    bool reuse = false;
++    const char *error = nullptr;
++
++    bool ok() const { return error == nullptr && slot != ~0u && bank != ~0u; }
++};
++
++struct ApplyState {
++    bool bankTouched = false;
++    bool s2crTouched = false;
++    bool smrTouched = false;
++    bool installed = false;
++};
++
++struct FaultInfo {
++    uint32_t fsr = 0;
++    uint32_t farLo = 0;
++    uint32_t farHi = 0;
++    uint32_t fsynr0 = 0;
++    uint32_t cbfrsynra = 0;
++    uint32_t gfsr = 0;
++
++    bool hasFault() const { return (fsr & kFsrFaults) != 0u; }
++    uint64_t far() const { return (uint64_t(farHi) << 32) | uint64_t(farLo); }
++};
++
++// Pure read-only planning pass: surveys all SMR/S2CR slots & context banks without any writes.
++// Caller MUST hold Sm8750AppsSmmuGuard across plan() + apply().
++template <class Read>
++inline Plan plan(uint16_t sid, uint64_t windowBytes, Read &&rd) {
++    Plan p{};
++    p.scr0 = rd(kScr0);
++    p.idr0 = rd(kIdr0);
++    p.idr1 = rd(kIdr1);
++    p.idr2 = rd(kIdr2);
++
++    if ((p.scr0 & kScr0ClientPd) != 0u) {
++        p.error = "SMMU clients disabled (SCR0.CLIENTPD=1)";
++        return p;
++    }
++    if ((p.idr0 & kIdr0Exids) != 0u && (p.scr0 & kScr0ExidEnable) != 0u) {
++        p.error = "extended stream ID format unsupported";
++        return p;
++    }
++    if (!(p.idr0 & kIdr0S1ts) || !(p.idr2 & kIdr2Ptfs4k)) {
++        p.error = "AArch64 Stage-1 4 KiB unsupported";
++        return p;
++    }
++
++    p.rawGroups = p.idr0 & 0xffu;
++    // Qualcomm apps-smmu slots >= 128 do not behave architecturally for allocation;
++    // still scan all rawGroups for SID collision and bank occupancy.
++    p.allocGroups = p.rawGroups > 128u ? 128u : p.rawGroups;
++    p.banks = p.idr1 & 0xffu;
++    p.firstS1Bank = (p.idr1 >> 16) & 0xffu;
++    p.pages = 1u << (((p.idr1 >> 28) & 7u) + 1u);
++
++    if ((p.idr1 & kIdr1PageSize64k) != 0u || !p.rawGroups || p.banks < 2u || p.banks > 128u ||
++        p.pages > 128u || uint64_t(p.pages + p.banks) * kPageSize > windowBytes) {
++        p.error = "unsupported SMMU geometry";
++        return p;
++    }
++    const unsigned oas = idr2Oas(p.idr2);
++    if (oas < 1u) {
++        p.error = "SMMU OAS is 32-bit";
++        return p;
++    }
++    p.pasize = oas > 5u ? 5u : oas;
++
++    bool usedBank[128] = {};
++    unsigned highFreeSlot = ~0u;
++    unsigned matches = 0;
++    unsigned matchSlot = ~0u;
++
++    for (unsigned i = 0; i < p.rawGroups; ++i) {
++        const uint32_t smr = rd(smrOffset(i));
++        if (!(smr & kSmrValid)) {
++            if (i < p.allocGroups) highFreeSlot = i;
++            continue;
++        }
++        ++p.validSmrs;
++        const uint32_t s2cr = rd(s2crOffset(i));
++        const uint32_t mask = (smr >> 16) & 0x7fffu;
++        const unsigned type = (s2cr >> kS2crTypeShift) & kS2crTypeMask;
++        const unsigned refBank = s2cr & kS2crBankMask;
++        if (type == 0u && refBank < p.banks) {
++            if (!usedBank[refBank]) ++p.occupiedBanks;
++            usedBank[refBank] = true;
++        }
++        if ((((smr ^ sid) & 0x7fffu) & ~mask) == 0u) {
++            ++matches;
++            matchSlot = i;
++            p.oldSmr = smr;
++            p.oldS2cr = s2cr;
++        }
++    }
++
++    if (matches > 1u) {
++        p.error = "SID matches multiple SMR slots";
++        return p;
++    }
++    if (matches == 1u) {
++        if (((p.oldSmr >> 16) & 0x7fffu) != 0u) {
++            p.error = "SID sits in masked SMR group";
++            return p;
++        }
++        if (matchSlot >= p.allocGroups) {
++            p.error = "SID match sits above allocatable SMR range";
++            return p;
++        }
++        const unsigned oldType = (p.oldS2cr >> kS2crTypeShift) & kS2crTypeMask;
++        const unsigned oldBank = p.oldS2cr & kS2crBankMask;
++        if (oldType == 3u) {
++            p.error = "SID has invalid S2CR type";
++            return p;
++        }
++        if (oldType == 0u) {
++            if (oldBank >= p.banks) {
++                p.error = "SID references invalid bank";
++                return p;
++            }
++            const uint32_t oldSctlr = rd((p.pages + oldBank) * kPageSize + kCbSctlr);
++            if (oldSctlr & kSctlrM) {
++                p.error = "SID already mapped to active Stage-1 bank";
++                return p;
++            }
++        }
++        p.reuse = true;
++        p.slot = matchSlot;
++    } else {
++        if (highFreeSlot == ~0u) {
++            p.error = "no free SMR slot";
++            return p;
++        }
++        p.slot = highFreeSlot;
++        p.oldSmr = rd(smrOffset(p.slot));
++        p.oldS2cr = rd(s2crOffset(p.slot));
++    }
++
++    // Select an unreferenced, empty high-index Stage-1 context bank. NEVER touch CB0.
++    const unsigned minBank = p.firstS1Bank > 1u ? p.firstS1Bank : 1u;
++    for (unsigned b = p.banks; b-- > minBank;) {
++        if (usedBank[b]) continue;
++        const uint32_t cb = (p.pages + b) * kPageSize;
++        if (rd(cb + kCbSctlr) & kSctlrM) continue;
++        if (rd(cb + kCbTtbr0Lo) != 0u || rd(cb + kCbTtbr0Hi) != 0u ||
++            rd(cb + kCbTtbr1Lo) != 0u || rd(cb + kCbTtbr1Hi) != 0u) {
++            continue;
++        }
++        if (asidInUse(p.pages, p.banks, b, asidForBank(b), rd)) continue;
++        p.bank = b;
++        p.asid = asidForBank(b);
++        p.cbOffset = cb;
++        return p;
++    }
++
++    p.error = "no free high-index Stage-1 context bank";
++    return p;
++}
++
++// Program private context bank completely, then route S2CR -> SMR, then global TLBI.
++// Returns nullptr on success or an error string on failure.
++// Note: Caller's `wr` MUST NOT emit `str wzr` on Qualcomm trapped SMMU MMIO.
++template <class Read, class Write, class Expired>
++inline const char *apply(const Plan &p, uint16_t sid, uint64_t tablePa,
++                         Read &&rd, Write &&wr, Expired &&expired, ApplyState &state) {
++    if (!p.ok()) return p.error ? p.error : "invalid plan";
++    if (!tablePa || (tablePa & 0xfffULL)) return "page table not 4 KiB aligned";
++    if (p.pasize >= (sizeof(kPaBits) / sizeof(kPaBits[0]))) return "invalid pasize";
++    const uint64_t paLimit = 1ULL << kPaBits[p.pasize];
++    if (tablePa >= paLimit || kAllocBytes > paLimit - tablePa) return "DMA allocation outside SMMU OAS";
++
++    const uint32_t cb = p.cbOffset;
++    if (rd(cb + kCbSctlr) & kSctlrM) return "target context bank became active";
++    if (rd(smrOffset(p.slot)) != p.oldSmr || rd(s2crOffset(p.slot)) != p.oldS2cr) {
++        return "target SMR/S2CR changed before programming";
++    }
++
++    wr(cb + kCbSctlr, 0u);
++    state.bankTouched = true;
++    wr(cba2rOffset(p.bank), kCba2rVa64);
++    wr(cbarOffset(p.bank), kCbarStage1);
++    wr(cb + kCbTcr2, tcr2Window(p.pasize));
++    wr(cb + kCbTcr, kTcrWindow);
++    wr(cb + kCbTtbr0Lo, uint32_t(tablePa));
++    wr(cb + kCbTtbr0Hi, ttbr0Hi(tablePa, p.bank));
++    wr(cb + kCbTtbr1Lo, 0u);
++    wr(cb + kCbTtbr1Hi, ttbr1Hi(p.bank));
++    wr(cb + kCbContextIdr, 0u);
++    wr(cb + kCbMair0, kMair0Nc);
++    wr(cb + kCbMair1, 0u);
++
++    // Non-zero writes for Qualcomm trapped SMMU TLBI/SYNC registers.
++    wr(cb + kCbTlbiAll, 0xffffffffu);
++    wr(cb + kCbTlbSync, 0xffffffffu);
++    while (rd(cb + kCbTlbStatus) & 1u) {
++        if (expired()) return "context TLB sync timeout";
++    }
++
++    const uint32_t fsr = rd(cb + kCbFsr);
++    if (fsr & kFsrFaults) wr(cb + kCbFsr, fsr & kFsrFaults);
++
++    wr(cb + kCbSctlr, kSctlrWindow);
++    const uint32_t sctlr = rd(cb + kCbSctlr);
++    if ((sctlr & (kSctlrRequired | kSctlrMustClear)) != kSctlrRequired) return "context SCTLR readback failed";
++    if (rd(cba2rOffset(p.bank)) != kCba2rVa64 ||
++        rd(cbarOffset(p.bank)) != kCbarStage1 ||
++        rd(cb + kCbTtbr0Lo) != uint32_t(tablePa) ||
++        rd(cb + kCbTtbr0Hi) != ttbr0Hi(tablePa, p.bank) ||
++        rd(cb + kCbTtbr1Hi) != ttbr1Hi(p.bank) ||
++        rd(cb + kCbTcr) != kTcrWindow ||
++        rd(cb + kCbMair0) != kMair0Nc) {
++        return "context bank register readback mismatch";
++    }
++
++    // Re-check slot ownership immediately before publishing S2CR -> SMR.
++    if (rd(smrOffset(p.slot)) != p.oldSmr || rd(s2crOffset(p.slot)) != p.oldS2cr) {
++        return "target slot changed before publish";
++    }
++
++    wr(s2crOffset(p.slot), p.bank);
++    state.s2crTouched = true;
++    if ((rd(s2crOffset(p.slot)) & kS2crFieldsMask) != p.bank) return "S2CR readback mismatch";
++
++    wr(smrOffset(p.slot), kSmrValid | uint32_t(sid));
++    state.smrTouched = true;
++    if (rd(smrOffset(p.slot)) != (kSmrValid | uint32_t(sid))) return "SMR readback mismatch";
++
++    wr(kTlbiAllNsNh, 0xffffffffu);
++    wr(kTlbGSync, 0xffffffffu);
++    while (rd(kTlbGStatus) & 1u) {
++        if (expired()) return "global TLB sync timeout";
++    }
++
++    state.installed = true;
++    return nullptr;
++}
++
++// Check whether the context bank currently holds our page-table root + bank ASID.
++template <class Read>
++inline bool cbMatchesTable(const Plan &p, uint64_t tablePa, Read &&rd) {
++    if (!p.ok() || !tablePa) return false;
++    const uint32_t cb = p.cbOffset;
++    return rd(cb + kCbTtbr0Lo) == uint32_t(tablePa) &&
++           rd(cb + kCbTtbr0Hi) == ttbr0Hi(tablePa, p.bank);
++}
++
++// Fast verification that our installed route and context bank remain intact (e.g., after s2idle wake).
++template <class Read>
++inline bool verifyRoute(const Plan &p, uint16_t sid, uint64_t tablePa, Read &&rd) {
++    if (!p.ok()) return false;
++    if (rd(smrOffset(p.slot)) != (kSmrValid | uint32_t(sid))) return false;
++    if ((rd(s2crOffset(p.slot)) & kS2crFieldsMask) != p.bank) return false;
++    const uint32_t cb = p.cbOffset;
++    const uint32_t sctlr = rd(cb + kCbSctlr);
++    if ((sctlr & (kSctlrRequired | kSctlrMustClear)) != kSctlrRequired) return false;
++    if (rd(cba2rOffset(p.bank)) != kCba2rVa64) return false;
++    if (rd(cbarOffset(p.bank)) != kCbarStage1) return false;
++    if (!cbMatchesTable(p, tablePa, rd)) return false;
++    if (rd(cb + kCbTtbr1Hi) != ttbr1Hi(p.bank)) return false;
++    if (rd(cb + kCbTcr) != kTcrWindow) return false;
++    if (rd(cb + kCbMair0) != kMair0Nc) return false;
++    return true;
++}
++
++enum class RouteState : uint8_t {
++    Intact = 0,
++    OursPartial,
++    ClearedOrReclaimed,
++};
++
++// Distinguish an intact route, our own partially modified route, vs a CX-collapsed slot/bank
++// (including when another concurrently waking driver legitimately reclaimed our old slot or bank).
++template <class Read>
++inline RouteState classifyRouteState(const Plan &p, uint16_t sid, uint64_t tablePa, Read &&rd) {
++    if (verifyRoute(p, sid, tablePa, rd)) return RouteState::Intact;
++    if (!p.ok()) return RouteState::ClearedOrReclaimed;
++    const bool ourSmr = rd(smrOffset(p.slot)) == (kSmrValid | uint32_t(sid));
++    const bool ourBank = ((rd(p.cbOffset + kCbSctlr) & kSctlrM) != 0u) && cbMatchesTable(p, tablePa, rd);
++    return (ourSmr || ourBank) ? RouteState::OursPartial : RouteState::ClearedOrReclaimed;
++}
++
++// Panic-safe detach: invalidates ONLY SMR=0 (NEVER writes back opaque firmware S2CR such as 0x0300006e),
++// performs global TLB sync, confirms no external SMR references our bank, verifies CB ownership via
++// tablePa before clearing registers, then disables & clears our bank.
++// Returns true ONLY when unroute + bank disable are fully confirmed (safe to free DMA pages).
++template <class Read, class Write, class Expired>
++inline bool detach(const Plan &p, uint16_t sid, uint64_t tablePa,
++                   Read &&rd, Write &&wr, Expired &&expired, ApplyState &state) {
++    if (!p.ok()) return !state.installed && !state.smrTouched && !state.bankTouched;
++
++    if (state.smrTouched || state.installed) {
++        const uint32_t curSmr = rd(smrOffset(p.slot));
++        if (curSmr & kSmrValid) {
++            if (curSmr != (kSmrValid | uint32_t(sid))) return false;
++            // Clear SMR ONLY. Intentionally leave legal S2CR untouched; NEVER write back p.oldS2cr.
++            wr(smrOffset(p.slot), 0u);
++            if (rd(smrOffset(p.slot)) & kSmrValid) return false;
++        }
++        wr(kTlbiAllNsNh, 0xffffffffu);
++        wr(kTlbGSync, 0xffffffffu);
++        while (rd(kTlbGStatus) & 1u) {
++            if (expired()) return false;
++        }
++    }
++
++    // Confirm no other valid SMR still points to our context bank before disabling it.
++    for (unsigned i = 0; i < p.rawGroups; ++i) {
++        const uint32_t smr = rd(smrOffset(i));
++        if (!(smr & kSmrValid)) continue;
++        const uint32_t s2cr = rd(s2crOffset(i));
++        if (((s2cr >> kS2crTypeShift) & kS2crTypeMask) == 0u && (s2cr & kS2crBankMask) == p.bank) {
++            return false;
++        }
++    }
++
++    if (state.bankTouched || state.installed) {
++        const uint32_t cb = p.cbOffset;
++        const uint32_t curSctlr = rd(cb + kCbSctlr);
++        const uint32_t curT0Lo = rd(cb + kCbTtbr0Lo);
++        const uint32_t curT0Hi = rd(cb + kCbTtbr0Hi);
++        const uint32_t wantT0Lo = uint32_t(tablePa);
++        const uint32_t wantT0Hi = ttbr0Hi(tablePa, p.bank);
++        const bool bankIsOurs = (tablePa != 0ULL) && (curT0Lo == wantT0Lo) && (curT0Hi == wantT0Hi);
++        const bool bankIsEmpty = !(curSctlr & kSctlrM) && curT0Lo == 0u && curT0Hi == 0u;
++        const bool partialPreEnable = !(curSctlr & kSctlrM) &&
++                                      (curT0Lo == 0u || curT0Lo == wantT0Lo) &&
++                                      (curT0Hi == 0u || curT0Hi == wantT0Hi);
++        if (!(bankIsOurs || bankIsEmpty || partialPreEnable)) {
++            // Another driver owns this context bank (e.g., reclaimed after CX collapse); never touch it.
++            return false;
++        }
++        if (!bankIsEmpty) {
++            wr(cb + kCbSctlr, 0u);
++            if (rd(cb + kCbSctlr) & kSctlrM) return false;
++            wr(cb + kCbTtbr0Lo, 0u);
++            wr(cb + kCbTtbr0Hi, 0u);
++            wr(cb + kCbTtbr1Lo, 0u);
++            wr(cb + kCbTtbr1Hi, 0u);
++            wr(cb + kCbContextIdr, 0u);
++            wr(cb + kCbTlbiAll, 0xffffffffu);
++            wr(cb + kCbTlbSync, 0xffffffffu);
++            while (rd(cb + kCbTlbStatus) & 1u) {
++                if (expired()) return false;
++            }
++        }
++    }
++
++    state.installed = false;
++    state.smrTouched = false;
++    state.s2crTouched = false;
++    state.bankTouched = false;
++    return true;
++}
++
++template <class Read>
++inline FaultInfo readFault(const Plan &p, Read &&rd) {
++    FaultInfo f{};
++    if (!p.ok()) return f;
++    const uint32_t cb = p.cbOffset;
++    f.fsr = rd(cb + kCbFsr);
++    f.farLo = rd(cb + kCbFarLo);
++    f.farHi = rd(cb + kCbFarHi);
++    f.fsynr0 = rd(cb + kCbFsynr0);
++    f.cbfrsynra = rd(cbfrsynraOffset(p.bank));
++    f.gfsr = rd(kGfsr);
++    return f;
++}
++
++}  // namespace erhaitouch::dmasmmu
 diff --git a/drivers/board/erhai/touch/TouchSpiTiming.h b/drivers/board/erhai/touch/TouchSpiTiming.h
 index d5c426f..f8551ff 100644
 --- a/drivers/board/erhai/touch/TouchSpiTiming.h
@@ -2512,6 +4150,1044 @@ index 814ddb1..033f66a 100644
      puts("touch spi-timing: passed");
      return 0;
  }
+diff --git a/drivers/board/erhai/touch/tests/touch_dma_host.cpp b/drivers/board/erhai/touch/tests/touch_dma_host.cpp
+new file mode 100644
+index 0000000..d639d8b
+--- /dev/null
++++ b/drivers/board/erhai/touch/tests/touch_dma_host.cpp
+@@ -0,0 +1,1032 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan/UBSan unit tests for Track 3: TouchDmaSmmu.h + GeniSpi.h SE-DMA.
++// Models TB322FC apps-smmu@15000000 (132 groups, 83 banks, 128 pages, 36-bit OAS,
++// opaque 0x0300006e S2CR external-abort trap, ASIDPNE=0) and QUPv3_1 GENI SE4
++// (ifdis=1, SE_GSI_EVENT_EN=0xf -> SE-DMA, cache ordering, chunking, error/FSM-reset
++// fallback, and s2idle state=3 CX collapse suspend/wake rebind).
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <vector>
++
++#include "../GeniSpi.h"
++#include "../TouchDmaSmmu.h"
++
++using namespace erhaitouch::dmasmmu;
++using namespace erhaitouch::genispi;
++
++namespace {
++
++constexpr uint32_t kOpaqueFirmwareS2cr = 0x0300006eu;
++
++struct FakeAppsSmmu {
++    static constexpr unsigned kRawGroups = 132u;
++    static constexpr unsigned kBanks = 83u;
++    static constexpr unsigned kPages = 128u;
++    static constexpr uint32_t kIdr0Val = 0x4c017e84u;  // S1TS=1, NUMSMRG=132, EXIDS=0
++    static constexpr uint32_t kIdr1Val = 0x60000053u;  // NUMPAGENDXB=6 (128p), NUMCB=83, 4K
++    static constexpr uint32_t kIdr2Val = 0x00005111u;  // PTFS_4K=1, OAS=1 (36b), IAS=1
++
++    uint32_t scr0 = 0x00230406u;
++    uint32_t idr0 = kIdr0Val;
++    uint32_t idr1 = kIdr1Val;
++    uint32_t idr2 = kIdr2Val;
++    uint32_t gfsr = 0u;
++    uint32_t smr[256] = {};
++    uint32_t s2cr[256] = {};
++    uint32_t cbar[128] = {};
++    uint32_t cba2r[128] = {};
++    uint32_t cbfrsynra[128] = {};
++
++    struct BankRegs {
++        uint32_t sctlr = 0;
++        uint32_t tcr2 = 0;
++        uint32_t ttbr0Lo = 0;
++        uint32_t ttbr0Hi = 0;
++        uint32_t ttbr1Lo = 0;
++        uint32_t ttbr1Hi = 0;
++        uint32_t tcr = 0;
++        uint32_t contextIdr = 0;
++        uint32_t mair0 = 0;
++        uint32_t mair1 = 0;
++        uint32_t fsr = 0;
++        uint32_t farLo = 0;
++        uint32_t farHi = 0;
++        uint32_t fsynr0 = 0;
++        uint32_t tlbiCount = 0;
++        uint32_t tlbSyncCount = 0;
++    } cb[128] = {};
++
++    bool stallContextSync = false;
++    bool stallGlobalSync = false;
++    bool failSmrReadback = false;
++    bool failS2crReadback = false;
++    bool allowOpaqueS2crWrite = false;
++    uint32_t writeCount = 0;
++    uint32_t globalTlbiCount = 0;
++    uint32_t globalSyncCount = 0;
++    std::vector<uint32_t> writeLog;
++
++    void initTb322fcBaseline() {
++        *this = FakeAppsSmmu{};
++        // Exact TB322FC boot SMMU inventory (slots 0..6 firmware, slots 7..131 opaque 0x0300006e).
++        for (unsigned i = 0; i < kRawGroups; ++i) {
++            smr[i] = 0u;
++            s2cr[i] = kOpaqueFirmwareS2cr;
++        }
++        smr[0] = 0x80000060u; s2cr[0] = 0u;  // UFS
++        smr[1] = 0x80000540u; s2cr[1] = 1u;
++        smr[2] = 0x80020800u; s2cr[2] = 2u;  // masked firmware entry
++        smr[3] = 0x80000040u; s2cr[3] = 3u;  // USB
++        smr[4] = 0x80000480u; s2cr[4] = 4u;
++        smr[5] = 0x80000540u; s2cr[5] = 5u;
++        smr[6] = 0x80000480u; s2cr[6] = 6u;
++        for (unsigned b = 0; b < 7u; ++b) {
++            cbar[b] = 0x0001f000u;
++            cba2r[b] = 1u;
++        }
++        // CB0 starts in bypass (M=0, SCTLR=0x0a9f00e0 observed on TB322FC).
++        cb[0].sctlr = 0x0a9f00e0u;
++    }
++
++    void populateActiveMacosDrivers() {
++        auto installActiveS1 = [&](unsigned slot, uint32_t smrVal, unsigned bank, uint32_t asid) {
++            smr[slot] = smrVal;
++            s2cr[slot] = bank;
++            cbar[bank] = kCbarStage1;
++            cba2r[bank] = 1u;
++            cb[bank].sctlr = kSctlrRequired;
++            cb[bank].ttbr0Lo = 0x80000000u + bank * 0x10000u;
++            cb[bank].ttbr0Hi = (asid << 16) | 0x8u;
++            cb[bank].ttbr1Hi = (asid << 16);
++            cb[bank].tcr = kTcrWindow;
++            cb[bank].mair0 = kMair0Nc;
++        };
++        // NativeUfs (slot 0 -> CB82), WiFi (slot 7 -> CB81), USB (slot 3 -> CB80),
++        // Camera (slot 8 -> CB79), Video (slots 127 & 126 -> CB78), DPU (slot 9 -> CB77),
++        // Sensors (slot 10 -> CB3), Audio (slot 11 -> CB10).
++        installActiveS1(0u, 0x80000060u, 82u, 82u);
++        installActiveS1(7u, 0x80001401u, 81u, 81u);
++        installActiveS1(3u, 0x80000040u, 80u, 80u);
++        installActiveS1(8u, 0x80001c00u, 79u, 79u);
++        installActiveS1(127u, 0x80001940u, 78u, 78u);
++        installActiveS1(126u, 0x80001947u, 78u, 78u);
++        installActiveS1(9u, 0x80000800u, 77u, 77u);
++        installActiveS1(10u, 0x80801003u, 3u, 3u);
++        installActiveS1(11u, 0x80801001u, 10u, 10u);
++
++        // CB76: disabled (M=0) but populated TTBR -> must be skipped!
++        cb[76].ttbr0Lo = 0x12340000u;
++
++        // CB12: active Stage-1 bank holding ASID 75 -> bank 75 must be skipped for ASID collision!
++        installActiveS1(12u, 0x80000c00u, 12u, 75u);
++    }
++
++    uint32_t rd(uint32_t off) const {
++        if (off == kScr0) return scr0;
++        if (off == kIdr0) return idr0;
++        if (off == kIdr1) return idr1;
++        if (off == kIdr2) return idr2;
++        if (off == kGfsr) return gfsr;
++        if (off == kTlbGStatus) return stallGlobalSync ? 1u : 0u;
++        if (off >= 0x800u && off < 0xc00u) return smr[(off - 0x800u) / 4u];
++        if (off >= 0xc00u && off < 0x1000u) return s2cr[(off - 0xc00u) / 4u];
++        if (off >= 0x1000u && off < 0x1400u) {
++            const unsigned b = (off - 0x1000u) / 4u;
++            return b < 128u ? cbar[b] : 0u;
++        }
++        if (off >= 0x1400u && off < 0x1800u) {
++            const unsigned b = (off - 0x1400u) / 4u;
++            return b < 128u ? cbfrsynra[b] : 0u;
++        }
++        if (off >= 0x1800u && off < 0x1c00u) {
++            const unsigned b = (off - 0x1800u) / 4u;
++            return b < 128u ? cba2r[b] : 0u;
++        }
++        const uint32_t cbBase = kPages * kPageSize;
++        if (off >= cbBase && off < (kPages + kBanks) * kPageSize) {
++            const unsigned b = (off - cbBase) / kPageSize;
++            const uint32_t r = (off - cbBase) % kPageSize;
++            const auto &x = cb[b];
++            switch (r) {
++                case kCbSctlr: return x.sctlr;
++                case kCbTcr2: return x.tcr2;
++                case kCbTtbr0Lo: return x.ttbr0Lo;
++                case kCbTtbr0Hi: return x.ttbr0Hi;
++                case kCbTtbr1Lo: return x.ttbr1Lo;
++                case kCbTtbr1Hi: return x.ttbr1Hi;
++                case kCbTcr: return x.tcr;
++                case kCbContextIdr: return x.contextIdr;
++                case kCbMair0: return x.mair0;
++                case kCbMair1: return x.mair1;
++                case kCbFsr: return x.fsr;
++                case kCbFarLo: return x.farLo;
++                case kCbFarHi: return x.farHi;
++                case kCbFsynr0: return x.fsynr0;
++                case kCbTlbStatus: return stallContextSync ? 1u : 0u;
++                default: return 0u;
++            }
++        }
++        return 0u;
++    }
++
++    void wr(uint32_t off, uint32_t v) {
++        ++writeCount;
++        writeLog.push_back(off);
++        if (off == kTlbiAllNsNh) {
++            assert(v != 0u);  // Qualcomm trapped SMMU requires non-zero TLBI writes
++            ++globalTlbiCount;
++            return;
++        }
++        if (off == kTlbGSync) {
++            assert(v != 0u);
++            ++globalSyncCount;
++            return;
++        }
++        if (off >= 0x800u && off < 0xc00u) {
++            const unsigned idx = (off - 0x800u) / 4u;
++            assert(idx < 128u);  // Never allocate/write architectural slots >= 128
++            if (!failSmrReadback) smr[idx] = v;
++            return;
++        }
++        if (off >= 0xc00u && off < 0x1000u) {
++            // HARDWARE PANIC GUARD: writing 0x0300006e or illegal S2CR triggers external abort on TB322FC!
++            if (!allowOpaqueS2crWrite) {
++                assert(v != kOpaqueFirmwareS2cr);
++                const unsigned type = (v >> 16) & 3u;
++                assert(type != 3u);
++                if (type == 0u) assert((v & 0xffu) < kBanks);
++                assert((v & 0x03000000u) == 0u);
++            }
++            const unsigned idx = (off - 0xc00u) / 4u;
++            assert(idx < 128u);
++            if (!failS2crReadback) s2cr[idx] = v;
++            return;
++        }
++        if (off >= 0x1000u && off < 0x1400u) {
++            const unsigned b = (off - 0x1000u) / 4u;
++            assert(b > 0u && b < kBanks);  // Never touch CB0!
++            cbar[b] = v;
++            return;
++        }
++        if (off >= 0x1800u && off < 0x1c00u) {
++            const unsigned b = (off - 0x1800u) / 4u;
++            assert(b > 0u && b < kBanks);  // Never touch CB0!
++            cba2r[b] = v;
++            return;
++        }
++        const uint32_t cbBase = kPages * kPageSize;
++        assert(off >= cbBase && off < (kPages + kBanks) * kPageSize);
++        const unsigned b = (off - cbBase) / kPageSize;
++        assert(b > 0u && b < kBanks);  // Never touch CB0!
++        const uint32_t r = (off - cbBase) % kPageSize;
++        auto &x = cb[b];
++        switch (r) {
++            case kCbSctlr:
++                // SM8750 apps-smmu keeps ASIDPNE=0 on readback (0x1027 -> 0x27).
++                x.sctlr = v & ~kSctlrAsidpne;
++                break;
++            case kCbTcr2: x.tcr2 = v; break;
++            case kCbTtbr0Lo: x.ttbr0Lo = v; break;
++            case kCbTtbr0Hi: x.ttbr0Hi = v; break;
++            case kCbTtbr1Lo: x.ttbr1Lo = v; break;
++            case kCbTtbr1Hi: x.ttbr1Hi = v; break;
++            case kCbTcr: x.tcr = v; break;
++            case kCbContextIdr: x.contextIdr = v; break;
++            case kCbMair0: x.mair0 = v; break;
++            case kCbMair1: x.mair1 = v; break;
++            case kCbFsr: x.fsr &= ~v; break;
++            case kCbTlbiAll:
++                assert(v != 0u);
++                ++x.tlbiCount;
++                break;
++            case kCbTlbSync:
++                assert(v != 0u);
++                ++x.tlbSyncCount;
++                break;
++            default: break;
++        }
++    }
++
++    // Hardware-style Stage-1 translation lookup for a given SID and IOVA against our backing RAM.
++    bool translateDma(uint16_t sid, uint64_t iova, const uint8_t *ramBase, uint64_t ramBasePa,
++                      size_t ramBytes, uint64_t &paOut) {
++        if (scr0 & kScr0ClientPd) return false;
++        int match = -1;
++        for (unsigned i = 0; i < kRawGroups; ++i) {
++            if (!(smr[i] & kSmrValid)) continue;
++            const uint32_t mask = (smr[i] >> 16) & 0x7fffu;
++            if ((((smr[i] ^ sid) & 0x7fffu) & ~mask) == 0u) {
++                if (match >= 0) return false;  // multi-match fault
++                match = int(i);
++            }
++        }
++        if (match < 0) return false;
++        const uint32_t route = s2cr[match];
++        const unsigned type = (route >> 16) & 3u;
++        if (type != 0u) return false;
++        const unsigned b = route & 0xffu;
++        if (b >= kBanks) return false;
++        const auto &x = cb[b];
++        if (!(x.sctlr & kSctlrM) || cba2r[b] != 1u || ((cbar[b] >> 16) & 3u) != 1u) return false;
++        if ((x.tcr & 0x3fu) != 32u || (iova >> 32) != 0ULL) {
++            cb[b].fsr |= (1u << 1);  // TF
++            cb[b].farLo = uint32_t(iova);
++            cb[b].farHi = uint32_t(iova >> 32);
++            return false;
++        }
++        const uint64_t ttbr0Pa = uint64_t(x.ttbr0Lo) | (uint64_t(x.ttbr0Hi & 0xffffu) << 32);
++        auto readDesc = [&](uint64_t pa, uint64_t &val) -> bool {
++            if (pa < ramBasePa || pa + 8u > ramBasePa + ramBytes) return false;
++            memcpy(&val, ramBase + (pa - ramBasePa), sizeof(val));
++            return true;
++        };
++        uint64_t d1 = 0, d2 = 0, d3 = 0;
++        if (!readDesc(ttbr0Pa + 8ULL * ((iova >> 30) & 3u), d1) || (d1 & 3ULL) != kDescTable) {
++            cb[b].fsr |= (1u << 1);
++            cb[b].farLo = uint32_t(iova);
++            return false;
++        }
++        const uint64_t l2Pa = d1 & kOutMask;
++        if (!readDesc(l2Pa + 8ULL * ((iova >> 21) & 511u), d2) || (d2 & 3ULL) != kDescTable) {
++            cb[b].fsr |= (1u << 1);
++            cb[b].farLo = uint32_t(iova);
++            return false;
++        }
++        const uint64_t l3Pa = d2 & kOutMask;
++        if (!readDesc(l3Pa + 8ULL * ((iova >> 12) & 511u), d3) || (d3 & 3ULL) != kDescPage) {
++            cb[b].fsr |= (1u << 1);
++            cb[b].farLo = uint32_t(iova);
++            return false;
++        }
++        if ((d3 & kLeafRwNc) != kLeafRwNc) {
++            cb[b].fsr |= (1u << 3);  // PF / AF fault
++            cb[b].farLo = uint32_t(iova);
++            return false;
++        }
++        paOut = (d3 & kOutMask) | (iova & 0xfffULL);
++        return true;
++    }
++};
++
++struct FakeSeDma {
++    FakeAppsSmmu *smmu = nullptr;
++    uint8_t *ram = nullptr;
++    uint64_t ramBasePa = 0;
++    size_t ramBytes = 0;
++
++    // Boot state observed on TB322FC: ifdis=1, gsi=0xf, dma_mode=1, proto=SPI, 16x32b
++    uint32_t fwRev = 0x00000102u;
++    uint32_t ifDisable = kFifoIfDisable;
++    uint32_t hwParam0 = (32u << 24) | (16u << 16);
++    uint32_t gsiEventEn = 0x0fu;
++    uint32_t dmaModeEn = 1u;
++    uint32_t seIrqEn = 0u;
++    uint32_t mIrqEn = 0u;
++    uint32_t mIrqStat = 0u;
++    uint32_t sIrqEn = 0u;
++    uint32_t geniStatus = 0u;
++    uint32_t clkSel = 0u;
++    uint32_t serMClkCfg = 0u;
++    uint32_t cgcCtrl = 0u;
++    uint32_t dmaGenCfg = 0u;
++    uint32_t outputCtrl = 0u;
++    uint32_t txTransLen = 0u;
++    uint32_t rxTransLen = 0u;
++    uint32_t cmd0 = 0u;
++    uint32_t dmaTxPtrL = 0u, dmaTxPtrH = 0u, dmaTxAttr = 0u, dmaTxLen = 0u;
++    uint32_t dmaTxIrqStat = 0u, dmaTxIrqEn = 0u, dmaTxLenIn = 0u;
++    uint32_t dmaRxPtrL = 0u, dmaRxPtrH = 0u, dmaRxAttr = 0u, dmaRxLen = 0u;
++    uint32_t dmaRxIrqStat = 0u, dmaRxIrqEn = 0u, dmaRxLenIn = 0u;
++    uint32_t dmaDebug = 0u;
++
++    uint64_t ticksUs = 0;
++    bool txArmed = false, rxArmed = false;
++    bool injectTxAhbErr = false;
++    bool injectRxAhbErr = false;
++    bool injectMErr = false;
++    bool injectTimeout = false;
++    uint32_t txFsmResets = 0, rxFsmResets = 0, cancelCount = 0, abortCount = 0;
++
++    // Cache-maintenance order audit
++    uint32_t txCleanSeq = 0, rxCleanInvalSeq = 0, rxInvalSeq = 0;
++    uint32_t seqCounter = 0;
++    uint32_t lastTxTriggerSeq = 0, lastRxTriggerSeq = 0, lastRxDoneSeq = 0;
++
++    // Simulated SPI slave device (records CS-framed TX bursts, supplies RX stream)
++    std::vector<std::vector<uint8_t>> csFramesTx;
++    std::vector<uint8_t> curFrameTx;
++    std::vector<uint8_t> stagedRx;
++    size_t stagedRxPos = 0;
++
++    uint32_t rd(uint32_t off) const {
++        switch (off) {
++            case kFwRevision: return fwRev;
++            case kIfDisable: return ifDisable;
++            case kHwParam0: return hwParam0;
++            case kGsiEventEn: return gsiEventEn;
++            case kDmaModeEn: return dmaModeEn;
++            case kSeIrqEn: return seIrqEn;
++            case kMIrqEn: return mIrqEn;
++            case kMIrqStatus: return mIrqStat;
++            case kSIrqEn: return sIrqEn;
++            case kGeniStatus: return geniStatus;
++            case kClkSel: return clkSel;
++            case kSerMClkCfg: return serMClkCfg;
++            case kCgcCtrl: return cgcCtrl;
++            case kDmaGeneralCfg: return dmaGenCfg;
++            case kOutputCtrl: return outputCtrl;
++            case kDmaTxIrqStat: return dmaTxIrqStat;
++            case kDmaTxLenIn: return dmaTxLenIn;
++            case kDmaRxIrqStat: return dmaRxIrqStat;
++            case kDmaRxLenIn: return dmaRxLenIn;
++            case kDmaDebug: return dmaDebug;
++            default: return 0u;
++        }
++    }
++
++    void executeDmaIfReady() {
++        const uint32_t op = cmd0 >> kOpcodeShift;
++        const bool needTx = (op == kSpiCmdTxOnly || op == kSpiCmdDmaTxRx);
++        const bool needRx = (op == kSpiCmdRxOnly || op == kSpiCmdDmaTxRx);
++        if ((needTx && !txArmed) || (needRx && !rxArmed)) return;
++        if (injectTimeout) {
++            geniStatus |= kMCmdActive;
++            dmaDebug = (needTx ? kDmaDebugTxActive : 0u) | (needRx ? kDmaDebugRxActive : 0u);
++            return;
++        }
++        if (injectMErr) {
++            mIrqStat |= (1u << 2);  // ILLEGAL_CMD
++            geniStatus &= ~kMCmdActive;
++            txArmed = rxArmed = false;
++            return;
++        }
++
++        // Translate and execute TX over SMMU Stage-1 table.
++        if (needTx) {
++            assert(txCleanSeq > 0 && txCleanSeq < lastTxTriggerSeq);
++            const uint64_t txIova = uint64_t(dmaTxPtrL) | (uint64_t(dmaTxPtrH) << 32);
++            if (injectTxAhbErr) {
++                dmaTxIrqStat |= kDmaAhbErr;
++                geniStatus &= ~kMCmdActive;
++                txArmed = rxArmed = false;
++                return;
++            }
++            for (uint32_t i = 0; i < dmaTxLen; ++i) {
++                uint64_t pa = 0;
++                if (!smmu->translateDma(kTouchSeDmaSid, txIova + i, ram, ramBasePa, ramBytes, pa)) {
++                    dmaTxIrqStat |= kDmaAhbErr;
++                    geniStatus &= ~kMCmdActive;
++                    txArmed = rxArmed = false;
++                    return;
++                }
++                assert(pa >= ramBasePa && pa < ramBasePa + ramBytes);
++                curFrameTx.push_back(ram[pa - ramBasePa]);
++            }
++            dmaTxLenIn = dmaTxLen;
++            dmaTxIrqStat |= (kDmaDone | kDmaEot);
++        }
++
++        // Translate and execute RX over SMMU Stage-1 table.
++        if (needRx) {
++            assert(rxCleanInvalSeq > 0 && rxCleanInvalSeq < lastRxTriggerSeq);
++            const uint64_t rxIova = uint64_t(dmaRxPtrL) | (uint64_t(dmaRxPtrH) << 32);
++            if (injectRxAhbErr) {
++                dmaRxIrqStat |= kDmaAhbErr;
++                geniStatus &= ~kMCmdActive;
++                txArmed = rxArmed = false;
++                return;
++            }
++            for (uint32_t i = 0; i < dmaRxLen; ++i) {
++                uint64_t pa = 0;
++                if (!smmu->translateDma(kTouchSeDmaSid, rxIova + i, ram, ramBasePa, ramBytes, pa)) {
++                    dmaRxIrqStat |= kDmaAhbErr;
++                    geniStatus &= ~kMCmdActive;
++                    txArmed = rxArmed = false;
++                    return;
++                }
++                assert(pa >= ramBasePa && pa < ramBasePa + ramBytes);
++                const uint8_t rxByte = (stagedRxPos < stagedRx.size()) ? stagedRx[stagedRxPos++] : 0x00u;
++                ram[pa - ramBasePa] = rxByte;
++            }
++            dmaRxLenIn = dmaRxLen;
++            dmaRxIrqStat |= (kDmaDone | kDmaEot);
++            lastRxDoneSeq = ++seqCounter;
++        }
++
++        const bool keepCs = (cmd0 & kMParamFragmentation) != 0u;
++        if (!keepCs && !curFrameTx.empty()) {
++            csFramesTx.push_back(curFrameTx);
++            curFrameTx.clear();
++        }
++        geniStatus &= ~kMCmdActive;
++        dmaDebug = 0u;
++        txArmed = rxArmed = false;
++    }
++
++    void wr(uint32_t off, uint32_t v) {
++        switch (off) {
++            case kGsiEventEn: gsiEventEn = v; break;
++            case kDmaModeEn: dmaModeEn = v; break;
++            case kSeIrqEn: seIrqEn = v; break;
++            case kMIrqEn: mIrqEn = v; break;
++            case kMIrqClear: mIrqStat &= ~v; break;
++            case kSIrqEn: sIrqEn = v; break;
++            case kClkSel: clkSel = v; break;
++            case kSerMClkCfg: serMClkCfg = v; break;
++            case kCgcCtrl: cgcCtrl = v; break;
++            case kDmaGeneralCfg: dmaGenCfg = v; break;
++            case kOutputCtrl: outputCtrl = v; break;
++            case kSpiTxTransLen: txTransLen = v; break;
++            case kSpiRxTransLen: rxTransLen = v; break;
++            case kMCmd0:
++                assert(gsiEventEn == 0u);
++                assert((dmaModeEn & kDmaModeEnable) != 0u);
++                cmd0 = v;
++                geniStatus |= kMCmdActive;
++                txArmed = rxArmed = false;
++                break;
++            case kMCmdCtrl:
++                if (v & kCmdCancel) {
++                    ++cancelCount;
++                    geniStatus &= ~kMCmdActive;
++                    mIrqStat |= kMCmdCancel;
++                }
++                if (v & kCmdAbort) {
++                    ++abortCount;
++                    geniStatus &= ~kMCmdActive;
++                    mIrqStat |= kMCmdAbort;
++                }
++                break;
++            case kDmaTxIrqEnSet: dmaTxIrqEn |= v; break;
++            case kDmaTxIrqClr: dmaTxIrqStat &= ~v; break;
++            case kDmaTxPtrL: dmaTxPtrL = v; break;
++            case kDmaTxPtrH: dmaTxPtrH = v; break;
++            case kDmaTxAttr: dmaTxAttr = v; break;
++            case kDmaTxLen:
++                assert(v == txTransLen);
++                dmaTxLen = v;
++                txArmed = true;
++                lastTxTriggerSeq = ++seqCounter;
++                executeDmaIfReady();
++                break;
++            case kDmaTxFsmRst:
++                if (v & 1u) {
++                    ++txFsmResets;
++                    txArmed = false;
++                    dmaDebug &= ~kDmaDebugTxActive;
++                    dmaTxIrqStat |= kDmaResetDone;
++                }
++                break;
++            case kDmaRxIrqEnSet: dmaRxIrqEn |= v; break;
++            case kDmaRxIrqClr: dmaRxIrqStat &= ~v; break;
++            case kDmaRxPtrL: dmaRxPtrL = v; break;
++            case kDmaRxPtrH: dmaRxPtrH = v; break;
++            case kDmaRxAttr: dmaRxAttr = v; break;
++            case kDmaRxLen:
++                assert(v == rxTransLen);
++                dmaRxLen = v;
++                rxArmed = true;
++                lastRxTriggerSeq = ++seqCounter;
++                executeDmaIfReady();
++                break;
++            case kDmaRxFsmRst:
++                if (v & 1u) {
++                    ++rxFsmResets;
++                    rxArmed = false;
++                    dmaDebug &= ~kDmaDebugRxActive;
++                    dmaRxIrqStat |= kDmaResetDone;
++                }
++                break;
++            default: break;
++        }
++    }
++};
++
++void testSmmuDynamicAllocationAndDetach() {
++    FakeAppsSmmu smmu;
++    smmu.initTb322fcBaseline();
++    smmu.populateActiveMacosDrivers();
++
++    // 1. Read-only planning must make zero SMMU writes, skip all occupied/populated/ASID-conflicting banks,
++    //    NEVER choose CB0, and pick slot 125 (below Video's 127/126) & bank 74 (skipping 82..75).
++    const Plan p = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++    assert(smmu.writeCount == 0u);
++    assert(p.ok());
++    assert(p.rawGroups == 132u && p.allocGroups == 128u && p.banks == 83u && p.pages == 128u);
++    assert(p.slot == 125u);
++    assert(p.bank == 74u);
++    assert(p.asid == 74u);
++    assert(!p.reuse);
++    assert(p.oldS2cr == kOpaqueFirmwareS2cr);
++
++    // 2. Build 3-level 4 KiB page table at >4 GiB physical address (36-bit PA space).
++    std::vector<uint8_t> backing(kAllocBytes, 0u);
++    const uint64_t backingPa = 0x8a4b20000ULL;
++    auto *pt = reinterpret_cast<uint64_t *>(backing.data());
++    assert(buildPageTables(pt, backingPa, 36u));
++
++    // Verify self-check walker on TX, RX, and guard pages.
++    uint64_t pa = 0;
++    assert(walkPageTable(pt, kTxIovaBase + 0x123u, pa) && pa == backingPa + kTxPageOffset + 0x123u);
++    assert(walkPageTable(pt, kTxIovaBase + kDmaBufBytes - 1u, pa) && pa == backingPa + kTxPageOffset + kDmaBufBytes - 1u);
++    assert(!walkPageTable(pt, kGuardIova, pa));
++    assert(walkPageTable(pt, kRxIovaBase + 0x456u, pa) && pa == backingPa + kRxPageOffset + 0x456u);
++    assert(!walkPageTable(pt, kPostGuardIova, pa));
++
++    // Snapshot all other slots/banks to prove zero collateral damage.
++    const uint32_t ufsSmr = smmu.smr[0], ufsS2cr = smmu.s2cr[0], cb0Sctlr = smmu.cb[0].sctlr;
++    const uint32_t wifiSmr = smmu.smr[7], videoSmr0 = smmu.smr[127], videoSmr1 = smmu.smr[126];
++
++    // 3. Apply Stage-1 route and verify write order (bank -> S2CR -> SMR -> global TLBI).
++    ApplyState st{};
++    unsigned polls = 0;
++    const char *err = apply(p, kTouchSeDmaSid, backingPa,
++                            [&](uint32_t o) { return smmu.rd(o); },
++                            [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                            [&]() { return ++polls > 100u; },
++                            st);
++    assert(err == nullptr);
++    assert(st.installed && st.bankTouched && st.s2crTouched && st.smrTouched);
++    assert(smmu.globalTlbiCount == 1u && smmu.globalSyncCount == 1u);
++    assert(smmu.cb[p.bank].tlbiCount == 1u && smmu.cb[p.bank].tlbSyncCount == 1u);
++    assert(smmu.smr[p.slot] == (kSmrValid | kTouchSeDmaSid));
++    assert(smmu.s2cr[p.slot] == p.bank);
++    assert(smmu.cb[p.bank].sctlr == kSctlrRequired);  // ASIDPNE=0 tolerated cleanly
++    assert(verifyRoute(p, kTouchSeDmaSid, backingPa, [&](uint32_t o) { return smmu.rd(o); }));
++
++    // Confirm S2CR was written strictly before SMR.
++    size_t s2crPos = ~size_t(0), smrPos = ~size_t(0);
++    for (size_t i = 0; i < smmu.writeLog.size(); ++i) {
++        if (smmu.writeLog[i] == s2crOffset(p.slot)) s2crPos = i;
++        if (smmu.writeLog[i] == smrOffset(p.slot)) smrPos = i;
++    }
++    assert(s2crPos < smrPos && smrPos < smmu.writeLog.size());
++
++    // Confirm hardware translation model maps TX/RX accurately and faults on guard page.
++    assert(smmu.translateDma(kTouchSeDmaSid, kTxIovaBase + 4097u, backing.data(), backingPa, backing.size(), pa));
++    assert(pa == backingPa + kTxPageOffset + 4097u);
++    assert(smmu.translateDma(kTouchSeDmaSid, kRxIovaBase + 8193u, backing.data(), backingPa, backing.size(), pa));
++    assert(pa == backingPa + kRxPageOffset + 8193u);
++    assert(!smmu.translateDma(kTouchSeDmaSid, kGuardIova, backing.data(), backingPa, backing.size(), pa));
++    const FaultInfo f = readFault(p, [&](uint32_t o) { return smmu.rd(o); });
++    assert(f.hasFault() && f.far() == kGuardIova);
++
++    // 4. Panic-safe detach: MUST clear SMR=0, NEVER write S2CR (especially never 0x0300006e),
++    //    sync TLB, disable bank, and leave all other drivers untouched.
++    smmu.writeLog.clear();
++    polls = 0;
++    const bool detached = detach(p, kTouchSeDmaSid, backingPa,
++                                 [&](uint32_t o) { return smmu.rd(o); },
++                                 [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                                 [&]() { return ++polls > 100u; },
++                                 st);
++    assert(detached);
++    assert(!st.installed && !st.smrTouched && !st.bankTouched);
++    assert(smmu.smr[p.slot] == 0u);
++    assert(smmu.s2cr[p.slot] == p.bank);  // Safe bank left behind invalid SMR; 0x0300006e NEVER written!
++    assert(smmu.cb[p.bank].sctlr == 0u);
++    assert(smmu.cb[p.bank].ttbr0Lo == 0u && smmu.cb[p.bank].ttbr0Hi == 0u);
++    for (uint32_t off : smmu.writeLog) {
++        assert(off != s2crOffset(p.slot));  // Zero S2CR writes during detach!
++    }
++    assert(smmu.smr[0] == ufsSmr && smmu.s2cr[0] == ufsS2cr && smmu.cb[0].sctlr == cb0Sctlr);
++    assert(smmu.smr[7] == wifiSmr && smmu.smr[127] == videoSmr0 && smmu.smr[126] == videoSmr1);
++}
++
++void testSmmuNegativeGuards() {
++    // 1. SCR0.CLIENTPD=1 rejected.
++    {
++        FakeAppsSmmu smmu;
++        smmu.initTb322fcBaseline();
++        smmu.scr0 |= kScr0ClientPd;
++        const Plan p = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++        assert(!p.ok());
++    }
++    // 2. Masked SMR collision with SID 0x00a3 rejected.
++    {
++        FakeAppsSmmu smmu;
++        smmu.initTb322fcBaseline();
++        smmu.smr[20] = kSmrValid | (0x000fu << 16) | 0x00a0u;  // covers 0x00a0..0x00af
++        smmu.s2cr[20] = 20u;
++        const Plan p = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++        assert(!p.ok());
++    }
++    // 3. SID 0x00a3 already mapped to active Stage-1 bank rejected.
++    {
++        FakeAppsSmmu smmu;
++        smmu.initTb322fcBaseline();
++        smmu.smr[15] = kSmrValid | kTouchSeDmaSid;
++        smmu.s2cr[15] = 15u;
++        smmu.cb[15].sctlr = kSctlrRequired;
++        const Plan p = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++        assert(!p.ok());
++    }
++    // 4. Exhaust banks 1..82 leaving ONLY CB0 free -> MUST refuse (NEVER reuse CB0!).
++    {
++        FakeAppsSmmu smmu;
++        smmu.initTb322fcBaseline();
++        for (unsigned b = 1u; b < FakeAppsSmmu::kBanks; ++b) smmu.cb[b].sctlr = kSctlrRequired;
++        const Plan p = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++        assert(!p.ok());
++    }
++    // 5. Partial apply failure (SMR readback mismatch) rolls back cleanly without writing 0x0300006e.
++    {
++        FakeAppsSmmu smmu;
++        smmu.initTb322fcBaseline();
++        smmu.populateActiveMacosDrivers();
++        smmu.failSmrReadback = true;
++        const Plan p = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++        assert(p.ok());
++        ApplyState st{};
++        unsigned polls = 0;
++        const char *err = apply(p, kTouchSeDmaSid, 0x8a4b20000ULL,
++                                [&](uint32_t o) { return smmu.rd(o); },
++                                [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                                [&]() { return ++polls > 50u; },
++                                st);
++        assert(err != nullptr);
++        assert(!st.installed);
++        polls = 0;
++        assert(detach(p, kTouchSeDmaSid, 0x8a4b20000ULL,
++                      [&](uint32_t o) { return smmu.rd(o); },
++                      [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                      [&]() { return ++polls > 50u; },
++                      st));
++        assert(smmu.cb[p.bank].sctlr == 0u);
++    }
++    // 6. Detach refuses to disable bank if an external valid SMR references it.
++    {
++        FakeAppsSmmu smmu;
++        smmu.initTb322fcBaseline();
++        smmu.populateActiveMacosDrivers();
++        const Plan p = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++        ApplyState st{};
++        unsigned polls = 0;
++        assert(apply(p, kTouchSeDmaSid, 0x8a4b20000ULL,
++                     [&](uint32_t o) { return smmu.rd(o); },
++                     [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                     [&]() { return ++polls > 50u; }, st) == nullptr);
++        // Inject unexpected external SMR pointing to our bank.
++        smmu.smr[50] = kSmrValid | 0x0555u;
++        smmu.s2cr[50] = p.bank;
++        polls = 0;
++        assert(!detach(p, kTouchSeDmaSid, 0x8a4b20000ULL,
++                       [&](uint32_t o) { return smmu.rd(o); },
++                       [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                       [&]() { return ++polls > 50u; }, st));
++        assert(smmu.cb[p.bank].sctlr & kSctlrM);  // Bank kept alive!
++    }
++    // 7. Detach refuses to zero another driver's CB[bank] when SMR[slot] is invalid but TTBR0 != tablePa.
++    {
++        FakeAppsSmmu smmu;
++        smmu.initTb322fcBaseline();
++        smmu.populateActiveMacosDrivers();
++        const Plan p = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++        ApplyState st{};
++        unsigned polls = 0;
++        const uint64_t ourPa = 0x8a4b20000ULL;
++        assert(apply(p, kTouchSeDmaSid, ourPa,
++                     [&](uint32_t o) { return smmu.rd(o); },
++                     [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                     [&]() { return ++polls > 50u; }, st) == nullptr);
++        // Simulate CX collapse clearing SMR[slot], then another driver programming CB[p.bank] with its own TTBR0.
++        const uint64_t otherPa = 0x8e0000000ULL;
++        smmu.smr[p.slot] = 0u;
++        smmu.cb[p.bank].sctlr = kSctlrRequired;
++        smmu.cb[p.bank].ttbr0Lo = uint32_t(otherPa);
++        smmu.cb[p.bank].ttbr0Hi = ttbr0Hi(otherPa, p.bank);
++        polls = 0;
++        assert(!detach(p, kTouchSeDmaSid, ourPa,
++                       [&](uint32_t o) { return smmu.rd(o); },
++                       [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                       [&]() { return ++polls > 50u; }, st));
++        assert(smmu.cb[p.bank].sctlr == kSctlrRequired);
++        assert(smmu.cb[p.bank].ttbr0Lo == uint32_t(otherPa));
++        assert(smmu.cb[p.bank].ttbr0Hi == ttbr0Hi(otherPa, p.bank));
++    }
++}
++
++void testGeniSe4DmaTransfersAndFallback() {
++    // 1. Clock choice: prefers BI_TCXO 19.2 MHz / 2 = 9.6 MHz even when 100 MHz DFS level exists.
++    const uint32_t dfsLevels[8] = {19200000u, 32000000u, 50000000u, 64000000u, 75000000u, 80000000u, 100000000u, 0u};
++    const ClockChoice cDfs = chooseDmaSpiClock(kDmaTargetSpiHz, dfsLevels, 8u, true);
++    assert(cDfs.ok && cDfs.dfs && cDfs.level == 0u && cDfs.sourceHz == 19200000u &&
++           cDfs.divider == 2u && cDfs.actualHz == 9600000u && cDfs.serClkCfg == ((2u << 4) | 1u));
++
++    const uint32_t nonDfsLevels[1] = {kTcxoHz};
++    const ClockChoice cRcg = chooseDmaSpiClock(kDmaTargetSpiHz, nonDfsLevels, 1u, false);
++    assert(cRcg.ok && !cRcg.dfs && cRcg.level == 0u && cRcg.actualHz == 9600000u);
++
++    // 2. Wire FakeAppsSmmu + FakeSeDma together.
++    FakeAppsSmmu smmu;
++    smmu.initTb322fcBaseline();
++    smmu.populateActiveMacosDrivers();
++
++    std::vector<uint8_t> backing(kAllocBytes, 0u);
++    const uint64_t backingPa = 0x8c0100000ULL;
++    assert(buildPageTables(reinterpret_cast<uint64_t *>(backing.data()), backingPa, 36u));
++
++    const Plan p = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++    ApplyState st{};
++    unsigned polls = 0;
++    assert(apply(p, kTouchSeDmaSid, backingPa,
++                 [&](uint32_t o) { return smmu.rd(o); },
++                 [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                 [&]() { return ++polls > 50u; }, st) == nullptr);
++
++    FakeSeDma se{};
++    se.smmu = &smmu;
++    se.ram = backing.data();
++    se.ramBasePa = backingPa;
++    se.ramBytes = backing.size();
++    uint8_t *txVirt = backing.data() + kTxPageOffset;
++    uint8_t *rxVirt = backing.data() + kRxPageOffset;
++
++    auto seRd = [&](uint32_t o) { return se.rd(o); };
++    auto seWr = [&](uint32_t o, uint32_t v) { se.wr(o, v); };
++    auto nowUs = [&]() { return se.ticksUs++; };
++    auto delayUs = [&](uint32_t us) { se.ticksUs += us; };
++    auto clean = [&](void *ptr, size_t n) {
++        assert(ptr == txVirt && n > 0 && n <= kDmaBufBytes);
++        se.txCleanSeq = ++se.seqCounter;
++    };
++    auto cleanInval = [&](void *ptr, size_t n) {
++        assert(ptr == rxVirt && n > 0 && n <= kDmaBufBytes);
++        se.rxCleanInvalSeq = ++se.seqCounter;
++    };
++    auto inval = [&](void *ptr, size_t n) {
++        assert(ptr == rxVirt && n > 0 && n <= kDmaBufBytes);
++        assert(se.lastRxDoneSeq > 0);
++        se.rxInvalSeq = ++se.seqCounter;
++        assert(se.rxInvalSeq > se.lastRxDoneSeq);
++    };
++
++    // SE4 starts with ifdis=1, gsi=0xf, dma=1 -> dmaConfigureSe transitions cleanly to SE-DMA.
++    assert(se.ifDisable == kFifoIfDisable && se.gsiEventEn == 0x0fu && se.dmaModeEn == 1u);
++    assert(dmaConfigureSe(seRd, seWr, nowUs, delayUs, cDfs, 16u));
++    assert(se.gsiEventEn == 0u && (se.dmaModeEn & kDmaModeEnable) == 1u && se.seIrqEn == kSeIrqAll);
++    assert(se.clkSel == 0u && se.serMClkCfg == ((2u << 4) | 1u));
++
++    // 3. TX-only transfer (selectPage 3B + 1024B FW block).
++    const uint8_t pageCmd[3] = {0xffu, 0x26u, 0x12u};
++    DmaDiag diag{};
++    assert(dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                       txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                       pageCmd, 3u, nullptr, 0u, nullptr, 0u, 0u, &diag));
++    assert(se.csFramesTx.size() == 1u && se.csFramesTx[0].size() == 3u && se.csFramesTx[0][0] == 0xffu);
++    assert(diag.txLenIn == 3u);
++
++    std::vector<uint8_t> fwChunk(1024u);
++    for (size_t i = 0; i < fwChunk.size(); ++i) fwChunk[i] = uint8_t((i * 37u + 11u) & 0xffu);
++    const uint8_t wrHdr = 0x80u;
++    assert(dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                       txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                       &wrHdr, 1u, fwChunk.data(), unsigned(fwChunk.size()), nullptr, 0u, 0u, &diag));
++    assert(se.csFramesTx.size() == 2u && se.csFramesTx[1].size() == 1025u);
++    assert(se.csFramesTx[1][0] == 0x80u && memcmp(se.csFramesTx[1].data() + 1, fwChunk.data(), 1024u) == 0);
++
++    // 4. Multi-chunk TX transfer (> 16 KiB) exercises kMParamFragmentation seamlessly.
++    std::vector<uint8_t> bigTx(20000u);
++    for (size_t i = 0; i < bigTx.size(); ++i) bigTx[i] = uint8_t((i * 13u + 5u) & 0xffu);
++    assert(dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                       txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                       &wrHdr, 1u, bigTx.data(), unsigned(bigTx.size()), nullptr, 0u, 0u, &diag));
++    assert(se.csFramesTx.size() == 3u && se.csFramesTx[2].size() == 20001u);
++    assert(se.csFramesTx[2][0] == 0x80u && memcmp(se.csFramesTx[2].data() + 1, bigTx.data(), 20000u) == 0);
++
++    // 5. Full-duplex TX+RX 80 B AP501U + finger frame read (2 prefix + 80 payload = 82 B).
++    se.stagedRx.assign(82u, 0u);
++    se.stagedRxPos = 0u;
++    se.stagedRx[0] = 0xaa; se.stagedRx[1] = 0xbb;
++    uint8_t sum = 0;
++    for (size_t i = 0; i < 64u; ++i) {
++        se.stagedRx[2u + i] = uint8_t(0x10u + i);
++        sum = uint8_t(sum + se.stagedRx[2u + i]);
++    }
++    se.stagedRx[2u + 64u] = uint8_t(0u - sum);  // valid NT36536 65-byte zero checksum
++    se.stagedRx[2u + 65u] = 0x01u;              // AP501U pen sample marker
++    for (size_t i = 66u; i < 80u; ++i) se.stagedRx[2u + i] = uint8_t(0x80u + i);
++
++    const uint8_t rdHdr[2] = {0x00u, 0x00u};
++    uint8_t frame[80]{};
++    assert(dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                       txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                       rdHdr, 2u, nullptr, 0u, frame, 2u, 80u, &diag));
++    assert((se.cmd0 >> kOpcodeShift) == kSpiCmdDmaTxRx);
++    assert(diag.txLenIn == 82u && diag.rxLenIn == 82u);
++    uint8_t check = 0;
++    for (unsigned i = 0; i < 65u; ++i) check = uint8_t(check + frame[i]);
++    assert(check == 0u);
++    assert(frame[65] == 0x01u && frame[79] == uint8_t(0x80u + 79u));
++
++    // 6. RX-only transfer.
++    se.stagedRx = {0x15, 0x0e, 0x00, 0x23, 0x65, 0x03};
++    se.stagedRxPos = 0u;
++    uint8_t rxOnly[6]{};
++    assert(dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                       txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                       nullptr, 0u, nullptr, 0u, rxOnly, 0u, 6u, &diag));
++    assert((se.cmd0 >> kOpcodeShift) == kSpiCmdRxOnly);
++    assert(rxOnly[0] == 0x15u && rxOnly[3] == 0x23u && rxOnly[5] == 0x03u);
++
++    // 7. Error paths: AHB bus error, M_IRQ error, timeout -> FSM reset + clean fallback flag.
++    se.injectRxAhbErr = true;
++    const uint32_t resetsBefore = se.rxFsmResets;
++    assert(!dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                        txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                        rdHdr, 2u, nullptr, 0u, frame, 2u, 80u, &diag));
++    assert(diag.ahbErr && !diag.timedOut);
++    assert(se.rxFsmResets > resetsBefore);
++    se.injectRxAhbErr = false;
++
++    se.injectMErr = true;
++    assert(!dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                        txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                        pageCmd, 3u, nullptr, 0u, nullptr, 0u, 0u, &diag));
++    assert(diag.mErr);
++    se.injectMErr = false;
++
++    se.injectTimeout = true;
++    const uint32_t cancelsBefore = se.cancelCount;
++    assert(!dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                        txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                        pageCmd, 3u, nullptr, 0u, nullptr, 0u, 0u, &diag, 50u));
++    assert(diag.timedOut && se.cancelCount > cancelsBefore);
++    se.injectTimeout = false;
++
++    // 8. Precheck rejects GSI still enabled.
++    se.gsiEventEn = 0x0fu;
++    assert(!dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                        txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                        pageCmd, 3u, nullptr, 0u, nullptr, 0u, 0u, &diag));
++    assert(diag.precheckFailed);
++
++    // 8b. Multi-chunk full-duplex TX+RX (> 16 KiB) verifies seamless reassembly across chunk boundary.
++    se.gsiEventEn = 0u;
++    const unsigned bigRxLen = 17000u;
++    se.stagedRx.resize(2u + bigRxLen);
++    se.stagedRx[0] = 0xfe; se.stagedRx[1] = 0xed;
++    for (unsigned i = 0; i < bigRxLen; ++i) se.stagedRx[2u + i] = uint8_t((i * 29u + 7u) & 0xffu);
++    se.stagedRxPos = 0u;
++    std::vector<uint8_t> bigRxOut(bigRxLen, 0u);
++    assert(dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                       txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                       rdHdr, 2u, nullptr, 0u, bigRxOut.data(), 2u, bigRxLen, &diag));
++    for (unsigned i = 0; i < bigRxLen; ++i) assert(bigRxOut[i] == uint8_t((i * 29u + 7u) & 0xffu));
++
++    // 9. s2idle state=3 CX collapse simulation: suspend quiesce -> hardware reset -> wake rebind -> transfer works!
++    assert(dmaQuiesce(seRd, seWr, nowUs, delayUs));
++    seWr(kSeIrqEn, 0u);
++
++    // Simulate CX collapse wiping SMMU & SE4 back to power-on baseline (0x0300006e in free S2CRs!).
++    smmu.initTb322fcBaseline();
++    smmu.populateActiveMacosDrivers();
++    se.gsiEventEn = 0x0fu;
++    se.dmaModeEn = 1u;
++    se.clkSel = 0u;
++    se.serMClkCfg = 0u;
++
++    assert(!verifyRoute(p, kTouchSeDmaSid, backingPa, [&](uint32_t o) { return smmu.rd(o); }));
++    assert(classifyRouteState(p, kTouchSeDmaSid, backingPa, [&](uint32_t o) { return smmu.rd(o); }) ==
++           RouteState::ClearedOrReclaimed);
++    const Plan pWake = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++    assert(pWake.ok());
++    ApplyState stWake{};
++    polls = 0;
++    assert(apply(pWake, kTouchSeDmaSid, backingPa,
++                 [&](uint32_t o) { return smmu.rd(o); },
++                 [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                 [&]() { return ++polls > 50u; }, stWake) == nullptr);
++    assert(dmaConfigureSe(seRd, seWr, nowUs, delayUs, cDfs, 16u));
++
++    se.stagedRx = {0xde, 0xad, 0x15, 0x0e, 0x00, 0x23, 0x65, 0x03};
++    se.stagedRxPos = 0u;
++    uint8_t wakeId[6]{};
++    const uint8_t trimHdr[2] = {0x04u, 0x00u};
++    assert(dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                       txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                       trimHdr, 2u, nullptr, 0u, wakeId, 2u, 6u, &diag));
++    assert(wakeId[0] == 0x15u && wakeId[3] == 0x23u && wakeId[4] == 0x65u && wakeId[5] == 0x03u);
++
++    // 9b. s2idle CX collapse where another waking driver legitimately reclaims BOTH our old slot (125)
++    //     and our old bank (74) BEFORE ErhaiTouch wakes: classifyRouteState MUST report ClearedOrReclaimed
++    //     (NOT OursPartial), leave the other driver's slot/bank untouched, and cleanly rebind to a fresh slot/bank!
++    const unsigned prevSlot = pWake.slot;
++    const unsigned prevBank = pWake.bank;
++    smmu.initTb322fcBaseline();
++    smmu.populateActiveMacosDrivers();
++    // Simulate another driver (SID 0x1999) reclaiming our exact previous slot and bank after CX collapse.
++    const uint64_t otherDriverPa = 0x8f1230000ULL;
++    smmu.smr[prevSlot] = kSmrValid | 0x1999u;
++    smmu.s2cr[prevSlot] = prevBank;
++    smmu.cbar[prevBank] = kCbarStage1;
++    smmu.cba2r[prevBank] = 1u;
++    smmu.cb[prevBank].sctlr = kSctlrRequired;
++    smmu.cb[prevBank].ttbr0Lo = uint32_t(otherDriverPa);
++    smmu.cb[prevBank].ttbr0Hi = ttbr0Hi(otherDriverPa, prevBank);
++    smmu.cb[prevBank].ttbr1Hi = ttbr1Hi(prevBank);
++    smmu.cb[prevBank].tcr = kTcrWindow;
++    smmu.cb[prevBank].mair0 = kMair0Nc;
++    se.gsiEventEn = 0x0fu;
++    se.dmaModeEn = 1u;
++
++    assert(classifyRouteState(pWake, kTouchSeDmaSid, backingPa, [&](uint32_t o) { return smmu.rd(o); }) ==
++           RouteState::ClearedOrReclaimed);
++    const Plan pRebind = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++    assert(pRebind.ok());
++    assert(pRebind.slot != prevSlot && pRebind.bank != prevBank && pRebind.bank >= 1u);
++    assert(pRebind.slot == 124u && pRebind.bank == 73u && pRebind.asid == 73u);
++    ApplyState stRebind{};
++    polls = 0;
++    assert(apply(pRebind, kTouchSeDmaSid, backingPa,
++                 [&](uint32_t o) { return smmu.rd(o); },
++                 [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                 [&]() { return ++polls > 50u; }, stRebind) == nullptr);
++    assert(dmaConfigureSe(seRd, seWr, nowUs, delayUs, cDfs, 16u));
++
++    // Confirm the other driver's reclaimed slot & bank remain 100% untouched.
++    assert(smmu.smr[prevSlot] == (kSmrValid | 0x1999u) && smmu.s2cr[prevSlot] == prevBank);
++    assert(smmu.cb[prevBank].sctlr == kSctlrRequired && smmu.cb[prevBank].ttbr0Lo == uint32_t(otherDriverPa));
++
++    // Confirm SE-DMA transfer works over the newly allocated slot/bank!
++    se.stagedRx = {0xaa, 0xbb, 0x15, 0x0e, 0x00, 0x23, 0x65, 0x03};
++    se.stagedRxPos = 0u;
++    memset(wakeId, 0, sizeof(wakeId));
++    assert(dmaTransfer(seRd, seWr, nowUs, delayUs, clean, cleanInval, inval,
++                       txVirt, kTxIovaBase, rxVirt, kRxIovaBase, kDmaBufBytes,
++                       trimHdr, 2u, nullptr, 0u, wakeId, 2u, 6u, &diag));
++    assert(wakeId[0] == 0x15u && wakeId[3] == 0x23u && wakeId[5] == 0x03u);
++
++    // 9c. OursPartial wake anomaly: our own SMR[slot] survived while SCTLR lost M -> classifyRouteState returns
++    //     OursPartial, detach() cleans our SMR/bank safely without writing S2CR, then rebind succeeds!
++    smmu.cb[pRebind.bank].sctlr = 0u;
++    assert(classifyRouteState(pRebind, kTouchSeDmaSid, backingPa, [&](uint32_t o) { return smmu.rd(o); }) ==
++           RouteState::OursPartial);
++    polls = 0;
++    assert(detach(pRebind, kTouchSeDmaSid, backingPa,
++                  [&](uint32_t o) { return smmu.rd(o); },
++                  [&](uint32_t o, uint32_t v) { smmu.wr(o, v); },
++                  [&]() { return ++polls > 50u; }, stRebind));
++    assert(smmu.smr[pRebind.slot] == 0u && smmu.cb[pRebind.bank].ttbr0Lo == 0u);
++
++    // 10. Post-s2idle wake conflict: if another owner occupies SID 0x00a3 or exhausts banks 1..82 on wake,
++    //     plan() refuses cleanly with zero SMMU writes -> automatic GPIO bit-bang fallback triggers.
++    smmu.initTb322fcBaseline();
++    for (unsigned b = 1u; b < FakeAppsSmmu::kBanks; ++b) smmu.cb[b].sctlr = kSctlrRequired;
++    smmu.writeCount = 0u;
++    const Plan pWakeFail = plan(kTouchSeDmaSid, kAppsSmmuSize, [&](uint32_t o) { return smmu.rd(o); });
++    assert(!pWakeFail.ok() && smmu.writeCount == 0u);
++}
++
++}  // namespace
++
++int main() {
++    testSmmuDynamicAllocationAndDetach();
++    testSmmuNegativeGuards();
++    testGeniSe4DmaTransfersAndFallback();
++    printf("TOUCH_DMA_HOST_ASAN_PASS\n");
++    return 0;
++}
 diff --git a/drivers/board/erhai/touch/tests/virtual_kbd_host.cpp b/drivers/board/erhai/touch/tests/virtual_kbd_host.cpp
 new file mode 100644
 index 0000000..0d156de

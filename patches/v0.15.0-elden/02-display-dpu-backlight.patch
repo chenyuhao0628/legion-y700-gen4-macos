@@ -1,5 +1,5 @@
 diff --git a/drivers/board/erhai/backlight/Backlight.cpp b/drivers/board/erhai/backlight/Backlight.cpp
-index baa9126..4492d7b 100644
+index baa9126..d99f271 100644
 --- a/drivers/board/erhai/backlight/Backlight.cpp
 +++ b/drivers/board/erhai/backlight/Backlight.cpp
 @@ -1,8 +1,8 @@
@@ -13,7 +13,7 @@ index baa9126..4492d7b 100644
  #include <IOKit/IOService.h>
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/IODeviceMemory.h>
-@@ -18,6 +18,623 @@
+@@ -18,6 +18,625 @@
  #include "Sm8750BitI2c.h"
  #include "BacklightLogic.h"
  #include "ErhaiBacklightBoard.h"
@@ -452,13 +452,13 @@ index baa9126..4492d7b 100644
 +}
 +
 +IOReturn ErhaiBacklight::cameraPowerRequest(uint32_t mode, uint32_t *outEn) {
-+    if (mode > 2u) return kIOReturnBadArgument;
++    if (mode > 4u) return kIOReturnBadArgument;
 +    if (!hwLock || !stateLock || readOnlyMode) return kIOReturnNotReady;
-+    const bool enable = (mode != 0u);
++    const bool powerOnMode = (mode >= 1u && mode <= 3u);
 +    IOLockLock(stateLock);
 +    const bool readyAwake = policy.ready && policy.systemAwake;
 +    IOLockUnlock(stateLock);
-+    if (enable && !readyAwake) return kIOReturnNotReady;
++    if (powerOnMode && !readyAwake) return kIOReturnNotReady;
 +
 +    struct WlIo {
 +        AwLamp *l;
@@ -471,8 +471,10 @@ index baa9126..4492d7b 100644
 +    uint8_t rb = 0xffu;
 +    const bool ok = (mode == 1u) ? eldenwl2868c::powerOnFront(io, &rb)
 +                  : (mode == 2u) ? eldenwl2868c::powerOnRear(io, &rb)
++                  : (mode == 3u) ? eldenwl2868c::powerOnRearWithAf(io, &rb)
++                  : (mode == 4u) ? eldenwl2868c::powerOffAfOnly(io, &rb)
 +                                 : eldenwl2868c::powerOffAll(io, &rb);
-+    camPowerDirty = enable && ok;
++    camPowerDirty = !eldenwl2868c::isZeroLeakEnable(rb);
 +    IOLockUnlock(hwLock);
 +
 +    if (outEn) *outEn = rb;
@@ -637,7 +639,7 @@ index baa9126..4492d7b 100644
  
  namespace {
  using sm8750i2c::BitI2c;
-@@ -457,3 +1074,5 @@ void ErhaiBacklight::free() {
+@@ -457,3 +1076,5 @@ void ErhaiBacklight::free() {
      if (hwLock) { IOLockFree(hwLock); hwLock = nullptr; }
      IOService::free();
  }
@@ -878,10 +880,10 @@ index d223545..388de8a 100644
  }  // namespace erhaibacklight
 diff --git a/drivers/board/erhai/backlight/EldenWl2868c.h b/drivers/board/erhai/backlight/EldenWl2868c.h
 new file mode 100644
-index 0000000..3595115
+index 0000000..7775727
 --- /dev/null
 +++ b/drivers/board/erhai/backlight/EldenWl2868c.h
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,208 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room WL2868C (@0x2f on shared i2c10/SE2) camera PMIC sequencer for
 +// Lenovo Legion Y700 Gen 4 (TB322FC / elden).
@@ -899,32 +901,38 @@ index 0000000..3595115
 +constexpr uint8_t kRegLdo2Dvdd = 0x04u;
 +constexpr uint8_t kRegLdo3Avdd = 0x05u;
 +constexpr uint8_t kRegLdo4Avdd = 0x06u;
++constexpr uint8_t kRegLdo5Vaf = 0x07u;
 +constexpr uint8_t kRegLdo7Dovdd = 0x09u;
 +constexpr uint8_t kRegLdoEnable = 0x0eu;
 +
-+// Verified selectors from TB322FC elden-linux wl2868c regulator contract:
-+//   LDO7 (shared DOVDD): 1.800 V -> sel 37  (0x25)
-+//   LDO2 (front DVDD)  : 1.288 V -> sel 99  (0x63)
-+//   LDO3 (front AVDD)  : 2.816 V -> sel 164 (0xa4)
-+//   LDO1 (rear DVDD)   : 1.128 V -> sel 79  (0x4f)
-+//   LDO4 (rear AVDD)   : 2.816 V -> sel 165 (0xa5)
++// Verified selectors from TB322FC DTBO51 & sm8750-lenovo-elden.dts wl2868c contract:
++//   LDO7 (shared DOVDD/VDDIO): 1.800 V -> sel 37  (0x25)
++//   LDO2 (front DVDD)        : 1.288 V -> sel 99  (0x63)
++//   LDO3 (front AVDD)        : 2.816 V -> sel 164 (0xa4)
++//   LDO1 (rear DVDD)         : 1.128 V -> sel 79  (0x4f)
++//   LDO4 (rear AVDD)         : 2.824 V -> sel 165 (0xa5)
++//   LDO5 (rear VCM AF / VAF) : 2.808 V -> sel 163 (0xa3)
 +constexpr uint8_t kSelFrontDovdd = 37u;
 +constexpr uint8_t kSelFrontDvdd = 99u;
 +constexpr uint8_t kSelFrontAvdd = 164u;
 +constexpr uint8_t kSelRearDovdd = 37u;
 +constexpr uint8_t kSelRearDvdd = 79u;
 +constexpr uint8_t kSelRearAvdd = 165u;
++constexpr uint8_t kSelRearVaf = 163u;
 +
 +constexpr uint8_t kSysEnableBit = 0x80u;
 +constexpr uint8_t kMaskLdo1 = 1u << 0;  // Rear DVDD
 +constexpr uint8_t kMaskLdo2 = 1u << 1;  // Front DVDD
 +constexpr uint8_t kMaskLdo3 = 1u << 2;  // Front AVDD
 +constexpr uint8_t kMaskLdo4 = 1u << 3;  // Rear AVDD
-+constexpr uint8_t kMaskLdo7 = 1u << 6;  // Shared DOVDD
-+constexpr uint8_t kMaskFrontAll = kMaskLdo7 | kMaskLdo2 | kMaskLdo3;  // 0x46
-+constexpr uint8_t kEnableFrontAll = kSysEnableBit | kMaskFrontAll;    // 0xc6
-+constexpr uint8_t kMaskRearAll = kMaskLdo7 | kMaskLdo1 | kMaskLdo4;   // 0x49
-+constexpr uint8_t kEnableRearAll = kSysEnableBit | kMaskRearAll;      // 0xc9
++constexpr uint8_t kMaskLdo5 = 1u << 4;  // Rear VCM AF (GT9764 VDD / rear EEPROM cam_vaf)
++constexpr uint8_t kMaskLdo7 = 1u << 6;  // Shared DOVDD / VDDIO
++constexpr uint8_t kMaskFrontAll = kMaskLdo7 | kMaskLdo2 | kMaskLdo3;            // 0x46
++constexpr uint8_t kEnableFrontAll = kSysEnableBit | kMaskFrontAll;              // 0xc6
++constexpr uint8_t kMaskRearAll = kMaskLdo7 | kMaskLdo1 | kMaskLdo4;             // 0x49
++constexpr uint8_t kEnableRearAll = kSysEnableBit | kMaskRearAll;                // 0xc9
++constexpr uint8_t kMaskRearWithAf = kMaskRearAll | kMaskLdo5;                   // 0x59
++constexpr uint8_t kEnableRearWithAf = kSysEnableBit | kMaskRearWithAf;          // 0xd9
 +
 +// C-NEG-8: Writable register allowlist {0x03..0x09, 0x0e} ONLY.
 +constexpr bool isAllowedWriteReg(uint8_t reg) {
@@ -1023,6 +1031,64 @@ index 0000000..3595115
 +    }
 +    if (outEn) *outEn = rb;
 +    return true;
++}
++
++// Rear sensor rails (LDO7/1/4) + GT9764 VCM / rear EEPROM cam_vaf (LDO5 = 2.808 V, sel 163).
++// Sequences LDO7 (vddio) strictly before LDO5 (vdd) and unwinds to powerOffAll on any fault.
++template <class Io>
++inline bool powerOnRearWithAf(Io &io, uint8_t *outEn = nullptr) {
++    uint8_t id = 0xffu;
++    if (!io.readReg(kAddr, kRegChipId, id) || id != kChipId) {
++        if (outEn) *outEn = 0xffu;
++        return false;
++    }
++    bool ok = safeWrite(io, kRegLdo7Dovdd, kSelRearDovdd) &&
++              safeWrite(io, kRegLdo1Dvdd, kSelRearDvdd) &&
++              safeWrite(io, kRegLdo4Avdd, kSelRearAvdd) &&
++              safeWrite(io, kRegLdo5Vaf, kSelRearVaf);
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, uint8_t(kSysEnableBit | kMaskLdo7));
++        io.delayUs(1500u);
++    }
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, uint8_t(kSysEnableBit | kMaskLdo7 | kMaskLdo1));
++        io.delayUs(1500u);
++    }
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, kEnableRearAll);
++        io.delayUs(2000u);
++    }
++    if (ok) {
++        ok = safeWrite(io, kRegLdoEnable, kEnableRearWithAf);
++        io.delayUs(2000u);
++    }
++    uint8_t rb = 0xffu;
++    if (ok) {
++        ok = io.readReg(kAddr, kRegLdoEnable, rb) && ((rb & kEnableRearWithAf) == kEnableRearWithAf);
++    }
++    if (!ok) {
++        (void)powerOffAll(io, outEn);
++        return false;
++    }
++    if (outEn) *outEn = rb;
++    return true;
++}
++
++// Disable ONLY LDO5 (cam_vaf) without dropping active sensor rails (graceful AF fallback).
++template <class Io>
++inline bool powerOffAfOnly(Io &io, uint8_t *outEn = nullptr) {
++    uint8_t cur = 0xffu;
++    if (!io.readReg(kAddr, kRegLdoEnable, cur)) {
++        if (outEn) *outEn = 0xffu;
++        return false;
++    }
++    const uint8_t next = uint8_t((cur & ~kMaskLdo5) | kSysEnableBit);
++    const bool wOk = safeWrite(io, kRegLdoEnable, next);
++    io.delayUs(1000u);
++    uint8_t rb = 0xffu;
++    const bool rOk = io.readReg(kAddr, kRegLdoEnable, rb);
++    if (outEn) *outEn = rb;
++    return wOk && rOk && ((rb & kMaskLdo5) == 0u);
 +}
 +
 +}  // namespace eldenwl2868c
@@ -3271,7 +3337,7 @@ index 0000000..a0095ed
 +}  // namespace dpout
 +}  // namespace sm8750dpu
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
-index f59ca38..9014f87 100644
+index f59ca38..54603a6 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
 @@ -31,6 +31,8 @@
@@ -3291,7 +3357,85 @@ index f59ca38..9014f87 100644
  namespace smmu {
  bool managedPage(uint64_t pa) { return pmap_valid_address(pa); }
  uint64_t dramEnd() { return gPhysBase + gPhysSize; }
-@@ -689,7 +692,8 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+@@ -253,25 +256,55 @@ class KernelHw {
+                                                    : "CTL_FLUSH polled instead");
+   }
+   uint64_t deadCount = 0;   // the SPI's entries when it was declared lost: any entry since is a delivered interrupt again
+-  bool irqLive()
++  // Caller holds gIntrLock (interrupts disabled): NEVER call note()/IOLog() here.
++  bool irqLiveLocked(bool *recovered = nullptr, uint64_t *recoveredCount = nullptr)
+   {
+     if (miss.dead && attached && line.live() && line.count() != deadCount) {
+       miss.dead = false;
+       miss.run = 0;
+-      note("vsync: SPI 83 delivers again (count %llu): interrupt-driven waits again", (unsigned long long)deadCount);
++      if (recovered) *recovered = true;
++      if (recoveredCount) *recoveredCount = deadCount;
+     }
+     return attached && line.live() && !miss.dead;
+   }
++  bool irqLive()
++  {
++    bool recovered = false;
++    uint64_t dc = 0;
++    bool live = false;
++    withIntrLock([&] {
++      live = irqLiveLocked(&recovered, &dc);
++    });
++    if (recovered) {
++      note("vsync: SPI 83 delivers again (count %llu): interrupt-driven waits again", (unsigned long long)dc);
++    }
++    return live;
++  }
+   void irqMiss()
+   {
+-    if (miss.dead) return;
+-    if (miss.miss()) {
+-      deadCount = line.count();
+-      note("vsync: %u pending vsyncs in a row not delivered (SPI 83 count %llu, %llu strays): polled until it delivers again", miss.run,
+-           (unsigned long long)deadCount, (unsigned long long)line.strays);
++    bool declaredDead = false;
++    unsigned run = 0;
++    uint64_t dc = 0;
++    uint64_t strays = 0;
++    withIntrLock([&] {
++      if (miss.dead) return;
++      if (miss.miss()) {
++        deadCount = line.count();
++        declaredDead = true;
++        run = miss.run;
++        dc = deadCount;
++        strays = line.strays;
++      }
++    });
++    if (declaredDead) {
++      note("vsync: %u pending vsyncs in a row not delivered (SPI 83 count %llu, %llu strays): polled until it delivers again", run,
++           (unsigned long long)dc, (unsigned long long)strays);
+     }
+   }
+-  void irqDelivered() { miss.delivered(); }
++  void irqDelivered()
++  {
++    withIntrLock([&] { miss.delivered(); });
++  }
+   uint64_t irqCount() const { return attached ? line.count() : 0; }
+   uint32_t takeIrqBits() { return __atomic_exchange_n(&sticky, 0u, __ATOMIC_ACQ_REL); }
+   void vsyncArm() { seen = waiter.now(); }
+@@ -669,10 +702,12 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+     return true;
+   }
+   *result = kIOReturnSuccess;
++  bool irqRecovered = false;
++  uint64_t recoveredCount = 0;
+   gHw.withIntrLock([&] {
+     const bool serving = __atomic_load_n(&gServing, __ATOMIC_ACQUIRE);
+     const bool paused = __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE);
+-    const bool live = serving && !paused && gHw.irqLive();
++    const bool live = serving && !paused && gHw.irqLiveLocked(&irqRecovered, &recoveredCount);
+     switch (r->op) {
+       case kSm8750DpuVsyncRegister:
+         gVsyncCallback = r->callback;
+@@ -689,7 +724,8 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
          }
          break;
        case kSm8750DpuVsyncActivity: {
@@ -3301,15 +3445,20 @@ index f59ca38..9014f87 100644
          gFlipper.vblankKeepFrames = frames;
          if (live && gFlipper.vblank.activity(frames)) {
            wr32(gHw.mdss + uintptr_t(kMdp + flip::kTopIntrClear - kMdss), flip::kVsyncIntf1);
-@@ -719,6 +723,7 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+@@ -719,7 +755,12 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
      r->seq = gVsyncSeq;
      r->irqLive = live ? 1u : 0u;
      r->active = gFlipper.vblank.enabled ? 1u : 0u;
 +    r->activeHzPtr = &::sm8750dpu::gDpuActiveHz;
    });
++  if (irqRecovered) {
++    gHw.note("vsync: SPI 83 delivers again (count %llu): interrupt-driven waits again",
++             (unsigned long long)recoveredCount);
++  }
    return true;
  }
-@@ -840,6 +845,799 @@ void registerCleanSkipSysctl()
+ 
+@@ -840,6 +881,799 @@ void registerCleanSkipSysctl()
  
  }  // namespace
  

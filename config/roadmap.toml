@@ -5,9 +5,9 @@
 
 [meta]
 schema_version = 1
-updated_at = "2026-12-24"
+updated_at = "2026-12-25"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "3fa7608f"
+baseline_sha8 = "d8a1f462"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -454,7 +454,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
-summary = "DONE & verified on hardware (2241dacd -> 062b5775, 27/27 live selfcheck PASS): BOTH Front GC08A8 (8 MP 3264x2448 RGGB10, CSIPHY4 336 MHz, MCLK4, 0x31 -> 0x08a8) AND Rear S5KJNS (50 MP / 12.5 MP 4-in-1 4080x3072 GRBG10 stride=5104, CSIPHY3 672 MHz, MCLK3, 0x56 -> 0x38ee, ldof1 ON-only PCIe0-safe) stream at 30 fps via unified Sm8750Camera ABI v2 (36 MiB SMMU dual-target ping-pong DMA, smooth AE + 50/60 Hz anti-banding, non-spinning msleep(1), sleep-safe gSequenceLock, 0 SmartSens markers) + ErhaiCameraIsp.h per-channel saturated highlight recovery + Apple-signed arm64e Lenovo-branded ErhaiCameraExtension.systemextension in graphics.trustcache (Front Camera + Rear Camera under AMFI; kernel SIP 0x86f / csrutil disabled). Verified live back-to-back Rear->Front switch with clean=1 guard=0 smmu=00000000 end=0x80 leak=1, AW99706 err=0, Wi-Fi 0 faults."
+summary = "DONE & verified on hardware (2241dacd -> d8a1f462 #98, 32/32 live selfcheck PASS): BOTH Front GC08A8 (8 MP) AND Rear S5KJNS (12.5 MP 4-in-1) stream at 30 fps via unified Sm8750Camera ABI v2 + Rear GT9764 VCM autofocus (CCI0 m0 @0x0c, WL2868C LDO7/LDO5 under ErhaiBacklight::hwLock, AN971 100 ms, NEON Tenengrad CDAF) + runtime per-unit EEPROM LSC/AWB/AF calibration (ErhaiCameraEepromCal.h: CRC-16/BUYPASS Rear + (sum%255)+1 Front; Rear corner/center 0.473->0.659 +39.3% & AF range 465..805; Front corner/center 0.676->0.992 +46.7%; P-NEG-6 intact; ZeroLeak=Yes 0x80, AW99706 err=0, Wi-Fi 0 faults)."
 references = [
   "ref:elden-linux/kernel/camera (GC08A8, S5KJNS, GT9764 VCM, WL2868C)",
   "ref:unixnu-elden/drivers/EldenCamera",
@@ -615,7 +615,7 @@ status = "in_progress"
 risk = "medium"
 scope = ["kernel"]
 title = "P4: UFS 4.1 (Link Gear / UTRIACR / WriteBooster / MCQ) & SDCC2 ADMA2/UHS-I"
-summary = "Baseline UFS 4.1 UniPro link gear/lanes (native-ufs-perf=1) and sequential/4K random throughput; evaluate UTRIACR interrupt aggregation, WriteBooster, and MCQ backend on NativeUfs, plus ADMA2 + UHS-I SDR104 upgrade for EldenSdhc after physical TF card validation."
+summary = "P4a/b audited (#80/#86) + P4c UFS 4.1 WriteBooster runtime-only guard DONE (011cc7e5 #95): READ_DESCRIPTOR (spec=0x0410, 89 B, shared=4096, cur=4096, life=1, avail=10, ABL flags=0x7) + runtime-only {0x0e,0x0f,0x10} + Hibern8 s2idle state=3 resume persistence verified across 2x 25 s cycles (resume=2/2/0/0, 2.10-2.35 GB/s seq write, 2.22 GB/s read, 0 errors); SDCC2 37.5 MHz 3.0V cap patch ready pending physical TF card; UFS MCQ remains future."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P4)",
   "upstream:drivers/soc/ufs/NativeUfs.cpp",
@@ -659,11 +659,11 @@ acceptance = [
 id = "perf_touch_geni_spi"
 tier = "T2_mid"
 priority = "P2"
-status = "in_progress"
+status = "done"
 risk = "medium"
 scope = ["kernel"]
 title = "P6: NT36536 / AP501U Hardware QUPv3 GENI SE4 SPI Migration"
-summary = "Migrate NT36536 touch and AP501U stylus SPI4 (GPIO 48..51) from CPU GPIO bit-bang (~1008 us/80B read, 357-451 ms cold-wake FW reload) to SM8750 hardware QUPv3 GENI SE4 SPI (FIFO/DMA) with automatic GPIO bit-bang fallback."
+summary = "DONE (73b76233 #97): Migrated NT36536 touch & AP501U stylus SPI4 to SM8750 hardware QUPv3_1 GENI SE4 SE-DMA (9.6 MHz BI_TCXO/2) via isolated dynamic Stage-1 ARM SMMUv2 CB (slot=127, bank=3, asid=3, Sm8750AppsSmmuGuard, zero CB0 reuse, zero S2CR write on detach avoiding TB322FC 0x0300006e panic) with 100% automatic GPIO bit-bang + CRC-32 fallback. Cut TouchSpiReadMeanUs 1058->219 us (-79.3%, 4.83x faster), MaxUs 1751->276 us (-84.2%), and cold-wake FW reload 408->248-251 ms (-38.5%), verified across 10/10 consecutive s2idle state=3 CXSD+DDR cold wakes (6,695 DMA xfers, 0 fails, badcsum=0)."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P6)",
   "repo:patches/v0.15.0-elden/03-touch-pen-vkbd.patch",

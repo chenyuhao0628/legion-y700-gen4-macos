@@ -625,3 +625,55 @@ enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants",
 ]
+
+[[pitfalls]]
+id = 51
+workspace_ids = [53]
+severity = "P0"
+subsystem = "dpu_vsync_irq_off_iolog_panic"
+summary = "Sm8750Dpu vsyncFunction() holds gIntrLock via gHw.withIntrLock (IOSimpleLockLockDisableInterrupt) and must NEVER call KernelHw::irqLive()/note()/IOLog() while interrupts are disabled; when SPI 83 recovers after miss.dead=true, calling note() inside withIntrLock immediately triggers XNU IOLib.cpp:1540 'IOLog called with interrupts disabled' kernel panic. Use irqLiveLocked() inside withIntrLock, guard miss/deadCount updates under withIntrLock, and emit note() logs only after releasing gIntrLock."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_dpu_vsync_irq_off_no_iolog_invariant",
+]
+
+[[pitfalls]]
+id = 52
+workspace_ids = [54]
+severity = "P0"
+subsystem = "ufs_writebooster_runtime_and_hibern8"
+summary = "NativeUfs WriteBooster (native-ufs-wb=1/2) must restrict writes strictly to runtime flags 0x0e/0x0f/0x10 (NEVER WRITE DESCRIPTOR 0x02 or WRITE ATTRIBUTE 0x04), parse READ_DESCRIPTOR response length clamping TSF length against Data Segment Length (UFS 4.1 89B descriptor interop), serialize gWbReport across Hibern8/hostResume/hostRecoverRun without issuing polled WB queries on hostRecoverySlot (which sticks gPolledOutstanding and aborts future s2idle suspends, P-NEG-4), and compile both storage_driver(persistent=False/True)."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "verify_release.py::check_ufs_write_booster_patch",
+  "test_verify_release.py::test_ufs_write_booster_runtime_only_and_resume_invariants",
+  "tablet_selfcheck.py::chunk:UFS_WB",
+]
+
+[[pitfalls]]
+id = 53
+workspace_ids = [55]
+severity = "P0"
+subsystem = "camera_gt9764_vcm_af_and_ro_eeprom"
+summary = "TB322FC rear GT9764 VCM autofocus (CCI0 master 0 @0x0c, AAC 0x40/0x7c, 7 ms settle) requires WL2868C LDO7 (1.800V sel 37) before LDO5 (2.808V sel 163, mask 0xd9) serialized under ErhaiBacklight::hwLock, AN971 >=100 ms LDO5 off-hold with soft-landing ramp, Pitfall #33 LDO_ENABLE & 0x7f == 0 (0x80 ZeroLeak=Yes) on every close/error/sleep path, strictly read-only EEPROM dump (writeRead only, zero i2c .write() calls), and bit-exact ErhaiCameraIsp highlight recovery (P-NEG-6) alongside NEON Tenengrad CDAF."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "verify_release.py::check_cam_af_patch",
+  "test_verify_release.py::test_elden_camera_gt9764_af_and_ro_eeprom_invariants",
+]
+
+[[pitfalls]]
+id = 54
+workspace_ids = [56]
+severity = "P0"
+subsystem = "touch_geni_se4_dma_smmu_detach"
+summary = "ErhaiTouch QUPv3_1 GENI SE4 SE-DMA (SID 0x00a3, elden-touch-dma=1) must acquire Sm8750AppsSmmuGuard continuously across route verification/rebind, dynamically allocate an unused SMR slot (<128) and unused high-index Stage-1 CB (NEVER CB0 / hardcoded slot 7) with unique ASID and guarded TX/RX 4 KiB page tables, NEVER write opaque firmware reset S2CR (0x0300006e) on detach (triggers immediate TB322FC external abort panic; clear SMR=0 only and verify CB TTBR0 before zeroing CB), serialize GCC vote 0x52008 under sm8750_gcc_vote_owner, avoid XNU machine_routines.h CacheClean macro collision, and keep 100% automatic GPIO bit-bang + NT36536 CRC-32 fallback across s2idle state=3 cold wakes."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "verify_release.py::check_touch_se4_dma_patch",
+  "test_verify_release.py::test_touch_se4_dma_smmu_safety_and_fallback_invariants",
+  "tablet_selfcheck.py::chunk:TOUCH_DMA",
+]
