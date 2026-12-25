@@ -4566,14 +4566,201 @@ index 934751c..35ff443 100644
    const bool tuned = repeaterTuning(host);
    const uint8_t value = host ? kRptClk19p2 : 0;
    int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
+new file mode 100644
+index 0000000..194791e
+--- /dev/null
++++ b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Dual USB-C High-Speed D+/D- mux (TLMM GPIO 29) control & arbitration for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// Hardware contract (verified in elden-linux dwc3-v18 host-role tests + DP-0 FSA4480 @0x42 live probe):
++//   - Single DWC3 controller (usb@a600000) behind external PTN3222 (@0x4f) + 2:1 analog HS mux on TLMM GPIO 29:
++//       OUT = 0 (low)  -> connector@0 / UCSI connector 1 (long-edge: USB 3.2 + DP Alt-Mode + DBG1/DBG3/en1)
++//       OUT = 1 (high) -> connector@1 / UCSI connector 2 (short-edge: USB 2.0 Host + 68W PD, FSA4480 @0x42 default USB2 passthrough)
++//   - Device mode (Sm8750Dwc3 DBG1/DBG3/en1) ALWAYS stays on connector 1 (GPIO 29 LOW).
++//   - Switching GPIO 29 MUST only happen while Sm8750Dwc3 has released the controller and xHCI is not active.
++// Portable, header-only, no I/O (host tests in tests/mux_host.cpp).
++#pragma once
++#include <stdint.h>
++#include <string.h>
++#include "PortRole.h"
++
++namespace sm8750usbhost {
++
++constexpr uint64_t kEldenTlmmBase = 0x0f100000ULL;
++constexpr uint32_t kEldenTlmmStride = 0x1000u;
++constexpr uint32_t kEldenTlmmCfgOff = 0x00u;
++constexpr uint32_t kEldenTlmmInOutOff = 0x04u;
++// Pin config: pull-down (1:0 = 1), GPIO function (5:2 = 0), 2 mA drive (8:6 = 0), output enable (9 = 1).
++constexpr uint32_t kEldenTlmmCfgMask = 0x3ffu;
++constexpr uint32_t kEldenTlmmCfgOutPd2mA = (1u << 9) | 1u;
++constexpr uint32_t kEldenTlmmOutBit = 1u << 1;
++
++enum class MuxPolicy : uint8_t {
++  Auto = 0,        // Long-edge priority; route USB 2.0 Host to short-edge when long-edge has no data claim
++  LongOnly = 1,    // Lock long-edge (connector 1 / GPIO 29 LOW); identical to single-port behavior
++  ShortPrefer = 2, // Route USB 2.0 Host to short-edge whenever connector 2 has a Host partner
++};
++
++inline MuxPolicy sanitizeMuxPolicy(uint32_t raw)
++{
++  if (raw == 1u) return MuxPolicy::LongOnly;
++  if (raw == 2u) return MuxPolicy::ShortPrefer;
++  return MuxPolicy::Auto;
++}
++
++inline bool parseMuxPolicyName(const char *name, MuxPolicy &out)
++{
++  if (!name) return false;
++  if (strcmp(name, "auto") == 0) { out = MuxPolicy::Auto; return true; }
++  if (strcmp(name, "long") == 0) { out = MuxPolicy::LongOnly; return true; }
++  if (strcmp(name, "short") == 0) { out = MuxPolicy::ShortPrefer; return true; }
++  return false;
++}
++
++inline const char *muxPolicyName(MuxPolicy p)
++{
++  switch (p) {
++    case MuxPolicy::LongOnly: return "long";
++    case MuxPolicy::ShortPrefer: return "short";
++    default: return "auto";
++  }
++}
++
++struct MuxPortSnapshot {
++  bool connected = false;
++  bool hostEligible = false;
++  bool provider = false;
++  uint8_t partnerType = 0;
++  uint8_t partnerFlags = 0;
++  uint8_t powerMode = 0;
++};
++
++// Latches the last committed UCSI view across transient in-flight command reads (fresh == false),
++// clearing on a confirmed UCSI detach so periodic 10 s refreshes never cause spurious port flips.
++struct MuxPortLatch {
++  MuxPortSnapshot snap;
++
++  MuxPortSnapshot follow(bool fresh, const PortWitnesses &w, const PortView &v, const PortSession &s, bool detached)
++  {
++    if (detached) {
++      snap = {};
++      return snap;
++    }
++    if (fresh) {
++      snap.connected = v.connected;
++      snap.hostEligible = hostGate(true, v);
++      snap.provider = v.connected && w.ucsiReady ? w.ucsi.provider : (v.vbus == 1);
++      snap.partnerType = v.connected && w.ucsiReady ? w.ucsi.partnerType : 0;
++      snap.partnerFlags = v.connected && w.ucsiReady ? w.ucsi.partnerFlags : 0;
++      snap.powerMode = v.connected && w.ucsiReady ? w.ucsi.powerMode : 0;
++    } else {
++      snap.connected = s.connected;
++      snap.hostEligible = s.host;
++      if (!s.connected) {
++        snap.provider = false;
++        snap.partnerType = 0;
++        snap.partnerFlags = 0;
++        snap.powerMode = 0;
++      }
++    }
++    return snap;
++  }
++};
++
++// Whether long-edge (connector 1) has an active USB data claim that should keep the HS mux on connector 1 in Auto mode.
++// Pure non-USB partners (e.g. PD wall charger reporting partnerType==none, or audio accessory) do NOT claim USB data,
++// allowing long-edge 68W PD charging to coexist with short-edge USB 2.0 Host keyboard/mouse/receiver.
++// DFP (Mac/PC DBG1/DBG3/en1) and UFP (hub/dock/peripheral) always claim long-edge in Auto mode.
++// Silicon-verified on TB322FC UCSI 1.1: a pure PD wall charger reports connected=1, provider=0 (sink),
++// powerMode=PD (3), partnerType=UFP (2) or None (0), and partnerFlags=0 (neither USB nor AltMode bit set),
++// whereas real USB hubs/docks/peripherals set kPartnerFlagUsb (and/or kPartnerFlagAltMode).
++inline bool isPowerOnlyPdCharger(const MuxPortSnapshot &p)
++{
++  return p.connected && !p.provider && p.powerMode == sm8750ucsi::kModePd &&
++         (p.partnerFlags & (sm8750ucsi::kPartnerFlagUsb | sm8750ucsi::kPartnerFlagAltMode)) == 0;
++}
++
++inline bool longEdgeHasDataClaim(const MuxPortSnapshot &p1)
++{
++  if (!p1.connected) return false;
++  if (isPowerOnlyPdCharger(p1)) return false;
++  if (p1.hostEligible) return true;
++  if (p1.partnerType == kUcsiNone || p1.partnerType == kUcsiAudio) return false;
++  return true;
++}
++
++struct MuxDecision {
++  uint8_t port = 1;      // 1 = long-edge (GPIO 29 LOW), 2 = short-edge (GPIO 29 HIGH)
++  bool wantHost = false; // true = xHCI Host on `port`; false = Device mode armed on port 1 (GPIO 29 LOW)
++  const char *why = "";
++};
++
++inline MuxDecision decideMuxTarget(MuxPolicy policy, bool muxSupported,
++                                   const MuxPortSnapshot &p1, const MuxPortSnapshot &p2)
++{
++  if (!muxSupported || policy == MuxPolicy::LongOnly) {
++    if (p1.hostEligible) return {1, true, "long-edge UFP (long-only)"};
++    return {1, false, "long-edge device (long-only)"};
++  }
++  if (policy == MuxPolicy::ShortPrefer) {
++    if (p2.hostEligible) return {2, true, "short-edge UFP (short-prefer)"};
++    if (p1.hostEligible) return {1, true, "long-edge UFP (short-edge idle)"};
++    return {1, false, "long-edge device (no host partner)"};
++  }
++  // MuxPolicy::Auto: long-edge USB data/hub/dock wins; a pure power-only PD wall charger yields to short-edge UFP.
++  if (p1.hostEligible && !isPowerOnlyPdCharger(p1)) return {1, true, "long-edge UFP (long priority)"};
++  if (!longEdgeHasDataClaim(p1) && p2.hostEligible)
++    return {2, true, p1.connected ? "short-edge UFP (long-edge power-only PD)" : "short-edge UFP (long-edge idle)"};
++  if (p1.hostEligible) return {1, true, "long-edge UFP (fallback)"};
++  return {1, false, longEdgeHasDataClaim(p1) ? "long-edge device (long data partner)" : "long-edge device (both idle)"};
++}
++
++// Glitch-free TLMM GPIO output select: drives IN_OUT before asserting OE in CFG, then verifies readback.
++template <class Hal> bool setHsMuxLevel(Hal &h, int gpio, bool shortEdge)
++{
++  if (gpio < 0 || gpio >= 256) return false;
++  const uint64_t base = kEldenTlmmBase + uint64_t(gpio) * kEldenTlmmStride;
++  const uint32_t outWord = shortEdge ? kEldenTlmmOutBit : 0u;
++  h.wr(base + kEldenTlmmInOutOff, outWord);
++  const uint32_t cfg = h.rd(base + kEldenTlmmCfgOff);
++  if ((cfg & kEldenTlmmCfgMask) != kEldenTlmmCfgOutPd2mA) {
++    h.wr(base + kEldenTlmmCfgOff, (cfg & ~kEldenTlmmCfgMask) | kEldenTlmmCfgOutPd2mA);
++  }
++  const uint32_t rb = h.rd(base + kEldenTlmmInOutOff);
++  return ((rb & kEldenTlmmOutBit) != 0) == shortEdge;
++}
++
++template <class Hal> bool readHsMuxHigh(Hal &h, int gpio, bool *ok = nullptr)
++{
++  if (gpio < 0 || gpio >= 256) {
++    if (ok) *ok = false;
++    return false;
++  }
++  if (ok) *ok = true;
++  const uint64_t base = kEldenTlmmBase + uint64_t(gpio) * kEldenTlmmStride;
++  return (h.rd(base + kEldenTlmmInOutOff) & kEldenTlmmOutBit) != 0;
++}
++
++}  // namespace sm8750usbhost
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h b/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
-index 0a19978..7dd0483 100644
+index 0a19978..8e35c80 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
-@@ -43,6 +43,84 @@ inline bool observePort(PortWitnesses &w, const Sm8750UsbcObservation &s, uint64
+@@ -43,6 +43,93 @@ inline bool observePort(PortWitnesses &w, const Sm8750UsbcObservation &s, uint64
    return w.ucsiReady;
  }
  
++inline bool observePortAny(PortWitnesses &w, const Sm8750UsbcObservation &s, uint64_t now)
++{
++  w.ucsiReady = sm8750_usbc_observation_fresh_any(&s, now);
++  w.ucsiVersion = s.ucsi_version;
++  w.ucsi = w.ucsiReady ? sm8750ucsi::decodeStatus(s.status, s.status_bytes, s.ucsi_version)
++                       : sm8750ucsi::ConnectorStatus();
++  return w.ucsiReady;
++}
++
 +// Filters routine steady-state UCSI refresh seq increments and transient in-flight
 +// command-completion re-reads (fresh 1 -> 0 -> 1 while owned && ready in the same
 +// generation) out of dmesg logging and redundant IORegistry property rewrites, while
@@ -4656,10 +4843,37 @@ index 0a19978..7dd0483 100644
    RoleDecision role;
    bool known = false;                // some witness says whether a cable is in
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-index b8ee3ba..42b5408 100644
+index b8ee3ba..cf625ea 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-@@ -444,7 +444,8 @@ void reportRepeater()
+@@ -75,6 +75,8 @@
+ #include "Sm8750Irq.h"
+ #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
+ #include "PortRole.h"         // the witnesses and the role switch
++#include "EldenUsbMux.h"      // dual-port HS mux (TLMM GPIO 29 on elden)
++#include "../../../common/privilege/CallerPrivilege.h"
+ #include "UsbHandoff.h"       // Sm8750Dwc3's side of the hand-off (package/Sm8750Dwc3)
+ #include <Sm8750UsbcContract.h>   // Sm8750Power's USB-C relay (UCSI)
+ #include <Sm8750AdspContract.h>   // Sm8750Power's USB-C port events (the port notifications, read only)
+@@ -99,7 +101,7 @@ namespace {
+ struct Args {
+   uint32_t level, delay, xhci, qmp, spmi, watch, period;
+   uint32_t diagnosticSeconds, back, csr, utmi, reset, smmu, slots, attach, irq, probe, a2;   // levels 5 and 6 (a2: our own subclass, path A2)
+-  uint32_t handoff, debounce, uor;                                    // levels 3 and 4
++  uint32_t handoff, debounce, uor, mux;                               // levels 3 and 4
+ };
+ Args gArgs;
+ uint64_t gHostDeadline;
+@@ -150,6 +152,8 @@ void readArgs()
+   if (gArgs.debounce > 10000) gArgs.debounce = 10000;
+   gArgs.uor = bootArg("sm8750-usbhost-uor", 0);           // level 4: SET_UOR once per generation (1 DFP, 2 UFP); a test switch
+   if (gArgs.uor > 2) gArgs.uor = 0;
++  gArgs.mux = bootArg("sm8750-usbhost-mux", 0);           // level 4 dual-port HS mux: 0 auto, 1 long-only, 2 short-prefer
++  if (gArgs.mux > 2) gArgs.mux = 0;
+   if (gArgs.handoff && (gArgs.level == 3 || gArgs.level == 4)) {
+     gArgs.smmu = bootArg("sm8750-usbhost-smmu", 2);
+     if (gArgs.smmu > 2) gArgs.smmu = 2;
+@@ -444,7 +448,8 @@ void reportRepeater()
    uint8_t st = 0, en = 0, fe = 0, fv = 0;
    const int a = gSpmi.repeaterApid;
    bool ok = spmiByte(a, kRepStatus, st) && spmiByte(a, kRepEnable, en) && spmiByte(a, kRepForceEn5, fe) && spmiByte(a, kRepForceVal5, fv);
@@ -4669,15 +4883,175 @@ index b8ee3ba..42b5408 100644
      uint8_t value;
      if (!spmiByte(a, setting.reg, value)) { ok = false; break; }
      note("repeater tuning [%02x] = %02x (board %02x)", setting.reg, value, setting.value);
-@@ -1933,6 +1934,7 @@ void portManager(IOService *self)
+@@ -1678,6 +1683,34 @@ void registerLoanSysctl()
+   gLoanOid.oid_version = SYSCTL_OID_VERSION;
+   sysctl_register_oid(&gLoanOid);
+ }
++
++uint32_t gMuxPolicy;
++bool gMuxHigh;
++uint8_t gActiveHostPort;
++
++int muxSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int value = int(__atomic_load_n(&gMuxPolicy, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int(oidp, &value, 0, req);
++  if (err || !req->newptr) return err;
++  if (value < 0 || value > 2) return EINVAL;
++  __atomic_store_n(&gMuxPolicy, uint32_t(value), __ATOMIC_RELEASE);
++  gPortWake.kick();
++  return 0;
++}
++struct sysctl_oid gMuxOid;
++void registerMuxSysctl()
++{
++  gMuxOid.oid_parent = &sysctl__kern_children;
++  gMuxOid.oid_number = OID_AUTO;
++  gMuxOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gMuxOid.oid_name = "sm8750_usbhost_mux";
++  gMuxOid.oid_handler = muxSysctl;
++  gMuxOid.oid_fmt = "I";
++  gMuxOid.oid_descr = "Dual USB-C HS mux policy (0=auto, 1=long, 2=short)";
++  gMuxOid.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid(&gMuxOid);
++}
+ ControllerLoan gLoan;
+ bool gReturnSafe = true;
+ const char *gLoanFailure = "none";
+@@ -1862,7 +1895,20 @@ bool liveDown(LiveHost &h)
+ // ---- the published view
+ const char *orientationWord(unsigned o) { return o == 1 ? "normal" : o == 2 ? "reverse" : "-"; }
+ 
++void formatPortDesc(const PortWitnesses &w, const PortView &v, char *port, size_t size)
++{
++  using namespace sm8750ucsi;
++  if (!v.known) snprintf(port, size, "unknown (no witness yet)");
++  else if (!v.connected) snprintf(port, size, "nothing attached");
++  else
++    snprintf(port, size, "%s%s%s, %s, %s", w.ucsiReady ? partnerTypeName(w.ucsi.partnerType) : "a partner",
++             w.ucsiReady && (w.ucsi.partnerFlags & kPartnerFlagUsb) ? " (USB)" : "", w.ucsiReady && (w.ucsi.partnerFlags & kPartnerFlagAltMode) ? " (alt mode)" : "",
++             v.vbus == 1 ? "we source VBUS" : v.vbus == 0 ? "we sink" : "power direction unknown",
++             w.ucsiReady ? powerModeName(w.ucsi.powerMode) : w.panSeen ? muxName(w.pan.mux) : "-");
++}
++
+ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const PortView &v,
++                 const PortWitnesses &w2, const PortView &v2, MuxPolicy policy, const MuxDecision &mux,
+                  const RoleSwitch &rs, char *line, size_t size)
+ {
+   using namespace sm8750ucsi;
+@@ -1871,34 +1917,43 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
+   else snprintf(ucsi, sizeof ucsi, "ErhaiPower: %s", w.ucsiReady ? "fresh" : "waiting/stale");
+   self->setProperty("sm8750-usbhost-ucsi", ucsi);
+   char port[220];
+-  if (!v.known) snprintf(port, sizeof port, "unknown (no witness yet)");
+-  else if (!v.connected) snprintf(port, sizeof port, "nothing attached");
+-  else
+-    snprintf(port, sizeof port, "%s%s%s, %s, %s", w.ucsiReady ? partnerTypeName(w.ucsi.partnerType) : "a partner",
+-             w.ucsiReady && (w.ucsi.partnerFlags & kPartnerFlagUsb) ? " (USB)" : "", w.ucsiReady && (w.ucsi.partnerFlags & kPartnerFlagAltMode) ? " (alt mode)" : "",
+-             v.vbus == 1 ? "we source VBUS" : v.vbus == 0 ? "we sink" : "power direction unknown",
+-             w.ucsiReady ? powerModeName(w.ucsi.powerMode) : w.panSeen ? muxName(w.pan.mux) : "-");
++  formatPortDesc(w, v, port, sizeof port);
+   self->setProperty("sm8750-usbhost-port", port);
+   char orient[160];
+   snprintf(orient, sizeof orient, "%s (UCSI %s, port notification %s, PMIC %s)%s", orientationWord(v.orientation),
+            !w.ucsiReady ? "-" : w.ucsiVersion >= kV2_0 ? orientationWord(v.ucsiO) : "- (1.x)", orientationWord(v.panO),
+            orientationWord(v.pmicO), v.orientationKnown && !v.agree ? ": the witnesses DISAGREE" : "");
+   self->setProperty("sm8750-usbhost-orientation", orient);
+-  self->setProperty("sm8750-usbhost-role", roleName(v.role.role));
+-  self->setProperty("sm8750-usbhost-role-why", v.role.why);
++  const Role effectiveRole = (rs.current == Role::host || mux.wantHost) ? Role::host : v.role.role;
++  const char *effectiveWhy = (erhaiusb::hsMuxGpio >= 0 && (mux.port == 2 || gActiveHostPort == 2)) ? mux.why : v.role.why;
++  self->setProperty("sm8750-usbhost-role", roleName(effectiveRole));
++  self->setProperty("sm8750-usbhost-role-why", effectiveWhy);
+   self->setProperty("sm8750-usbhost-vbus", v.vbus == 1 ? "source" : v.vbus == 0 ? "sink" : "-");
+-  char hand[120];
++  if (erhaiusb::hsMuxGpio >= 0) {
++    char port2[220];
++    formatPortDesc(w2, v2, port2, sizeof port2);
++    self->setProperty("sm8750-usbhost-port2", port2);
++    self->setProperty("sm8750-usbhost-port2-role", roleName(v2.role.role));
++    self->setProperty("sm8750-usbhost-mux-available", true);
++    self->setProperty("sm8750-usbhost-mux-policy", muxPolicyName(policy));
++    self->setProperty("sm8750-usbhost-mux-policy-code", uint32_t(policy), 32);
++    self->setProperty("sm8750-usbhost-mux-port", uint32_t(gActiveHostPort ? gActiveHostPort : mux.port), 32);
++    self->setProperty("sm8750-usbhost-mux-gpio29", uint32_t(gMuxHigh ? 1u : 0u), 32);
++    self->setProperty("sm8750-usbhost-mux-why", mux.why);
++  }
++  char hand[140];
+   if (!rs.enabled)
+-    snprintf(hand, sizeof hand, "off (sm8750-usbhost-handoff=0)%s", v.role.role == Role::host ? ": would switch to host" : "");
++    snprintf(hand, sizeof hand, "off (sm8750-usbhost-handoff=0)%s", effectiveRole == Role::host ? ": would switch to host" : "");
+   else
+-    snprintf(hand, sizeof hand, "%s: controller %s, %u to host, %u to device, %u failed", gArgs.handoff == 6 ? "Apple's xHCI" : "our probe",
+-             roleName(rs.current), rs.toHost, rs.toDevice, rs.failures);
++    snprintf(hand, sizeof hand, "%s: controller %s (port %u), %u to host, %u to device, %u failed",
++             gArgs.handoff == 6 ? "Apple's xHCI" : "our probe",
++             roleName(rs.current), gActiveHostPort ? gActiveHostPort : 1u, rs.toHost, rs.toDevice, rs.failures);
+   self->setProperty("sm8750-usbhost-handoff", hand);
+   snprintf(line, size, "ucsi %s | port %s | orientation %s%s | vbus %s | role %s | hand-off %s",
+            !ucsiOn ? "off" : w.ucsiReady ? "shared fresh" : "shared waiting/stale",
+            !v.known ? "?" : !v.connected ? "empty" : w.ucsiReady ? partnerTypeName(w.ucsi.partnerType) : "connected",
+            orientationWord(v.orientation), v.orientationKnown && !v.agree ? " (DISAGREE)" : "",
+-           v.vbus == 1 ? "source" : v.vbus == 0 ? "sink" : "-", roleName(v.role.role), !rs.enabled ? "off" : roleName(rs.current));
++           v.vbus == 1 ? "source" : v.vbus == 0 ? "sink" : "-", roleName(effectiveRole), !rs.enabled ? "off" : roleName(rs.current));
+   self->setProperty("sm8750-usbhost-summary", line);
+ }
+ 
+@@ -1918,13 +1973,26 @@ void portManager(IOService *self)
+   RoleSwitch rs;
+   rs.enabled = gArgs.handoff != 0;
+   rs.debounceMs = gArgs.debounce;
+-  PortWitnesses w;
+-  PortView v;
+-  PortSession session;
+-  bool ready = false;
++  PortWitnesses w, w2;
++  PortView v, v2;
++  PortSession session, session2;
++  MuxPortLatch latch1, latch2;
++  bool ready = false, ready2 = false;
+   uint32_t panLogged = 0;
+   uint8_t lastPan[3] = {0xff, 0xff, 0xff};
+   char line[400], lastLine[400] = "";
++  const bool muxSupported = erhaiusb::hsMuxGpio >= 0;
++  __atomic_store_n(&gMuxPolicy, gArgs.mux, __ATOMIC_RELEASE);
++  MuxPolicy lastPolicy = sanitizeMuxPolicy(gArgs.mux);
++  MuxDecision muxDec = {};
++  uint8_t lastTargetPort = 1;
++  if (muxSupported) {
++    bool muxReadOk = false;
++    gMuxHigh = readHsMuxHigh(gHal, erhaiusb::hsMuxGpio, &muxReadOk);
++    registerMuxSysctl();
++    note("hs-mux: TLMM GPIO %d enabled (policy=%s, initial=%s)", erhaiusb::hsMuxGpio,
++         muxPolicyName(lastPolicy), muxReadOk ? (gMuxHigh ? "high/short" : "low/long") : "unreadable");
++  }
+   if (gArgs.handoff == 6) {
+     // Resolve the real library closure while CDC still runs. A missing class
+     // must never consume a controller loan or erase its own failure evidence.
+@@ -1932,7 +2000,8 @@ void portManager(IOService *self)
+   }
    if (ucsiOn) sm8750_usbc_wake_attach(usbcWake, nullptr);
    if (gArgs.handoff && bootArg("sm8750-usbhost-test-loan", 0)) registerLoanSysctl();
-   Sm8750UsbcObservation previous = {};
-+  UcsiLogState ucsiLog;
+-  Sm8750UsbcObservation previous = {};
++  Sm8750UsbcObservation previous = {}, previous2 = {};
++  UcsiLogState ucsiLog, ucsiLog2;
    if (gArgs.uor) note("ucsi: SET_UOR disabled: Sm8750Power owns the mailbox");
    stage(41, "port manager: running (event-driven)");
    bool first = true;   // the properties from the start ("waiting for Sm8750Power's DSP channel")
-@@ -1959,6 +1961,7 @@ void portManager(IOService *self)
+@@ -1941,6 +2010,12 @@ void portManager(IOService *self)
+     const uint64_t now = nowMs();
+     bool viewDirty = first;
+     first = false;
++    const MuxPolicy policy = sanitizeMuxPolicy(__atomic_load_n(&gMuxPolicy, __ATOMIC_ACQUIRE));
++    if (policy != lastPolicy) {
++      note("hs-mux: policy changed %s -> %s", muxPolicyName(lastPolicy), muxPolicyName(policy));
++      lastPolicy = policy;
++      viewDirty = true;
++    }
+     // Messages from the relay.
+     RelayMessage msg;
+     while (rxPop(msg)) {
+@@ -1959,6 +2034,7 @@ void portManager(IOService *self)
          lastPan[2] = uint8_t(p.svid);
        }
      }
@@ -4685,7 +5059,7 @@ index b8ee3ba..42b5408 100644
      if (ucsiOn) {
        Sm8750UsbcObservation observed = {};
        sm8750_usbc_observation(&observed);
-@@ -1966,21 +1969,26 @@ void portManager(IOService *self)
+@@ -1966,59 +2042,120 @@ void portManager(IOService *self)
        if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
          if (observed.generation != previous.generation) w.panSeen = false;
          ready = fresh;
@@ -4703,20 +5077,378 @@ index b8ee3ba..42b5408 100644
 +        }
        }
        previous = observed;
++      if (muxSupported) {
++        Sm8750UsbcObservation observed2 = {};
++        sm8750_usbc_observation_other(&observed2);
++        const bool fresh2 = observePortAny(w2, observed2, now);
++        if (fresh2 != ready2 || observed2.generation != previous2.generation || observed2.seq != previous2.seq) {
++          ready2 = fresh2;
++          const UcsiUpdateDecision dec2 = judgeUcsiObservation(ucsiLog2, fresh2, observed2, w2.ucsi);
++          if (dec2.viewDirty) viewDirty = true;
++          if (dec2.logShared) {
++            note("usb-a2c UCSI port2 fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u",
++                 fresh2, observed2.owned, observed2.ready, observed2.generation, observed2.seq, observed2.connector,
++                 w2.ucsi.connected, w2.ucsi.provider, w2.ucsi.partnerType);
++          }
++        }
++        previous2 = observed2;
++      }
++    }
++    const PortView nv = portView(w);
++    const PortView nv2 = muxSupported ? portView(w2) : PortView{};
++    // Track both ports' committed sessions and latched snapshots.
++    const erhaipower::UsbcPort *usbc = ucsiOn ? erhaipower::UsbcPort::find() : nullptr;
++    const uint32_t presence = usbc ? usbc->read() : 0;
++    const bool detached = session.follow(ready, nv, usbc ? &presence : nullptr);
++    if (detached) {
++      note("USB-C detach %u (UCSI port 1)%s", session.detaches, (gLive.active && gActiveHostPort == 1) ? ": the host session ends" : "");
++    }
++    uint32_t presence2 = 0;
++    bool detached2 = false;
++    if (muxSupported && ucsiOn) {
++      presence2 = sm8750_usbc_other_presence();
++      detached2 = session2.follow(ready2, nv2, presence2 ? &presence2 : nullptr);
++      if (detached2) {
++        note("USB-C detach %u (UCSI port 2)%s", session2.detaches, (gLive.active && gActiveHostPort == 2) ? ": the host session ends" : "");
++      }
++    }
++    const MuxPortSnapshot snap1 = latch1.follow(ready, w, nv, session, detached);
++    const MuxPortSnapshot snap2 = muxSupported ? latch2.follow(ready2, w2, nv2, session2, detached2) : MuxPortSnapshot{};
++    const MuxDecision newMux = decideMuxTarget(policy, muxSupported, snap1, snap2);
++    if (newMux.port != muxDec.port || newMux.wantHost != muxDec.wantHost) {
++      if (muxSupported)
++        note("hs-mux: target port %u %s (%s)", newMux.port, newMux.wantHost ? "host" : "device", newMux.why);
++      muxDec = newMux;
++      viewDirty = true;
++    } else if (muxDec.why[0] == '\0' && newMux.why[0] != '\0') {
++      muxDec = newMux;
++      viewDirty = true;
      }
      if (viewDirty) {
+-      const PortView nv = portView(w);
 +      if (suppressPortLine) ucsiLog.needsRepublish = true;
-       const PortView nv = portView(w);
        if (nv.role.role != v.role.role || nv.connected != v.connected || nv.known != v.known)
          note("role: %s: %s%s", roleName(nv.role.role), nv.role.why,
               !rs.enabled && nv.role.role == Role::host ? " (would switch to host: sm8750-usbhost-handoff=0)" : "");
        v = nv;
-       publishPort(self, ucsiOn, w, v, rs, line, sizeof line);
+-      publishPort(self, ucsiOn, w, v, rs, line, sizeof line);
 -      if (strcmp(line, lastLine)) {
++      v2 = nv2;
++      publishPort(self, ucsiOn, w, v, w2, v2, policy, muxDec, rs, line, sizeof line);
 +      if (!suppressPortLine && strcmp(line, lastLine)) {
          note("port: %s", line);
          strlcpy(lastLine, line, sizeof lastLine);
        }
+     }
+-    // The switch and the loan act on the session's view (PortSession): a status in flight leaves it, a confirmed detach ends the
+-    // connection.
+-    const erhaipower::UsbcPort *usbc = ucsiOn ? erhaipower::UsbcPort::find() : nullptr;
+-    const uint32_t presence = usbc ? usbc->read() : 0;
+-    const bool detached = session.follow(ready, v, usbc ? &presence : nullptr);
+-    if (detached) {
+-      rs.detached(now);
+-      note("USB-C detach %u (UCSI)%s", session.detaches, gLive.active ? ": the host session ends" : "");
++    const bool connected1 = session.connected && !detached;
++    const bool connected2 = muxSupported && session2.connected && !detached2;
++    const uint8_t targetPort = muxSupported ? muxDec.port : 1u;
++    if (targetPort != lastTargetPort) {
++      if (!gLive.active) rs.detached(now);
++      lastTargetPort = targetPort;
+     }
+-    const bool connected = session.connected && !detached;
++    if ((targetPort == 1 && detached) || (targetPort == 2 && detached2)) rs.detached(now);
++    const bool targetConnected = (targetPort == 2) ? connected2 : connected1;
++    const Role targetRole = muxSupported ? (muxDec.wantHost ? Role::host : Role::device)
++                                         : (session.host ? Role::host : Role::device);
+     // A diagnostic request is allowed once only after CDC + ssh baseline;
+     // it does not claim to have negotiated VBUS or a Type-C host partner.
+     bool diagnostic = __atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE) == 1;
+-    SwitchAction a = rs.step(session.host ? Role::host : Role::device, connected, now);
++    SwitchAction a = rs.step(targetRole, targetConnected, now);
+     if (bootArg("sm8750-usbhost-test-loan", 0)) a = SwitchAction::none;
+     if (diagnostic && ready && w.ucsiReady && gLoan.phase == LoanPhase::idle && nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) a = SwitchAction::toHost;
+     bool present = false;
+     LoanEnd ended = LoanEnd::none;
++    bool activeConnected = targetConnected;
+     if (gLive.active) {
++      const uint8_t curPort = gActiveHostPort ? gActiveHostPort : 1u;
++      activeConnected = (curPort == 2) ? connected2 : connected1;
++      const bool activeHost = muxSupported
++                                  ? ((curPort == 2 ? session2.host : session.host) && muxDec.wantHost && muxDec.port == curPort)
++                                  : session.host;
+       for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) present |= (gHal.rd(portscAt(gLive.x, i)) & kPortCcs) != 0;
+-      ended = gLoan.end(nowMs(), connected, session.host, present);
++      ended = gLoan.end(nowMs(), activeConnected, activeHost, present);
+       if (ended != LoanEnd::none) {
+         gLoanEndReason = loanEndName(ended);
+-        note("usb-a2b loan END reason %s present %u", gLoanEndReason, present);
++        note("usb-a2b loan END port %u reason %s present %u", curPort, gLoanEndReason, present);
+         a = SwitchAction::toDevice;
+       } else if (gLoan.diagnostic) a = SwitchAction::none;
+     }
+     if (a == SwitchAction::toHost) {
++      const uint8_t loanPort = diagnostic ? 1u : targetPort;
++      const int loanVbus = (loanPort == 2) ? v2.vbus : v.vbus;
+       if (!dwc3Owns || !sharedDomain(diagnostic)) {
+         rs.defer(nowMs() + 2000);
+       } else if (gLoan.begin(nowMs(), gArgs.diagnosticSeconds <= 3600 ? gArgs.diagnosticSeconds * 1000 : 0, diagnostic)) {
+-        note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, v.vbus);
++        note("usb-a2b loan BEGIN port %u budget-s %u diagnostic %u VBUS-witness %d",
++             loanPort, diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, loanVbus);
+         __atomic_store_n(&gLoanRequest, 2u, __ATOMIC_RELEASE);
+-        traceBegin(v.vbus, diagnostic);
++        traceBegin(loanVbus, diagnostic);
+         traceStep(trace::kRelease);
+         uint32_t st = dwc3Ask(sm8750usb::kAskRelease, 2000);
+         // Not done in time: cancelled. A release the USB thread already took is waited out, and a released controller is lent
+@@ -2029,8 +2166,29 @@ void portManager(IOService *self)
+         gLoanFailure = "none";
+         if (!free) loanFailure("gadget-release");
+         else traceStep(trace::kReleased);
+-        const bool ok = free && liveUp(gLive);
+-        if (!ok) {
++        bool muxOk = true;
++        if (free && muxSupported) {
++          const bool wantHigh = (loanPort == 2);
++          muxOk = setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, wantHigh);
++          gMuxHigh = wantHigh && muxOk;
++          note("hs-mux: TLMM GPIO %d -> %s (port %u, %s)", erhaiusb::hsMuxGpio,
++               wantHigh ? "high/short" : "low/long", loanPort, muxOk ? "ok" : "READBACK MISMATCH");
++          if (muxOk && wantHigh) IOSleep(2);
++          if (!muxOk) loanFailure("hs-mux-select");
++        }
++        const bool ok = free && muxOk && liveUp(gLive);
++        rs.done(a, ok);
++        if (ok) {
++          gActiveHostPort = loanPort;
++          publishPort(self, ucsiOn, w, v, w2, v2, policy, muxDec, rs, line, sizeof line);
++        } else {
++          if (free && muxSupported && gMuxHigh) {
++            (void)setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, false);
++            gMuxHigh = false;
++            IOSleep(2);
++            note("hs-mux: TLMM GPIO %d restored -> low/long after failed start", erhaiusb::hsMuxGpio);
++          }
++          gActiveHostPort = 0;
+           gLoan.returning();
+           bool reclaimed = st == sm8750usb::kHoDevice;
+           if ((free && gReturnSafe) || st == sm8750usb::kHoUnsafe)
+@@ -2039,13 +2197,20 @@ void portManager(IOService *self)
+           if (gLoan.phase == LoanPhase::device) gTrace.end();
+           note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
+           publishLoan(self, gLoan.phase == LoanPhase::device ? "device after a failed start" : "held for the boot guard");
++          publishPort(self, ucsiOn, w, v, w2, v2, policy, muxDec, rs, line, sizeof line);
+         }
+-        rs.done(a, ok);
+       } else {
+         rs.done(a, false);
+       }
+     } else if (a == SwitchAction::toDevice && gLoan.returning()) {
+       const bool stopped = liveDown(gLive);
++      if (muxSupported && gMuxHigh) {
++        (void)setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, false);
++        gMuxHigh = false;
++        IOSleep(2);
++        note("hs-mux: TLMM GPIO %d restored -> low/long before reclaim", erhaiusb::hsMuxGpio);
++      }
++      gActiveHostPort = 0;
+       const bool reclaimed = stopped && dwc3Ask(sm8750usb::kAskReclaim, 5000) == sm8750usb::kHoDevice;
+       gLoan.returned(stopped, stopped, reclaimed);
+       if (reclaimed) gTrace.end();
+@@ -2053,8 +2218,9 @@ void portManager(IOService *self)
+       if (loanEndBars(ended) || !reclaimed) rs.failedThisConnection = true; // not again until the partner goes away
+       note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
+       publishLoan(self, reclaimed ? "device" : "held for the boot guard");
++      publishPort(self, ucsiOn, w, v, w2, v2, policy, muxDec, rs, line, sizeof line);
+     }
+-    if (!connected && !diagnostic) gLoan.disconnected();   // after a return: a detach's own pass frees the next connection
++    if (!activeConnected && !diagnostic) gLoan.disconnected();   // after a return: a detach's own pass frees the next connection
+     if (gLive.active && nowMs() >= gLive.nextPoll) {
+       livePoll(gLive);
+       gLive.nextPoll = nowMs() + gArgs.period;
+@@ -2086,12 +2252,36 @@ class Sm8750UsbHost : public IOService {
+  public:
+   IOService *probe(IOService *provider, SInt32 *score) override;
+   bool start(IOService *provider) override;
++  IOReturn setProperties(OSObject *properties) override;
+   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
+                                 void *param4) override;
+ };
+ 
+ OSDefineMetaClassAndStructors(Sm8750UsbHost, IOService)
+ 
++IOReturn Sm8750UsbHost::setProperties(OSObject *properties)
++{
++  OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++  if (!d) return kIOReturnBadArgument;
++  OSObject *set = d->getObject("sm8750-usbhost-mux-set");
++  if (!set) return kIOReturnUnsupported;
++  if (erhaiusb::hsMuxGpio < 0 || (gArgs.level != 3 && gArgs.level != 4)) return kIOReturnUnsupported;
++  if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
++  MuxPolicy next = MuxPolicy::Auto;
++  if (OSNumber *n = OSDynamicCast(OSNumber, set)) {
++    const uint64_t v = n->unsigned64BitValue();
++    if (v > 2) return kIOReturnBadArgument;
++    next = sanitizeMuxPolicy(uint32_t(v));
++  } else if (OSString *str = OSDynamicCast(OSString, set)) {
++    if (!parseMuxPolicyName(str->getCStringNoCopy(), next)) return kIOReturnBadArgument;
++  } else {
++    return kIOReturnBadArgument;
++  }
++  __atomic_store_n(&gMuxPolicy, uint32_t(next), __ATOMIC_RELEASE);
++  gPortWake.kick();
++  return kIOReturnSuccess;
++}
++
+ // The platform's halt/restart and panic actions (IOPlatformActions.cpp; the property's number is the priority): an orderly halt or
+ // restart, or a panic, during a loan is marked in the trace before the reset, so the next boot tells them from a reset of its own.
+ // macOS runs the halt/restart actions at the shutdown's paging-off stage and again at the restart (IOPMrootDomain.cpp,
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
+new file mode 100644
+index 0000000..964dd49
+--- /dev/null
++++ b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
+@@ -0,0 +1,140 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for EldenUsbMux.h (TLMM GPIO 29 glitch-free select + dual-port UCSI arbitration + latch).
++#include "EldenUsbMux.h"
++#include <cassert>
++#include <cstdio>
++#include <vector>
++
++using namespace sm8750usbhost;
++
++namespace {
++
++struct MockTlmmHal {
++  struct Op { bool write; uint64_t pa; uint32_t val; };
++  std::vector<Op> ops;
++  uint32_t cfg = 0x1u;   // initial pull-down input (OE=0)
++  uint32_t inout = 0x0u; // initial low
++  bool failReadback = false;
++
++  uint32_t rd(uint64_t pa)
++  {
++    uint32_t v = 0;
++    if (pa == kEldenTlmmBase + 29ULL * kEldenTlmmStride + kEldenTlmmCfgOff) v = cfg;
++    else if (pa == kEldenTlmmBase + 29ULL * kEldenTlmmStride + kEldenTlmmInOutOff) v = failReadback ? (inout ^ kEldenTlmmOutBit) : inout;
++    ops.push_back({false, pa, v});
++    return v;
++  }
++  void wr(uint64_t pa, uint32_t v)
++  {
++    ops.push_back({true, pa, v});
++    if (pa == kEldenTlmmBase + 29ULL * kEldenTlmmStride + kEldenTlmmCfgOff) cfg = v;
++    else if (pa == kEldenTlmmBase + 29ULL * kEldenTlmmStride + kEldenTlmmInOutOff) inout = v;
++  }
++};
++
++void testTlmmGpio29Sequence()
++{
++  MockTlmmHal h;
++  assert(!setHsMuxLevel(h, -1, true));
++  assert(!setHsMuxLevel(h, 256, true));
++  assert(h.ops.empty());
++
++  // First switch to short-edge (HIGH): MUST write IN_OUT BEFORE setting OE in CFG (glitch-free).
++  assert(setHsMuxLevel(h, 29, true));
++  assert(h.ops.size() == 4);
++  assert(h.ops[0].write && h.ops[0].pa == kEldenTlmmBase + 29ULL * kEldenTlmmStride + kEldenTlmmInOutOff && h.ops[0].val == kEldenTlmmOutBit);
++  assert(!h.ops[1].write && h.ops[1].pa == kEldenTlmmBase + 29ULL * kEldenTlmmStride + kEldenTlmmCfgOff);
++  assert(h.ops[2].write && h.ops[2].pa == kEldenTlmmBase + 29ULL * kEldenTlmmStride + kEldenTlmmCfgOff && h.ops[2].val == kEldenTlmmCfgOutPd2mA);
++  assert(!h.ops[3].write && h.ops[3].pa == kEldenTlmmBase + 29ULL * kEldenTlmmStride + kEldenTlmmInOutOff);
++  bool ok = false;
++  assert(readHsMuxHigh(h, 29, &ok) && ok);
++
++  // Switch back to long-edge (LOW): CFG already matches OE+PD+2mA, so CFG is not rewritten.
++  h.ops.clear();
++  assert(setHsMuxLevel(h, 29, false));
++  assert(h.ops.size() == 3);
++  assert(h.ops[0].write && h.ops[0].val == 0u);
++  assert(!readHsMuxHigh(h, 29, &ok) && ok);
++
++  // Readback mismatch reports failure.
++  h.failReadback = true;
++  assert(!setHsMuxLevel(h, 29, true));
++}
++
++void testArbitrationPolicies()
++{
++  const MuxPortSnapshot empty{};
++  const MuxPortSnapshot ufp{true, true, true, kUcsiUfp, sm8750ucsi::kPartnerFlagUsb, sm8750ucsi::kModeDefault};
++  const MuxPortSnapshot pdDockUsb{true, true, false, kUcsiUfp, sm8750ucsi::kPartnerFlagUsb, sm8750ucsi::kModePd};
++  const MuxPortSnapshot macDfp{true, false, false, kUcsiDfp, sm8750ucsi::kPartnerFlagUsb, sm8750ucsi::kModeDefault};
++  const MuxPortSnapshot pdChargerNone{true, false, false, kUcsiNone, 0, sm8750ucsi::kModePd};
++  const MuxPortSnapshot pdChargerUfpNoUsb{true, true, false, kUcsiUfp, 0, sm8750ucsi::kModePd};
++  const MuxPortSnapshot pdChargerDfpNoUsb{true, false, false, kUcsiDfp, 0, sm8750ucsi::kModePd};
++
++  assert(decideMuxTarget(MuxPolicy::ShortPrefer, false, empty, ufp).port == 1);
++  assert(!decideMuxTarget(MuxPolicy::ShortPrefer, false, empty, ufp).wantHost);
++
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, empty, empty); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, empty, ufp); assert(d.port == 2 && d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerNone, ufp); assert(d.port == 2 && d.wantHost); }
++  // Silicon-verified TB322FC PD wall charger ("UFP, we sink, PD", partnerFlags=0) yields to short-edge UFP in Auto!
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerUfpNoUsb, ufp); assert(d.port == 2 && d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerDfpNoUsb, ufp); assert(d.port == 2 && d.wantHost); }
++  // Real PD USB-C dock ("UFP (USB), we sink, PD", partnerFlags has USB bit) keeps long-edge priority in Auto!
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdDockUsb, ufp); assert(d.port == 1 && d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, macDfp, ufp); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, ufp, ufp); assert(d.port == 1 && d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::LongOnly, true, empty, ufp); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, pdDockUsb, ufp); assert(d.port == 2 && d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, macDfp, empty); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, ufp, empty); assert(d.port == 1 && d.wantHost); }
++}
++
++void testLatchAndPolicyParse()
++{
++  MuxPortLatch latch;
++  PortWitnesses w;
++  w.ucsiReady = true;
++  w.ucsi.valid = true;
++  w.ucsi.connected = true;
++  w.ucsi.provider = false;
++  w.ucsi.partnerType = kUcsiDfp;
++  w.ucsi.partnerFlags = sm8750ucsi::kPartnerFlagUsb;
++  PortView v = portView(w);
++  PortSession s;
++  uint32_t pres = erhaipower::UsbcPresence::next(0, true, true);
++  assert(!s.follow(true, v, &pres));
++  auto snap = latch.follow(true, w, v, s, false);
++  assert(snap.connected && !snap.hostEligible && snap.partnerType == kUcsiDfp && longEdgeHasDataClaim(snap));
++
++  // Transient in-flight UCSI read (fresh == false): latched partnerType MUST stay intact.
++  PortWitnesses staleW;
++  PortView staleV = portView(staleW);
++  assert(!s.follow(false, staleV, &pres));
++  auto held = latch.follow(false, staleW, staleV, s, false);
++  assert(held.connected && held.partnerType == kUcsiDfp && longEdgeHasDataClaim(held));
++
++  // Confirmed UCSI detach clears latch cleanly.
++  pres = erhaipower::UsbcPresence::next(pres, true, false);
++  assert(s.follow(false, staleV, &pres));
++  auto cleared = latch.follow(false, staleW, staleV, s, true);
++  assert(!cleared.connected && !cleared.hostEligible && cleared.partnerType == 0 && !longEdgeHasDataClaim(cleared));
++
++  MuxPolicy p = MuxPolicy::LongOnly;
++  assert(parseMuxPolicyName("auto", p) && p == MuxPolicy::Auto);
++  assert(parseMuxPolicyName("long", p) && p == MuxPolicy::LongOnly);
++  assert(parseMuxPolicyName("short", p) && p == MuxPolicy::ShortPrefer);
++  assert(!parseMuxPolicyName("invalid", p));
++  assert(sanitizeMuxPolicy(99) == MuxPolicy::Auto);
++}
++
++}  // namespace
++
++int main()
++{
++  testTlmmGpio29Sequence();
++  testArbitrationPolicies();
++  testLatchAndPolicyParse();
++  std::puts("elden usb mux: TLMM GPIO29 glitch-free select, dual-port arbitration, latch and policy parse PASS");
++  return 0;
++}
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp b/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
 index cadbd2f..8bf6428 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
@@ -4801,20 +5533,25 @@ index cadbd2f..8bf6428 100644
    testInit();
    testChanges();
 diff --git a/drivers/soc/usb/host/board-header.py b/drivers/soc/usb/host/board-header.py
-index 3d9fdb2..b9d5bed 100644
+index 3d9fdb2..2b93b34 100644
 --- a/drivers/soc/usb/host/board-header.py
 +++ b/drivers/soc/usb/host/board-header.py
-@@ -29,7 +29,8 @@ def main():
+@@ -29,7 +29,9 @@ def main():
      for name, (first, count) in taken.items():
          if first < trace + 4 and trace < first + count:
              raise SystemExit(f"trace_sdam_offset {trace:#x}..{trace + 3:#x} overlaps the {name} at {first:#x}")
 -    rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in usb["repeater"]["tuning"]]
 +    tuning = usb["repeater"]["tuning"]
++    hs_mux_gpio = int(mux.get("hs_mux_gpio", -1))
 +    rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in tuning] or ["    {0x00, 0x00},"]
      args.output.write_text("\n".join([
          "// SPDX-License-Identifier: BSD-2-Clause-Patent",
          "#pragma once",
-@@ -41,6 +42,7 @@ def main():
+@@ -38,9 +40,11 @@ def main():
+         f"constexpr char muxName[] = {json.dumps(mux['sbu_mux'])};",
+         f"constexpr unsigned muxBus = {mux['sbu_i2c_bus']};",
+         f"constexpr unsigned muxAddress = {mux['sbu_i2c_address']:#x};",
++        f"constexpr int hsMuxGpio = {hs_mux_gpio};",
          f"constexpr uint16_t traceSdamPpid = {stage0['sdam_ppid']:#x};",
          f"constexpr uint8_t traceSdamOffset = {trace:#x};",
          f"constexpr uint16_t ponLogPpids[] = {{{', '.join(f'{v:#x}' for v in mux['pon_log_ppids'])}}};",
@@ -7645,3 +8382,21 @@ index 0000000..f41bd28
 +  std::printf("wifi_perf_host: all 6 test suites passed\n");
 +  return 0;
 +}
+diff --git a/userland/metal/driver/Texture.mm b/userland/metal/driver/Texture.mm
+index 80f940a..1561b4c 100644
+--- a/userland/metal/driver/Texture.mm
++++ b/userland/metal/driver/Texture.mm
+@@ -699,7 +699,12 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
+ - (NSUInteger)sampleCount { return _shape.samples; }
+ - (NSUInteger)arrayLength { return _shape.layers; }
+ - (NSUInteger)numFaces { return _shape.faces(); }
+-- (MTLTextureUsage)usage { return _shape.usage; }
++// Apple Metal resolves MTLTextureUsageUnknown (0) to the full read/write/render/view mask (0x17);
++// Core Image (Photo Booth CAMetalLayer framebufferOnly=NO) checks (texture.usage & MTLTextureUsageShaderWrite).
++- (MTLTextureUsage)usage {
++    return _shape.usage ?: (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
++                            MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
++}
+ - (MTLTextureSwizzleChannels)swizzle { return _shape.swizzle; }
+ - (BOOL)allowGPUOptimizedContents { return _shape.optimizedContents; }
+ - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }

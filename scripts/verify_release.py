@@ -275,6 +275,7 @@ KNOWN_BOARD_BOOT_ARG_KEYS = frozenset({
     "sm8750-usbhost-diagnostic-seconds",
     "sm8750-usbhost-handoff",
     "sm8750-usbhost-irq",
+    "sm8750-usbhost-mux",
     "sm8750-usbhost-period",
     "sm8750-usbhost-probe",
     "sm8750-usbhost-qmp",
@@ -2067,6 +2068,56 @@ def check_xnu_macro_collisions_patch(patch_text: str) -> list[str]:
                     f"XNU osfmk/arm/machine_routines.h #define macro (rename e.g. CleanFn/InvFn)"
                 )
                 break
+    return errors
+
+
+def check_turnip_metal_texture_usage_patch(patch_text: str) -> list[str]:
+    """Ensure TurnipMetal Texture.mm resolves MTLTextureUsageUnknown (0) to 0x17 in -(MTLTextureUsage)usage
+    without mutating internal _shape.usage (which breaks UBWC anyView & YCbCr/XR read-only surfaces, Pitfall #61)."""
+    errors: list[str] = []
+    sec = _extract_patch_section(patch_text, "userland/metal/driver/Texture.mm")
+    if not sec:
+        return ["TURNIP METAL USAGE GUARD: missing userland/metal/driver/Texture.mm in elden patch (Pitfall #61)"]
+    added = _active_diff_code(sec, added_only=True)
+    for tok in (
+        "_shape.usage ?:",
+        "MTLTextureUsageShaderRead",
+        "MTLTextureUsageShaderWrite",
+        "MTLTextureUsageRenderTarget",
+        "MTLTextureUsagePixelFormatView",
+    ):
+        if tok not in added:
+            errors.append(
+                f"TURNIP METAL USAGE GUARD: userland/metal/driver/Texture.mm missing '{tok}' in -(MTLTextureUsage)usage (Pitfall #61)"
+            )
+    if re.search(r"\.usage\s*=\s*descriptor\.usage\s*\?:", added):
+        errors.append(
+            "TURNIP METAL USAGE GUARD: do not overwrite _shape.usage in shapeOf() (breaks UBWC anyView & coded YCbCr/XR surfaces)"
+        )
+    return errors
+
+
+def check_camera_auto_rotate_patch(patch_text: str) -> list[str]:
+    """Ensure ErhaiCameraExtension.m follows live built-in display 90/270 rotation via cfprefsd
+    and keeps unified TB322FC parity (rotate180=0 at 270 deg, rotate180=1 at 90 deg for BOTH front & rear, Pitfall #62)."""
+    errors: list[str] = []
+    sec = _extract_patch_section(patch_text, "userland/camera-extension/ErhaiCameraExtension.m")
+    if not sec:
+        return ["CAMERA AUTO-ROTATE GUARD: missing userland/camera-extension/ErhaiCameraExtension.m in elden patch (Pitfall #62)"]
+    added = _active_diff_code(sec, added_only=True)
+    for tok in (
+        "erhaiPreferredAutoRotate",
+        "erhaiBuiltinDisplayRotationDeg",
+        "erhaiEffectiveRotate180",
+        "com.apple.windowserver.displays",
+        "4E474F50-4449-5350-0000-000000008750",
+        "erhaiIspDenoiseReset",
+        "erhaiIspRenderCoreChromatix",
+    ):
+        if tok not in added:
+            errors.append(
+                f"CAMERA AUTO-ROTATE GUARD: ErhaiCameraExtension.m missing '{tok}' (Pitfall #62)"
+            )
     return errors
 
 

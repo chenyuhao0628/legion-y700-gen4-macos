@@ -1,9 +1,9 @@
 diff --git a/boards/elden/board.toml b/boards/elden/board.toml
 new file mode 100644
-index 0000000..c44366c
+index 0000000..45b704e
 --- /dev/null
 +++ b/boards/elden/board.toml
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,481 @@
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +# Verified board contract for Lenovo Legion Y700 Gen 4 (TB322FC / elden / SM8750P 16+512).
 +# Every numeric value below comes from verified TB322FC DTB06/DTBO51, rawprogram0/4.xml,
@@ -442,6 +442,7 @@ index 0000000..c44366c
 +sbu_mux = "none-elden-ptn3222"
 +sbu_i2c_bus = 0
 +sbu_i2c_address = 0x0
++hs_mux_gpio = 29
 +trace_sdam_offset = 0x72
 +pon_log_ppids = [0x074, 0x075]
 +

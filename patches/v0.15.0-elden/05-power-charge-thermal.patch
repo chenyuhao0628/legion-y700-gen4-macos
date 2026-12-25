@@ -1383,7 +1383,7 @@ index 0000000..fe00013
 +
 +} // namespace erhaipower
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
-index 1287eca..108fa09 100644
+index 1287eca..45a96c4 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
 +++ b/drivers/soc/power/ErhaiPower.cpp
 @@ -14,6 +14,8 @@
@@ -1408,7 +1408,46 @@ index 1287eca..108fa09 100644
  // Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
  // keeps the SMC pair in one snapshot.
  static uint64_t chargeState;
-@@ -248,6 +256,7 @@ struct Session {
+@@ -53,6 +61,8 @@ static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
+ static uint32_t relinks;
+ static IOLock *snapshotLock;
+ static Sm8750UsbcObservation observation;
++static Sm8750UsbcObservation observationOther;
++static uint32_t observationOtherPresence;
+ static uint32_t observationGeneration;
+ static uint32_t observationPD;
+ // The charge pump driver's side (PumpLink.h). The wake-up is set without a lock, so the pump can attach before this
+@@ -80,6 +90,7 @@ struct PenLinkState {
+ static PenLinkState penLink;
+ static erhaipower::UsbcWakeSlot usbcWake;
+ static erhaipower::UsbcWakeTracker usbcWakeTracker;
++static erhaipower::UsbcWakeTracker usbcWakeTrackerOther;
+ // While a pump session is wanted or closing the battery manager is read this often: the session takes the gauge
+ // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
+ constexpr uint64_t pumpPeriodMs = 250;
+@@ -95,6 +106,21 @@ extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
+     IOLockUnlock(lock);
+ }
+ 
++extern "C" void sm8750_usbc_observation_other(Sm8750UsbcObservation *out) {
++    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
++    *out = {};
++    if (!lock) return;
++    uint32_t pd;
++    if (sm8750_qrtr_charger_pd(&pd) != pdUp) return;
++    IOLockLock(lock);
++    if (runtime.up && pd == observationPD) *out = observationOther;
++    IOLockUnlock(lock);
++}
++
++extern "C" uint32_t sm8750_usbc_other_presence(void) {
++    return __atomic_load_n(&observationOtherPresence, __ATOMIC_ACQUIRE);
++}
++
+ // Every field, so a change of any reaches the other side: a field added to ChargePump.h is added here too.
+ static void wakePump() {
+     __atomic_add_fetch(&pumpLink.calls, 1, __ATOMIC_SEQ_CST);
+@@ -248,6 +274,7 @@ struct Session {
      Sm8750ChargeContract contract;
      UsbcPanState port;
      ChargeModel model;
@@ -1416,7 +1455,7 @@ index 1287eca..108fa09 100644
  };
  static Session session;
  static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
-@@ -263,19 +272,29 @@ static void connector(uint64_t now);
+@@ -263,19 +290,29 @@ static void connector(uint64_t now);
  static Facts facts(uint64_t now);
  static void reset(uint32_t epoch, uint32_t pd, bool ready) {
      ChargeModel model = session.model;
@@ -1449,7 +1488,7 @@ index 1287eca..108fa09 100644
      session.port.enable = ready && portEvents;
      ++observationGeneration;
      session.subscribe = ready; session.firstQuery = true;
-@@ -321,11 +340,28 @@ static const struct { const char *name; int id; bool signedValue; } measurements
+@@ -321,11 +358,28 @@ static const struct { const char *name; int id; bool signedValue; } measurements
      {"FirmwareChargeLimitUA", PbmChargeLimit, false},
      {"PPSStatusRaw", PbmUsbPpsStatus, false},
      {"PPSGrantMA", PbmUsbPpsMax, false},
@@ -1478,7 +1517,7 @@ index 1287eca..108fa09 100644
  }
  // USB property 33, the PPS source's status as PD reports it: output voltage in 20 mV (bits 15:0) and current in
  // 50 mA (bits 23:16), all ones when the source does not report it.
-@@ -344,6 +380,7 @@ static void connector(uint64_t now) {
+@@ -344,6 +398,7 @@ static void connector(uint64_t now) {
      flag("ConnectorStatusKnown", status); flag("AdapterContractKnown", known);
      number("SourcePDOOrigin", c.pdo_origin); number("UCSIStage", c.stage); number("UCSIError", (uint32_t)c.last_error);
      number("UCSITimeouts", c.timeouts); number("UCSIReadReplies", c.read_replies);
@@ -1486,7 +1525,7 @@ index 1287eca..108fa09 100644
      number("UCSIStatusUptimeMS", c.updated_ms, 64);
      if (status) {
          flag("USBConnected", c.connected); flag("USBSink", c.connected && c.sink);
-@@ -383,7 +420,39 @@ static void sample(uint64_t now) {
+@@ -383,7 +438,39 @@ static void sample(uint64_t now) {
      view.modelKnown = usbDecided;
      view.online = m.online;
      view.holding = m.holdSince;
@@ -1526,7 +1565,7 @@ index 1287eca..108fa09 100644
      static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
                    uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
                    uint8_t(Supply::Qc9) == PathQc9, "ChargePath matches Supply::Path");
-@@ -603,7 +672,7 @@ static void keepAwake(bool want) {
+@@ -603,7 +690,7 @@ static void keepAwake(bool want) {
  
  /* One decision per finished battery manager cycle, never with a write in
   * flight, and only on a cycle that started after the last write ended. */
@@ -1535,7 +1574,7 @@ index 1287eca..108fa09 100644
      Session &s = session;
      PbmState &b = s.battery;
      ChargeModel &m = s.model;
-@@ -633,6 +702,131 @@ static void charge(uint64_t now) {
+@@ -633,6 +720,131 @@ static void charge(uint64_t now) {
      telemetry(clock);
  }
  
@@ -1667,7 +1706,7 @@ index 1287eca..108fa09 100644
  static void pump(uint64_t now) {
      Session &s = session;
      PbmState &b = s.battery;
-@@ -644,7 +838,10 @@ static void pump(uint64_t now) {
+@@ -644,7 +856,10 @@ static void pump(uint64_t now) {
      pumpLink.recheck = false;
      refreshNow = false;
      IOLockUnlock(runtime.lock);
@@ -1679,7 +1718,7 @@ index 1287eca..108fa09 100644
      if (portEvents) {
          uint8_t pending = s.port.pending;
          uint8_t enable = s.port.enable;
-@@ -674,7 +871,8 @@ static void pump(uint64_t now) {
+@@ -674,7 +889,8 @@ static void pump(uint64_t now) {
          if (slow) s.slowRefresh = now + 60000;
      }
      if (now >= s.contractRefresh) {
@@ -1689,7 +1728,7 @@ index 1287eca..108fa09 100644
      }
      /* One UCSI transport timeout quarantines the contract until the link is
       * rebuilt. Rebuild it 30 s later, then at doubling intervals up to 8 min
-@@ -686,7 +884,7 @@ static void pump(uint64_t now) {
+@@ -686,7 +902,7 @@ static void pump(uint64_t now) {
          }
          if (now >= relinkAt) {
              sm8750_contract_link(&c, true);
@@ -1698,7 +1737,7 @@ index 1287eca..108fa09 100644
              ++relinks; relinkAt = 0;
          }
      } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
-@@ -697,6 +895,17 @@ static void pump(uint64_t now) {
+@@ -697,6 +913,17 @@ static void pump(uint64_t now) {
      // Decide first, so what is published is what was decided on this cycle.
      const bool completed = b.cycles_done != s.completed;
      s.completed = b.cycles_done;
@@ -1716,7 +1755,7 @@ index 1287eca..108fa09 100644
      charge(now);
      if (completed) sample(now);
      /* If UCSI lacks GET_PDOS, read the board's source objects between two
-@@ -715,6 +924,7 @@ static void pump(uint64_t now) {
+@@ -715,6 +942,7 @@ static void pump(uint64_t now) {
          unsigned n = sm8750_contract_next(&c, now, bytes);
          if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
      }
@@ -1724,7 +1763,7 @@ index 1287eca..108fa09 100644
      if (!s.readingPdos && (!verify || s.attemptedPdos)) {
          unsigned n = pagani_bm_next(&b, bytes);
          if (n) {
-@@ -733,7 +943,7 @@ static void pump(uint64_t now) {
+@@ -733,7 +961,7 @@ static void pump(uint64_t now) {
   * percent, the temperature rounded to 0.1 C; no voltage, an impossible
   * capacity or the firmware's invalid current is no reading). A changed want
   * wakes the pump thread, outside the lock. */
@@ -1733,8 +1772,13 @@ index 1287eca..108fa09 100644
      const PbmState &b = session.battery;
      const int32_t *v = b.value;
      auto has = [&](int field) { return pagani_bm_has(&b, field) != 0; };
-@@ -776,7 +986,7 @@ static void publishPresence() {
+@@ -774,9 +1002,12 @@ static void publishPresence() {
+     }
+     const Sm8750ChargeContract &c = session.contract;
      port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
++    const uint32_t curOther = __atomic_load_n(&observationOtherPresence, __ATOMIC_RELAXED);
++    const uint32_t nextOther = UsbcPresence::next(curOther, c.other_valid != 0, c.other_connected != 0);
++    __atomic_store_n(&observationOtherPresence, nextOther, __ATOMIC_RELEASE);
  }
  
 -static void pumpPen(bool ready, uint64_t now) {
@@ -1742,7 +1786,7 @@ index 1287eca..108fa09 100644
      IOLockLock(runtime.lock);
      const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
      IOLockUnlock(runtime.lock);
-@@ -832,27 +1042,36 @@ static void worker(void *, wait_result_t) {
+@@ -832,27 +1063,58 @@ static void worker(void *, wait_result_t) {
          }
          uint64_t now = uptimeMs();
          if (ready) pump(now);
@@ -1757,6 +1801,7 @@ index 1287eca..108fa09 100644
 +        if ((portEvents || ucsiObserve) && runtime.epoch == session.epoch) {
              observation = sm8750_usbc_observe(&session.contract, true, ready, now);
              observation.generation = observationGeneration;
++            observationOther = sm8750_usbc_observe_other(&session.contract, true, ready, now);
              observationPD = session.pd;
 -            erhaipower::UsbcWakeKey key = {
 -                observation.ready != 0,
@@ -1789,10 +1834,42 @@ index 1287eca..108fa09 100644
 +                for (unsigned i = 0; i < 16; ++i) key.status[i] = observation.status[i];
 +                notifyUsbc = usbcWakeTracker.observe(key);
 +            }
++            if (session.contract.cap_connectors > 1) {
++                const bool deferWakeOther = erhaipower::shouldDeferUsbcWake(
++                    ready, session.contract.linked != 0, session.contract.quarantined != 0,
++                    session.contract.other_valid != 0, session.contract.notify_pending != 0,
++                    session.contract.other_event != 0, now, session.contract.notify_ms,
++                    session.contract.other_updated_ms, SM8750_CONTRACT_FRESH_MS);
++                if (!deferWakeOther) {
++                    erhaipower::UsbcWakeKey key2 = {
++                        observationOther.ready != 0,
++                        observationOther.valid != 0,
++                        session.pd,
++                        observationOther.generation,
++                        observationOther.ucsi_version,
++                        observationOther.connector,
++                        observationOther.status_bytes,
++                        {},
++                    };
++                    for (unsigned i = 0; i < 16; ++i) key2.status[i] = observationOther.status[i];
++                    if (usbcWakeTrackerOther.observe(key2)) notifyUsbc = true;
++                }
++            }
          }
          if (notifyUsbc) {
              IOLockUnlock(runtime.lock);
-@@ -896,7 +1115,7 @@ static void worker(void *, wait_result_t) {
+@@ -861,7 +1123,9 @@ static void worker(void *, wait_result_t) {
+         }
+         if (!runtime.count && !runtime.wake) {
+             uint64_t deadline;
+-            unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
++            const bool otherWork = session.contract.cap_connectors > 1 && session.contract.initialized &&
++                                   (session.contract.other_poll || !session.contract.other_valid || session.contract.other_connector);
++            unsigned delay = !ready ? 1000 : (session.contract.stage != Sm8750ContractIdle || otherWork) ? 100 : 1000;
+             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
+             if (penWait && penWait < delay) delay = penWait;
+             const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
+@@ -896,7 +1160,7 @@ static void worker(void *, wait_result_t) {
                  if (c.reset_ms) c.reset_ms += slept;
                  if (ready && c.quarantined) {
                      sm8750_contract_link(&c, true);
@@ -1801,7 +1878,7 @@ index 1287eca..108fa09 100644
                  }
                  session.refresh = 0;
                  session.slowRefresh = 0;
-@@ -915,6 +1134,18 @@ static bool start(IOService *service) {
+@@ -915,6 +1179,18 @@ static bool start(IOService *service) {
      uint32_t events = 1;
      PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
      portEvents = events != 0;
@@ -1820,7 +1897,7 @@ index 1287eca..108fa09 100644
      unsigned bootLimit = 0;
      PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
      chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
-@@ -944,6 +1175,15 @@ static bool start(IOService *service) {
+@@ -944,6 +1220,15 @@ static bool start(IOService *service) {
      service->registerService();
      if (!erhai_smc_start(service))
          IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
@@ -1836,7 +1913,7 @@ index 1287eca..108fa09 100644
      return true;
  }
  }
-@@ -960,11 +1200,69 @@ class ErhaiPower : public IOService {
+@@ -960,11 +1245,69 @@ class ErhaiPower : public IOService {
      OSDeclareDefaultStructors(ErhaiPower)
  public:
      void stop(IOService *provider) override {
@@ -2144,7 +2221,7 @@ index 9108915..6af5b21 100644
 +};
  }
 diff --git a/drivers/soc/power/Sm8750Power/ChargeContract.h b/drivers/soc/power/Sm8750Power/ChargeContract.h
-index 40203f8..073104f 100644
+index 40203f8..ab163b5 100644
 --- a/drivers/soc/power/Sm8750Power/ChargeContract.h
 +++ b/drivers/soc/power/Sm8750Power/ChargeContract.h
 @@ -105,7 +105,7 @@ enum {
@@ -2156,16 +2233,60 @@ index 40203f8..073104f 100644
  };
  typedef struct {
      /* Published snapshot. valid means PD sink + complete source list + decoded
-@@ -127,7 +127,7 @@ typedef struct {
+@@ -127,7 +127,12 @@ typedef struct {
      uint8_t in_flight, linked, quarantined, stage, next_stage, wire, wanted, polls;
      uint8_t notify_pending;          /* unknown notification; last snapshot cannot authorize more current */
      uint8_t initialized, timeout_layer; /* 1 transport, 2 command, 3 notification, 4 reset */
 -    uint8_t connector_event, stage_connected, stage_sink, stage_pd, stage_pdos;
-+    uint8_t connector_event, other_connector, ack_other, stage_connected, stage_sink, stage_pd, stage_pdos;
++    uint8_t connector_event, other_connector, other_event, other_poll, ack_other;
++    uint8_t stage_connected, stage_sink, stage_pd, stage_pdos;
++    uint8_t other_valid, other_status_connector, other_connected, other_status_bytes;
++    uint8_t other_status_raw[16];
++    uint32_t other_flags, other_generation, other_seq;
++    uint64_t other_updated_ms;
      uint16_t stage_change, features;
      uint32_t stage_flags, stage_rdo, stage_pdo[7];
      uint32_t notifies, failures, timeouts, reads, writes, read_replies, write_replies, resets;
-@@ -201,6 +201,7 @@ static inline uint64_t sm8750_contract_stage_command(const Sm8750ChargeContract
+@@ -153,14 +158,23 @@ static inline void sm8750_contract_invalidate(Sm8750ChargeContract *c, int error
+     c->last_error = error;
+     if (new_generation) ++c->generation;
+ }
++static inline uint8_t sm8750_contract_sibling(const Sm8750ChargeContract *c) {
++    if (c->cap_connectors <= 1) return 0;
++    return c->connector == 1 ? 2u : 1u;
++}
+ static inline void sm8750_contract_link(Sm8750ChargeContract *c, int up) {
+     uint32_t generation = c->generation + 1, seq = c->seq;
++    uint32_t other_generation = c->other_generation + 1, other_seq = c->other_seq;
+     uint8_t fallback = c->pdo_fallback;
+     sm8750_contract_init(c); c->generation = generation; c->seq = seq; c->pdo_fallback = fallback;
++    c->other_generation = other_generation; c->other_seq = other_seq;
+     c->linked = (uint8_t)(up != 0); c->wanted = 0;
+     c->stage = up ? Sm8750ContractProbe : Sm8750ContractIdle;
+ }
+-static inline void sm8750_contract_refresh(Sm8750ChargeContract *c) { c->wanted = 1; }
++static inline void sm8750_contract_refresh(Sm8750ChargeContract *c) {
++    c->wanted = 1;
++    if (c->cap_connectors > 1) c->other_poll = 1;
++}
+ static inline void sm8750_contract_allow_firmware_pdos(Sm8750ChargeContract *c, int allow) {
+     c->pdo_fallback = (uint8_t)(allow != 0);
+ }
+@@ -170,8 +184,13 @@ static inline int sm8750_contract_fresh(const Sm8750ChargeContract *c, uint64_t
+ static inline int sm8750_contract_status_fresh(const Sm8750ChargeContract *c, uint64_t now_ms) {
+     return c->status_valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= SM8750_CONTRACT_FRESH_MS;
+ }
++static inline int sm8750_contract_other_fresh(const Sm8750ChargeContract *c, uint64_t now_ms) {
++    return c->other_valid && !c->notify_pending && now_ms >= c->other_updated_ms &&
++           now_ms - c->other_updated_ms <= SM8750_CONTRACT_FRESH_MS;
++}
+ static inline void sm8750_contract_fail(Sm8750ChargeContract *c, int error, int quarantine) {
+     sm8750_contract_invalidate(c, error, 0); ++c->failures;
++    c->other_valid = 0; c->other_connector = 0; c->other_event = 0; c->ack_other = 0;
+     c->in_flight = c->wire = c->wanted = c->notify_pending = 0; c->stage = Sm8750ContractIdle;
+     if (quarantine) c->quarantined = 1;
+ }
+@@ -201,6 +220,7 @@ static inline uint64_t sm8750_contract_stage_command(const Sm8750ChargeContract
          }
          case Sm8750ContractCapability: return 0x06u;
          case Sm8750ContractStatus: case Sm8750ContractVerify: return 0x12u | con;
@@ -2173,7 +2294,7 @@ index 40203f8..073104f 100644
          case Sm8750ContractPdos0: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)3 << 32) | ((uint64_t)1 << 34);
          case Sm8750ContractPdos4: return 0x10u | con | ((uint64_t)1 << 23) | ((uint64_t)4 << 24) | ((uint64_t)2 << 32) | ((uint64_t)1 << 34);
          case Sm8750ContractAck: return c->command;
-@@ -237,10 +238,19 @@ static inline uint32_t sm8750_contract_next(Sm8750ChargeContract *c, uint64_t no
+@@ -237,10 +257,24 @@ static inline uint32_t sm8750_contract_next(Sm8750ChargeContract *c, uint64_t no
          sm8750_contract_timeout(c, now_ms); return 0;
      }
      if (c->stage == Sm8750ContractIdle) {
@@ -2183,8 +2304,7 @@ index 40203f8..073104f 100644
 -        c->stage_pdos = 0; c->wire = 0;
 +        if (c->other_connector) {
 +            c->stage = Sm8750ContractDrainOther; c->wire = 0;
-+        } else {
-+            if (!c->wanted) return 0;
++        } else if (c->wanted) {
 +            c->wanted = 0;
 +            /* A clean PD status without source PDOs (e.g. UCSI 1.1 without GET_PDOS or
 +             * read-only mode) leaves status_valid=1 and last_error=SM8750_CONTRACT_RDO;
@@ -2193,11 +2313,17 @@ index 40203f8..073104f 100644
 +                ? Sm8750ContractProbe : Sm8750ContractStatus;
 +            if (!c->version) c->stage = Sm8750ContractProbe;
 +            c->stage_pdos = 0; c->wire = 0;
++        } else if (c->cap_connectors > 1 && c->initialized && (c->other_poll || !c->other_valid)) {
++            c->other_connector = sm8750_contract_sibling(c);
++            c->other_poll = 0;
++            c->stage = Sm8750ContractDrainOther; c->wire = 0;
++        } else {
++            return 0;
 +        }
      }
      if (c->wire == 2 && now_ms < c->poll_ms) return 0;
      opcode = c->stage == Sm8750ContractProbe || c->stage == Sm8750ContractNotifyRead || c->wire == 2 ? SM8750_CONTRACT_READ : SM8750_CONTRACT_WRITE;
-@@ -373,13 +383,21 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -373,13 +407,26 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
          c->wire = 2; c->poll_ms = now_ms + 200; return 1;
      }
      payload = (cci >> 8) & 255u;
@@ -2216,6 +2342,11 @@ index 40203f8..073104f 100644
 +        if (cci_con && cci_con != c->connector) {
 +            if (c->cap_connectors > 1 && cci_con <= c->cap_connectors) {
 +                c->other_connector = cci_con;
++                if (!c->other_event) {
++                    c->other_event = 1;
++                    c->other_valid = 0;
++                    ++c->other_generation;
++                }
 +            } else {
 +                sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
 +            }
@@ -2226,7 +2357,7 @@ index 40203f8..073104f 100644
      }
      notify_resolved = c->notify_pending;
      c->notify_pending = 0;
-@@ -387,11 +405,15 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -387,11 +434,15 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
          if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
              sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
          }
@@ -2247,51 +2378,140 @@ index 40203f8..073104f 100644
          return 2;   /* authorization changed; no new sample or freshness timestamp */
      }
      if (c->stage == Sm8750ContractProbe) {
-@@ -409,7 +431,10 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -409,7 +460,13 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
      }
      if (c->stage == Sm8750ContractAck) {
          if (!(cci & (1u << 29))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }
 -        if (c->command & ((uint64_t)1 << 16)) c->connector_event = 0;
-+        if (c->command & ((uint64_t)1 << 16)) {
-+            if (c->ack_other) { c->other_connector = 0; c->ack_other = 0; }
-+            else c->connector_event = 0;
++        if (c->ack_other) {
++            c->other_connector = 0;
++            c->other_event = 0;
++            c->ack_other = 0;
++        } else if (c->command & ((uint64_t)1 << 16)) {
++            c->connector_event = 0;
 +        }
          c->stage = c->next_stage; c->wire = 0;
          if (c->stage == Sm8750ContractRejected) {
              sm8750_contract_fail(c, c->pending_error, 1); return -1;
-@@ -446,6 +471,11 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
+@@ -446,6 +503,27 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
          c->cap_connectors = message[4] & 127u;
          if (c->cap_connectors < c->connector) { sm8750_contract_reject(c, SM8750_CONTRACT_CAPABILITY); return 1; }
          next = c->initialized ? Sm8750ContractStatus : Sm8750ContractEnableEvents;
 +    } else if (c->stage == Sm8750ContractDrainOther) {
 +        if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
++        {
++            uint32_t oflags = sm8750_contract_u32(message);
++            uint8_t oconn = (uint8_t)((oflags >> 19) & 1u);
++            if (c->other_valid && (c->other_status_connector != c->other_connector ||
++                c->other_connected != oconn || (c->other_flags & 0xffff0000u) != (oflags & 0xffff0000u))) {
++                ++c->other_generation;
++            }
++            c->other_status_connector = c->other_connector;
++            c->other_connected = oconn;
++            c->other_flags = oflags;
++            c->other_status_bytes = (uint8_t)(payload < 16 ? payload : 16);
++            for (i = 0; i != 16; ++i) c->other_status_raw[i] = i < payload ? message[i] : 0;
++            c->other_valid = 1;
++            c->other_updated_ms = now_ms;
++            ++c->other_seq;
++        }
 +        c->ack_other = 1;
-+        sm8750_contract_ack_stage(c, c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle, 1);
-+        return notify_resolved ? 2 : 1;
++        sm8750_contract_ack_stage(c, c->connector_event ? Sm8750ContractStatus : Sm8750ContractIdle, c->other_event != 0);
++        return 2;
      } else if (c->stage == Sm8750ContractStatus || c->stage == Sm8750ContractVerify) {
          if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
          flags = sm8750_contract_u32(message); rdo = sm8750_contract_u32(message + 4);
+diff --git a/drivers/soc/power/Sm8750Power/UsbcObservation.h b/drivers/soc/power/Sm8750Power/UsbcObservation.h
+index 48d3faa..a38e054 100644
+--- a/drivers/soc/power/Sm8750Power/UsbcObservation.h
++++ b/drivers/soc/power/Sm8750Power/UsbcObservation.h
+@@ -23,3 +23,22 @@ static inline Sm8750UsbcObservation sm8750_usbc_observe(const Sm8750ChargeContra
+     }
+     return s;
+ }
++
++static inline Sm8750UsbcObservation sm8750_usbc_observe_other(const Sm8750ChargeContract *c,
++                                                              int owned, int ready, uint64_t now_ms)
++{
++    Sm8750UsbcObservation s = {};
++    s.version = SM8750_USBC_OBSERVATION_VERSION;
++    s.owned = owned != 0;
++    s.ready = owned && ready && c->linked && c->initialized && !c->quarantined && c->cap_connectors > 1;
++    s.valid = s.ready && sm8750_contract_other_fresh(c, now_ms);
++    s.generation = c->other_generation; s.seq = c->other_seq;
++    s.updated_ms = c->other_updated_ms; s.expires_ms = c->other_updated_ms + SM8750_CONTRACT_FRESH_MS;
++    s.ucsi_version = c->version;
++    s.connector = c->other_status_connector ? c->other_status_connector : sm8750_contract_sibling(c);
++    if (s.valid) {
++        s.status_bytes = c->other_status_bytes;
++        for (unsigned i = 0; i != 16; ++i) s.status[i] = c->other_status_raw[i];
++    }
++    return s;
++}
 diff --git a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-index 7f482ec..df93788 100644
+index 7f482ec..d371f21 100644
 --- a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 +++ b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-@@ -306,4 +306,42 @@ static void asynchronousNonPd() {
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Copyright (c) 2026 Leo Zhang.
+ #include "ChargeContract.h"
++#include "UsbcObservation.h"
+ #include <cassert>
+ #include <cstdio>
+ #include <cstring>
+@@ -40,7 +41,7 @@ struct Ppm {
+     Sm8750ChargeContract c{};
+     uint64_t now=10;
+     uint64_t control=0;
+-    uint32_t status=(1u<<19)|(3u<<16);
++    uint32_t status=(1u<<19)|(3u<<16), otherStatus=0;
+     uint32_t rdo=fixedRdo(2,1600);
+     uint32_t pdos[7]={fixed(5000,3000),fixed(9000,2000),pps(3300,11000,3000),fixed(12000,1500),fixed(15000,1500),0,0};
+     unsigned count=5;
+@@ -91,8 +92,9 @@ struct Ppm {
+                 cci=1u<<31;
+                 if(cmd==6) { cci|=16u<<8; msg[0]=4; msg[4]=uint8_t(connectorCount); msg[5]=missingPdoFeature?0:16; }
+                 else if(cmd==0x12) {
++                    const unsigned reqCon=(unsigned)((control>>16)&127u);
+                     cci|=(shortStatus?8u:9u)<<8;
+-                    sm8750_contract_put32(msg,status);
++                    sm8750_contract_put32(msg,(reqCon==2 && otherStatus)?otherStatus:status);
+                     sm8750_contract_put32(msg+4,changeOnVerify&&c.stage==Sm8750ContractVerify ? fixedRdo(1,500) : rdo);
+                 } else if(cmd==0x10) {
+                     unsigned offset=(control>>24)&255;
+@@ -306,4 +308,57 @@ static void asynchronousNonPd() {
      uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
      assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
  }
 -int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
 +static void dualConnectorDrain() {
-+    Ppm p; p.connectorCount=2; for(int i=0;i<60 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
++    Ppm p; p.connectorCount=2;
++    // Connector 2 starts with a UFP peripheral connected (bit 19 connected, bit 20 provider=1, partnerType=2 UFP, USB flag)
++    p.otherStatus=(1u<<19)|(1u<<20)|(1u<<21)|(2u<<29)|(1u<<16);
++    for(int i=0;i<60 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
 +    assert(p.c.valid && p.c.status_valid && p.c.cap_connectors==2 && p.c.last_error==SM8750_CONTRACT_OK);
-+    auto gen=p.c.generation; auto seq=p.c.seq;
-+    // Sibling port (connector 2) changes: must drain GET_CONNECTOR_STATUS(2) + ACK without breaking connector 1
++    // Proactive boot poll of connector 2: must populate other_* snapshot with connector_ack=0
++    assert(!p.c.other_valid && p.connectorAcks==0);
++    assert(p.step()>0 && p.c.stage==Sm8750ContractDrainOther);
++    for(int i=0;i<30 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
++    assert(p.c.stage==Sm8750ContractIdle && p.c.other_valid && p.c.other_status_connector==2 && p.c.other_connected==1);
++    assert(p.c.other_seq==1 && p.connectorAcks==0);
++    Sm8750UsbcObservation obs2=sm8750_usbc_observe_other(&p.c,1,1,p.now);
++    assert(obs2.valid && obs2.connector==2 && sm8750_usbc_observation_fresh_any(&obs2,p.now));
++    assert(!sm8750_usbc_observation_fresh(&obs2,p.now)); // legacy fresh() still requires connector==1
++    auto gen=p.c.generation; auto seq=p.c.seq; auto oseq=p.c.other_seq; auto ogen=p.c.other_generation;
++    // Sibling port (connector 2) unplugs via CCI event: must drain GET_CONNECTOR_STATUS(2) + connector ACK=1
++    // without breaking connector 1, and update other_connected -> 0 with generation bump.
++    p.otherStatus=0x00010000u; // connected=0
 +    uint8_t notify[24]={0}; sm8750_contract_put32(notify,SM8750_CONTRACT_OWNER);
 +    sm8750_contract_put32(notify+4,1); sm8750_contract_put32(notify+8,SM8750_CONTRACT_NOTIFY);
 +    p.cciConnector=2;
 +    assert(sm8750_contract_receive(&p.c,p.now,notify,24)==1);
 +    for(int i=0;i<30 && p.c.stage!=Sm8750ContractIdle;++i) p.step();
-+    assert(p.c.stage==Sm8750ContractIdle && p.cciConnector==0 && p.c.other_connector==0);
++    assert(p.c.stage==Sm8750ContractIdle && p.cciConnector==0 && p.c.other_connector==0 && p.c.other_event==0);
 +    assert(p.c.valid && p.c.status_valid && p.c.connected && p.c.generation==gen && p.c.seq==seq);
++    assert(p.c.other_valid && p.c.other_connected==0 && p.c.other_seq==oseq+1 && p.c.other_generation>ogen);
 +    assert(p.c.last_error==SM8750_CONTRACT_OK && p.c.failures==0 && p.connectorAcks>=1);
 +    // Out-of-range connector 3 (> cap_connectors=2) must still fail with SM8750_CONTRACT_CCI
 +    p.cciConnector=3;

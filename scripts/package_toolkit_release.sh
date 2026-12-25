@@ -192,7 +192,7 @@ PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.15.0-elden/*.patc
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代 (\`TB322FC\` / \`elden\`) 工具包发布 — \`${VERSION}\`
 
-基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–16）** 构建，实机验收基线 **\`c07917cb\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
+基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–19）** 构建，实机验收基线 **\`1dad30f0\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
 
 > **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置和纯文本补丁，**不含**任何苹果 macOS 镜像或联想/高通专有固件。
 
@@ -204,7 +204,7 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
   - 工具包同步内置全新 **\`docs/TROUBLESHOOTING.md\`**，与 \`docs/USB_HOST_DEBUG_SPEC.md\` 共同作为开箱排障文档。
 - **重写面向玩家的中英双语 README（\`81fdb61\`）**：聚焦上手路径、设备支持矩阵、风险提示与刷前体检入口，降低首次折腾门槛。
 - **GitHub Actions 实跑 149/149 项上游 C/C++ ASan+UBSan 主机单测全绿（\`ea8fc7f\` / \`ebf2f2d\`）**：每次提交均在上游 \`c5dee36\` 干净应用全部 8 个补丁模块并启用 ASan+UBSan 运行 **149/149** 项 C/C++ 主机单测，与 \`verify\` 及 \`macos-tools\` 编译任务共同构成全绿 CI 门禁。
-- **继承硬件实测基线 \`KNOWN_GOOD c07917cb\`（Waves 1–16）**：完整包含原生系统设置 \`60 / 90 / 120 / 144 / 165 Hz\` 5 档刷新率与 \`s2idle\` 深睡保持、内核 DP 音频 Gate A 零回归、UFS 4.1 pri-93 高优队列（\`140K IOPS\`）、Wi-Fi 6 1-copy 直写 DMA TX、智能 VRR 与 P8 温控平滑、USB-C 主机调试 kext 闭环及 5 套 arm64 配套工具，实机自检 \`33/33\` PASS。
+- **继承硬件实测基线 \`KNOWN_GOOD 1dad30f0\`（Waves 1–19）**：完整包含短边 USB-C（\`connector 2\` / \`TLMM GPIO 29\`）动态切换 USB 2.0 Host 与长边 PD 充电自动共存（含 \`EldenStatus\` 3 档路由开关）、TurnipMetal \`MTLTextureUsageUnknown\` 修复（解决 Photo Booth 实时预览黑屏）与前后双摄 \`90°/270°\` 随屏方向实时自动旋转、原生系统设置 \`60 / 90 / 120 / 144 / 165 Hz\` 5 档刷新率与 \`s2idle\` 深睡保持、内核 DP 音频 Gate A 零回归、UFS 4.1 pri-93 高优队列（\`140K IOPS\`）、Wi-Fi 6 1-copy 直写 DMA TX、智能 VRR 与 P8 温控平滑、USB-C 主机调试 kext 闭环及 5 套 arm64 配套工具。
 
 ### 压缩包内容
 - **5 套预编译 macOS arm64 配套工具**：\`EldenStatus.app\` + \`elden-refreshd\`、\`EldenKeyboard.app\` v3.4、\`elden-ota\`、\`elden-haptic\`、\`EldenUnlock\`
@@ -215,7 +215,7 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
 
-Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–16)** and verified against hardware baseline **\`c07917cb\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
+Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–19)** and verified against hardware baseline **\`1dad30f0\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
 
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, and pure-text subsystem patches. It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
@@ -227,7 +227,7 @@ Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-
   - Newly bundles **\`docs/TROUBLESHOOTING.md\`** alongside \`docs/USB_HOST_DEBUG_SPEC.md\` inside the release archive.
 - **Rewritten Player-Facing Bilingual READMEs (\`81fdb61\`)**: streamlined onboarding, hardware capability overview, and safety-first pre-flight instructions in both Chinese and English.
 - **Verified by Live GitHub Actions CI — 149/149 C/C++ ASan+UBSan Upstream Host Tests (\`ea8fc7f\`, \`ebf2f2d\`)**: cleanly applies all 8 subsystem patches onto upstream \`c5dee36\` and passes **149/149** C/C++ ASan+UBSan host tests in CI alongside \`verify\` and \`macos-tools\`.
-- **Built on Hardware-Verified \`KNOWN_GOOD c07917cb\` (Waves 1–16)**: carries forward native 5-rate (\`60–165 Hz\`) System Settings refresh switching with \`s2idle\` persistence, DP audio Gate A zero-regression, UFS 4.1 pri-93 (\`140K IOPS\`), Wi-Fi 6 1-copy direct-DMA TX, Smart VRR & P8 thermal smoothing, USB-C host debug kexts, and \`33/33\` live tablet selfcheck PASS.
+- **Built on Hardware-Verified \`KNOWN_GOOD 1dad30f0\` (Waves 1–19)**: adds short-edge USB-C (\`connector 2\` / \`TLMM GPIO 29\`) dynamic USB 2.0 Host switching with automatic long-edge PD charging coexistence & \`EldenStatus\` 3-mode routing toggle, TurnipMetal \`MTLTextureUsageUnknown\` resolution (fixing Photo Booth black preview) plus live \`90°/270°\` display-following auto-rotate for both Front & Rear cameras, and carries forward native 5-rate (\`60–165 Hz\`) System Settings refresh switching with \`s2idle\` persistence, DP audio Gate A zero-regression, UFS 4.1 pri-93 (\`140K IOPS\`), Wi-Fi 6 1-copy direct-DMA TX, Smart VRR & P8 thermal smoothing, and USB-C host debug kexts.
 
 ### What's Included
 - **5 Pre-built macOS arm64 Companion Utilities** (ad-hoc signed): \`EldenStatus.app\` + \`elden-refreshd\`, \`EldenKeyboard.app\` v3.4, \`elden-ota\`, \`elden-haptic\`, and \`EldenUnlock\`

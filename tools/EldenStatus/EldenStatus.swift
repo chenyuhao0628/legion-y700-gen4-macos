@@ -149,6 +149,10 @@ struct EldenSnapshot {
     var shortOnline: Bool = false
     var shortPowerW: Double = 0
     var usbHostRole: String = "device"
+    var usbMuxAvailable: Bool = false
+    var usbMuxPolicyCode: Int = 0
+    var usbMuxPort: Int = 1
+    var usbMuxGpio29: Int = 0
     var usbDevices: [String] = []
 
     // Core Hardware (condensed)
@@ -337,6 +341,10 @@ struct EldenSnapshot {
 
         if let uh = IOKitReader.properties(ofClass: "Sm8750UsbHost") {
             s.usbHostRole = IOKitReader.string(uh, "sm8750-usbhost-role") ?? "device"
+            s.usbMuxAvailable = IOKitReader.bool(uh, "sm8750-usbhost-mux-available") ?? false
+            s.usbMuxPolicyCode = Int(IOKitReader.int64(uh, "sm8750-usbhost-mux-policy-code") ?? 0)
+            s.usbMuxPort = Int(IOKitReader.int64(uh, "sm8750-usbhost-mux-port") ?? 1)
+            s.usbMuxGpio29 = Int(IOKitReader.int64(uh, "sm8750-usbhost-mux-gpio29") ?? 0)
         }
         if let tr = IOKitReader.properties(ofClass: "Sm8750Torch") {
             let level = Int(IOKitReader.int64(tr, "sm8750-torch") ?? 0)
@@ -647,14 +655,17 @@ final class StatusPopoverController: NSViewController {
     private let refreshConfigPath = "/Users/Shared/elden-refresh.json"
 
     private let chargeSeg = NSSegmentedControl(labels: ["标准", "80%", "40–60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
+    private let usbMuxSeg = NSSegmentedControl(labels: ["自动", "长边", "短边"], trackingMode: .selectOne, target: nil, action: nil)
     private let torchSeg = NSSegmentedControl(labels: ["关", "低", "中", "高"], trackingMode: .selectOne, target: nil, action: nil)
     private let fwUnlockLabel = Theme.label("", size: 12, color: .secondaryLabelColor)
     private lazy var fwUnlockRow = makeFwUnlockRow()
     private lazy var chargeRow = controlRow("充电保护", symbol: "battery.75percent", control: chargeSeg,
                                             action: #selector(chargeModeChanged(_:)))
+    private lazy var usbMuxRow = controlRow("USB 路由", symbol: "cable.connector.horizontal", control: usbMuxSeg,
+                                            action: #selector(usbMuxChanged(_:)))
     private lazy var torchRow = controlRow("手电筒", symbol: "flashlight.on.fill", control: torchSeg,
                                            action: #selector(torchLevelChanged(_:)))
-    private lazy var controls = PanelSection(rows: [chargeRow, fwUnlockRow, torchRow])
+    private lazy var controls = PanelSection(rows: [chargeRow, fwUnlockRow, usbMuxRow, torchRow])
 
     private let lockOnSleepTile = ShortcutButton("熄屏上锁", symbol: "moon.fill", toggle: true)
     private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
@@ -924,7 +935,7 @@ final class StatusPopoverController: NSViewController {
         refreshRate.toolTip = s.refreshReason.isEmpty ? nil : s.refreshReason
         syncRefreshControlsFromDisk()
 
-        controls.isHidden = !s.chargeCtrlEnabled && !s.torchAvailable
+        controls.isHidden = !s.chargeCtrlEnabled && !s.torchAvailable && !s.usbMuxAvailable
         chargeRow.isHidden = !s.chargeCtrlEnabled
         if s.chargeCtrlEnabled {
             // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
@@ -938,6 +949,13 @@ final class StatusPopoverController: NSViewController {
             fwUnlockLabel.stringValue = s.fwChargeLimitPct > 0
                 ? "检测到固件 \(s.fwChargeLimitPct)% 充电保护"
                 : "检测到固件充电保护"
+        }
+        usbMuxRow.isHidden = !s.usbMuxAvailable
+        if s.usbMuxAvailable {
+            usbMuxSeg.selectedSegment = max(0, min(2, s.usbMuxPolicyCode))
+            usbMuxRow.toolTip = s.usbMuxPort == 2
+                ? "当前活动口：短边 USB 2.0 Host (GPIO29=\(s.usbMuxGpio29))"
+                : "当前活动口：长边 USB-C (GPIO29=\(s.usbMuxGpio29))"
         }
         torchRow.isHidden = !s.torchAvailable
         if s.torchAvailable {
@@ -974,6 +992,18 @@ final class StatusPopoverController: NSViewController {
             self?.update(with: EldenSnapshot.collect())
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+    }
+
+    @objc private func usbMuxChanged(_ sender: NSSegmentedControl) {
+        // Segment order: 0=auto (long priority), 1=long-only, 2=short-prefer
+        let idx = max(0, min(2, sender.selectedSegment))
+        IOKitReader.setProperty(ofClass: "Sm8750UsbHost", key: "sm8750-usbhost-mux-set", value: NSNumber(value: idx))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
         }
     }

@@ -2229,12 +2229,15 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 )
 
         # (b2) Boot-time auto-clear eldenFwCtrlClearReq = true (in static init, start(), or reset()) MUST FAIL
+        m_start_hunk = re.search(r"@@ -\d+,\d+ \+\d+,\d+ @@ static bool start\(IOService \*service\) \{\n", self.patch_text)
+        self.assertIsNotNone(m_start_hunk, "Expected ErhaiPower start() hunk in patch")
+        start_hunk_hdr = m_start_hunk.group(0)
         for label, old_tok, new_tok in (
             ("static_init", "static bool eldenFwCtrlClearReq;", "static bool eldenFwCtrlClearReq = true;"),
             (
                 "start_fn",
-                "@@ -915,6 +1134,18 @@ static bool start(IOService *service) {\n",
-                "@@ -915,6 +1134,18 @@ static bool start(IOService *service) {\n+    __atomic_store_n(&eldenFwCtrlClearReq, true, __ATOMIC_RELEASE);\n",
+                start_hunk_hdr,
+                start_hunk_hdr + "+    __atomic_store_n(&eldenFwCtrlClearReq, true, __ATOMIC_RELEASE);\n",
             ),
             (
                 "reset_fn",
@@ -2407,6 +2410,66 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             )[0],
             "warn",
         )
+
+    def test_dual_usbc_hs_mux_short_port_host_invariants(self) -> None:
+        """Issue #2 (Wave 17): enforce dual-port UCSI observation, TLMM GPIO 29 HS mux, and safe DWC3 reclaim invariants."""
+        board_toml = (REPO_ROOT / "boards/elden/board.toml").read_text()
+        self.assertIn("hs_mux_gpio = 29", board_toml)
+
+        bh_sec = self._file_section("drivers/soc/usb/host/board-header.py")
+        self.assertIn("hsMuxGpio", bh_sec)
+
+        cc_sec = self._file_section("drivers/soc/power/Sm8750Power/ChargeContract.h")
+        self.assertIn("Sm8750ContractDrainOther", cc_sec)
+        self.assertIn("other_status_raw", cc_sec)
+        self.assertIn("sm8750_contract_other_fresh", cc_sec)
+
+        ep_sec = self._file_section("drivers/soc/power/ErhaiPower.cpp")
+        self.assertIn("sm8750_usbc_observation_other", ep_sec)
+        self.assertIn("sm8750_usbc_other_presence", ep_sec)
+
+        mux_sec = self._file_section("drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h")
+        self.assertIn("setHsMuxLevel", mux_sec)
+        self.assertIn("decideMuxTarget", mux_sec)
+        self.assertIn("MuxPortLatch", mux_sec)
+
+        uh_sec = self._file_section("drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
+        self.assertIn("sm8750-usbhost-mux-set", uh_sec)
+        self.assertIn("sm8750_usbhost_mux", uh_sec)
+        self.assertIn("restored -> low/long before reclaim", uh_sec)
+
+        status_swift = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text()
+        self.assertIn("sm8750-usbhost-mux-set", status_swift)
+        self.assertIn("sm8750-usbhost-mux-policy-code", status_swift)
+
+    def test_turnip_metal_texture_usage_unknown_resolution_guard(self) -> None:
+        """Wave 18 (Pitfall #61): AdrenoTexture -usage must resolve MTLTextureUsageUnknown (0) to 0x17 without mutating _shape.usage."""
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_turnip_metal_texture_usage_patch(patch_all), [])
+        # Counterexample 1: missing Texture.mm patch
+        self.assertTrue(vr.check_turnip_metal_texture_usage_patch(""))
+        # Counterexample 2: returning raw _shape.usage (0x0) breaks CoreImage CIRenderDestination
+        bad_raw = (
+            "diff --git a/userland/metal/driver/Texture.mm b/userland/metal/driver/Texture.mm\n"
+            "+- (MTLTextureUsage)usage { return _shape.usage; }\n"
+        )
+        self.assertTrue(vr.check_turnip_metal_texture_usage_patch(bad_raw))
+        # Counterexample 3: mutating shapeOf() descriptor.usage breaks UBWC anyView & coded YCbCr/XR surfaces
+        bad_shape = (
+            "diff --git a/userland/metal/driver/Texture.mm b/userland/metal/driver/Texture.mm\n"
+            "+        .usage = descriptor.usage ?: (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |\n"
+            "+                                      MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView),\n"
+            "+- (MTLTextureUsage)usage { return _shape.usage ?: (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView); }\n"
+        )
+        self.assertTrue(vr.check_turnip_metal_texture_usage_patch(bad_shape))
+
+    def test_camera_cmio_auto_rotate_90_270_parity_guard(self) -> None:
+        """Wave 19 (Pitfall #62): ErhaiCameraExtension.m must follow live 90/270 display rotation via cfprefsd for both sensors."""
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_camera_auto_rotate_patch(patch_all), [])
+        self.assertTrue(vr.check_camera_auto_rotate_patch(""))
+        ext_sec = self._file_section("userland/camera-extension/ErhaiCameraExtension.m")
+        self.assertIn("deg == 90u || deg == 180u", ext_sec)
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

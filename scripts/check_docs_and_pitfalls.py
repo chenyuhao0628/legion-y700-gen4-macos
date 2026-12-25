@@ -644,6 +644,8 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             errors.extend(_vr.check_elden_charge_limit_patch(patch_all))
             errors.extend(_vr.check_touch_se4_dma_patch(patch_all))
             errors.extend(_vr.check_aw88461_audio_patch(patch_all))
+            errors.extend(_vr.check_turnip_metal_texture_usage_patch(patch_all))
+            errors.extend(_vr.check_camera_auto_rotate_patch(patch_all))
         launchd_roots = [repo_root / "scripts", repo_root / "tools"]
         if workspace_root is not None:
             launchd_roots.append(workspace_root.resolve() / "elden-9008/scripts")

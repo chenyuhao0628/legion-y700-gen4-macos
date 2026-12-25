@@ -767,3 +767,29 @@ guards = [
   "test_verify_release.py::test_upstream_host_tests_ci_wiring_and_cli_contract",
   "test_verify_release.py::test_selfcheck_unlock_hygiene_and_presleep_cli_flags",
 ]
+
+[[pitfalls]]
+id = 61
+workspace_ids = [63]
+severity = "P1"
+subsystem = "turnip_metal_texture_usage_unknown"
+summary = "TurnipMetal AdrenoTexture -(MTLTextureUsage)usage returned raw _shape.usage (0x0 = MTLTextureUsageUnknown) for textures created with descriptor.usage == 0 (including QuartzCore CAMetalLayer drawables when framebufferOnly=NO). Apple AGX Metal resolves MTLTextureUsageUnknown to 0x17 (ShaderRead|ShaderWrite|RenderTarget|PixelFormatView); returning 0 caused Core Image -[CIRenderDestination initWithMTLTexture:commandBuffer:] to reject every Photo Booth preview frame ('texture usage must include MTLTextureUsageShaderWrite' -> black window while ControlCenter AVSampleBufferDisplayLayer preview still worked). Resolve MTLTextureUsageUnknown -> 0x17 ONLY in -(MTLTextureUsage)usage while keeping internal _shape.usage untouched so UBWC anyView and coded YCbCr/XR read-only surfaces stay intact."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_turnip_metal_texture_usage_patch",
+  "check_docs_and_pitfalls.py::run_checks",
+  "test_verify_release.py::test_turnip_metal_texture_usage_unknown_resolution_guard",
+]
+
+[[pitfalls]]
+id = 62
+workspace_ids = [64]
+severity = "P1"
+subsystem = "camera_cmio_auto_rotate_90_270"
+summary = "On TB322FC (Front GC08A8 mount=270, Rear S5KJNS mount=90), both sensors read out upright with rotate180=0 at 270-deg landscape and rotate180=1 at 90-deg landscape. Static per-sensor rotate180 inverted cameras whenever the user rotated between 90-deg and 270-deg landscape, and XORing the legacy mixed base (front=1, rear=0) fixed front while flipping rear upside-down. ErhaiCameraExtension.m must poll built-in display (4E474F50-4449-5350-0000-000000008750) Rotation from cfprefsd (com.apple.windowserver.displays DisplayAnyUserSets/DisplaySets, external DP aware via Sm8750Dp EldenDpStage), apply unified TB322FC parity (rotate180 = (deg==90||deg==180)?1:0) through erhaiIspRenderCoreChromatix (keeping 17x13 LSC & Bayer phase synced), and reset erhaiIspDenoiseReset on mid-stream flips; never add horizontal mirroring in driver (Photo Booth mirrors live preview itself)."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_camera_auto_rotate_patch",
+  "check_docs_and_pitfalls.py::run_checks",
+  "test_verify_release.py::test_camera_cmio_auto_rotate_90_270_parity_guard",
+]

@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-25"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "c07917cb"
+baseline_sha8 = "1dad30f0"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -84,8 +84,8 @@ priority = "P1"
 status = "done"
 risk = "medium"
 scope = ["kernel"]
-title = "Long-Edge USB-C xHCI Host & Dual-Port Coexistence (with DBG1/DBG3 Fallback)"
-summary = "DONE (64ad04b7 -> 77a9eac4 #110): External NXP PTN3222 (@0x4f) + TLMM GPIO29 mux on usb@a600000 supports dynamic long-edge USB-C xHCI host mode coexisting with short-edge charging, auto-reverts to ERHAIDBG1/ERHAIDBG3/en1 CDC-NCM PC debugging, and includes +4 on-demand Apple USB Ethernet/DriverKit/BPF/Billboard KC kexts (102 kept, +65.5 KB) + docs/USB_HOST_DEBUG_SPEC.md; USB 3.0 SuperSpeed cleanly deferred to v0.16.0 rebase."
+title = "Dual USB-C xHCI Host (Long-Edge + Short-Edge GPIO29 Mux) & DBG1/DBG3 Fallback"
+summary = "DONE (64ad04b7 -> c30a4683 #113): External NXP PTN3222 (@0x4f) + dynamic TLMM GPIO 29 HS mux on usb@a600000 supports USB-C xHCI host on BOTH long-edge (connector 1) and short-edge (connector 2, 3-mode auto/long/short via EldenStatus/sysctl, auto-coexisting with long-edge PD charging via UCSI partnerFlags discrimination), auto-reverts to ERHAIDBG1/ERHAIDBG3/en1 CDC-NCM PC debugging, and includes +4 on-demand Apple USB Ethernet/DriverKit/BPF/Billboard KC kexts (102 kept, +65.5 KB) + docs/USB_HOST_DEBUG_SPEC.md; USB 3.0 SuperSpeed cleanly deferred to v0.16.0 rebase."
 references = [
   "repo:boards/elden/board.toml ([usb.repeater], [usb.host])",
   "upstream:drivers/soc/usb",

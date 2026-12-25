@@ -2,7 +2,7 @@
 
 > **Target**: Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`, SM8750P 16 GB + 512 GB, macOS 27.3)
 > **Original Pre-Optimization Baseline (`#78`)**: `062b5775` (`27/27` live selfcheck PASS, cold boot to Dock `15.96 s`, `s2idle state=3` `~0.38%/hr`, 60 Hz idle `3.02 W` / 165 Hz `5.78 W`, Adreno 830 Metal `1,757 GFLOPS` / `45.3 GB/s`, AP501U SPI read mean `1008 us`, touch cold-wake reload `357-451 ms`)
-> **Current Promoted `KNOWN_GOOD`**: `c07917cb` (`v0.15.0` TurnipMetal `c5dee36` + Waves 1–16, `gpu_touch_wifi_usb_s4b6b_dpuflip`, `33/33` live selfcheck PASS, `219`-file patch series, Pitfalls `#1–#60`, automated Python + C++ ASan/UBSan host test gates)
+> **Current Promoted `KNOWN_GOOD`**: `1dad30f0` (`v0.15.0` TurnipMetal `c5dee36` + Waves 1–19, `gpu_touch_wifi_usb_s4b6b_dpuflip`, `33/33` live selfcheck PASS, `224`-file patch series, Pitfalls `#1–#62`, automated Python + C++ ASan/UBSan host test gates)
 > **Machine-Checked Truth**: `config/roadmap.toml` (`perf_refreshd_wakeups` .. `perf_dpu_ubwc_overlay`), `elden_state.toml` (`[[roadmap]]`), `config/experiments.jsonl`, `config/pitfall_registry.toml`.
 > **Discipline**: Single-variable A/B validation on hardware, strict compliance with `config/pitfall_registry.toml`, ASan/UBSan host unit tests where applicable, and ledger recording in `config/experiments.jsonl`.
 
@@ -118,9 +118,9 @@ Items are ordered by **ROI (Impact vs. Engineering Risk)** across three tiers an
 
 ---
 
-## 4. Empirical Verification Ledger (Live `c07917cb`)
+## 4. Empirical Verification Ledger (Live `1dad30f0`)
 
-All changes below were verified single-variable A/B on live TB322FC hardware (current promoted `c07917cb`: `33/33` live selfcheck PASS, `0 FAIL`, `0` GPU/SMMU/Wi-Fi/DPU/Battery faults, `219` files 100% byte-identical across the 8 split patches in `patches/v0.15.0-elden/`):
+All changes below were verified single-variable A/B on live TB322FC hardware (current promoted `1dad30f0`: `33/33` live selfcheck PASS, `0 FAIL`, `0` GPU/SMMU/Wi-Fi/DPU/Battery faults, `224` files 100% byte-identical across the 8 split patches in `patches/v0.15.0-elden/`):
 
 * **P1 (`c020ecfe`, Exp `#79`)**: `elden-refreshd` steady-state writes to `/Users/Shared/elden-refresh-state.json` dropped from **4 atomic rewrites / 6 s (~2,400/hr) -> 0 / 6 s**; daemon CPU dropped from **`0.4%` (`12.85 s`) -> `0.0%` (`0.02 s`)**; `165/120/60 Hz` VRR transitions verified live.
 * **P2a (`50c49c68`, Exp `#80`)**: `sm8750-gpu-llcc=1` activated `LLCC_GPU` SCID 9 (`5632 KiB`) + `LLCC_GPUHTW` SCID 11 (`512 KiB`) with `ISLAND1` SCID 12 intact (`0x7fffffff`). Single-dispatch Metal sweep: `256 KiB = 218.7 GB/s`, `2 MiB = 197.5–348.2 GB/s`, `4 MiB = 78.4–78.7 GB/s` (**+26%** over `64 MiB` LPDDR5X `62.4 GB/s`). Verified `sm8750-gpu-cohtest=1` **must remain enabled** to prove SMMU IO coherence for GPU-writable shared buffers.

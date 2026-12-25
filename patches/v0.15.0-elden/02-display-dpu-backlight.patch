@@ -1605,6 +1605,26 @@ index 0000000..7694ca5
 +};
 +
 +#endif // SM8750_DPU_DP_CLIENT_H
+diff --git a/drivers/common/include/Sm8750UsbcContract.h b/drivers/common/include/Sm8750UsbcContract.h
+index be6dbde..cfa6fba 100644
+--- a/drivers/common/include/Sm8750UsbcContract.h
++++ b/drivers/common/include/Sm8750UsbcContract.h
+@@ -36,7 +36,15 @@ static inline int sm8750_usbc_observation_fresh(const Sm8750UsbcObservation *s,
+            s->connector == 1 && s->status_bytes >= 9 && s->status_bytes <= 16 &&
+            now_ms >= s->updated_ms && now_ms <= s->expires_ms;
+ }
++static inline int sm8750_usbc_observation_fresh_any(const Sm8750UsbcObservation *s, uint64_t now_ms)
++{
++    return s->version == SM8750_USBC_OBSERVATION_VERSION && s->owned && s->ready && s->valid &&
++           s->connector >= 1 && s->connector <= 127 && s->status_bytes >= 9 && s->status_bytes <= 16 &&
++           now_ms >= s->updated_ms && now_ms <= s->expires_ms;
++}
+ void sm8750_usbc_observation(Sm8750UsbcObservation *out);
++void sm8750_usbc_observation_other(Sm8750UsbcObservation *out);
++uint32_t sm8750_usbc_other_presence(void);
+ 
+ #ifdef __cplusplus
+ }
 diff --git a/drivers/soc/display/NativeGopDisplay/GopRefresh.h b/drivers/soc/display/NativeGopDisplay/GopRefresh.h
 index 038723e..aa172f1 100644
 --- a/drivers/soc/display/NativeGopDisplay/GopRefresh.h

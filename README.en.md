@@ -27,7 +27,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="macOS About This Mac screenshot on Lenovo Legion Y700 Gen 4" width="88%" /><br/>
-  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Stable build <code>c07917cb</code></sub>
+  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Stable build <code>1dad30f0</code></sub>
 </p>
 
 </div>
@@ -91,7 +91,7 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this prompt and let it inspect your device read-only first, then guide you step by step according to your storage size and ZUXOS version:
 
 ```text
-Help me set up or update native macOS (v0.15.0 / c07917cb) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
+Help me set up or update native macOS (v0.15.0 / 1dad30f0) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
 Read docs/TROUBLESHOOTING.md, SECURITY.md, docs/DEVELOPERS.md, and config/elden_config.toml first, run read-only checks (scripts/elden-sign-boot.py inspect and scripts/check_firmware_pins.py) to confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and walk me through building, verifying, and updating step by step.
 ```
 

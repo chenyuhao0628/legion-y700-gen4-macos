@@ -516,7 +516,7 @@ run_cxx power_reserve -Idrivers/soc/power drivers/soc/power/tests/reserve.cpp
 run_cxx power_telemetry -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/telemetry.cpp
 run_cxx power_source -Idrivers/soc/power/tests/power-source -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/power-source/power_source.cpp
 run_cxx power_seam -Idrivers/soc/power -Idrivers/soc/power/pump -Idrivers/soc/power/protocol drivers/soc/power/tests/seam.cpp
-run_cxx power_ucsi_contract -Idrivers/soc/power/Sm8750Power drivers/soc/power/Sm8750Power/tests/contract_host.cpp
+run_cxx power_ucsi_contract -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 run_cxx power_ucsi_init -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/contract_init_host.cpp
 run_cxx adsp_trace -Idrivers/soc/power/Sm8750Power drivers/soc/power/Sm8750Power/tests/trace_host.cpp
 run_cxx adsp_observe -Idrivers/soc/power/Sm8750Power -Idrivers/common/include drivers/soc/power/Sm8750Power/tests/observe_host.cpp
@@ -561,6 +561,7 @@ run_cxx usb_host_dock_power -I"$OUT/gen-elden" -Idrivers/common/include -Idriver
 run_cxx usb_host_session -I"$OUT/gen-elden" -Idrivers/common/include -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power -Idrivers/common/smmu drivers/soc/usb/host/tests/host_session.cpp
 run_cxx usb_host_lpm_ucsi -Idrivers/soc/power -Idrivers/soc/power/Sm8750Power drivers/soc/usb/host/tests/lpm_ucsi.cpp
 run_cxx usb_host_ucsi -I"$OUT/gen-elden" -Idrivers/common/include -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
+run_cxx usb_host_mux -I"$OUT/gen-elden" -Idrivers/common/include -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
 run_cxx usb_host_smmu_identity -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/smmu drivers/soc/usb/host/Sm8750UsbHost/tests/smmu_identity_host.cpp
 run_cxx usb_host_survey -I"$OUT/gen-elden" -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/host/Sm8750UsbHost/tests/usbhost_host.cpp
 run_cxx usb_host_xhci -I"$OUT/gen-elden" -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/smmu drivers/soc/usb/host/Sm8750UsbHost/tests/xhcihost_host.cpp

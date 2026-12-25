@@ -436,6 +436,7 @@ tuning = []
 sbu_mux = "none-elden-ptn3222"
 sbu_i2c_bus = 0
 sbu_i2c_address = 0x0
+hs_mux_gpio = 29
 trace_sdam_offset = 0x72
 pon_log_ppids = [0x074, 0x075]
 
