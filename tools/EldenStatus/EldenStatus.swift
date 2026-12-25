@@ -12,20 +12,52 @@ import QuartzCore
 import SystemConfiguration
 import notify
 
-// MARK: - Direct IOKit Reader (zero fork overhead)
+// MARK: - Direct IOKit Reader (cached service handles, zero fork overhead)
 
+@MainActor
 enum IOKitReader {
+    private static var serviceCache: [String: io_service_t] = [:]
+
+    private static func cachedService(for className: String) -> io_service_t {
+        if let existing = serviceCache[className], existing != IO_OBJECT_NULL {
+            return existing
+        }
+        guard let matching = IOServiceMatching(className) else { return IO_OBJECT_NULL }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        if service != IO_OBJECT_NULL {
+            serviceCache[className] = service
+        }
+        return service
+    }
+
+    private static func invalidateService(_ className: String) {
+        if let old = serviceCache.removeValue(forKey: className), old != IO_OBJECT_NULL {
+            IOObjectRelease(old)
+        }
+    }
+
     static func properties(ofClass className: String) -> [String: Any]? {
-        if let matching = IOServiceMatching(className) {
-            let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-            if service != IO_OBJECT_NULL {
-                defer { IOObjectRelease(service) }
-                var propsRef: Unmanaged<CFMutableDictionary>?
-                if IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-                   let dict = propsRef?.takeRetainedValue() as? [String: Any] {
-                    return dict
-                }
+        for attempt in 0..<2 {
+            let service = cachedService(for: className)
+            guard service != IO_OBJECT_NULL else { return nil }
+            var propsRef: Unmanaged<CFMutableDictionary>?
+            if IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+               let dict = propsRef?.takeRetainedValue() as? [String: Any] {
+                return dict
             }
+            if attempt == 0 { invalidateService(className) }
+        }
+        return nil
+    }
+
+    static func property(ofClass className: String, key: String) -> AnyObject? {
+        for attempt in 0..<2 {
+            let service = cachedService(for: className)
+            guard service != IO_OBJECT_NULL else { return nil }
+            if let prop = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
+                return prop
+            }
+            if attempt == 0 { invalidateService(className) }
         }
         return nil
     }
@@ -166,6 +198,85 @@ struct EldenSnapshot {
         return ""
     }
 
+    @MainActor
+    private static var cachedRefreshStateMtime: Double = -1
+    @MainActor
+    private static var cachedRefreshHz: Int = 0
+    @MainActor
+    private static var cachedRefreshReason: String = ""
+
+    @MainActor
+    private static func readRefreshStateCached(into s: inout EldenSnapshot) {
+        let path = "/Users/Shared/elden-refresh-state.json"
+        var st = stat()
+        let mtime: Double = (stat(path, &st) == 0)
+            ? (Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) * 1e-9)
+            : -1
+        if mtime != cachedRefreshStateMtime {
+            cachedRefreshStateMtime = mtime
+            cachedRefreshHz = 0
+            cachedRefreshReason = ""
+            if mtime >= 0,
+               let stData = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               let obj = try? JSONSerialization.jsonObject(with: stData) as? [String: Any] {
+                if let r = obj["reason"] as? String { cachedRefreshReason = r }
+                if let ah = obj["active_hz"] as? Int, ah > 0 { cachedRefreshHz = ah }
+            }
+        }
+        if !cachedRefreshReason.isEmpty { s.refreshReason = cachedRefreshReason }
+        if cachedRefreshHz > 0 { s.refreshHz = cachedRefreshHz }
+    }
+
+    @MainActor
+    static func collectMenuBar() -> EldenSnapshot {
+        var s = EldenSnapshot()
+
+        if let sb = IOKitReader.properties(ofClass: "AppleSmartBattery") {
+            s.percent = Int(IOKitReader.int64(sb, "CurrentCapacity") ?? 0)
+            s.isCharging = IOKitReader.bool(sb, "IsCharging") ?? false
+            s.externalConnected = IOKitReader.bool(sb, "ExternalConnected") ?? false
+            s.packVoltageV = Double(IOKitReader.int64(sb, "Voltage") ?? 0) / 1000.0
+            let rawAmp = IOKitReader.int64(sb, "InstantAmperage") ?? 0
+            s.packCurrentA = Double(rawAmp) / 1000.0
+            s.packPowerW = s.packVoltageV * s.packCurrentA
+            if let td = sb["PowerTelemetryData"] as? [String: Any] {
+                s.systemInW = Double(IOKitReader.int64(td, "SystemPowerIn") ?? 0) / 1000.0
+                s.systemLoadW = Double(IOKitReader.int64(td, "SystemLoad") ?? 0) / 1000.0
+            }
+        }
+
+        if let ep = IOKitReader.properties(ofClass: "ErhaiPower") {
+            if let pv = IOKitReader.int64(ep, "PackVoltageUV"), pv > 0 {
+                s.packVoltageV = Double(pv) / 1_000_000.0
+            }
+            if let nc = IOKitReader.int64(ep, "NetChargeCurrentUA") {
+                s.packCurrentA = Double(nc) / 1_000_000.0
+                s.packPowerW = s.packVoltageV * s.packCurrentA
+            }
+            s.longOnline = (IOKitReader.int64(ep, "ExternalOnline") ?? 0) != 0
+            let lv = Double(IOKitReader.int64(ep, "VBUSMicrovolts") ?? 0) / 1_000_000.0
+            let la = Double(max(0, IOKitReader.int64(ep, "IBUSMicroamps") ?? 0)) / 1_000_000.0
+            s.longPowerW = lv * la
+            if let shortOn = IOKitReader.int64(ep, "ShortPortOnline") {
+                s.shortOnline = shortOn != 0
+                let sv = Double(IOKitReader.int64(ep, "ShortPortVoltageUV") ?? 0) / 1_000_000.0
+                let sa = Double(max(0, IOKitReader.int64(ep, "ShortPortCurrentUA") ?? 0)) / 1_000_000.0
+                s.shortPowerW = sv * sa
+            }
+        }
+
+        if let role = IOKitReader.property(ofClass: "Sm8750UsbHost", key: "sm8750-usbhost-role") as? String {
+            s.usbHostRole = role
+        }
+        if let hzNum = IOKitReader.property(ofClass: "Sm8750Dpu", key: "sm8750-dpu-mode-hz") as? NSNumber,
+           hzNum.int64Value > 0 {
+            s.refreshHz = Int(hzNum.int64Value)
+        }
+        readRefreshStateCached(into: &s)
+        return s
+    }
+
+    @MainActor
     static func collect() -> EldenSnapshot {
         var s = EldenSnapshot()
 
@@ -255,15 +366,11 @@ struct EldenSnapshot {
             }
         }
 
-        if let dpu = IOKitReader.properties(ofClass: "Sm8750Dpu"),
-           let hz = IOKitReader.int64(dpu, "sm8750-dpu-mode-hz"), hz > 0 {
-            s.refreshHz = Int(hz)
+        if let hzNum = IOKitReader.property(ofClass: "Sm8750Dpu", key: "sm8750-dpu-mode-hz") as? NSNumber,
+           hzNum.int64Value > 0 {
+            s.refreshHz = Int(hzNum.int64Value)
         }
-        if let stData = try? Data(contentsOf: URL(fileURLWithPath: "/Users/Shared/elden-refresh-state.json")),
-           let obj = try? JSONSerialization.jsonObject(with: stData) as? [String: Any] {
-            if let r = obj["reason"] as? String { s.refreshReason = r }
-            if let ah = obj["active_hz"] as? Int, ah > 0 { s.refreshHz = ah }
-        }
+        readRefreshStateCached(into: &s)
         return s
     }
 }
@@ -1431,6 +1538,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let panelVC = StatusPopoverController()
     private var timer: Timer?
     private var eventMonitor: Any?
+    private var displaySleeping = false
+    private var sessionActive = true
+    private var lastMenuTitle = ""
+    private var lastMenuSymbol = ""
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -1456,9 +1568,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(togglePopover(_:)),
             name: NSNotification.Name("org.elden.EldenStatus.toggle"), object: nil
         )
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let wsnc = NSWorkspace.shared.notificationCenter
+        wsnc.addObserver(
             self, selector: #selector(frontAppChanged(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
+        lifecycleObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.setPollingSuspended(displaySleep: true) }
+            }
+        )
+        lifecycleObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.setPollingSuspended(displaySleep: true) }
+            }
+        )
+        lifecycleObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.setPollingSuspended(displaySleep: false) }
+            }
+        )
+        lifecycleObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.setPollingSuspended(displaySleep: false) }
+            }
+        )
+        lifecycleObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.setSessionActive(false) }
+            }
+        )
+        lifecycleObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.setSessionActive(true) }
+            }
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(powerStateChanged(_:)),
@@ -1467,22 +1610,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         writeRefreshHint()
 
         refresh()
-        scheduleTimer(interval: 3.0)
+        rescheduleTimer()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        timer?.invalidate()
+        timer = nil
+        let wsnc = NSWorkspace.shared.notificationCenter
+        for obs in lifecycleObservers { wsnc.removeObserver(obs) }
+        lifecycleObservers.removeAll()
         EldenLockManager.shared.stop()
     }
 
-    private func scheduleTimer(interval: TimeInterval) {
+    private func setPollingSuspended(displaySleep: Bool) {
+        displaySleeping = displaySleep
+        rescheduleTimer()
+        if !displaySleeping && sessionActive { refresh() }
+    }
+
+    private func setSessionActive(_ active: Bool) {
+        sessionActive = active
+        rescheduleTimer()
+        if !displaySleeping && sessionActive { refresh() }
+    }
+
+    private func rescheduleTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        timer = nil
+        guard !displaySleeping && sessionActive else { return }
+        let interval: TimeInterval = popover.isShown ? 1.5 : 5.0
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        t.tolerance = popover.isShown ? 0.2 : 1.0
+        timer = t
     }
 
     private func refresh() {
-        let s = EldenSnapshot.collect()
+        let s = popover.isShown ? EldenSnapshot.collect() : EldenSnapshot.collectMenuBar()
 
         if let btn = statusItem.button {
             let symName: String
@@ -1493,12 +1658,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 symName = "battery.100percent"
             }
-            btn.image = Theme.symbol(symName, size: symName == "bolt.fill" ? 11 : 12, weight: .medium)
+            if symName != lastMenuSymbol {
+                btn.image = Theme.symbol(symName, size: symName == "bolt.fill" ? 11 : 12, weight: .medium)
+                lastMenuSymbol = symName
+            }
             let wStr = String(format: "%@%.1fW", s.isCharging ? "+" : "", s.activeDisplayPowerW)
             // A figure space occupies one monospaced digit, keeping the Hz suffix in place.
             let hz = s.refreshHz < 100 ? "\u{2007}\(s.refreshHz)" : "\(s.refreshHz)"
-            btn.title = " \(s.percent)% · \(wStr) · \(hz)Hz"
-            btn.toolTip = "Legion Y700 状态控制"
+            let title = " \(s.percent)% · \(wStr) · \(hz)Hz"
+            if title != lastMenuTitle {
+                btn.title = title
+                lastMenuTitle = title
+            }
+            if btn.toolTip == nil {
+                btn.toolTip = "Legion Y700 状态控制"
+            }
         }
         if popover.isShown {
             panelVC.update(with: s)
@@ -1534,17 +1708,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let btn = statusItem.button else { return }
         if popover.isShown {
             popover.performClose(sender)
-            scheduleTimer(interval: 3.0)
+            rescheduleTimer()
             if let mon = eventMonitor { NSEvent.removeMonitor(mon); eventMonitor = nil }
         } else {
             let s = EldenSnapshot.collect()
             panelVC.update(with: s)
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
-            scheduleTimer(interval: 1.5)
+            rescheduleTimer()
             eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 Task { @MainActor in
                     self?.popover.performClose(nil)
-                    self?.scheduleTimer(interval: 3.0)
+                    self?.rescheduleTimer()
                 }
             }
         }

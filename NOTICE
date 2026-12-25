@@ -24,15 +24,17 @@ Upstream & Community Attribution
 --------------------------------
 This work stands on the shoulders of the SM8750 open-source & UniXNU community:
 
-1. yzddmr6/onepluspad-2pro-macos (pinned baseline: v0.14.1, commit f28ed30;
-   prior bring-up history on v0.14.0 commit 190aa67ffd30 preserved in git history)
+1. yzddmr6/onepluspad-2pro-macos (pinned baseline: v0.15.0, commit c5dee36;
+   prior bring-up history on v0.14.0 commit 190aa67ffd30 and v0.14.1 commit
+   f28ed30 preserved in git history)
    License: BSD-2-Clause-Patent (plus component licenses listed in upstream NOTICE)
-   Role: Core SM8750 bare-metal macOS 27.3 kernel collection linker, drivers
-   (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750UsbHost, Sm8750XhciHost,
-   Sm8750Wifi, etc.), Sm8750DisplayFollow.h / TouchDisplaySync.h / ControllerLoan.h,
-   and build pipeline.
-   The subsystem patch series in patches/v0.14.1-elden/ applies cleanly
-   on top of v0.14.1 (f28ed30) and preserves all upstream SPDX headers and attribution.
+   Role: Core SM8750 bare-metal macOS 27.3 kernel collection linker, TurnipMetal,
+   drivers (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750UsbHost,
+   Sm8750XhciHost, Sm8750Wifi, Sm8750Dpu, Sm8750Camera, NativeUfs, etc.),
+   Sm8750DisplayFollow.h / TouchDisplaySync.h / ControllerLoan.h, and build pipeline.
+   The subsystem patch series in patches/v0.15.0-elden/ (8 patches, 176 files)
+   applies cleanly on top of v0.15.0 (c5dee36) and preserves all upstream SPDX
+   headers and attribution.
 
 2. xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux
    Role: Mainline Linux device tree (DTS) and hardware bring-up reference for
@@ -44,7 +46,9 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    Role: Board-specific UniXNU reference for TB322FC (elden), including WCN7851
    Peach firmware protocol findings (HTT SRNG 56B, DP bank 0x0204, Peach 16K
    idle-link cookies, SW2WBM ringId=121, OEM-WIRE WMI extensions), AW99706
-   backlight register details, and WCN7851 Bluetooth firmware conventions.
+   backlight register details, WCN7851 Bluetooth firmware conventions, and
+   PMIC GLINK BATTMGR charge-control / Lenovo OEM 0x60 read-only property
+   semantics (EldenPmicGlink).
 
 4. GuangYiDing/OPPO-Pad-Mini-macOS-Release
    License: BSD-2-Clause-Patent
@@ -63,8 +67,23 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    concept (torch_priv.cpp), implemented cleanly in Sm8750Torch.cpp alongside
    TB322FC 2-channel 0x09 / 500 mA board adaptation.
 
-6. Droid-VM/macOS-DroidVM, lenzhang/UniXNU-xiaomipad8pro, Mesa / Turnip
+6. UniXNU/ShengUfs (https://github.com/UniXNU/ShengUfs, Copyright (c) 2026
+   blu-sharky)
+   License: BSD-2-Clause / BSD-2-Clause-Patent
+   Role: Origin of WriteBooster.h (JEDEC JESD220E/F runtime-only UFS
+   WriteBooster flag enablement), extended for TB322FC in NativeUfs with
+   read-only probe mode (native-ufs-wb=2) and Hibern8/host-reset resume guard.
+
+7. UniXNU/QcomGeniSpi
+   License: BSD-2-Clause-Patent
+   Role: SM8750 QUPv3 GENI SE-DMA hardware SPI reference alongside Linux
+   mainline (gcc-sm8750.c, spi-geni-qcom.c, qcom-geni-se.c, sm8750.dtsi),
+   used for clean-room ErhaiTouch GeniSpi.h + isolated Stage-1 SMMU SE-DMA.
+
+8. Droid-VM/macOS-DroidVM, lenzhang/UniXNU-xiaomipad8pro, Mesa / Turnip
    (Freedreno), and the broader Qualcomm SM8750 mainline Linux community.
-   Note: GC08A8 register sequences (Gc08a8Regs.h) and the SM8750 CSIPHY v2.4
-   lane table embedded in EldenCamssC2.h carry SPDX-License-Identifier:
-   GPL-2.0-only per their Linux kernel sensor/CAMSS origins.
+   Note: GC08A8 register sequences (Gc08a8Regs.h), S5KJNS register sequences
+   (S5kjnsRegs.h), and the SM8750 CSIPHY v2.4 lane table embedded in
+   EldenCamssC2.h carry SPDX-License-Identifier: GPL-2.0-only per their Linux
+   kernel sensor/CAMSS origins. All other board/ISP/AF/EEPROM/Chromatix/charge
+   headers carry SPDX-License-Identifier: BSD-2-Clause-Patent.

@@ -13,7 +13,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 54 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, `elden-pack-boot.sh`, `tests/test_verify_release.py`, and `tests/test_elden_ota.py` |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
-| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | Subsystem-split pure-text patch series (8 patches, 164 files, 0-fuzz, zero binary placeholders) on top of upstream `v0.15.0` (`c5dee36`, TurnipMetal) |
+| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | Subsystem-split pure-text patch series (8 patches, 176 files, 0-fuzz, zero binary placeholders) on top of upstream `v0.15.0` (`c5dee36`, TurnipMetal) |
 | [`SECURITY.md`](../SECURITY.md) | Hardware safety redlines, banned modules, and lossless stock Android recovery |
 
 ## Standard Build, Gate & Flash Workflow
@@ -39,10 +39,13 @@ This repository enforces hardware invariants via **executable configs, pre-flash
    ```
 5. **Build macOS companion utilities** (on macOS):
    ```bash
-   bash tools/EldenOta/build_elden_ota.sh && bash tools/EldenHaptics/build_elden_haptic.sh
+   bash tools/EldenOta/build_elden_ota.sh && bash tools/EldenHaptics/build_elden_haptic.sh && bash tools/EldenStatus/build_elden_status.sh
    ```
-   (`elden-ota` backs up to `EFI/DARWIN/BOOT.PREV.BIN` for native UEFI `macos_nvram` 2-fail auto-rollback, clears `ErhaiBootMailbox` `clear-attempts`, and clears `autoLoginUserScreenLocked` unless `--keep-screen-lock` is passed; install `tools/EldenOta/org.elden.boot-healthy.plist` once if `org.erhai.boot-healthy.plist` is absent. For subsequent updates to `EldenStatus.app`, `elden-refreshd`, or `elden-ota`, replace the binary/bundle in place and restart with `launchctl kickstart -k`—never delete/rewrite existing `LaunchAgents/*.plist` or `bootout`/`bootstrap`, so macOS BTM preserves its UUID and does not stack duplicate Background Activity alerts.)
-6. **Run all CI & consistency gates**:
+   (`elden-ota` backs up to `EFI/DARWIN/BOOT.PREV.BIN` for native UEFI `macos_nvram` 2-fail auto-rollback, clears `ErhaiBootMailbox`, and clears `autoLoginUserScreenLocked` unless `--keep-screen-lock` is passed. `EldenStatus` detects firmware 80% BATTMGR charge holds via `0x30 prop=24..26` and exposes an explicit one-click unlock via `elden-clear-fw-charge-ctrl=1` (`0x31 prop=24=0`, 0 boot auto-writes). When updating `EldenStatus.app`/`elden-refreshd`/`elden-ota`, replace in place and run `launchctl kickstart -k` without deleting existing `LaunchAgents/*.plist` so macOS BTM preserves its UUID.)
+6. **Key board boot-args & camera CLI (`KNOWN_GOOD 97fb4dea`, `32/32` live selfcheck)**:
+   - Storage / Touch / Camera AF: `native-ufs-wb=1` (0/1/2), `elden-touch-dma=1` (0/1/2/3), `elden-cam-af=1` (0/1).
+   - Camera CLI: `erhai-camera --rear|--front OUT.png [--frames N] [--focus 0..1023|--af] [--no-cal] [--no-chromatix]`, and standalone RO dump `erhai-camera --dump-eeprom rear|front [OUT.bin]`; CMIO plist kill-switches: `EepromCalibration` & `ChromatixPipeline` under `org.erhai.camera.extension`.
+7. **Run all CI & consistency gates** (`91` repo unit tests + `9` workspace guards):
    ```bash
    python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests
    ```

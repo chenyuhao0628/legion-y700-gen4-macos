@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-25"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "eeb80024"
+baseline_sha8 = "97fb4dea"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -106,7 +106,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel"]
 title = "8.8-Inch 85C Thermal Envelope, Dual USB-C NTC Telemetry & s2idle State 3 Sleep"
-summary = "DONE (bc475ec5 -> 062b5775): Calibrated 8.8-inch Sm8750Thermal 85C passive ceiling with dual USB-C connector NTC channels (usb1=0x747 Gen4, usb2=0x147 Gen3), PMK8550 RTC (sdam_offset=0xb0), and s2idle state=3 CXSD/DDR collapse (measured ~3% drain over 7h49m overnight, 87% deep-sleep residency, 15.96 s cold boot via iSCPreboot)."
+summary = "DONE (bc475ec5 -> 4f666844 #101): Calibrated 8.8-inch Sm8750Thermal 85C passive ceiling with dual USB-C connector NTC channels (usb1=0x747 Gen4, usb2=0x147 Gen3), PMK8550 RTC (sdam_offset=0xb0), s2idle state=3 CXSD/DDR collapse (~3% drain over 7h49m overnight, 87% deep-sleep residency, 15.96 s cold boot via iSCPreboot), and Wave 7C thermal pressure debounce (0 idle 0<->5 flapping, immediate 0 ms 85C HW throttle intact, Thermal safety PASS)."
 references = [
   "repo:boards/elden/board.toml ([thermal], [rtc], [sleep])",
   "repo:config/pitfall_registry.toml (Pitfalls #13, #25, #26)",
@@ -150,7 +150,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "USB-C PD/PPS Fast-Charge Survey + 80% Charge Limit & Bypass Power"
-summary = "DONE (87c269a3 -> eeb80024 #100): Verified full-SOC bypass, dual-port stock 68W PD/PPS direct-charge (~50W net, ErhaiPump banned), EldenChargeLimit.h (0x31 prop=10 {0, 13000000} uA + forced restore), RO firmware protection observer (0x30 24..26 + 0x60 28..30), Option 2A explicit one-shot 0x31 prop=24=0 clear (0 boot auto-writes, 0x61 refused), and EldenStatus 解除限充 UI (+2.33 A / +9.87 W past 80%->81% & persisted across reboot + s2idle state=3)."
+summary = "DONE (87c269a3 -> 4f666844 #100/#101): Verified full-SOC bypass, dual-port stock 68W PD/PPS direct-charge (~50W net, ErhaiPump banned), EldenChargeLimit.h (0x31 prop=10 {0, 13000000} uA + forced restore), RO firmware protection observer (0x30 24..26 + 0x60 28..30), Option 2A explicit one-shot 0x31 prop=24=0 clear (0 boot auto-writes, 0x61 refused), Wave 7A/7B UCSI+AdapterDetails dedup (60->0 UCSI dmesg spam, 7-8->0 poweradapter/30s), and Wave 7D EldenStatus idle-wakeup fix (0.9-1.8%->0.5% CPU, 0 idlew/10s) + 解除限充 UI (+2.33 A / +9.87 W past 80%->100%, persisted across reboot + s2idle state=3)."
 references = [
   "upstream:drivers/soc/power/SmcChargeLimit.h",
   "ref:unixnu-elden/docs/CHARGING-STATUS.md (BATTMGR_BAT_PROPERTY_SET 0x31 prop=10)",
@@ -663,7 +663,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel"]
 title = "P6: NT36536 / AP501U Hardware QUPv3 GENI SE4 SPI Migration"
-summary = "DONE (73b76233 #97): Migrated NT36536 touch & AP501U stylus SPI4 to SM8750 hardware QUPv3_1 GENI SE4 SE-DMA (9.6 MHz BI_TCXO/2) via isolated dynamic Stage-1 ARM SMMUv2 CB (slot=127, bank=3, asid=3, Sm8750AppsSmmuGuard, zero CB0 reuse, zero S2CR write on detach avoiding TB322FC 0x0300006e panic) with 100% automatic GPIO bit-bang + CRC-32 fallback. Cut TouchSpiReadMeanUs 1058->219 us (-79.3%, 4.83x faster), MaxUs 1751->276 us (-84.2%), and cold-wake FW reload 408->248-251 ms (-38.5%), verified across 10/10 consecutive s2idle state=3 CXSD+DDR cold wakes (6,695 DMA xfers, 0 fails, badcsum=0)."
+summary = "DONE (73b76233 -> 97fb4dea #97/#102): Migrated NT36536 touch & AP501U stylus SPI4 to SM8750 hardware QUPv3_1 GENI SE4 SE-DMA (9.6 MHz BI_TCXO/2) via isolated dynamic Stage-1 ARM SMMUv2 CB (slot=127, bank=3, asid=3, Sm8750AppsSmmuGuard, zero CB0 reuse, zero S2CR write on detach avoiding TB322FC 0x0300006e panic) with 100% automatic GPIO bit-bang + CRC-32 fallback, then added 15 KiB SE-DMA burst FW reload, XDATA page caching (99.4% hits, 3,087/3,105), AP501U clean-room 200 ms palm rejection, and TouchGeniDfs readout (FP_ARITH_OPS=0). Cut TouchSpiReadMeanUs 1058->219->127 us (-88.0%, 8.33x vs bit-bang), MaxUs 1751->276->166 us, and cold-wake FW reload 408->251->205-206 ms (-49.5%), verified across 10+1 s2idle state=3 CXSD+DDR cold wakes (3,105 real touches, 3,197 DMA xfers, 0 fails, badcsum=0)."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P6)",
   "repo:patches/v0.15.0-elden/03-touch-pen-vkbd.patch",

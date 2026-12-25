@@ -3959,8 +3959,97 @@ index 934751c..35ff443 100644
    const bool tuned = repeaterTuning(host);
    const uint8_t value = host ? kRptClk19p2 : 0;
    int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h b/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
+index 0a19978..7dd0483 100644
+--- a/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
++++ b/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
+@@ -43,6 +43,84 @@ inline bool observePort(PortWitnesses &w, const Sm8750UsbcObservation &s, uint64
+   return w.ucsiReady;
+ }
+ 
++// Filters routine steady-state UCSI refresh seq increments and transient in-flight
++// command-completion re-reads (fresh 1 -> 0 -> 1 while owned && ready in the same
++// generation) out of dmesg logging and redundant IORegistry property rewrites, while
++// emitting immediately on any real partner/power/generation/readiness change.
++struct UcsiLogState {
++  bool valid = false;
++  bool fresh = false;
++  bool owned = false;
++  bool ready = false;
++  uint32_t generation = 0;
++  uint8_t connector = 0;
++  bool connected = false;
++  bool provider = false;
++  uint8_t partnerType = 0;
++  bool hadFreshInGen = false;
++  bool needsRepublish = false;
++};
++
++struct UcsiUpdateDecision {
++  bool viewDirty = false;
++  bool logShared = false;
++  bool suppressPortLine = false;
++};
++
++inline UcsiUpdateDecision judgeUcsiObservation(UcsiLogState &st, bool fresh,
++                                               const Sm8750UsbcObservation &obs,
++                                               const sm8750ucsi::ConnectorStatus &ucsi)
++{
++  UcsiUpdateDecision d{};
++  const bool genChanged = !st.valid || obs.generation != st.generation;
++  if (genChanged) {
++    st.hadFreshInGen = false;
++    st.needsRepublish = false;
++  }
++
++  const bool transientInFlight = !fresh && st.valid && !genChanged && st.hadFreshInGen &&
++                                 obs.owned != 0 && obs.ready != 0;
++  if (transientInFlight) {
++    d.suppressPortLine = true;
++    return d;
++  }
++
++  const bool conn = fresh && ucsi.connected;
++  const bool prov = fresh && ucsi.provider;
++  const uint8_t partner = fresh ? ucsi.partnerType : 0;
++  const bool semanticChanged = !st.valid ||
++                               st.fresh != fresh ||
++                               st.owned != (obs.owned != 0) ||
++                               st.ready != (obs.ready != 0) ||
++                               genChanged ||
++                               st.connector != obs.connector ||
++                               st.connected != conn ||
++                               st.provider != prov ||
++                               st.partnerType != partner;
++  if (fresh) st.hadFreshInGen = true;
++  if (!semanticChanged) {
++    if (fresh && st.needsRepublish) {
++      st.needsRepublish = false;
++      d.viewDirty = true;
++    }
++    return d;
++  }
++
++  st.valid = true;
++  st.fresh = fresh;
++  st.owned = obs.owned != 0;
++  st.ready = obs.ready != 0;
++  st.generation = obs.generation;
++  st.connector = obs.connector;
++  st.connected = conn;
++  st.provider = prov;
++  st.partnerType = partner;
++  st.needsRepublish = false;
++  d.viewDirty = true;
++  d.logShared = true;
++  return d;
++}
++
+ struct PortView {
+   RoleDecision role;
+   bool known = false;                // some witness says whether a cable is in
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-index b8ee3ba..5910906 100644
+index b8ee3ba..42b5408 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 @@ -444,7 +444,8 @@ void reportRepeater()
@@ -3973,6 +4062,137 @@ index b8ee3ba..5910906 100644
      uint8_t value;
      if (!spmiByte(a, setting.reg, value)) { ok = false; break; }
      note("repeater tuning [%02x] = %02x (board %02x)", setting.reg, value, setting.value);
+@@ -1933,6 +1934,7 @@ void portManager(IOService *self)
+   if (ucsiOn) sm8750_usbc_wake_attach(usbcWake, nullptr);
+   if (gArgs.handoff && bootArg("sm8750-usbhost-test-loan", 0)) registerLoanSysctl();
+   Sm8750UsbcObservation previous = {};
++  UcsiLogState ucsiLog;
+   if (gArgs.uor) note("ucsi: SET_UOR disabled: Sm8750Power owns the mailbox");
+   stage(41, "port manager: running (event-driven)");
+   bool first = true;   // the properties from the start ("waiting for Sm8750Power's DSP channel")
+@@ -1959,6 +1961,7 @@ void portManager(IOService *self)
+         lastPan[2] = uint8_t(p.svid);
+       }
+     }
++    bool suppressPortLine = false;
+     if (ucsiOn) {
+       Sm8750UsbcObservation observed = {};
+       sm8750_usbc_observation(&observed);
+@@ -1966,21 +1969,26 @@ void portManager(IOService *self)
+       if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
+         if (observed.generation != previous.generation) w.panSeen = false;
+         ready = fresh;
+-        viewDirty = true;
+-        note("usb-a2c UCSI shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u [Sm8750UsbUcsiSharedA2c]",
+-             fresh, observed.owned, observed.ready, observed.generation, observed.seq, observed.connector,
+-             w.ucsi.connected, w.ucsi.provider, w.ucsi.partnerType);
++        const UcsiUpdateDecision dec = judgeUcsiObservation(ucsiLog, fresh, observed, w.ucsi);
++        if (dec.viewDirty) viewDirty = true;
++        if (dec.suppressPortLine) suppressPortLine = true;
++        if (dec.logShared) {
++          note("usb-a2c UCSI shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u [Sm8750UsbUcsiSharedA2c]",
++               fresh, observed.owned, observed.ready, observed.generation, observed.seq, observed.connector,
++               w.ucsi.connected, w.ucsi.provider, w.ucsi.partnerType);
++        }
+       }
+       previous = observed;
+     }
+     if (viewDirty) {
++      if (suppressPortLine) ucsiLog.needsRepublish = true;
+       const PortView nv = portView(w);
+       if (nv.role.role != v.role.role || nv.connected != v.connected || nv.known != v.known)
+         note("role: %s: %s%s", roleName(nv.role.role), nv.role.why,
+              !rs.enabled && nv.role.role == Role::host ? " (would switch to host: sm8750-usbhost-handoff=0)" : "");
+       v = nv;
+       publishPort(self, ucsiOn, w, v, rs, line, sizeof line);
+-      if (strcmp(line, lastLine)) {
++      if (!suppressPortLine && strcmp(line, lastLine)) {
+         note("port: %s", line);
+         strlcpy(lastLine, line, sizeof lastLine);
+       }
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp b/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
+index cadbd2f..8bf6428 100644
+--- a/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
++++ b/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
+@@ -726,9 +726,78 @@ static void sharedConnector() {
+     CHECK(!v.known && v.role.role!=Role::host && !w.ucsi.valid);
+   }
+ }
++static void testUcsiLogFilter() {
++  using namespace sm8750usbhost;
++  UcsiLogState st;
++  Sm8750UsbcObservation obs = {};
++  obs.version = SM8750_USBC_OBSERVATION_VERSION;
++  obs.connector = 1;
++  obs.ucsi_version = 0x110;
++  obs.status_bytes = 9;
++  sm8750ucsi::ConnectorStatus empty{};
++  sm8750ucsi::ConnectorStatus dfp{};
++  dfp.valid = true; dfp.connected = true; dfp.provider = false; dfp.partnerType = kUcsiDfp;
++  sm8750ucsi::ConnectorStatus ufp{};
++  ufp.valid = true; ufp.connected = true; ufp.provider = true; ufp.partnerType = kUcsiUfp;
++
++  // 1. Initial waiting state logs once.
++  auto d = judgeUcsiObservation(st, false, obs, empty);
++  CHECK(d.viewDirty && d.logShared && !d.suppressPortLine);
++  // Repeated waiting state stays quiet.
++  d = judgeUcsiObservation(st, false, obs, empty);
++  CHECK(!d.viewDirty && !d.logShared && !d.suppressPortLine);
++
++  // 2. First fresh DFP status logs once.
++  obs.owned = 1; obs.ready = 1; obs.valid = 1; obs.generation = 1; obs.seq = 1;
++  d = judgeUcsiObservation(st, true, obs, dfp);
++  CHECK(d.viewDirty && d.logShared && !d.suppressPortLine);
++
++  // 3. Steady-state periodic refresh (seq increments, identical DFP status): 0 logs, 0 IOReg rewrites.
++  obs.seq = 2;
++  d = judgeUcsiObservation(st, true, obs, dfp);
++  CHECK(!d.viewDirty && !d.logShared && !d.suppressPortLine);
++
++  // 4. Transient in-flight command-completion re-read (fresh 1 -> 0 -> 1 in same generation while ready):
++  //    must suppress transient fresh=0 log & port waiting/stale spam, then stay quiet when fresh=1 returns.
++  obs.valid = 0;
++  d = judgeUcsiObservation(st, false, obs, empty);
++  CHECK(!d.viewDirty && !d.logShared && d.suppressPortLine);
++  obs.valid = 1; obs.seq = 3;
++  d = judgeUcsiObservation(st, true, obs, dfp);
++  CHECK(!d.viewDirty && !d.logShared && !d.suppressPortLine);
++
++  // 5. PAN race during transient in-flight sets needsRepublish: next fresh=1 republishes IOReg quietly (0 dmesg spam).
++  obs.valid = 0;
++  d = judgeUcsiObservation(st, false, obs, empty);
++  CHECK(d.suppressPortLine);
++  st.needsRepublish = true;
++  obs.valid = 1; obs.seq = 4;
++  d = judgeUcsiObservation(st, true, obs, dfp);
++  CHECK(d.viewDirty && !d.logShared && !d.suppressPortLine && !st.needsRepublish);
++
++  // 6. Real partner change (DFP -> UFP) or detach logs & publishes immediately.
++  obs.seq = 5;
++  d = judgeUcsiObservation(st, true, obs, ufp);
++  CHECK(d.viewDirty && d.logShared && !d.suppressPortLine);
++
++  // 7. Generation bump with !fresh (real connector change invalidation) logs immediately.
++  obs.generation = 2; obs.valid = 0;
++  d = judgeUcsiObservation(st, false, obs, empty);
++  CHECK(d.viewDirty && d.logShared && !d.suppressPortLine);
++
++  // 8. Link down / quarantine (ready=0) in same generation logs immediately.
++  obs.valid = 1; obs.seq = 6;
++  d = judgeUcsiObservation(st, true, obs, ufp);
++  CHECK(d.viewDirty && d.logShared);
++  obs.ready = 0; obs.valid = 0;
++  d = judgeUcsiObservation(st, false, obs, empty);
++  CHECK(d.viewDirty && d.logShared && !d.suppressPortLine);
++}
++
+ int main()
+ {
+   sharedConnector();
++  testUcsiLogFilter();
+   testCodec();
+   testInit();
+   testChanges();
 diff --git a/drivers/soc/usb/host/board-header.py b/drivers/soc/usb/host/board-header.py
 index 3d9fdb2..b9d5bed 100644
 --- a/drivers/soc/usb/host/board-header.py
@@ -3995,6 +4215,58 @@ index 3d9fdb2..b9d5bed 100644
          "constexpr struct { uint8_t reg, value; } repeater[] = {",
          *rows, "};", "}", "",
      ]))
+diff --git a/drivers/soc/usb/host/tests/lpm_ucsi.cpp b/drivers/soc/usb/host/tests/lpm_ucsi.cpp
+index 3aba9b0..7f49b39 100644
+--- a/drivers/soc/usb/host/tests/lpm_ucsi.cpp
++++ b/drivers/soc/usb/host/tests/lpm_ucsi.cpp
+@@ -138,11 +138,47 @@ static void testPresence()
+ 
+ }  // namespace
+ 
++static void testDeferTransientNotifyWake()
++{
++    constexpr uint64_t kFresh = SM8750_CONTRACT_FRESH_MS;
++    // Steady-state periodic refresh: status_valid, fresh window, notify_pending=1 for <1 s -> defer wake.
++    check(shouldDeferUsbcWake(true, true, false, true, true, false, 10500, 10000, 5000, kFresh),
++          "transient command-completion notify within 1 s grace defers UsbcWake");
++    check(shouldDeferUsbcWake(true, true, false, true, true, false, 10999, 10000, 5000, kFresh),
++          "999 ms notify still within grace");
++    // Bound reached (>= 1000 ms): must wake so hung notifications are never hidden.
++    check(!shouldDeferUsbcWake(true, true, false, true, true, false, 11000, 10000, 5000, kFresh),
++          "hung notify >= 1000 ms must not defer wake");
++    // Real connector event or invalidated status_valid must wake immediately.
++    check(!shouldDeferUsbcWake(true, true, false, true, true, true, 10001, 10000, 5000, kFresh),
++          "connector_event=true must wake immediately");
++    check(!shouldDeferUsbcWake(true, true, false, false, true, false, 10001, 10000, 5000, kFresh),
++          "invalidated status_valid=false must wake immediately");
++    // Already-expired snapshot must not be masked by a pending notify.
++    check(!shouldDeferUsbcWake(true, true, false, true, true, false, 20001, 20000, 5000, kFresh),
++          "expired snapshot beyond SM8750_CONTRACT_FRESH_MS must not defer wake");
++    // Quarantined, unlinked, not ready, or no pending notify -> do not defer.
++    check(!shouldDeferUsbcWake(true, true, true, true, true, false, 10001, 10000, 5000, kFresh),
++          "quarantined must wake immediately");
++    check(!shouldDeferUsbcWake(true, false, false, true, true, false, 10001, 10000, 5000, kFresh),
++          "unlinked must wake immediately");
++    check(!shouldDeferUsbcWake(false, true, false, true, true, false, 10001, 10000, 5000, kFresh),
++          "not ready must wake immediately");
++    check(!shouldDeferUsbcWake(true, true, false, true, false, false, 10001, 10000, 5000, kFresh),
++          "no notify_pending must not defer");
++    // Non-monotonic clock guard (now < notifyMs or now < updatedMs) fails open.
++    check(!shouldDeferUsbcWake(true, true, false, true, true, false, 9999, 10000, 5000, kFresh),
++          "non-monotonic notify clock must not defer");
++    check(!shouldDeferUsbcWake(true, true, false, true, true, false, 4999, 4998, 5000, kFresh),
++          "non-monotonic updated clock must not defer");
++}
++
+ int main()
+ {
+     testUcsiWakeTracker();
+     testUsbcWakeSlot();
+     testPresence();
++    testDeferTransientNotifyWake();
+     if (gFailures) return 1;
+     std::printf("usb-host-lpm-ucsi: ok\n");
+     return 0;
 diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 index ccaa554..890d8df 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp

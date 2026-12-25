@@ -1,14 +1,14 @@
 # Dual Camera (`GC08A8` 8 MP Front + `S5KJNS` 50 MP / 12.5 MP Rear) Bring-Up Spec, Safety Gates & Counterexamples
 
 > **Target**: Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`, SM8750P)
-> **Status**: **DONE & Verified on Hardware** (`2241dacd` → `64d1164e`, Front GC08A8 C0–C3 + Rear S5KJNS R1–R3 + Rear GT9764 VCM AF & NEON CDAF + Runtime Per-Unit EEPROM LSC/AWB/AF Calibration + Userland NEON Chromatix Color Pipeline + Dual-Camera Lenovo `CMIOExtension`)
+> **Status**: **DONE & Verified on Hardware** (`2241dacd` → `64d1164e`, current `KNOWN_GOOD` `97fb4dea`; Front GC08A8 C0–C3 + Rear S5KJNS R1–R3 + Rear GT9764 VCM AF & NEON CDAF + Runtime Per-Unit EEPROM LSC/AWB/AF Calibration + Userland NEON Chromatix Color Pipeline + Dual-Camera Lenovo `CMIOExtension`)
 > **Machine-Checked Truth**: `boards/elden/board.toml` (`[camera]`, `[camera.wl2868c]`, `[camera.front]`, `[camera.rear]`), `config/pitfall_registry.toml` (Pitfalls #33, #38, #53), `scripts/verify_release.py`, `tests/test_verify_release.py`.
 
 ---
 
 ## 1. Verified Hardware Contract (Primary Sources)
 
-Upstream `onepluspad-2pro-macos v0.14.1` (`drivers/soc/camera/`) targets OnePlus Pad 2 Pro's RPMh-powered SmartSens `SC820CS`/`SC1300CS` sensors. On `TB322FC`, **~85% of the SM8750 CAMSS stack** (CAMCC/GCC/TITAN_TOP GDSC, MXC/MMCX votes, CSIPHY/CSID/TFE0 RAW10 double-buffered DMA, SMMU SID `0x1c00`, userspace ISP & `CMIOExtension`) is reusable, while **board-specific contracts differ**:
+Upstream `onepluspad-2pro-macos v0.15.0` (originally brought up on `v0.14.1`, `drivers/soc/camera/`) targets OnePlus Pad 2 Pro's RPMh-powered SmartSens `SC820CS`/`SC1300CS` sensors. On `TB322FC`, **~85% of the SM8750 CAMSS stack** (CAMCC/GCC/TITAN_TOP GDSC, MXC/MMCX votes, CSIPHY/CSID/TFE0 RAW10 double-buffered DMA, SMMU SID `0x1c00`, userspace ISP & `CMIOExtension`) is reusable, while **board-specific contracts differ**:
 
 | Subsystem | OnePlus Pad 2 Pro (BANNED on `elden`) | Lenovo Y700 Gen 4 (`TB322FC` Verified Truth) |
 | --- | --- | --- |
@@ -46,11 +46,15 @@ Upstream `onepluspad-2pro-macos v0.14.1` (`drivers/soc/camera/`) targets OnePlus
 1. **Binary Gate (`verify_release.py` & `elden-ota.swift`)**:
    - `elden-cam-probe` must be `0` or `1`; `1` requires `b"EldenCameraC0:"`.
    - `elden-cam` must be `0` or `1` (dual-sensor ABI v2 selects front/rear at runtime under `elden-cam=1`; invalid/unqualified values like `2` are rejected); `1` requires BOTH `org.erhai.driver.Sm8750Camera` AND `b"EldenCameraGC08A8:"`.
+   - `elden-cam-af` must be `0` or `1`; `1` requires `b"EldenCameraGT9764:"` alongside `elden-cam=1` and `Sm8750Camera`.
    - Whenever `org.erhai.driver.Sm8750Camera` is linked in `BOOT.BIN`, **forbid OnePlus SmartSens markers** (`sc820cs`, `sc1300cs`, `SC820CS`, `SC1300CS`, `SmartSens`) and require `b"EldenCameraGC08A8:"`.
-2. **Board Contract & Patch Invariants (`test_verify_release.py`)**:
+2. **Board Contract & Patch Invariants (`verify_release.py::check_cam_af_patch` & `test_verify_release.py`)**:
    - Validates `boards/elden/board.toml` `[camera]` / `[camera.wl2868c]` / `[camera.front]` / `[camera.rear]` constants, zero OnePlus PMIC rails, and zero GPIO collision with other subsystems.
-   - Verifies Front GC08A8 + Rear S5KJNS ABI v2, 36 MiB SMMU ping-pong window, `ldof1` ON-only handling, `erhaiIspShadePixelCcmFull` highlight recovery, `powerOnRear`, and Lenovo-branded dual-camera CMIO extension invariants (`test_elden_camera_c2_invariants`, `test_elden_camera_c3_cmio_invariants`).
-3. **WL2868C Shared-`i2c10` & `s2idle` Zero-Leak Protocol**:
+   - Verifies Front GC08A8 + Rear S5KJNS ABI v2, 36 MiB SMMU ping-pong window, `ldof1` ON-only handling, `erhaiIspShadePixelCcmFull` highlight recovery, `powerOnRear` / `powerOnRearWithAf` (`LDO7`+`LDO5` `0xd9` under `hwLock`), GT9764 AN971 `>=100 ms` off-hold, strictly read-only `EldenEeprom.h` (zero `.write()` calls), dynamic runtime `ErhaiCameraEepromCal.h` (zero hardcoded per-unit EEPROM dumps/serials), and `ErhaiCameraChromatix.h` (`BSD-2-Clause-Patent`, exact Q8 `rowSum==256` CCM, 257-knot tone LUT).
+3. **Runtime CLI & CMIO Kill-Switches**:
+   - CLI (`erhai-camera`): `erhai-camera --rear PNG | --front PNG [--frames N] [--focus 0..1023 | --af] [--no-cal] [--no-chromatix]`; standalone read-only EEPROM dump: `erhai-camera --dump-eeprom rear|front [OUT.bin]`.
+   - CoreMediaIO daemon (`org.erhai.camera.extension` plist bools under `/Library/Preferences/org.erhai.camera.extension`, default `true` on `ERHAI_BOARD_ELDEN`): `EepromCalibration`, `ChromatixPipeline`.
+4. **WL2868C Shared-`i2c10` & `s2idle` Zero-Leak Protocol**:
    - All WL2868C I2C accesses MUST serialize through `ErhaiBacklight`'s `hwLock` (never map TLMM `i2c10` concurrently from a second driver).
    - Writable register allowlist: ONLY `{0x03..0x09, 0x0e}` (never write `0x00`..`0x02` or unknown regs).
    - Never clear `SYS_ENABLE` (bit 7 of `0x0e`) while any LDO bit `[6:0]` is enabled (`(en & 0x7f) != 0 && (en & 0x80) == 0` is an illegal fault state).
@@ -71,3 +75,5 @@ Upstream `onepluspad-2pro-macos v0.14.1` (`drivers/soc/camera/`) targets OnePlus
 | **C-NEG-7** | WL2868C `LDO_ENABLE` has `(en & 0x7f) != 0` at idle/sleep, or `en == 0x46` (`SYS_ENABLE=0` with LDOs on) | Breaks `0.38%/hr` `s2idle` standby or corrupts PMIC state | `test_elden_camera_gc08a8_binary_gates_and_counterexamples` (WL2868C invariant helper) |
 | **C-NEG-8** | Writing WL2868C register outside `{0x03..0x09, 0x0e}` (e.g. `0x00` ID or `0x01` DISCHARGE/OCP) | Unintended PMIC configuration or brownout on shared `i2c10` | `test_elden_camera_gc08a8_binary_gates_and_counterexamples` (WL2868C allowlist) |
 | **C-NEG-9** | Disabling shared `ldof1` (`vreg_l1f_0p88`) on rear S5KJNS teardown | Cuts power to `pcie0` / `pcie0_phy`, crashing WCN7851 Wi-Fi 6 | `EldenCamera.cpp` `voteCsiphyRailsOn` (ON-only) + `test_elden_camera_c3_cmio_invariants` |
+| **C-NEG-10** | Issuing any I2C memory write inside `EldenEeprom.h` or hardcoding unit EEPROM dumps/serials | Permanently corrupts factory camera OTP/EEPROM calibration or leaks unit-specific hardware data | `verify_release.py::check_cam_af_patch` (blocks `.write(` in `EldenEeprom.h`) + `test_elden_camera_gt9764_af_and_ro_eeprom_invariants` |
+| **C-NEG-11** | Enabling `elden-cam-af=1` without GT9764 AN971 100 ms off-hold / `LDO5` under `hwLock`, or `elden-cam-af=2` | Causes VCM brownout/clicks or shared `i2c10` AW99706 backlight bus collision | `verify_release.py` (`EldenCameraGT9764:` + `check_cam_af_patch`) + Pitfall `#53` |

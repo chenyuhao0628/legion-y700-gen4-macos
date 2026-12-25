@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android anytime.  
-> Latest verified build: **`eeb80024`** (upstream `v0.15.0` TurnipMetal · profile `gpu_touch_wifi_usb_s4b6b_dpuflip`)
+> Latest verified build: **`97fb4dea`** (upstream `v0.15.0` TurnipMetal · 176-file patch series · `32/32` live selfcheck PASS)
 
 ---
 
@@ -49,11 +49,11 @@
 | **External 2K Display (USB-C DP Dual-Screen)** | ✅ Works | Plug-and-play native `2560×1440@60Hz` extended display over the long-edge USB-C port with 100% hardware zero-copy scanout, physical hotplug, and safe docked lock-screen handling |
 | **3K 165Hz Display, Night Shift & Auto-Rotate** | ✅ Works | Native `3040×1904` 16:10 Retina with hardware zero-copy flip and hardware cursor, 60–165Hz adaptive refresh, hardware Night Shift, auto-brightness, and 4-way auto-rotation with rotation lock |
 | **GPU Acceleration & 4K Hardware Video** | ✅ Works | Adreno 830 native **TurnipMetal** (45 ms cold open, 21.9 µs submit, 1.88 TFLOPS FP32) and Iris VPU 3.5 hardware video decode/encode |
-| **Multi-Touch, Touch Keyboard & Stylus** | ✅ Works | Hardware **QUPv3 GENI SE4 SE-DMA** direct multi-touch (219 µs read, 250 ms cold-wake reload, 10/10 deep-sleep soak) + **EldenKeyboard `v3.4`** floating keyboard + **AP501U** stylus (4095 pressure, ±60° tilt, no Bluetooth pairing) |
-| **Stereo Speakers, Dual Mics & Dual Cameras** | ✅ Works | Dual stereo speakers + built-in dual mics; Front (8 MP) & Rear (12.5 MP 4-in-1) 30 fps native macOS CMIO cameras with **Rear GT9764 VCM autofocus (CDAF)**, **runtime per-unit EEPROM LSC/AWB/AF calibration**, and **NEON Chromatix multi-zone AWB / 5-CCT CCM / tone pipeline**, smooth switching & zero power leak |
-| **Wi-Fi 6 & Bluetooth 6** | ✅ Works | 5 GHz WPA3 Wi-Fi 6 with roaming and Finder SMB sharing, plus Bluetooth audio and peripherals |
+| **Multi-Touch, Touch Keyboard & Stylus** | ✅ Works | Hardware **QUPv3 GENI SE4 SE-DMA** (page cache + 15 KiB burst: `1058→127 µs` read, `408→206 ms` cold-wake, palm rejection) + **EldenKeyboard `v3.4`** + **AP501U** stylus (4095 pressure, ±60° tilt) |
+| **Stereo Speakers, Dual Mics & Dual Cameras** | ✅ Works | Dual stereo speakers & mics; Front 8 MP & Rear 12.5 MP 30 fps CMIO cameras with **Rear GT9764 VCM AF (NEON CDAF)**, **runtime EEPROM LSC/AWB/AF cal**, & **5-CCT NEON Chromatix**, zero leak |
+| **Wi-Fi 6, Bluetooth 6 & UFS 4.1 Storage** | ✅ Works | 5 GHz WPA3 Wi-Fi 6 (PCIe0 MSI, roaming, SMB) & BT 6; UFS 4.1 runtime **WriteBooster** + Hibern8 deep-sleep resume guard (`2.10–2.35 GB/s` seq write) |
 | **USB-C Hubs & Dual-Port Fast Charging** | ✅ Works | Long-edge USB-C hosts docks, mice, drives, and external monitors; both ports support stock 68 W PD/PPS charging (~50 W net into battery) with simultaneous hub + power |
-| **Deep Sleep, Charge Protection & On-Device OTA** | ✅ Works | Instant power-button deep sleep & wake; zero-sudo 80% / 40–60% / bypass charge limits, firmware charge-limit detection & one-click unlock, and thermal readout in menu bar; atomic on-device OTA updates with automatic UEFI rollback |
+| **Deep Sleep, Charge Protection & On-Device OTA** | ✅ Works | Instant deep sleep & wake; zero UCSI/thermal flapping; low-wakeup menu bar for 80%/bypass charge limits, firmware limit unlock, & thermals; atomic on-device OTA with UEFI rollback |
 | **Dual Linear Haptics & Rear Torch** | ✅ Works | Dual X-axis linear haptics (`elden-haptic`) and 4-level rear LED torch controlled directly from the menu bar |
 | **Built-In microSD Reader** | 🚧 Driver Ready | Read-only storage driver and hotplug detection are live; pending physical TF card mount test |
 
@@ -102,7 +102,7 @@ Pre-built macOS companion apps are ready on [Releases](https://github.com/chenyu
 Using Claude Code, Cursor, Codex, Antigravity, or Gemini CLI? Paste this prompt so your agent reads the hardware safety redlines and guides you step by step:
 
 ```text
-Help me set up or update native macOS (v0.15.0 / eeb80024) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
+Help me set up or update native macOS (v0.15.0 / 97fb4dea) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
 First read SECURITY.md, docs/DEVELOPERS.md, config/elden_config.toml, and config/pitfall_registry.toml. Strictly enforce the LUN0 sda1..sda15 no-write redline, pass check_firmware_pins.py and verify_release.py before any flashing, and guide me step by step.
 ```
 
@@ -110,7 +110,7 @@ First read SECURITY.md, docs/DEVELOPERS.md, config/elden_config.toml, and config
 
 ## Included macOS Utilities
 
-- **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu-bar hub for 60–165Hz refresh rate, 80%/bypass charge limits, 4-level rear torch, rotation lock, and live dual-port power/thermal readout.
+- **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu-bar hub for 60–165Hz refresh rate, 80%/bypass charge limits & one-click firmware charge-limit unlock, 4-level torch, rotation lock, and live power/thermal readout.
 - **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass floating keyboard backed by a kernel virtual HID device (zero TCC prompts).
 - **EldenOta** ([tools/EldenOta](tools/EldenOta)): Hands-free on-device `BOOT.BIN` updater & one-command rollback without entering 9008.
 - **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)) & **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)): Zero-sudo dual linear haptics CLI and touch PIN lockscreen plugin.
@@ -119,7 +119,7 @@ First read SECURITY.md, docs/DEVELOPERS.md, config/elden_config.toml, and config
 
 ## Developers & Structured Specs
 
-Hardware specs, partition layouts, all 50 automated hardware-pitfall guards, and bring-up experiment logs are maintained as structured configs and unit tests:
+Hardware specs, partition layouts, all 54 automated hardware-pitfall guards, 102 experiment records, and 91+9 gate unit tests are maintained as structured configs:
 
 - **Developer guide**: [docs/DEVELOPERS.md](docs/DEVELOPERS.md)
 - **Board spec & single source of truth**: [boards/elden/board.toml](boards/elden/board.toml) · [config/elden_config.toml](config/elden_config.toml)
