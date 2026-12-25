@@ -2091,7 +2091,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 self.assertIn(expect_sub, msg_bad)
 
     def test_cross_doc_drift_gate_blocks_stale_counts_sha_and_cli_syntax(self) -> None:
-        """Pitfall #57 guard: cross-doc consistency gate catches stale SHA-8, pitfall/patch/exp/test counts, CLI syntax, and DEVELOPERS.zh bloat."""
+        """Pitfall #57 guard: cross-doc consistency gate catches stale SHA-8, pitfall/patch counts, CLI syntax, and DEVELOPERS.zh bloat without locking fragile unit-test/experiment counts."""
         import shutil
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"
         cspec = importlib.util.spec_from_file_location("check_docs_drift", checker_path)
@@ -2099,32 +2099,25 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         checker = importlib.util.module_from_spec(cspec)
         cspec.loader.exec_module(checker)
 
-        exp_num, latest_kg, exp_errs = checker.parse_experiments_jsonl(REPO_ROOT / "config/experiments.jsonl")
+        _, latest_kg, exp_errs = checker.parse_experiments_jsonl(REPO_ROOT / "config/experiments.jsonl")
         self.assertEqual(exp_errs, [])
         reg = tomllib.loads((REPO_ROOT / "config/pitfall_registry.toml").read_text())
         pitfall_count = len(reg["pitfalls"])
         patch_file_count = checker.count_patch_files(REPO_ROOT)
-        repo_test_count = checker.count_repo_unit_tests(REPO_ROOT)
-        m_ws = re.search(r"\+\s*(\d+)\s*项工作区守卫", (REPO_ROOT / "docs/DEVELOPERS.zh.md").read_text())
-        self.assertIsNotNone(m_ws, "docs/DEVELOPERS.zh.md missing '+ <ws> 项工作区守卫' marker")
-        ws_test_count = int(m_ws.group(1))
 
-        # Clean repo MUST pass (including ws_test_count and bloat caps)
+        # Clean repo MUST pass (including bloat caps)
         self.assertEqual(checker.check_doc_bloat_caps(REPO_ROOT), [])
         self.assertEqual(
             checker.check_cross_doc_consistency(
                 REPO_ROOT,
                 latest_kg=latest_kg,
-                exp_num=exp_num,
                 pitfall_count=pitfall_count,
                 patch_file_count=patch_file_count,
-                repo_test_count=repo_test_count,
-                ws_test_count=ws_test_count,
             ),
             [],
         )
 
-        # Inject every real-world drift bug into an isolated temp doc mirror and prove each one FAILS
+        # Inject high-value drift bugs into an isolated temp doc mirror and prove each one FAILS
         doc_rels = (
             "README.md",
             "README.en.md",
@@ -2140,9 +2133,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             ("stale_readme_sha", "README.md", f"v0.15.0 / {latest_kg}", "v0.15.0 / 636d5575", "KNOWN_GOOD"),
             ("stale_readme_en_sha", "README.en.md", f"v0.15.0 / {latest_kg}", "v0.15.0 / 636d5575", "KNOWN_GOOD"),
             ("stale_dev_zh_pitfalls", "docs/DEVELOPERS.zh.md", f"全部 {pitfall_count} 条实机踩坑", "全部 54 条实机踩坑", "pitfall count"),
-            ("stale_dev_md_tests", "docs/DEVELOPERS.md", f"`{repo_test_count}` repo unit tests", "`91` repo unit tests", "repo unit test count"),
-            ("stale_dev_md_ws_tests", "docs/DEVELOPERS.md", f"+ `{ws_test_count}` workspace guards", "+ `9` workspace guards", "workspace test count"),
-            ("stale_perf_spec_exp", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", f"(`#{exp_num}`)** : `{latest_kg}`".replace("** :", "**:"), "(`#106`)**: `636d5575`", "header exp"),
+            ("stale_perf_spec_sha", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", f"Current Promoted `KNOWN_GOOD`**: `{latest_kg}`", "Current Promoted `KNOWN_GOOD`**: `636d5575`", "header sha8"),
+            ("stale_perf_spec_sec4_sha", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", f"Empirical Verification Ledger (Live `{latest_kg}`)", "Empirical Verification Ledger (Live `636d5575`)", "Section 4 sha8"),
             ("stale_cam_spec_sha", "docs/CAMERA_GC08A8_SPEC.md", f"current `KNOWN_GOOD` `{latest_kg}`", "current `KNOWN_GOOD` `636d5575`", "CAMERA_GC08A8_SPEC.md"),
             ("stale_notice_patches", "NOTICE", f"8 patches, {patch_file_count} files", "8 patches, 193 files", "NOTICE"),
             ("stale_contrib_sha", "CONTRIBUTING.md", f"(`{latest_kg}`", "(`636d5575`", "CONTRIBUTING.md"),
@@ -2166,11 +2158,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                         errs = checker.check_cross_doc_consistency(
                             troot,
                             latest_kg=latest_kg,
-                            exp_num=exp_num,
                             pitfall_count=pitfall_count,
                             patch_file_count=patch_file_count,
-                            repo_test_count=repo_test_count,
-                            ws_test_count=ws_test_count,
                         )
                         self.assertTrue(
                             any(expect in e for e in errs),
@@ -2350,25 +2339,48 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             errs_l = vr.check_launchd_inplace_update_safety([bad_sh])
             self.assertTrue(any("LAUNCHD BTM REDLINE" in e for e in errs_l), f"Failed to block plist rm: {errs_l}")
 
-    def test_wave_concurrency_teardown_fixes_and_embedded_regression_tests(self) -> None:
-        """Pitfall #60 guard: ensure Waves 1-16 concurrency/teardown fixes (#10/#12/#49/#122/#132/#133) and embedded host regression tests cannot be silently dropped."""
-        self.assertEqual(vr.check_wave_concurrency_and_regression_tests_patch(self.patch_text), [])
+    def test_upstream_host_tests_ci_wiring_and_cli_contract(self) -> None:
+        """Pitfall #60 behavioral guard: verify ci.yml wires upstream-host-tests and run_upstream_host_tests.sh syntax/CLI/suite wiring."""
+        import subprocess
+        ci_txt = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("upstream-host-tests:", ci_txt)
+        self.assertIn("runs-on: ubuntu-latest", ci_txt)
+        self.assertIn("bash scripts/run_upstream_host_tests.sh", ci_txt)
 
-        regressions = (
-            ("revert_122_thermal_latch", "zone.anyPassiveReached() || zone.anyInstanceActive()", "zone.anyPassiveReached() || (smoothDamped && zone.anyInstanceActive())", "cooldown latch bug"),
-            ("drop_132_wifi_armLocked", "void armLocked(", "void armUnlocked(", "armLocked"),
-            ("drop_133_dpu_sync_bw", "dpuSlicesSyncSurveyBandwidth", "dpuSlicesDroppedSync", "dpuSlicesSyncSurveyBandwidth"),
-            ("drop_10_ufs_wb_sync", "UfsWbResumeSync", "UfsWbUnsynced", "UfsWbResumeSync"),
-            ("drop_12_smmu_reclaim", "ClearedOrReclaimed", "StaleKilled", "ClearedOrReclaimed"),
-            ("drop_11_dekker_test", "testMultiThreadedDekkerStress", "testRemovedStress", "testMultiThreadedDekkerStress"),
-            ("drop_122_test_file", "diff --git a/drivers/soc/thermal/tests/thermal_tuning.cpp b/drivers/soc/thermal/tests/thermal_tuning.cpp", "diff --git a/drivers/soc/thermal/tests/removed.cpp b/drivers/soc/thermal/tests/removed.cpp", "thermal_tuning.cpp"),
+        runner = REPO_ROOT / "scripts/run_upstream_host_tests.sh"
+        self.assertTrue(runner.is_file(), "Missing scripts/run_upstream_host_tests.sh")
+        rtxt = runner.read_text()
+        self.assertIn("SPDX-License-Identifier: BSD-2-Clause-Patent", rtxt)
+        self.assertIn("c5dee36fa8637bc6b558168fc0609f5ae8750547", rtxt)
+        for req_test in (
+            "write_booster.cpp",
+            "deliver_pool.cpp",
+            "touch_dma_host.cpp",
+            "elden_charge_limit.cpp",
+            "thermal_tuning.cpp",
+            "wifi_perf_host.cpp",
+            "dpu_refresh_host.cpp",
+        ):
+            self.assertIn(req_test, rtxt, f"run_upstream_host_tests.sh missing Wave regression suite {req_test}")
+
+        r_syntax = subprocess.run(["bash", "-n", str(runner)], capture_output=True, text=True)
+        self.assertEqual(r_syntax.returncode, 0, r_syntax.stderr)
+
+        r_help = subprocess.run(["bash", str(runner), "--help"], capture_output=True, text=True)
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        for flag in ("--upstream-dir", "--repo-root", "--keep-workdir", "--no-sanitizers"):
+            self.assertIn(flag, r_help.stdout)
+
+        r_bad = subprocess.run(["bash", str(runner), "--nonexistent-flag"], capture_output=True, text=True)
+        self.assertEqual(r_bad.returncode, 2)
+        self.assertIn("unknown option", r_bad.stderr)
+
+        r_missing = subprocess.run(
+            ["bash", str(runner), "--upstream-dir", "/nonexistent/elden-upstream-dir"],
+            capture_output=True,
+            text=True,
         )
-        for label, old, new, expect in regressions:
-            with self.subTest(regression=label):
-                self.assertIn(old, self.patch_text, f"Precondition failed for {label}")
-                mut = self.patch_text.replace(old, new)
-                errs = vr.check_wave_concurrency_and_regression_tests_patch(mut)
-                self.assertTrue(any(expect in e for e in errs), f"Regression '{label}' was not caught: {errs}")
+        self.assertNotEqual(r_missing.returncode, 0)
 
     def test_selfcheck_unlock_hygiene_and_presleep_cli_flags(self) -> None:
         """Pitfalls #56/#60 guard: verify tablet_selfcheck.py exposes --assert-sleep-max and UNLOCK hygiene evaluator."""

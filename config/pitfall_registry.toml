@@ -712,7 +712,7 @@ id = 57
 workspace_ids = [59]
 severity = "P1"
 subsystem = "cross_doc_metric_and_cli_drift"
-summary = "Cross-doc metadata drift (KNOWN_GOOD SHA-8, pitfall count, patch file count, experiment count, unit test count, and standalone 'erhai-camera --dump-eeprom rear|front [OUT.bin]' CLI syntax) caused repeated manual cleanup passes (#62, #126, #148). Mechanically verify consistency across README.md, README.en.md, docs/DEVELOPERS.md, docs/DEVELOPERS.zh.md (including 6,000 B cap), docs/PERFORMANCE_OPTIMIZATION_SPEC.md, docs/CAMERA_GC08A8_SPEC.md, NOTICE, CONTRIBUTING.md, scripts/package_toolkit_release.sh, config/roadmap.toml, and elden_state.toml in check_docs_and_pitfalls.py."
+summary = "Cross-doc metadata drift (KNOWN_GOOD SHA-8, pitfall count, patch file count, and standalone 'erhai-camera --dump-eeprom rear|front [OUT.bin]' CLI syntax) caused repeated manual cleanup passes (#62, #126, #148). Mechanically verify high-value invariants across README.md, README.en.md, docs/DEVELOPERS.md, docs/DEVELOPERS.zh.md (including 6,000 B cap), docs/PERFORMANCE_OPTIMIZATION_SPEC.md, docs/CAMERA_GC08A8_SPEC.md, NOTICE, CONTRIBUTING.md, scripts/package_toolkit_release.sh, config/roadmap.toml, and elden_state.toml in check_docs_and_pitfalls.py without brittle exact unit-test or experiment count locks."
 enforcement = "automated_guard"
 guards = [
   "check_docs_and_pitfalls.py::check_cross_doc_consistency",
@@ -752,10 +752,18 @@ id = 60
 workspace_ids = [62]
 severity = "P1"
 subsystem = "wave_concurrency_teardown_bench_and_unlock_hygiene"
-summary = "Waves 1-16 concurrency, teardown, benchmark methodology, and lockscreen-restore invariants (#10, #12, #49, #89/#90/#147, #118, #122, #132, #133): verify patches/v0.15.0-elden/ preserves all concurrency/teardown fixes and embedded ASan/UBSan/TSan regression tests (UfsWbResumeSync + TsfEchoesReqLen255 in write_booster.cpp, Dekker stress in deliver_pool.cpp, ClearedOrReclaimed + cbMatchesTable in touch_dma_host.cpp, Lenovo prop=29/28 + batteryFull in elden_charge_limit.cpp, #122 smoothDamped 1->0 cooldown release in ThermalEnvelope.h + thermal_tuning.cpp, #132 armLocked()/quiesceCalls() in Sm8750Wifi80211.h + wifi_perf_host.cpp, #133 gModeLock/dpuSlicesSyncSurveyBandwidth in DpuSlices.cpp + dpu_refresh_host.cpp); never benchmark Wi-Fi throughput with 1 KB-buffered nc (use >=64 KiB socket buffers); and check EldenUnlock restore state in live selfcheck (UNLOCK chunk) so paused lockscreens are never left disabled."
+summary = "Waves 1-16 concurrency, teardown, benchmark methodology, and lockscreen-restore invariants (#10, #12, #49, #89/#90/#147, #118, #122, #132, #133): enforced behaviorally by compiling and executing all patched upstream C/C++ host regression suites under ASan+UBSan in scripts/run_upstream_host_tests.sh and GitHub Actions CI (.github/workflows/ci.yml upstream-host-tests) — including write_booster.cpp, deliver_pool.cpp, touch_dma_host.cpp, elden_charge_limit.cpp, thermal_tuning.cpp, wifi_perf_host.cpp, and dpu_refresh_host.cpp; never benchmark Wi-Fi throughput with 1 KB-buffered nc (use >=64 KiB socket buffers); and check EldenUnlock restore state + DBG3 < 220-char wire length in tablet_selfcheck.py (UNLOCK chunk) so paused lockscreens are never left disabled."
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_wave_concurrency_and_regression_tests_patch",
+  "scripts/run_upstream_host_tests.sh::token:write_booster.cpp",
+  "scripts/run_upstream_host_tests.sh::token:deliver_pool.cpp",
+  "scripts/run_upstream_host_tests.sh::token:touch_dma_host.cpp",
+  "scripts/run_upstream_host_tests.sh::token:elden_charge_limit.cpp",
+  "scripts/run_upstream_host_tests.sh::token:thermal_tuning.cpp",
+  "scripts/run_upstream_host_tests.sh::token:wifi_perf_host.cpp",
+  "scripts/run_upstream_host_tests.sh::token:dpu_refresh_host.cpp",
+  ".github/workflows/ci.yml::token:upstream-host-tests",
   "tablet_selfcheck.py::chunk:UNLOCK",
-  "test_verify_release.py::test_wave_concurrency_teardown_fixes_and_embedded_regression_tests",
+  "test_verify_release.py::test_upstream_host_tests_ci_wiring_and_cli_contract",
+  "test_verify_release.py::test_selfcheck_unlock_hygiene_and_presleep_cli_flags",
 ]

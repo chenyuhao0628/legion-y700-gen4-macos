@@ -47,9 +47,9 @@
    - 存储 / 触控 / CPU / 自动对焦：`native-ufs-wb=1 native-ufs-deliver=1`、`elden-touch-dma=1 elden-touch-dma-hz=16000000`、`ml-timeout-debug-ack=0`、`elden-cam-af=1`。
    - 运行时调优 sysctl：`machdep.native_ufs_deliver={0,1,2}`、`kern.erhai_cpu.{interactive_floor_mode,up_rate_limit_us,down_rate_limit_us,thermal_smooth}`、`machdep.sm8750_wifi_{tx_opt,idle_tick,ps,poll_adapt}`、`kern.elden_dp_audio={0,1}`。
    - 相机 CLI：`erhai-camera --rear|--front OUT.png [--frames N] [--focus 0..1023|--af] [--no-cal] [--no-chromatix]`，独立只读导出 `erhai-camera --dump-eeprom rear|front [OUT.bin]`；CMIO plist 开关：`org.erhai.camera.extension` 下 `EepromCalibration` 与 `ChromatixPipeline`。
-7. **提交前必跑全部门禁与单测**（104 项仓库单测 + 13 项工作区守卫）：
+7. **提交前必跑全部门禁与宿主机单测**（文档/踩坑门禁、Python 安全单测及上游 C++ ASan+UBSan 测试）：
    ```bash
-   python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests
+   python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests && bash scripts/run_upstream_host_tests.sh
    ```
 
 ## 新增硬件适配或防坑规则

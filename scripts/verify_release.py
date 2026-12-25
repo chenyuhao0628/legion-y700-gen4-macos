@@ -2097,53 +2097,6 @@ def check_launchd_inplace_update_safety(roots: list[Path]) -> list[str]:
     return errors
 
 
-def check_wave_concurrency_and_regression_tests_patch(patch_text: str) -> list[str]:
-    """Verify Waves 1-16 concurrency/teardown fixes and embedded host regression tests stay intact in patches/v0.15.0-elden/ (Pitfall #60)."""
-    errors: list[str] = []
-    sec_map = {p: s for p, s in _iter_patch_sections(patch_text)}
-
-    required_tokens: tuple[tuple[str, tuple[str, ...], str], ...] = (
-        ("drivers/soc/ufs/WriteBooster.h", ("UfsWbResumeSync", "ufsWbRunSerializedResume"), "Wave 1 (#10) UFS WB resume serialization"),
-        ("drivers/soc/ufs/NativeUfs.cpp", ("gWbRecoverCall", "gWbReportLock"), "Wave 1 (#10) async recovery WB restore"),
-        ("drivers/soc/ufs/tests/write_booster.cpp", ("SimMode::TsfEchoesReqLen255", "testHibern8ResumeRestoresWbAndNeverHangsApfs"), "Wave 1 (#10) UFS WB regression test"),
-        ("drivers/board/erhai/touch/TouchDmaSmmu.h", ("cbMatchesTable", "ClearedOrReclaimed"), "Wave 3 (#12) SMMU CX-collapse ownership/rebind"),
-        ("drivers/board/erhai/touch/tests/touch_dma_host.cpp", ("ClearedOrReclaimed", "testSmmuNegativeGuards"), "Wave 3 (#12) Touch SMMU regression test"),
-        ("drivers/soc/power/EldenChargeLimit.h", ("batteryFull", "LenovoNormalWindow"), "Wave 6 (#49) Lenovo window & batteryFull guard"),
-        ("drivers/soc/power/tests/elden_charge_limit.cpp", ("176080u", "batteryFull"), "Wave 6 (#49) charge-limit regression test"),
-        ("drivers/soc/ufs/UfsDeliverPool.h", ("UfsDeliverPool",), "Wave 11 UFS pri-93 delivery pool"),
-        ("drivers/soc/ufs/tests/deliver_pool.cpp", ("testMultiThreadedDekkerStress", "testSingleSlotClearMmioPerSubmit", "testMcqCapDecode"), "Wave 11 UFS Dekker/MMIO/MCQ regression test"),
-        ("drivers/soc/thermal/tests/thermal_tuning.cpp", ("zRoll.smoothDamped = false;", "testDampedThermalControllerInvariants"), "Wave 12 (#122) thermal smoothDamped rollback test"),
-        ("drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h", ("void armLocked(", "__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)", "thread_call_cancel_wait("), "Wave 13 (#132) Wi-Fi teardown/armLocked race fix"),
-        ("drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp", ("testDirectDmaParityAndRollback", "testRingFullRetainsDmaBufAndMidSliceReap"), "Wave 13 (#132) Wi-Fi perf regression test"),
-        ("drivers/soc/display/Sm8750Dpu/DpuSlices.cpp", ("gModeLock", "gDpuModeSwitched", "dpuSlicesSyncSurveyBandwidth"), "Wave 16 (#133) DPU survey bandwidth gModeLock fix"),
-        ("drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp", ("testPanelModes",), "Wave 16 (#133) DPU 5-Hz refresh regression test"),
-    )
-    for rel_path, toks, label in required_tokens:
-        sec = sec_map.get(rel_path)
-        if not sec:
-            errors.append(f"CONCURRENCY/TEST COVERAGE REDLINE: missing {rel_path} ({label})")
-            continue
-        for tok in toks:
-            if tok not in sec:
-                errors.append(f"CONCURRENCY/TEST COVERAGE REDLINE: {rel_path} missing '{tok}' ({label})")
-
-    # Wave 12 (#122) exact regression check: ThermalEnvelope.h must NOT re-introduce smoothDamped && zone.anyInstanceActive()
-    te_sec = sec_map.get("drivers/soc/thermal/ThermalEnvelope.h")
-    if not te_sec:
-        errors.append("CONCURRENCY/TEST COVERAGE REDLINE: missing drivers/soc/thermal/ThermalEnvelope.h (Wave 12 #122)")
-    else:
-        te_code = _active_diff_code(te_sec)
-        if "zone.anyPassiveReached() || zone.anyInstanceActive()" not in te_code:
-            errors.append(
-                "CONCURRENCY/TEST COVERAGE REDLINE: ThermalEnvelope.h missing 'zone.anyPassiveReached() || zone.anyInstanceActive()' (Wave 12 #122)"
-            )
-        if re.search(r"smoothDamped\s*&&\s*zone\.anyInstanceActive\s*\(", te_code):
-            errors.append(
-                "CONCURRENCY/TEST COVERAGE REDLINE: ThermalEnvelope.h re-introduced 'smoothDamped && zone.anyInstanceActive()' cooldown latch bug (#122)!"
-            )
-
-    return errors
-
 def format_error_hints(errors: list[str]) -> list[str]:
     """Return deduplicated, actionable troubleshooting hints for common verify_release.py failures."""
     hints: list[str] = []

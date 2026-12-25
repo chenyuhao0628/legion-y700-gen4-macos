@@ -47,9 +47,9 @@ This repository enforces hardware invariants via **executable configs, pre-flash
    - Storage / Touch / CPU / Camera AF: `native-ufs-wb=1 native-ufs-deliver=1`, `elden-touch-dma=1 elden-touch-dma-hz=16000000`, `ml-timeout-debug-ack=0`, `elden-cam-af=1`.
    - Runtime tuning sysctls: `machdep.native_ufs_deliver={0,1,2}`, `kern.erhai_cpu.{interactive_floor_mode,up_rate_limit_us,down_rate_limit_us,thermal_smooth}`, `machdep.sm8750_wifi_{tx_opt,idle_tick,ps,poll_adapt}`, `kern.elden_dp_audio={0,1}`.
    - Camera CLI: `erhai-camera --rear|--front OUT.png [--frames N] [--focus 0..1023|--af] [--no-cal] [--no-chromatix]`, and standalone RO dump `erhai-camera --dump-eeprom rear|front [OUT.bin]`; CMIO plist kill-switches: `EepromCalibration` & `ChromatixPipeline` under `org.erhai.camera.extension`.
-7. **Run all CI & consistency gates** (`104` repo unit tests + `13` workspace guards):
+7. **Run all CI & consistency gates** (docs/pitfalls, Python unit tests, & C++ ASan+UBSan host tests):
    ```bash
-   python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests
+   python3 scripts/check_docs_and_pitfalls.py && python3 -m unittest discover -s tests && bash scripts/run_upstream_host_tests.sh
    ```
 
 ## Adding a New Hardware Discovery or Fix

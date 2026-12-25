@@ -62,6 +62,30 @@ jobs:
       - name: Run Docs-as-Code & Pitfall-to-Guard consistency gate
         run: python3 scripts/check_docs_and_pitfalls.py
 
+  upstream-host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure clang++ ASan+UBSan toolchain is available
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1 || ! printf 'int main(){return 0;}\n' | clang++ -x c++ - -fsanitize=address,undefined -o /tmp/san_probe 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang llvm
+          fi
+          rm -f /tmp/san_probe
+          clang++ --version
+          python3 --version
+
+      - name: Apply patches to upstream c5dee36 & run C/C++ ASan+UBSan host tests
+        run: bash scripts/run_upstream_host_tests.sh
+
   macos-tools:
     runs-on: macos-latest
     steps:

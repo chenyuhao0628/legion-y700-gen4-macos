@@ -257,13 +257,10 @@ def check_cross_doc_consistency(
     repo_root: Path,
     *,
     latest_kg: str,
-    exp_num: int,
     pitfall_count: int,
     patch_file_count: int,
-    repo_test_count: int,
-    ws_test_count: int | None = None,
 ) -> list[str]:
-    """Mechanically verify cross-doc SHA, pitfall/patch/experiment/test counts, and CLI syntax parity (Pitfall #57)."""
+    """Mechanically verify cross-doc SHA, pitfall/patch counts, and CLI syntax parity (Pitfall #57)."""
     errors: list[str] = []
 
     def _read(rel: str) -> str | None:
@@ -280,21 +277,12 @@ def check_cross_doc_consistency(
         elif int(m.group(1)) != expected:
             errors.append(f"CROSS-DOC DRIFT in {rel}: {label} is {m.group(1)}, expected {expected}")
 
-    def _check_ws_num(rel: str, txt: str, pattern: str) -> None:
-        if ws_test_count is None:
-            return
-        m = re.search(pattern, txt)
-        if m and int(m.group(1)) != ws_test_count:
-            errors.append(
-                f"CROSS-DOC DRIFT in {rel}: workspace test count is {m.group(1)}, expected {ws_test_count}"
-            )
-
     def _check_opt_num(rel: str, txt: str, pattern: str, expected: int, label: str) -> None:
         m = re.search(pattern, txt)
         if m and int(m.group(1)) != expected:
             errors.append(f"CROSS-DOC DRIFT in {rel}: {label} is {m.group(1)}, expected {expected}")
 
-    # README.md (player-facing: enforce latest KNOWN_GOOD SHA; only check internal counts if present)
+    # README.md (player-facing: enforce latest KNOWN_GOOD SHA; only check pitfall/patch counts if present)
     rz = _read("README.md")
     if rz is not None:
         if latest_kg:
@@ -307,11 +295,8 @@ def check_cross_doc_consistency(
                 )
         _check_opt_num("README.md", rz, r"(\d+)\s*文件分包", patch_file_count, "patch file count")
         _check_opt_num("README.md", rz, r"(\d+)\s*条实机踩坑", pitfall_count, "pitfall count")
-        _check_opt_num("README.md", rz, r"(\d+)\s*条实机台账", exp_num, "experiment count")
-        _check_opt_num("README.md", rz, r"(\d+)\+\d+\s*项门禁单测", repo_test_count, "repo unit test count")
-        _check_ws_num("README.md", rz, r"\d+\+(\d+)\s*项门禁单测")
 
-    # README.en.md (player-facing: enforce latest KNOWN_GOOD SHA; only check internal counts if present)
+    # README.en.md (player-facing: enforce latest KNOWN_GOOD SHA; only check pitfall/patch counts if present)
     re_txt = _read("README.en.md")
     if re_txt is not None:
         if latest_kg:
@@ -324,9 +309,6 @@ def check_cross_doc_consistency(
                 )
         _check_opt_num("README.en.md", re_txt, r"(\d+)-file patch series", patch_file_count, "patch file count")
         _check_opt_num("README.en.md", re_txt, r"all\s+(\d+)\s+automated hardware-pitfall guards", pitfall_count, "pitfall count")
-        _check_opt_num("README.en.md", re_txt, r"(\d+)\s+experiment records", exp_num, "experiment count")
-        _check_opt_num("README.en.md", re_txt, r"(\d+)\+\d+\s+gate unit tests", repo_test_count, "repo unit test count")
-        _check_ws_num("README.en.md", re_txt, r"\d+\+(\d+)\s+gate unit tests")
 
     # docs/DEVELOPERS.md
     dm = _read("docs/DEVELOPERS.md")
@@ -335,8 +317,6 @@ def check_cross_doc_consistency(
             errors.append(f"CROSS-DOC DRIFT in docs/DEVELOPERS.md: missing latest KNOWN_GOOD '{latest_kg}'")
         _check_num("docs/DEVELOPERS.md", dm, r"\ball\s+(\d+)\s+real-hardware pitfalls\b", pitfall_count, "pitfall count")
         _check_num("docs/DEVELOPERS.md", dm, r"8 patches,\s*(\d+)\s+files", patch_file_count, "patch file count")
-        _check_num("docs/DEVELOPERS.md", dm, r"`(\d+)`\s+repo unit tests", repo_test_count, "repo unit test count")
-        _check_ws_num("docs/DEVELOPERS.md", dm, r"\+\s*`(\d+)`\s+workspace guards")
 
     # docs/DEVELOPERS.zh.md
     dz = _read("docs/DEVELOPERS.zh.md")
@@ -345,33 +325,23 @@ def check_cross_doc_consistency(
             errors.append(f"CROSS-DOC DRIFT in docs/DEVELOPERS.zh.md: missing latest KNOWN_GOOD '{latest_kg}'")
         _check_num("docs/DEVELOPERS.zh.md", dz, r"全部\s*(\d+)\s*条实机踩坑", pitfall_count, "pitfall count")
         _check_num("docs/DEVELOPERS.zh.md", dz, r"8 份补丁、(\d+)\s*个文件", patch_file_count, "patch file count")
-        _check_num("docs/DEVELOPERS.zh.md", dz, r"(\d+)\s*项仓库单测", repo_test_count, "repo unit test count")
-        _check_ws_num("docs/DEVELOPERS.zh.md", dz, r"\+\s*(\d+)\s*项工作区守卫")
 
     # docs/PERFORMANCE_OPTIMIZATION_SPEC.md
     ps = _read("docs/PERFORMANCE_OPTIMIZATION_SPEC.md")
     if ps is not None:
-        m_hdr = re.search(r"Current Promoted `KNOWN_GOOD` \(`#(\d+)`\)(?:\*\*)?:\s*`([0-9a-f]{8})`", ps)
+        m_hdr = re.search(r"Current Promoted `KNOWN_GOOD`(?:\s*\(`#\d+`\))?(?:\*\*)?:\s*`([0-9a-f]{8})`", ps)
         if not m_hdr:
             errors.append("CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: missing Current Promoted KNOWN_GOOD header")
-        else:
-            if int(m_hdr.group(1)) != exp_num:
-                errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: header exp #{m_hdr.group(1)} != #{exp_num}")
-            if latest_kg and m_hdr.group(2) != latest_kg:
-                errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: header sha8 '{m_hdr.group(2)}' != '{latest_kg}'")
+        elif latest_kg and m_hdr.group(1) != latest_kg:
+            errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: header sha8 '{m_hdr.group(1)}' != '{latest_kg}'")
         _check_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"`(\d+)`-file patch series", patch_file_count, "patch file count")
         _check_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"`(\d+)` files 100% byte-identical", patch_file_count, "Section 4 patch file count")
         _check_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"Pitfalls\s+`#1[–-]#?(\d+)`", pitfall_count, "pitfall count")
-        _check_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"`(\d+)\+\d+`\s+gate unit tests", repo_test_count, "repo unit test count")
-        _check_ws_num("docs/PERFORMANCE_OPTIMIZATION_SPEC.md", ps, r"`\d+\+(\d+)`\s+gate unit tests")
-        m_sec4 = re.search(r"Empirical Verification Ledger \(`#\d+`[–-]`#(\d+)`,\s*Live\s+`([0-9a-f]{8})`\)", ps)
+        m_sec4 = re.search(r"Empirical Verification Ledger \((?:`#\d+`[–-]`#\d+`,\s*)?Live\s+`([0-9a-f]{8})`\)", ps)
         if not m_sec4:
             errors.append("CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: missing Section 4 ledger header")
-        else:
-            if int(m_sec4.group(1)) != exp_num:
-                errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: Section 4 exp #{m_sec4.group(1)} != #{exp_num}")
-            if latest_kg and m_sec4.group(2) != latest_kg:
-                errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: Section 4 sha8 '{m_sec4.group(2)}' != '{latest_kg}'")
+        elif latest_kg and m_sec4.group(1) != latest_kg:
+            errors.append(f"CROSS-DOC DRIFT in docs/PERFORMANCE_OPTIMIZATION_SPEC.md: Section 4 sha8 '{m_sec4.group(1)}' != '{latest_kg}'")
 
     # docs/CAMERA_GC08A8_SPEC.md
     cs = _read("docs/CAMERA_GC08A8_SPEC.md")
@@ -467,12 +437,6 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
 
     test_count = count_repo_unit_tests(repo_root)
     patch_file_count = count_patch_files(repo_root)
-    ws_test_count: int | None = None
-    if workspace_root is not None:
-        ws_tests_path = workspace_root.resolve() / "elden-9008/scripts/test_workspace_guards.py"
-        if ws_tests_path.is_file():
-            ws_names, _ = parse_ast_symbols(ws_tests_path)
-            ws_test_count = len([n for n in ws_names if n.startswith("test_")])
 
     # 2. Pitfall registry: contiguous IDs + 100% executable guard resolution
     reg_ids = [int(p["id"]) for p in pitfalls]
@@ -643,16 +607,13 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             if old_v in txt:
                 errors.append(f"{label}: stale EldenKeyboard version '{old_v}' (expected v{kb_ver})")
 
-    # 4b. Cross-doc metric/SHA/CLI syntax parity (Pitfall #57) and builder script invariants
+    # 4b. Cross-doc SHA/pitfall/patch/CLI syntax parity (Pitfall #57) and builder script invariants
     errors.extend(
         check_cross_doc_consistency(
             repo_root,
             latest_kg=latest_kg,
-            exp_num=exp_num,
             pitfall_count=len(pitfalls),
             patch_file_count=patch_file_count,
-            repo_test_count=test_count,
-            ws_test_count=ws_test_count,
         )
     )
     pack_sh = repo_root / "scripts/builder/elden-pack-boot.sh"
@@ -661,7 +622,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
         if "ELDEN_HIDPI_PORTRAIT" not in ptxt:
             errors.append("scripts/builder/elden-pack-boot.sh missing ELDEN_HIDPI_PORTRAIT derivation/forwarding")
 
-    # 4c. Static patch license, hardware redline, XNU macro collision, boot-arg allowlist, launchd BTM, and concurrency guards (Pitfalls #56, #58-#60)
+    # 4c. Static patch license, hardware redline, XNU macro collision, boot-arg allowlist, and launchd BTM guards (Pitfalls #56, #58-#59)
     vr_path = repo_root / "scripts/verify_release.py"
     if vr_path.is_file():
         import importlib.util
@@ -683,7 +644,6 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             errors.extend(_vr.check_elden_charge_limit_patch(patch_all))
             errors.extend(_vr.check_touch_se4_dma_patch(patch_all))
             errors.extend(_vr.check_aw88461_audio_patch(patch_all))
-            errors.extend(_vr.check_wave_concurrency_and_regression_tests_patch(patch_all))
         launchd_roots = [repo_root / "scripts", repo_root / "tools"]
         if workspace_root is not None:
             launchd_roots.append(workspace_root.resolve() / "elden-9008/scripts")
