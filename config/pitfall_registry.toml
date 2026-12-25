@@ -677,3 +677,15 @@ guards = [
   "test_verify_release.py::test_touch_se4_dma_smmu_safety_and_fallback_invariants",
   "tablet_selfcheck.py::chunk:TOUCH_DMA",
 ]
+
+[[pitfalls]]
+id = 55
+workspace_ids = [57]
+severity = "P1"
+subsystem = "sleep_max_bootarg_typo_and_ufs_deliver"
+summary = "XNU Sm8750Sleep parses exact boot-arg 'sm8750-sleep-max=<seconds>' (NOT 'sm8750-sleep-max-s=...'): a '-s' typo is silently ignored, leaving max=0 s unlimited sleep so unattended 'pmset sleepnow' requires a physical power-key tap to wake. Always reject 'sm8750-sleep-max-s=' in verify_release.py and assert positive 'max <N> s;' in machdep.sm8750_sleep before sending unattended 'pmset sleepnow'. Also gate NativeUfs delivery mode 'native-ufs-deliver' to {0,1,2}."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "test_verify_release.py::test_sleep_max_bootarg_typo_and_ufs_deliver_mode_invariants",
+]

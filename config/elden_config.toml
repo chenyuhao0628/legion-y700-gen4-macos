@@ -2959,6 +2959,7 @@ extra_boot_args = [
   "native-ufs-suspend=1",
   "native-ufs-perf=1",
   "native-ufs-wb=1",
+  "native-ufs-deliver=1",
   "sm8750-wifi=8",
   "sm8750-wifi-sleepoff=2",
   "sm8750-wifi-l8status=0",

@@ -1224,6 +1224,51 @@ index 552cd7d..ea94254 100644
    testLeEventMaskAndLinkReadySynthesis();
    testPlacementNewAndPassiveBle50();
    testSrsAtomicScanTranslation();
+diff --git a/drivers/soc/dp/DpEdid.h b/drivers/soc/dp/DpEdid.h
+index efd4815..1974e73 100644
+--- a/drivers/soc/dp/DpEdid.h
++++ b/drivers/soc/dp/DpEdid.h
+@@ -86,6 +86,7 @@ struct EdidInfo {
+   static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
+   char manufacturer[4]{};
+   uint16_t productCode = 0;
++  uint32_t serial = 0;
+   uint16_t widthMm = 0, heightMm = 0;  // both zero when the base block gives only an aspect ratio or no size
+   uint8_t extensionCount = 0;
+   size_t modeCount = 0;
+@@ -94,6 +95,7 @@ struct EdidInfo {
+   uint64_t nativeVicBits = 0;   // only VICs 1–64 can carry the SVD native flag
+   uint8_t hdmiVicBits = 0;     // HDMI VICs 1–4 from the HDMI VSDB
+   EdidTile tile{};
++  bool audio = false;          // CTA-861 basic audio bit or Audio Data Block (tag 1)
+ 
+   constexpr bool hasVic(uint8_t vic) const { return (vicBits[vic / 32] >> (vic % 32)) & 1; }
+   constexpr bool nativeVic(uint8_t vic) const
+@@ -219,6 +221,7 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
+   const unsigned revision = block[1];
+   const size_t start = block[2];
+   if (!revision || revision > 3 || (revision == 1 && block[3])) return EdidStatus::BadExtension;
++  info.audio |= (block[3] & 0x40u) != 0u;   // CTA-861 basic audio
+   if (!start) return allZero(block + 4, end - 4) ? EdidStatus::Ok : EdidStatus::BadExtension;
+   if (start < 4 || start > end) return EdidStatus::BadExtension;
+ 
+@@ -241,6 +244,7 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
+     const size_t length = header & 31;
+     const unsigned tag = header >> 5;
+     if (!length || length > start - offset || !tag) return EdidStatus::BadExtension;
++    if (tag == 1) info.audio = true;   // drm_edid.c _drm_detect_monitor_audio: Audio Data Block
+     if (tag == 2) {
+       for (size_t i = 0; i < length; ++i) {
+         const EdidStatus status = appendSvd(info, block[offset + i]);
+@@ -346,6 +350,8 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
+     parsed.manufacturer[i] = char('A' + letter - 1);
+   }
+   parsed.productCode = le16(bytes + 10);
++  parsed.serial = uint32_t(bytes[12]) | (uint32_t(bytes[13]) << 8) |
++                  (uint32_t(bytes[14]) << 16) | (uint32_t(bytes[15]) << 24);
+   if (bytes[21] && bytes[22]) {
+     parsed.widthMm = uint16_t(bytes[21] * 10);
+     parsed.heightMm = uint16_t(bytes[22] * 10);
 diff --git a/drivers/soc/dp/EldenDpS1.h b/drivers/soc/dp/EldenDpS1.h
 new file mode 100644
 index 0000000..a78a056
@@ -1467,10 +1512,10 @@ index 0000000..a78a056
 +}  // namespace sm8750dp
 diff --git a/drivers/soc/dp/EldenDpS2.h b/drivers/soc/dp/EldenDpS2.h
 new file mode 100644
-index 0000000..85ac386
+index 0000000..54ac110
 --- /dev/null
 +++ b/drivers/soc/dp/EldenDpS2.h
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,568 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Clean-room SM8750 (TB322FC / elden) DisplayPort S2a protocol:
 +//   - Exact SM8750 QMP DP PHY v6/v8 SERDES/TX/swing tables (from qmp-sm8750-dp.tbl & stock-elden.dts)
@@ -1482,6 +1527,7 @@ index 0000000..85ac386
 +#include <stddef.h>
 +#include <stdint.h>
 +#include "EldenDpS1.h"
++#include "Sm8750DpSoundClient.h"
 +
 +namespace sm8750dp {
 +
@@ -1512,6 +1558,161 @@ index 0000000..85ac386
 +constexpr uint32_t kLinkSyncWidthPol        = 0x024u;
 +constexpr uint32_t kLinkValidBoundary       = 0x030u;
 +constexpr uint32_t kLinkValidBoundary2      = 0x034u;
++
++// DP0 LINK Audio & SDP registers (msm dp_reg.h MMSS_DP_AUDIO_*, MMSS_DP_SDP_CFG*)
++constexpr uint32_t kLinkAudioConfig         = 0x200u;
++constexpr uint32_t kLinkAudioStatus         = 0x204u;
++constexpr uint32_t kLinkAudioAcr            = 0x210u;
++constexpr uint32_t kLinkSdpConfig           = 0x228u;
++constexpr uint32_t kLinkSdpConfig2          = 0x22cu;
++constexpr uint32_t kAudioEnable             = 1u << 0;
++constexpr uint32_t kSdpAudio                = (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 20);
++constexpr uint32_t kSdpFromRegisters        = 3u;
++constexpr uint32_t kLevelsKept              = 0xfe0u;
++
++struct DpSdp {
++    uint32_t offset;
++    uint8_t header[4];
++};
++
++// msm_dp_audio_setup_sdp (48 kHz 2-channel): stream, timestamp, infoframe, copy management, ISRC.
++constexpr DpSdp kAudioSdps[5] = {
++    {0x240u, {0x00u, 0x02u, 0x00u, 0x01u}},
++    {0x230u, {0x00u, 0x01u, 0x17u, 0x44u}},
++    {0x2a8u, {0x00u, 0x84u, 0x1bu, 0x44u}},
++    {0x278u, {0x00u, 0x05u, 0x0fu, 0x00u}},
++    {0x290u, {0x00u, 0x06u, 0x0fu, 0x00u}},
++};
++
++// DisplayPort SDP header byte parity, one nibble at a time (dp_utils.c msm_dp_utils_calculate_parity).
++constexpr uint8_t dpSdpParity(uint8_t byte) {
++    unsigned x0 = 0, x1 = 0;
++    for (unsigned shift = 0; shift < 8u; shift += 4u) {
++        const unsigned c = ((byte >> shift) & 15u) ^ x1;
++        const unsigned top = c >> 3;
++        x1 = x0 ^ ((c ^ (c << 1) ^ (top * 3u)) & 15u);
++        x0 = ((c << 1) & 15u) ^ (top * 3u);
++    }
++    return uint8_t(x1 | (x0 << 4));
++}
++
++constexpr uint32_t dpSdpHeaderWord(uint8_t b0, uint8_t b1) {
++    return uint32_t(b0) |
++           (uint32_t(dpSdpParity(b0)) << 8) |
++           (uint32_t(b1) << 16) |
++           (uint32_t(dpSdpParity(b1)) << 24);
++}
++
++constexpr uint32_t dpAudioAcrWord(uint32_t linkKhz) {
++    const uint32_t rate = (linkKhz == kDpHbr3Khz) ? 3u :
++                          (linkKhz == kDpHbr2Khz) ? 2u :
++                          (linkKhz == kDpHbrKhz)  ? 1u : 0u;
++    return (1u << 31) | (1u << 14) | (1u << 8) | (rate << 4);
++}
++
++constexpr uint32_t dpAudioSafeToExit(uint8_t lanes) {
++    return (lanes == 4u) ? 5u : (lanes == 2u) ? 8u : 14u;
++}
++
++// Program SM8750 DP controller audio registers (msm_dp_audio_prepare for 48 kHz 2ch).
++// Caller MUST guarantee DP link clocks (ctrl_link + ctrl_link_iface) are running.
++template <class Rd, class Wr>
++inline void dpAudioProgramOn(Rd &&rdLink, Wr &&wrLink, uint32_t linkKhz, uint8_t lanes) {
++    wrLink(kLinkSdpConfig, rdLink(kLinkSdpConfig) | kSdpAudio);
++    wrLink(kLinkSdpConfig2, rdLink(kLinkSdpConfig2) & ~kSdpFromRegisters);
++    for (size_t s = 0; s < sizeof(kAudioSdps) / sizeof(kAudioSdps[0]); ++s) {
++        const DpSdp &sdp = kAudioSdps[s];
++        for (uint32_t i = 0; i < 4u; i += 2u) {
++            wrLink(sdp.offset + 2u * i, dpSdpHeaderWord(sdp.header[i], sdp.header[i + 1u]));
++        }
++    }
++    wrLink(kLinkAudioAcr, dpAudioAcrWord(linkKhz));
++    wrLink(kLinkLevels, (rdLink(kLinkLevels) & kLevelsKept) | dpAudioSafeToExit(lanes));
++    wrLink(kLinkAudioConfig, rdLink(kLinkAudioConfig) | kAudioEnable);
++}
++
++template <class Rd, class Wr>
++inline void dpAudioProgramOff(Rd &&rdLink, Wr &&wrLink) {
++    wrLink(kLinkAudioConfig, rdLink(kLinkAudioConfig) & ~kAudioEnable);
++}
++
++constexpr bool dpSoundDisplaySame(const Sm8750DpSoundDisplay &a, const Sm8750DpSoundDisplay &b) {
++    if (a.product != b.product || a.serial != b.serial || a.audio != b.audio) return false;
++    for (size_t i = 0; i < sizeof(a.vendor); ++i) {
++        if (a.vendor[i] != b.vendor[i]) return false;
++        if (a.vendor[i] == 0) break;
++    }
++    for (size_t i = 0; i < sizeof(a.name); ++i) {
++        if (a.name[i] != b.name[i]) return false;
++        if (a.name[i] == 0) break;
++    }
++    return true;
++}
++
++// Host-testable DP audio lifecycle state machine used by Sm8750Dp.
++// Enforces vendor dp_display_pre_disable order: notify Silent/None before hwAudioOff().
++struct EldenDpSoundTracker {
++    Sm8750DpSound state = kSm8750DpSoundNone;
++    Sm8750DpSoundDisplay display{};
++    bool hwOn = false;
++
++    void onClientAttach() { state = kSm8750DpSoundNone; }
++
++    template <class Notify, class HwOn, class HwOff>
++    void sync(bool streamUp, bool audioEnabled, const Sm8750DpSoundDisplay &current,
++              bool asked, Notify &&notify, HwOn &&enableHw, HwOff &&disableHw) {
++        const bool canPlay = streamUp && audioEnabled && current.audio;
++        if (!canPlay) {
++            const bool withdraw = !audioEnabled || (streamUp && !current.audio);
++            if (withdraw && state != kSm8750DpSoundNone) {
++                state = kSm8750DpSoundNone;
++                notify(kSm8750DpSoundNone, display);
++            }
++            if (hwOn) {
++                disableHw();
++                hwOn = false;
++            }
++            return;
++        }
++        if (state != kSm8750DpSoundNone && !dpSoundDisplaySame(display, current)) {
++            state = kSm8750DpSoundNone;
++            notify(kSm8750DpSoundNone, display);
++        }
++        display = current;
++        if (asked) {
++            if (!hwOn) {
++                enableHw();
++                hwOn = true;
++            }
++            if (state != kSm8750DpSoundOn) {
++                state = kSm8750DpSoundOn;
++                notify(kSm8750DpSoundOn, display);
++            }
++        } else {
++            if (hwOn) {
++                disableHw();
++                hwOn = false;
++            }
++            if (state != kSm8750DpSoundReady) {
++                state = kSm8750DpSoundReady;
++                notify(kSm8750DpSoundReady, display);
++            }
++        }
++    }
++
++    template <class Notify, class HwOff>
++    void teardown(bool keepDevice, Notify &&notify, HwOff &&disableHw) {
++        const Sm8750DpSound target = keepDevice ? kSm8750DpSoundSilent : kSm8750DpSoundNone;
++        if (state > target || (!keepDevice && state != kSm8750DpSoundNone)) {
++            state = target;
++            notify(target, display);
++        }
++        if (hwOn) {
++            disableHw();
++            hwOn = false;
++        }
++    }
++};
 +
 +// DP0 P0 (stream 0 / TPG) additional offsets (from kEldenDpOffP0 = 0x2000)
 +constexpr uint32_t kP0VsyncPeriodF1         = 0x020u;
@@ -1976,10 +2177,10 @@ index 0000000..f008f07
 +
 +}  // namespace sm8750dp
 diff --git a/drivers/soc/dp/Sm8750Dp.cpp b/drivers/soc/dp/Sm8750Dp.cpp
-index 59ddb6d..164436f 100644
+index 59ddb6d..e8ada49 100644
 --- a/drivers/soc/dp/Sm8750Dp.cpp
 +++ b/drivers/soc/dp/Sm8750Dp.cpp
-@@ -1,18 +1,1780 @@
+@@ -1,18 +1,1917 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
 -// Port-state adapter for the SM8750 DisplayPort models; no MMIO or mux writes.
 +// Port-state adapter & TB322FC (elden) DP-0/DP-1/DP-2 (S1 AUX/EDID + S2a Link Training/TPG) driver.
@@ -2001,6 +2202,7 @@ index 59ddb6d..164436f 100644
 +#include "EldenDpS2.h"
 +#include <Sm8750DpuDpClient.h>
 +#include <Sm8750DpDisplayClient.h>
++#include <Sm8750DpSoundClient.h>
 +#include <Sm8750DisplayFollow.h>
 +
 +extern "C" {
@@ -2219,6 +2421,7 @@ index 59ddb6d..164436f 100644
      sm8750dp::PortState ports[sm8750dp::kPorts];
 +#if defined(ERHAI_BOARD_ELDEN)
 +    IOLock *dpLock = nullptr;
++    IOLock *soundLock = nullptr;
 +    thread_call_t workCall = nullptr;
 +    uint32_t bootDpArg = 0;
 +
@@ -2228,7 +2431,15 @@ index 59ddb6d..164436f 100644
 +    volatile int32_t ctrlSbuPol = 0;    // 0=auto(std->swap), 1=standard, 2=swapped
 +    volatile int32_t ctrlModeIdx = -1;  // -1=auto(extMode[0]), 0..15=force extMode index
 +    volatile int32_t ctrlReprobe = 0;
++    volatile int32_t ctrlAudio = 1;     // 1=DP audio enabled when EDID supports audio, 0=kill-switch
 +    volatile uint32_t pendingMask = 0;
++
++    // DP audio client (protected by leaf soundLock; never held across callbacks or MMIO)
++    Sm8750DpSoundClient soundClient = {};
++    void *soundContext = nullptr;
++    bool soundClientFresh = false;
++    volatile bool soundAsked = false;
++    sm8750dp::EldenDpSoundTracker soundTracker{};
 +
 +    // MMIO windows
 +    MmioWin wGccUsb3, wGccPhy, wTcsr, wDispcc, wQmp, wDp;
@@ -2304,6 +2515,7 @@ index 59ddb6d..164436f 100644
 +    struct sysctl_oid oidSbuPol{};
 +    struct sysctl_oid oidModeIdx{};
 +    struct sysctl_oid oidReprobe{};
++    struct sysctl_oid oidAudio{};
 +
 +    bool ensureWindowsLocked() {
 +        return wGccUsb3.open(sm8750dp::kEldenGccPhys + 0x39000u, 0x1000u) &&
@@ -2921,6 +3133,86 @@ index 59ddb6d..164436f 100644
 +        return req.ok != 0u;
 +    }
 +
++    // ---- DP Audio (48 kHz 24-bit stereo over DP LINK SDP + ACR) ----
++    Sm8750DpSoundDisplay buildSoundDisplayLocked() const {
++        Sm8750DpSoundDisplay d{};
++        memcpy(d.vendor, lastEdid.manufacturer, sizeof(d.vendor));
++        strlcpy(d.name, lastMonitorName, sizeof(d.name));
++        d.product = lastEdid.productCode;
++        d.serial = lastEdid.serial;
++        d.audio = haveEdid && lastEdid.audio;
++        return d;
++    }
++
++    void publishSoundPropertyLocked() {
++        static constexpr const char *kNames[4] = {"none", "silent", "ready", "on"};
++        const Sm8750DpSound st = soundTracker.state;
++        setProperty("EldenDpAudioEnabled", static_cast<uint64_t>(__atomic_load_n(&ctrlAudio, __ATOMIC_ACQUIRE) ? 1u : 0u), 32);
++        if (st == kSm8750DpSoundOn && wDp.va && linkClkOn) {
++            auto word = [this](uint32_t off) { return mmioRd32(wDp.va, sm8750dp::kEldenDpOffLink + off); };
++            char text[128];
++            snprintf(text, sizeof(text), "on: config %x, status %x, clock %x, packets %x, levels %x",
++                     word(sm8750dp::kLinkAudioConfig), word(sm8750dp::kLinkAudioStatus),
++                     word(sm8750dp::kLinkAudioAcr), word(sm8750dp::kLinkSdpConfig),
++                     word(sm8750dp::kLinkLevels));
++            setProperty("sm8750-dp-sound", text);
++        } else {
++            setProperty("sm8750-dp-sound", kNames[st <= kSm8750DpSoundOn ? st : 0]);
++        }
++    }
++
++    void notifySoundClient(Sm8750DpSound st, const Sm8750DpSoundDisplay &disp) {
++        if (!soundLock) return;
++        IOLockLock(soundLock);
++        const Sm8750DpSoundClient cb = soundClient;
++        void *ctx = soundContext;
++        IOLockUnlock(soundLock);
++        if (cb.changed) cb.changed(ctx, st, &disp);
++    }
++
++    void dpAudioHwEnableLocked() {
++        if (!wDp.va || !linkClkOn || trainedRateIdx < 0 || trainedRateIdx >= 4 || trainedLanes == 0u) return;
++        const uint32_t linkKhz = sm8750dp::kSm8750DpRates[trainedRateIdx].linkKhz;
++        sm8750dp::dpAudioProgramOn(
++            [this](uint32_t off) { return mmioRd32(wDp.va, sm8750dp::kEldenDpOffLink + off); },
++            [this](uint32_t off, uint32_t v) { mmioWr32(wDp.va, sm8750dp::kEldenDpOffLink + off, v); },
++            linkKhz, trainedLanes);
++        IOLog("EldenDpFsa4480: dp audio ON (%ukHz x%u cfg=%x acr=%x sdp=%x lvl=%x)\n",
++              linkKhz, trainedLanes,
++              mmioRd32(wDp.va, sm8750dp::kEldenDpOffLink + sm8750dp::kLinkAudioConfig),
++              mmioRd32(wDp.va, sm8750dp::kEldenDpOffLink + sm8750dp::kLinkAudioAcr),
++              mmioRd32(wDp.va, sm8750dp::kEldenDpOffLink + sm8750dp::kLinkSdpConfig),
++              mmioRd32(wDp.va, sm8750dp::kEldenDpOffLink + sm8750dp::kLinkLevels));
++    }
++
++    void dpAudioHwDisableLocked() {
++        if (!wDp.va || !linkClkOn) return;
++        sm8750dp::dpAudioProgramOff(
++            [this](uint32_t off) { return mmioRd32(wDp.va, sm8750dp::kEldenDpOffLink + off); },
++            [this](uint32_t off, uint32_t v) { mmioWr32(wDp.va, sm8750dp::kEldenDpOffLink + off, v); });
++        IOLog("EldenDpFsa4480: dp audio OFF\n");
++    }
++
++    void syncSoundLocked() {
++        if (soundLock) {
++            IOLockLock(soundLock);
++            const bool fresh = soundClientFresh;
++            soundClientFresh = false;
++            IOLockUnlock(soundLock);
++            if (fresh) soundTracker.onClientAttach();
++        }
++        const bool streamUp = s2Active && linkClkOn && trainedRateIdx >= 0 && trainedLanes > 0u;
++        const bool audioEnabled = (__atomic_load_n(&ctrlAudio, __ATOMIC_ACQUIRE) != 0);
++        const bool asked = __atomic_load_n(&soundAsked, __ATOMIC_ACQUIRE);
++        const Sm8750DpSoundDisplay disp = buildSoundDisplayLocked();
++        soundTracker.sync(
++            streamUp, audioEnabled, disp, asked,
++            [this](Sm8750DpSound st, const Sm8750DpSoundDisplay &d) { notifySoundClient(st, d); },
++            [this]() { dpAudioHwEnableLocked(); },
++            [this]() { dpAudioHwDisableLocked(); });
++        publishSoundPropertyLocked();
++    }
++
 +    // streamKind: 0=TPG (mode 4), 1=DPU bars (mode 5), 2=macOS native dual display (mode 6)
 +    bool s2ConfigureStreamLocked(const sm8750dp::DpExternalTiming &em, int streamKind,
 +                                 const sm8750dp::DpExternalModes *allModes, size_t chosenExtIdx) {
@@ -3130,11 +3422,29 @@ index 59ddb6d..164436f 100644
 +        setProperty("EldenDpMainlinkReady", static_cast<uint64_t>(mlVal), 32);
 +        setProperty("EldenDpStage", useMacDisplay ? "s3-macos-display-on" : (useDpuBars ? "s2b-dpu-bars-on" : (enableTpg ? "s2a-tpg-on" : "s2a-stream-on")));
 +        IOLog("EldenDpFsa4480: s2 stream %s %s (mlRdy=%u)\n", modeStr, tuStr, mlRdy ? 1u : 0u);
++        syncSoundLocked();
 +        return true;
 +    }
 +
-+    void s2TeardownLocked(const char *reason) {
-+        if (!s2Active && !linkClkOn && !pixelClkOn && !pllLocked && !tpgOn && !dpuOutActive && !macDisplayPlugged) return;
++    void s2TeardownLocked(const char *reason, bool keepDevice = false) {
++        if (!s2Active && !linkClkOn && !pixelClkOn && !pllLocked && !tpgOn && !dpuOutActive && !macDisplayPlugged && !soundTracker.hwOn) {
++            if (!keepDevice && soundTracker.state != kSm8750DpSoundNone) {
++                soundTracker.teardown(
++                    false,
++                    [this](Sm8750DpSound st, const Sm8750DpSoundDisplay &d) { notifySoundClient(st, d); },
++                    [this]() { dpAudioHwDisableLocked(); });
++                publishSoundPropertyLocked();
++            }
++            return;
++        }
++        // Vendor dp_display_pre_disable order: notify audio driver and wait for ADSP graph close
++        // while the DP video stream & link clocks still run, then turn off DP audio before PUSH_IDLE.
++        soundTracker.teardown(
++            keepDevice,
++            [this](Sm8750DpSound st, const Sm8750DpSoundDisplay &d) { notifySoundClient(st, d); },
++            [this]() { dpAudioHwDisableLocked(); });
++        __atomic_store_n(&soundAsked, false, __ATOMIC_RELEASE);
++        publishSoundPropertyLocked();
 +        if (macDisplayPlugged) {
 +            Sm8750DpDisplayRequest unplugReq{};
 +            unplugReq.op = kSm8750DpDispOpSetPlug;
@@ -3182,8 +3492,8 @@ index 59ddb6d..164436f 100644
 +    }
 +
 +    // ---- S1 Teardown & Probe ----
-+    void s1TeardownLocked(const char *reason) {
-+        s2TeardownLocked(reason);
++    void s1TeardownLocked(const char *reason, bool keepDevice = false) {
++        s2TeardownLocked(reason, keepDevice);
 +        const bool wasAny = s1Active || sbuEnabled || savedAuxCtrl || savedQmpCom || savedGccAux || savedDispAux;
 +        if (!wasAny) return;
 +
@@ -3498,6 +3808,7 @@ index 59ddb6d..164436f 100644
 +            setProperty("EldenDpEdidHeightMm", static_cast<uint64_t>(edid.heightMm), 32);
 +            setProperty("EldenDpEdidExtCount", static_cast<uint64_t>(edid.extensionCount), 32);
 +            setProperty("EldenDpEdidModesCount", static_cast<uint64_t>(edid.modeCount), 32);
++            setProperty("EldenDpEdidAudio", edid.audio ? kOSBooleanTrue : kOSBooleanFalse);
 +            setProperty("EldenDpEdidHex", hexBuf);
 +
 +            const auto plan = sm8750dp::plugPlan(ports[0]);
@@ -3533,18 +3844,23 @@ index 59ddb6d..164436f 100644
 +        const bool comboTwoLane = (plan.lanes <= 2u) || plan.usb3;
 +        const bool reverseOrient = (p0.orientation == 1u);
 +
-+        s2TeardownLocked("re-bringup");
++        s2TeardownLocked("re-bringup", true);
 +        if (!s1Active || !haveCaps || !haveEdid || lastExtModes.count == 0u) {
-+            if (!s1RunProbeLocked(p0.orientation, comboTwoLane, why)) return false;
++            if (!s1RunProbeLocked(p0.orientation, comboTwoLane, why)) {
++                s2TeardownLocked("probe-fail", false);
++                return false;
++            }
 +        }
 +        if (!haveCaps || !haveEdid || lastExtModes.count == 0u) {
 +            setProperty("EldenDpStage", "s2-no-modes");
++            s2TeardownLocked("no-modes", false);
 +            return false;
 +        }
 +
 +        const int maxRateIdx = sm8750dp::findSm8750RateIndexByKhz(lastCaps.maxRateKhz);
 +        if (maxRateIdx < 0) {
 +            setProperty("EldenDpStage", "s2-bad-rate");
++            s2TeardownLocked("bad-rate", false);
 +            return false;
 +        }
 +        const uint8_t startLanes = uint8_t((lastCaps.maxLanes && plan.lanes)
@@ -3607,15 +3923,19 @@ index 59ddb6d..164436f 100644
 +        const bool dark = displayFollow.dark();
 +
 +        if (mode == 0 || (mode == 1 && !hpdReady) || (mode == 2 && !forceReady) || (mode >= 4 && (!hpdReady || dark))) {
++            const bool sleepKeep = (mode >= 4 && hpdReady && dark);
 +            if (s2Active || s1Active || sbuEnabled) {
-+                s1TeardownLocked(mode == 0 ? "mode-off" : (dark ? "display-sleep" : "unplugged-or-hpd-low"));
++                s1TeardownLocked(mode == 0 ? "mode-off" : (dark ? "display-sleep" : "unplugged-or-hpd-low"), sleepKeep);
 +            } else {
++                if (!sleepKeep && soundTracker.state != kSm8750DpSoundNone) {
++                    s2TeardownLocked("unplugged-while-asleep", false);
++                }
 +                setProperty("EldenDpStage", mode == 0 ? "dp0-ro" : (dark ? "display-sleep" : "waiting-hpd"));
 +            }
 +            return;
 +        }
 +        if (mode == 1 || mode == 2) {
-+            s2TeardownLocked("downgrade-to-s1");
++            s2TeardownLocked("downgrade-to-s1", false);
 +            const bool comboTwoLane = (plan.lanes <= 2u) || plan.usb3;
 +            (void)s1RunProbeLocked(p0.orientation, comboTwoLane, why);
 +            dumpRegsRoLocked();
@@ -3630,16 +3950,22 @@ index 59ddb6d..164436f 100644
 +        auto *self = static_cast<Sm8750Dp *>(p0);
 +        if (!self || !self->dpLock) return;
 +        IOLockLock(self->dpLock);
-+        const uint32_t mask = __atomic_exchange_n(&self->pendingMask, 0u, __ATOMIC_ACQ_REL);
-+        if (mask & 4u) {
-+            self->dumpRegsRoLocked();
-+            self->probeFsa4480Locked(false);
-+        }
-+        if (mask & 2u) {
-+            self->probeFsa4480Locked(false);
-+        }
-+        if (mask & 1u) {
-+            self->reconcileLocked("work");
++        for (;;) {
++            const uint32_t mask = __atomic_exchange_n(&self->pendingMask, 0u, __ATOMIC_ACQ_REL);
++            if (!mask) break;
++            if (mask & 4u) {
++                self->dumpRegsRoLocked();
++                self->probeFsa4480Locked(false);
++            }
++            if (mask & 2u) {
++                self->probeFsa4480Locked(false);
++            }
++            if (mask & 1u) {
++                self->reconcileLocked("work");
++            }
++            if (mask & 8u) {
++                self->syncSoundLocked();
++            }
 +        }
 +        IOLockUnlock(self->dpLock);
 +    }
@@ -3694,6 +4020,17 @@ index 59ddb6d..164436f 100644
 +        return 0;
 +    }
 +
++    static int sysctlAudioHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
++        auto *self = gInstance;
++        int val = self ? int(__atomic_load_n(&self->ctrlAudio, __ATOMIC_ACQUIRE)) : 0;
++        const int err = sysctl_handle_int(oidp, &val, 0, req);
++        if (err || !req->newptr || !self) return err;
++        if (val < 0 || val > 1) return EINVAL;
++        __atomic_store_n(&self->ctrlAudio, int32_t(val), __ATOMIC_RELEASE);
++        self->kickWork(8u);
++        return 0;
++    }
++
 +    void registerSysctls() {
 +        auto reg = [](struct sysctl_oid &o, const char *name,
 +                      int (*fn)(struct sysctl_oid *, void *, int, struct sysctl_req *),
@@ -3712,6 +4049,7 @@ index 59ddb6d..164436f 100644
 +        reg(oidSbuPol,  "elden_dp_sbu_pol",  sysctlPolHandler,     "Elden DP FSA4480 SBU polarity: 0=auto, 1=std, 2=swap");
 +        reg(oidModeIdx, "elden_dp_mode_idx", sysctlModeIdxHandler, "Elden DP external mode index (-1=auto)");
 +        reg(oidReprobe, "elden_dp_reprobe",  sysctlReprobeHandler, "Write 1 to trigger Elden DP reprobe");
++        reg(oidAudio,   "elden_dp_audio",    sysctlAudioHandler,   "Elden DP external display audio: 0=off, 1=on (EDID-gated)");
 +    }
 +
 +    void publishPortState(unsigned idx, const sm8750dp::PortState &s) {
@@ -3762,7 +4100,7 @@ index 59ddb6d..164436f 100644
          auto plan = sm8750dp::plugPlan(state);
          self->setProperty("HPD", state.hpd ? kOSBooleanTrue : kOSBooleanFalse);
          self->setProperty("AltMode", state.dp ? kOSBooleanTrue : kOSBooleanFalse);
-@@ -20,15 +1782,72 @@ class Sm8750Dp : public IOService {
+@@ -20,15 +1919,102 @@ class Sm8750Dp : public IOService {
          self->setProperty("Orientation", state.orientation, 32);
          auto mux = sm8750dp::wcdPlan(state.dp, plan.usb3, state.orientation);
          self->setProperty("SBUPlanValid", (mux.valid && (!state.dp || plan.drive)) ? kOSBooleanTrue : kOSBooleanFalse);
@@ -3771,6 +4109,29 @@ index 59ddb6d..164436f 100644
  public:
 +    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
 +                                  void *param1, void *param2, void *param3, void *param4) override {
++#if defined(ERHAI_BOARD_ELDEN)
++        if (functionName && functionName->isEqualTo(kSm8750DpSoundFunction)) {
++            const auto *r = static_cast<const Sm8750DpSoundRequest *>(param1);
++            if (!r || r->size < sizeof(Sm8750DpSoundRequest) || r->version != kSm8750DpSoundVersion)
++                return kIOReturnBadArgument;
++            if (r->op == kSm8750DpSoundAttach) {
++                if (!r->client || !soundLock) return kIOReturnBadArgument;
++                IOLockLock(soundLock);
++                soundClient = *r->client;
++                soundContext = r->context;
++                soundClientFresh = true;
++                IOLockUnlock(soundLock);
++                kickWork(8u);
++                return kIOReturnSuccess;
++            }
++            if (r->op == kSm8750DpSoundRun) {
++                __atomic_store_n(&soundAsked, r->on, __ATOMIC_RELEASE);
++                kickWork(8u);
++                return kIOReturnSuccess;
++            }
++            return kIOReturnBadArgument;
++        }
++#endif
 +        if (functionName && functionName->isEqualTo(kSm8750DpModeReqFunction)) {
 +            const int32_t newIdx = int32_t(reinterpret_cast<uintptr_t>(param1));
 +            if (newIdx >= 0 && newIdx < 16) {
@@ -3807,11 +4168,18 @@ index 59ddb6d..164436f 100644
 +        if (PE_parse_boot_argn("elden-dp-mode", &initMode, sizeof(initMode)) && initMode <= 6u) {
 +            __atomic_store_n(&ctrlMode, int32_t(initMode), __ATOMIC_RELEASE);
 +        }
++        uint32_t audioArg = 1u;
++        if (PE_parse_boot_argn("elden-dp-audio", &audioArg, sizeof(audioArg))) {
++            __atomic_store_n(&ctrlAudio, audioArg ? 1 : 0, __ATOMIC_RELEASE);
++        }
 +        dpLock = IOLockAlloc();
++        soundLock = IOLockAlloc();
 +        workCall = thread_call_allocate(workFn, this);
 +        gInstance = this;
 +        setProperty("EldenDpMode", static_cast<uint64_t>(bootDpArg), 32);
 +        setProperty("EldenDpEnableMode", static_cast<uint64_t>(initMode), 32);
++        setProperty("EldenDpAudioEnabled", static_cast<uint64_t>(__atomic_load_n(&ctrlAudio, __ATOMIC_ACQUIRE) ? 1u : 0u), 32);
++        setProperty("sm8750-dp-sound", "none");
 +        setProperty("EldenDpStage", initMode == 0u ? "dp0-ro" : "waiting-hpd");
 +        setProperty("SBUController", "FSA4480");
 +        IOLog("EldenDpFsa4480: started DP-0/DP-1/DP-2/DP-3/DP-4 driver (boot elden-dp=%u, elden-dp-mode=%u)\n",
@@ -3858,12 +4226,44 @@ index 1da42c6..5a6270d 100644
 +includes = [here, drivers["INCLUDE"]]
 +drivers["compile_driver"]("Sm8750Dp", [here / "Sm8750Dp.cpp"],
 +    includes, defines=defines, descriptor=here / "Sm8750Dp.json")
+diff --git a/drivers/soc/dp/tests/dp_d0_host.cpp b/drivers/soc/dp/tests/dp_d0_host.cpp
+index b405eb4..04e032e 100644
+--- a/drivers/soc/dp/tests/dp_d0_host.cpp
++++ b/drivers/soc/dp/tests/dp_d0_host.cpp
+@@ -173,7 +173,26 @@ static void testEdidTimings()
+   Block emptyCta{2, 3, 0};
+   seal(emptyCta.data());
+   const auto empty = wireEdid({baseBlock(k1080p60, 1), emptyCta});
+-  CHECK(parseEdid(empty.data(), empty.size(), info) == Edid::Ok && info.modeCount == 1);
++  CHECK(parseEdid(empty.data(), empty.size(), info) == Edid::Ok && info.modeCount == 1 && !info.audio);
++
++  // CTA-861 audio detection: basic audio bit (byte 3 bit 6) or Audio Data Block (tag 1).
++  Block basicAudio{2, 3, 4, 0x40};
++  seal(basicAudio.data());
++  const auto edidBasic = wireEdid({baseBlock(k1080p60, 1), basicAudio});
++  CHECK(parseEdid(edidBasic.data(), edidBasic.size(), info) == Edid::Ok && info.audio);
++
++  Block sadOnly{2, 3, 8, 0x00, 0x23, 0x09, 0x07, 0x07};
++  seal(sadOnly.data());
++  const auto edidSad = wireEdid({baseBlock(k1080p60, 1), sadOnly});
++  CHECK(parseEdid(edidSad.data(), edidSad.size(), info) == Edid::Ok && info.audio);
++
++  Block videoOnly{2, 3, 6, 0x00, 0x41, 16};
++  seal(videoOnly.data());
++  auto serBase = baseBlock(k1080p60, 1);
++  serBase[12] = 0x78; serBase[13] = 0x56; serBase[14] = 0x34; serBase[15] = 0x12;
++  seal(serBase.data());
++  const auto edidNoAud = wireEdid({serBase, videoOnly});
++  CHECK(parseEdid(edidNoAud.data(), edidNoAud.size(), info) == Edid::Ok && !info.audio && info.serial == 0x12345678u);
+ }
+ 
+ static void testMalformedEdid()
 diff --git a/drivers/soc/dp/tests/elden_fsa4480_host.cpp b/drivers/soc/dp/tests/elden_fsa4480_host.cpp
 new file mode 100644
-index 0000000..2200ea7
+index 0000000..b4e4bba
 --- /dev/null
 +++ b/drivers/soc/dp/tests/elden_fsa4480_host.cpp
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,225 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <cassert>
 +#include <cstdio>
@@ -3937,6 +4337,7 @@ index 0000000..2200ea7
 +        };
 +        EdidInfo edid{};
 +        assert(parseEdid(kQ24T09Edid, sizeof(kQ24T09Edid), edid) == EdidStatus::Ok);
++        assert(edid.audio && edid.serial == 1u && edid.productCode == 0x2409u);
 +        char name[14]{};
 +        extractEdidMonitorName(kQ24T09Edid, sizeof(kQ24T09Edid), name);
 +        assert(std::strcmp(name, "Q24T09") == 0);
@@ -3972,7 +4373,120 @@ index 0000000..2200ea7
 +        assert(dpTrainFallback(false, fail, ri, 2, ln) && ri == 0 && ln == 2);
 +    }
 +
-+    std::puts("EldenFsa4480 + EldenDpS1 + EldenDpS2 host tests: ALL PASSED");
++    // 6. SM8750 DP Audio MMIO register sequence (bit-exact vs Linux msm_dp_audio_prepare)
++    {
++        uint32_t regs[0x300 / 4]{};
++        regs[kLinkSdpConfig2 / 4] = 7u;
++        regs[kLinkLevels / 4] = 0x1ff3u;
++        struct WriteRec { uint32_t off, val; };
++        WriteRec log[32]{};
++        size_t logN = 0;
++        auto rd = [&](uint32_t off) -> uint32_t { return regs[off / 4]; };
++        auto wr = [&](uint32_t off, uint32_t v) { regs[off / 4] = v; log[logN++] = {off, v}; };
++
++        dpAudioProgramOn(rd, wr, kDpHbr3Khz, 2u);
++        static constexpr WriteRec kExpectedLinux[15] = {
++            {0x228u, 0x00100066u}, {0x22cu, 0x00000004u},
++            {0x240u, 0xce020000u}, {0x244u, 0x67010000u},
++            {0x230u, 0x67010000u}, {0x234u, 0x33443517u},
++            {0x2a8u, 0x84840000u}, {0x2acu, 0x3344d71bu},
++            {0x278u, 0xd8050000u}, {0x27cu, 0x00004b0fu},
++            {0x290u, 0x71060000u}, {0x294u, 0x00004b0fu},
++            {0x210u, 0x80004130u}, {0x044u, 0x00000fe8u},
++            {0x200u, 0x00000001u},
++        };
++        assert(logN == 15u);
++        for (size_t i = 0; i < 15u; ++i) {
++            assert(log[i].off == kExpectedLinux[i].off && log[i].val == kExpectedLinux[i].val);
++        }
++        dpAudioProgramOff(rd, wr);
++        assert(regs[kLinkAudioConfig / 4] == 0u);
++
++        // Verify HBR2 4L, HBR 2L, and RBR 1L ACR & safe-to-exit encodings
++        assert(dpAudioAcrWord(kDpHbr2Khz) == 0x80004120u && dpAudioSafeToExit(4u) == 5u);
++        assert(dpAudioAcrWord(kDpHbrKhz)  == 0x80004110u && dpAudioSafeToExit(2u) == 8u);
++        assert(dpAudioAcrWord(kDpRbrKhz)  == 0x80004100u && dpAudioSafeToExit(1u) == 14u);
++    }
++
++    // 7. EldenDpSoundTracker lifecycle & vendor dp_display_pre_disable ordering
++    {
++        EldenDpSoundTracker tr{};
++        Sm8750DpSoundDisplay monA{"SKG", "Q24T09", 0x2409u, 1u, true};
++        Sm8750DpSoundDisplay monB{"DEL", "U2719D", 0x4123u, 9u, true};
++        Sm8750DpSoundDisplay monSilent{"DEL", "P3424WE", 0x5555u, 2u, false};
++        int events[32]{}; // 0..3 = notify(None/Silent/Ready/On), 10 = hwOn, 11 = hwOff
++        size_t evN = 0;
++        auto notify = [&](Sm8750DpSound s, const Sm8750DpSoundDisplay &) { events[evN++] = int(s); };
++        auto hwOn   = [&]() { events[evN++] = 10; };
++        auto hwOff  = [&]() { events[evN++] = 11; };
++
++        // Unplugged -> stays None, zero events
++        tr.sync(false, true, monA, false, notify, hwOn, hwOff);
++        assert(evN == 0 && tr.state == kSm8750DpSoundNone && !tr.hwOn);
++
++        // Non-audio monitor plugged -> stays None even if asked
++        tr.sync(true, true, monSilent, true, notify, hwOn, hwOff);
++        assert(evN == 0 && tr.state == kSm8750DpSoundNone && !tr.hwOn);
++
++        // Audio monitor plugged -> Ready (no HW enable yet)
++        tr.sync(true, true, monA, false, notify, hwOn, hwOff);
++        assert(evN == 1 && events[0] == kSm8750DpSoundReady && !tr.hwOn);
++
++        // Start playback -> HW ON then notify On
++        evN = 0;
++        tr.sync(true, true, monA, true, notify, hwOn, hwOff);
++        assert(evN == 2 && events[0] == 10 && events[1] == kSm8750DpSoundOn && tr.hwOn);
++
++        // Mode switch while playing (keepDevice=true) -> notify Silent FIRST, THEN HW OFF
++        evN = 0;
++        tr.teardown(true, notify, hwOff);
++        assert(evN == 2 && events[0] == kSm8750DpSoundSilent && events[1] == 11 && !tr.hwOn);
++
++        // Wake into same monitor -> Ready, then play -> On
++        evN = 0;
++        tr.sync(true, true, monA, false, notify, hwOn, hwOff);
++        assert(evN == 1 && events[0] == kSm8750DpSoundReady);
++        tr.sync(true, true, monA, true, notify, hwOn, hwOff);
++        assert(tr.state == kSm8750DpSoundOn && tr.hwOn);
++
++        // Kill-switch off while playing -> notify None FIRST, THEN HW OFF
++        evN = 0;
++        tr.sync(true, false, monA, true, notify, hwOn, hwOff);
++        assert(evN == 2 && events[0] == kSm8750DpSoundNone && events[1] == 11 && !tr.hwOn);
++
++        // Kill-switch back on -> Ready
++        evN = 0;
++        tr.sync(true, true, monA, false, notify, hwOn, hwOff);
++        assert(evN == 1 && events[0] == kSm8750DpSoundReady);
++
++        // Sleep while Ready -> Silent, then monitor swapped across sleep to monB -> None then Ready
++        tr.teardown(true, notify, hwOff);
++        assert(tr.state == kSm8750DpSoundSilent);
++        evN = 0;
++        tr.sync(true, true, monB, false, notify, hwOn, hwOff);
++        assert(evN == 2 && events[0] == kSm8750DpSoundNone && events[1] == kSm8750DpSoundReady);
++
++        // Sleep then unplug while sleeping -> Silent then None
++        tr.teardown(true, notify, hwOff);
++        evN = 0;
++        tr.teardown(false, notify, hwOff);
++        assert(evN == 1 && events[0] == kSm8750DpSoundNone);
++
++        // Late sound client attach while active -> re-announces Ready
++        tr.sync(true, true, monB, false, notify, hwOn, hwOff);
++        evN = 0;
++        tr.onClientAttach();
++        tr.sync(true, true, monB, false, notify, hwOn, hwOff);
++        assert(evN == 1 && events[0] == kSm8750DpSoundReady);
++
++        // Awake unplug while playing -> notify None FIRST, THEN HW OFF
++        tr.sync(true, true, monB, true, notify, hwOn, hwOff);
++        evN = 0;
++        tr.teardown(false, notify, hwOff);
++        assert(evN == 2 && events[0] == kSm8750DpSoundNone && events[1] == 11 && !tr.hwOn);
++    }
++
++    std::puts("EldenFsa4480 + EldenDpS1 + EldenDpS2 + DP Audio host tests: ALL PASSED");
 +    return 0;
 +}
 diff --git a/drivers/soc/gpu/Sm8750Gpu.json b/drivers/soc/gpu/Sm8750Gpu.json
@@ -4654,7 +5168,7 @@ index 78bb8cf..332d884 100644
    auto *record=s->frames.accept(uint64_t(r.token),r.flags,false);
    if(!record){IOLockUnlock(s->lock);if(input)IOFree(input,allocSize);r.decision="credit-or-duplicate";return kBadState;}
 diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-index ccaa554..ca4b921 100644
+index ccaa554..0dd890a 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 +++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 @@ -99,6 +99,7 @@ using sm8750smmu::planSmmuStream;
@@ -4670,19 +5184,38 @@ index ccaa554..ca4b921 100644
    uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
    uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, bgScanS, phy, apple80211;
 -  uint32_t rxba, reoPool, kickoutEnds;
-+  uint32_t rxba, reoPool, kickoutEnds, pollAdapt;
++  uint32_t rxba, reoPool, kickoutEnds, pollAdapt, txOpt;
    char country[3];   // sm8750-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
  };
  Args gArgs;
-@@ -349,6 +350,7 @@ void readArgs()
+@@ -349,6 +350,8 @@ void readArgs()
    gArgs.reoPool = bootArg("sm8750-wifi-reopool", 1) ? 1 : 0;
    // sm8750-wifi-kickout-ends=1 (2026-11-20, WIFI-DEAF-REJOIN.md): the firmware's kickout ends the association, as before
    gArgs.kickoutEnds = bootArg("sm8750-wifi-kickout-ends", 0) ? 1 : 0;
 +  gArgs.pollAdapt = bootArg("sm8750-wifi-poll-adapt", 1) ? 1 : 0;
++  gArgs.txOpt = bootArg("sm8750-wifi-tx-opt", 1) ? 1 : 0;
    // sm8750-wifi-bgscan=S (review of ee9980a, #3): a background scan every S s while associated, its list published for the
    // menu's snapshot; by default 120 with the menu binding on (sm8750-wifi-apple80211=1), 0 (only a fast pass's one) without.
    gArgs.apple80211 = bootArg("sm8750-wifi-apple80211", 0);
-@@ -3733,6 +3735,26 @@ int sysctlNativeBoot(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+@@ -2933,6 +2936,7 @@ Ce gCe;
+ HttRx gHtt;                         // the receive rings and their buffers (P23), out of the same window
+ bool gHttPlanned;
+ Dp gDp;                             // level 8: the data path's rings (WifiDp.h), out of the same window
++void spliceReapedTx(const DpTxReapBatch &batch);
+ bool gDpPlanned;
+ Link gLink;
+ volatile bool gLinkRunning;         // the ladder's thread is inside level 6 or 7: the power hook asks it to stop instead of racing
+@@ -3249,7 +3253,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
+     step = linkRun(gLink, nowMs());
+     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
+     // and dropped (nothing is associated yet).
+-    if (gDpPlanned && gDp.programmed) dpPoll(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {});
++    if (gDpPlanned && gDp.programmed)
++      dpPollWithReap(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {}, spliceReapedTx);
+     if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {   // MHI still carries the firmware's health while the copy engine runs
+       note("level 6: the chip reported a system error or its crash dump environment during %s", linkStepName(step));
+       gChipDead = true;
+@@ -3733,6 +3738,45 @@ int sysctlNativeBoot(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  }
  struct sysctl_oid gOidNativeBoot;
  
@@ -4706,10 +5239,29 @@ index ccaa554..ca4b921 100644
 +}
 +struct sysctl_oid gOidPollAdapt;
 +
++uint32_t gTxOptWanted = 1;
++
++int sysctlTxOpt(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  int value = int(__atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE));
++  int err = SYSCTL_OUT(req, &value, sizeof value);
++  if (err || !req->newptr) return err;
++  int incoming = 0;
++  if (req->newlen != sizeof incoming) return EINVAL;
++  err = SYSCTL_IN(req, &incoming, sizeof incoming);
++  if (err) return err;
++  if (incoming != 0 && incoming != 1) return EINVAL;
++  __atomic_store_n(&gTxOptWanted, uint32_t(incoming), __ATOMIC_RELEASE);
++  IOLog("Sm8750Wifi: machdep.sm8750_wifi_tx_opt=%d (%s)\n", incoming,
++        incoming ? "1-copy direct-DMA + proactive WBM reap + cached TCL tail" : "legacy 2-copy TX path");
++  return 0;
++}
++struct sysctl_oid gOidTxOpt;
++
  }  // namespace
  
  // The Apple80211 front end lives in Sm8750WifiEthernet.cpp.  SET 20 is parsed there
-@@ -3894,6 +3916,19 @@ void registerPsSysctl()
+@@ -3894,6 +3938,32 @@ void registerPsSysctl()
    gOidPs.oid_version = SYSCTL_OID_VERSION;
    gOidPs.oid_refcnt = 0;
    sysctl_register_oid(&gOidPs);
@@ -4726,10 +5278,249 @@ index ccaa554..ca4b921 100644
 +  gOidPollAdapt.oid_version = SYSCTL_OID_VERSION;
 +  gOidPollAdapt.oid_refcnt = 0;
 +  sysctl_register_oid(&gOidPollAdapt);
++  __atomic_store_n(&gTxOptWanted, gArgs.txOpt ? 1u : 0u, __ATOMIC_RELEASE);
++  gOidTxOpt.oid_parent = &sysctl__machdep_children;
++  gOidTxOpt.oid_number = OID_AUTO;
++  gOidTxOpt.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gOidTxOpt.oid_arg1 = nullptr;
++  gOidTxOpt.oid_arg2 = 0;
++  gOidTxOpt.oid_name = "sm8750_wifi_tx_opt";
++  gOidTxOpt.oid_handler = sysctlTxOpt;
++  gOidTxOpt.oid_fmt = "I";
++  gOidTxOpt.oid_descr = "Sm8750Wifi TX fast path: 0 legacy 2-copy, 1 direct-DMA 1-copy + proactive WBM reap";
++  gOidTxOpt.oid_version = SYSCTL_OID_VERSION;
++  gOidTxOpt.oid_refcnt = 0;
++  sysctl_register_oid(&gOidTxOpt);
  }
  
  void registerJoinSysctl()
-@@ -5864,6 +5899,8 @@ __attribute__((noinline)) void psTurn()
+@@ -4393,11 +4463,56 @@ IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, th
+ sm8750_wifi_net_client gNetClient;
+ sm8750_wifi_queue_handler gQueueHandler;
+ uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
++uint32_t gTxDirect, gTxFallback, gTxReapMid;
+ bool gNetAttached, gNetToldAny;
+ int gNetToldState = SM8750_WIFI_LINK_DOWN;
+ NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
++NetTxGate gTxGate;       // mirrored TX-side link/attach state under gTxLock
+ uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // sm8750_wifi_net_send's answers (atomics)
+ 
++void spliceReapedTx(const DpTxReapBatch &batch)
++{
++  if (!batch.count) return;
++  if (gTxLock) {
++    IOLockLock(gTxLock);
++    dpFreeTxSplice(gDp, batch);
++    IOLockUnlock(gTxLock);
++  } else {
++    dpFreeTxSplice(gDp, batch);
++  }
++}
++
++// Called with gTxLock held: returns any queued direct-DMA buffers to gDp.freeTx before clearing the ring.
++void txQueueClearLocked()
++{
++  netQueueClearRelease(gTxQueue, [](uint16_t dmaBuf) { dpReleaseTxBuf(gDp, dmaBuf); });
++}
++
++void setTxDmaReady(bool ready)
++{
++  if (!gTxLock) return;
++  IOLockLock(gTxLock);
++  gTxGate.dmaReady = ready;
++  IOLockUnlock(gTxLock);
++}
++
++// Atomically close direct-DMA TX & release all queued direct buffers before dpTxStop() (or ladderReset()).
++bool txStopAndClear()
++{
++  bool resume = false;
++  if (gTxLock) {
++    IOLockLock(gTxLock);
++    gTxGate.dmaReady = false;
++    gTxGate.txData = false;
++    gTxGate.txEapol = false;
++    resume = gTxQueue.stalled;
++    txQueueClearLocked();
++    IOLockUnlock(gTxLock);
++  }
++  dpTxStop(gDp);
++  return resume;
++}
++
+ uint32_t netQueueAction(sm8750_wifi_queue_action action)
+ {
+   if (!gNetCallLock) return 0;
+@@ -4414,13 +4529,16 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+   IOLockLock(gTxLock);
+   const uint32_t depth = netQueueCount(gTxQueue), high = gTxQueue.highWater, stalls = gTxStalls, resumes = gTxResumes;
+   const uint32_t budget = gTxBudget, buffers = gNoBuffer, ring = gRingFull;
++  const uint32_t direct = gTxDirect, fallback = gTxFallback, reapMid = gTxReapMid;
+   IOLockUnlock(gTxLock);
+-  char line[400];
++  char line[512];
+   snprintf(line, sizeof line, "depth=%u high_water=%u budget=%u no_buffer=%u ring_full=%u enobufs=%u "
+-           "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u", depth, high, budget,
++           "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u "
++           "tx_opt=%u tx_direct=%u tx_fallback=%u tx_reap_mid=%u", depth, high, budget,
+            buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
+            (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
+-           (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost);
++           (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost,
++           __atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE), direct, fallback, reapMid);
+   return SYSCTL_OUT(req, line, strlen(line) + 1);
+ }
+ 
+@@ -4901,6 +5019,26 @@ void portRegister()
+   if (!gCtlRegistered) note("level 8: ctl_register refused it (%d): the WPA2 handshake has no way in", rc);
+ }
+ 
++// Mirror TX-relevant link & attachment fields into gTxGate under gTxLock -> gNetLock (strict lock hierarchy:
++// {gPortLock, gNetCallLock} -> gTxLock -> gNetLock). Preserves gTxGate.dmaReady, managed by setTxDmaReady/txStopAndClear.
++void syncTxGate()
++{
++  if (!gTxLock || !gNetLock) return;
++  IOLockLock(gTxLock);
++  IOLockLock(gNetLock);
++  gTxGate.attached = gNetAttached;
++  gTxGate.clientCtx = gNetClient.ctx;
++  gTxGate.enterprise = gNetLink.enterprise;
++  gTxGate.txData = gNetLink.txData;
++  gTxGate.txEapol = gNetLink.txEapol;
++  for (unsigned i = 0; i < 6; ++i) {
++    gTxGate.own[i] = gNetLink.own[i];
++    gTxGate.bssid[i] = gNetLink.bssid[i];
++  }
++  IOLockUnlock(gNetLock);
++  IOLockUnlock(gTxLock);
++}
++
+ // ---- en0's side (Sm8750WifiEthernet's threads) ----
+ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbps = 0)
+ {
+@@ -4910,6 +5048,7 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbp
+   gNetLink.txData = txData;
+   gNetLink.rateMbps = rateMbps;
+   IOLockUnlock(gNetLock);
++  syncTxGate();
+ }
+ 
+ // en0's link, told on the ladder's thread (and once by the attach itself).
+@@ -4958,6 +5097,7 @@ extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client
+   uint8_t mac[6];
+   for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
+   IOLockUnlock(gNetLock);
++  syncTxGate();
+   client->link(client->ctx, state, mac, rateMbps);
+   __atomic_store_n(&gNetToldState, state, __ATOMIC_RELEASE);
+   IOLockUnlock(gNetCallLock);
+@@ -4975,26 +5115,41 @@ extern "C" void sm8750_wifi_net_detach(void *ctx)
+     gNetClient = sm8750_wifi_net_client{};
+   }
+   IOLockUnlock(gNetLock);
++  syncTxGate();
+   IOLockUnlock(gNetCallLock);
+ }
+ 
+-template <class Copy>
++template <class CopyTo>
+ static int offerFrame(void *ctx, const uint8_t *header, uint32_t headerBytes, uint32_t length, bool retry,
+-                      uint32_t csumFlags, Copy copy)
++                      uint32_t csumFlags, CopyTo copyTo)
+ {
+   if (length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) {
+     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+     return EMSGSIZE;
+   }
+   if (!gNetLock || !gTxLock) return ENETDOWN;
++  const bool userAllowed = gUserControl.allowed(gUserControl.read());
++  const bool txOpt = __atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE) != 0;
+   IOLockLock(gTxLock);
+-  IOLockLock(gNetLock);
+-  const bool allowed = gUserControl.allowed(gUserControl.read()) && (!ctx || (gNetAttached && gNetClient.ctx == ctx));
+-  const NetInterfaceTx tx = allowed ? netInterfaceTx(gNetLink.enterprise, gNetLink.txData, gNetLink.txEapol, header,
+-                                                     headerBytes, length, gNetLink.own, gNetLink.bssid)
+-                                    : NetInterfaceTx{};
+-  IOLockUnlock(gNetLock);
+-  const NetOffer result = netOffer(gTxQueue, tx.open, tx.traffic, retry, length, copy, csumFlags);
++  const NetInterfaceTx tx = netTxGateCheck(gTxGate, userAllowed, ctx, header, headerBytes, length);
++  const NetOffer result = netOffer(
++      gTxQueue, tx.open, tx.traffic, retry, length,
++      [&](NetFrame &f) {
++        if (txOpt && gTxGate.dmaReady) {
++          uint32_t bufIdx = 0;
++          if (dpAllocTxBuf(gDp, bufIdx)) {
++            if (copyTo(gDp.tx[bufIdx].va)) {
++              f.dmaBuf = uint16_t(bufIdx);
++              return true;
++            }
++            dpReleaseTxBuf(gDp, bufIdx);
++            return false;
++          }
++          ++gTxFallback;
++        }
++        return copyTo(f.bytes);
++      },
++      csumFlags);
+   if (result == NetOffer::queued) wakeTx();
+   if (result == NetOffer::retry) ++gTxStalls;
+   IOLockUnlock(gTxLock);
+@@ -5011,8 +5166,8 @@ static int offerFrame(void *ctx, const uint8_t *header, uint32_t headerBytes, ui
+ extern "C" int sm8750_wifi_net_send(const uint8_t *frame, uint32_t length)
+ {
+   if (!frame) return EMSGSIZE;
+-  return offerFrame(nullptr, frame, length, length, false, 0, [&](NetFrame &f) {
+-    netdetail::copy(f.bytes, frame, length);
++  return offerFrame(nullptr, frame, length, length, false, 0, [&](uint8_t *dst) {
++    netdetail::copy(dst, frame, length);
+     return true;
+   });
+ }
+@@ -5024,14 +5179,27 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
+     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+     return EMSGSIZE;
+   }
+-  uint8_t header[kNativeEapolHeaderBytes] = {};
+-  const uint32_t headerBytes = length < sizeof header ? length : uint32_t(sizeof header);
+-  if (mbuf_copydata(packet, 0, headerBytes, header) != 0) {
+-    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+-    return EMSGSIZE;
++  uint8_t headerBuf[kNativeEapolHeaderBytes] = {};
++  const uint32_t headerBytes = length < sizeof headerBuf ? length : uint32_t(sizeof headerBuf);
++  const size_t firstLen = mbuf_len(packet);
++  const void *firstData = mbuf_data(packet);
++  const uint8_t *header = nullptr;
++  if (firstData && firstLen >= headerBytes) {
++    header = static_cast<const uint8_t *>(firstData);
++  } else {
++    if (mbuf_copydata(packet, 0, headerBytes, headerBuf) != 0) {
++      __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
++      return EMSGSIZE;
++    }
++    header = headerBuf;
+   }
+-  return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
+-    return mbuf_copydata(packet, 0, length, f.bytes) == 0;
++  const bool singleSeg = firstData && !mbuf_next(packet) && firstLen >= length;
++  return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](uint8_t *dst) {
++    if (singleSeg) {
++      memcpy(dst, firstData, length);
++      return true;
++    }
++    return mbuf_copydata(packet, 0, length, dst) == 0;
+   });
+ }
+ 
+@@ -5350,7 +5518,7 @@ __attribute__((noinline)) void awdlShutdownBounded(IOService *owner, uint32_t ma
+       linkRun(gLink, now);
+       if (gDpPlanned && gDp.programmed) {
+         dpAwdlRx(gDp, true);
+-        dpPollEx(gDp, gChipIo, [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {}, false);
++        dpPollExWithReap(gDp, gChipIo, [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {}, false, spliceReapedTx);
+       }
+       awdlTurn(owner, now);
+       if (gAwdlBridge->state == AwdlState::Off) break;
+@@ -5864,6 +6032,8 @@ __attribute__((noinline)) void psTurn()
    WmiWriter w;
    uint32_t n = 0;
    if (want && gPs.step == 0)
@@ -4738,7 +5529,7 @@ index ccaa554..ca4b921 100644
      n = assocBuildStaPsParam(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, kWmiStaPsParamInactivityTime, gArgs.psIdleMs);
    else
      n = assocBuildPowersaveMode(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, want ? kWmiStaPsOn : kWmiStaPsOff);
-@@ -5875,8 +5912,8 @@ __attribute__((noinline)) void psTurn()
+@@ -5875,8 +6045,8 @@ __attribute__((noinline)) void psTurn()
      gPs.applied = want;   // not tried again until the next change
      return;
    }
@@ -4749,8 +5540,179 @@ index ccaa554..ca4b921 100644
      return;
    }
    gPs.step = 0;
-@@ -6675,6 +6712,8 @@ void level8Turn(uint64_t now)
+@@ -6186,6 +6356,7 @@ void level8Follow(uint64_t now)
+     gL8.txUp = true;
+     const HttPeerMap *peer = httPeerMapOf(gHtt, gLink.options.vdevId, gSta.bssid);
+     if (gArgs.l8 & kL8Tx) dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
++    setTxDmaReady(gDp.txReady);
+     if (staEnterpriseActive(gSta) && !gSta.authorized) {
+       if (gProfileLock) {
+         IOLockLock(gProfileLock);
+@@ -6230,12 +6401,8 @@ void level8Follow(uint64_t now)
+              SM8750_WIFI_POST_JOIN_DISCONNECT_GRACE_MS,
+              (unsigned long long)(now - gL8.authorizedAt));
+       }
+-      dpTxStop(gDp);
+       gL8.txUp = false;
+-      IOLockLock(gTxLock);
+-      const bool resume = gTxQueue.stalled;
+-      netQueueClear(gTxQueue);
+-      IOLockUnlock(gTxLock);
++      const bool resume = txStopAndClear();
+       if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
+       return;
+     }
+@@ -6246,7 +6413,7 @@ void level8Follow(uint64_t now)
+     gL8.txUp = false;
+     gL8.linkUpTold = false;
+     gL8.lastReason = uint16_t(gSta.disconnectReason);
+-    dpTxStop(gDp);
++    txStopAndClear();
+     IOLockLock(gNetLock);
+     gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
+     gNetLink.txEapol = false;
+@@ -6259,9 +6426,10 @@ void level8Follow(uint64_t now)
+     gNetLink.joinGeneration = 0;
+     gNetLink.rateMbps = 0;
+     IOLockUnlock(gNetLock);
++    syncTxGate();
+     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
+     IOLockLock(gTxLock);
+-    netQueueClear(gTxQueue);
++    txQueueClearLocked();
+     IOLockUnlock(gTxLock);
+     IOLockLock(gPortLock);
+     netKeysReset(gKeys);
+@@ -6566,36 +6734,96 @@ void level8Requests(uint64_t now)
+ // stay queued: the completions that make room come with an interrupt.
+ void level8Transmit()
+ {
++  const bool txOpt = __atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE) != 0;
+   // Reap completed TX cookies before taking gTxLock so PCIe MMIO never runs under gTxLock.
+-  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
+-  // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
+-  // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
++  // When txOpt is active, proactively drain any pending WBM2SW0 completions even when freeTx is non-empty,
++  // splicing the reaped batch inside the same gTxLock hold used for staging (zero head-of-line steal).
++  DpTxReapBatch pendingReap;
++  if (txOpt) {
++    if (dpPendingTxComp(gDp)) pendingReap = dpReapTxCollect(gDp, gChipIo);
++  } else {
++    IOLockLock(gTxLock);
++    const bool freeEmpty = gDp.freeTx == kDpTxBuffers;
++    IOLockUnlock(gTxLock);
++    if (freeEmpty) pendingReap = dpReapTxCollect(gDp, gChipIo);
++  }
++  // Stage frames into the TCL ring in memory under gTxLock, then ring the doorbell once outside gTxLock.
++  // Bounded to at most two passes (one mid-slice WBM2SW0 reap recovery) within one kDpTxBuffers budget so RX and WMI stay fair.
+   bool staged = false;
+-  IOLockLock(gTxLock);
+-  const TxSlice slice = netDrain(kDpTxBuffers, [&] {
+-    const NetFrame *f = netQueuePeek(gTxQueue);
+-    if (!f) return TxStep::empty;
+-    if (f->traffic == NetTraffic::handshake && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) return TxStep::blocked;
+-    const bool allowNativeEap = f->traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
+-    const bool allowFrame = f->traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
+-    if (!gDp.txReady || !allowFrame) {
+-      netQueuePop(gTxQueue, false);
+-      return TxStep::advanced;
+-    }
+-    const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
+-    if (dpStageTx(gDp, f->bytes, f->length, f->csumFlags)) {
+-      staged = true;
+-      netQueuePop(gTxQueue, true);
+-      return TxStep::advanced;
+-    }
+-    gNoBuffer += gDp.st.txNoBuffer - noBuffer;
+-    gRingFull += gDp.st.txRingFull - ringFull;
+-    return TxStep::blocked;
+-  });
+-  if (slice == TxSlice::budget && netQueueCount(gTxQueue)) ++gTxBudget;
+-  const bool resume = netQueueResume(gTxQueue);
+-  if (resume) ++gTxResumes;
+-  IOLockUnlock(gTxLock);
++  bool resume = false;
++  uint32_t remaining = kDpTxBuffers;
++  uint32_t cachedTheirs = gDp.tcl.entries;
++  for (unsigned pass = 0; pass < 2 && remaining > 0; ++pass) {
++    bool needMidReap = false;
++    uint32_t steps = 0;
++    IOLockLock(gTxLock);
++    if (pendingReap.count) {
++      dpFreeTxSplice(gDp, pendingReap);
++      pendingReap = DpTxReapBatch{};
++      if (pass > 0) ++gTxReapMid;
++    }
++    const TxSlice slice = netDrain(remaining, [&] {
++      const NetFrame *f = netQueuePeek(gTxQueue);
++      if (!f) return TxStep::empty;
++      if (f->traffic == NetTraffic::handshake && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) return TxStep::blocked;
++      const bool allowNativeEap = f->traffic == NetTraffic::nativeEap && gL8.live && staEnterpriseActive(gSta);
++      const bool allowFrame = f->traffic == NetTraffic::handshake || allowNativeEap || gSta.authorized;
++      if (!gDp.txReady || !allowFrame) {
++        if (f->dmaBuf != kNetDmaBufNone) dpReleaseTxBuf(gDp, f->dmaBuf);
++        netQueuePop(gTxQueue, false);
++        ++steps;
++        return TxStep::advanced;
++      }
++      const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
++      if (f->dmaBuf != kNetDmaBufNone) {
++        if (dpStagePrebuiltTx(gDp, f->dmaBuf, f->length, f->csumFlags, cachedTheirs)) {
++          staged = true;
++          ++gTxDirect;
++          netQueuePop(gTxQueue, true);
++          ++steps;
++          return TxStep::advanced;
++        }
++        gRingFull += gDp.st.txRingFull - ringFull;
++        return TxStep::blocked;
++      }
++      if (txOpt && pass == 0 && gDp.freeTx == kDpTxBuffers) {
++        needMidReap = true;
++        return TxStep::blocked;
++      }
++      const bool ok = txOpt ? dpStageTxCached(gDp, f->bytes, f->length, f->csumFlags, cachedTheirs)
++                            : dpStageTx(gDp, f->bytes, f->length, f->csumFlags);
++      if (ok) {
++        staged = true;
++        netQueuePop(gTxQueue, true);
++        ++steps;
++        return TxStep::advanced;
++      }
++      gNoBuffer += gDp.st.txNoBuffer - noBuffer;
++      gRingFull += gDp.st.txRingFull - ringFull;
++      return TxStep::blocked;
++    });
++    remaining = steps < remaining ? remaining - steps : 0;
++    if (slice == TxSlice::budget && !needMidReap && netQueueCount(gTxQueue)) ++gTxBudget;
++    if (netQueueResume(gTxQueue)) {
++      ++gTxResumes;
++      resume = true;
++    }
++    IOLockUnlock(gTxLock);
++    if (needMidReap) {
++      if (staged) {
++        dpFlushTx(gDp, gChipIo);
++        staged = false;
++      }
++      pendingReap = dpReapTxCollect(gDp, gChipIo);
++      if (pendingReap.count > 0) continue;
++      ++gDp.st.txNoBuffer;
++      IOLockLock(gTxLock);
++      ++gNoBuffer;
++      IOLockUnlock(gTxLock);
++    }
++    break;
++  }
++  if (pendingReap.count) spliceReapedTx(pendingReap);
+   if (staged) dpFlushTx(gDp, gChipIo);
+   if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
+ }
+@@ -6673,26 +6901,33 @@ void level8Turn(uint64_t now)
+           IOLockUnlock(gNetCallLock);
+         });
      level8EarlyInput(batch);
++    batch.flush();   // release gNetCallLock before dpPoll reaps TX completions under gTxLock
      // AWDL's receive (the MD/MO selection on or being taken back) puts en0 behind dpAllowEn0Frame; otherwise the station's
      // data path alone.
 +    const uint32_t rxBefore = gDp.st.rxEntries;
@@ -4758,14 +5720,504 @@ index ccaa554..ca4b921 100644
      const bool awdlRx = gAwdlBridge && gAwdlBridge->rxActive();
      const bool strictEn0 = awdlRx || (gAwdlBridge && gAwdlBridge->rxFilterDirty());
      dpAwdlRx(gDp, strictEn0);
-@@ -6693,6 +6732,7 @@ void level8Turn(uint64_t now)
-         level8Deliver(kind, frame, length, csumValid, now, batch);
-       });
+     if (strictEn0) {
+       const AwdlBridgeIo aio = awdlBridgeIo();
+-      dpPollEx(
++      dpPollExWithReap(
+           gDp, gChipIo,
+           [&](DpRxKind kind, const DpRxMeta &meta, const uint8_t *frame, uint32_t length) {
+             if (gAwdlBridge->onRxData(aio, meta, frame, length)) return;
+             if (dpAllowEn0Frame(kind, meta, gL8.live, gSta.rsn, gSta.bssid, gLink.vdevMac, true))
+               level8Deliver(kind, frame, length, meta.csumValid, now, batch);
+           },
+-          awdlRx);
++          awdlRx, spliceReapedTx);
+     } else {
+-      dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+-        level8Deliver(kind, frame, length, csumValid, now, batch);
+-      });
++      dpPollWithReap(
++          gDp, gChipIo,
++          [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
++            level8Deliver(kind, frame, length, csumValid, now, batch);
++          },
++          spliceReapedTx);
      }
 +    if (gDp.st.rxEntries != rxBefore || gDp.st.txCompletions != txCompBefore) gLastTrafficUs = nowUs();
    }
    level8Follow(now);
    level8Requests(now);
+@@ -6725,7 +6960,7 @@ void level8End(IOService *owner, uint64_t now)
+     gL8.txUp = false;
+     gL8.saeArmedGeneration = 0;
+     gSaeRelayDrained = 0;
+-    dpTxStop(gDp);
++    txStopAndClear();
+     IOLockLock(gNetLock);
+     gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
+     gNetLink.txEapol = false;
+@@ -6738,13 +6973,12 @@ void level8End(IOService *owner, uint64_t now)
+     gNetLink.joinGeneration = 0;
+     gNetLink.rateMbps = 0;
+     IOLockUnlock(gNetLock);
++    syncTxGate();
+     if (__atomic_load_n(&gNetToldState, __ATOMIC_ACQUIRE) != SM8750_WIFI_LINK_DOWN) netTellLink(SM8750_WIFI_LINK_DOWN);
+     gL8.lastState = SM8750_WIFI_8021X_STATE_IDLE;
+     portSendLink(SM8750_WIFI_8021X_STATE_IDLE);
+   }
+-  IOLockLock(gTxLock);
+-  netQueueClear(gTxQueue);
+-  IOLockUnlock(gTxLock);
++  txStopAndClear();
+   IOLockLock(gPortLock);
+   netKeysReset(gKeys);
+   netSaeAuthReset(gSaePortAuth);
+@@ -7254,6 +7488,7 @@ __attribute__((noinline)) void ladderReset()
+   renew(gCe);
+   renew(gHtt);
+   gHttPlanned = false;
++  txStopAndClear();
+   renew(gDp);
+   gDpPlanned = false;
+   linkReset(gLink);
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
+index e2c81c7..1ef82b7 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
+@@ -105,6 +105,9 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+   uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
+   sm8750wifi::a80211::ScanEnds fScanEnds;   // the scans' ends owed and the lists published (guarded by fLock): the
+                                            // association tick posts them
++  sm8750wifi::a80211::AssocTickState fAssocTick;   // adaptive idle tick cadence (guarded by fLock)
++  uint32_t fTickBump = 0;                          // incremented on scan/link/ioctl activity (guarded by fLock)
++  bool fIdleTickEnabled = true;                    // sm8750-wifi-idle-tick / machdep.sm8750_wifi_idle_tick (guarded by fLock)
+   uint64_t fRadioAskAt = 0;                 // mach_continuous_time of the last ask of the radio (the log)
+   unsigned long fOtherSeen[16] = {};
+   unsigned fOtherCount = 0;
+@@ -132,10 +135,11 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+   void syncDriverAvailable(bool force, const char *why);
+   void waitAssociationOutcome(bool enterprise);
+   void scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t serial);
+-  void radioScanEnds();
++  void radioScanEnds(bool *didActivity = nullptr);
+   void noteOtherIoctl(unsigned long cmd);
+   void report(const char *why);
+-  void syncAssociation(bool emit = true, bool powerSetAccepted = false);
++  void syncAssociation(bool emit = true, bool powerSetAccepted = false, bool *didChange = nullptr);
++  void nudgeAssociationTick();
+   void noteIdentity(const char *why);
+   void setOverride(bool on, bool onInterface);
+   void applyInterfaceBinding(bool on);
+@@ -145,19 +149,31 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+   void applyGrant(bool on);
+ 
+   // Armed only while the driver runs, and counted: stop() waits for every call to be out of its callback (review F4).
+-  void arm(thread_call_t call, unsigned ms)
++  // Caller must hold fLock. Serializing fStopping and thread_call_enter_delayed() under fLock closes two races:
++  // (1) stop() cannot finish quiesceCalls() while an external caller (linkChanged / apple80211 / sysctl) is mid-arm;
++  // (2) associationTick() cannot overwrite a concurrent 250 ms nudge back to 2000 ms after releasing fLock.
++  // thread_call_enter_delayed() returns TRUE if the call was already pending (re-scheduled in place); roll back the extra count.
++  void armLocked(thread_call_t call, unsigned ms)
+   {
+-    if (fStopping) return;
++    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || !call) return;
+     uint64_t deadline = 0;
+     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+     __atomic_fetch_add(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
+-    thread_call_enter_delayed(call, deadline);
++    if (thread_call_enter_delayed(call, deadline))
++      __atomic_fetch_sub(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
++  }
++  void arm(thread_call_t call, unsigned ms)
++  {
++    if (!fLock) return;
++    IOLockLock(fLock);
++    armLocked(call, ms);
++    IOLockUnlock(fLock);
+   }
+   // A callback's own frame: it holds the count while it runs, so stop() cannot free under it.
+   struct Tick {
+     Sm8750Wifi80211 *self;
+     bool run;
+-    explicit Tick(Sm8750Wifi80211 *s) : self(s), run(!s->fStopping)
++    explicit Tick(Sm8750Wifi80211 *s) : self(s), run(!__atomic_load_n(&s->fStopping, __ATOMIC_ACQUIRE))
+     {
+       __atomic_fetch_add(&self->fCallsInside, 1u, __ATOMIC_ACQ_REL);
+       __atomic_fetch_sub(&self->fCallsArmed, 1u, __ATOMIC_ACQ_REL);
+@@ -192,11 +208,14 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+                      uint32_t type, int32_t value, IOReturn result);
+   static int sysctlUc(struct sysctl_oid *, void *, int, struct sysctl_req *req);
+   static int sysctlGaps(struct sysctl_oid *, void *, int, struct sysctl_req *req);
++  static int sysctlIdleTick(struct sysctl_oid *, void *, int, struct sysctl_req *req);
+   void setUcMode(uint32_t mode, const char *why);
+   uint32_t gapMode();
+   void setGapMode(uint32_t mode, const char *why);
++  bool idleTickMode();
++  void setIdleTickMode(bool on, const char *why);
+   void refreshRegulatoryCountry();
+-  void countryChanged(bool force);
++  void countryChanged(bool force, bool *didChange = nullptr);
+   // The country generation (sm8750_wifi_country) COUNTRY_CODE_CHANGED was last posted for; guarded by fLock
+   uint32_t fCountryPosted = 0;
+   bool fCountryPostedValid = false;
+@@ -255,7 +274,7 @@ void note80211(const char *fmt, ...)
+ IOSimpleLock *gA80211Gate;             // guards the two words below
+ Sm8750Wifi80211 *gA80211;               // retained while set
+ unsigned gA80211Busy;                  // handlers inside the gate
+-struct sysctl_oid gA80211Oid, gA80211UcOid, gA80211ShengOid, gA80211GapsOid;
++struct sysctl_oid gA80211Oid, gA80211UcOid, gA80211ShengOid, gA80211GapsOid, gA80211IdleTickOid;
+ 
+ // The driver for a sysctl handler, retained for the call (nullptr once the unregister has closed the gate).
+ Sm8750Wifi80211 *a80211Enter()
+@@ -346,6 +365,16 @@ bool registerAcceptSysctl(Sm8750Wifi80211 *self)
+   gA80211GapsOid.oid_descr = "Sm8750Wifi80211's 207/51 gap fixes (bit 0 CHANNELS_INFO, bit 1 COUNTRY_CODE)";
+   gA80211GapsOid.oid_version = SYSCTL_OID_VERSION;
+   sysctl_register_oid(&gA80211GapsOid);
++  bzero(&gA80211IdleTickOid, sizeof gA80211IdleTickOid);
++  gA80211IdleTickOid.oid_parent = &sysctl__machdep_children;
++  gA80211IdleTickOid.oid_number = OID_AUTO;
++  gA80211IdleTickOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gA80211IdleTickOid.oid_name = "sm8750_wifi_idle_tick";
++  gA80211IdleTickOid.oid_handler = Sm8750Wifi80211::sysctlIdleTick;
++  gA80211IdleTickOid.oid_fmt = "I";
++  gA80211IdleTickOid.oid_descr = "Sm8750Wifi80211 adaptive idle associationTick: 0 fixed 250ms, 1 steady 2000ms";
++  gA80211IdleTickOid.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid(&gA80211IdleTickOid);
+   return true;
+ }
+ // The gate closed, every handler inside it waited for, then the retain given back: after this the driver may be freed.
+@@ -355,6 +384,7 @@ void unregisterAcceptSysctl()
+   sysctl_unregister_oid(&gA80211UcOid);
+   sysctl_unregister_oid(&gA80211ShengOid);
+   sysctl_unregister_oid(&gA80211GapsOid);
++  sysctl_unregister_oid(&gA80211IdleTickOid);
+   if (!gA80211Gate) return;
+   const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gA80211Gate);
+   Sm8750Wifi80211 *self = gA80211;
+@@ -434,6 +464,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
+   if (PE_parse_boot_argn("sm8750-wifi-apple80211-accept", &accept, sizeof accept)) fState->accept = accept;
+   uint32_t gaps = kGapDefault;
+   if (PE_parse_boot_argn("sm8750-wifi-apple80211-gaps", &gaps, sizeof gaps)) fState->gaps = gaps & kGapAll;
++  uint32_t idleTick = 1;
++  if (PE_parse_boot_argn("sm8750-wifi-idle-tick", &idleTick, sizeof idleTick)) fIdleTickEnabled = idleTick != 0;
+   // The UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): what their hardware-verified macOS-27.3 en0 binding
+   // does that ours does not, each its own A/B on this one front end. The medium bit was already applied where the dictionary
+   // is published (Sm8750WifiEthernet::start read the same argument); the grant is installed during interface configuration.
+@@ -475,6 +507,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
+   note80211("sheng mode %#x (machdep.sm8750_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, "
+             "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B)",
+             unsigned(fState->sheng));
++  note80211("idle associationTick %s (machdep.sm8750_wifi_idle_tick changes it at run time: 0 fixed 250ms, 1 steady 2000ms)",
++            fIdleTickEnabled ? "enabled" : "disabled");
+   // The interface registers at the boot, long before configd names it; the network stack registers it again once it has
+   // attached it under its BSD name (IONetworkStack::attachNetworkInterfaceToBSD). Each publication runs the attach step,
+   // which goes on once the ifnet is there.
+@@ -789,6 +823,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+         note80211("Sm8750WifiSET20SourceV1 accepted caller=%s", !strcmp(caller, "airportd") ? "airportd" : "other");
+         waitAssociationOutcome(enterprise);
+         syncAssociation(true);
++        nudgeAssociationTick();
+       }
+     } else if (a.error) {
+       if (a.associationHeaderValid) {
+@@ -811,7 +846,10 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+     memcpy(was, fState->country, sizeof was);
+     IOLockUnlock(fLock);
+     a.error = sm8750_wifi_set_country(a.country);
+-    if (!a.error) countryChanged(true);
++    if (!a.error) {
++      countryChanged(true);
++      nudgeAssociationTick();
++    }
+     note80211("%s: Sm8750WifiCountryV1 SET51 %s (was %s) -> %d (%s)", fIfName, a.country, was, a.error,
+               !a.error ? "the firmware's regulatory event confirmed it" : a.error == EINVAL ? "the firmware refused it"
+               : a.error == ETIMEDOUT ? "no answer in time: the radio keeps its domain" : a.error == ENXIO ? "the radio is not up"
+@@ -824,6 +862,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+     if (powerSetAccepted)
+       note80211("Sm8750WifiPowerAckV2 SET19 %s accepted: coherent power notification", a.powerOn ? "on" : "off");
+     syncAssociation(true, powerSetAccepted);
++    nudgeAssociationTick();
+   }
+   if (a.effects & kDoVirtualIfCreate) {
+     a.error = sm8750_wifi_airlink_request_create(a.virtualIfMac, a.virtualIfRole);
+@@ -1083,13 +1122,14 @@ void Sm8750Wifi80211::scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t
+   IOLockLock(fLock);
+   scanEndOwed(fScanEnds, kind, serial);
+   IOLockUnlock(fLock);
++  if (kind == sm8750wifi::a80211::kScanEndRadio) nudgeAssociationTick();
+   if (kind == sm8750wifi::a80211::kScanEndNow) postEvent(sm8750wifi::a80211::kEvScanDone);
+ }
+ 
+ // Each association tick: a list published since the last look is SCAN_CACHE_UPDATED (airportd re-derives its country from
+ // its scan cache); then the radio's asks that ended since: the list read again (what their scans heard is in it) and each
+ // one's SCAN_DONE, after which airportd reads it.
+-void Sm8750Wifi80211::radioScanEnds()
++void Sm8750Wifi80211::radioScanEnds(bool *didActivity)
+ {
+   int result = 0;
+   uint32_t published = 0;
+@@ -1105,6 +1145,7 @@ void Sm8750Wifi80211::radioScanEnds()
+   const bool power = fState->power;
+   const uint32_t networks = fState->scan.count;
+   IOLockUnlock(fLock);
++  if (didActivity) *didActivity = changed || due != 0;
+   if (changed && power) postEvent(sm8750wifi::a80211::kEvScanCacheUpdated);
+   if (!due) return;
+   uint64_t ns = 0;
+@@ -1239,6 +1280,17 @@ void Sm8750Wifi80211::linkChanged(bool up)
+   // and completion events are kept coherent.
+   (void)up;
+   syncAssociation(true);
++  nudgeAssociationTick();
++}
++
++void Sm8750Wifi80211::nudgeAssociationTick()
++{
++  if (!fLock) return;
++  IOLockLock(fLock);
++  ++fTickBump;
++  fAssocTick.quietTicks = 0;
++  armLocked(fAssociationCall, kAssociationTickMs);
++  IOLockUnlock(fLock);
+ }
+ 
+ // Pull the supplicant's stable snapshot and turn changes into the kev stream
+@@ -1246,7 +1298,7 @@ void Sm8750Wifi80211::linkChanged(bool up)
+ // Ethernet personality live in a separate kext and have no callback ABI to
+ // the apple80211 front end.  Polling also covers roam/rejoin and a firmware
+ // initiated leave uniformly.
+-void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
++void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted, bool *didChange)
+ {
+   using namespace sm8750wifi::a80211;
+   if (!fState || !fSyncLock) return;
+@@ -1304,6 +1356,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
+             old.channel != next.channel ||
+             old.phyKind != next.phyKind || old.bandwidthMhz != next.bandwidthMhz || old.rate != next.rate;
+   IOLockUnlock(fLock);
++  if (didChange) *didChange = changed || powerChanged;
+   if (!emit) { IOLockUnlock(fSyncLock); return; }
+   const int32_t quality = linkQuality(next.authorized, next.rssi);
+   if (quality != fLinkQuality) {
+@@ -1333,10 +1386,27 @@ void Sm8750Wifi80211::associationTick(thread_call_param_t p, thread_call_param_t
+   auto *self = static_cast<Sm8750Wifi80211 *>(p);
+   Tick tick(self);
+   if (!tick.run) return;
+-  self->syncAssociation(true);
+-  self->countryChanged(false);
+-  self->radioScanEnds();
+-  self->arm(self->fAssociationCall, kAssociationTickMs);
++  IOLockLock(self->fLock);
++  const uint32_t bumpBefore = self->fTickBump;
++  IOLockUnlock(self->fLock);
++  bool assocChanged = false, countryDidChange = false, scanActivity = false;
++  self->syncAssociation(true, false, &assocChanged);
++  self->countryChanged(false, &countryDidChange);
++  self->radioScanEnds(&scanActivity);
++  IOLockLock(self->fLock);
++  sm8750wifi::a80211::AssocTickSample sample;
++  sample.enabled = self->fIdleTickEnabled;
++  sample.power = self->fState && self->fState->power;
++  sample.associated = self->fState && self->fState->association.associated;
++  sample.authorized = self->fState && self->fState->association.authorized;
++  sample.scanOwed = self->fScanEnds.radioAsked != self->fScanEnds.radioDone;
++  sample.listKnown = self->fScanEnds.listKnown;
++  sample.driverAvailable = self->fDriverAvailablePosted == 1;
++  sample.countryPosted = self->fCountryPostedValid;
++  sample.activity = assocChanged || countryDidChange || scanActivity || (self->fTickBump != bumpBefore);
++  const unsigned nextMs = sm8750wifi::a80211::nextAssocTickMs(self->fAssocTick, sample);
++  self->armLocked(self->fAssociationCall, nextMs);
++  IOLockUnlock(self->fLock);
+ }
+ 
+ // sheng bit 0x20's answer, their if_ioctl form word for word (WifiNet.cpp:712-719): "the framework lists wireless interfaces
+@@ -1447,7 +1517,7 @@ void Sm8750Wifi80211::refreshRegulatoryCountry()
+ // restart whose firmware kept another domain, an answer after its request's wait): GET 51 answers the new one, and airportd is
+ // told once per change with COUNTRY_CODE_CHANGED (it clears its scan cache and reads the country again). The tick's first look
+ // only takes the generation: the country airportd read at its start is no change.
+-void Sm8750Wifi80211::countryChanged(bool force)
++void Sm8750Wifi80211::countryChanged(bool force, bool *didChange)
+ {
+   char text[3] = {};
+   uint32_t generation = 0;
+@@ -1458,6 +1528,7 @@ void Sm8750Wifi80211::countryChanged(bool force)
+   fCountryPosted = generation;
+   fCountryPostedValid = true;
+   IOLockUnlock(fLock);
++  if (didChange) *didChange = changed || post;
+   if (changed) refreshRegulatoryCountry();
+   if (!post) return;
+   postEvent(sm8750wifi::a80211::kEvCountryCodeChanged);
+@@ -1891,6 +1962,51 @@ int Sm8750Wifi80211::sysctlSheng(struct sysctl_oid *, void *, int, struct sysctl
+   return 0;
+ }
+ 
++bool Sm8750Wifi80211::idleTickMode()
++{
++  IOLockLock(fLock);
++  const bool on = fIdleTickEnabled;
++  IOLockUnlock(fLock);
++  return on;
++}
++
++void Sm8750Wifi80211::setIdleTickMode(bool on, const char *why)
++{
++  IOLockLock(fLock);
++  const bool was = fIdleTickEnabled;
++  fIdleTickEnabled = on;
++  ++fTickBump;
++  fAssocTick.quietTicks = 0;
++  armLocked(fAssociationCall, kAssociationTickMs);
++  IOLockUnlock(fLock);
++  note80211("%s: idle associationTick backoff %s (was %s, %s; %ums active / %ums steady idle)", fIfName,
++            on ? "enabled" : "disabled", was ? "enabled" : "disabled", why,
++            sm8750wifi::a80211::kAssocTickActiveMs, sm8750wifi::a80211::kAssocTickIdleMs);
++}
++
++int Sm8750Wifi80211::sysctlIdleTick(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  Sm8750Wifi80211 *self = a80211Enter();
++  struct Leave {
++    Sm8750Wifi80211 *held;
++    ~Leave()
++    {
++      if (held) a80211Leave();
++    }
++  } leave{self};
++  int value = self ? (self->idleTickMode() ? 1 : 0) : -1;
++  int err = SYSCTL_OUT(req, &value, sizeof value);
++  if (err || !req->newptr) return err;
++  int incoming = 0;
++  if (req->newlen != sizeof incoming) return EINVAL;
++  err = SYSCTL_IN(req, &incoming, sizeof incoming);
++  if (err) return err;
++  if (incoming != 0 && incoming != 1) return EINVAL;
++  if (!self) return ENODEV;
++  self->setIdleTickMode(incoming != 0, "machdep.sm8750_wifi_idle_tick");
++  return 0;
++}
++
+ void Sm8750Wifi80211::report(const char *why)
+ {
+   IOLockLock(fLock);
+@@ -1936,17 +2052,21 @@ void Sm8750Wifi80211::reportTick(thread_call_param_t p, thread_call_param_t)
+   self->arm(self->fReportCall, kReportMs);
+ }
+ 
+-// Every thread call out of its callback and none armed: fStopping is already set, so no callback arms another (review F4).
++// Every thread call out of its callback and none armed: fStopping is already set under fLock, so no caller arms another (review F4).
+ void Sm8750Wifi80211::quiesceCalls()
+ {
+-  if (fAttachCall) thread_call_cancel_wait(fAttachCall);
+-  if (fReportCall) thread_call_cancel_wait(fReportCall);
+-  if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
++  auto cancelOne = [&](thread_call_t call) {
++    if (call && thread_call_cancel_wait(call))
++      __atomic_fetch_sub(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
++  };
++  cancelOne(fAttachCall);
++  cancelOne(fReportCall);
++  cancelOne(fAssociationCall);
+   for (unsigned waited = 0; waited < 500; ++waited) {
+     if (!__atomic_load_n(&fCallsArmed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fCallsInside, __ATOMIC_ACQUIRE)) return;
+-    if (fAttachCall) thread_call_cancel_wait(fAttachCall);
+-    if (fReportCall) thread_call_cancel_wait(fReportCall);
+-    if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
++    cancelOne(fAttachCall);
++    cancelOne(fReportCall);
++    cancelOne(fAssociationCall);
+     IOSleep(10);
+   }
+   note80211("a thread call was still armed or running after 5 s at the stop");
+@@ -1956,7 +2076,13 @@ void Sm8750Wifi80211::stop(IOService *provider)
+ {
+   if (fPublished) fPublished->remove();   // no publication arms the attach step from here on
+   fPublished = nullptr;
+-  fStopping = true;
++  if (fLock) {
++    IOLockLock(fLock);
++    __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
++    IOLockUnlock(fLock);
++  } else {
++    __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
++  }
+   if (fSysctl) unregisterAcceptSysctl();
+   fSysctl = false;
+   quiesceCalls();
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
+index 2e64a1f..3f6c653 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
+@@ -195,7 +195,11 @@ void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t leng
+     ++self->fRxDrops;
+     return;
+   }
+-  if (mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
++  // allocatePacket(length) returns a single contiguous mbuf with length already set for length <= MCLBYTES (2048);
++  // copy directly into mbuf_data() on the common single-cluster path and fall back to mbuf_copyback() otherwise.
++  if (!mbuf_next(m) && mbuf_len(m) >= length && mbuf_data(m)) {
++    memcpy(mbuf_data(m), frame, length);
++  } else if (mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
+     self->freePacket(m);
+     ++self->fRxDrops;
+     return;
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
+index d198968..f7a4d8c 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
+@@ -1643,5 +1643,52 @@ struct Seen {
+   }
+ };
+ 
++// Adaptive associationTick cadence: keep 250 ms during boot, scan, join, EAP, country/driver initialization,
++// or any state transition; back off to 2000 ms (0.5/s vs 4.0/s, -87.5% idle timer wakeups) once stably
++// authorized and quiet for kAssocTickQuietThreshold consecutive ticks (1 s). Still 2.5x faster than kCountersMs (5 s).
++constexpr unsigned kAssocTickActiveMs = 250;
++constexpr unsigned kAssocTickIdleMs = 2000;
++constexpr uint32_t kAssocTickQuietThreshold = 4;
++
++struct AssocTickState {
++  uint32_t quietTicks = 0;
++  uint32_t lastIntervalMs = kAssocTickActiveMs;
++  uint32_t idleTicks = 0;
++  uint32_t activeTicks = 0;
++};
++
++struct AssocTickSample {
++  bool enabled = true;
++  bool power = false;
++  bool associated = false;
++  bool authorized = false;
++  bool scanOwed = false;
++  bool listKnown = false;
++  bool driverAvailable = false;
++  bool countryPosted = false;
++  bool activity = false;
++};
++
++inline unsigned nextAssocTickMs(AssocTickState &st, const AssocTickSample &s)
++{
++  const bool steady = s.enabled && s.power && s.associated && s.authorized && !s.scanOwed &&
++                      s.listKnown && s.driverAvailable && s.countryPosted && !s.activity;
++  if (!steady) {
++    st.quietTicks = 0;
++    st.lastIntervalMs = kAssocTickActiveMs;
++    ++st.activeTicks;
++    return kAssocTickActiveMs;
++  }
++  if (st.quietTicks < kAssocTickQuietThreshold) {
++    ++st.quietTicks;
++    st.lastIntervalMs = kAssocTickActiveMs;
++    ++st.activeTicks;
++    return kAssocTickActiveMs;
++  }
++  st.lastIntervalMs = kAssocTickIdleMs;
++  ++st.idleTicks;
++  return kAssocTickIdleMs;
++}
++
+ }  // namespace a80211
+ }  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
 index 444b2cc..17bce4c 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
@@ -4823,7 +6275,7 @@ index 444b2cc..17bce4c 100644
  }
  
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
-index 1b64787..562ba71 100644
+index 1b64787..271e62a 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
 @@ -147,7 +147,7 @@ struct DpStats {
@@ -4967,7 +6419,38 @@ index 1b64787..562ba71 100644
    }
    dp.programmed = true;
  }
-@@ -570,10 +606,11 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
+@@ -546,12 +582,26 @@ inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t rad
+   return bytes;
+ }
+ 
+-// Reap WBM2SW0 transmit completions and push freed cookies onto dp.freeTx,
+-// matching ath12k/dp_tx.c ath12k_dp_tx_release_txbuf().
+-inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
++// A local chain of TX buffer indices reaped from WBM2SW0 outside gTxLock, spliced onto dp.freeTx in O(1) under gTxLock.
++struct DpTxReapBatch {
++  uint32_t head = kDpTxBuffers;
++  uint32_t tail = kDpTxBuffers;
++  uint32_t count = 0;
++  uint32_t seen = 0;
++};
++
++// Cheap check (one coherent ring head load, no MMIO) whether WBM2SW0 holds TX completions ready to reap.
++inline bool dpPendingTxComp(const Dp &dp)
++{
++  return dp.programmed && dpdetail::pending(dp.txComp) != 0;
++}
++
++// Reap WBM2SW0 transmit completions and publish the ring tail without touching dp.freeTx so callers can run MMIO lock-free
++// and splice the returned batch onto dp.freeTx in O(1) under gTxLock.
++inline DpTxReapBatch dpReapTxCollect(Dp &dp, const ChipIo &io)
+ {
+   using namespace dpdetail;
+-  uint32_t seen = 0;
++  DpTxReapBatch batch;
+   CeRing &r = dp.txComp;
+   const uint32_t head = slotOf(r, load(r.theirs));
+   bool moved = false;
+@@ -570,17 +620,68 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
      } else {
        ++dp.st.txOtherRelease;
      }
@@ -4978,26 +6461,208 @@ index 1b64787..562ba71 100644
 +    if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && addrOf(e) == dp.tx[cookie - 1u].bus) {
 +      const uint32_t idx = cookie - 1u;
 +      dp.tx[idx].busy = false;
-+      dp.tx[idx].nextFree = uint16_t(dp.freeTx);
-+      dp.freeTx = idx;
++      dp.tx[idx].nextFree = uint16_t(batch.head);
++      if (batch.head == kDpTxBuffers) batch.tail = idx;
++      batch.head = idx;
++      ++batch.count;
      } else ++dp.st.txBadCookie;
      r.ours = (r.ours + 1) % r.entries;
      moved = true;
-@@ -648,11 +685,11 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
-   b.busy = true;
-   uint8_t *e = r.va + r.ours * r.words * 4;
-   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
--  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
+-    ++seen;
++    ++batch.seen;
+   }
+   if (moved) publishTail(dp, io, r);
+-  return seen;
++  return batch;
++}
++
++// O(1) splice of a reaped TX cookie chain onto dp.freeTx (caller holds gTxLock when direct-DMA TX is active).
++inline void dpFreeTxSplice(Dp &dp, const DpTxReapBatch &batch)
++{
++  if (!batch.count || batch.head >= kDpTxBuffers || batch.tail >= kDpTxBuffers) return;
++  dp.tx[batch.tail].nextFree = uint16_t(dp.freeTx);
++  dp.freeTx = batch.head;
++}
++
++// Reap WBM2SW0 transmit completions and push freed cookies onto dp.freeTx,
++// matching ath12k/dp_tx.c ath12k_dp_tx_release_txbuf().
++inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
++{
++  const DpTxReapBatch batch = dpReapTxCollect(dp, io);
++  dpFreeTxSplice(dp, batch);
++  return batch.seen;
++}
++
++// Pop one free TX DMA buffer from dp.freeTx for 1-copy direct-to-DMA staging (caller holds gTxLock).
++inline bool dpAllocTxBuf(Dp &dp, uint32_t &indexOut)
++{
++  const uint32_t idx = dp.freeTx;
++  if (idx >= kDpTxBuffers) return false;
++  DpTxBuf &b = dp.tx[idx];
++  if (!b.va || b.busy) return false;
++  dp.freeTx = b.nextFree;
++  b.busy = true;
++  b.length = 0;
++  indexOut = idx;
++  return true;
++}
++
++// Return an unsubmitted TX DMA buffer to dp.freeTx (copy failure, drop, or teardown; caller holds gTxLock).
++inline void dpReleaseTxBuf(Dp &dp, uint32_t index)
++{
++  if (index >= kDpTxBuffers) return;
++  DpTxBuf &b = dp.tx[index];
++  if (!b.busy) return;
++  b.busy = false;
++  b.length = 0;
++  b.nextFree = uint16_t(dp.freeTx);
++  dp.freeTx = index;
++}
++
++inline uint32_t dpTclTheirs(const Dp &dp)
++{
++  return dpdetail::slotOf(dp.tcl, dpdetail::load(dp.tcl.theirs));
+ }
+ 
+ // Translate SM8750_WIFI_CSUM_* transmit offload requests into TCL descriptor info2 enable bits.
+@@ -617,9 +718,65 @@ inline uint32_t dpRxCksumValid(uint32_t info11, uint32_t info13)
+   return valid;
+ }
+ 
+-// Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO.
+-// Caller must reap completions beforehand if dp.freeTx == kDpTxBuffers and call dpFlushTx() after a non-empty batch.
+-inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
++namespace dpdetail {
++// Check whether the TCL ring has room for one more descriptor using a batch-cached consumer index,
++// refreshing r.theirs (with dmaRmb) only when the cached tail is reached or uninitialized.
++inline bool tclSpaceCached(CeRing &r, uint32_t &cachedTheirs)
++{
++  const uint32_t nextOurs = (r.ours + 1) % r.entries;
++  if (cachedTheirs >= r.entries || nextOurs == cachedTheirs) {
++    cachedTheirs = slotOf(r, load(r.theirs));
++    if (nextOurs == cachedTheirs) return false;
++  }
++  return true;
++}
++
++inline void writeTclDesc(Dp &dp, uint32_t buffer, uint32_t length, uint32_t csumFlags, bool isEapol)
++{
++  CeRing &r = dp.tcl;
++  DpTxBuf &b = dp.tx[buffer];
++  b.length = length;
++  b.busy = true;
++  uint8_t *e = r.va + r.ours * r.words * 4;
++  put32(e + 0, uint32_t(b.bus & 0xffffffffu));
 +  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer + 1u) & 0xfffffu) << 12);
-   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
-   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
-   put32(e + 16, (length & 0xffffu) | dpTclCksumBits(csumFlags));               // no offset, not to the firmware
--  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
++  put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
++  put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
++  put32(e + 16, (length & 0xffffu) | dpTclCksumBits(csumFlags));               // no offset, not to the firmware
 +  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | ((dp.pdevId & 0x3u) << kDpTclPmacShift) | (dp.vdevId & 0xffu) << kDpTclVdevShift);
-   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
-   put32(e + 28, 0);
-   r.ours = (r.ours + 1) % r.entries;
-@@ -1071,7 +1108,11 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
++  put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
++  put32(e + 28, 0);
++  r.ours = (r.ours + 1) % r.entries;
++  ++dp.st.txFrames;
++  dp.st.txBytes += length;
++  if (isEapol) ++dp.st.txEapol;
++}
++}  // namespace dpdetail
++
++// Stage one pre-populated TX DMA buffer (allocated via dpAllocTxBuf) into the TCL ring with zero memcpy.
++// Caller must call dpFlushTx() after a non-empty batch. On false (ring full), caller retains buffer ownership.
++inline bool dpStagePrebuiltTx(Dp &dp, uint32_t buffer, uint32_t length, uint32_t csumFlags, uint32_t &cachedTheirs)
++{
++  using namespace dpdetail;
++  if (!dp.txReady) {
++    ++dp.st.txNotReady;
++    return false;
++  }
++  if (buffer >= kDpTxBuffers || !dp.tx[buffer].busy || !dp.tx[buffer].va || length < 14 || length > kDpTxBufferBytes) {
++    ++dp.st.txTooLong;
++    return false;
++  }
++  if (!tclSpaceCached(dp.tcl, cachedTheirs)) {
++    ++dp.st.txRingFull;
++    return false;
++  }
++  const uint8_t *frame = dp.tx[buffer].va;
++  writeTclDesc(dp, buffer, length, csumFlags, frame[12] == 0x88 && frame[13] == 0x8e);
++  return true;
++}
++
++// Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO, reusing a batch-cached TCL consumer tail.
++inline bool dpStageTxCached(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags, uint32_t &cachedTheirs)
+ {
+   using namespace dpdetail;
+   if (!dp.txReady) {
+@@ -635,33 +792,25 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
+     ++dp.st.txNoBuffer;
+     return false;
+   }
+-  CeRing &r = dp.tcl;
+-  const uint32_t theirs = slotOf(r, load(r.theirs));
+-  if ((r.ours + 1) % r.entries == theirs) {
++  if (!tclSpaceCached(dp.tcl, cachedTheirs)) {
+     ++dp.st.txRingFull;
+     return false;
+   }
+   DpTxBuf &b = dp.tx[buffer];
+   dp.freeTx = b.nextFree;
+   __builtin_memcpy(b.va, frame, length);
+-  b.length = length;
+-  b.busy = true;
+-  uint8_t *e = r.va + r.ours * r.words * 4;
+-  put32(e + 0, uint32_t(b.bus & 0xffffffffu));
+-  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
+-  put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
+-  put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
+-  put32(e + 16, (length & 0xffffu) | dpTclCksumBits(csumFlags));               // no offset, not to the firmware
+-  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
+-  put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
+-  put32(e + 28, 0);
+-  r.ours = (r.ours + 1) % r.entries;
+-  ++dp.st.txFrames;
+-  dp.st.txBytes += length;
+-  if (frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
++  writeTclDesc(dp, buffer, length, csumFlags, frame[12] == 0x88 && frame[13] == 0x8e);
+   return true;
+ }
+ 
++// Stage one 802.3 frame into a TX buffer and the TCL ring in memory without MMIO.
++// Caller must reap completions beforehand if dp.freeTx == kDpTxBuffers and call dpFlushTx() after a non-empty batch.
++inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
++{
++  uint32_t cachedTheirs = dp.tcl.entries;
++  return dpStageTxCached(dp, frame, length, csumFlags, cachedTheirs);
++}
++
+ // Publish all staged TCL descriptors to hardware with one DMA barrier and doorbell write.
+ inline void dpFlushTx(Dp &dp, const ChipIo &io)
+ {
+@@ -952,8 +1101,8 @@ inline void dpAwdlRx(Dp &dp, bool on)
+ }
+ 
+ namespace dpdetail {
+-template <bool Awdl, class Deliver, class DeliverEx>
+-inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deliverEx, bool allowNonEth)
++template <bool Awdl, class Deliver, class DeliverEx, class TxSplice>
++inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deliverEx, bool allowNonEth, TxSplice &txSplice)
+ {
+   uint32_t seen = 0;
+   if (!dp.programmed) return 0;
+@@ -962,8 +1111,10 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
+     if constexpr (Awdl) return deliverEn0(dp, va, first, last, allowAmsdu, fromErrDst, amsduMpdu, hasAmsduMpdu, deliverEx);
+     else return deliverBuffer(dp, va, first, last, allowAmsdu, deliver);
+   };
+-  // ---- transmit completions
+-  seen += dpReapTx(dp, io);
++  // ---- transmit completions (WBM2SW0 MMIO runs lock-free; caller splices reaped cookies onto dp.freeTx)
++  const DpTxReapBatch reaped = dpReapTxCollect(dp, io);
++  if (reaped.count) txSplice(reaped);
++  seen += reaped.seen;
+   // ---- received MSDUs
+   {
+     CeRing &r = dp.reo;
+@@ -1071,7 +1222,11 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
          continue;
        }
        ++dp.st.excLinks;
@@ -5010,7 +6675,7 @@ index 1b64787..562ba71 100644
        const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
        for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
          const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
-@@ -1176,7 +1217,8 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
+@@ -1176,7 +1331,8 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
          bool contFirst = false;
          bool contPoisoned = false;
          for (uint32_t hop = 0; hop < ownedChain; ++hop) {
@@ -5020,6 +6685,46 @@ index 1b64787..562ba71 100644
            const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
            const uint32_t nextLo = get32(link + kDpLinkNextAt + 0);
            const uint32_t nextHi = get32(link + kDpLinkNextAt + 4);
+@@ -1344,22 +1500,34 @@ inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver &deliver, DeliverEx &deli
+ 
+ // One turn: the transmit completions, the received MSDUs (each delivered and its buffer posted again), the release rings'
+ // buffers posted again, the exception ring passed over. `deliver(kind, frame, length, csumValid)` gets each frame; the frame
+-// lives in the receive buffer only until deliver returns. Returns how many entries were seen.
++// lives in the receive buffer only until deliver returns. `txSplice` splices any reaped TX cookie batch onto dp.freeTx.
++template <class Deliver, class TxSplice>
++inline uint32_t dpPollWithReap(Dp &dp, const ChipIo &io, Deliver deliver, TxSplice txSplice)
++{
++  auto none = [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {};
++  return dpdetail::poll<false>(dp, io, deliver, none, false, txSplice);
++}
++
+ template <class Deliver>
+ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
+ {
+-  auto none = [](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) {};
+-  return dpdetail::poll<false>(dp, io, deliver, none, false);
++  return dpPollWithReap(dp, io, deliver, [&](const DpTxReapBatch &b) { dpFreeTxSplice(dp, b); });
+ }
+ 
+ // The same turn while AWDL receives (dpAwdlRx on): `deliverEx(kind, meta, frame, length)` gets en0's frames with their
+ // metadata (meta.csumValid as dpPoll's csumValid; the caller applies dpAllowEn0Frame) and, with `allowNonEth`, AWDL's frames
+ // as kDpRxOther; the non-monitor destination ring is drained too.
++template <class DeliverEx, class TxSplice>
++inline uint32_t dpPollExWithReap(Dp &dp, const ChipIo &io, DeliverEx deliverEx, bool allowNonEth, TxSplice txSplice)
++{
++  auto none = [](uint32_t, const uint8_t *, uint32_t, uint32_t) {};
++  return dpdetail::poll<true>(dp, io, none, deliverEx, allowNonEth, txSplice);
++}
++
+ template <class DeliverEx>
+ inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, DeliverEx deliverEx, bool allowNonEth)
+ {
+-  auto none = [](uint32_t, const uint8_t *, uint32_t, uint32_t) {};
+-  return dpdetail::poll<true>(dp, io, none, deliverEx, allowNonEth);
++  return dpPollExWithReap(dp, io, deliverEx, allowNonEth, [&](const DpTxReapBatch &b) { dpFreeTxSplice(dp, b); });
+ }
+ 
+ }  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
 index 1816f7e..1524381 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
@@ -5058,6 +6763,93 @@ index 786771c..620e157 100644
  // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
  // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
  // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiNet.h b/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
+index 376824e..4a360aa 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
+@@ -346,6 +346,27 @@ inline NetInterfaceTx netInterfaceTx(bool enterprise, bool txData, bool txEapol,
+   }
+   return {txData, NetTraffic::data};
+ }
++
++// Mirror of the TX-side link & attachment state kept under gTxLock so en0's output
++// fast path acquires only gTxLock (avoiding per-packet gNetLock contention).
++struct NetTxGate {
++  const void *clientCtx = nullptr;
++  bool attached = false;
++  bool enterprise = false;
++  bool txData = false;
++  bool txEapol = false;
++  bool dmaReady = false;
++  uint8_t own[6] = {};
++  uint8_t bssid[6] = {};
++};
++
++inline NetInterfaceTx netTxGateCheck(const NetTxGate &gate, bool userAllowed, const void *ctx, const uint8_t *header,
++                                     uint32_t headerBytes, uint32_t length)
++{
++  const bool allowed = userAllowed && (!ctx || (gate.attached && gate.clientCtx == ctx));
++  if (!allowed) return {};
++  return netInterfaceTx(gate.enterprise, gate.txData, gate.txEapol, header, headerBytes, length, gate.own, gate.bssid);
++}
+ constexpr uint32_t kEapolKeyInfoPairwise = 1u << 3, kEapolKeyInfoInstall = 1u << 6, kEapolKeyInfoAck = 1u << 7,
+                    kEapolKeyInfoMic = 1u << 8, kEapolKeyInfoSecure = 1u << 9, kEapolKeyInfoEncrypted = 1u << 12;
+ constexpr uint32_t kEapolKeyFixedBytes = 4 + 95;   // the 802.1X header and the key frame's fields up to its data length
+@@ -392,8 +413,10 @@ inline const char *netEapolMessageName(uint32_t message)
+ // of copies. EAPOL frames may go out before the port is open; the others only after. Sized to SM8750_WIFI_NET_QUEUE_SLOTS
+ // (512, matching kDpTclEntries) so burst uploads do not stall IOBasicOutputQueue prematurely.
+ constexpr uint32_t kNetQueueSlots = SM8750_WIFI_NET_QUEUE_SLOTS;
++constexpr uint16_t kNetDmaBufNone = 0xffffu;
+ struct NetFrame {
+   uint16_t length = 0;
++  uint16_t dmaBuf = kNetDmaBufNone;
+   uint8_t csumFlags = 0;
+   NetTraffic traffic = NetTraffic::data;
+   uint8_t bytes[SM8750_WIFI_NET_FRAME_MAX];
+@@ -434,7 +457,11 @@ inline NetOffer netOffer(NetQueue &q, bool open, NetTraffic traffic, bool canRet
+     return NetOffer::retry;
+   }
+   NetFrame &f = q.slot[q.head];
+-  if (!copy(f)) return NetOffer::badFrame;
++  f.dmaBuf = kNetDmaBufNone;
++  if (!copy(f)) {
++    f.dmaBuf = kNetDmaBufNone;
++    return NetOffer::badFrame;
++  }
+   if (!control) ++q.dataCount;
+   f.csumFlags = control ? 0 : uint8_t(csumFlags & SM8750_WIFI_CSUM_MASK);
+   f.traffic = traffic;
+@@ -480,6 +507,7 @@ inline void netQueuePop(NetQueue &q, bool sent)
+   if (q.head == q.tail) return;
+   if (!q.slot[q.tail].isControl()) --q.dataCount;
+   q.slot[q.tail].length = 0;
++  q.slot[q.tail].dmaBuf = kNetDmaBufNone;
+   q.slot[q.tail].csumFlags = 0;
+   q.slot[q.tail].traffic = NetTraffic::data;
+   q.tail = (q.tail + 1) % q.slots;
+@@ -487,10 +515,20 @@ inline void netQueuePop(NetQueue &q, bool sent)
+   else ++q.dropped;
+ }
+ 
+-inline void netQueueClear(NetQueue &q)
++template <class Release>
++inline void netQueueClearRelease(NetQueue &q, Release release)
+ {
+   q.stalled = false;
+-  while (q.head != q.tail) netQueuePop(q, false);
++  while (q.head != q.tail) {
++    const uint16_t dmaBuf = q.slot[q.tail].dmaBuf;
++    if (dmaBuf != kNetDmaBufNone) release(dmaBuf);
++    netQueuePop(q, false);
++  }
++}
++
++inline void netQueueClear(NetQueue &q)
++{
++  netQueueClearRelease(q, [](uint16_t) {});
+ }
+ 
+ // The owner returns to RX, completions and station control between slices. A blocked head
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h b/drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h
 new file mode 100644
 index 0000000..2680f2c
@@ -5322,5 +7114,534 @@ index 0000000..a7a42b5
 +  assert(ps.step == 0 && ps.applied == 1 && sent.size() == 5);
 +
 +  puts("WIFI_PS_DTIM_HOST_PASS");
++  return 0;
++}
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
+new file mode 100644
+index 0000000..f41bd28
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
+@@ -0,0 +1,523 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for P5c Wi-Fi TX fast path (1-copy direct-to-DMA, NetTxGate,
++// lock-free WBM2SW0 reap + O(1) splice, cached TCL tail, mid-slice recovery,
++// live tx_opt toggling, teardown cleanup) and adaptive idle associationTick.
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++#include "WifiApple80211.h"
++#include "WifiDp.h"
++#include "WifiNet.h"
++
++namespace {
++using namespace sm8750wifi;
++
++struct FakeChip {
++  uint32_t writes = 0;
++  uint32_t lastWriteAddr = 0;
++  uint32_t lastWriteVal = 0;
++};
++
++uint32_t fakeRead(void *, uint32_t) { return 0; }
++void fakeWrite(void *ctx, uint32_t addr, uint32_t val)
++{
++  auto *c = static_cast<FakeChip *>(ctx);
++  ++c->writes;
++  c->lastWriteAddr = addr;
++  c->lastWriteVal = val;
++}
++
++struct TxHarness {
++  FakeChip chip;
++  ChipIo io{&chip, fakeRead, fakeWrite};
++  std::vector<uint8_t> mem;
++  Arena arena;
++  HttRx htt;
++  Dp dp;
++  std::vector<NetFrame> slots;
++  NetQueue q;
++  volatile uint32_t *tclHead = nullptr;
++  volatile uint32_t *txCompHead = nullptr;
++  uint32_t txCompProduced = 0;
++
++  TxHarness() : mem(32u << 20, 0), slots(kNetQueueSlots)
++  {
++    arenaInit(arena, mem.data(), 0x80000000ull, uint32_t(mem.size()));
++    assert(httPlan(htt, arena, true));
++    assert(dpPlan(dp, arena, &htt));
++    dpProgram(dp, io, 0xfeed0000ull);
++    dpTxSetup(dp, io, 1, 0, 0x123, 0x5);
++    assert(dp.programmed && dp.txReady);
++    tclHead = dp.tcl.theirs;
++    txCompHead = dp.txComp.theirs;
++    q.slot = slots.data();
++    q.slots = uint32_t(slots.size());
++  }
++
++  uint32_t countFreeTx() const
++  {
++    uint32_t n = 0;
++    uint32_t cur = dp.freeTx;
++    bool seen[kDpTxBuffers] = {};
++    while (cur < kDpTxBuffers) {
++      assert(!seen[cur]);
++      assert(!dp.tx[cur].busy);
++      seen[cur] = true;
++      ++n;
++      cur = dp.tx[cur].nextFree;
++    }
++    assert(cur == kDpTxBuffers);
++    return n;
++  }
++
++  uint32_t countBusyTx() const
++  {
++    uint32_t n = 0;
++    for (uint32_t i = 0; i < kDpTxBuffers; ++i)
++      if (dp.tx[i].busy) ++n;
++    return n;
++  }
++
++  // Simulate hardware consuming one TCL descriptor and pushing its WBM2SW0 completion.
++  void hwCompleteOne(uint32_t tclSlot, bool badCookie = false)
++  {
++    const uint8_t *e = dp.tcl.va + tclSlot * dp.tcl.words * 4;
++    const uint32_t w0 = dpdetail::get32(e + 0);
++    const uint32_t w1 = dpdetail::get32(e + 4);
++    const uint32_t cookie = badCookie ? 0u : (w1 >> 12);
++    const uint64_t bus = uint64_t(w0) | (uint64_t(w1 & 0xffu) << 32);
++
++    // Advance TCL consumer pointer by one slot.
++    const uint32_t nextTcl = (tclSlot + 1u) % dp.tcl.entries;
++    *tclHead = nextTcl * dp.tcl.words;
++
++    // Emit WBM2SW0 completion entry.
++    CeRing &c = dp.txComp;
++    uint8_t *ce = c.va + txCompProduced * c.words * 4;
++    dpdetail::put32(ce + 0, uint32_t(bus & 0xffffffffu));
++    dpdetail::put32(ce + 4, uint32_t((bus >> 32) & 0xffu) | (kDpRbmSw0 << 8) | ((cookie & 0xfffffu) << 12));
++    dpdetail::put32(ce + 8, kDpRelSrcTqm);  // reason 0 = acked
++    txCompProduced = (txCompProduced + 1u) % c.entries;
++    *txCompHead = txCompProduced * c.words;
++  }
++};
++
++void makeEthFrame(uint8_t *buf, uint32_t len, uint8_t tag, bool eapol = false)
++{
++  std::memset(buf, 0, len);
++  for (unsigned i = 0; i < 6; ++i) {
++    buf[i] = uint8_t(0xaa + i);
++    buf[6 + i] = uint8_t(0x10 + i);
++  }
++  buf[12] = eapol ? 0x88 : 0x08;
++  buf[13] = eapol ? 0x8e : 0x00;
++  for (uint32_t i = 14; i < len; ++i) buf[i] = uint8_t(tag ^ (i & 0xffu));
++}
++
++void testNetTxGateParity()
++{
++  NetTxGate gate;
++  int clientObj = 1;
++  int otherObj = 2;
++  const uint8_t own[6] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15};
++  const uint8_t bssid[6] = {0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf};
++  gate.attached = true;
++  gate.clientCtx = &clientObj;
++  gate.enterprise = true;
++  gate.txData = true;
++  gate.txEapol = true;
++  std::memcpy(gate.own, own, 6);
++  std::memcpy(gate.bssid, bssid, 6);
++
++  uint8_t ipHdr[22] = {};
++  makeEthFrame(ipHdr, sizeof ipHdr, 1, false);
++
++  // Authorized data frame.
++  NetInterfaceTx tx = netTxGateCheck(gate, true, &clientObj, ipHdr, sizeof ipHdr, 1500);
++  assert(tx.open && tx.traffic == NetTraffic::data);
++
++  // Wrong ctx or detached or user disallowed -> closed.
++  assert(!netTxGateCheck(gate, true, &otherObj, ipHdr, sizeof ipHdr, 1500).open);
++  assert(!netTxGateCheck(gate, false, &clientObj, ipHdr, sizeof ipHdr, 1500).open);
++  gate.attached = false;
++  assert(!netTxGateCheck(gate, true, &clientObj, ipHdr, sizeof ipHdr, 1500).open);
++  // nullptr ctx (kernel-internal sm8750_wifi_net_send) bypasses attach check, matching offerFrame.
++  assert(netTxGateCheck(gate, true, nullptr, ipHdr, sizeof ipHdr, 1500).open);
++  gate.attached = true;
++
++  // Enterprise native EAPOL-Start accepted, EAPOL-Key rejected.
++  uint8_t eapStart[18] = {};
++  std::memcpy(eapStart, bssid, 6);
++  std::memcpy(eapStart + 6, own, 6);
++  eapStart[12] = 0x88;
++  eapStart[13] = 0x8e;
++  eapStart[14] = 1;               // version
++  eapStart[15] = kEapolTypeStart; // type 1, body len 0
++  tx = netTxGateCheck(gate, true, &clientObj, eapStart, sizeof eapStart, sizeof eapStart);
++  assert(tx.open && tx.traffic == NetTraffic::nativeEap);
++
++  eapStart[15] = kEapolTypeKey;   // EAPOL-Key must never pass en0
++  tx = netTxGateCheck(gate, true, &clientObj, eapStart, sizeof eapStart, sizeof eapStart);
++  assert(!tx.open);
++
++  gate.txData = false;
++  assert(!netTxGateCheck(gate, true, &clientObj, ipHdr, sizeof ipHdr, 1500).open);
++}
++
++void testDirectDmaParityAndRollback()
++{
++  TxHarness h;
++  assert(h.countFreeTx() == kDpTxBuffers);
++  assert(h.countBusyTx() == 0);
++
++  // 1. Copy failure rollback: zero DpTxBuf leak.
++  uint32_t rolledIdx = 0;
++  NetOffer offerRes = netOffer(
++      h.q, true, NetTraffic::data, true, 128,
++      [&](NetFrame &f) {
++        assert(dpAllocTxBuf(h.dp, rolledIdx));
++        dpReleaseTxBuf(h.dp, rolledIdx);
++        f.dmaBuf = kNetDmaBufNone;
++        return false;
++      },
++      SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4);
++  assert(offerRes == NetOffer::badFrame);
++  assert(netQueueCount(h.q) == 0);
++  assert(h.countFreeTx() == kDpTxBuffers);
++  assert(h.countBusyTx() == 0);
++
++  // 2. Compare descriptor produced by dpStagePrebuiltTx vs legacy dpStageTx.
++  uint8_t payload[200];
++  makeEthFrame(payload, sizeof payload, 0x5a, false);
++  const uint32_t csum = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
++
++  // Stage #0 via direct-DMA 1-copy.
++  uint32_t directBuf = 0;
++  offerRes = netOffer(
++      h.q, true, NetTraffic::data, true, sizeof payload,
++      [&](NetFrame &f) {
++        assert(dpAllocTxBuf(h.dp, directBuf));
++        std::memcpy(h.dp.tx[directBuf].va, payload, sizeof payload);
++        f.dmaBuf = uint16_t(directBuf);
++        return true;
++      },
++      csum);
++  assert(offerRes == NetOffer::queued);
++  assert(h.countFreeTx() == kDpTxBuffers - 1);
++
++  const NetFrame *f0 = netQueuePeek(h.q);
++  assert(f0 && f0->dmaBuf == directBuf);
++  uint32_t cachedTheirs = h.dp.tcl.entries;
++  const uint32_t slot0 = h.dp.tcl.ours;
++  assert(dpStagePrebuiltTx(h.dp, f0->dmaBuf, f0->length, f0->csumFlags, cachedTheirs));
++  netQueuePop(h.q, true);
++
++  // Stage #1 via legacy dpStageTx.
++  const uint32_t slot1 = h.dp.tcl.ours;
++  assert(dpStageTx(h.dp, payload, sizeof payload, csum));
++
++  const uint8_t *desc0 = h.dp.tcl.va + slot0 * h.dp.tcl.words * 4;
++  const uint8_t *desc1 = h.dp.tcl.va + slot1 * h.dp.tcl.words * 4;
++  // Words 2..7 (bank, metadata, length+csum, tid+pdev+vdev, searchIndex+cacheSet, zero) must be bit-identical.
++  assert(std::memcmp(desc0 + 8, desc1 + 8, 24) == 0);
++  // Buffers have distinct cookies and identical payload bytes.
++  const uint32_t c0 = dpdetail::cookieOf(desc0);
++  const uint32_t c1 = dpdetail::cookieOf(desc1);
++  assert(c0 == directBuf + 1u && c1 != c0 && c1 >= 1u && c1 <= kDpTxBuffers);
++  assert(std::memcmp(h.dp.tx[c0 - 1u].va, payload, sizeof payload) == 0);
++  assert(std::memcmp(h.dp.tx[c1 - 1u].va, payload, sizeof payload) == 0);
++
++  // Reap via lock-free collect + O(1) splice.
++  assert(!dpPendingTxComp(h.dp));
++  h.hwCompleteOne(slot0);
++  h.hwCompleteOne(slot1);
++  assert(dpPendingTxComp(h.dp));
++  const DpTxReapBatch batch = dpReapTxCollect(h.dp, h.io);
++  assert(batch.seen == 2 && batch.count == 2);
++  assert(!dpPendingTxComp(h.dp));
++  // Before splice, freeTx still missing 2 buffers (proves dpReapTxCollect does not mutate dp.freeTx).
++  assert(h.countFreeTx() == kDpTxBuffers - 2);
++  dpFreeTxSplice(h.dp, batch);
++  assert(h.countFreeTx() == kDpTxBuffers);
++  assert(h.countBusyTx() == 0);
++}
++
++void testLiveToggleAndRingWrap()
++{
++  TxHarness h;
++  uint32_t tclConsumed = 0;
++  uint32_t totalSent = 0;
++  uint32_t directCount = 0;
++  uint32_t legacyCount = 0;
++
++  // Push 1600 frames across >3 full TCL ring wrap-arounds, alternating txOpt 1 and 0 mid-flight.
++  for (uint32_t round = 0; round < 32; ++round) {
++    const bool txOpt = (round % 2) == 0;
++    for (uint32_t i = 0; i < 50; ++i) {
++      uint8_t frame[120];
++      makeEthFrame(frame, sizeof frame, uint8_t((round * 50 + i) & 0xffu), i == 0);
++      NetOffer r = netOffer(
++          h.q, true, NetTraffic::data, true, sizeof frame,
++          [&](NetFrame &f) {
++            if (txOpt) {
++              uint32_t idx = 0;
++              if (dpAllocTxBuf(h.dp, idx)) {
++                std::memcpy(h.dp.tx[idx].va, frame, sizeof frame);
++                f.dmaBuf = uint16_t(idx);
++                return true;
++              }
++            }
++            std::memcpy(f.bytes, frame, sizeof frame);
++            return true;
++          },
++          SM8750_WIFI_CSUM_IP4);
++      assert(r == NetOffer::queued);
++    }
++
++    uint32_t cachedTheirs = h.dp.tcl.entries;
++    while (const NetFrame *f = netQueuePeek(h.q)) {
++      if (f->dmaBuf != kNetDmaBufNone) {
++        if (!dpStagePrebuiltTx(h.dp, f->dmaBuf, f->length, f->csumFlags, cachedTheirs)) break;
++        ++directCount;
++      } else {
++        if (!dpStageTxCached(h.dp, f->bytes, f->length, f->csumFlags, cachedTheirs)) break;
++        ++legacyCount;
++      }
++      netQueuePop(h.q, true);
++      ++totalSent;
++    }
++
++    // Complete all staged TCL descriptors and reap.
++    while (tclConsumed != h.dp.tcl.ours) {
++      h.hwCompleteOne(tclConsumed);
++      tclConsumed = (tclConsumed + 1u) % h.dp.tcl.entries;
++    }
++    const DpTxReapBatch reaped = dpReapTxCollect(h.dp, h.io);
++    dpFreeTxSplice(h.dp, reaped);
++    assert(h.countFreeTx() == kDpTxBuffers);
++  }
++  assert(totalSent == 1600);
++  assert(directCount == 800 && legacyCount == 800);
++  assert(h.dp.st.txEapol == 32);
++  assert(h.dp.st.txRingFull == 0 && h.dp.st.txNoBuffer == 0);
++}
++
++void testRingFullRetainsDmaBufAndMidSliceReap()
++{
++  uint8_t frame[64];
++  makeEthFrame(frame, sizeof frame, 0x33, false);
++
++  // 1. Fill TCL ring completely (kDpTclEntries - 1 = 511 entries) with direct-DMA frames,
++  // then verify frame #512 hits txRingFull, retains its dmaBuf in NetQueue, and stages once hardware advances.
++  TxHarness h2;
++  uint32_t cached2 = h2.dp.tcl.entries;
++  for (uint32_t i = 0; i < kDpTclEntries - 1u; ++i) {
++    uint32_t idx = 0;
++    assert(dpAllocTxBuf(h2.dp, idx));
++    std::memcpy(h2.dp.tx[idx].va, frame, sizeof frame);
++    assert(dpStagePrebuiltTx(h2.dp, idx, sizeof frame, 0, cached2));
++  }
++  // Put one more direct-DMA frame in NetQueue; it must fail with txRingFull and KEEP its dmaBuf.
++  uint32_t heldBuf = 0;
++  assert(netOffer(h2.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &f) {
++           assert(dpAllocTxBuf(h2.dp, heldBuf));
++           std::memcpy(h2.dp.tx[heldBuf].va, frame, sizeof frame);
++           f.dmaBuf = uint16_t(heldBuf);
++           return true;
++         }) == NetOffer::queued);
++  const NetFrame *head = netQueuePeek(h2.q);
++  assert(head && head->dmaBuf == heldBuf);
++  assert(!dpStagePrebuiltTx(h2.dp, head->dmaBuf, head->length, 0, cached2));
++  assert(h2.dp.st.txRingFull == 1);
++  assert(h2.dp.tx[heldBuf].busy);  // still owned by NetQueue!
++
++  // Hardware completes slot 0 -> cached2 refreshes on retry and succeeds with zero copy.
++  h2.hwCompleteOne(0);
++  assert(dpTclTheirs(h2.dp) == 1);
++  assert(dpStagePrebuiltTx(h2.dp, head->dmaBuf, head->length, 0, cached2));
++  netQueuePop(h2.q, true);
++  assert(netQueueCount(h2.q) == 0);
++
++  // 2. Exhaust NetQueue data capacity (510 slots) with direct-DMA frames, confirm retry sets stalled
++  // without leaking any DpTxBuf, then clear and confirm all 1023 buffers return.
++  {
++    TxHarness hq;
++    const uint32_t cap = netDataCapacity(hq.q);
++    for (uint32_t i = 0; i < cap; ++i) {
++      assert(netOffer(hq.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &f) {
++               uint32_t idx = 0;
++               assert(dpAllocTxBuf(hq.dp, idx));
++               std::memcpy(hq.dp.tx[idx].va, frame, sizeof frame);
++               f.dmaBuf = uint16_t(idx);
++               return true;
++             }) == NetOffer::queued);
++    }
++    bool copyCalled = false;
++    assert(netOffer(hq.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &) {
++             copyCalled = true;
++             return true;
++           }) == NetOffer::retry);
++    assert(!copyCalled && hq.q.stalled);
++    assert(hq.countFreeTx() == kDpTxBuffers - cap);
++    netQueueClearRelease(hq.q, [&](uint16_t buf) { dpReleaseTxBuf(hq.dp, buf); });
++    assert(hq.countFreeTx() == kDpTxBuffers && hq.countBusyTx() == 0);
++  }
++
++  // 2. Exhaust all 1023 DMA buffers, enqueue a fallback frame (dmaBuf == kNetDmaBufNone),
++  // complete 10 hardware TX descriptors, verify mid-slice reap recovers cleanly with 0 txNoBuffer.
++  TxHarness h3;
++  uint32_t tclSlot = 0;
++  for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
++    uint32_t idx = 0;
++    assert(dpAllocTxBuf(h3.dp, idx));
++    std::memcpy(h3.dp.tx[idx].va, frame, sizeof frame);
++    // Keep TCL moving so we can consume all 1023 DMA buffers without filling TCL.
++    if (i >= 256) {
++      // Advance TCL consumer without emitting WBM completion (simulating firmware TQM queue holding MSDUs).
++      *h3.tclHead = ((tclSlot + 1u) % h3.dp.tcl.entries) * h3.dp.tcl.words;
++      tclSlot = (tclSlot + 1u) % h3.dp.tcl.entries;
++    }
++    uint32_t c = h3.dp.tcl.entries;
++    assert(dpStagePrebuiltTx(h3.dp, idx, sizeof frame, 0, c));
++  }
++  assert(h3.dp.freeTx == kDpTxBuffers);
++  // Fallback frame when freeTx is empty.
++  uint32_t dummyIdx = 0;
++  assert(!dpAllocTxBuf(h3.dp, dummyIdx));
++  assert(netOffer(h3.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &f) {
++           std::memcpy(f.bytes, frame, sizeof frame);
++           return true;
++         }) == NetOffer::queued);
++  assert(netQueuePeek(h3.q)->dmaBuf == kNetDmaBufNone);
++
++  // Now hardware completes 4 buffers on WBM2SW0 -> dpPendingTxComp turns true -> reap + splice -> stage succeeds!
++  for (uint32_t i = 0; i < 4; ++i) {
++    const uint32_t slot = (tclSlot + i) % h3.dp.tcl.entries;
++    h3.hwCompleteOne(slot);
++  }
++  assert(dpPendingTxComp(h3.dp));
++  const DpTxReapBatch mid = dpReapTxCollect(h3.dp, h3.io);
++  assert(mid.count == 4);
++  dpFreeTxSplice(h3.dp, mid);
++  uint32_t c3 = h3.dp.tcl.entries;
++  assert(dpStageTxCached(h3.dp, netQueuePeek(h3.q)->bytes, sizeof frame, 0, c3));
++  netQueuePop(h3.q, true);
++  assert(h3.dp.st.txNoBuffer == 0);
++}
++
++void testTeardownAndPollWithReap()
++{
++  TxHarness h;
++  uint8_t frame[96];
++  makeEthFrame(frame, sizeof frame, 0x77, false);
++
++  // Mix 20 direct-DMA frames and 10 legacy frames in NetQueue, then tear down via netQueueClearRelease.
++  for (uint32_t i = 0; i < 30; ++i) {
++    assert(netOffer(h.q, true, NetTraffic::data, true, sizeof frame, [&](NetFrame &f) {
++             if (i < 20) {
++               uint32_t idx = 0;
++               assert(dpAllocTxBuf(h.dp, idx));
++               std::memcpy(h.dp.tx[idx].va, frame, sizeof frame);
++               f.dmaBuf = uint16_t(idx);
++             } else {
++               std::memcpy(f.bytes, frame, sizeof frame);
++             }
++             return true;
++           }) == NetOffer::queued);
++  }
++  assert(h.countFreeTx() == kDpTxBuffers - 20);
++  uint32_t released = 0;
++  netQueueClearRelease(h.q, [&](uint16_t buf) {
++    dpReleaseTxBuf(h.dp, buf);
++    ++released;
++  });
++  assert(released == 20);
++  assert(netQueueCount(h.q) == 0);
++  assert(h.countFreeTx() == kDpTxBuffers);
++  assert(h.countBusyTx() == 0);
++
++  // Verify dpPollWithReap invokes the splice callback with reaped TX batch.
++  uint32_t buf = 0;
++  assert(dpAllocTxBuf(h.dp, buf));
++  std::memcpy(h.dp.tx[buf].va, frame, sizeof frame);
++  uint32_t c = h.dp.tcl.entries;
++  const uint32_t slot = h.dp.tcl.ours;
++  assert(dpStagePrebuiltTx(h.dp, buf, sizeof frame, 0, c));
++  h.hwCompleteOne(slot);
++
++  uint32_t splicedCount = 0;
++  const uint32_t seen = dpPollWithReap(
++      h.dp, h.io, [](uint32_t, const uint8_t *, uint32_t, uint32_t) {},
++      [&](const DpTxReapBatch &b) {
++        splicedCount += b.count;
++        dpFreeTxSplice(h.dp, b);
++      });
++  assert(seen == 1 && splicedCount == 1);
++  assert(h.countFreeTx() == kDpTxBuffers);
++}
++
++void testAdaptiveAssocTick()
++{
++  using namespace sm8750wifi::a80211;
++  AssocTickState st;
++  AssocTickSample s;
++  s.enabled = true;
++  s.power = true;
++  s.associated = false;
++  s.authorized = false;
++  s.scanOwed = false;
++  s.listKnown = true;
++  s.driverAvailable = true;
++  s.countryPosted = true;
++  s.activity = false;
++
++  // Unassociated stays at 250 ms forever.
++  for (int i = 0; i < 10; ++i) assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++
++  // Associated but not yet authorized (4-way / EAP in progress) stays at 250 ms.
++  s.associated = true;
++  for (int i = 0; i < 10; ++i) assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++
++  // Authorized + steady: 4 quiet warmup ticks at 250 ms, then relaxes to 2000 ms.
++  s.authorized = true;
++  for (uint32_t i = 0; i < kAssocTickQuietThreshold; ++i)
++    assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++  assert(nextAssocTickMs(st, s) == kAssocTickIdleMs);
++  assert(nextAssocTickMs(st, s) == kAssocTickIdleMs);
++  assert(st.idleTicks == 2);
++
++  // Live scan owed snaps immediately back to 250 ms.
++  s.scanOwed = true;
++  assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++  assert(st.quietTicks == 0);
++  s.scanOwed = false;
++  for (uint32_t i = 0; i < kAssocTickQuietThreshold; ++i)
++    assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++  assert(nextAssocTickMs(st, s) == kAssocTickIdleMs);
++
++  // Any state/country/scan activity snaps immediately back to 250 ms.
++  s.activity = true;
++  assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++  s.activity = false;
++
++  // Runtime toggle off (machdep.sm8750_wifi_idle_tick=0) locks to legacy 250 ms.
++  s.enabled = false;
++  for (int i = 0; i < 10; ++i) assert(nextAssocTickMs(st, s) == kAssocTickActiveMs);
++}
++
++}  // namespace
++
++int main()
++{
++  testNetTxGateParity();
++  testDirectDmaParityAndRollback();
++  testLiveToggleAndRingWrap();
++  testRingFullRetainsDmaBufAndMidSliceReap();
++  testTeardownAndPollWithReap();
++  testAdaptiveAssocTick();
++  std::printf("wifi_perf_host: all 6 test suites passed\n");
 +  return 0;
 +}

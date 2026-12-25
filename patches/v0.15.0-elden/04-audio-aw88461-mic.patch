@@ -38,6 +38,35 @@ index 1ea8e90..4d2a318 100644
      if (!txAttached) return fail(s,"TX slave enumeration failed");
      uint8_t chip, status, efuse;
      if (!txBus.read(0x3402,chip) || !txBus.read(0x30ef,status) || !txBus.read(0x34b0,efuse))
+diff --git a/drivers/soc/audio-output/ErhaiAudioOutput.cpp b/drivers/soc/audio-output/ErhaiAudioOutput.cpp
+index 9d0d44f..82d85de 100644
+--- a/drivers/soc/audio-output/ErhaiAudioOutput.cpp
++++ b/drivers/soc/audio-output/ErhaiAudioOutput.cpp
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// Publish each built-in audio direction when the shared transport can accept it.
++// Publish each built-in audio direction when the shared transport can accept it, and the external display while it plays sound.
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOMessage.h>
+ #include <IOKit/IOLib.h>
+@@ -9,6 +9,7 @@
+ #include "AudioPcm.h"
+ 
+ extern "C" int erhai_audio_devices_attach_mask(const Sm8750PcmTransport *, unsigned);
++extern "C" void erhai_audio_display(const Sm8750PcmTransport *, const Sm8750PcmDisplay *);
+ class ErhaiAudioOutput : public IOService {
+     OSDeclareDefaultStructors(ErhaiAudioOutput)
+     IOLock *publishLock;
+@@ -36,6 +37,9 @@ class ErhaiAudioOutput : public IOService {
+             setProperty("PublishedDirections", devices >= 0 ? unsigned(devices) : 0, 32);
+             setProperty("FrontendStage", sm8750_audio_devices_stage(), 32);
+         }
++        Sm8750PcmDisplay display = {};
++        const Sm8750PcmTransport *sound = sm8750_pcm_display(&display);
++        erhai_audio_display(sound, &display);
+         IOLockUnlock(publishLock);
+     }
+ public:
 diff --git a/drivers/soc/audio-output/compile.py b/drivers/soc/audio-output/compile.py
 index 3542f76..7e0510e 100644
 --- a/drivers/soc/audio-output/compile.py
@@ -701,15 +730,19 @@ index b9fd43f..a2a0ac1 100644
      if(first) memcpy(dst,fifo[rd],first*sizeof(fifo[0]));
      if(n>first) memcpy(dst+first*channels,fifo,(n-first)*sizeof(fifo[0]));
 diff --git a/drivers/soc/audio/ErhaiAudio.cpp b/drivers/soc/audio/ErhaiAudio.cpp
-index 0e7d8fa..a023619 100644
+index 0e7d8fa..017e276 100644
 --- a/drivers/soc/audio/ErhaiAudio.cpp
 +++ b/drivers/soc/audio/ErhaiAudio.cpp
-@@ -1,3 +1,4 @@
-+#include <pexpert/pexpert.h>
+@@ -1,6 +1,7 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
- // One ADSP client services both directions and dispatches their independent graph and data replies.
+-// One ADSP client services both directions and dispatches their independent graph and data replies.
++// One ADSP client services the speaker, the microphones and the external display and dispatches their graph and data replies.
  // Portable AudioReach encoders, sequencing and completion tracking are from Sm8750Audio.
-@@ -11,7 +12,10 @@
++#include <pexpert/pexpert.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOMessage.h>
+ #include <libkern/c++/OSDictionary.h>
+@@ -11,7 +12,11 @@
  #include "HardwareJobs.h"
  #include "AudioRecovery.h"
  #include "AudioPcm.h"
@@ -717,22 +750,99 @@ index 0e7d8fa..a023619 100644
 +#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
  #include "CapturePipeline.h"
 +#endif
++#include "Playback.h"
  #include "OutputVolume.h"
  #include "SpeakerRoute.h"
  #include "TouchRotation.h"
-@@ -98,7 +102,11 @@ void running(void *,int out,int input) {
-     const bool wasOut=requested;
-     requested=out;
-     if(out && !wasOut) ++playbackEpoch;
-+#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
-     erhaicapture::requestLocked(input);
-+#else
-+    (void)input;
-+#endif
+@@ -19,15 +24,12 @@
+ #include "AudioSequence.h"
+ #include "Sm8750Gpr.h"
+ #include "Sm8750AdspContract.h"
++#include "Sm8750DpSoundClient.h"
+ #include "Sm8750PowerContract.h"
+ extern "C" void erhai_adsp_irq_counters(uint64_t *irqs,uint64_t *wakeups,uint64_t *fallbacks);
+ namespace {
+ using namespace erhai;
+-// Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c); depth=4 (40 ms in-flight).
+-constexpr unsigned periodFrames=480, periodBytes=periodFrames*4*sizeof(int16_t), depth=4;
+-constexpr unsigned queueSize=40, slots=16;
+-// Linux audioreach_send_cmd_sync and q6apm_send_cmd_sync wait 5 s for an answer.
+-constexpr unsigned answerMs=5000, spfPauseMs=500;
++constexpr unsigned queueSize=40, spfPauseMs=500;
+ constexpr const char *speakerRotationKey="erhai-speaker-rotation";
+ static_assert(slots*periodBytes<=pcmDirectionBytes,"periods must fit their actual mapping");
+ IOService *service;
+@@ -39,41 +41,12 @@ uint64_t rxOversize;
+ DspLink link;
+ unsigned volume=100;
+ uint32_t speakerDegrees;
+-bool wakeup, requested, mute, available, inputAvailable, servicePublished;
++bool wakeup, mute, available, inputAvailable, servicePublished;
+ // This predicate is shared with a free worker function, not IOService's PM state.
+ bool gChannelRegistrationComplete;
+-ArSpeakerPlan plan;
+-ArSeq seq;
+-ArPump pump;
+ GprSpfProbe probe;
+-uint64_t commandDeadline, probeDeadline, probeSentAt;
+-unsigned generation, graphStarts, graphStops;
+-bool started, cleaning, streaming, tdmClockHeld, acquiringHeldClock, releasingHeldClock;
++uint64_t probeDeadline, probeSentAt;
+ DspSession dsp;
+-GraphLeftovers leftovers;
+-Amplifiers amps;
+-Sm8750OutputSink outputSink;
+-uint32_t playbackEpoch, openedEpoch, attemptedEpoch=~0u, failedEpoch;
+-bool priming, primeHaveBase, readyNotified;
+-uint64_t primeBaseHost, lastWriteDoneTime, periodTicks;
+-struct PlaybackStats {
+-    uint64_t periods, zeroPadPeriods, missingFrames, droppedFrames, maxReturnUs, lastReturnUs;
+-    uint32_t fifoMin, fifoMax;
+-};
+-PlaybackStats stats;
+-uint64_t sessionIrqStart, sessionWakeStart, sessionFallbackStart;
+-
+-void setStreaming(bool on) {
+-    IOLockLock(lock);
+-    streaming=on;
+-    IOLockUnlock(lock);
+-}
+-Sm8750OutputSink snapshotSink() {
+-    IOLockLock(lock);
+-    Sm8750OutputSink s=outputSink;
+-    IOLockUnlock(lock);
+-    return s;
+-}
+ 
+ void wake() {
+     wakeup=true;
+@@ -93,25 +66,6 @@ void receive(void *,const uint8_t *data,uint32_t size) {
+     if(m) { m->size=size; m->rxTime=rxTime; memcpy(m->bytes,data,size); rx.commit(); }
      wake(); IOLockUnlock(lock);
  }
- unsigned play(void *,const int16_t *,unsigned count) {
-@@ -122,13 +130,21 @@ void control(void *,int level,int muted) {
+-void running(void *,int out,int input) {
+-    IOLockLock(lock);
+-    const bool wasOut=requested;
+-    requested=out;
+-    if(out && !wasOut) ++playbackEpoch;
+-    erhaicapture::requestLocked(input);
+-    wake(); IOLockUnlock(lock);
+-}
+-unsigned play(void *,const int16_t *,unsigned count) {
+-    IOLockLock(lock);
+-    if(requested) stats.droppedFrames+=count;
+-    IOLockUnlock(lock);
+-    return 0;
+-}
+-void bindOutput(void *,const Sm8750OutputSink *sink) {
+-    IOLockLock(lock);
+-    outputSink=sink?*sink:Sm8750OutputSink{};
+-    IOLockUnlock(lock);
+-}
+ void control(void *,int level,int muted) {
+     IOLockLock(lock);
+     if(level>=0) volume=level>100?100:level;
+@@ -122,18 +76,23 @@ void control(void *,int level,int muted) {
  }
  unsigned capture(void *,int16_t *stereo,unsigned count) {
      IOLockLock(lock);
@@ -753,19 +863,460 @@ index 0e7d8fa..a023619 100644
 +#endif
      IOLockUnlock(lock);
  }
- const Sm8750PcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
-@@ -380,7 +396,9 @@ void packet(const Message &m) {
-             }
-         }
+-const Sm8750PcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
+-                                    running,play,capture,control,inputControl,bindOutput};
+-
+ void publishReady(bool out,bool input) {
+     IOLockLock(lock);
+     bool outChanged=available!=out, inputChanged=inputAvailable!=input;
+@@ -145,191 +104,229 @@ void publishReady(bool out,bool input) {
+     if(!servicePublished && (out || input)) { servicePublished=true; service->registerService(); }
+     service->messageClients(kIOMessageServicePropertyChange);
+ }
+-void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
+-    auto *dst=static_cast<int16_t *>(pcmAt(slot*periodBytes));
+-    if(!pullNow) {
+-        bzero(dst,periodBytes);
+-        dmaClean(dst,periodBytes);
+-        return;
+-    }
+-    int16_t stereo[periodFrames*2];
+-    const Sm8750OutputSink sink=snapshotSink();
+-    unsigned n=sink.pull?sink.pull(sink.context,stereo,periodFrames,hostTime):0;
+-    if(n>periodFrames) n=periodFrames;
+-    IOLockLock(lock);
+-    const unsigned vol=volume;
+-    const bool muted=mute;
+-    ++stats.periods;
+-    if(n<periodFrames) {
+-        ++stats.zeroPadPeriods;
+-        stats.missingFrames+=periodFrames-n;
+-    }
+-    IOLockUnlock(lock);
+-    const int32_t gain=muted?0:erhai_output_volume_q15(int(vol));
+-    const unsigned *route=erhai_speaker_route_for(__atomic_load_n(&speakerDegrees,__ATOMIC_ACQUIRE));
+-    for(unsigned j=0;j<n;++j) {
+-        int left=erhai_output_scale_sample(stereo[2*j],gain);
+-        int right=erhai_output_scale_sample(stereo[2*j+1],gain);
+-        erhai_speaker_frame(dst,left,right,route);
+-        dst+=4;
+-    }
+-    if(n<periodFrames) bzero(dst,(periodFrames-n)*8);
+-    dmaClean(pcmAt(slot*periodBytes),periodBytes);
+-}
+-void abortGraph(int error, bool disconnected) {
+-    if(!started) return;
+-    ar_seq_abort(&seq,error,disconnected);
+-    setStreaming(false);
+-}
++struct Env {
++    static constexpr uint32_t kIova=pcmIova;
++    static constexpr unsigned kWindow=pcmDirectionBytes;
++    static void lock() { IOLockLock(::lock); }
++    static void unlock() { IOLockUnlock(::lock); }
++    static void sleep(void *event) { IOLockSleep(::lock,event,THREAD_UNINT); }
++    static void wakeup(void *event) { IOLockWakeup(::lock,event,false); }
++    static int send(const uint8_t *bytes,unsigned size) { return sm8750_adsp_send(channel,bytes,size); }
++    static void property(const char *name,uint32_t value) { service->setProperty(name,value,32); }
++    static void property(const char *name,uint64_t value) { service->setProperty(name,value,64); }
++    static void property(const char *name,bool value) { service->setProperty(name,value?kOSBooleanTrue:kOSBooleanFalse); }
++    template<class... A> static void log(const char *format,A... a) { erhai_log::logf("ErhaiAudio: ",format,a...); }
++    static void irqs(uint64_t (&counters)[3]) { erhai_adsp_irq_counters(&counters[0],&counters[1],&counters[2]); }
++    static uint64_t nowUs() { return nowNs()/1000; }
++    static void *at(unsigned offset) { return pcmAt(offset); }
++    static void clean(void *address,unsigned bytes) { dmaClean(address,bytes); }
++};
++
+ int ampsOnJob(void *context) { return runHardwareAction(ampsOn,context); }
+ int ampsOffJob(void *context) { return runHardwareAction(ampsOff,context); }
+-void notifyStopped() {
+-    const Sm8750OutputSink sink=snapshotSink();
+-    if(sink.stopped) sink.stopped(sink.context,1);
+-}
+-void speakerPlan() {
+-    pump = {};
+-    ar_speaker_defaults(&plan);
+-    plan.buffer_phys=pcmIova;
+-    plan.buffer_bytes=pcmDirectionBytes;
+-    plan.amps_on=ampsOnJob; plan.amps_off=ampsOffJob;
+-}
+-// One build per open; a failed one is tried again at the next open.
+-bool beginGraph(uint32_t epoch) {
+-    attemptedEpoch=openedEpoch=epoch;
+-    if(!preparePlaybackHardware()) {
+-        IOLog("ErhaiAudio: playback hardware preparation failed\n");
+-        service->setProperty("PlaybackStartupPhase","hardware preparation failed; tried again at the next open");
+-        return false;
++struct Speaker {
++    static constexpr const char *kName="speaker", *kTag="", *kProperties="Playback";
++    static constexpr uint32_t kTokens=0, kPort=AR_PORT_DATA;
++    static constexpr unsigned kOffset=0;
++    Amplifiers amps;
++    bool clockHeld=false, acquiring=false, releasing=false;   // the I2S/TDM clock at PRM
++
++    bool usable() const { return true; }
++    bool probe() {
++        if(amps.probeAtOpen()) {
++            amps.probed(ampsProbe());
++            service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
++        }
++        return amps.ready;
      }
+-    if(amps.probeAtOpen()) {
+-        amps.probed(ampsProbe());
+-        service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
+-        if(!amps.ready) return false;
++    bool prepare() {
++        if(!preparePlaybackHardware()) {
++            IOLog("ErhaiAudio: playback hardware preparation failed\n");
++            service->setProperty("PlaybackStartupPhase","hardware preparation failed; tried again at the next open");
++            return false;
++        }
++        return probe();
+     }
+-    speakerPlan();
+-    unsigned n;
+-    if(leftovers.uncertain) {
+-        auto *steps=ar_speaker_steps(&n);
+-        ar_seq_init_cleanup(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000+(generation++%255)*0x200,&plan,leftovers.handle);
+-        cleaning=true;
+-        IOLog("ErhaiAudio: clearing the unconfirmed state of the last speaker graph before this open\n");
+-    } else {
+-        const bool holdClock=!sm8750power::llccIslandReady();
+-        acquiringHeldClock=!tdmClockHeld && holdClock;
+-        releasingHeldClock=tdmClockHeld && !holdClock;
+-        auto *steps=ar_speaker_steps_held(tdmClockHeld?1:0,holdClock?1:0,&n);
+-        ar_seq_init(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000+(generation++%255)*0x200,&plan);
+-        cleaning=false;
++    void release() { releasePlaybackHardware(); }
++    void plan(ArPlaybackPlan &p) {
++        ar_speaker_defaults(&p);
++        p.sink_on=ampsOnJob; p.sink_off=ampsOffJob;
+     }
+-    erhai_adsp_irq_counters(&sessionIrqStart,&sessionWakeStart,&sessionFallbackStart);
+-    priming=false; primeHaveBase=false; readyNotified=false;
+-    started=true; setStreaming(false);
+-    return true;
+-}
+-void closeGraph(uint32_t currentEpoch) {
+-    if(cleaning) {
+-        leftovers.cleaned(seq);
+-        tdmClockHeld=false; cleaning=false; started=false;
+-        IOLog("ErhaiAudio: speaker cleanup %s, undo answers refused %u, unanswered %u\n",
+-              leftovers.uncertain?"unconfirmed":"done",seq.undo_errors,seq.timeouts);
++    const ArStep *steps(bool cleanup,unsigned *count) {
++        if(cleanup) return ar_speaker_steps(count);
++        const bool hold=!sm8750power::llccIslandReady();
++        acquiring=!clockHeld && hold;
++        releasing=clockHeld && !hold;
++        return ar_speaker_steps_held(clockHeld?1:0,hold?1:0,count);
++    }
++    void closed(const ArSeq &seq,bool uncertain) {
++        if(acquiring && seq.done>=1 && !seq.dsp_down) {
++            clockHeld=true;
++            service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanTrue);
++            IOLog("ErhaiAudio: holding TDM PRM clock across closes (LLCC ISLAND1 not reserved)\n");
++        }
++        if(releasing && !seq.undo_errors && !seq.dsp_down) {
++            clockHeld=false;
++            service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanFalse);
++        }
++        acquiring=releasing=false;
++        amps.closed(seq);
++        if(uncertain) clockHeld=false;   // the cleanup at the next open releases it
++        if(!clockHeld) releasePlaybackHardware();
++    }
++    void cleaned() { clockHeld=false; }
++    void lost() { clockHeld=acquiring=releasing=false; }
++    unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
++        int16_t stereo[periodFrames*2];
++        const unsigned pulled=sink.pull(sink.context,stereo,periodFrames,hostTime);
++        const unsigned n=pulled<periodFrames?pulled:periodFrames;
+         IOLockLock(lock);
+-        const bool wanted=requested && playbackEpoch==openedEpoch;
++        const int32_t gain=mute?0:erhai_output_volume_q15(int(volume));
+         IOLockUnlock(lock);
+-        if(!leftovers.uncertain && wanted && beginGraph(openedEpoch)) return;
+-        releasePlaybackHardware();
+-        if(wanted) notifyStopped();
+-        return;
++        const unsigned *route=erhai_speaker_route_for(__atomic_load_n(&speakerDegrees,__ATOMIC_ACQUIRE));
++        auto *dst=static_cast<int16_t *>(slot);
++        for(unsigned j=0;j<n;++j,dst+=4)
++            erhai_speaker_frame(dst,erhai_output_scale_sample(stereo[2*j],gain),erhai_output_scale_sample(stereo[2*j+1],gain),route);
++        return n;
+     }
+-    if(acquiringHeldClock && seq.done>=1 && !seq.dsp_down) {
+-        tdmClockHeld=true;
+-        service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanTrue);
+-        IOLog("ErhaiAudio: holding TDM PRM clock across closes (LLCC ISLAND1 not reserved)\n");
++};
++
++// What Sm8750Dp said last, under the lock.
++IOService *displayPort;
++Sm8750DpSound sound;
++Sm8750PcmDisplay display;
++void askDisplayPort(Sm8750DpSoundOp op,bool on);
++struct Display {
++    static constexpr const char *kName="display", *kTag="display ", *kProperties="DisplayPlayback";
++    static constexpr uint32_t kTokens=0x40000000, kPort=AR_PORT_DATA+2;
++    static constexpr unsigned kOffset=2*pcmDirectionBytes;
++    static_assert(kOffset+pcmDirectionBytes<=pcmBytes,"the display's window must be mapped");
++    bool asked=false;
++
++    bool usable() const { return sound==kSm8750DpSoundReady || sound==kSm8750DpSoundOn; }
++    bool prepare() { return preparePcmWindow(); }
++    void release() {}
++    void plan(ArPlaybackPlan &p) {
++        ar_display_defaults(&p);
++        p.owner=this; p.sink_on=linkOn; p.sink_off=linkOff;
++    }
++    const ArStep *steps(bool,unsigned *count) { return ar_display_steps(count); }
++    void closed(const ArSeq &,bool) {}
++    void cleaned() {}
++    void lost() {}
++    // The DSP takes 24 bits at the bottom of 32, the HAL's are at the top.
++    unsigned fill(void *slot,const Sm8750OutputSink &sink,uint64_t hostTime) {
++        const unsigned pulled=sink.pull(sink.context,slot,periodFrames,hostTime);
++        const unsigned n=pulled<periodFrames?pulled:periodFrames;
++        auto *sample=static_cast<int32_t *>(slot);
++        for(unsigned i=0;i<2*n;++i) sample[i]>>=8;
++        return n;
++    }
++private:
++    static Sm8750DpSound now() {
++        IOLockLock(lock);
++        const Sm8750DpSound s=sound;
++        IOLockUnlock(lock);
++        return s;
+     }
+-    if(releasingHeldClock && !seq.undo_errors && !seq.dsp_down) {
+-        tdmClockHeld=false;
+-        service->setProperty("PlaybackPRMHeldForIsland",kOSBooleanFalse);
++    // Pending until Sm8750Dp's work thread has updated the link and reported back.
++    static int linkOn(void *owner) {
++        auto *self=static_cast<Display *>(owner);
++        const Sm8750DpSound s=now();
++        if(s==kSm8750DpSoundOn) return 0;
++        if(s!=kSm8750DpSoundReady) return -1;
++        if(!self->asked) askDisplayPort(kSm8750DpSoundRun,self->asked=true);
++        return ArLocalPending;
+     }
+-    acquiringHeldClock=releasingHeldClock=false;
+-    leftovers.closed(seq);
+-    amps.closed(seq);
+-    if(leftovers.uncertain) tdmClockHeld=false;   // the cleanup at the next open releases it
+-    if(!tdmClockHeld) releasePlaybackHardware();
+-    if(seq.state==ArSeqDown) {
+-        ++graphStops;
+-        service->setProperty("PlaybackGraphStops",graphStops,32);
+-        service->setProperty("PlaybackLastReturnedPeriods",pump.returned,32);
++    static int linkOff(void *owner) {
++        auto *self=static_cast<Display *>(owner);
++        if(self->asked) askDisplayPort(kSm8750DpSoundRun,self->asked=false);
++        return now()==kSm8750DpSoundOn?ArLocalPending:0;
+     }
+-    PlaybackStats snap;
++};
++
++Playback<Env,Speaker> speakerPlayback;
++Playback<Env,Display> displayPlayback;
++
++void running(void *,int out,int input) {
+     IOLockLock(lock);
+-    snap=stats;
+-    stats={};
+-    streaming=false;
++    speakerPlayback.requestLocked(out);
++#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
++    erhaicapture::requestLocked(input);
++#else
++    (void)input;
++#endif
++    wake(); IOLockUnlock(lock);
++}
++unsigned play(void *,const int16_t *,unsigned count) {
++    IOLockLock(lock);
++    speakerPlayback.dropLocked(count);
+     IOLockUnlock(lock);
+-    service->setProperty("PlaybackLastPeriods",snap.periods,64);
+-    service->setProperty("PlaybackLastZeroPadPeriods",snap.zeroPadPeriods,64);
+-    service->setProperty("PlaybackLastMissingFrames",snap.missingFrames,64);
+-    service->setProperty("PlaybackLastDroppedFrames",snap.droppedFrames,64);
+-    service->setProperty("PlaybackLastFifoMinFrames",snap.fifoMin,32);
+-    service->setProperty("PlaybackLastFifoMaxFrames",snap.fifoMax,32);
+-    service->setProperty("PlaybackLastMaxReturnUs",snap.maxReturnUs,64);
+-    service->setProperty("PlaybackUnconfirmedClose",leftovers.uncertain?kOSBooleanTrue:kOSBooleanFalse);
+-    uint64_t irqNow=0, wakeNow=0, fallbackNow=0;
+-    erhai_adsp_irq_counters(&irqNow,&wakeNow,&fallbackNow);
+-    erhai_log::logf("ErhaiAudio: ",
+-          "playback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu adsp-irqs %llu adsp-wakeups %llu adsp-fallbacks %llu",
+-          graphStarts,(unsigned long long)snap.periods,(unsigned long long)snap.zeroPadPeriods,
+-          (unsigned long long)snap.missingFrames,(unsigned long long)snap.droppedFrames,
+-          snap.fifoMin,snap.fifoMax,(unsigned long long)snap.maxReturnUs,
+-          (unsigned long long)(irqNow-sessionIrqStart),
+-          (unsigned long long)(wakeNow-sessionWakeStart),
+-          (unsigned long long)(fallbackNow-sessionFallbackStart));
+-    IOLog("ErhaiAudio: graph closed error %d step %s status %#x undo errors %u, returned periods %u, starts %u stops %u\n",
+-          seq.error,ar_seq_step_name(&seq,seq.failed_step),seq.error_status,seq.undo_errors,pump.returned,
+-          graphStarts,graphStops);
+-    // A stream that ran and then failed is rebuilt for the same open.
+-    if(readyNotified && seq.error) attemptedEpoch=~0u;
+-    const bool wakeStart=!readyNotified && openedEpoch==currentEpoch;
+-    started=false; priming=false; readyNotified=false;
+-    if(wakeStart) notifyStopped();
++    return 0;
+ }
+-void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
+-    uint8_t packet[GPR_MAX_PACKET];
+-    if(seq.state==ArSeqWaiting && now>=commandDeadline) ar_seq_timeout(&seq);
+-    if(!cleaning && seq.state==ArSeqUp && !output && (!streaming||!pump.in_flight)) {
+-        ar_seq_stop(&seq); setStreaming(false);
+-    }
+-    uint32_t n=allowCommand?ar_seq_next(&seq,packet,sizeof(packet)):0;
+-    if(n) {
+-        if(sm8750_adsp_send(channel,packet,n)) ar_seq_timeout(&seq);
+-        commandDeadline=now+answerMs;
+-    }
+-    if(!cleaning && seq.state==ArSeqUp && !streaming && output) {
+-        uint64_t address;
+-        if(ar_dsp_address(pcmIova,plan.stream_id,&address) ||
+-           ar_pump_init(&pump,address,seq.handle,AR_PORT_DATA,slots,periodBytes,depth,500)) {
+-            abortGraph(ArSeqErrBuild,false); return;
++void bindOutput(void *,const Sm8750OutputSink *sink) { speakerPlayback.bind(sink); }
++const Sm8750PcmTransport transport={"Erhai AudioReach",nullptr,periodFrames*depth,240u*4u,
++                                    running,play,capture,control,inputControl,bindOutput};
++void displayRunning(void *,int out,int) {
++    IOLockLock(lock);
++    displayPlayback.requestLocked(out);
++    wake(); IOLockUnlock(lock);
++}
++void bindDisplayOutput(void *,const Sm8750OutputSink *sink) { displayPlayback.bind(sink); }
++const Sm8750PcmTransport displayTransport={"Erhai AudioReach DisplayPort",nullptr,periodFrames*depth,0,
++                                           displayRunning,nullptr,nullptr,nullptr,nullptr,bindDisplayOutput};
++
++// Sm8750Dp's work thread. The link and its clock stay up until this returns: the DSP's graph closes first.
++void soundChanged(void *,Sm8750DpSound to,const Sm8750DpSoundDisplay *shown) {
++    if(!lock) return;
++    IOLockLock(lock);
++    const bool was=sound!=kSm8750DpSoundNone, is=to!=kSm8750DpSoundNone;
++    bool notify=is!=was;
++    sound=to;
++    if(is && shown) {
++        const bool same=was &&
++            display.product==shown->product &&
++            display.serial==shown->serial &&
++            strncmp(display.vendor,shown->vendor,sizeof display.vendor)==0 &&
++            strncmp(display.name,shown->name,sizeof display.name)==0;
++        if(!same) {
++            ++display.generation;
++            display.product=shown->product;
++            display.serial=shown->serial;
++            strlcpy(display.vendor,shown->vendor,sizeof display.vendor);
++            strlcpy(display.name,shown->name,sizeof display.name);
++            notify=true;
+         }
+-        pump.token_base=0x4000u+((generation-1)&0xffu)*slots;
+-        priming=true; primeHaveBase=false; readyNotified=false;
+-        setStreaming(true);
+-        ++graphStarts;
+-        service->setProperty("PlaybackGraphStarts",graphStarts,32);
+-        IOLog("ErhaiAudio: speaker graph running, handle %#x, period %u frames, starts %u\n",
+-              seq.handle,periodFrames,graphStarts);
+     }
+-    if(streaming) {
+-        while(output) {
+-            int slot=ar_pump_free_slot(&pump);
+-            if(slot<0) break;
+-            const bool pullNow=!priming && readyNotified && pump.returned>depth;
+-            fill(slot,pullNow,lastWriteDoneTime);
+-            n=ar_pump_write(&pump,packet,sizeof(packet),uint32_t(now));
+-            if(!n || sm8750_adsp_send(channel,packet,n)) { abortGraph(ArSeqErrAnswer,false); return; }
+-        }
+-        if(ar_pump_check(&pump,uint32_t(now))) { abortGraph(ArSeqErrTimeout,false); return; }
++    wake();
++    if(!displayPlayback.route.usable()) {
++        // Linux waits as long for its audio driver (dp_display.c, msm_dp_display_audio_notify_disable).
++        uint64_t deadline;
++        clock_interval_to_deadline(5000,kMillisecondScale,&deadline);
++        while(displayPlayback.open &&
++              IOLockSleepDeadline(lock,&displayPlayback.open,deadline,THREAD_UNINT)!=THREAD_TIMED_OUT) {}
++    }
++    IOLockUnlock(lock);
++    if(notify && service) service->messageClients(kIOMessageServicePropertyChange);
++}
++void askDisplayPort(Sm8750DpSoundOp op,bool on) {
++    if(!displayPort) return;
++    static constexpr Sm8750DpSoundClient client={soundChanged};
++    Sm8750DpSoundRequest request={};
++    request.size=sizeof request;
++    request.version=kSm8750DpSoundVersion;
++    request.op=op;
++    request.on=on;
++    request.client=&client;
++    displayPort->callPlatformFunction(kSm8750DpSoundFunction,false,&request,nullptr,nullptr,nullptr);
++}
++bool displayPortFound(void *,void *,IOService *found,IONotifier *) {
++    if(!displayPort) {
++        found->retain();
++        displayPort=found;
++        askDisplayPort(kSm8750DpSoundAttach,false);
+     }
+-    if(seq.state==ArSeqDown || seq.state==ArSeqFailed) closeGraph(currentEpoch);
++    return true;
+ }
+ void packet(const Message &m) {
+     if(probe.state!=SpfReady) {
+@@ -347,40 +344,11 @@ void packet(const Message &m) {
+     ArAnswer answer={};
+     int kind=ar_parse(m.bytes,m.size,&answer);
+     if(answer.src_domain!=GPR_DOMAIN_ADSP || answer.dst_domain!=GPR_DOMAIN_APPS) return;
+-    if(started && seq.state==ArSeqWaiting && answer.token==seq.pending_token &&
+-       answer.dst_port==seq.pending_port) ar_seq_receive(&seq,m.bytes,m.size);
+-    if(streaming && answer.opcode==AR_OP_WRITE_DONE && answer.dst_port==AR_PORT_DATA &&
+-       answer.token>=pump.token_base && answer.token-pump.token_base<slots) {
+-        if(kind!=ArWriteDone || ar_pump_done(&pump,&answer)<0) abortGraph(ArSeqErrAnswer,false);
+-        else {
+-            const uint64_t nowUs=nowNs()/1000;
+-            if(stats.lastReturnUs) {
+-                const uint64_t gap=nowUs>stats.lastReturnUs?nowUs-stats.lastReturnUs:0;
+-                if(gap>stats.maxReturnUs) stats.maxReturnUs=gap;
+-            }
+-            stats.lastReturnUs=nowUs;
+-            lastWriteDoneTime=m.rxTime;
+-            if(priming) {
+-                const uint64_t base=m.rxTime-uint64_t(pump.returned)*periodTicks;
+-                if(!primeHaveBase || int64_t(base-primeBaseHost)<0) {
+-                    primeBaseHost=base; primeHaveBase=true;
+-                }
+-                if(pump.returned>=depth) {
+-                    priming=false;
+-                    const uint64_t anchor=primeBaseHost+uint64_t(depth)*periodTicks;
+-                    IOLockLock(lock);
+-                    const bool active=requested && openedEpoch==playbackEpoch;
+-                    const Sm8750OutputSink sink=outputSink;
+-                    IOLockUnlock(lock);
+-                    if(active && sink.ready) {
+-                        readyNotified=true;
+-                        sink.ready(sink.context,anchor);
+-                    }
+-                }
+-            }
+-        }
+-    }
++    speakerPlayback.packet(m.bytes,m.size,m.rxTime,answer,kind);
++    displayPlayback.packet(m.bytes,m.size,m.rxTime,answer,kind);
 +#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
      erhaicapture::packet(m.bytes,m.size,answer,kind);
 +#endif
  }
  void worker(void *,wait_result_t) {
      service->setProperty("PlaybackStartupPhase","waiting for channel registration");
-@@ -398,7 +416,22 @@ void worker(void *,wait_result_t) {
+@@ -396,20 +364,35 @@ void worker(void *,wait_result_t) {
+         lock = nullptr;
+         return;
      }
++    uint64_t periodTicks;
      nanoseconds_to_absolutetime(uint64_t(periodFrames)*1000000000ULL/48000ULL,&periodTicks);
      service->setProperty("PlaybackStartupPhase","waiting for channel up");
 +#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
@@ -787,46 +1338,83 @@ index 0e7d8fa..a023619 100644
      bool spfAnnounced=false;
      uint64_t dspCheck=0, droppedSeen=0;
      Sm8750AdspHealth health={};
-@@ -423,7 +456,9 @@ void worker(void *,wait_result_t) {
+     for(;;) {
+         Message m;
+-        bool has,output;
++        bool has;
+         DspLink seen;
+-        uint32_t epoch;
+         uint64_t dropped;
+         IOLockLock(lock);
+-        has=rx.pop(m); seen=link; output=requested; epoch=playbackEpoch; dropped=rx.dropped+rxOversize;
++        has=rx.pop(m); seen=link; dropped=rx.dropped+rxOversize;
+         IOLockUnlock(lock);
+         if(dropped!=droppedSeen) {
+             droppedSeen=dropped;
+@@ -421,9 +404,11 @@ void worker(void *,wait_result_t) {
+         if(events&DspSession::Lost) {
+             IOLog("ErhaiAudio: DSP state lost (channel %s, fatal reports %u%s): graphs unwound, rebuilt on the next link\n",
                    seen.up?"up":"down",health.fatal_reports,health.fatal?", fatal now":"");
-             tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
-             if(started) abortGraph(ArSeqErrDspDown,true);
+-            tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
+-            if(started) abortGraph(ArSeqErrDspDown,true);
++            speakerPlayback.lost();
++            displayPlayback.lost();
 +#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
              erhaicapture::disconnect(true);
 +#endif
              service->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
              service->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
          }
-@@ -432,7 +467,9 @@ void worker(void *,wait_result_t) {
+@@ -431,8 +416,11 @@ void worker(void *,wait_result_t) {
+             IOLog("ErhaiAudio: adsp_apps link up: probing SPF\n");
              gpr_spf_init(&probe,GPR_PORT_APM,0);
              probeDeadline=0; spfAnnounced=false;
-             leftovers.reset();
+-            leftovers.reset();
++            speakerPlayback.back();
++            displayPlayback.back();
 +#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
              erhaicapture::reconnect();
 +#endif
              service->setProperty("PlaybackStartupPhase","probing SPF");
          }
          if(has) packet(m);
-@@ -468,21 +505,36 @@ void worker(void *,wait_result_t) {
-             failedEpoch=epoch;
-             notifyStopped();
+@@ -455,34 +443,39 @@ void worker(void *,wait_result_t) {
+         if(!dsp.down && !spfAnnounced && probe.state==SpfReady) {
+             spfAnnounced=true;
+             if(captureResources) service->setProperty("CaptureStartupPhase","idle");
+-            if(amps.probeAtOpen()) {
+-                amps.probed(ampsProbe());
+-                service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
+-            }
++            const bool amplifiers=speakerPlayback.route.probe();
+             service->setProperty("PlaybackStartupPhase","ready");
+-            IOLog("ErhaiAudio: AudioReach transports ready (amplifiers %s)\n",amps.ready?"ready":"probed again at the next open");
++            IOLog("ErhaiAudio: AudioReach transports ready (amplifiers %s)\n",amplifiers?"ready":"probed again at the next open");
          }
+         const bool ready=!dsp.down && spfAnnounced;
+-        if(ready && output && !started && attemptedEpoch!=epoch && !beginGraph(epoch)) {
+-            releasePlaybackHardware();
+-            failedEpoch=epoch;
+-            notifyStopped();
+-        }
 -        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,!erhaicapture::commandPending(),epoch);
+-        if(output && !started && !ready && failedEpoch!=epoch) {
+-            failedEpoch=epoch;
+-            notifyStopped();
+-        }
+-        if(probe.state==SpfReady || erhaicapture::active())
+-            erhaicapture::advance(now,!started || seq.state!=ArSeqWaiting);
+-        publishReady(ready,ready && erhaicapture::usable());
 +#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
 +        const bool capPending=erhaicapture::commandPending();
 +#else
 +        const bool capPending=false;
 +#endif
-+        if(started) advance(now,output && openedEpoch==epoch && !dsp.down,!capPending,epoch);
-         if(output && !started && !ready && failedEpoch!=epoch) {
-             failedEpoch=epoch;
-             notifyStopped();
-         }
--        if(probe.state==SpfReady || erhaicapture::active())
++        speakerPlayback.run(now,ready,!capPending && !displayPlayback.commandPending(),periodTicks);
++        displayPlayback.run(now,ready,!capPending && !speakerPlayback.commandPending(),periodTicks);
 +#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
 +        if(captureResources && (probe.state==SpfReady || erhaicapture::active()))
-             erhaicapture::advance(now,!started || seq.state!=ArSeqWaiting);
--        publishReady(ready,ready && erhaicapture::usable());
++            erhaicapture::advance(now,!speakerPlayback.commandPending() && !displayPlayback.commandPending());
 +        const bool capUsable=captureResources && erhaicapture::usable();
 +        const bool capActive=erhaicapture::active();
 +#else
@@ -838,7 +1426,7 @@ index 0e7d8fa..a023619 100644
          // Run a pending new open after its previous graph has finished unwinding.
 -        bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch) ||
 -                       (inputAvailable && !erhaicapture::active() && erhaicapture::needsStartLocked());
-+        bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch)
++        bool needStart=(available && (speakerPlayback.wantsStartLocked() || displayPlayback.wantsStartLocked()))
 +#if !defined(ERHAI_AUDIO_NO_CAPTURE) || !ERHAI_AUDIO_NO_CAPTURE
 +                       || (inputAvailable && !capActive && erhaicapture::needsStartLocked())
 +#endif
@@ -846,12 +1434,37 @@ index 0e7d8fa..a023619 100644
          if(!wakeup && !rx.count && !needStart) {
 -            if(started || erhaicapture::active() || (link.up && !dsp.down && probe.state!=SpfReady)) {
 -                const unsigned waitMs=(started||erhaicapture::active())?10:100;
-+            if(started || capActive || (link.up && !dsp.down && probe.state!=SpfReady)) {
-+                const unsigned waitMs=(started||capActive)?10:100;
++            const bool active=speakerPlayback.active() || displayPlayback.active() || capActive;
++            if(active || (link.up && !dsp.down && probe.state!=SpfReady)) {
++                const unsigned waitMs=active?10:100;
                  const uint64_t sleepStart=nowMs();
                  uint64_t deadline;
                  clock_interval_to_deadline(waitMs,kMillisecondScale,&deadline);
-@@ -509,6 +561,12 @@ extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
+@@ -490,10 +483,9 @@ void worker(void *,wait_result_t) {
+                 const uint64_t wokeAt=nowMs();
+                 if(wokeAt>sleepStart+waitMs+1500) {
+                     const uint64_t slept=wokeAt-sleepStart;
+-                    if(commandDeadline) commandDeadline+=slept;
++                    speakerPlayback.slept(slept);
++                    displayPlayback.slept(slept);
+                     if(probeDeadline) probeDeadline+=slept;
+-                    for(unsigned s=0;s<AR_PUMP_MAX_SLOTS;++s)
+-                        if(pump.busy[s]) pump.sent_ms[s]+=uint32_t(slept);
+                 }
+             } else IOLockSleep(lock,&wakeup,THREAD_UNINT);
+         }
+@@ -506,9 +498,23 @@ extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
+     IOLockLock(lock); bool ready=available||inputAvailable; IOLockUnlock(lock);
+     return ready?&transport:nullptr;
+ }
++extern "C" const Sm8750PcmTransport *sm8750_pcm_display(Sm8750PcmDisplay *shown) {
++    if(!lock || !shown) return nullptr;
++    IOLockLock(lock);
++    *shown=display;
++    const bool there=sound!=kSm8750DpSoundNone;
++    IOLockUnlock(lock);
++    return there?&displayTransport:nullptr;
++}
  class ErhaiAudio : public IOService {
      OSDeclareDefaultStructors(ErhaiAudio);
  public:
@@ -864,7 +1477,7 @@ index 0e7d8fa..a023619 100644
      IOReturn setProperties(OSObject *properties) override {
          auto *dict=OSDynamicCast(OSDictionary,properties);
          auto *value=dict?dict->getObject(speakerRotationKey):nullptr;
-@@ -526,6 +584,11 @@ public:
+@@ -526,6 +532,11 @@ public:
      }
      bool start(IOService *provider) override {
          if(!IOService::start(provider)||service) return false;
@@ -876,10 +1489,34 @@ index 0e7d8fa..a023619 100644
          lock=IOLockAlloc(); if(!lock) return false;
          static const Sm8750AdspClient client={linkState,receive};
          service=this;
+@@ -547,6 +558,10 @@ public:
+         IOLockWakeup(lock,&gChannelRegistrationComplete,true);
+         IOLockUnlock(lock);
+         if(!registered) return false;
++        if(OSDictionary *match=serviceMatching(kSm8750DpClass)) {
++            addMatchingNotification(gIOPublishNotification,match,displayPortFound,nullptr);
++            match->release();
++        }
+         return true;
+     }
+ };
 diff --git a/drivers/soc/audio/Hardware.h b/drivers/soc/audio/Hardware.h
-index a66c9c6..5687594 100644
+index a66c9c6..b18af6a 100644
 --- a/drivers/soc/audio/Hardware.h
 +++ b/drivers/soc/audio/Hardware.h
+@@ -34,9 +34,9 @@ inline uint64_t nowNs() {
+ inline uint64_t nowMs() {
+     return nowNs() / 1000000;
+ }
+-constexpr unsigned pcmBytes = 128 * 1024, pcmIova = 0x40000000;
+-constexpr unsigned pcmDirectionBytes = pcmBytes / 2;
+-// Both halves share one device-lifetime physical allocation and SMMU domain.
++constexpr unsigned pcmDirectionBytes = 64 * 1024, pcmIova = 0x40000000;
++constexpr unsigned pcmBytes = 3 * pcmDirectionBytes;   // the speaker, the microphones, the external display
++// They share one device-lifetime physical allocation and SMMU domain.
+ bool preparePcmWindow();
+ bool preparePlaybackHardware();
+ void releasePlaybackHardware();
 @@ -47,4 +47,6 @@ bool ampsProbe();
  int ampsOn(void *);
  int ampsOff(void *);
@@ -887,42 +1524,1078 @@ index a66c9c6..5687594 100644
 +unsigned eldenAudioMode();
 +unsigned eldenAudioAtten();
  }
+diff --git a/drivers/soc/audio/Playback.h b/drivers/soc/audio/Playback.h
+new file mode 100644
+index 0000000..bba6ac9
+--- /dev/null
++++ b/drivers/soc/audio/Playback.h
+@@ -0,0 +1,292 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// One playback at the DSP, from the open of its device to the close: the graph sequence, the period pump and the device's clock. The
++// speaker and the external display each run one; what they do not share is in their Route. Host-tested.
++// Env supplies the audio lock (lock, unlock, sleep, wakeup), send(packet, size), property(name, value), log(format...), the period
++// memory (at(offset), clean, kIova, kWindow), irqs(counters) and nowUs(). A Route supplies
++//   kName, kTag, kProperties      in log lines, before the lines both write, before the names of the service's properties
++//   kTokens, kPort, kOffset       its band of command and period tokens, its data port, its window of the period memory
++//   usable()                      under the lock: whether its sink can play now
++//   prepare(), release()          the hardware around a graph
++//   steps(cleanup, count), plan(plan)
++//   closed(seq, uncertain), cleaned(), lost()   what is left of the graph
++//   fill(dst, sink, hostTime)     a period out of the device, returns its frames
++#pragma once
++#include <stdint.h>
++#include <string.h>
++#ifdef KERNEL
++#include <libkern/libkern.h>
++#else
++#include <stdio.h>
++#endif
++#include "AudioPcm.h"
++#include "AudioRecovery.h"
++#include "AudioSequence.h"
++#include "Sm8750Gpr.h"
++
++namespace erhai {
++// Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c); depth=4 (40 ms in-flight).
++// A frame is 8 bytes to the DSP either way: four 16-bit channels, or two of 24 bits in 32.
++constexpr unsigned periodFrames=480, frameBytes=8, periodBytes=periodFrames*frameBytes, depth=4, slots=16;
++// Linux audioreach_send_cmd_sync and q6apm_send_cmd_sync wait 5 s for an answer.
++constexpr unsigned answerMs=5000;
++
++template<class Env, class Route> class Playback {
++public:
++    Route route;
++    bool requested=false;    // under the lock, as `open`
++    bool open=false;         // the DSP may have a graph of this playback
++
++    void requestLocked(bool on) {
++        if(on && !requested) ++epoch;
++        requested=on;
++    }
++    void dropLocked(unsigned frames) { if(requested) stats.droppedFrames+=frames; }
++    bool wantsStartLocked() const { return requested && !started && attempted!=epoch && route.usable(); }
++    // The last sink is not called any more when this returned.
++    void bind(const Sm8750OutputSink *to) {
++        Env::lock();
++        sink=to?*to:Sm8750OutputSink{};
++        while(calling) Env::sleep(&calling);
++        Env::unlock();
++    }
++
++    // The rest is the worker's.
++    bool active() const { return started; }
++    bool commandPending() const { return started && seq.state==ArSeqWaiting; }
++    void lost() {
++        route.lost();
++        if(started) abort(ArSeqErrDspDown,true);
++    }
++    void back() { leftovers.reset(); }
++    void slept(uint64_t ms) {
++        if(deadline) deadline+=ms;
++        for(unsigned s=0;s<AR_PUMP_MAX_SLOTS;++s)
++            if(pump.busy[s]) pump.sent_ms[s]+=uint32_t(ms);
++    }
++    void run(uint64_t now,bool dspReady,bool allowCommand,uint64_t ticksPerPeriod) {
++        periodTicks=ticksPerPeriod;
++        Env::lock();
++        const bool usable=route.usable(), output=requested;
++        const uint32_t current=epoch;
++        Env::unlock();
++        const bool ready=dspReady && usable;
++        if(!usable) cut=true;
++        if(ready && output && !started && attempted!=current && !begin(current)) {
++            route.release();
++            failed=current;
++            notifyStopped();
++        }
++        if(started) advance(now,output && opened==current && ready && !cut,allowCommand,current);
++        if(output && !started && !ready && failed!=current) {
++            failed=current;
++            notifyStopped();
++        }
++        if(!started) {
++            Env::lock();
++            if(open) { open=false; Env::wakeup(&open); }
++            Env::unlock();
++        }
++    }
++    void packet(const uint8_t *bytes,unsigned size,uint64_t rxTime,const ArAnswer &answer,int kind) {
++        if(started && seq.state==ArSeqWaiting && answer.token==seq.pending_token &&
++           answer.dst_port==seq.pending_port) ar_seq_receive(&seq,bytes,size);
++        if(!streaming || answer.opcode!=AR_OP_WRITE_DONE || answer.dst_port!=Route::kPort ||
++           answer.token<pump.token_base || answer.token-pump.token_base>=slots) return;
++        if(kind!=ArWriteDone || ar_pump_done(&pump,&answer)<0) { abort(ArSeqErrAnswer,false); return; }
++        const uint64_t nowUs=Env::nowUs();
++        if(stats.lastReturnUs) {
++            const uint64_t gap=nowUs>stats.lastReturnUs?nowUs-stats.lastReturnUs:0;
++            if(gap>stats.maxReturnUs) stats.maxReturnUs=gap;
++        }
++        stats.lastReturnUs=nowUs;
++        lastDone=rxTime;
++        if(!priming) return;
++        const uint64_t base=rxTime-uint64_t(pump.returned)*periodTicks;
++        if(!haveBase || int64_t(base-primeBase)<0) { primeBase=base; haveBase=true; }
++        if(pump.returned<depth) return;
++        priming=false;
++        Env::lock();
++        const bool wanted=requested && opened==epoch;
++        Env::unlock();
++        if(wanted) tell([this](const Sm8750OutputSink &s) {
++            if(!s.ready) return;
++            readyNotified=true;
++            s.ready(s.context,primeBase+uint64_t(depth)*periodTicks);
++        });
++    }
++
++private:
++    ArPlaybackPlan plan={};
++    ArSeq seq={};
++    ArPump pump={};
++    GraphLeftovers leftovers;
++    Sm8750OutputSink sink={};   // under the lock, as `calling`, `epoch` and `streaming`
++    bool calling=false, streaming=false, started=false, cleaning=false, cut=false;
++    bool priming=false, haveBase=false, readyNotified=false;
++    uint32_t epoch=0, opened=0, attempted=~0u, failed=0;
++    unsigned generation=0, starts=0, stops=0;
++    uint64_t deadline=0, primeBase=0, lastDone=0, periodTicks=0, irqStart[3]={};
++    struct Stats {
++        uint64_t periods, zeroPadPeriods, missingFrames, droppedFrames, maxReturnUs, lastReturnUs;
++        uint32_t fifoMin, fifoMax;
++    } stats={};
++
++    template<class T> static void property(const char *name,T value) {
++        char key[64];
++        snprintf(key,sizeof key,"%s%s",Route::kProperties,name);
++        Env::property(key,value);
++    }
++    template<class F> void tell(F call) {
++        Env::lock();
++        const Sm8750OutputSink s=sink;
++        calling=true;
++        Env::unlock();
++        call(s);
++        Env::lock();
++        calling=false;
++        Env::wakeup(&calling);
++        Env::unlock();
++    }
++    void notifyStopped() { tell([](const Sm8750OutputSink &s) { if(s.stopped) s.stopped(s.context,1); }); }
++    void setStreaming(bool on) {
++        Env::lock();
++        streaming=on;
++        Env::unlock();
++    }
++    void abort(int error,bool disconnected) {
++        ar_seq_abort(&seq,error,disconnected);
++        setStreaming(false);
++    }
++    void fill(unsigned slot,bool pullNow) {
++        auto *dst=static_cast<uint8_t *>(Env::at(Route::kOffset+slot*periodBytes));
++        unsigned n=0;
++        if(pullNow) {
++            tell([&](const Sm8750OutputSink &s) { n=s.pull?route.fill(dst,s,lastDone):0; });
++            if(n>periodFrames) n=periodFrames;
++            Env::lock();
++            ++stats.periods;
++            if(n<periodFrames) {
++                ++stats.zeroPadPeriods;
++                stats.missingFrames+=periodFrames-n;
++            }
++            Env::unlock();
++        }
++        if(n<periodFrames) memset(dst+n*frameBytes,0,(periodFrames-n)*frameBytes);
++        Env::clean(dst,periodBytes);
++    }
++    // One build per open; a failed one is tried again at the next open.
++    bool begin(uint32_t current) {
++        Env::lock();
++        const bool usable=route.usable();
++        if(usable) open=true;
++        Env::unlock();
++        if(!usable) return false;
++        attempted=opened=current;
++        if(!route.prepare()) return false;
++        pump={};
++        route.plan(plan);
++        plan.buffer_phys=Env::kIova+Route::kOffset;
++        plan.buffer_bytes=Env::kWindow;
++        cleaning=leftovers.uncertain;
++        const uint32_t tokens=Route::kTokens+0x1000+(generation++%255)*0x200;
++        unsigned n;
++        const ArStep *steps=route.steps(cleaning,&n);
++        if(cleaning) {
++            ar_seq_init_cleanup(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,tokens,&plan,leftovers.handle);
++            Env::log("clearing the unconfirmed state of the last %s graph before this open",Route::kName);
++        } else ar_seq_init(&seq,steps,n,AR_PORT_APM,AR_PORT_PRM,tokens,&plan);
++        Env::irqs(irqStart);
++        priming=haveBase=readyNotified=cut=false;
++        started=true;
++        setStreaming(false);
++        return true;
++    }
++    void close(uint32_t current) {
++        started=false;
++        if(cut) attempted=~0u;   // for the same open once the sink is back
++        if(cleaning) {
++            leftovers.cleaned(seq);
++            route.cleaned();
++            Env::log("%s cleanup %s, undo answers refused %u, unanswered %u",Route::kName,
++                     leftovers.uncertain?"unconfirmed":"done",seq.undo_errors,seq.timeouts);
++            Env::lock();
++            const bool wanted=requested && epoch==opened;
++            Env::unlock();
++            if(!leftovers.uncertain && wanted && begin(opened)) return;
++            route.release();
++            if(wanted) notifyStopped();
++            return;
++        }
++        leftovers.closed(seq);
++        route.closed(seq,leftovers.uncertain);
++        if(seq.state==ArSeqDown) {
++            property("GraphStops",++stops);
++            property("LastReturnedPeriods",pump.returned);
++        }
++        Env::lock();
++        const Stats snap=stats;
++        stats={};
++        streaming=false;
++        Env::unlock();
++        property("LastPeriods",snap.periods);
++        property("LastZeroPadPeriods",snap.zeroPadPeriods);
++        property("LastMissingFrames",snap.missingFrames);
++        property("LastDroppedFrames",snap.droppedFrames);
++        property("LastFifoMinFrames",snap.fifoMin);
++        property("LastFifoMaxFrames",snap.fifoMax);
++        property("LastMaxReturnUs",snap.maxReturnUs);
++        property("UnconfirmedClose",leftovers.uncertain);
++        uint64_t irq[3]={};
++        Env::irqs(irq);
++        Env::log("%splayback stats session %u periods %llu zero-pad %llu missing-frames %llu dropped-frames %llu fifo-min %u fifo-max %u max-return-us %llu adsp-irqs %llu adsp-wakeups %llu adsp-fallbacks %llu",
++                 Route::kTag,starts,(unsigned long long)snap.periods,(unsigned long long)snap.zeroPadPeriods,
++                 (unsigned long long)snap.missingFrames,(unsigned long long)snap.droppedFrames,
++                 snap.fifoMin,snap.fifoMax,(unsigned long long)snap.maxReturnUs,
++                 (unsigned long long)(irq[0]-irqStart[0]),(unsigned long long)(irq[1]-irqStart[1]),
++                 (unsigned long long)(irq[2]-irqStart[2]));
++        Env::log("%sgraph closed error %d step %s status %#x undo errors %u, returned periods %u, starts %u stops %u",
++                 Route::kTag,seq.error,ar_seq_step_name(&seq,seq.failed_step),seq.error_status,seq.undo_errors,pump.returned,starts,stops);
++        // A stream that ran and then failed is rebuilt for the same open.
++        if(readyNotified && seq.error) attempted=~0u;
++        const bool wakeStart=!readyNotified && opened==current;
++        priming=readyNotified=false;
++        if(wakeStart) notifyStopped();
++    }
++    void advance(uint64_t now,bool output,bool allowCommand,uint32_t current) {
++        uint8_t message[GPR_MAX_PACKET];
++        if(seq.state==ArSeqWaiting && now>=deadline) ar_seq_timeout(&seq);
++        if(!cleaning && seq.state==ArSeqUp && !output && (!streaming||!pump.in_flight)) {
++            ar_seq_stop(&seq);
++            setStreaming(false);
++        }
++        uint32_t n=allowCommand?ar_seq_next(&seq,message,sizeof message):0;
++        if(n) {
++            if(Env::send(message,n)) ar_seq_timeout(&seq);
++            deadline=now+answerMs;
++        }
++        if(!cleaning && seq.state==ArSeqUp && !streaming && output) {
++            uint64_t address;
++            if(ar_dsp_address(plan.buffer_phys,plan.stream_id,&address) ||
++               ar_pump_init(&pump,plan.graph->shmem,address,seq.handle,Route::kPort,slots,periodBytes,depth,500)) {
++                abort(ArSeqErrBuild,false); return;
++            }
++            pump.token_base=Route::kTokens+0x4000u+((generation-1)&0xffu)*slots;
++            priming=true; haveBase=readyNotified=false;
++            setStreaming(true);
++            property("GraphStarts",++starts);
++            Env::log("%s graph running, handle %#x, period %u frames, starts %u",Route::kName,seq.handle,periodFrames,starts);
++        }
++        if(streaming) {
++            while(output) {
++                const int slot=ar_pump_free_slot(&pump);
++                if(slot<0) break;
++                fill(unsigned(slot),!priming && readyNotified && pump.returned>depth);
++                n=ar_pump_write(&pump,message,sizeof message,uint32_t(now));
++                if(!n || Env::send(message,n)) { abort(ArSeqErrAnswer,false); return; }
++            }
++            if(ar_pump_check(&pump,uint32_t(now))) { abort(ArSeqErrTimeout,false); return; }
++        }
++        if(seq.state==ArSeqDown || seq.state==ArSeqFailed) close(current);
++    }
++};
++}
+diff --git a/drivers/soc/audio/Sm8750Audio/AudioPcm.h b/drivers/soc/audio/Sm8750Audio/AudioPcm.h
+index 1e324ca..c3ebf8f 100644
+--- a/drivers/soc/audio/Sm8750Audio/AudioPcm.h
++++ b/drivers/soc/audio/Sm8750Audio/AudioPcm.h
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+-/* The PCM transport under the macOS devices (Sm8750AudioDevice.cpp): one period at a time, interleaved S16 at 48 kHz.
++/* The PCM transports under the macOS devices (Sm8750AudioDevice.cpp): one period at a time, interleaved at 48 kHz, S16 for the
++ * built-in devices and the top 24 bits of 32 for the external display.
+  * running() is called with the engine thread stopped; play() and capture() from that thread only. */
+ #ifndef SM8750_AUDIO_PCM_H
+ #define SM8750_AUDIO_PCM_H
+@@ -12,7 +13,7 @@ typedef struct Sm8750OutputSink {
+     void *context;
+     void (*ready)(void *context, uint64_t anchor_host_time);
+     void (*stopped)(void *context, int failed);
+-    uint32_t (*pull)(void *context, int16_t *stereo, uint32_t frames, uint64_t host_time);
++    uint32_t (*pull)(void *context, void *stereo, uint32_t frames, uint64_t host_time);
+ } Sm8750OutputSink;
+ 
+ typedef struct Sm8750PcmTransport {
+@@ -36,6 +37,15 @@ typedef struct Sm8750PcmTransport {
+ 
+ /* ErhaiAudio.cpp: the DSP transport. */
+ const Sm8750PcmTransport *sm8750_pcm_dsp(void);
++/* An external display that plays sound. Its generation is another one after every plug. */
++typedef struct Sm8750PcmDisplay {
++    uint32_t generation;
++    uint16_t product;
++    uint32_t serial;
++    char vendor[4], name[14];    /* EDID's; the name may be empty */
++} Sm8750PcmDisplay;
++/* The one there is and its transport, or null. */
++const Sm8750PcmTransport *sm8750_pcm_display(Sm8750PcmDisplay *display);
+ /* 0 not tried, 1 transport set, 2 family loaded, 3 classes linked, 4 published; negative: failed there. */
+ int sm8750_audio_devices_stage(void);
+ 
 diff --git a/drivers/soc/audio/Sm8750Audio/AudioSequence.c b/drivers/soc/audio/Sm8750Audio/AudioSequence.c
-index cd64e11..e3e30dc 100644
+index cd64e11..d08e154 100644
 --- a/drivers/soc/audio/Sm8750Audio/AudioSequence.c
 +++ b/drivers/soc/audio/Sm8750Audio/AudioSequence.c
-@@ -180,8 +180,8 @@ void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t
+@@ -178,55 +178,61 @@ void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t
+     s->state = ArSeqUnwinding;
+ }
  
- /* ---------------------------------------------------------------------------------------------------- piano's speaker plan */
- static const ArSpeakerPlan *plan(const ArSeq *s) {return (const ArSpeakerPlan *)s->context;}
+-/* ---------------------------------------------------------------------------------------------------- piano's speaker plan */
+-static const ArSpeakerPlan *plan(const ArSeq *s) {return (const ArSpeakerPlan *)s->context;}
 -static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, AR_TDM_BIT_CLOCK);}
 -static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_CLK_SEC_TDM_IBIT, 0);}
+-static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_speaker_device(o, c, s->port, t);}
+-static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);}
+-static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_logger(o, c, s->port, t);}
+-static uint32_t dev_mfc(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_mfc(o, c, s->port, t, &plan(s)->slots);}
+-static uint32_t dev_tdm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_tdm(o, c, s->port, t, &plan(s)->tdm, &plan(s)->slots);}
+-static uint32_t open_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_stream(o, c, s->port, t);}
+-static uint32_t close_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_PLAY);}
+-static uint32_t str_shmem(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_shmem(o, c, s->port, t, &plan(s)->stream);}
+-static uint32_t str_pcm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_stream(o, c, s->port, t, &plan(s)->stream);}
+-static uint32_t str_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_logger(o, c, s->port, t);}
++/* -------------------------------------------------------------------------------------------------- the playbacks' plans */
++static const ArPlaybackPlan *plan(const ArSeq *s) {return (const ArPlaybackPlan *)s->context;}
++static const ArPlayback *graph(const ArSeq *s) {return plan(s)->graph;}
 +static uint32_t clock_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_SPK_BIT_CLK_ID, AR_TDM_BIT_CLOCK);}
 +static uint32_t clock_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_prm_clock(o, c, s->prm_port, t, AR_SPK_BIT_CLK_ID, 0);}
- static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_speaker_device(o, c, s->port, t);}
- static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);}
- static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_logger(o, c, s->port, t);}
++static uint32_t open_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_device(o, c, s->port, t, graph(s));}
++static uint32_t close_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, graph(s)->device);}
++static uint32_t dev_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_device_logger(o, c, s->port, t, graph(s));}
++static uint32_t dev_mfc(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_mfc(o, c, s->port, t, graph(s), &plan(s)->device);}
++static uint32_t dev_tdm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_speaker_tdm(o, c, s->port, t, &plan(s)->tdm, &plan(s)->device);}
++static uint32_t dev_dp(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_display_sink(o, c, s->port, t, &plan(s)->device);}
++static uint32_t open_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_open_playback_stream(o, c, s->port, t, graph(s));}
++static uint32_t close_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_CLOSE, graph(s)->stream);}
++static uint32_t str_shmem(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_shmem(o, c, s->port, t, graph(s), &plan(s)->stream);}
++static uint32_t str_pcm(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_stream(o, c, s->port, t, graph(s), &plan(s)->stream);}
++static uint32_t str_log(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_config_playback_logger(o, c, s->port, t, graph(s));}
+ static uint32_t map(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
+ {
+-    const ArSpeakerPlan *p = plan(s);
++    const ArPlaybackPlan *p = plan(s);
+     uint64_t address;
+     if (p->buffer_phys % 4096u || ar_dsp_address(p->buffer_phys, p->stream_id, &address)) return 0;   /* not DSP-addressable */
+     return ar_map(o, c, s->port, t, address, p->buffer_bytes);
+ }
+ static uint32_t unmap(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return s->handle ? ar_unmap(o, c, s->port, t, s->handle) : 0;}
+-static uint32_t prep_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_PREPARE, AR_SG_SPEAKER);}
+-static uint32_t prep_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_PREPARE, AR_SG_PLAY);}
+-static uint32_t start_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_START, AR_SG_SPEAKER);}
+-static uint32_t stop_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_STOP, AR_SG_SPEAKER);}
+-static uint32_t start_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_START, AR_SG_PLAY);}
+-static uint32_t stop_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_STOP, AR_SG_PLAY);}
+-static int amps_on(const ArSeq *s) {const ArSpeakerPlan *p = plan(s); return p->amps_on ? p->amps_on(p->owner) : -1;}
+-static int amps_off(const ArSeq *s) {const ArSpeakerPlan *p = plan(s); return p->amps_off ? p->amps_off(p->owner) : -1;}
++static uint32_t prep_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_PREPARE, graph(s)->device);}
++static uint32_t prep_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_PREPARE, graph(s)->stream);}
++static uint32_t start_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_START, graph(s)->device);}
++static uint32_t stop_dev(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_STOP, graph(s)->device);}
++static uint32_t start_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_START, graph(s)->stream);}
++static uint32_t stop_str(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {return ar_graph_command(o, c, s->port, t, AR_OP_GRAPH_STOP, graph(s)->stream);}
++static int sink_on(const ArSeq *s) {const ArPlaybackPlan *p = plan(s); return p->sink_on ? p->sink_on(p->owner) : -1;}
++static int sink_off(const ArSeq *s) {const ArPlaybackPlan *p = plan(s); return p->sink_off ? p->sink_off(p->owner) : -1;}
+ 
+ #define CMD(name, b, op, ans) name, b, op, ans, 0
+ #define UNDO(b, op, ans) b, op, ans, 0
+ #define NOUNDO 0, 0, 0, 0
+-#define SPEAKER_GRAPH_STEPS \
+-    {CMD("open speaker device graph", open_dev, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
++#define GRAPH_STEPS(open_name, mfc_name, sink_name, sink_config) \
++    {CMD(open_name, open_dev, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
+     {CMD("device logger", dev_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+-    {CMD("device MFC 4 x 32-bit FL FR LS RS", dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+-    {CMD("device TDM interface", dev_tdm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
++    {CMD(mfc_name, dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
++    {CMD(sink_name, sink_config, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+     {CMD("open playback stream graph", open_str, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_str, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
+     {CMD("stream shared memory format", str_shmem, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+     {CMD("stream decoder and converter", str_pcm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+     {CMD("stream logger", str_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+     {CMD("map the period buffer", map, AR_OP_MEM_MAP, ArMapped), UNDO(unmap, AR_OP_MEM_UNMAP, ArBasicResult), 0}, \
+     {CMD("prepare device", prep_dev, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}, \
+-    {CMD("prepare stream", prep_str, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}, \
+-    {CMD("start device (bit clock runs)", start_dev, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
+-    {CMD("start stream", start_str, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_str, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
+-    {"amplifiers on", 0, 0, 0, amps_on, 0, 0, 0, amps_off, 0}
++    {CMD("prepare stream", prep_str, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}
++#define START_STEPS(device_name) \
++    {CMD(device_name, start_dev, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
++    {CMD("start stream", start_str, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_str, AR_OP_GRAPH_STOP, ArBasicResult), 0}
++#define SINK_STEP(name) {name, 0, 0, 0, sink_on, 0, 0, 0, sink_off, 0}
++#define SPEAKER_GRAPH_STEPS \
++    GRAPH_STEPS("open speaker device graph", "device MFC 4 x 32-bit FL FR LS RS", "device TDM interface", dev_tdm), \
++    START_STEPS("start device (bit clock runs)"), SINK_STEP("amplifiers on")
+ 
+ static const ArStep kSpeaker[] = {
+     {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
+@@ -244,6 +250,18 @@ static const ArStep kSpeakerReleaseHeld[] = {
+     SPEAKER_GRAPH_STEPS,
+ };
+ 
++static const ArStep kDisplay[] = {
++    GRAPH_STEPS("open display device graph", "device MFC 2 x 24-bit", "device DisplayPort interface", dev_dp),
++    SINK_STEP("DisplayPort sound on"),
++    START_STEPS("start device"),
++};
++
++const ArStep *ar_display_steps(unsigned *count)
++{
++    *count = sizeof kDisplay / sizeof kDisplay[0];
++    return kDisplay;
++}
++
+ const ArStep *ar_speaker_steps(unsigned *count)
+ {
+     *count = sizeof kSpeaker / sizeof kSpeaker[0];
+@@ -267,12 +285,22 @@ const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, uns
+     return ar_speaker_steps(count);
+ }
+ 
+-void ar_speaker_defaults(ArSpeakerPlan *p)
++void ar_speaker_defaults(ArPlaybackPlan *p)
+ {
+     for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
++    p->graph = &ar_speaker;
+     ar_sm8750_tdm(&p->tdm);
+     p->stream.rate = 48000; p->stream.bits = 16; p->stream.channels = 4;
+-    p->slots.rate = 48000; p->slots.bits = 32; p->slots.channels = ERHAI_AUDIO_TDM_SLOTS;
++    p->device.rate = 48000; p->device.bits = 32; p->device.channels = ERHAI_AUDIO_TDM_SLOTS;
++    p->stream_id = 0x1001;
++}
++
++void ar_display_defaults(ArPlaybackPlan *p)
++{
++    for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
++    p->graph = &ar_display;
++    p->stream.rate = 48000; p->stream.bits = 24; p->stream.channels = 2;
++    p->device = p->stream;
+     p->stream_id = 0x1001;
+ }
+ 
+@@ -360,13 +388,13 @@ void ar_mic_defaults(ArMicPlan *p)
+ }
+ 
+ /* --------------------------------------------------------------------------------------------------------- the period pump */
+-int ar_pump_init(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
++int ar_pump_init(ArPump *p, uint32_t shmem, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
+                  uint32_t late_ms)
+ {
+     for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
+     if (slots < 2 || slots > AR_PUMP_MAX_SLOTS || !depth || depth > slots || !period_bytes || !handle || !late_ms) return -1;
+     if ((uint64_t)(uint32_t)base + (uint64_t)slots * period_bytes > 0x100000000ull) return -1;
+-    p->base = base; p->handle = handle; p->port = port; p->slots = slots; p->period_bytes = period_bytes; p->depth = depth;
++    p->shmem = shmem; p->base = base; p->handle = handle; p->port = port; p->slots = slots; p->period_bytes = period_bytes; p->depth = depth;
+     p->late_ms = late_ms; p->token_base = 0x4000u;
+     return 0;
+ }
+@@ -374,7 +402,7 @@ int ar_pump_init(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint3
+ int ar_pump_init_capture(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
+                          uint32_t late_ms)
+ {
+-    if (ar_pump_init(p, base, handle, port, slots, period_bytes, depth, late_ms)) return -1;
++    if (ar_pump_init(p, 0, base, handle, port, slots, period_bytes, depth, late_ms)) return -1;
+     p->capture = 1;
+     p->token_base = 0x5000u;
+     return 0;
+@@ -393,7 +421,7 @@ uint32_t ar_pump_write(ArPump *p, uint8_t *out, uint32_t capacity, uint32_t now_
+     const uint64_t at = p->base + (uint64_t)slot * p->period_bytes;
+     const uint32_t token = p->token_base + (uint32_t)slot;
+     const uint32_t n = p->capture ? ar_read(out, capacity, p->port, token, at, p->handle, p->period_bytes)
+-                                  : ar_write(out, capacity, p->port, token, at, p->handle, p->period_bytes);
++                                  : ar_write(out, capacity, p->port, token, p->shmem, at, p->handle, p->period_bytes);
+     if (!n) return 0;
+     p->busy[slot] = 1; p->sent_ms[slot] = now_ms; p->in_flight++; p->sent++;
+     p->next = (p->next + 1) % p->slots;
+diff --git a/drivers/soc/audio/Sm8750Audio/AudioSequence.h b/drivers/soc/audio/Sm8750Audio/AudioSequence.h
+index 047acf9..10f436c 100644
+--- a/drivers/soc/audio/Sm8750Audio/AudioSequence.h
++++ b/drivers/soc/audio/Sm8750Audio/AudioSequence.h
+@@ -3,7 +3,7 @@
+  * it natively): one command at a time, each answer checked; at the first error (an answer with a non-zero status, a missing answer, the
+  * DSP going down, the owner's abort, e.g. its watchdog) the steps already done are undone in reverse order, and the amplifiers are
+  * powered down whatever else fails. Steps are DSP commands (a packet builder and the answer it waits for) or local actions the owner
+- * runs (the amplifiers' power). Then the speaker plan of piano built from it, and the period pump of a running stream.
++ * runs (the amplifiers' power). Then the plans of the two playbacks built from it, and the period pump of a running stream.
+  * Pure logic, new code for Sm8750Audio: no I/O, no clock, no waits; the owner sends what ar_seq_next returns, feeds back the packets
+  * that arrive and its timer, and runs the steps' local actions through the callbacks. */
+ #ifndef SM8750_AUDIO_SEQUENCE_H
+@@ -78,25 +78,29 @@ void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t
+                          void *context, uint32_t handle);
+ const char *ar_seq_step_name(const ArSeq *s, int step);
+ 
+-/* ---- piano's speaker plan: the TDM bit clock (PRM), the device graph (LOG, MFC, TDM sink) and the stream graph (WR_SH, DEC, CNV,
+- * LOG) opened and configured, the period buffer mapped, both prepared and started, then the amplifiers powered up with the bit clock
+- * running; undone in reverse (the amplifiers first, while the clock still runs). */
++/* ---- a playback's plan: the device graph (LOG, MFC, sink) and the stream graph (WR_SH, DEC, CNV, LOG) opened and configured, the period
++ * buffer mapped, both prepared and started; undone in reverse. The speaker's has the I2S/TDM bit clock (PRM) before all of it and the
++ * amplifiers powered up last, with the bit clock running. The external display's link carries sound before its graphs start, as Linux
++ * prepares the codec before it triggers the stream. */
+ typedef struct {
+-    ArTdm tdm;
+-    ArFormat stream;         /* what the kernel writes: 48000, 16, 4 (FL FR LS RS) */
+-    ArFormat slots;          /* the TDM slots: 48000, 32, 4 */
++    const ArPlayback *graph;
++    ArTdm tdm;               /* the speaker's */
++    ArFormat stream;         /* what the kernel writes: 48000, and 16, 4 (FL FR LS RS) for the speaker or 24, 2 for the display */
++    ArFormat device;         /* the I2S/TDM slots: 48000, 32, 2/4/8; the display as the stream */
+     uint64_t buffer_phys;    /* the period buffer: physical address (below 4 GiB, 4 KiB aligned) and size; mapped for the DSP as */
+     uint32_t buffer_bytes;   /* ar_dsp_address(buffer_phys, stream_id) */
+     uint32_t stream_id;      /* the DSP's SMMU stream for PCM buffers: 0x1001 */
+     void *owner;
+-    int (*amps_on)(void *owner);    /* start the four amplifiers (the bit clock runs); 0 or an error */
+-    int (*amps_off)(void *owner);   /* shut them down; must not fail silently: its error is counted, never stops the unwinding */
+-} ArSpeakerPlan;
+-/* The speaker plan's steps (static, ArSpeakerPlan as the sequence's context) and their number. */
++    int (*sink_on)(void *owner);    /* the amplifiers or the link's sound; 0, an error or ArLocalPending */
++    int (*sink_off)(void *owner);   /* must not fail silently: its error is counted, never stops the unwinding */
++} ArPlaybackPlan;
++/* The plans' steps (static, ArPlaybackPlan as the sequence's context) and their number. */
+ const ArStep *ar_speaker_steps(unsigned *count);
+ /* clock_already_on: held from an earlier session, released at this close unless keep_clock_on. */
+ const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, unsigned *count);
+-void ar_speaker_defaults(ArSpeakerPlan *p);
++const ArStep *ar_display_steps(unsigned *count);
++void ar_speaker_defaults(ArPlaybackPlan *p);
++void ar_display_defaults(ArPlaybackPlan *p);
+ 
+ /* ---- the capture plans: the VA clocks (the LPASS macro and digital codec votes, then the mclk, in the order Ubuntu's VA macro
+  * enables them) and the RX core mclk; then the mic device graph and the capture stream opened, configured, mapped, prepared and
+@@ -123,6 +127,7 @@ const ArStep *ar_capture_graph_steps(unsigned *count);
+ typedef struct {
+     uint64_t base;           /* the buffer's DSP address */
+     uint32_t handle, port, token_base;
++    uint32_t shmem;          /* the playback's endpoint the WRITEs go to */
+     uint32_t slots, period_bytes, depth, late_ms;
+     int capture;             /* READs (the capture stream) instead of WRITEs */
+     uint32_t next;           /* the slot the next WRITE uses */
+@@ -136,7 +141,7 @@ typedef struct {
+     uint64_t returned_bytes;
+ } ArPump;
+ /* 0, or -1 for a geometry that does not fit (slots 2..16, depth 1..slots, period > 0). */
+-int ar_pump_init(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
++int ar_pump_init(ArPump *p, uint32_t shmem, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
+                  uint32_t late_ms);
+ /* The capture pump: the same geometry, READs (tokens from 0x5000). */
+ int ar_pump_init_capture(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
 diff --git a/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp b/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
-index f3f091f..3f1d18a 100644
+index f3f091f..2783d32 100644
 --- a/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
 +++ b/drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
-@@ -306,7 +306,11 @@ void Sm8750AudioDevice::free() {
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// The Speaker and the Mic as IOAudio2Devices for coreaudiod's HAL (provenance: UPSTREAM). IOAudio2Family's class names are taken
+-// in the kernel collection, so these classes link their metaclasses under the family's (reparent) for matching and conformance.
++// The Speaker, the Mic and the external display as IOAudio2Devices for coreaudiod's HAL (provenance: UPSTREAM). IOAudio2Family's
++// class names are taken in the kernel collection, so these classes link their metaclasses under the family's (reparent) for matching
++// and conformance.
+ // The ABI, as 21H461's AudioServerDriverTransports_IOA2 and CoreAudio's HALS_IOA2UCDevice use it:
+ //   registry   dictionary keys with spaces ("device UID", "input streams", ...); sample rates are Fixed64 (32.32) SInt64
+ //   open       IOServiceOpen type 0, HAL hosts only (AudioDriverHost.h); IOConnectSetNotificationPort type 0 (IOAudio2Notification)
+@@ -87,9 +88,10 @@ static uint32_t selectedTimingMode()
+ enum : uint32_t {
+     Rate = SM8750_AUDIO_RATE,
+     OutputChannels = 2, InputChannels = erhai_frontend::inputChannels, StreamID = 1,
+-    TransportBuiltIn = 0x626c746e,                        // 'bltn'
++    TransportBuiltIn = 0x626c746e, DisplayPort = 0x64707274,   // 'bltn', 'dprt': its transport and its terminal
+     FormatLinearPCM = 0x6c70636d,                         // 'lpcm'
+     FlagsS16 = 0x4 | 0x8,                                 // signed integer, packed (little endian)
++    FlagsS24High = 0x4 | 0x10,                            // signed integer, at the top of its 32 bits
+     TerminalSpeaker = 0x73706b72, TerminalMicrophone = 0x6d696372,   // 'spkr', 'micr'
+     StatusType = 0, StreamMemory = 0x10000000,
+     ControlVolume = 1, ControlMute = 2, ControlDataSource = 3,
+@@ -106,29 +108,34 @@ constexpr int64_t fixed64(uint32_t hz) { return int64_t(hz) << 32; }
+ // Wired kernel memory a client maps: the engine status and the ring.
+ const IOOptionBits Shared = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
+ 
+-// One transport for both devices: a start or stop of either must pass both directions' state.
++// One transport for both built-in devices: a start or stop of either must pass both directions' state.
+ const Sm8750PcmTransport *gTransport;
+ IOLock *gTransportLock;
+ bool gOutRunning, gInRunning;
+-void transportSet(bool output, bool running) {
+-    IOLockLock(gTransportLock);
+-    if (output) gOutRunning = running; else gInRunning = running;
+-    gTransport->running(gTransport->context, gOutRunning, gInRunning);
+-    IOLockUnlock(gTransportLock);
+-}
++struct Role {
++    const Sm8750PcmTransport *transport;
++    bool input, display;
++    const char *nub, *uid, *name, *maker;
++};
++#if defined(ERHAI_BOARD_ELDEN) && ERHAI_BOARD_ELDEN
++constexpr const char *kBuiltInMaker = "Lenovo";
++#else
++constexpr const char *kBuiltInMaker = "OnePlus";
++#endif
+ }  // namespace
+ 
+ class Sm8750AudioDevice : public IOService {
+     OSDeclareDefaultStructors(Sm8750AudioDevice)
+     typedef IOService super;
+ public:
+-    bool isInput;
+-    const char *uid;
++    const Sm8750PcmTransport *transport;
++    bool isInput, isDisplay;
++    char uid[24], name[14], maker[16];
+     IOBufferMemoryDescriptor *statusMemory, *ring;
+     IOLock *lock;
+     thread_t engine;
+     bool running, stopping;
+-    bool pacedOutput = false, starting = false, startCancel = false;
++    bool pacedOutput = false, starting = false, startCancel = false, gone = false;
+     int startResult = 0;
+     uint64_t startTime;
+     uint64_t pacedDone = 0, pacedPeriods = 0, pacedSoundPeriods = 0;
+@@ -141,13 +148,17 @@ public:
+     uint32_t volumePercent = 100;
+     bool masterMute = false;
+ 
+-    bool initRole(bool input, const char *deviceUID);
++    bool initRole(const Role &role);
+     void free() override;
+     bool start(IOService *provider) override;
++    void stop(IOService *provider) override;
+     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                            IOUserClient **handler) override;
+     EngineStatus *status() { return static_cast<EngineStatus *>(statusMemory->getBytesNoCopy()); }
+     uint32_t channels() const { return isInput ? InputChannels : OutputChannels; }
++    uint32_t bits() const { return isDisplay ? 24 : 16; }
++    uint32_t frameBytes() const { return channels() * (isDisplay ? 4 : 2); }
++    void transportRun(bool on);
+     IOMemoryDescriptor *memory(uint32_t type);
+     IOReturn startIO();
+     IOReturn stopIO();
+@@ -157,12 +168,12 @@ public:
+     IOReturn apply(OSObject *properties, IORegistryEntry *client);
+     static void outputReadyThunk(void *ctx, uint64_t hostTime) { static_cast<Sm8750AudioDevice *>(ctx)->outputReady(hostTime); }
+     static void outputStoppedThunk(void *ctx, int failed) { static_cast<Sm8750AudioDevice *>(ctx)->outputStopped(failed); }
+-    static uint32_t outputPullThunk(void *ctx, int16_t *stereo, uint32_t count, uint64_t hostTime) {
++    static uint32_t outputPullThunk(void *ctx, void *stereo, uint32_t count, uint64_t hostTime) {
+         return static_cast<Sm8750AudioDevice *>(ctx)->pullOutput(stereo, count, hostTime);
+     }
+     void outputReady(uint64_t anchorHostTime);
+     void outputStopped(int failed);
+-    uint32_t pullOutput(int16_t *stereo, uint32_t count, uint64_t hostTime);
++    uint32_t pullOutput(void *stereo, uint32_t count, uint64_t hostTime);
+     static void engineMain(void *, wait_result_t);
+     void run();
+ };
+@@ -202,21 +213,21 @@ void setNumber(IORegistryEntry *e, const char *key, uint64_t value, unsigned bit
+     if (OSNumber *n = OSNumber::withNumber(value, bits)) { e->setProperty(key, n); n->release(); }
+ }
+ void setBool(OSDictionary *d, const char *key, bool value) { d->setObject(key, value ? kOSBooleanTrue : kOSBooleanFalse); }
+-OSDictionary *format(uint32_t channels) {
++OSDictionary *format(uint32_t channels, uint32_t bits, uint32_t frameBytes) {
+     OSDictionary *f = OSDictionary::withCapacity(8);
+     if (!f) return nullptr;
+     setNumber(f, "sample rate", uint64_t(fixed64(Rate)), 64);
+     setNumber(f, "format ID", FormatLinearPCM);
+-    setNumber(f, "format flags", FlagsS16);
+-    setNumber(f, "bytes per packet", 2 * channels);
++    setNumber(f, "format flags", bits == 16 ? FlagsS16 : FlagsS24High);
++    setNumber(f, "bytes per packet", frameBytes);
+     setNumber(f, "frames per packet", 1);
+-    setNumber(f, "bytes per frame", 2 * channels);
++    setNumber(f, "bytes per frame", frameBytes);
+     setNumber(f, "channels per frame", channels);
+-    setNumber(f, "bits per channel", 16);
++    setNumber(f, "bits per channel", bits);
+     return f;
+ }
+-OSArray *streams(uint32_t id, uint32_t channels, uint32_t terminal) {
+-    OSDictionary *stream = OSDictionary::withCapacity(8), *current = format(channels), *range = format(channels);
++OSArray *streams(uint32_t id, uint32_t channels, uint32_t bits, uint32_t frameBytes, uint32_t terminal) {
++    OSDictionary *stream = OSDictionary::withCapacity(8), *current = format(channels, bits, frameBytes), *range = format(channels, bits, frameBytes);
+     OSArray *available = OSArray::withCapacity(1), *list = OSArray::withCapacity(1);
+     if (stream && current && range && available && list) {
+         setNumber(range, "min sample rate", uint64_t(fixed64(Rate)), 64);
+@@ -281,14 +292,18 @@ OSDictionary *makeControl(uint32_t id, uint32_t baseClass, uint32_t cls, uint32_
+ uint64_t absolute(uint64_t frames) { uint64_t t; nanoseconds_to_absolutetime(frames * 1000000000ULL / Rate, &t); return t; }
+ }  // namespace
+ 
+-bool Sm8750AudioDevice::initRole(bool input, const char *deviceUID) {
++bool Sm8750AudioDevice::initRole(const Role &role) {
+     if (!super::init(nullptr)) return false;
+-    isInput = input;
+-    uid = deviceUID;
++    transport = role.transport;
++    isInput = role.input;
++    isDisplay = role.display;
++    strlcpy(uid, role.uid, sizeof uid);
++    strlcpy(name, role.name, sizeof name);
++    strlcpy(maker, role.maker, sizeof maker);
+     lock = IOLockAlloc();
+     statusMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, page_size, page_size);
+     /* Both batching modes share this fixed ring and the same HAL contract. */
+-    ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, SM8750_AUDIO_RING_FRAMES * 2 * channels(), page_size);
++    ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, SM8750_AUDIO_RING_FRAMES * frameBytes(), page_size);
+     if (!lock || !statusMemory || !ring) return false;
+     bzero(statusMemory->getBytesNoCopy(), page_size);
+     bzero(ring->getBytesNoCopy(), ring->getLength());
+@@ -302,17 +317,24 @@ void Sm8750AudioDevice::free() {
+     super::free();
+ }
+ 
++void Sm8750AudioDevice::transportRun(bool on) {
++    IOLockLock(gTransportLock);
++    if (!isDisplay) (isInput ? gInRunning : gOutRunning) = on;
++    transport->running(transport->context, isDisplay ? on : gOutRunning, !isDisplay && gInRunning);
++    IOLockUnlock(gTransportLock);
++}
++
+ // On the device and on each user client: the HAL reads some keys through the service, some through the connection.
  void Sm8750AudioDevice::publish(IORegistryEntry *e) {
      e->setProperty("device UID", uid);
-     e->setProperty("device name", uid);
-+#if defined(ERHAI_BOARD_ELDEN) && ERHAI_BOARD_ELDEN
-+    e->setProperty("device manufacturer", "Lenovo");
-+#else
-     e->setProperty("device manufacturer", "OnePlus");
-+#endif
+-    e->setProperty("device name", uid);
+-    e->setProperty("device manufacturer", "OnePlus");
++    e->setProperty("device name", name);
++    e->setProperty("device manufacturer", maker);
      e->setProperty("model UID", uid);
-     setNumber(e, "transport type", TransportBuiltIn);
-     setNumber(e, "clock domain", 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
+-    setNumber(e, "transport type", TransportBuiltIn);
+-    setNumber(e, "clock domain", 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
++    setNumber(e, "transport type", isDisplay ? DisplayPort : TransportBuiltIn);
++    setNumber(e, "clock domain", isDisplay ? 0 : 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
+     const TimingProfile &tp = timingProfile(timingMode);
+-    const uint32_t outLatency = tp.latency + (gTransport ? gTransport->output_latency : 0);
+-    const uint32_t inLatency = tp.latency + (gTransport ? gTransport->input_latency : 0);
++    const uint32_t outLatency = tp.latency + transport->output_latency;
++    const uint32_t inLatency = tp.latency + transport->input_latency;
+     setNumber(e, "output latency", outLatency);
+     setNumber(e, "input latency", inLatency);
+     setNumber(e, "output safety offset", tp.safetyOffset);
+@@ -332,14 +354,16 @@ void Sm8750AudioDevice::publish(IORegistryEntry *e) {
+     e->setProperty("can be content default", kOSBooleanTrue);
+     e->setProperty("can be default", kOSBooleanTrue);
+     const char *key = isInput ? "input streams" : "output streams";
+-    if (OSArray *a = streams(StreamID, channels(), isInput ? TerminalMicrophone : TerminalSpeaker)) { e->setProperty(key, a); a->release(); }
++    const uint32_t terminal = isDisplay ? DisplayPort : isInput ? TerminalMicrophone : TerminalSpeaker;
++    if (OSArray *a = streams(StreamID, channels(), bits(), frameBytes(), terminal)) { e->setProperty(key, a); a->release(); }
++    e->setProperty("sm8750-audio-transport", transport->name);
++    e->setProperty("sm8750-audio-timing-contract", tp.contract);
++    e->setProperty("sm8750-audio-ring-contract", SM8750_AUDIO_RING_CONTRACT);
++    if (isDisplay) return;   // its volume is its own, as on a Mac
+     if (OSArray *a = controls()) { e->setProperty("controls", a); a->release(); }
+-    e->setProperty("sm8750-audio-transport", gTransport->name);
+     e->setProperty("sm8750-audio-control-contract", "levl/vlme");
+     e->setProperty("sm8750-audio-level-map-contract", isInput ? "range-array:raw0-100:db-fixed32.32:-36-0" : "range-array:raw0-100:db-fixed32.32:-60-0");
+     e->setProperty("sm8750-audio-notification-contract", "counted-cval64:raw-integer");
+-    e->setProperty("sm8750-audio-timing-contract", tp.contract);
+-    e->setProperty("sm8750-audio-ring-contract", SM8750_AUDIO_RING_CONTRACT);
+     setNumber(e, sm8750_audio_level_key(isInput), volumePercent);
+     e->setProperty(sm8750_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse);
+     if (isInput) {
+@@ -366,12 +390,12 @@ OSArray *Sm8750AudioDevice::controls() const {
+ 
+ bool Sm8750AudioDevice::start(IOService *provider) {
+     if (!super::start(provider)) return false;
+-    if (!isInput && gTransport && gTransport->bind_output) {
++    if (!isInput && transport->bind_output) {
+         pacedOutput = true;
+         wrapPeriodTicks = absolute(SM8750_AUDIO_ZERO_TIME_PERIOD);
+         nanoseconds_to_absolutetime(250000ULL, &maxStepTicks);
+         const Sm8750OutputSink sink = { this, outputReadyThunk, outputStoppedThunk, outputPullThunk };
+-        gTransport->bind_output(gTransport->context, &sink);
++        transport->bind_output(transport->context, &sink);
+     }
+     publish(this);
+     setProperty("IOUserClientClass", "Sm8750AudioUserClient");
+@@ -379,6 +403,16 @@ bool Sm8750AudioDevice::start(IOService *provider) {
+     return true;
+ }
+ 
++// The display's, when it went away.
++void Sm8750AudioDevice::stop(IOService *provider) {
++    IOLockLock(lock);
++    gone = true;
++    IOLockUnlock(lock);
++    stopIO();
++    if (transport && transport->bind_output) transport->bind_output(transport->context, nullptr);
++    super::stop(provider);
++}
++
+ // Refused before a user client exists, as IOAudio2Device::newUserClient refuses (AudioDriverHost.h).
+ IOReturn Sm8750AudioDevice::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                                          IOUserClient **handler) {
+@@ -405,9 +439,9 @@ IOReturn Sm8750AudioDevice::apply(OSObject *properties, IORegistryEntry *client)
+         OSBoolean *mute = OSDynamicCast(OSBoolean, d->getObject(sm8750_audio_mute_key(isInput)));
+         const int v = volume && volume->unsigned32BitValue() <= 100 ? int(volume->unsigned32BitValue()) : -1;
+         const int m = mute ? (mute->isTrue() ? 1 : 0) : -1;
+-        if (v >= 0 || m >= 0) {
+-            auto control = isInput ? gTransport->input_control : gTransport->control;
+-            if (control) control(gTransport->context, v, m);
++        if (!isDisplay && (v >= 0 || m >= 0)) {
++            auto control = isInput ? transport->input_control : transport->control;
++            if (control) control(transport->context, v, m);
+             if (v >= 0) { volumePercent = uint32_t(v); setNumber(this, sm8750_audio_level_key(isInput), volumePercent); controlsChanged = true; }
+             if (m >= 0) { masterMute = m != 0; setProperty(sm8750_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse); controlsChanged = true; }
+         }
+@@ -448,14 +482,14 @@ IOReturn Sm8750AudioDevice::startIO() {
+             void *ev = starting ? static_cast<void *>(&starting) : static_cast<void *>(&stopping);
+             IOLockSleep(lock, ev, THREAD_UNINT);
+         }
+-        if (running) { IOLockUnlock(lock); return kIOReturnSuccess; }
++        if (running || gone) { IOLockUnlock(lock); return running ? kIOReturnSuccess : kIOReturnNoDevice; }
+         startCancel = false; startResult = 0; starting = true;
+         timingMode = selectedTimingMode();
+         const TimingProfile &tp = timingProfile(timingMode);
+-        bzero(ring->getBytesNoCopy(), tp.ringFrames * 2u * channels());
++        bzero(ring->getBytesNoCopy(), tp.ringFrames * frameBytes());
+         pacedDone = pacedPeriods = pacedSoundPeriods = 0;
+         wrapHasSample = false; wrapMinOffset = 0;
+-        transportSet(true, true);
++        transportRun(true);
+         uint64_t deadline;
+         clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+         while (startResult == 0 && !startCancel) {
+@@ -469,7 +503,7 @@ IOReturn Sm8750AudioDevice::startIO() {
+                   tp.ringFrames, tp.ioBufferFrames, tp.zeroTimePeriod, tp.safetyOffset, seed);
+         } else {
+             running = false;
+-            transportSet(true, false);
++            transportRun(false);
+             IOLog("Sm8750Audio: output paced StartIO failed result %d cancel %d\n", startResult, startCancel ? 1 : 0);
+         }
+         starting = false;
+@@ -482,7 +516,7 @@ IOReturn Sm8750AudioDevice::startIO() {
+         /* The HAL cached the ring, safety offset and latency before this selector; only the batching changes here. */
+         timingMode = selectedTimingMode();
+         const TimingProfile &tp = timingProfile(timingMode);
+-        bzero(ring->getBytesNoCopy(), tp.ringFrames * 2u * channels());
++        bzero(ring->getBytesNoCopy(), tp.ringFrames * frameBytes());
+         EngineStatus *s = status();
+         startTime = mach_absolute_time();
+         s->sampleTime = 0; s->hostTime = startTime; s->seed = ++seed; s->writeEnd = 0;
+@@ -492,9 +526,9 @@ IOReturn Sm8750AudioDevice::startIO() {
+         __asm__ volatile("dmb ish" ::: "memory");
+         running = true;
+         setProperty("is running", kOSBooleanTrue);
+-        transportSet(!isInput, true);
++        transportRun(true);
+         if (kernel_thread_start(engineMain, this, &engine) == KERN_SUCCESS) thread_deallocate(engine);
+-        else {running = false; transportSet(!isInput, false);}
++        else {running = false; transportRun(false);}
+     }
+     IOLockUnlock(lock);
+     return running ? kIOReturnSuccess : kIOReturnNoResources;
+@@ -513,7 +547,7 @@ IOReturn Sm8750AudioDevice::stopIO() {
+             setProperty("is running", kOSBooleanFalse);
+             const uint64_t periodsSnap = pacedPeriods, soundSnap = pacedSoundPeriods, doneSnap = pacedDone;
+             const uint64_t writeEndSnap = status()->writeEnd;
+-            transportSet(true, false);
++            transportRun(false);
+             IOLockUnlock(lock);
+             IOLog("Sm8750Audio: HAL ring read: output paced periods %llu with sound %llu frames %llu write-end %llu\n",
+                   (unsigned long long)periodsSnap, (unsigned long long)soundSnap,
+@@ -527,15 +561,17 @@ IOReturn Sm8750AudioDevice::stopIO() {
+         running = false; stopping = true;
+         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);   // the engine thread clears it as it leaves
+         setProperty("is running", kOSBooleanFalse);
+-        transportSet(!isInput, false);
++        transportRun(false);
+     }
+     IOLockUnlock(lock);
+     return kIOReturnSuccess;
+ }
+ 
++// Also of a running device whose stream was rebuilt: the HAL starts over at the new seed.
+ void Sm8750AudioDevice::outputReady(uint64_t anchorHostTime) {
+     IOLockLock(lock);
+-    if (starting && !startCancel) {
++    if (running || (starting && !startCancel)) {
++        bzero(ring->getBytesNoCopy(), ring->getLength());
+         startTime = anchorHostTime;
+         anchorSample = 0;
+         anchorHost = anchorHostTime;
+@@ -562,7 +598,7 @@ void Sm8750AudioDevice::outputStopped(int) {
+     IOLockUnlock(lock);
+ }
+ 
+-uint32_t Sm8750AudioDevice::pullOutput(int16_t *stereo, uint32_t count, uint64_t hostTime) {
++uint32_t Sm8750AudioDevice::pullOutput(void *stereo, uint32_t count, uint64_t hostTime) {
+     IOLockLock(lock);
+     if (!running) {
+         IOLockUnlock(lock);
+@@ -570,12 +606,13 @@ uint32_t Sm8750AudioDevice::pullOutput(int16_t *stereo, uint32_t count, uint64_t
+     }
+     const TimingProfile &tp = timingProfile(timingMode);
+     int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
+-    const uint32_t ch = OutputChannels;
+-    sm8750_audio_copy_from_ring(stereo, buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, ch);
++    auto *to = static_cast<int16_t *>(stereo);
++    const uint32_t words = frameBytes() / sizeof *to;
++    sm8750_audio_copy_from_ring(to, buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, words);
+     int any = 0;
+-    for (uint32_t i = 0; i < count * ch; ++i) any |= stereo[i];
++    for (uint32_t i = 0; i < count * words; ++i) any |= to[i];
+     if (any) ++pacedSoundPeriods;
+-    sm8750_audio_zero_ring(buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, ch);
++    sm8750_audio_zero_ring(buffer, tp.ringFrames, uint32_t(pacedDone % tp.ringFrames), count, words);
+     const uint64_t before = pacedDone;
+     pacedDone += count;
+     ++pacedPeriods;
+@@ -633,7 +670,7 @@ void Sm8750AudioDevice::run() {
+         if (late > maxLate) maxLate = late;
+         if (late > absolute(tp.periodFrames)) ++latePeriods;
+         if (isInput) {
+-            const uint32_t captured = gTransport->capture(gTransport->context, period, tp.periodFrames);
++            const uint32_t captured = transport->capture(transport->context, period, tp.periodFrames);
+             if (captured < tp.periodFrames) bzero(period + captured * ch, (tp.periodFrames - captured) * 2 * ch);
+             sm8750_audio_copy_to_ring(buffer, tp.ringFrames, uint32_t(done % tp.ringFrames), period, tp.periodFrames, ch);
+             inputDelivered += captured;
+@@ -643,7 +680,7 @@ void Sm8750AudioDevice::run() {
+             int any = 0;
+             for (uint32_t i = 0; i < tp.periodFrames * ch; ++i) any |= period[i];
+             if (any) ++soundPeriods;
+-            gTransport->play(gTransport->context, period, tp.periodFrames);
++            transport->play(transport->context, period, tp.periodFrames);
+             sm8750_audio_zero_ring(buffer, tp.ringFrames, uint32_t(done % tp.ringFrames), tp.periodFrames, ch);
+         }
+         const uint64_t before = done;
+@@ -676,8 +713,10 @@ void Sm8750AudioDevice::run() {
+ }
+ 
+ bool Sm8750AudioUserClient::start(IOService *provider) {
+-    device = OSDynamicCast(Sm8750AudioDevice, provider);
+-    if (!device || !super::start(provider)) return false;
++    auto *provided = OSDynamicCast(Sm8750AudioDevice, provider);
++    if (!provided || !super::start(provider)) return false;
++    provided->retain();   // a method can still run once the display's device is withdrawn
++    device = provided;
+     device->publish(this);
+     return true;
+ }
+@@ -695,6 +734,7 @@ void Sm8750AudioUserClient::free() {
+         notificationPort = MACH_PORT_NULL;
+     }
+     notificationRefCon = 0;
++    OSSafeReleaseNULL(device);
+     super::free();
+ }
+ 
+@@ -711,7 +751,7 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
+         startedIO = false;
+         return device->stopIO();
+     case 2: {                                              // SetControlValue: control UCID, integer raw value
+-        if (!device || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
++        if (!device || device->isDisplay || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
+         const uint32_t id = uint32_t(a->scalarInput[0]);
+         const uint64_t raw = a->scalarInput[1];
+         OSDictionary *d = OSDictionary::withCapacity(1);
+@@ -755,7 +795,7 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
+         struct { int64_t rate; uint32_t id, flags, bytesPerPacket, framesPerPacket, bytesPerFrame, channels, bits, reserved; } f;
+         if (a->scalarInputCount < 1 || a->structureInputSize != sizeof f) return kIOReturnBadArgument;
+         memcpy(&f, a->structureInput, sizeof f);
+-        return f.rate == fixed64(Rate) && f.id == FormatLinearPCM && f.channels == device->channels() && f.bits == 16
++        return f.rate == fixed64(Rate) && f.id == FormatLinearPCM && f.channels == device->channels() && f.bits == device->bits()
+             ? kIOReturnSuccess : kIOReturnUnsupported;
+     }
+     case 6: case 12:                                       // SetStreamActive, SetClientDescription
+@@ -817,17 +857,20 @@ static bool reparent(const OSMetaClass *meta, const OSMetaClass *defined, const
+     return true;
+ }
+ 
+-static bool publishDevice(IOService *resources, bool input, const char *uid, const char *nubName) {
+-    IOService *nub = OSTypeAlloc(IOService);
+-    if (!nub || !nub->init()) { OSSafeReleaseNULL(nub); return false; }
+-    nub->setName(nubName);
+-    nub->setProperty("built-in", kOSBooleanTrue);
+-    if (!nub->attach(resources)) { nub->release(); return false; }
++// The registry keeps the device; the caller has the nub.
++static IOService *publishDevice(const Role &role) {
++    IOService *nub = OSTypeAlloc(IOService), *resources = IOService::getResourceService();
++    if (!nub || !resources || !nub->init()) { OSSafeReleaseNULL(nub); return nullptr; }
++    nub->setName(role.nub);
++    if (!role.display) nub->setProperty("built-in", kOSBooleanTrue);
++    if (!nub->attach(resources)) { nub->release(); return nullptr; }
+     nub->registerService();
+     Sm8750AudioDevice *device = OSTypeAlloc(Sm8750AudioDevice);
+-    bool ok = device && device->initRole(input, uid) && device->attach(nub) && device->start(nub);
+-    if (!ok && device) { if (device->getProvider()) device->detach(nub); device->release(); }
+-    return ok;
++    const bool ok = device && device->initRole(role) && device->attach(nub) && device->start(nub);
++    if (!ok && device && device->getProvider()) device->detach(nub);
++    OSSafeReleaseNULL(device);
++    if (!ok) { nub->terminate(); OSSafeReleaseNULL(nub); }
++    return nub;
+ }
+ 
+ extern "C" int sm8750_audio_devices_stage(void) { return gStage; }
+@@ -835,8 +878,7 @@ extern "C" int sm8750_audio_devices_stage(void) { return gStage; }
+ // Called serialized by ErhaiAudioOutput, once per direction as its transport becomes ready.
+ static unsigned gPublishedDirections;
+ extern "C" int erhai_audio_devices_attach_mask(const Sm8750PcmTransport *transport, unsigned mask) {
+-    IOService *resources = IOService::getResourceService();
+-    if (!resources || !transport || !mask || gStage < 0) return -1;
++    if (!transport || !mask || gStage < 0) return -1;
+     if (!gStage) {
+         registerSm8750AudioTimingSysctl();
+         gTransportLock = IOLockAlloc();
+@@ -854,9 +896,28 @@ extern "C" int erhai_audio_devices_attach_mask(const Sm8750PcmTransport *transpo
+     }
+     if (gTransport != transport) return -1;
+     if ((mask & 1) && !(gPublishedDirections & 1) &&
+-        publishDevice(resources, false, "Speaker", "sm8750-audio-out")) gPublishedDirections |= 1;
++        publishDevice({transport, false, false, "sm8750-audio-out", "Speaker", "Speaker", kBuiltInMaker})) gPublishedDirections |= 1;
+     if ((mask & 2) && !(gPublishedDirections & 2) &&
+-        publishDevice(resources, true, "Mic", "sm8750-audio-in")) gPublishedDirections |= 2;
++        publishDevice({transport, true, false, "sm8750-audio-in", "Mic", "Mic", kBuiltInMaker})) gPublishedDirections |= 2;
+     if (gPublishedDirections) gStage = 4;
+     return int(gPublishedDirections);
+ }
++
++// Called serialized as well: a device for the external display that plays sound, for as long as it is there.
++extern "C" void erhai_audio_display(const Sm8750PcmTransport *transport, const Sm8750PcmDisplay *display) {
++    static IOService *nub;
++    static uint32_t shown;
++    if (gStage < 3) return;
++    if (nub && (!transport || !display || display->generation != shown)) {
++        nub->terminate(kIOServiceRequired | kIOServiceSynchronous);
++        OSSafeReleaseNULL(nub);
++    }
++    if (!transport || !display || nub) return;
++    char uid[24];
++    const char *vendor = *display->vendor ? display->vendor : "DP";
++    snprintf(uid, sizeof uid, "%s-%04x-%08x", vendor, display->product, display->serial);
++    nub = publishDevice({transport, false, true, "sm8750-audio-dp", uid,
++                         *display->name ? display->name : "DisplayPort",
++                         *display->vendor ? display->vendor : "DisplayPort"});
++    shown = display->generation;
++}
 diff --git a/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c b/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c
-index c0869d4..422223b 100644
+index c0869d4..f02fba0 100644
 --- a/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c
 +++ b/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c
-@@ -22,6 +22,7 @@
+@@ -22,12 +22,14 @@
  #define PROP_PORT_INFO 0x08001015u
  #define PARAM_HW_EP_MF 0x08001017u
  #define PARAM_FRAME_SIZE_FACTOR 0x08001018u
@@ -930,33 +2603,153 @@ index c0869d4..422223b 100644
  #define PARAM_TDM_INTF 0x0800101Bu
  #define PARAM_PCM_OUTPUT 0x08001008u
  #define PARAM_MEDIA_FORMAT 0x0800100Cu
-@@ -161,7 +162,7 @@ uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port,
+ #define PARAM_MFC_OUTPUT 0x08001024u
+ #define PARAM_LOGGING 0x08001031u
+ #define PARAM_CODEC_DMA_INTF 0x08001063u
++#define PARAM_DP_INTF 0x08001154u
+ #define PARAM_HW_EP_POWER_MODE 0x08001176u
+ #define CONTAINER_GC 0x0B001001u
+ #define MEDIA_PCM 0x09001000u
+@@ -91,10 +93,9 @@ typedef struct {uint32_t id, position;} Container;
+ typedef struct {uint32_t module, iid, inputs, outputs;} Module;
+ typedef struct {uint32_t from, to;} Link;
+ 
+-/* One subgraph with one container (all the board topology uses). Every link goes from output port 1 to input port 2, but the last
+- * one to last_port when that is not 0. */
++/* One subgraph with one container (all the board topology uses). Every link goes from output port 1 to input port 2. */
+ static uint32_t graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const Sg *sg, const Container *c,
+-                           const Module *m, unsigned modules, const Link *l, unsigned links, uint32_t last_port)
++                           const Module *m, unsigned modules, const Link *l, unsigned links)
  {
-     static const Sg sg = {AR_SG_SPEAKER, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
-     static const Container c = {AR_SG_SPEAKER, POS_STREAM};
--    static const Module m[] = {{AR_MOD_LOG, AR_IID_SPK_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_SPK_MFC, 1, 1}, {AR_MOD_TDM_SINK, AR_IID_SPK_TDM, 1, 0}};
-+    static const Module m[] = {{AR_MOD_LOG, AR_IID_SPK_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_SPK_MFC, 1, 1}, {AR_SPK_SINK_MOD, AR_IID_SPK_TDM, 1, 0}};
-     static const Link l[] = {{AR_IID_SPK_LOG, AR_IID_SPK_MFC}, {AR_IID_SPK_MFC, AR_IID_SPK_TDM}};
-     return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 2, 0);
+     W w;
+     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_GRAPH_OPEN);
+@@ -128,7 +129,7 @@ static uint32_t graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint3
+     at = param_begin(&w, AR_APM_IID, PARAM_MODULE_CONN);
+     put32(&w, links);
+     for (unsigned i = 0; i < links; ++i) {
+-        put32(&w, l[i].from); put32(&w, OUT_PORT); put32(&w, l[i].to); put32(&w, i + 1 == links && last_port ? last_port : IN_PORT);
++        put32(&w, l[i].from); put32(&w, OUT_PORT); put32(&w, l[i].to); put32(&w, IN_PORT);
+     }
+     param_end(&w, at);
+     cmd_payload_end(&w, cmd);
+@@ -155,39 +156,30 @@ unsigned ar_channel_map(unsigned channels, uint8_t map[8])
  }
-@@ -255,11 +256,16 @@ uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, u
+ static void channel_map8(W *w, unsigned channels) {uint8_t m[8] = {0}; ar_channel_map(channels, m); for (unsigned i = 0; i < channels; ++i) put8(w, m[i]);}
+ static void channel_map16(W *w, unsigned channels) {uint8_t m[8] = {0}; ar_channel_map(channels, m); for (unsigned i = 0; i < channels; ++i) put16(w, m[i]);}
+-static int format_ok(const ArFormat *f) {return f && f->rate && (f->bits == 16 || f->bits == 32) && (f->channels == 1 || f->channels == 2 || f->channels == 4 || f->channels == 8);}
++static uint32_t container_bits(const ArFormat *f) {return f->bits == 24 ? 32 : f->bits;}
++static int format_ok(const ArFormat *f) {return f && f->rate && (f->bits == 16 || f->bits == 24 || f->bits == 32) && (f->channels == 1 || f->channels == 2 || f->channels == 4 || f->channels == 8);}
+ 
+-uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+-{
+-    static const Sg sg = {AR_SG_SPEAKER, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
+-    static const Container c = {AR_SG_SPEAKER, POS_STREAM};
+-    static const Module m[] = {{AR_MOD_LOG, AR_IID_SPK_LOG, 1, 1}, {AR_MOD_MFC, AR_IID_SPK_MFC, 1, 1}, {AR_MOD_TDM_SINK, AR_IID_SPK_TDM, 1, 0}};
+-    static const Link l[] = {{AR_IID_SPK_LOG, AR_IID_SPK_MFC}, {AR_IID_SPK_MFC, AR_IID_SPK_TDM}};
+-    return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 2, 0);
+-}
++const ArPlayback ar_speaker = {AR_SG_PLAY, AR_IID_PLAY_SHMEM, AR_IID_PLAY_DEC, AR_IID_PLAY_CNV, AR_IID_PLAY_LOG,
++                               AR_SG_SPEAKER, AR_IID_SPK_LOG, AR_IID_SPK_MFC, AR_IID_SPK_TDM, AR_SPK_SINK_MOD};
++const ArPlayback ar_display = {0x4002, 0x6030, 0x6031, 0x6032, 0x6035, 0x4011, 0x6120, 0x6122, 0x6121, AR_MOD_DP_SINK};
+ 
+-uint32_t ar_open_playback_stream_to(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t downstream_iid)
++uint32_t ar_open_playback_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g)
+ {
+-    return ar_open_playback_stream_to_port(out, capacity, port, token, downstream_iid, IN_PORT);
++    const Sg sg = {g->device, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
++    const Container c = {g->device, POS_STREAM};
++    const Module m[] = {{AR_MOD_LOG, g->device_log, 1, 1}, {AR_MOD_MFC, g->mfc, 1, 1}, {g->sink_module, g->sink, 1, 0}};
++    const Link l[] = {{g->device_log, g->mfc}, {g->mfc, g->sink}};
++    return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 2);
+ }
+ 
+-uint32_t ar_open_playback_stream_to_port(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t downstream_iid,
+-                                         uint32_t downstream_port)
++uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g)
+ {
+-    if (downstream_port < IN_PORT || downstream_port % 2u) return 0;   /* input ports are even */
+-    static const Sg sg = {AR_SG_PLAY, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
+-    static const Container c = {AR_SG_PLAY, POS_STREAM};
+-    static const Module m[] = {{AR_MOD_WR_SHMEM, AR_IID_PLAY_SHMEM, 0, 1}, {AR_MOD_PCM_DEC, AR_IID_PLAY_DEC, 1, 1},
+-                               {AR_MOD_PCM_CNV, AR_IID_PLAY_CNV, 1, 1}, {AR_MOD_LOG, AR_IID_PLAY_LOG, 1, 1}};
++    const Sg sg = {g->stream, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
++    const Container c = {g->stream, POS_STREAM};
++    const Module m[] = {{AR_MOD_WR_SHMEM, g->shmem, 0, 1}, {AR_MOD_PCM_DEC, g->dec, 1, 1}, {AR_MOD_PCM_CNV, g->cnv, 1, 1}, {AR_MOD_LOG, g->stream_log, 1, 1}};
+     /* WR_SH's output port is 1: Ubuntu's piano fix (with 0 the kernel dropped this link and the DSP refused GRAPH_OPEN). */
+-    const Link l[] = {{AR_IID_PLAY_SHMEM, AR_IID_PLAY_DEC}, {AR_IID_PLAY_DEC, AR_IID_PLAY_CNV}, {AR_IID_PLAY_CNV, AR_IID_PLAY_LOG},
+-                      {AR_IID_PLAY_LOG, downstream_iid}};
+-    return graph_open(out, capacity, port, token, &sg, &c, m, 4, l, 4, downstream_port);
+-}
+-
+-uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+-{
+-    return ar_open_playback_stream_to(out, capacity, port, token, AR_IID_SPK_LOG);
++    const Link l[] = {{g->shmem, g->dec}, {g->dec, g->cnv}, {g->cnv, g->stream_log}, {g->stream_log, g->device_log}};
++    return graph_open(out, capacity, port, token, &sg, &c, m, 4, l, 4);
+ }
+ 
+ uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+@@ -196,7 +188,7 @@ uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint
+     static const Container c = {AR_SG_MIC, POS_GLOBAL_DEV};
+     static const Module m[] = {{AR_MOD_CODEC_DMA_SOURCE, AR_IID_MIC_DMA, 0, 1}, {AR_MOD_LOG, AR_IID_MIC_LOG, 1, 1}};
+     static const Link l[] = {{AR_IID_MIC_DMA, AR_IID_MIC_LOG}};
+-    return graph_open(out, capacity, port, token, &sg, &c, m, 2, l, 1, 0);
++    return graph_open(out, capacity, port, token, &sg, &c, m, 2, l, 1);
+ }
+ 
+ uint32_t ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+@@ -207,7 +199,7 @@ uint32_t ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port,
+                                {AR_MOD_PCM_ENC, AR_IID_CAP_ENC, 1, 1}, {AR_MOD_RD_SHMEM, AR_IID_CAP_SHMEM, 1, 0}};
+     static const Link l[] = {{AR_IID_MIC_LOG, AR_IID_CAP_LOG}, {AR_IID_CAP_LOG, AR_IID_CAP_MFC}, {AR_IID_CAP_MFC, AR_IID_CAP_CNV},
+                              {AR_IID_CAP_CNV, AR_IID_CAP_ENC}, {AR_IID_CAP_ENC, AR_IID_CAP_SHMEM}};
+-    return graph_open(out, capacity, port, token, &sg, &c, m, 5, l, 5, 0);
++    return graph_open(out, capacity, port, token, &sg, &c, m, 5, l, 5);
+ }
+ 
+ static void hw_ep_mf(W *w, uint32_t iid, const ArFormat *f)
+@@ -235,8 +227,8 @@ static uint32_t logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t
+     cmd_payload_end(&w, cmd);
+     return finish(&w);
+ }
+-uint32_t ar_config_speaker_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token) {return logger(out, capacity, port, token, AR_IID_SPK_LOG, AR_LOG_CODE_DEVICE);}
+-uint32_t ar_config_playback_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token) {return logger(out, capacity, port, token, AR_IID_PLAY_LOG, AR_LOG_CODE_STREAM);}
++uint32_t ar_config_device_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g) {return logger(out, capacity, port, token, g->device_log, AR_LOG_CODE_DEVICE);}
++uint32_t ar_config_playback_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g) {return logger(out, capacity, port, token, g->stream_log, AR_LOG_CODE_STREAM);}
+ uint32_t ar_config_mic_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token) {return logger(out, capacity, port, token, AR_IID_MIC_LOG, AR_LOG_CODE_DEVICE);}
+ uint32_t ar_config_capture_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token) {return logger(out, capacity, port, token, AR_IID_CAP_LOG, AR_LOG_CODE_STREAM);}
+ 
+@@ -249,17 +241,24 @@ static void mfc_output(W *w, uint32_t iid, const ArFormat *f, int last)
+     if (last) param_end_aligned(w, at, 4); else param_end(w, at);
+ }
+ 
+-uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
++uint32_t ar_config_playback_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f)
+ {
+     if (!format_ok(f)) return 0;
      W w;
      begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
      const uint32_t cmd = cmd_payload_start(&w);
+-    mfc_output(&w, AR_IID_SPK_MFC, f, 0);
+-    const uint32_t mixing = param_begin(&w, AR_IID_SPK_MFC, 0x0800101fu);
+-    for (unsigned i = 0; i < sizeof(erhai_speaker_mix) / sizeof(*erhai_speaker_mix); ++i)
+-        put32(&w, erhai_speaker_mix[i]);
+-    param_end(&w, mixing);
 +#if defined(ERHAI_AUDIO_INTERFACE_MI2S_SD1) && ERHAI_AUDIO_INTERFACE_MI2S_SD1
-+    /* Retain the 4-channel stream buffer ABI; let MFC downmix duplicated L/R into 2-channel FL/FR. */
-+    mfc_output(&w, AR_IID_SPK_MFC, f, 1);
++    /* Retain the 4-channel stream buffer ABI; let MFC downmix duplicated L/R into 2-channel FL/FR (and 2ch 24-bit for DP). */
++    mfc_output(&w, g->mfc, f, 1);
 +#else
-     mfc_output(&w, AR_IID_SPK_MFC, f, 0);
-     const uint32_t mixing = param_begin(&w, AR_IID_SPK_MFC, 0x0800101fu);
-     for (unsigned i = 0; i < sizeof(erhai_speaker_mix) / sizeof(*erhai_speaker_mix); ++i)
-         put32(&w, erhai_speaker_mix[i]);
-     param_end(&w, mixing);
++    mfc_output(&w, g->mfc, f, g != &ar_speaker);
++    if (g == &ar_speaker) {
++        const uint32_t mixing = param_begin(&w, g->mfc, 0x0800101fu);
++        for (unsigned i = 0; i < sizeof(erhai_speaker_mix) / sizeof(*erhai_speaker_mix); ++i)
++            put32(&w, erhai_speaker_mix[i]);
++        param_end(&w, mixing);
++    }
 +#endif
      cmd_payload_end(&w, cmd);
      return finish(&w);
  }
-@@ -270,6 +276,15 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
+@@ -270,6 +269,15 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
      W w;
      begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
      const uint32_t cmd = cmd_payload_start(&w);
@@ -972,19 +2765,102 @@ index c0869d4..422223b 100644
      const uint32_t at = param_begin(&w, AR_IID_SPK_TDM, PARAM_TDM_INTF);
      put32(&w, t->lpaif_type); put32(&w, t->intf_idx); put16(&w, t->sync_src); put16(&w, t->data_out_enable);
      put32(&w, t->slot_mask); put16(&w, t->slots); put16(&w, t->slot_width); put16(&w, t->sync_mode); put16(&w, t->invert_sync);
-@@ -283,6 +298,7 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
+@@ -283,6 +291,22 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
      const uint32_t lane = param_begin(&w, AR_IID_SPK_TDM, 0x0800106au);
      put32(&w, 2);
      param_end_aligned(&w, lane, 4);
 +#endif
++    cmd_payload_end(&w, cmd);
++    return finish(&w);
++}
++
++uint32_t ar_config_display_sink(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
++{
++    if (!format_ok(f) || f->channels != 2) return 0;
++    W w;
++    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
++    const uint32_t cmd = cmd_payload_start(&w);
++    hw_ep_mf(&w, ar_display.sink, f);
++    frame_size_factor(&w, ar_display.sink);
++    const uint32_t at = param_begin(&w, ar_display.sink, PARAM_DP_INTF);
++    put32(&w, 0); put32(&w, 0); put32(&w, 0);                       /* front left and right (CTA-861), the first stream of controller 0 */
++    param_end(&w, at);
      cmd_payload_end(&w, cmd);
      return finish(&w);
  }
+@@ -310,20 +334,20 @@ static void pcm_output(W *w, uint32_t iid, const ArFormat *f, uint32_t interleav
+ {
+     const uint32_t at = param_begin(w, iid, PARAM_PCM_OUTPUT);
+     put32(w, FIXED_POINT); put32(w, MEDIA_PCM); put32(w, (16u + f->channels + 3u) & ~3u);
+-    put16(w, f->bits); put16(w, 1); put16(w, f->bits); put16(w, f->bits - 1u); put16(w, 1); put16(w, interleaving); put16(w, 0);
++    put16(w, f->bits); put16(w, 1); put16(w, container_bits(f)); put16(w, f->bits - 1u); put16(w, 1); put16(w, interleaving); put16(w, 0);
+     put16(w, f->channels);
+     channel_map8(w, f->channels);
+     param_end(w, at);
+ }
+ 
+-uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
++uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f)
+ {
+     if (!format_ok(f)) return 0;
+     W w;
+     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+     const uint32_t cmd = cmd_payload_start(&w);
+-    pcm_output(&w, AR_IID_PLAY_DEC, f, INTERLEAVED);
+-    pcm_output(&w, AR_IID_PLAY_CNV, f, DEINTERLEAVED_UNPACKED);
++    pcm_output(&w, g->dec, f, INTERLEAVED);
++    pcm_output(&w, g->cnv, f, DEINTERLEAVED_UNPACKED);
+     cmd_payload_end(&w, cmd);
+     return finish(&w);
+ }
+@@ -342,16 +366,16 @@ uint32_t ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port
+ }
+ 
+ /* The input media format of the playback shared memory endpoint, sent to the endpoint itself. */
+-uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
++uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f)
+ {
+     if (!format_ok(f)) return 0;
+     W w;
+-    begin(&w, out, capacity, port, AR_IID_PLAY_SHMEM, token, AR_OP_SET_CFG);
++    begin(&w, out, capacity, port, g->shmem, token, AR_OP_SET_CFG);
+     const uint32_t cmd = cmd_payload_start(&w);
+-    const uint32_t at = param_begin(&w, AR_IID_PLAY_SHMEM, PARAM_MEDIA_FORMAT);
++    const uint32_t at = param_begin(&w, g->shmem, PARAM_MEDIA_FORMAT);
+     const uint32_t body = align8(12u + 16u + f->channels);
+     put32(&w, FIXED_POINT); put32(&w, MEDIA_PCM); put32(&w, body + PARAM_HEADER - 12u);
+-    put32(&w, f->rate); put16(&w, f->bits); put16(&w, 1); put16(&w, f->bits); put16(&w, f->bits - 1u); put16(&w, 1);
++    put32(&w, f->rate); put16(&w, f->bits); put16(&w, 1); put16(&w, container_bits(f)); put16(&w, f->bits - 1u); put16(&w, 1);
+     put16(&w, f->channels);
+     channel_map8(&w, f->channels);
+     param_end(&w, at);
+@@ -392,10 +416,10 @@ uint32_t ar_unmap(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token
+     return finish(&w);
+ }
+ 
+-uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
++uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t shmem, uint64_t address, uint32_t handle, uint32_t bytes)
+ {
+     W w;
+-    begin(&w, out, capacity, port, AR_IID_PLAY_SHMEM, token, AR_OP_WRITE);
++    begin(&w, out, capacity, port, shmem, token, AR_OP_WRITE);
+     put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32)); put32(&w, handle); put32(&w, bytes);
+     put32(&w, 0); put32(&w, 0); put32(&w, 0);                      /* no time stamp, no flags */
+     put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);         /* no metadata */
 diff --git a/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h b/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h
-index 81b5ff7..9d08329 100644
+index 81b5ff7..3ecbe00 100644
 --- a/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h
 +++ b/drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h
-@@ -40,7 +40,13 @@ extern "C" {
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ /* The DSP's APM and PRM commands as GPR packets, each within one GLINK intent (packet writer and layouts: UniXNU-sheng, UPSTREAM).
+- * Graphs: speaker device 0x4010 (LOG, MFC, TDM sink), playback stream 0x4001, mic device 0x4009 (codec DMA TX3, LOG), capture 0x4003. */
++ * Graphs: speaker device 0x4010 (LOG, MFC, I2S/TDM sink) and its stream 0x4001, external display 0x4011 (LOG, MFC, DisplayPort sink)
++ * and its stream 0x4002, mic device 0x4009 (codec DMA TX3, LOG), capture 0x4003. */
+ #ifndef SM8750_AUDIOREACH_H
+ #define SM8750_AUDIOREACH_H
+ #include <stdint.h>
+@@ -40,10 +41,17 @@ extern "C" {
  #define AR_MOD_PCM_CNV 0x07001003u
  #define AR_MOD_PCM_ENC 0x07001004u
  #define AR_MOD_PCM_DEC 0x07001005u
@@ -998,7 +2874,78 @@ index 81b5ff7..9d08329 100644
  #define AR_MOD_MFC 0x07001015u
  #define AR_MOD_LOG 0x0700101Au
  #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
-@@ -148,7 +154,13 @@ int ar_dsp_address(uint64_t phys, uint32_t stream_id, uint64_t *out);
++#define AR_MOD_DP_SINK 0x07001069u
+ 
+ /* piano's subgraphs and the instance ids the topology gives their modules. */
+ #define AR_SG_PLAY 0x4001u
+@@ -73,9 +81,17 @@ extern "C" {
+ #define AR_CH_LS 4u
+ #define AR_CH_RS 5u
+ 
++/* One playback as the topology numbers it: the stream's subgraph with its shared memory endpoint, decoder, converter and logger, and the
++ * device's with its logger, MFC and sink. */
++typedef struct {
++    uint32_t stream, shmem, dec, cnv, stream_log;
++    uint32_t device, device_log, mfc, sink, sink_module;
++} ArPlayback;
++extern const ArPlayback ar_speaker, ar_display;
++
+ typedef struct {
+     uint32_t rate;           /* Hz */
+-    uint16_t bits;           /* 16 (streams) or 32 (the TDM slots) */
++    uint16_t bits;           /* 16, 24 (in the low bits of 32) or 32 */
+     uint16_t channels;       /* 1, 2 or 4 */
+ } ArFormat;
+ 
+@@ -99,24 +115,20 @@ unsigned ar_channel_map(unsigned channels, uint8_t map[8]);
+ 
+ /* Each builder writes one complete GPR packet into out (capacity bytes) and returns its size, or 0 when it does not fit.
+  * port: the GPR port the answers come back to; token: echoed in the answer. */
+-uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+-uint32_t ar_config_speaker_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+-/* f: the slots' format (48000, 32, 4); the MFC's output channel map is the default map of f->channels. */
+-uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+-/* The TDM interface, the hardware endpoint's media format (f) and its frame size factor, in one packet. */
++uint32_t ar_open_playback_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
++uint32_t ar_config_device_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
++/* f: the device's format (the speaker's slots: 48000, 32, 2/4/8); the MFC's output channel map is the default map of f->channels. The
++ * speaker's has the board's mix when configured (non-MI2S). */
++uint32_t ar_config_playback_mfc(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f);
++/* The I2S/TDM interface, the hardware endpoint's media format (f) and its frame size factor, in one packet. */
+ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArTdm *t, const ArFormat *f);
+-uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+-/* The same stream subgraph, its last module linked to input port 2 of downstream_iid (the passthrough device's logger AR_IID_SPK_LOG,
+- * or the speaker-protection device graph's MFC). */
+-uint32_t ar_open_playback_stream_to(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t downstream_iid);
+-/* The same, linked to input port downstream_port (even, >= 2) of downstream_iid: the MIPLAY subgraph's SYNC takes the deep-buffer
+- * stream on its port 6. */
+-uint32_t ar_open_playback_stream_to_port(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t downstream_iid,
+-                                         uint32_t downstream_port);
++/* The DisplayPort sink on the link's one stream, its endpoint's media format (f, two channels) and frame size factor, in one packet. */
++uint32_t ar_config_display_sink(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
++uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
+ /* The decoder's (interleaved) and the converter's (deinterleaved unpacked) output formats. */
+-uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+-uint32_t ar_config_playback_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+-uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
++uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f);
++uint32_t ar_config_playback_logger(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g);
++uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArPlayback *g, const ArFormat *f);
+ uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+ /* channel_mask: VA TX0's codec DMA channels in use (bit 0 first channel). */
+ uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, uint32_t channel_mask);
+@@ -131,8 +143,8 @@ uint32_t ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32
+  * address: a DSP address (ar_dsp_address). */
+ uint32_t ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t bytes);
+ uint32_t ar_unmap(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t handle);
+-/* One buffer for the playback shared memory endpoint; the answer is AR_OP_WRITE_DONE with the same token. */
+-uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
++/* One buffer for the playback shared memory endpoint shmem; the answer is AR_OP_WRITE_DONE with the same token. */
++uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t shmem, uint64_t address, uint32_t handle, uint32_t bytes);
+ /* One empty buffer for the capture shared memory endpoint; the answer is AR_OP_READ_DONE. */
+ uint32_t ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
+ 
+@@ -148,7 +160,13 @@ int ar_dsp_address(uint64_t phys, uint32_t stream_id, uint64_t *out);
  #define AR_OP_PRM_RELEASE 0x01001010u
  #define AR_OP_PRM_REQUEST_DONE 0x02001002u
  #define AR_OP_PRM_RELEASE_DONE 0x02001003u
@@ -1012,14 +2959,135 @@ index 81b5ff7..9d08329 100644
  #define AR_CLK_VA_CORE_MCLK 0x307u   /* PRM's VA core mclk: not what piano's VA macro names (below) */
  /* piano's VA macro (DT codec@7660000) names <q6prmcc 0x39 1> as its "mclk": DT index 57 = LPASS_CLK_ID_TX_CORE_MCLK, PRM's 0x30c
   * (the same clock the TX macro names), at twice the macro's 9.6 MHz as Ubuntu's VA macro sets it, attribute 1 ("couple no"); its
+diff --git a/drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c b/drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c
+index 9d3399f..ee41f87 100644
+--- a/drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c
++++ b/drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c
+@@ -47,7 +47,7 @@ int main(void)
+     GprPacket p;
+ 
+     /* ---- the speaker device graph: LOG -> MFC -> TDM sink; subgraph TX, playback, low latency; container at the stream position. */
+-    uint32_t n = ar_open_speaker_device(b, sizeof b, AR_PORT_APM, 7);
++    uint32_t n = ar_open_playback_device(b, sizeof b, AR_PORT_APM, 7, &ar_speaker);
+     CHECK(n && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_GRAPH_OPEN && p.dst_port == AR_APM_IID && p.src_port == 1 && p.token == 7);
+     CHECK(p.dst_domain == GPR_DOMAIN_ADSP && p.src_domain == GPR_DOMAIN_APPS);
+     CHECK(blocks(b, n, iid, id, off, sz, 8) == 5);
+@@ -67,7 +67,7 @@ int main(void)
+     link_at(b, off[4], 1, AR_IID_SPK_MFC, AR_IID_SPK_TDM);
+ 
+     /* ---- the playback stream graph: WR_SH (no input, output port 1) -> DEC -> CNV -> LOG, and the link into the device's logger. */
+-    n = ar_open_playback_stream(b, sizeof b, AR_PORT_APM, 8);
++    n = ar_open_playback_stream(b, sizeof b, AR_PORT_APM, 8, &ar_speaker);
+     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 5);
+     CHECK(le32(b + off[0] + 4) == AR_SG_PLAY && le32(b + off[0] + 32) == 2);     /* direction RX */
+     CHECK(le32(b + off[2] + 12) == 4 && le32(b + off[2] + 16) == AR_MOD_WR_SHMEM && le32(b + off[2] + 40) == AR_MOD_LOG);
+@@ -100,21 +100,21 @@ int main(void)
+     CHECK(ar_config_speaker_tdm(b, sizeof b, AR_PORT_APM, 9, &three, &slots) == 0);
+ 
+     /* ---- the MFC: the slots' format and channel types, then board.toml's mix of the stream into the slots. */
+-    n = ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &slots);
++    n = ar_config_playback_mfc(b, sizeof b, AR_PORT_APM, 10, &ar_speaker, &slots);
+     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 2 && iid[0] == AR_IID_SPK_MFC && id[0] == 0x08001024 && sz[0] == 24);
+     CHECK(le32(b + off[0]) == 48000 && le16(b + off[0] + 4) == 32 && le16(b + off[0] + 6) == 8);
+     static const uint16_t types8[8] = {1, 2, 6, 3, 4, 5, 8, 9};
+     for (unsigned i = 0; i < 8; ++i) CHECK(le16(b + off[0] + 8 + 2 * i) == types8[i]);
+     CHECK(iid[1] == AR_IID_SPK_MFC && id[1] == 0x0800101f && sz[1] == sizeof erhai_speaker_mix);
+     for (unsigned i = 0; i < sizeof erhai_speaker_mix / sizeof *erhai_speaker_mix; ++i) CHECK(le32(b + off[1] + 4 * i) == erhai_speaker_mix[i]);
+-    const ArFormat bad = {48000, 24, 4}, three_ch = {48000, 16, 3};
+-    CHECK(ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &bad) == 0 && ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &three_ch) == 0);
++    const ArFormat bad = {48000, 20, 4}, three_ch = {48000, 16, 3};
++    CHECK(ar_config_playback_mfc(b, sizeof b, AR_PORT_APM, 10, &ar_speaker, &bad) == 0 && ar_config_playback_mfc(b, sizeof b, AR_PORT_APM, 10, &ar_speaker, &three_ch) == 0);
+ 
+     /* ---- the loggers: exact 12-byte bodies, the topology's codes, tap point 1, mode 0. */
+-    n = ar_config_speaker_logger(b, sizeof b, AR_PORT_APM, 11);
++    n = ar_config_device_logger(b, sizeof b, AR_PORT_APM, 11, &ar_speaker);
+     CHECK(n == 24 + 16 + 16 + 12 && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == AR_IID_SPK_LOG && id[0] == 0x08001031 && sz[0] == 12);
+     CHECK(le32(b + off[0]) == 0x19ab && le32(b + off[0] + 4) == 1 && le32(b + off[0] + 8) == 0);
+-    n = ar_config_playback_logger(b, sizeof b, AR_PORT_APM, 12);
++    n = ar_config_playback_logger(b, sizeof b, AR_PORT_APM, 12, &ar_speaker);
+     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == AR_IID_PLAY_LOG && le32(b + off[0]) == 0x19af);
+     n = ar_config_mic_logger(b, sizeof b, AR_PORT_APM, 12);
+     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == AR_IID_MIC_LOG && le32(b + off[0]) == 0x19ab);
+@@ -122,7 +122,7 @@ int main(void)
+     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == AR_IID_CAP_LOG && le32(b + off[0]) == 0x19af);
+ 
+     /* ---- decoder and converter output formats of the four-channel stream. */
+-    n = ar_config_playback_stream(b, sizeof b, AR_PORT_APM, 13, &stream4);
++    n = ar_config_playback_stream(b, sizeof b, AR_PORT_APM, 13, &ar_speaker, &stream4);
+     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 2);
+     CHECK(iid[0] == AR_IID_PLAY_DEC && iid[1] == AR_IID_PLAY_CNV && id[0] == 0x08001008 && sz[0] == 32);
+     CHECK(le32(b + off[0]) == 1 && le32(b + off[0] + 4) == 0x09001000 && le32(b + off[0] + 8) == 20);
+@@ -132,11 +132,41 @@ int main(void)
+     CHECK(le16(b + off[1] + 22) == 3 && le16(b + off[1] + 26) == 4 && b[off[1] + 30] == 4);
+ 
+     /* ---- the shared memory endpoint's media format goes to the endpoint's own port. */
+-    n = ar_config_playback_shmem(b, sizeof b, AR_PORT_APM, 14, &stream4);
++    n = ar_config_playback_shmem(b, sizeof b, AR_PORT_APM, 14, &ar_speaker, &stream4);
+     CHECK(n && gpr_decode(b, n, &p) == GprOk && p.dst_port == AR_IID_PLAY_SHMEM && blocks(b, n, iid, id, off, sz, 8) == 1);
+     CHECK(id[0] == 0x0800100C && sz[0] == 32 && le32(b + off[0] + 8) == 36 && le32(b + off[0] + 12) == 48000);
+     CHECK(le16(b + off[0] + 26) == 4 && b[off[0] + 28] == 1 && b[off[0] + 29] == 2 && b[off[0] + 30] == 4 && b[off[0] + 31] == 5);
+ 
++    /* ---- the external display: the same graphs under other ids into the DisplayPort sink, 24 bits in the low part of 32 (Linux
++     * audioreach.c, audioreach_display_port_set_media_format). */
++    const ArFormat display = {48000, 24, 2};
++    n = ar_open_playback_device(b, sizeof b, AR_PORT_APM, 20, &ar_display);
++    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 5 && le32(b + off[0] + 4) == 0x4011 && le32(b + off[1] + 4) == 0x4011);
++    CHECK(le32(b + off[2] + 32) == 0x07001069 && le32(b + off[2] + 36) == 0x6121);
++    link_at(b, off[4], 0, 0x6120, 0x6122);
++    link_at(b, off[4], 1, 0x6122, 0x6121);
++    n = ar_open_playback_stream(b, sizeof b, AR_PORT_APM, 21, &ar_display);
++    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 5 && le32(b + off[0] + 4) == 0x4002 && le32(b + off[4]) == 4);
++    link_at(b, off[4], 0, 0x6030, 0x6031);
++    link_at(b, off[4], 3, 0x6035, 0x6120);
++    const uint8_t sink_wire[] = {
++        0x60,0x80,0,0, 2,3,0,0, 1,0,0,0, 1,0,0,0, 22,0,0,0, 6,0x10,0,1,
++        0,0,0,0, 0,0,0,0, 0,0,0,0, 0x58,0,0,0,
++        0x21,0x61,0,0, 0x17,0x10,0,8, 16,0,0,0, 0,0,0,0, 0x80,0xbb,0,0, 24,0,2,0, 1,0,0,0, 0,0,0,0,
++        0x21,0x61,0,0, 0x18,0x10,0,8, 8,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0,
++        0x21,0x61,0,0, 0x54,0x11,0,8, 16,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0
++    };
++    n = ar_config_display_sink(b, sizeof b, AR_PORT_APM, 22, &display);
++    CHECK(n == sizeof sink_wire && !memcmp(b, sink_wire, n) && ar_config_display_sink(b, sizeof b, AR_PORT_APM, 22, &slots) == 0);
++    n = ar_config_playback_mfc(b, sizeof b, AR_PORT_APM, 23, &ar_display, &display);
++    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 1 && iid[0] == 0x6122 && sz[0] == 12 && le32(b + off[0] + 4) == (2u << 16 | 24));
++    n = ar_config_playback_stream(b, sizeof b, AR_PORT_APM, 24, &ar_display, &display);
++    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 2 && iid[0] == 0x6031 && iid[1] == 0x6032);
++    for (int i = 0; i < 2; ++i) CHECK(le32(b + off[i] + 12) == (1u << 16 | 24) && le32(b + off[i] + 16) == (23u << 16 | 32));
++    n = ar_config_playback_shmem(b, sizeof b, AR_PORT_APM, 25, &ar_display, &display);
++    CHECK(n && gpr_decode(b, n, &p) == GprOk && p.dst_port == 0x6030 && blocks(b, n, iid, id, off, sz, 8) == 1);
++    CHECK(le32(b + off[0] + 16) == (1u << 16 | 24) && le32(b + off[0] + 20) == (23u << 16 | 32) && le16(b + off[0] + 26) == 2);
++
+     /* ---- the microphones: codec DMA source on VA TX0 (LPAIF type 3, index 1) -> LOG, then the capture stream's five modules. */
+     n = ar_open_mic_device(b, sizeof b, AR_PORT_APM, 15);
+     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 5 && le32(b + off[0] + 4) == AR_SG_MIC && le32(b + off[1] + 36) == 4);   /* global device */
+@@ -184,7 +214,7 @@ int main(void)
+     CHECK(ar_map(b, sizeof b, AR_PORT_APM, 13, 0x19f000000ull, 0) == 0);
+     n = ar_unmap(b, sizeof b, AR_PORT_APM, 14, 0x55);
+     CHECK(n == 24 + 4 + 16 && le32(b + 24) == 0x55);
+-    n = ar_write(b, sizeof b, AR_PORT_DATA, 14, 0x19f000000ull, 0x55, 3840);
++    n = ar_write(b, sizeof b, AR_PORT_DATA, 14, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x55, 3840);
+     CHECK(n == 24 + 44 && gpr_decode(b, n, &p) == GprOk && p.dst_port == AR_IID_PLAY_SHMEM && p.src_port == AR_PORT_DATA);
+     CHECK(le32(b + 24) == 0x9f000000 && le32(b + 28) == 1 && le32(b + 32) == 0x55 && le32(b + 36) == 3840);
+     n = ar_read(b, sizeof b, AR_PORT_DATA, 19, 0x19f001000ull, 0x56, 1920);
+@@ -209,8 +239,8 @@ int main(void)
+     }
+ 
+     /* ---- every builder refuses a buffer that is too small, and stays within one intent. */
+-    CHECK(ar_open_playback_stream(b, 100, 1, 1) == 0 && ar_open_capture_stream(b, 400, 1, 1) == 0 && ar_config_speaker_tdm(b, 60, 1, 1, &t, &slots) == 0);
+-    CHECK(ar_open_capture_stream(b, sizeof b, 1, 1) <= GPR_MAX_PACKET && ar_open_playback_stream(b, sizeof b, 1, 1) <= GPR_MAX_PACKET);
++    CHECK(ar_open_playback_stream(b, 100, 1, 1, &ar_speaker) == 0 && ar_open_capture_stream(b, 400, 1, 1) == 0 && ar_config_speaker_tdm(b, 60, 1, 1, &t, &slots) == 0);
++    CHECK(ar_open_capture_stream(b, sizeof b, 1, 1) <= GPR_MAX_PACKET && ar_open_playback_stream(b, sizeof b, 1, 1, &ar_speaker) <= GPR_MAX_PACKET);
+     uint8_t map[8];
+     CHECK(ar_channel_map(1, map) == 1 && map[0] == 1 && ar_channel_map(2, map) == 2 && map[1] == 2 && ar_channel_map(3, map) == 0);
+     CHECK(ar_channel_map(8, map) == 8 && map[2] == 6 && map[7] == 9);
 diff --git a/drivers/soc/audio/Sm8750Audio/tests/mi2s_sd1_host.c b/drivers/soc/audio/Sm8750Audio/tests/mi2s_sd1_host.c
 new file mode 100644
-index 0000000..c4b4d13
+index 0000000..165aac0
 --- /dev/null
 +++ b/drivers/soc/audio/Sm8750Audio/tests/mi2s_sd1_host.c
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,68 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
-+/* Verify Secondary MI2S SD1 AudioReach packet encoding for elden (TB322FC). */
++/* Verify Secondary MI2S SD1 + DisplayPort coexistence AudioReach packet encoding for elden (TB322FC). */
 +#include "AudioSequence.h"
 +#include <assert.h>
 +#include <stdio.h>
@@ -1028,12 +3096,14 @@ index 0000000..c4b4d13
 +static uint8_t *data = (uint8_t *)words;
 +
 +int main(void) {
-+    ArSpeakerPlan p = {0};
++    /* 1. TB322FC AW88461 speaker path: Secondary MI2S SD1 (0x0700100A / 0x08001019 / PRM 0x102 @ 3.072 MHz) */
++    ArPlaybackPlan p = {0};
 +    ar_speaker_defaults(&p);
++    assert(p.graph == &ar_speaker);
 +    assert(p.stream.bits == 16 && p.stream.channels == 4);
-+    assert(p.slots.channels == 2 && p.slots.bits == 32 && p.slots.rate == 48000);
++    assert(p.device.channels == 2 && p.device.bits == 32 && p.device.rate == 48000);
 +
-+    unsigned n = ar_open_speaker_device(data, sizeof(words), 1, 1);
++    unsigned n = ar_open_playback_device(data, sizeof(words), 1, 1, &ar_speaker);
 +    assert(n > 0);
 +    int i2s_sink = 0;
 +    for (unsigned i = 0; i < n / 4; ++i) {
@@ -1042,20 +3112,127 @@ index 0000000..c4b4d13
 +    }
 +    assert(i2s_sink == 1);
 +
-+    n = ar_config_speaker_tdm(data, sizeof(words), 1, 2, &p.tdm, &p.slots);
++    n = ar_config_speaker_tdm(data, sizeof(words), 1, 2, &p.tdm, &p.device);
 +    assert(n == 128u && words[9] == n - 40u && words[11] == 0x08001019u);
 +    assert(words[14] == 0u && words[15] == 1u && words[16] == 0x00010002u); /* SD1=2, internal WS=1 */
 +    assert(words[22] == 48000u && words[23] == 0x00020020u && words[30] == 1u);
 +
-+    n = ar_config_speaker_mfc(data, sizeof(words), 1, 3, &p.slots);
++    n = ar_config_playback_mfc(data, sizeof(words), 1, 3, &ar_speaker, &p.device);
 +    assert(n == 68u && words[14] == 48000u && words[15] == 0x00020020u && words[16] == 0x00020001u);
 +
 +    n = ar_prm_clock(data, sizeof(words), 1, 4, AR_SPK_BIT_CLK_ID, AR_TDM_BIT_CLOCK);
 +    assert(n == 76u && words[15] == 0x102u && words[16] == 3072000u);
 +
-+    puts("PASS mi2s_sd1_host: I2S sink 0x0700100a, PARAM_I2S_INTF 0x08001019 SD1, PRM clk 0x102 @ 3.072 MHz");
++    /* 2. Coexisting DisplayPort audio path: DP sink 0x07001069 / PARAM_DP_INTF 0x08001154 / 24-bit in 32-bit stereo / zero PRM steps */
++    ArPlaybackPlan dp = {0};
++    ar_display_defaults(&dp);
++    assert(dp.graph == &ar_display);
++    assert(dp.stream.rate == 48000 && dp.stream.bits == 24 && dp.stream.channels == 2);
++    assert(dp.device.rate == 48000 && dp.device.bits == 24 && dp.device.channels == 2);
++
++    n = ar_open_playback_device(data, sizeof(words), 1, 5, &ar_display);
++    assert(n > 0);
++    int dp_sink = 0;
++    for (unsigned i = 0; i < n / 4; ++i) {
++        if (words[i] == AR_MOD_DP_SINK && words[i + 1] == 0x6121u) ++dp_sink;
++        assert(words[i] != AR_MOD_TDM_SINK && words[i] != AR_MOD_I2S_SINK);
++    }
++    assert(dp_sink == 1);
++
++    n = ar_config_display_sink(data, sizeof(words), 1, 6, &dp.device);
++    assert(n == 128u && words[24] == 0x6121u && words[25] == 0x08001154u && words[26] == 16u); /* PARAM_DP_INTF */
++    assert(words[28] == 0u && words[29] == 0u && words[30] == 0u);
++
++    n = ar_config_playback_mfc(data, sizeof(words), 1, 7, &ar_display, &dp.device);
++    assert(n == 68u && words[10] == 0x6122u && words[14] == 48000u && words[15] == 0x00020018u);
++
++    unsigned dp_count = 0;
++    const ArStep *dp_steps = ar_display_steps(&dp_count);
++    assert(dp_count == 14u);
++    for (unsigned i = 0; i < dp_count; ++i) assert(dp_steps[i].prm == 0);
++
++    puts("PASS mi2s_sd1_host: I2S sink 0x0700100a + DP sink 0x07001069 coexistence verified");
 +    return 0;
 +}
+diff --git a/drivers/soc/audio/Sm8750Audio/tests/sequence_host.c b/drivers/soc/audio/Sm8750Audio/tests/sequence_host.c
+index e8218ff..3485cd4 100644
+--- a/drivers/soc/audio/Sm8750Audio/tests/sequence_host.c
++++ b/drivers/soc/audio/Sm8750Audio/tests/sequence_host.c
+@@ -95,13 +95,13 @@ static const char *kUndo[] = {"PRM REL 0x202", "CLOSE 0x4010", 0, 0, 0, "CLOSE 0
+                               "STOP 0x4001", "AMPS OFF"};
+ enum {kSteps = sizeof kUp / sizeof kUp[0]};
+ 
+-static ArSpeakerPlan plan;
++static ArPlaybackPlan plan;
+ static struct Owner owner;
+ static void setup(ArSeq *s)
+ {
+     ar_speaker_defaults(&plan);
+     plan.buffer_phys = 0x9f000000ull; plan.buffer_bytes = 4 * 7680; plan.owner = &owner;
+-    plan.amps_on = amps_on; plan.amps_off = amps_off;
++    plan.sink_on = amps_on; plan.sink_off = amps_off;
+     memset(&owner, 0, sizeof owner);
+     unsigned count;
+     const ArStep *steps = ar_speaker_steps(&count);
+@@ -315,15 +315,44 @@ static void testMapProblems(void)
+     CHECK(s.error == ArSeqErrBuild && s.failed_step == 9);
+ }
+ 
++// The external display's: no clock of PRM's, its own graphs, and the link's sound on, waited for, before they start.
++static int soundPending;
++static int sound_on(void *o) {(void)o; if (soundPending) return ArLocalPending; note("SOUND ON"); return 0;}
++static int sound_off(void *o) {(void)o; note("SOUND OFF"); return 0;}
++static void testDisplay(void)
++{
++    static const char *want[] = {"OPEN 0x4011", "CFG 0x6120", "CFG 0x6122", "CFG 0x6121", "OPEN 0x4002", "CFG 0x6030", "CFG 0x6031", "CFG 0x6035",
++                                 "MAP 0x19f000000", "PREPARE 0x4011", "PREPARE 0x4002", "SOUND ON", "START 0x4011", "START 0x4002",
++                                 "STOP 0x4002", "STOP 0x4011", "SOUND OFF", "UNMAP 0x77", "CLOSE 0x4002", "CLOSE 0x4011"};
++    ArSeq s;
++    ar_display_defaults(&plan);
++    plan.buffer_phys = 0x9f000000ull; plan.buffer_bytes = 4 * 7680; plan.sink_on = sound_on; plan.sink_off = sound_off;
++    unsigned count;
++    const ArStep *steps = ar_display_steps(&count);
++    ar_seq_init(&s, steps, count, AR_PORT_APM, AR_PORT_PRM, 0x100, &plan);
++    lines = 0;
++    struct Dsp d = healthy();
++    soundPending = 1;
++    drive(&s, &d);
++    CHECK(s.state == ArSeqIdle && lines == 11);
++    soundPending = 0;
++    drive(&s, &d);
++    CHECK(s.state == ArSeqUp);
++    ar_seq_stop(&s);
++    drive(&s, &d);
++    CHECK(s.state == ArSeqDown && !s.undo_errors && lines == sizeof want / sizeof want[0]);
++    for (unsigned i = 0; i < lines; ++i) CHECK(!strcmp(lg[i], want[i]));
++}
++
+ static void testPump(void)
+ {
+     ArPump p;
+-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 1, 7680, 1, 50) == -1);    // one slot
+-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 17, 7680, 4, 50) == -1);   // too many
+-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 8, 7680, 9, 50) == -1);    // depth > slots
+-    CHECK(ar_pump_init(&p, 0x1fffff000ull, 0x77, AR_PORT_DATA, 8, 7680, 4, 50) == -1);    // past 4 GiB
+-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0, AR_PORT_DATA, 8, 7680, 4, 50) == -1);       // no handle
+-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 8, 7680, 4, 50) == 0);     // 8 x 10 ms of 4 ch S16, 4 in flight
++    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x77, AR_PORT_DATA, 1, 7680, 1, 50) == -1);    // one slot
++    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x77, AR_PORT_DATA, 17, 7680, 4, 50) == -1);   // too many
++    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x77, AR_PORT_DATA, 8, 7680, 9, 50) == -1);    // depth > slots
++    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x1fffff000ull, 0x77, AR_PORT_DATA, 8, 7680, 4, 50) == -1);    // past 4 GiB
++    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0, AR_PORT_DATA, 8, 7680, 4, 50) == -1);       // no handle
++    CHECK(ar_pump_init(&p, AR_IID_PLAY_SHMEM, 0x19f000000ull, 0x77, AR_PORT_DATA, 8, 7680, 4, 50) == 0);     // 8 x 10 ms of 4 ch S16, 4 in flight
+     uint8_t b[GPR_MAX_PACKET], rsp[GPR_MAX_PACKET];
+     GprPacket q;
+     for (int i = 0; i < 4; ++i) {
+@@ -460,6 +489,7 @@ int main(void)
+     testUndoErrorsContinue();
+     testIgnored();
+     testMapProblems();
++    testDisplay();
+     testPump();
+     testCapturePump();
+     testCaptureValidation();
 diff --git a/drivers/soc/audio/aw-profile.py b/drivers/soc/audio/aw-profile.py
 index df5e8ec..8bcff36 100644
 --- a/drivers/soc/audio/aw-profile.py
@@ -1380,3 +3557,344 @@ index 0000000..10899b5
 +    std::puts("PASS aw88461_host: all attenuation, fault, soft-reset, and fade-stop invariants verified");
 +    return 0;
 +}
+diff --git a/drivers/soc/audio/tests/playback.cpp b/drivers/soc/audio/tests/playback.cpp
+new file mode 100644
+index 0000000..723bd57
+--- /dev/null
++++ b/drivers/soc/audio/tests/playback.cpp
+@@ -0,0 +1,317 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Playback.h: the speaker and the external display at one model of the DSP. What happens to one is not felt by the other, and a
++// display whose link goes silent has its graph closed first and plays again once the link is back.
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <map>
++#include <string>
++#include <vector>
++#include "Playback.h"
++
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
++using namespace erhai;
++
++static uint32_t le32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
++static constexpr uint32_t kDisplayTokens = 0x40000000;
++
++// Answers every command at the next turn, returns one period of each stream per 10 ms.
++static struct Dsp {
++    std::deque<std::vector<uint8_t>> answers;
++    std::map<uint32_t, std::deque<GprPacket>> queued;    // WRITEs by the port they came from
++    std::map<uint32_t, std::deque<std::vector<uint8_t>>> payloads;
++    unsigned inFlight = 0, handle = 0x70;
++    uint32_t refuse = 0, refuseTokens = 0;               // this opcode of that playback, once
++    uint32_t badWrite = 0;                               // the next WRITE_DONE to this port reports an error
++
++    static bool isDisplay(uint32_t token) { return token >= kDisplayTokens; }
++    void reply(const GprPacket &q, uint32_t opcode, const void *payload, uint32_t bytes) {
++        GprPacket r{};
++        r.dst_domain = q.src_domain; r.src_domain = q.dst_domain;
++        r.src_port = q.dst_port; r.dst_port = q.src_port;
++        r.token = q.token; r.opcode = opcode;
++        std::vector<uint8_t> out(GPR_MAX_PACKET);
++        out.resize(gpr_encode(out.data(), GPR_MAX_PACKET, &r, payload, bytes));
++        CHECK(!out.empty());
++        answers.push_back(out);
++    }
++    void send(const uint8_t *bytes, unsigned size) {
++        GprPacket q;
++        CHECK(gpr_decode(bytes, size, &q) == GprOk);
++        if (q.opcode == AR_OP_WRITE) {
++            const bool display = q.src_port == AR_PORT_DATA + 2;
++            CHECK(isDisplay(q.token) == display && (le32(bytes + GPR_HEADER_BYTES) - 0x40000000) / (64 * 1024) == (display ? 2 : 0));
++            queued[q.src_port].push_back(q);
++            payloads[q.src_port].emplace_back(bytes + GPR_HEADER_BYTES, bytes + size);
++            return;
++        }
++        CHECK(++inFlight == 1);   // one command at a time, whoever's
++        uint32_t w[2] = {q.opcode, 0};
++        if (q.opcode == refuse && isDisplay(q.token) == isDisplay(refuseTokens)) { w[1] = 1; refuse = 0; }
++        if (q.opcode == AR_OP_MEM_MAP && !w[1]) { w[0] = ++handle; reply(q, AR_OP_MEM_MAP_DONE, w, 4); }
++        else reply(q, GPR_OP_BASIC_RESULT, w, 8);
++    }
++    void period() {
++        for (auto &[port, writes] : queued) {
++            if (writes.empty()) continue;
++            const auto &p = payloads[port].front();
++            uint32_t w[4] = {le32(&p[0]), le32(&p[4]), le32(&p[8]), badWrite == port ? 5u : 0u};
++            if (badWrite == port) badWrite = 0;
++            reply(writes.front(), AR_OP_WRITE_DONE, w, sizeof w);
++            writes.pop_front();
++            payloads[port].pop_front();
++        }
++    }
++} dsp;
++
++static uint64_t clockUs;
++static uint8_t memory[3][64 * 1024];
++static std::map<std::string, uint64_t> properties;
++static std::vector<void *> woken;
++
++struct Env {
++    static constexpr uint32_t kIova = 0x40000000;
++    static constexpr unsigned kWindow = sizeof memory[0];
++    static void lock() {}
++    static void unlock() {}
++    static void sleep(void *) { CHECK(!"one thread"); }
++    static void wakeup(void *event) { woken.push_back(event); }
++    static int send(const uint8_t *bytes, unsigned size) { dsp.send(bytes, size); return 0; }
++    template<class T> static void property(const char *name, T value) { properties[name] = value; }
++    template<class... A> static void log(const char *, A...) {}
++    static void irqs(uint64_t (&)[3]) {}
++    static uint64_t nowUs() { return clockUs; }
++    static void *at(unsigned offset) { return &memory[0][0] + offset; }
++    static void clean(void *, unsigned bytes) { CHECK(bytes == periodBytes); }
++};
++struct Route {
++    bool there = true;
++    bool usable() const { return there; }
++    bool prepare() { return true; }
++    void release() {}
++    void closed(const ArSeq &, bool) {}
++    void cleaned() {}
++    void lost() {}
++    unsigned fill(void *slot, const Sm8750OutputSink &sink, uint64_t hostTime) { return sink.pull(sink.context, slot, periodFrames, hostTime); }
++    static int done(void *) { return 0; }
++};
++struct Speaker : Route {
++    static constexpr const char *kName = "speaker", *kTag = "", *kProperties = "Playback";
++    static constexpr uint32_t kTokens = 0, kPort = AR_PORT_DATA;
++    static constexpr unsigned kOffset = 0;
++    void plan(ArPlaybackPlan &p) { ar_speaker_defaults(&p); p.sink_on = p.sink_off = done; }
++    // The clock is held: no PRM command, which the model does not know.
++    const ArStep *steps(bool, unsigned *n) { return ar_speaker_steps_held(1, 1, n); }
++};
++struct Display : Route {
++    static constexpr const char *kName = "display", *kTag = "display ", *kProperties = "DisplayPlayback";
++    static constexpr uint32_t kTokens = kDisplayTokens, kPort = AR_PORT_DATA + 2;
++    static constexpr unsigned kOffset = 2 * sizeof memory[0];
++    void plan(ArPlaybackPlan &p) { ar_display_defaults(&p); p.sink_on = p.sink_off = done; }
++    const ArStep *steps(bool, unsigned *n) { return ar_display_steps(n); }
++};
++
++struct Device {
++    uint8_t fill;
++    unsigned ready = 0, stopped = 0, pulls = 0;
++    static uint32_t pull(void *self, void *frames, uint32_t count, uint64_t) {
++        auto *d = static_cast<Device *>(self);
++        ++d->pulls;
++        memset(frames, d->fill, count * frameBytes);
++        return count;
++    }
++    Sm8750OutputSink sink() {
++        return {this, [](void *self, uint64_t) { ++static_cast<Device *>(self)->ready; },
++                [](void *self, int) { ++static_cast<Device *>(self)->stopped; }, pull};
++    }
++};
++
++struct Rig {
++    Playback<Env, Speaker> speaker;
++    Playback<Env, Display> display;
++    Device speakerDevice{0x11}, displayDevice{0x22};
++    bool dspReady = true;
++
++    Rig() {
++        dsp = {};
++        properties.clear();
++        memset(memory, 0, sizeof memory);
++        const Sm8750OutputSink s = speakerDevice.sink(), d = displayDevice.sink();
++        speaker.bind(&s);
++        display.bind(&d);
++    }
++    // As ErhaiAudio's worker: one message a turn, then both playbacks.
++    void turn() {
++        clockUs += 10000;
++        dsp.period();
++        for (;;) {
++            std::vector<uint8_t> m;
++            if (!dsp.answers.empty()) {
++                m = dsp.answers.front();
++                dsp.answers.pop_front();
++                ArAnswer a{};
++                const int kind = ar_parse(m.data(), uint32_t(m.size()), &a);
++                if (kind != ArWriteDone) --dsp.inFlight;
++                speaker.packet(m.data(), unsigned(m.size()), clockUs, a, kind);
++                display.packet(m.data(), unsigned(m.size()), clockUs, a, kind);
++            }
++            speaker.run(clockUs / 1000, dspReady, !display.commandPending(), 10000);
++            display.run(clockUs / 1000, dspReady, !speaker.commandPending(), 10000);
++            if (dsp.answers.empty()) return;
++        }
++    }
++    void turns(unsigned n) { while (n--) turn(); }
++    // The display's graph has begun and none of its commands is out.
++    void begin() {
++        display.run(clockUs / 1000, true, false, 10000);
++        CHECK(display.active() && display.open);
++    }
++    // The speaker plays through whatever this is.
++    template<class F> void undisturbed(F f) {
++        const unsigned before = speakerDevice.pulls, turnsBefore = unsigned(clockUs / 10000);
++        f();
++        CHECK(speakerDevice.pulls - before == unsigned(clockUs / 10000) - turnsBefore);
++        CHECK(speakerDevice.ready == 1 && !speakerDevice.stopped && !properties.count("PlaybackGraphStops"));
++    }
++    void bothPlay() {
++        speaker.requestLocked(true);
++        turns(20);
++        CHECK(speakerDevice.ready == 1 && speakerDevice.pulls && !displayDevice.ready);
++        undisturbed([&] { display.requestLocked(true); turns(20); });
++        CHECK(displayDevice.ready == 1 && displayDevice.pulls);
++    }
++};
++
++// Each stream's samples are in its own window, and each stops alone.
++static void testTwo() {
++    Rig r;
++    r.bothPlay();
++    for (uint8_t b : memory[0]) CHECK(b == 0 || b == 0x11);
++    for (uint8_t b : memory[1]) CHECK(b == 0);
++    for (uint8_t b : memory[2]) CHECK(b == 0 || b == 0x22);
++    CHECK(memory[0][0] == 0x11 && memory[2][0] == 0x22);
++    r.undisturbed([&] { r.display.requestLocked(false); r.turns(10); });
++    CHECK(!r.display.active() && !r.display.open && properties["DisplayPlaybackGraphStops"] == 1);
++    r.speaker.requestLocked(false);
++    r.turns(10);
++    CHECK(!r.speaker.active() && properties["PlaybackGraphStops"] == 1);
++}
++
++// The DSP refuses the display's graph: its open fails, once, and the next one works.
++static void testRefused() {
++    Rig r;
++    r.speaker.requestLocked(true);
++    r.turns(20);
++    dsp.refuse = AR_OP_GRAPH_START;
++    dsp.refuseTokens = kDisplayTokens;
++    r.undisturbed([&] {
++        r.display.requestLocked(true);
++        r.turns(20);
++        CHECK(r.displayDevice.stopped == 1 && !r.displayDevice.ready && !r.display.active() && !r.display.wantsStartLocked());
++        r.display.requestLocked(false);
++        r.display.requestLocked(true);
++        r.turns(20);
++        CHECK(r.displayDevice.ready == 1);
++    });
++}
++
++// A period the DSP failed rebuilds that stream for the same open.
++static void testPeriodError() {
++    Rig r;
++    r.bothPlay();
++    r.undisturbed([&] {
++        dsp.badWrite = Display::kPort;
++        r.turns(30);
++    });
++    CHECK(r.displayDevice.ready == 2);
++}
++
++// The link goes silent: nothing plays once `open` fell, and the port's thread is told; ready again, the stream is back for the same open.
++static void testSilent() {
++    Rig r;
++    r.bothPlay();
++    r.undisturbed([&] {
++        r.display.route.there = false;
++        woken.clear();
++        for (unsigned n = 0; r.display.open; ++n) { CHECK(n < 10); r.turn(); }
++        bool told = false;
++        for (void *event : woken) told |= event == &r.display.open;
++        CHECK(told && !r.display.active() && dsp.queued[Display::kPort].empty());
++        r.turns(20);
++        CHECK(!r.display.active() && r.displayDevice.ready == 1 && !r.display.wantsStartLocked());
++        r.display.route.there = true;
++        CHECK(r.display.wantsStartLocked());
++        r.turns(20);
++        CHECK(r.displayDevice.ready == 2);
++        // Silent again before the stream was up.
++        r.display.route.there = false;
++        r.turns(20);
++        r.display.route.there = true;
++        r.begin();
++        r.display.route.there = false;
++        r.turns(20);
++        CHECK(!r.display.active() && r.displayDevice.ready == 2);
++        r.display.route.there = true;
++        r.turns(20);
++        CHECK(r.displayDevice.ready == 3);
++    });
++    // An open while it is silent fails at once.
++    r.display.requestLocked(false);
++    r.turns(10);
++    r.display.route.there = false;
++    const unsigned stopped = r.displayDevice.stopped;
++    r.display.requestLocked(true);
++    r.turn();
++    CHECK(r.displayDevice.stopped == stopped + 1 && !r.display.active());
++}
++
++// An unconfirmed close is cleared before the next open; a link that went silent meanwhile does not leave the port's thread waiting.
++static void testCleanupSilent() {
++    Rig r;
++    r.bothPlay();
++    dsp.refuse = AR_OP_GRAPH_STOP;
++    dsp.refuseTokens = kDisplayTokens;
++    r.display.requestLocked(false);
++    r.turns(10);
++    CHECK(properties["DisplayPlaybackUnconfirmedClose"] == 1);
++    r.display.requestLocked(true);
++    r.begin();
++    r.display.route.there = false;
++    woken.clear();
++    r.turns(10);
++    bool told = false;
++    for (void *event : woken) told |= event == &r.display.open;
++    CHECK(told && !r.display.open);
++    r.display.route.there = true;
++    r.turns(20);
++    CHECK(r.displayDevice.ready == 2);
++}
++
++// The DSP restarted under both.
++static void testLost() {
++    Rig r;
++    r.bothPlay();
++    dsp.queued.clear();
++    dsp.payloads.clear();
++    r.dspReady = false;
++    r.speaker.lost();
++    r.display.lost();
++    r.turns(5);
++    CHECK(!r.speaker.active() && !r.display.active() && !dsp.inFlight);
++    r.speaker.back();
++    r.display.back();
++    r.dspReady = true;
++    r.turns(40);
++    CHECK(r.speakerDevice.ready == 2 && r.displayDevice.ready == 2);
++}
++
++int main() {
++    testTwo();
++    testRefused();
++    testPeriodError();
++    testSilent();
++    testCleanupSilent();
++    testLost();
++    puts("PASS playback");
++}
+diff --git a/drivers/soc/audio/tests/recovery.cpp b/drivers/soc/audio/tests/recovery.cpp
+index c2cec73..8a877d2 100644
+--- a/drivers/soc/audio/tests/recovery.cpp
++++ b/drivers/soc/audio/tests/recovery.cpp
+@@ -44,11 +44,11 @@ void drive(ArSeq &s, Dsp &d, uint32_t (*status)(const GprPacket &)=nullptr) {
+     }
+     CHECK(false);
+ }
+-ArSpeakerPlan plan;
++ArPlaybackPlan plan;
+ void speaker(ArSeq &s) {
+     ar_speaker_defaults(&plan);
+     plan.buffer_phys=0x40000000; plan.buffer_bytes=0x10000;
+-    plan.amps_on=ampsOn; plan.amps_off=ampsOff;
++    plan.sink_on=ampsOn; plan.sink_off=ampsOff;
+     unsigned n;
+     const ArStep *steps=ar_speaker_steps(&n);
+     ar_seq_init(&s,steps,n,AR_PORT_APM,AR_PORT_PRM,0x1000,&plan);

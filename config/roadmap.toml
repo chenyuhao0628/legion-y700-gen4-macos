@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-25"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "636d5575"
+baseline_sha8 = "c07917cb"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -21,7 +21,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "8.8-Inch 3K 16:10 Retina Display, 60-165 Hz Adaptive VRR & Hardware Night Shift"
-summary = "DONE (64ad04b7 -> 636d5575 #106): CSOT PP8807HB1-1 (1904x3040 DSC 1.2 dual-DSI C-PHY) native 3040x1904 16:10 Retina HiDPI, AW99706 12-bit I2C10 backlight, 60/90/120/144/165 Hz adaptive VRR (elden-refreshd idle drop to 60 Hz), direct location-9 hardware DSPP0/DSPP1 Night Shift (zero >1.0 blue overshoot, persists across s2idle), ALS auto-brightness, and 4-way IMU auto-rotation (right-handed a-x+y-z)."
+summary = "DONE (64ad04b7 -> c07917cb #112): CSOT PP8807HB1-1 (1904x3040 DSC 1.2 dual-DSI C-PHY) native 3040x1904 16:10 Retina HiDPI, AW99706 12-bit I2C10 backlight, native macOS System Settings 60/90/120/144/165 Hz switching (40 CoreGraphics modes, 120 Hz mode index 0, get_block(0x41) s2idle retention verified at 144 Hz, 0 underruns), Smart VRR elden-refreshd (thermal hysteresis + unplugged adaptive cap), direct location-9 hardware DSPP0/DSPP1 Night Shift, ALS auto-brightness, and 4-way IMU auto-rotation (right-handed a-x+y-z)."
 references = [
   "repo:boards/elden/board.toml ([display.panel], [display.hidpi], [display.backlight])",
   "upstream:drivers/soc/display/Sm8750Dpu",
@@ -85,7 +85,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel"]
 title = "Long-Edge USB-C xHCI Host & Dual-Port Coexistence (with DBG1/DBG3 Fallback)"
-summary = "DONE (64ad04b7 -> 062b5775): External NXP PTN3222 (@0x4f) + TLMM GPIO29 mux on usb@a600000 supports dynamic long-edge USB-C xHCI host mode (hubs, wireless mice, card readers, external storage) coexisting with simultaneous short-edge USB-C charging, and auto-reverts to USB CDC-ACM/CDC-NCM (ERHAIDBG1/ERHAIDBG3/en1) on unplug."
+summary = "DONE (64ad04b7 -> 77a9eac4 #110): External NXP PTN3222 (@0x4f) + TLMM GPIO29 mux on usb@a600000 supports dynamic long-edge USB-C xHCI host mode coexisting with short-edge charging, auto-reverts to ERHAIDBG1/ERHAIDBG3/en1 CDC-NCM PC debugging, and includes +4 on-demand Apple USB Ethernet/DriverKit/BPF/Billboard KC kexts (102 kept, +65.5 KB) + docs/USB_HOST_DEBUG_SPEC.md; USB 3.0 SuperSpeed cleanly deferred to v0.16.0 rebase."
 references = [
   "repo:boards/elden/board.toml ([usb.repeater], [usb.host])",
   "upstream:drivers/soc/usb",
@@ -384,7 +384,7 @@ status = "done"
 risk = "high"
 scope = ["kernel"]
 title = "USB-C DisplayPort Alt-Mode External Monitor Driver (Clean-Room Bring-Up)"
-summary = "DONE (047d1bf5 -> 3fa7608f): Complete DP-0..DP-4 clean-room bring-up on long-edge USB-C (FSA4480 @0x43 break-before-make SBU, QMP DP PLL + HBR2x2 TPS3 link training, disjoint SM8750 DPU 12.0 CTL1+LM4+DMA0+INTF0 pipeline with 3-slot LRU hardware UBWC 5.0 '&BGA' + linear zero-copy flip, direct-child external NativeGopDisplay under AppleParavirtGPU with real EDID, boot plug-and-play elden-dp-mode=6, physical hotplug, HDMI 1.4 TMDS <=297 MHz filter, Sm8750DisplayFollow, and Sm8750Policy docked kIOPMSleepNow guard). Verified live 2560x1440@59.96Hz dual-display (100% zero-copy UBWC, 0 underruns, 0 SMMU faults) + undocked s2idle state=3 (cxsd/ddr 22 entries / 27.5s, 0.55s wake)."
+summary = "DONE video + Gate A DP audio (047d1bf5 -> fb4a3b36 #111): Complete DP-0..DP-4 clean-room bring-up on long-edge USB-C (FSA4480 @0x43 SBU, QMP DP PLL + HBR2x2 TPS3, disjoint DPU CTL1+LM4+DMA0+INTF0 100% zero-copy UBWC 5.0 flip, direct-child external NativeGopDisplay, boot plug-and-play elden-dp-mode=6, physical hotplug, HDMI 1.4 <=297 MHz filter, DisplayFollow, Sm8750Policy docked sleep guard) + Wave 15 in-kernel IOAudio2Device external display audio (sm8750-audio-dp, CTA-861 EDID audio, isolated ADSP 0x4002/0x4011 + AR_MOD_DP_SINK 0x07001069, kern.elden_dp_audio kill-switch, AW88461-only/WCD9395 coexistence): Gate A unplugged zero-regression PASS (33/33); Gate B plugged playback pending audio-capable DP/HDMI monitor."
 references = [
   "upstream:drivers/soc/dp (DpEdid/DpLinkTrain/DpQmpPhy models; note Sm8750Dp.cpp has no MMIO writes yet)",
   "ref:elden-linux/kernel/display & kernel/usb (long-edge USB3 + QMP DP PHY + FSA4480 @0x42/0x43)",
@@ -615,7 +615,7 @@ status = "in_progress"
 risk = "medium"
 scope = ["kernel"]
 title = "P4: UFS 4.1 (Link Gear / UTRIACR / WriteBooster / MCQ) & SDCC2 ADMA2/UHS-I"
-summary = "P4a/b audited (#80/#86) + P4c UFS 4.1 WriteBooster runtime-only guard DONE (011cc7e5 #95): READ_DESCRIPTOR (spec=0x0410, 89 B, shared=4096, cur=4096, life=1, avail=10, ABL flags=0x7) + runtime-only {0x0e,0x0f,0x10} + Hibern8 s2idle state=3 resume persistence verified across 2x 25 s cycles (resume=2/2/0/0, 2.10-2.35 GB/s seq write, 2.22 GB/s read, 0 errors); SDCC2 37.5 MHz 3.0V cap patch ready pending physical TF card; UFS MCQ remains future."
+summary = "P4a/b audited (#80/#86) + P4c UFS 4.1 WriteBooster & dedicated pri-93 delivery DONE (011cc7e5 -> 06497e91 #95/#107): native-ufs-wb=1 runtime-only {0x0e,0x0f,0x10} + Hibern8 guard AND native-ufs-deliver=1 dedicated pri-93 4-worker pool + single-MMIO submit (irq2cb 12.36-12.54 us [-70%..-80%], RAND4K_Q16_RD 138.9K-140.4K IOPS [+36%, <1% jitter], 3x s2idle + 2x 64 MiB SHA-256 MATCH=YES); live UfsMcqCap=0x20e0071f (+0x1C000) & UfsHwVersion=0x60010000 confirmed UFSHCI 4.0 MCQ NO-GO/deferred; SDCC2 37.5 MHz 3.0V cap patch ready pending physical TF card."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P4)",
   "upstream:drivers/soc/ufs/NativeUfs.cpp",
@@ -640,7 +640,7 @@ status = "in_progress"
 risk = "medium"
 scope = ["kernel"]
 title = "P5: WCN7851 Wi-Fi Data Path GIC MSI Interrupts, TSO & 802.11be (EHT)"
-summary = "P5a+P5b DONE (97a08524 -> d05d2671 #88): Traffic-adaptive WBM/RX polling + upstream v0.15.0 WifiIrq PCIe0 MSI interrupt datapath verified live on TB322FC (57,331 IRQs, irq_lost=0, 1.361 ms min gateway RTT, 0 Q6-SFR/SMMU bank 81 faults); TSO/LRO offload and 802.11be (EHT) remain future work."
+summary = "P5a+P5b+P5c DONE (97a08524 -> d05d2671 -> 7b76547f #88/#109): Traffic-adaptive WBM/RX polling + WifiIrq PCIe0 MSI (irq_lost=0, 1.361 ms min RTT) + Wave 13 1-copy direct-to-DMA TX (tx_opt=1: 100% direct 1-stream 204.6 Mbps, 4-stream 259.6 Mbps), proactive WBM2SW0 reap cutting no_buffer -71.3% (+143->+41), RX single-cluster memcpy (192.1/241.6 Mbps), and 250->2000 ms adaptive idle tick (0 Q6-SFR/SMMU faults); TSO/LRO and 802.11be (EHT) remain future work."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P5)",
   "upstream:drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp",
@@ -703,11 +703,11 @@ acceptance = [
 id = "perf_thermal_sustained"
 tier = "T3_long"
 priority = "P2"
-status = "in_progress"
+status = "done"
 risk = "medium"
 scope = ["kernel", "userspace"]
 title = "P8: Dual-Stage Thermal Curve, Sustained GPU/CPU Profiling & Turnip/HWSCHED"
-summary = "Profile synchronized GPU MHz, CPU MHz, TSENS0/1/2, and XO NTC traces to separate thermal throttling from Turnip ir3 limits behind 1,757 GFLOPS; refine 85C step-wise passive ceiling into dual-stage die-transient + XO skin-temp control while tracking Turnip ir3 and GMU hwsched."
+summary = "DONE (51f9835b #108): Profiled Adreno 830 TurnipMetal (1.88 TFLOPS, cooling=0 -> pure ir3 limit) and resolved 8.8-inch CPU idle DVFS churn & sustained thermal sawtooth while keeping Pitfall #13 85C ErhaiThermalBoard.h ceiling 100% untouched: Smart VRR userspace (EldenStatus/elden-refreshd), idle DVFS OPP churn cut 1,201.1 -> 617.7/s (-48.6%, c0 -85.0%; OFF=175.3/s), and P8 150 s 6-thread soak cut cpu1 sawtooth 14.4 C (80.2-94.6 C) -> 5.4 C (81.8-87.2 C, -62.5%) locked in states 4/5 with runtime kern.erhai_cpu.* kill-switches."
 references = [
   "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P8)",
   "repo:patches/v0.15.0-elden/05-power-charge-thermal.patch",

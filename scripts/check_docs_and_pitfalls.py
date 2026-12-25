@@ -65,7 +65,13 @@ PRIVACY_TOKEN_SHA256_PREFIXES = frozenset({
     "032592ba89cd18ab",
     "6eb0e395a2eb11c2",
 })
-MAC_ALLOWLIST = frozenset({"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "02:50:49:41:4e:01"})
+MAC_ALLOWLIST = frozenset({
+    "00:00:00:00:00:00",
+    "ff:ff:ff:ff:ff:ff",
+    "02:50:49:41:4e:01",
+    "02:50:49:41:4e:02",
+    "02:50:49:41:4e:03",
+})
 
 
 def parse_ast_symbols(py_path: Path) -> tuple[set[str], set[str]]:

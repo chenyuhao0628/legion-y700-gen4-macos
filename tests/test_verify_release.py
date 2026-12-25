@@ -1960,6 +1960,33 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             berrs3, _, _ = vr.check_boot_bin(bad_p, self.cfg, "minimal_9")
             self.assertTrue(any("unsupported elden-touch-dma=4" in e for e in berrs3), f"Bad touch-dma mode not blocked: {berrs3}")
 
+    def test_sleep_max_bootarg_typo_and_ufs_deliver_mode_invariants(self) -> None:
+        """Pitfall #55 guard: reject 'sm8750-sleep-max-s=' typo and out-of-range 'native-ufs-deliver='."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            base_args = " ".join(
+                self.cfg["modules"]["required_boot_args"]
+                + ["erhai-boot-guard=300", "sm8750-sleep-max=20", "native-ufs-deliver=1"]
+            )
+            base_blob = (
+                b"org.erhai.driver.ARMPlatformStandIn\0org.erhai.driver.NativeUfs\0"
+                b"org.erhai.driver.NativeRamBlock\0org.erhai.driver.NativeGopDisplay\0"
+                b"org.erhai.driver.Sm8750Gpu\0org.erhai.driver.ErhaiTouch\0"
+                + base_args.encode("ascii")
+                + b"\0"
+            )
+            p.write_bytes(base_blob)
+            berrs, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertEqual(berrs, [], f"Valid sleep-max + ufs-deliver BOOT.BIN rejected: {berrs}")
+            typo_p = Path(td) / "BOOT_TYPO.BIN"
+            typo_p.write_bytes(base_blob.replace(b"sm8750-sleep-max=20", b"sm8750-sleep-max-s=20"))
+            berrs_typo, _, _ = vr.check_boot_bin(typo_p, self.cfg, "minimal_9")
+            self.assertTrue(any("sm8750-sleep-max-s=" in e for e in berrs_typo), f"sleep-max-s typo not blocked: {berrs_typo}")
+            bad_dlv = Path(td) / "BOOT_DLV.BIN"
+            bad_dlv.write_bytes(base_blob.replace(b"native-ufs-deliver=1", b"native-ufs-deliver=3"))
+            berrs_dlv, _, _ = vr.check_boot_bin(bad_dlv, self.cfg, "minimal_9")
+            self.assertTrue(any("unsupported native-ufs-deliver=3" in e for e in berrs_dlv), f"Bad native-ufs-deliver=3 not blocked: {berrs_dlv}")
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

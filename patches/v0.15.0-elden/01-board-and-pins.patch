@@ -614,7 +614,7 @@ index aae1a09..bf052ee 100644
          fi
      fi
 diff --git a/kernel/config/desktop-kc-keep.txt b/kernel/config/desktop-kc-keep.txt
-index 4086581..6478b3c 100644
+index 4086581..76cffa9 100644
 --- a/kernel/config/desktop-kc-keep.txt
 +++ b/kernel/config/desktop-kc-keep.txt
 @@ -17,6 +17,8 @@ com.apple.driver.AppleTopCaseHIDEventDriver
@@ -626,7 +626,20 @@ index 4086581..6478b3c 100644
  com.apple.filesystems.lifs
  com.apple.driver.DiskImages
  com.apple.driver.DiskImages.FileBackingStore
-@@ -39,3 +41,8 @@ com.apple.driver.FairPlayIOKit
+@@ -33,9 +35,21 @@ com.apple.driver.driverkit.serial
+ com.apple.UVCService
+ com.apple.iokit.IOSCSIBlockCommandsDevice
+ com.apple.driver.usb.realtek8153patcher
++com.apple.driver.usb.cdc.ncm
++com.apple.driver.usb.cdc.ecm
++com.apple.driver.usb.ethernet.asix
++com.apple.macos.driver.AppleUSBEthernetHost
++com.apple.iokit.IOUserEthernet
++com.apple.driver.usb.AppleUSBHostPacketFilter
++com.apple.driver.usb.AppleUSBHostBillboardDevice
+ com.apple.driver.AppleActuatorDriver
+ com.apple.driver.AppleCredentialManager
+ com.apple.driver.FairPlayIOKit
  com.apple.filesystems.smbfs
  com.apple.filesystems.nfs
  com.apple.filesystems.autofs

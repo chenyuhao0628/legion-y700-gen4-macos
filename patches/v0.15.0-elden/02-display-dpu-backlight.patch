@@ -1480,6 +1480,62 @@ index 0000000..3633ea5
 +};
 +
 +#endif // SM8750_DP_DISPLAY_CLIENT_H
+diff --git a/drivers/common/include/Sm8750DpSoundClient.h b/drivers/common/include/Sm8750DpSoundClient.h
+new file mode 100644
+index 0000000..2e9c83a
+--- /dev/null
++++ b/drivers/common/include/Sm8750DpSoundClient.h
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Header-only cross-kext contract between Sm8750Dp and ErhaiAudio for DisplayPort audio.
++// No link dependency between kexts: ErhaiAudio finds Sm8750Dp by class name ("Sm8750Dp") and calls
++//   service->callPlatformFunction(kSm8750DpSoundFunction, false, &request, nullptr, nullptr, nullptr)
++// Callbacks run from Sm8750Dp's work thread with no soundLock held; on any transition down from
++// Ready/On (to Silent or None), the DP link and its clocks stay up until changed() returns
++// (vendor dp_display_pre_disable order: ADSP graph closes before DP audio disables and idle pushes).
++#ifndef SM8750_DP_SOUND_CLIENT_H
++#define SM8750_DP_SOUND_CLIENT_H
++#include <stdint.h>
++
++#define kSm8750DpClass         "Sm8750Dp"
++#define kSm8750DpSoundFunction "Sm8750DpSound"
++#define kSm8750DpSoundVersion  1u
++
++enum Sm8750DpSound : uint32_t {
++    kSm8750DpSoundNone = 0,   // no external display that plays sound
++    kSm8750DpSoundSilent,     // display connected, stream down (sleep, mode change, retrain)
++    kSm8750DpSoundReady,      // link active and takes sound once asked
++    kSm8750DpSoundOn,         // asked, and the link carries 48 kHz 24-bit stereo
++};
++
++struct Sm8750DpSoundDisplay {
++    char     vendor[4];       // 3-letter EDID PNP ID + NUL
++    char     name[14];        // EDID 0xFC monitor name + NUL (may be empty)
++    uint16_t product;         // EDID product code
++    uint32_t serial;          // EDID 32-bit serial number
++    bool     audio;           // CTA basic audio bit or Audio Data Block present
++};
++
++struct Sm8750DpSoundClient {
++    // Down from Ready or On, the DP link and its clock stay up until this returns.
++    void (*changed)(void *context, Sm8750DpSound sound, const Sm8750DpSoundDisplay *display);
++};
++
++enum Sm8750DpSoundOp : uint32_t {
++    kSm8750DpSoundAttach = 0, // attach audio client; current state is reported asynchronously
++    kSm8750DpSoundRun    = 1, // on: request DP link audio on until taken back
++};
++
++struct Sm8750DpSoundRequest {
++    uint32_t size;
++    uint32_t version;
++    uint32_t op;
++    bool     on;
++    const Sm8750DpSoundClient *client;
++    void    *context;
++};
++
++#endif // SM8750_DP_SOUND_CLIENT_H
 diff --git a/drivers/common/include/Sm8750DpuDpClient.h b/drivers/common/include/Sm8750DpuDpClient.h
 new file mode 100644
 index 0000000..7694ca5
@@ -1549,6 +1605,56 @@ index 0000000..7694ca5
 +};
 +
 +#endif // SM8750_DPU_DP_CLIENT_H
+diff --git a/drivers/soc/display/NativeGopDisplay/GopRefresh.h b/drivers/soc/display/NativeGopDisplay/GopRefresh.h
+index 038723e..aa172f1 100644
+--- a/drivers/soc/display/NativeGopDisplay/GopRefresh.h
++++ b/drivers/soc/display/NativeGopDisplay/GopRefresh.h
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// The fixed refresh contract of NativeGopDisplay: the numbers the driver gives macOS 27.3 for the panel's one rate, so that every
+-// interface WindowServer reads tells the same rate.
++// The fixed refresh contract of NativeGopDisplay: the numbers the driver gives macOS 27.3 for the rate of the display's mode, so that
++// every interface WindowServer reads tells the same rate.
+ //   - the timing element (TimingElements, raw +56 = Hz << 16): QuartzCore's mode refresh, CGDisplayModeGetRefreshRate;
+ //   - IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 vtable slot 423): the family's own one returns 1/60 s whatever the
+ //     mode (min interval 0x04444444 in 32.32 seconds, max the same or 1/24 s); its setDisplayRefreshProperties() publishes what the
+@@ -244,4 +244,36 @@ constexpr uint32_t packSwapWaitC(uint32_t lastCompleted, uint32_t options)
+     return (lastCompleted & 0x00ffffffu) | ((options & 0x7fu) << 24) | (options & 0x80000000u);
+ }
+ 
++// The timing elements list the preferred mode first; the one that scores highest is what WindowServer starts a display in, before it
++// applies a stored choice or, without one, its own default: the highest rate.
++constexpr uint32_t timingScore(uint32_t count, uint32_t place) { return 1000 + count - place; }
++
++// Validate and convert a TimingElement ID (base + index) into its mode index in [0, count).
++constexpr bool timingIndex(uint32_t timingID, uint32_t base, uint32_t count, uint32_t *index)
++{
++    if (timingID < base)
++        return false;
++    const uint32_t i = timingID - base;
++    if (i >= count)
++        return false;
++    if (index)
++        *index = i;
++    return true;
++}
++
++// Uncompressed raster pixel clock in Hz for IOAVVideoTimingData (+68), clamped to UINT32_MAX to avoid 32-bit wrap.
++constexpr uint32_t rasterPixelClockHz(uint32_t htotal, uint32_t vtotal, uint32_t hz)
++{
++    const uint64_t pclk = uint64_t(htotal) * uint64_t(vtotal) * uint64_t(hz);
++    return pclk > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(pclk);
++}
++
++// IOMobileFramebufferGetDigitalOutMode's block: the color and timing element a display runs in. With several timing elements WindowServer
++// asks for it as the display wakes, and without an answer goes back to the one that scores highest.
++constexpr unsigned kModeBlock = 0x41;
++struct ModeBlock {
++    uint32_t zero, colorID, timingID, rest[8];
++};
++static_assert(sizeof(ModeBlock) == 44, "the size WindowServer asks for");
++
+ }   // namespace goprefresh
 diff --git a/drivers/soc/display/NativeGopDisplay/GopRotate.h b/drivers/soc/display/NativeGopDisplay/GopRotate.h
 new file mode 100644
 index 0000000..ca54e2f
@@ -1593,7 +1699,7 @@ index 0000000..ca54e2f
 +
 +}  // namespace goprotate
 diff --git a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-index 6c7c3fb..27251ea 100644
+index 6c7c3fb..8630ef1 100644
 --- a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 @@ -46,10 +46,13 @@
@@ -1610,19 +1716,40 @@ index 6c7c3fb..27251ea 100644
  #include "GopDensity.h"
  #include "GopPanelPower.h"
  #include "ErhaiBacklightClient.h"
-@@ -361,6 +364,7 @@ public:
+@@ -340,6 +343,9 @@ public:
+     IOReturn surface_layer_unmap(IOMFB::AP::DisplayedData *, unsigned int) override;
+     IOReturn set_display_device(unsigned int) override;
+     IOReturn set_digital_out_mode(unsigned int, unsigned int) override;
++    IOReturn get_block(task *, unsigned int, unsigned int, unsigned long long const *, unsigned int, unsigned char *,
++                       unsigned long) const override;
++    IOReturn get_block_size(task *, unsigned int, unsigned int *) override;
+     IOReturn get_dot_pitch(unsigned int *) override;
+     IOReturn get_gamma_table(IOMFBGammaTable *) override;
+     IOReturn set_gamma_table(IOMFBGammaTable *) override;
+@@ -361,16 +367,43 @@ public:
      bool are_timings_enabled() const override;
      IOReturn do_power_state_change_gated() override;
      IOReturn get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *, bool) const override;
 +    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3, void *param4) override;
  
  private:
-     // The rate the panel scans out at (the board's first mode), told through every interface WindowServer reads
-@@ -371,6 +375,26 @@ private:
+-    // The rate the panel scans out at (the board's first mode), told through every interface WindowServer reads
+-    // (GopRefresh.h): the timing element, get_timing_attributes_gated, IOMFBDisplayRefresh and the VBL tick's grid.
++    // The rate the display scans out at, told through every interface WindowServer reads (GopRefresh.h): the timing elements,
++    // get_timing_attributes_gated, IOMFBDisplayRefresh and the VBL tick's grid.
+     uint32_t fRefreshHz;
+     mutable uint32_t fTimingAttributeCalls = 0;
+     // The panel's physical size (ADT panel-width-mm / panel-height-mm, boot-arg native-gop-display-mm=WIDTHxHEIGHT; default piano's
      // 239x163 mm, about 340 dpi at 3200x2136). macOS offers its HiDPI ("looks like" half the pixels) modes by the density these give.
      uint32_t fWidthMM, fHeightMM;
      static constexpr uint32_t kColorID = 100, kTimingID = 1000;  // AppleParavirtDisplay's IDs of its first color and timing element
 +    static constexpr uint32_t kDpOutTimingBase = 2000;
++    uint32_t fTimingID = kTimingID;   // of the mode it runs in (atomic)
++    static constexpr uint32_t kPanelModes = sizeof(sm8750dpu::kModes) / sizeof(sm8750dpu::kModes[0]);
++    static_assert(kPanelModes >= 1, "at least one panel mode");
++    void setRefresh_gated(uint32_t hz);
++    IOReturn selectMode_gated(unsigned int timingID);
++    IOReturn publishMode(unsigned int timingID);
 +    // External DisplayPort instance (spawned by AppleParavirtGPU when elden-dp=1; unplugged until Sm8750Dp configures & plugs it)
 +    bool fDpOut = false;
 +    bool fDpOutPlugged = false;
@@ -1645,7 +1772,7 @@ index 6c7c3fb..27251ea 100644
  
      bool readFramebuffer();
      bool clean_queue_gated();
-@@ -386,7 +410,7 @@ private:
+@@ -386,7 +419,7 @@ private:
      struct BandWork;
      static void copyBandThreadMain(void *, wait_result_t);
      void composeBand(const gopcompose::RowSource &, const gopcompose::RowSource &, bool, bool, const gopcompose::Overlay &,
@@ -1654,7 +1781,7 @@ index 6c7c3fb..27251ea 100644
      const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *, bool *cached);
      void releaseSurfaceMaps();
      void stopCopies();
-@@ -419,6 +443,17 @@ private:
+@@ -419,6 +452,17 @@ private:
      static constexpr unsigned kSwapInfoRing = 6;
  
      PE_Video fVideo;
@@ -1672,7 +1799,7 @@ index 6c7c3fb..27251ea 100644
      uint64_t fVideoPhys;
      IOMemoryMap *fScanoutMap;
      uint8_t *fScanout;
-@@ -658,6 +693,7 @@ private:
+@@ -658,6 +702,7 @@ private:
      IOInterruptEventSource *fVsyncEvent = nullptr;
      bool fDpuVsyncRegistered = false;
      bool fHwVsyncLive = false;
@@ -1680,7 +1807,7 @@ index 6c7c3fb..27251ea 100644
      volatile uint64_t fVsyncAbs = 0;
      volatile uint64_t fVsyncPrevAbs = 0;
      volatile uint64_t fVsyncSeq = 0;
-@@ -728,6 +764,10 @@ IOService *NativeGopDisplay::probe(IOService *provider, SInt32 *score)
+@@ -728,6 +773,10 @@ IOService *NativeGopDisplay::probe(IOService *provider, SInt32 *score)
      // The pinned descriptor's second personality (NativeGopDisplayRole sm8750-dp-fake) was a test display: never taken.
      if (getProperty("NativeGopDisplayRole"))
          return nullptr;
@@ -1691,7 +1818,7 @@ index 6c7c3fb..27251ea 100644
      IORegistryEntry *node = adtNode(provider);
      uint64_t marker = 0;
      unsigned enabled = adtNumber(node, "native-gop-display", &marker) && marker;
-@@ -783,6 +823,15 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -783,6 +832,15 @@ bool NativeGopDisplay::readFramebuffer()
      if (size && fVideo.v_rowBytes * fVideo.v_height > size)
          GOPLOG("the framebuffer (%lu bytes) is larger than the ADT's region (%llu bytes)\n",
                fVideo.v_rowBytes * fVideo.v_height, size);
@@ -1707,7 +1834,7 @@ index 6c7c3fb..27251ea 100644
      return true;
  }
  
-@@ -790,10 +839,10 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -790,10 +848,10 @@ bool NativeGopDisplay::readFramebuffer()
  void NativeGopDisplay::drawBars()
  {
      static const uint32_t colors[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
@@ -1722,7 +1849,7 @@ index 6c7c3fb..27251ea 100644
      }
  }
  
-@@ -804,16 +853,96 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -804,16 +862,98 @@ bool NativeGopDisplay::start(IOService *provider)
      setProperty("frames-shown-definition", "distinct content: DPU target latched or completed framebuffer copy; not full panel scan");
      fStatusLog = 0;
      PE_parse_boot_argn("native-gop-display-status", &fStatusLog, sizeof(fStatusLog));
@@ -1733,7 +1860,8 @@ index 6c7c3fb..27251ea 100644
 +    GOPLOG("start on %s (ADT %s%s)\n", provider->getName(), node ? node->getName() : "?", fDpOut ? ", elden-dpout" : "");
 +    if (fDpOut) {
 +        setProperty("elden-dpout", 1ULL, 32);
-+        fRefreshHz = 60;
++        __atomic_store_n(&fRefreshHz, 60u, __ATOMIC_RELEASE);
++        __atomic_store_n(&fTimingID, kDpOutTimingBase, __ATOMIC_RELEASE);
 +        fBuiltin = false;
 +        fRotate90 = false;
 +        fWidthMM = 527;
@@ -1804,8 +1932,9 @@ index 6c7c3fb..27251ea 100644
 -    fRefreshHz = sm8750dpu::kModes[0].hz;
 +    uint32_t dpuMode = 0;
 +    PE_parse_boot_argn("sm8750-dpu-mode", &dpuMode, sizeof(dpuMode));
-+    constexpr unsigned kDpuModeCount = sizeof(sm8750dpu::kModes) / sizeof(sm8750dpu::kModes[0]);
-+    fRefreshHz = sm8750dpu::kModes[dpuMode < kDpuModeCount ? dpuMode : 0].hz;
++    const uint32_t initMode = dpuMode < kPanelModes ? dpuMode : 0u;
++    __atomic_store_n(&fRefreshHz, sm8750dpu::kModes[initMode].hz, __ATOMIC_RELEASE);
++    __atomic_store_n(&fTimingID, kTimingID + initMode, __ATOMIC_RELEASE);
      uint32_t builtin = 0;
      PE_parse_boot_argn("native-gop-display-builtin", &builtin, sizeof(builtin));
      fBuiltin = builtin == 1;
@@ -1822,7 +1951,7 @@ index 6c7c3fb..27251ea 100644
      char mm[32] = {};
      if (PE_parse_boot_arg_str("native-gop-display-mm", mm, sizeof(mm))) {
          uint32_t w = 0, h = 0;
-@@ -936,7 +1065,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -936,7 +1076,7 @@ bool NativeGopDisplay::start(IOService *provider)
      PE_parse_boot_argn("sm8750-dpu-flip", &dpuFlip, sizeof(dpuFlip));
      unsigned flip = dpuLevel >= 2 && dpuFlip >= 4 ? 1 : 0;
      PE_parse_boot_argn("native-gop-display-flip", &flip, sizeof(flip));
@@ -1831,7 +1960,7 @@ index 6c7c3fb..27251ea 100644
      unsigned hwCursor = 1;
      PE_parse_boot_argn("native-gop-display-hw-cursor", &hwCursor, sizeof(hwCursor));
      fHwCursor = false;
-@@ -970,7 +1099,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -970,7 +1110,7 @@ bool NativeGopDisplay::start(IOService *provider)
                 fVblIdleStop ? "stops while nothing moves (native-gop-display-vbl=2)" : "runs while the display is on");
      if (!readFramebuffer())
          return false;
@@ -1840,7 +1969,7 @@ index 6c7c3fb..27251ea 100644
                                                                           kIODirectionInOut);
      if (memory) {
          fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-@@ -981,7 +1110,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -981,7 +1121,7 @@ bool NativeGopDisplay::start(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -1849,7 +1978,7 @@ index 6c7c3fb..27251ea 100644
      // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
      // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
      // 2026-11-12), a graphics boot's is cleared to black; native-gop-display-fill=0xRRGGBB paints a colour, -bars=1 the colour bars.
-@@ -999,9 +1128,9 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -999,9 +1139,9 @@ bool NativeGopDisplay::start(IOService *provider)
      if (plan.kind == gopcompose::StartFill::Bars) {
          drawBars();
      } else if (plan.kind != gopcompose::StartFill::Keep) {
@@ -1862,7 +1991,7 @@ index 6c7c3fb..27251ea 100644
                  row[x] = plan.pixel;
          }
      }
-@@ -1096,6 +1225,33 @@ void NativeGopDisplay::stop(IOService *provider)
+@@ -1096,6 +1236,33 @@ void NativeGopDisplay::stop(IOService *provider)
      fRow = nullptr;
      fLine = nullptr;
      fOverlayRow = nullptr;
@@ -1896,7 +2025,7 @@ index 6c7c3fb..27251ea 100644
      if (fThumbLuma)
          IOFree(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
      if (fThumbCount)
-@@ -1106,8 +1262,7 @@ void NativeGopDisplay::stop(IOService *provider)
+@@ -1106,8 +1273,7 @@ void NativeGopDisplay::stop(IOService *provider)
              reinterpret_cast<const OSObject *>(surface)->release();
          surface = nullptr;
      }
@@ -1906,7 +2035,18 @@ index 6c7c3fb..27251ea 100644
      OSSafeReleaseNULL(fGpu);
      OSSafeReleaseNULL(fGpuFrameSymbol);
      OSSafeReleaseNULL(fDpu);
-@@ -1139,10 +1294,12 @@ bool NativeGopDisplay::start_hardware()
+@@ -1123,7 +1289,9 @@ bool NativeGopDisplay::start_hardware()
+ {
+     if (!createDisplayAttributes())
+         return false;
+-    GOPLOG("display attributes published (one %lux%lu@%u timing, 8-bit SDR, panel primaries)\n", fVideo.v_width, fVideo.v_height, fRefreshHz);
++    if (!fDpOut)
++        GOPLOG("display attributes published (%lux%lu at %u Hz, %u timings, 8-bit SDR, panel primaries)\n", fVideo.v_width,
++               fVideo.v_height, __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE), kPanelModes);
+     fVBL = IOTimerEventSource::timerEventSource(this, vblFired);
+     if (!fVBL || getWorkLoop()->addEventSource(fVBL) != kIOReturnSuccess) {   // the work loop of the family's command gate
+         GOPLOG("Failed to create VBL timer\n");
+@@ -1139,10 +1307,12 @@ bool NativeGopDisplay::start_hardware()
          fDefer = gopcompose::kDeferNever;
          GOPLOG("no work-loop source for the deferred completions: every swap completes at once, flip mode off\n");
      }
@@ -1923,7 +2063,7 @@ index 6c7c3fb..27251ea 100644
      }
      fVBL->enable();
      if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
-@@ -1158,11 +1315,13 @@ bool NativeGopDisplay::start_hardware()
+@@ -1158,11 +1328,13 @@ bool NativeGopDisplay::start_hardware()
      // (0), WindowServer kept the display disabled and composited a virtual one as the main display.
  #if NATIVE_GOP_IOMFB_ABI == 2
      setProperty("SupportRelbufInfoCb", 1ULL, 32);
@@ -1941,15 +2081,61 @@ index 6c7c3fb..27251ea 100644
  #endif
      return true;
  }
-@@ -1191,6 +1350,7 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
+@@ -1191,6 +1363,7 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
              }
              fDpuVsyncRegistered = false;
          }
-+        fDpuActiveHzPtr = nullptr;
++        __atomic_store_n(&fDpuActiveHzPtr, static_cast<const volatile uint32_t *>(nullptr), __ATOMIC_RELEASE);
          getWorkLoop()->removeEventSource(fVsyncEvent);
      }
      if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
-@@ -1541,7 +1701,7 @@ IOService *NativeGopDisplay::lookupDpuForVsync(bool allowThrottle)
+@@ -1438,11 +1611,12 @@ IOReturn NativeGopDisplay::swap_begin_gated()
+         fVBLDue = 0;
+         return kIOReturnSuccess;
+     }
++    const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
+     if (timedHeld) {
+         const uint64_t effPeriod = effectivePeriodAbs();
+         uint64_t periodNs = 0;
+         absolutetime_to_nanoseconds(effPeriod, &periodNs);
+-        uint64_t waitUs = periodNs ? periodNs / 2000ull : (500000ull / (fRefreshHz ? fRefreshHz : 60u));
++        uint64_t waitUs = periodNs ? periodNs / 2000ull : (500000ull / (hz ? hz : 60u));
+         if (waitUs < 500ull)
+             waitUs = 500ull;
+         if (waitUs > 16000ull)
+@@ -1451,11 +1625,19 @@ IOReturn NativeGopDisplay::swap_begin_gated()
+         return fVBL->setTimeoutUS(static_cast<UInt32>(waitUs));
+     }
+     uint64_t period;
+-    nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
++    nanoseconds_to_absolutetime(1000000000ULL / (hz ? hz : 60u), &period);
+     fVBLDue = goprefresh::nextDeadline(fVBLDue, mach_absolute_time(), period);   // a submission mid-period keeps the phase
+     return fVBL->wakeAtTime(fVBLDue);
+ }
+ 
++void NativeGopDisplay::setRefresh_gated(uint32_t hz)
++{
++    __atomic_store_n(&fRefreshHz, hz, __ATOMIC_RELEASE);
++    fPeriodTracker.reset();
++    __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
++    fLastVsyncNotifyAbs = 0;
++}
++
+ bool NativeGopDisplay::vsyncClientsWanted() const
+ {
+ #if NATIVE_GOP_IOMFB_ABI == 2
+@@ -1472,8 +1654,9 @@ uint64_t NativeGopDisplay::effectivePeriodAbs() const
+     const uint64_t calibrated = __atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_ACQUIRE);
+     if (calibrated)
+         return calibrated;
++    const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
+     uint64_t nominal = 0;
+-    nanoseconds_to_absolutetime(1000000000ULL / (fRefreshHz ? fRefreshHz : 60u), &nominal);
++    nanoseconds_to_absolutetime(1000000000ULL / (hz ? hz : 60u), &nominal);
+     return nominal;
+ }
+ 
+@@ -1541,7 +1724,7 @@ IOService *NativeGopDisplay::lookupDpuForVsync(bool allowThrottle)
  
  void NativeGopDisplay::ensureDpuVsync()
  {
@@ -1958,15 +2144,15 @@ index 6c7c3fb..27251ea 100644
          return;
      IOService *dpu = lookupDpuForVsync(!fDpuVsyncRegistered);
      if (!dpu)
-@@ -1558,6 +1718,7 @@ void NativeGopDisplay::ensureDpuVsync()
+@@ -1558,6 +1741,7 @@ void NativeGopDisplay::ensureDpuVsync()
              GOPLOG("hardware vsync subscribed via Sm8750Dpu (irqLive %u)\n", req.irqLive);
          }
          fHwVsyncLive = req.irqLive != 0;
-+        if (req.activeHzPtr) fDpuActiveHzPtr = req.activeHzPtr;
++        if (req.activeHzPtr) __atomic_store_n(&fDpuActiveHzPtr, req.activeHzPtr, __ATOMIC_RELEASE);
          if (req.timestampAbs && !__atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE)) {
              __atomic_store_n(&fVsyncAbs, req.timestampAbs, __ATOMIC_RELEASE);
              __atomic_store_n(&fVsyncSeq, req.seq, __ATOMIC_RELEASE);
-@@ -1567,6 +1728,7 @@ void NativeGopDisplay::ensureDpuVsync()
+@@ -1567,6 +1751,7 @@ void NativeGopDisplay::ensureDpuVsync()
  
  void NativeGopDisplay::dpuVsyncActivity()
  {
@@ -1974,7 +2160,7 @@ index 6c7c3fb..27251ea 100644
      if (!fDpuVsyncSymbol)
          return;
      IOService *dpu = lookupDpuForVsync(true);
-@@ -1583,6 +1745,7 @@ void NativeGopDisplay::dpuVsyncActivity()
+@@ -1583,6 +1768,7 @@ void NativeGopDisplay::dpuVsyncActivity()
  
  void NativeGopDisplay::dpuVsyncDisable()
  {
@@ -1982,23 +2168,27 @@ index 6c7c3fb..27251ea 100644
      if (!fDpuVsyncSymbol)
          return;
      IOService *dpu = lookupDpuForVsync(false);
-@@ -1616,6 +1779,15 @@ void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t
+@@ -1616,10 +1802,18 @@ void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t
  void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, int)
  {
      auto *display = static_cast<NativeGopDisplay *>(owner);
-+    if (display->fDpuActiveHzPtr) {
-+        const uint32_t hwHz = __atomic_load_n(display->fDpuActiveHzPtr, __ATOMIC_RELAXED);
-+        if (hwHz >= 30u && hwHz <= 240u && hwHz != display->fRefreshHz) {
-+            display->fRefreshHz = hwHz;
-+            display->fPeriodTracker.reset();
-+            __atomic_store_n(&display->fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
++    if (const volatile uint32_t *const activeHzPtr = __atomic_load_n(&display->fDpuActiveHzPtr, __ATOMIC_ACQUIRE)) {
++        const uint32_t hwHz = __atomic_load_n(activeHzPtr, __ATOMIC_RELAXED);
++        if (hwHz >= 30u && hwHz <= 240u && hwHz != __atomic_load_n(&display->fRefreshHz, __ATOMIC_ACQUIRE)) {
++            display->setRefresh_gated(hwHz);
 +            GOPLOG("refresh synced to %u Hz\n", hwHz);
 +        }
 +    }
      const uint64_t edgeAbs = __atomic_load_n(&display->fVsyncAbs, __ATOMIC_ACQUIRE);
      const uint64_t edgeSeq = __atomic_load_n(&display->fVsyncSeq, __ATOMIC_ACQUIRE);
++    const uint32_t curHz = __atomic_load_n(&display->fRefreshHz, __ATOMIC_ACQUIRE);
      uint64_t nominalAbs = 0;
-@@ -1947,6 +2119,7 @@ IOService *NativeGopDisplay::dpuService(bool now)
+-    nanoseconds_to_absolutetime(1000000000ULL / (display->fRefreshHz ? display->fRefreshHz : 60u), &nominalAbs);
++    nanoseconds_to_absolutetime(1000000000ULL / (curHz ? curHz : 60u), &nominalAbs);
+     if (edgeAbs && display->fPeriodTracker.record(edgeAbs, nominalAbs))
+         __atomic_store_n(&display->fCalibratedPeriodAbs, display->fPeriodTracker.periodAbs, __ATOMIC_RELEASE);
+     display->dispatchVsyncNotify(edgeAbs, display->effectivePeriodAbs());
+@@ -1947,6 +2141,7 @@ IOService *NativeGopDisplay::dpuService(bool now)
  // message to the interested clients. Their handlers run here, inside the framebuffer's gated power change: they only record it.
  void NativeGopDisplay::publishDisplayPower(bool on)
  {
@@ -2006,7 +2196,7 @@ index 6c7c3fb..27251ea 100644
      setProperty("sm8750-display-power", on);
      if (fPowerPublished && on == fPowerPublishedOn)
          return;
-@@ -2173,7 +2346,7 @@ void NativeGopDisplay::program_hardware_gated()
+@@ -2173,7 +2368,7 @@ void NativeGopDisplay::program_hardware_gated()
              reinterpret_cast<const OSObject *>(surface)->retain();
      if (change.base) {
          if (!fFrames++) {   // WindowServer's first frame: the verbose boot console stops drawing over the framebuffer
@@ -2015,7 +2205,7 @@ index 6c7c3fb..27251ea 100644
              uint64_t ns = 0;
              absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
              fFirstFrameMs = ns / 1000000ull;
-@@ -2243,6 +2416,8 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
+@@ -2243,6 +2438,8 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
                                 IOSurface *cursorSurface, const gopcompose::Overlay *cursorOverlay,
                                 const Rect *cursorOnPanel)
  {
@@ -2024,7 +2214,7 @@ index 6c7c3fb..27251ea 100644
      if (!fDpu) {
          const uint64_t now = mach_absolute_time();
          if (now < fDpuLookupNext)
-@@ -2887,11 +3062,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
+@@ -2887,11 +3084,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
          }
      } else {
          const auto *display = read->display;
@@ -2039,7 +2229,7 @@ index 6c7c3fb..27251ea 100644
          width = GOP_SHOT_WIDTH;
          height = GOP_SHOT_HEIGHT;
      }
-@@ -2961,10 +3136,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
+@@ -2961,10 +3158,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
                                  : kIOReturnNotFound;
      display->holdFrame(false);
      OSSafeReleaseNULL(dpu);
@@ -2051,7 +2241,7 @@ index 6c7c3fb..27251ea 100644
      if (request.error)
          return request.error;
      if (!req->oldptr || read.header.source != GOP_SHOT_BOOT)
-@@ -3078,6 +3251,42 @@ bool NativeGopDisplay::ensureBuffers()
+@@ -3078,6 +3273,42 @@ bool NativeGopDisplay::ensureBuffers()
          GOPLOG("no memory for the row buffers\n");
          return false;
      }
@@ -2094,7 +2284,7 @@ index 6c7c3fb..27251ea 100644
      fTables->init();
      fLine = line;
      return true;
-@@ -3138,19 +3347,20 @@ struct NativeGopDisplay::BandWork {
+@@ -3138,19 +3369,20 @@ struct NativeGopDisplay::BandWork {
      BandResult *result;
      IOLock *doneLock;
      uint32_t *pending;
@@ -2121,7 +2311,7 @@ index 6c7c3fb..27251ea 100644
      const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
      const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
      auto *scaleRows = scaled ? static_cast<uint32_t *>(IOMalloc(scaleBytes)) : nullptr;
-@@ -3165,65 +3375,110 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
+@@ -3165,65 +3397,110 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
              if (x >= geometry.destination.x && x < geometry.destination.right())
                  xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
      }
@@ -2269,7 +2459,7 @@ index 6c7c3fb..27251ea 100644
      IOLockLock(w->doneLock);
      if (*w->pending)
          --*w->pending;
-@@ -3316,7 +3571,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3316,7 +3593,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          bzero(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
          bzero(fThumbCount, kThumbCols * kThumbRows * sizeof(uint32_t));
      }
@@ -2278,7 +2468,7 @@ index 6c7c3fb..27251ea 100644
      const uint64_t width = fVideo.v_width, height = fVideo.v_height;
      const bool halfFloat = haveBase && baseRows.format == gopcompose::kFormatRGhA;
      bool aborted = false;
-@@ -3328,9 +3583,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3328,9 +3605,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      unsigned bandCount = 0;
      for (unsigned i = 0; i < plan.count && bandCount < 16; i++) {
          const Rect &r = plan.rect[i];
@@ -2306,7 +2496,7 @@ index 6c7c3fb..27251ea 100644
              works[bandCount].owner = this;
              works[bandCount].base = &baseRows;
              works[bandCount].cursor = &cursorRows;
-@@ -3344,6 +3615,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3344,6 +3637,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
              works[bandCount].rect = {r.x, slice.y0, r.w, slice.y1 - slice.y0};
              works[bandCount].job = job;
              works[bandCount].result = &results[bandCount];
@@ -2314,7 +2504,7 @@ index 6c7c3fb..27251ea 100644
              ++bandCount;
          }
      }
-@@ -3365,13 +3637,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3365,13 +3659,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          if (started) {
              thread_deallocate(thread);
          } else {
@@ -2330,7 +2520,7 @@ index 6c7c3fb..27251ea 100644
      }
      if (bandLock) {
          IOLockLock(bandLock);
-@@ -3401,12 +3673,33 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3401,12 +3695,33 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          // row partition and without concurrent writes to fThumbLuma/fThumbCount.
          __asm__ volatile("dsb sy" ::: "memory");
          for (uint64_t y = 0; y < height; y += kSampleStep) {
@@ -2366,7 +2556,7 @@ index 6c7c3fb..27251ea 100644
      if (aborted)   // no statistics, no thumbnail (it is taken again)
          return true;
      *copied = bandCount != 0;
-@@ -3457,10 +3750,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3457,10 +3772,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      }
      if (refresh)
          return false;
@@ -2383,7 +2573,7 @@ index 6c7c3fb..27251ea 100644
      if (!fFirstLitLogged && stats.samples && fLastLitPerMille >= 500) {   // the login window (or a desktop) reached the panel
          fFirstLitLogged = true;
          uint64_t nowNs = 0;
-@@ -3500,7 +3795,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
+@@ -3500,7 +3817,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
          const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
          gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables);
          const uint32_t wanted = fLine[x];
@@ -2394,16 +2584,50 @@ index 6c7c3fb..27251ea 100644
          if (shown != wanted && !bad++) {
              fAuditX = x;
              fAuditY = y;
-@@ -3628,7 +3925,7 @@ static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_
+@@ -3604,7 +3923,7 @@ static OSDictionary *point(uint32_t x, uint32_t y)
+ }
+ 
+ // IOAVTiming describes the full uncompressed raster.
+-static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_t width, uint32_t height, unsigned hz,
++static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_t score, uint32_t width, uint32_t height, unsigned hz,
+                          const sm8750dpu::Mode *mode)
+ {
+     const uint32_t hsync = mode ? mode->hsync : 32, hbp = mode ? mode->hbp : 80, hfp = mode ? mode->hfp : 48;
+@@ -3623,12 +3942,12 @@ static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_
+     at<uint32_t>(data, 48) = vbp;
+     at<uint32_t>(data, 52) = vfp;
+     at<uint32_t>(data, 56) = hz << 16;
+-    at<uint32_t>(data, 68) = htotal * vtotal * hz;
++    at<uint32_t>(data, 68) = goprefresh::rasterPixelClockHz(htotal, vtotal, hz);
+     OSObject *timing = ioavTimingWithData(data, 2, 4);
      if (!timing)
          return false;
      at<uint64_t>(timing, kElementID) = id;
 -    at<uint32_t>(timing, kElementScore) = id;
-+    at<uint32_t>(timing, kElementScore) = (id >= 2000u && id < 2100u) ? (3000u - (id - 2000u)) : id;
++    at<uint32_t>(timing, kElementScore) = score;
      ioavTimingSetColorElements(timing, colors);
      const bool ok = timings->setObject(timing);
      timing->release();
-@@ -3662,23 +3959,44 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3642,7 +3961,7 @@ bool NativeGopDisplay::createDisplayAttributes()
+     uint64_t words[goprefresh::kWords] = {};
+     get_timing_attributes_gated(reinterpret_cast<IOMFB::RefreshTimingAttributes *>(words), false);
+     if (!iomfbSetDisplayRefreshProperties(this)) {
+-        GOPLOG("IOMFBDisplayRefresh (%u Hz) not published\n", fRefreshHz);
++        GOPLOG("IOMFBDisplayRefresh (%u Hz) not published\n", __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE));
+         return false;
+     }
+     uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
+@@ -3652,7 +3971,8 @@ bool NativeGopDisplay::createDisplayAttributes()
+     OSDictionary *whitePoint = point(sm8750dpu::kPanelWhiteX, sm8750dpu::kPanelWhiteY);
+     OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
+     OSDictionary *scalingLimits = OSDictionary::withCapacity(2), *numLayers = OSDictionary::withCapacity(1);
+-    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(1), *timingColors = OSArray::withCapacity(1);
++    const uint32_t timingCap = fDpOut ? (fDpOutModeCount ? fDpOutModeCount : 1u) : kPanelModes;
++    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(timingCap), *timingColors = OSArray::withCapacity(1);
+     OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
+     do {
+         if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !numLayers || !colors ||
+@@ -3662,23 +3982,50 @@ bool NativeGopDisplay::createDisplayAttributes()
          at<uint32_t>(color, kElementScore) = kColorID;
          if (!colors->setObject(color) || !timingColors->setObject(color))
              break;
@@ -2430,13 +2654,14 @@ index 6c7c3fb..27251ea 100644
 +                for (uint32_t i = 0; i < fDpOutModeCount; ++i) {
 +                    const auto &dm = fDpOutModes[i];
 +                    sm8750dpu::Mode mTmp{dm.hz, dm.hfp, dm.hsync, dm.hbp, dm.vfp, dm.vsync, dm.vbp};
-+                    if (!appendTiming(timings, timingColors, kDpOutTimingBase + i, dm.width, dm.height, dm.hz, &mTmp)) {
++                    if (!appendTiming(timings, timingColors, kDpOutTimingBase + i, 3000u - i, dm.width, dm.height, dm.hz, &mTmp)) {
 +                        tOk = false;
 +                        break;
 +                    }
 +                }
 +            } else {
-+                if (!appendTiming(timings, timingColors, kDpOutTimingBase, width, height, fRefreshHz, nullptr))
++                if (!appendTiming(timings, timingColors, kDpOutTimingBase, 3000u, width, height,
++                                  __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE), nullptr))
 +                    tOk = false;
 +            }
 +            if (!tOk) break;
@@ -2451,8 +2676,13 @@ index 6c7c3fb..27251ea 100644
 +                  appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
 +                break;
 +        } else {
-+            const sm8750dpu::Mode *mode = &sm8750dpu::kModes[0];
-+            if (!appendTiming(timings, timingColors, kTimingID, width, height, fRefreshHz, mode))
++            uint32_t i = 0;
++            for (; i < kPanelModes; ++i) {
++                const sm8750dpu::Mode &m = sm8750dpu::kModes[i];
++                if (!appendTiming(timings, timingColors, kTimingID + i, goprefresh::timingScore(kPanelModes, i), width, height, m.hz, &m))
++                    break;
++            }
++            if (i < kPanelModes)
 +                break;
 +            const uint64_t productID = fBuiltin ? sm8750dpu::kBuiltinProductId : sm8750dpu::kProductId;
 +            if (!(appendString(product, "ManufacturerID", "LEN") && appendNumber(product, "LegacyManufacturerID", 0x30ae) &&
@@ -2465,7 +2695,7 @@ index 6c7c3fb..27251ea 100644
          if (!(appendDictionary(chromaticity, "Red", point(sm8750dpu::kPanelRedX, sm8750dpu::kPanelRedY)) &&
                appendDictionary(chromaticity, "Green", point(sm8750dpu::kPanelGreenX, sm8750dpu::kPanelGreenY)) &&
                appendDictionary(chromaticity, "Blue", point(sm8750dpu::kPanelBlueX, sm8750dpu::kPanelBlueY))))
-@@ -3739,11 +4057,19 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3739,11 +4086,19 @@ bool NativeGopDisplay::createDisplayAttributes()
          // QuartzCore (AppleDisplay::update_display_limits) defaults IOMFBSupportsICC to true when absent;
          // neither NativeGopDisplay nor Sm8750Dpu implements IOMFB per-layer ICC LUT/matrix hooks yet.
          setProperty("IOMFBSupportsICC", kOSBooleanFalse);
@@ -2490,31 +2720,45 @@ index 6c7c3fb..27251ea 100644
          done = setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) &&
              setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&
              setProperty("IOMFBMaxSrcPixels", sourceLimits) && setProperty("IOMFBScalingLimits", scalingLimits);
-@@ -3760,7 +4086,8 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3760,7 +4115,9 @@ bool NativeGopDisplay::createDisplayAttributes()
      OSSafeReleaseNULL(timings);
      OSSafeReleaseNULL(timingColors);
      OSSafeReleaseNULL(color);
 -    if (!done || set_digital_out_mode(kColorID, kTimingID) != kIOReturnSuccess) {
-+    const uint32_t initTimingId = fDpOut ? (kDpOutTimingBase + (fDpOutModeCount ? fDpOutChosenIdx : 0u)) : kTimingID;
++    const uint32_t initTimingId = fDpOut ? (kDpOutTimingBase + (fDpOutModeCount ? fDpOutChosenIdx : 0u))
++                                         : __atomic_load_n(&fTimingID, __ATOMIC_ACQUIRE);
 +    if (!done || set_digital_out_mode(kColorID, initTimingId) != kIOReturnSuccess) {
          GOPLOG("createDisplayAttributes failed (%s)\n", done ? "set_digital_out_mode" : "an element or a property");
          return false;
      }
-@@ -3790,6 +4117,34 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
+@@ -3776,11 +4133,12 @@ bool NativeGopDisplay::createDisplayAttributes()
+ IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *attributes, bool fixed) const
+ {
+     uint64_t *words = reinterpret_cast<uint64_t *>(attributes);
+-    if (!words || !goprefresh::fixedAttributes(fRefreshHz, [](uint64_t ns) {uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;},
++    const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
++    if (!words || !goprefresh::fixedAttributes(hz, [](uint64_t ns) {uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;},
+                                                words))
+         return 0;
+     if (++fTimingAttributeCalls <= 3)
+-        GOPLOG("get_timing_attributes_gated(fixed %d): %u Hz, min = max %#llx\n", fixed, fRefreshHz,
++        GOPLOG("get_timing_attributes_gated(fixed %d): %u Hz, min = max %#llx\n", fixed, hz,
+                static_cast<unsigned long long>(words[goprefresh::kMinFixed]));
+     return 1;
+ }
+@@ -3790,19 +4148,111 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
  {
      if (colorID != kColorID)
          return kIOReturnBadArgument;
+-    if (timingID != kTimingID)
 +    if (fDpOut) {
 +        const uint32_t limit = fDpOutModeCount ? fDpOutModeCount : 1u;
 +        if (timingID < kDpOutTimingBase || timingID - kDpOutTimingBase >= limit)
 +            return kIOReturnBadArgument;
 +        const uint32_t idx = timingID - kDpOutTimingBase;
-+        at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
-+        at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
-+        setProperty("DisplayWidth", fVideo.v_width, 32);
-+        setProperty("DisplayHeight", fVideo.v_height, 32);
-+        if (!setProperty("DPTimingModeId", timingID, 32))
-+            return kIOReturnNoResources;
++        const IOReturn pub = publishMode(timingID);
++        if (pub != kIOReturnSuccess)
++            return pub;
 +        uint64_t sincePlugNs = 0;
 +        if (fDpOutPlugAbs) absolutetime_to_nanoseconds(mach_absolute_time() - fDpOutPlugAbs, &sincePlugNs);
 +        if (fDpOutPlugged && fDpOutModeCount && idx != fDpOutChosenIdx && sincePlugNs >= 3000000000ULL) {
@@ -2532,10 +2776,91 @@ index 6c7c3fb..27251ea 100644
 +        }
 +        return kIOReturnSuccess;
 +    }
-     if (timingID != kTimingID)
++    uint32_t mode = 0;
++    if (!goprefresh::timingIndex(timingID, kTimingID, kPanelModes, &mode))
          return kIOReturnBadArgument;
++    const uint32_t curTiming = __atomic_load_n(&fTimingID, __ATOMIC_ACQUIRE);
++    const uint32_t wantHz = sm8750dpu::kModes[mode].hz;
++    const volatile uint32_t *const activeHzPtr = __atomic_load_n(&fDpuActiveHzPtr, __ATOMIC_ACQUIRE);
++    const uint32_t hwHz = activeHzPtr ? __atomic_load_n(activeHzPtr, __ATOMIC_RELAXED) : 0u;
++    const bool needSwitch = (timingID != curTiming) || (hwHz >= 30u && hwHz <= 240u && hwHz != wantHz);
++    if (needSwitch) {
++        // Outside the work loop's gate: the DPU mode switch takes ~1-2 frames while swaps stay queued.
++        IOService *dpu = dpuService(true);
++        const IOReturn result = dpu ? dpu->callPlatformFunction(kSm8750DpuModeFunction, false,
++                                                                reinterpret_cast<void *>(uintptr_t(mode)), nullptr, nullptr, nullptr)
++                                    : kIOReturnNotReady;
++        if (result != kIOReturnSuccess) {
++            GOPLOG("the panel stays at %u Hz, not %u (%#x)\n", __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE), wantHz, result);
++            return result;
++        }
++    }
++    if (IOWorkLoop *wl = getWorkLoop()) {
++        return wl->runAction([](OSObject *owner, void *id, void *, void *, void *) -> IOReturn {
++            return static_cast<NativeGopDisplay *>(owner)->selectMode_gated(unsigned(reinterpret_cast<uintptr_t>(id)));
++        }, this, reinterpret_cast<void *>(uintptr_t(timingID)));
++    }
++    return selectMode_gated(timingID);
++}
++
++IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
++{
++    uint32_t mode = 0;
++    if (!goprefresh::timingIndex(timingID, kTimingID, kPanelModes, &mode))
++        return kIOReturnBadArgument;
++    const uint32_t wantHz = sm8750dpu::kModes[mode].hz;
++    const bool rateChanged = (timingID != __atomic_load_n(&fTimingID, __ATOMIC_ACQUIRE)) ||
++                             (wantHz != __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE));
++    if (!rateChanged)
++        return publishMode(timingID);
++    setRefresh_gated(wantHz);
++    const IOReturn result = publishMode(timingID);
++    if (fVsyncEvent)
++        dpuVsyncActivity();
++    return iomfbSetDisplayRefreshProperties(this) ? result : kIOReturnNoResources;
++}
++
++IOReturn NativeGopDisplay::publishMode(unsigned int timingID)
++{
      at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
-@@ -4049,12 +4404,360 @@ public:
+     at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
+     setProperty("DisplayWidth", fVideo.v_width, 32);
+     setProperty("DisplayHeight", fVideo.v_height, 32);
++    __atomic_store_n(&fTimingID, timingID, __ATOMIC_RELEASE);
+     if (!setProperty("DPTimingModeId", timingID, 32))
+         return kIOReturnNoResources;
+-    if (fDpuNightShift)
++    if (!fDpOut && fDpuNightShift)
+         nightShiftCall("Sm8750DpuNightShiftModeSet");
+     return kIOReturnSuccess;
+ }
+ 
++IOReturn NativeGopDisplay::get_block_size(task *, unsigned int block, unsigned int *bytes)
++{
++    if (block != goprefresh::kModeBlock)
++        return kIOReturnUnsupported;
++    if (!bytes)
++        return kIOReturnBadArgument;
++    *bytes = sizeof(goprefresh::ModeBlock);
++    return kIOReturnSuccess;
++}
++
++IOReturn NativeGopDisplay::get_block(task *, unsigned int block, unsigned int offset, unsigned long long const *, unsigned int,
++                                     unsigned char *out, unsigned long bytes) const
++{
++    if (block != goprefresh::kModeBlock)
++        return kIOReturnUnsupported;
++    if (!out || offset || bytes != sizeof(goprefresh::ModeBlock))
++        return kIOReturnBadArgument;
++    const goprefresh::ModeBlock mode = {0, kColorID, __atomic_load_n(&fTimingID, __ATOMIC_ACQUIRE), {}};
++    memcpy(out, &mode, sizeof mode);
++    return kIOReturnSuccess;
++}
++
+ // AppleParavirtDisplay: dots per inch from the physical width (IOMobileFramebufferLegacy's reads "dot-pitch" of the AppleARMIODevice,
+ // which this provider is not), in integer arithmetic.
+ IOReturn NativeGopDisplay::get_dot_pitch(unsigned int *pitch)
+@@ -4049,12 +4499,361 @@ public:
  
  OSDefineMetaClassAndStructors(AppleParavirtGPU, IOService)
  
@@ -2684,7 +3009,7 @@ index 6c7c3fb..27251ea 100644
 +    }
 +    const bool allocOk = allocDpOutBuffer(w, h);
 +    if (allocOk) {
-+        fRefreshHz = (cm.hz >= 24u && cm.hz <= 240u) ? cm.hz : 60u;
++        __atomic_store_n(&fRefreshHz, (cm.hz >= 24u && cm.hz <= 240u) ? cm.hz : 60u, __ATOMIC_RELEASE);
 +        fWidthMM = (req.widthMm >= 50u && req.widthMm <= 2000u) ? req.widthMm : 527u;
 +        fHeightMM = (req.heightMm >= 50u && req.heightMm <= 2000u) ? req.heightMm : 296u;
 +        fDpOutModeCount = req.modeCount;
@@ -2773,9 +3098,10 @@ index 6c7c3fb..27251ea 100644
 +    req.strideOut = w * 4u;
 +    req.width = w;
 +    req.height = h;
-+    req.hz = fRefreshHz;
++    const uint32_t dpHz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
++    req.hz = dpHz;
 +    GOPLOG("dpout: configured %ux%u@%uHz iova=0x%08x pages=%u modes=%u name=%s\n",
-+           w, h, fRefreshHz, fDpOutIova, nPages, fDpOutModeCount, fDpOutName);
++           w, h, dpHz, fDpOutIova, nPages, fDpOutModeCount, fDpOutName);
 +    return true;
 +}
 +
@@ -2842,7 +3168,7 @@ index 6c7c3fb..27251ea 100644
 +        req->plugged = fDpOutPlugged ? 1u : 0u;
 +        req->width = uint32_t(fVideo.v_width);
 +        req->height = uint32_t(fVideo.v_height);
-+        req->hz = fRefreshHz;
++        req->hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
 +        req->iovaOut = fDpOutIova;
 +        req->strideOut = uint32_t(fPhysRowBytes);
 +        req->framesShown = fPresented;
@@ -2898,6 +3224,75 @@ index 6c7c3fb..27251ea 100644
 +    }
      return true;
  }
+diff --git a/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp b/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
+index 2a5d5e2..27f8d14 100644
+--- a/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
++++ b/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
+@@ -2043,7 +2043,7 @@ static void testRefreshContract()
+     // QuartzCore's heartbeat from displayMinRefreshInterval: value * 2^-32 seconds
+     CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / 120) < 1e-9);
+     CHECK(fixedAttributes(60, toAbs, w) && w[kMinFixed] == 0x04444444ull);
+-    for (const unsigned hz : {90u, 144u}) {
++    for (const unsigned hz : {60u, 90u, 120u, 144u, 165u}) {
+         CHECK(fixedAttributes(hz, toAbs, w));
+         CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / hz) < 1e-9);
+         CHECK(w[kMaxFixed] == w[kMinFixed] && w[kMaxAbs] == w[kMinAbs] && !w[kStepFixed] && !w[kStepAbs]);
+@@ -2073,6 +2073,47 @@ static void testRefreshContract()
+     CHECK(prev == P * 1200 && due == P * 1201);
+ }
+ 
++static void testModes()
++{
++    using namespace goprefresh;
++    // Mode 0 (120 Hz on elden) strictly scores highest across all 5 native modes.
++    for (uint32_t i = 0; i < 4; ++i)
++        CHECK(timingScore(5, i) > timingScore(5, i + 1));
++    CHECK(timingScore(5, 0) == 1005 && timingScore(5, 4) == 1001);
++
++    // timingIndex bounds: internal panel IDs [1000..1004] map to [0..4]; out-of-range and external DP IDs (2000+) are rejected.
++    uint32_t idx = 99;
++    for (uint32_t i = 0; i < 5; ++i) {
++        CHECK(timingIndex(1000 + i, 1000, 5, &idx) && idx == i);
++    }
++    CHECK(!timingIndex(999, 1000, 5, &idx));
++    CHECK(!timingIndex(1005, 1000, 5, &idx));
++    CHECK(!timingIndex(2000, 1000, 5, &idx));
++    CHECK(!timingIndex(0, 1000, 5, &idx));
++    CHECK(!timingIndex(UINT32_MAX, 1000, 5, &idx));
++
++    // IOMobileFramebufferGetDigitalOutMode (block 0x41): exact 44-byte layout for internal panel and external DP IDs.
++    CHECK(kModeBlock == 0x41);
++    for (const uint32_t tid : {1000u, 1001u, 1004u, 2000u}) {
++        const ModeBlock mode = {0, 100, tid, {}};
++        uint8_t bytes[44];
++        std::memcpy(bytes, &mode, sizeof mode);
++        for (unsigned i = 0; i < sizeof bytes; ++i) {
++            const uint8_t want = (i == 4) ? 100u : (i == 8) ? uint8_t(tid & 0xffu) : (i == 9) ? uint8_t((tid >> 8) & 0xffu) : 0u;
++            CHECK(bytes[i] == want);
++        }
++    }
++
++    // Uncompressed raster pixel clock for all 5 TB322FC modes (portrait 1904x3040 and rotated 3040x1904) + saturation clamp.
++    CHECK(rasterPixelClockHz(1904 + 276 + 32 + 32, 3040 + 26 + 4 + 330, 120) == 915552000u);
++    CHECK(rasterPixelClockHz(1904 + 100 + 32 + 32, 3040 + 26 + 4 + 50, 165) == 1064606400u);
++    CHECK(rasterPixelClockHz(1904 + 100 + 32 + 32, 3040 + 481 + 4 + 50, 144) == 1064606400u);
++    CHECK(rasterPixelClockHz(1904 + 660 + 32 + 32, 3040 + 26 + 4 + 50, 90) == 737942400u);
++    CHECK(rasterPixelClockHz(1904 + 276 + 32 + 32, 3040 + 3426 + 4 + 330, 60) == 915552000u);
++    CHECK(rasterPixelClockHz(3040 + 276 + 32 + 32, 1904 + 3426 + 4 + 330, 60) == 1148659200u);
++    CHECK(rasterPixelClockHz(10000, 10000, 165) == UINT32_MAX);
++}
++
+ // The Night Shift observer's helpers (GopColorLog.h): two's-complement S31.32 as QuartzCore sends set_matrix's words, 16.16 corrections.
+ #include "../GopColorLog.h"
+ static void testColorLog()
+@@ -2346,6 +2387,7 @@ int main()
+ {
+     testPresentationContent();
+     testRefreshContract();
++    testModes();
+     testVsyncPacing();
+     testPeriodTracker();
+     testTimedPresent();
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuCold.h b/drivers/soc/display/Sm8750Dpu/DpuCold.h
 index 36d99c3..c0518f0 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuCold.h
@@ -3351,7 +3746,7 @@ index 0000000..a0095ed
 +}  // namespace dpout
 +}  // namespace sm8750dpu
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
-index f59ca38..54603a6 100644
+index f59ca38..45f9209 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
 @@ -31,6 +31,8 @@
@@ -3435,7 +3830,27 @@ index f59ca38..54603a6 100644
    uint64_t irqCount() const { return attached ? line.count() : 0; }
    uint32_t takeIrqBits() { return __atomic_exchange_n(&sticky, 0u, __ATOMIC_ACQ_REL); }
    void vsyncArm() { seen = waiter.now(); }
-@@ -669,10 +702,12 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+@@ -464,6 +497,7 @@ IOLock *volatile gLock;
+ const OSSymbol *volatile gSymbol;
+ const OSSymbol *volatile gVsyncSymbol;
+ volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
++volatile bool gFlipFinished;       // stage 8 reached: survey and B1b ladder complete (safe for runtime mode switch)
+ volatile bool gPanelPaused;        // under gLock: no flips or watch while timing is stopped
+ sm8750irq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
+ IOService *gOwner;
+@@ -584,6 +618,11 @@ void flipInvalidateCleanEpochs()
+   gFlipper.invalidateCleanEpochs();
+ }
+ 
++bool flipReadyForMode()
++{
++  return __atomic_load_n(&gFlipFinished, __ATOMIC_ACQUIRE);
++}
++
+ uint32_t flipPendingUnderruns(bool clear)
+ {
+   const uint32_t bits = clear ? __atomic_fetch_and(&gHw.sticky, ~flip::kUnderrunBits, __ATOMIC_ACQ_REL)
+@@ -669,10 +708,12 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
      return true;
    }
    *result = kIOReturnSuccess;
@@ -3449,7 +3864,7 @@ index f59ca38..54603a6 100644
      switch (r->op) {
        case kSm8750DpuVsyncRegister:
          gVsyncCallback = r->callback;
-@@ -689,7 +724,8 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+@@ -689,7 +730,8 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
          }
          break;
        case kSm8750DpuVsyncActivity: {
@@ -3459,7 +3874,7 @@ index f59ca38..54603a6 100644
          gFlipper.vblankKeepFrames = frames;
          if (live && gFlipper.vblank.activity(frames)) {
            wr32(gHw.mdss + uintptr_t(kMdp + flip::kTopIntrClear - kMdss), flip::kVsyncIntf1);
-@@ -719,7 +755,12 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+@@ -719,7 +761,12 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
      r->seq = gVsyncSeq;
      r->irqLive = live ? 1u : 0u;
      r->active = gFlipper.vblank.enabled ? 1u : 0u;
@@ -3472,7 +3887,7 @@ index f59ca38..54603a6 100644
    return true;
  }
  
-@@ -840,6 +881,799 @@ void registerCleanSkipSysctl()
+@@ -840,6 +887,799 @@ void registerCleanSkipSysctl()
  
  }  // namespace
  
@@ -4272,6 +4687,17 @@ index f59ca38..54603a6 100644
  void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel)
  {
    using sm8750irq::bootArg;
+@@ -924,8 +1764,9 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
+     return;
+   }
+   stage(8, ready ? "B1b: serving" : "B1b: done");
++  if (ready) __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
++  __atomic_store_n(&gFlipFinished, true, __ATOMIC_RELEASE);
+   if (!ready) return;
+-  __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
+   // The watch: every sm8750-dpu-watch s while a surface is on the panel, else asleep until one is (an idle desktop on the boot
+   // framebuffer wakes nothing here).
+   for (;;) {
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.h b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
 index 5cee15c..ee9c188 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.h
@@ -4295,17 +4721,21 @@ index 5cee15c..ee9c188 100644
      out.slot = out.target.visible() ? cs : -1;
      return kSm8750DpuFlipShown;
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlipKernel.h b/drivers/soc/display/Sm8750Dpu/DpuFlipKernel.h
-index 29c38ec..8d473bf 100644
+index 29c38ec..f47a4aa 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlipKernel.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlipKernel.h
-@@ -26,6 +26,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
+@@ -26,7 +26,11 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
  // Sm8750Dpu::callPlatformFunction: true when name is "Sm8750DpuFlip" (Sm8750DpuFlipClient.h), with *result set.
  bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result);
  bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result);
 +bool dpOutFunction(const OSSymbol *name, void *request, IOReturn *result);
  IOReturn scanoutRead(Sm8750DpuScanoutRequest *request);
++void panelBandwidth(uint32_t kbps);   // Sm8750Dpu.cpp: update DRAM bandwidth vote for the active panel mode
++void refreshScanoutBandwidth();       // Sm8750Dpu.cpp: re-post current DRAM scanout bandwidth vote
++bool flipReadyForMode();              // DpuFlip.cpp: true once B1b survey/ladder finished (stage 8)
  
  // Serializes timing and PCC transactions with flips.
+ IOLock *flipTransactionLock();
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuNightShift.h b/drivers/soc/display/Sm8750Dpu/DpuNightShift.h
 index ce1692a..7f5caec 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuNightShift.h
@@ -4382,10 +4812,18 @@ index ce1692a..7f5caec 100644
  };
  
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
-index 3d59c75..913408a 100644
+index 3d59c75..42c8e67 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
-@@ -62,6 +62,10 @@
+@@ -53,6 +53,7 @@
+ #include "DpuNightShift.h"
+ #include "DpuPanel.h"
+ #include "DpuFlipKernel.h"
++#include "Sm8750DpuFlipClient.h"
+ #include "Sm8750DisplayFollow.h"
+ #include "SleepScanout.h"
+ #include "DpuCold.h"
+@@ -62,6 +63,10 @@
  using namespace sm8750dpu;
  using namespace sm8750dpu::slices;
  
@@ -4396,23 +4834,84 @@ index 3d59c75..913408a 100644
  extern "C" {
  // The kernel's RPMh transport (apps DRV-2: an ACTIVE write waits for its completion; a SLEEP write only updates the cache the
  // suspend flushes) and Sm8750Gpu's shared multimedia vote words (Sm8750MmVotes.h).
-@@ -1309,6 +1313,95 @@ bool startDisplayFollow()
+@@ -80,6 +85,7 @@ bool dpuSlicesWanted();
+ void dpuSlicesStart(IOService *dpu);
+ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
+ void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout);
++void dpuSlicesSyncSurveyBandwidth(int surveyModeIdx);
+ void scanoutBandwidth(bool on);   // Sm8750Dpu.cpp
+ 
+ namespace {
+@@ -239,6 +245,9 @@ bool premap()
+ // --------------------------------------------------------------------------------------------- requests and state
+ IOService *gService;
+ IOLock *gLock;
++unsigned gDpuModeIndex = 0;
++bool gDpuModeSwitched = false;
++IOLock *gModeLock = nullptr;
+ struct Shared {
+   bool wake = false;
+   pcc::State color;
+@@ -843,7 +852,11 @@ void worker(void *, wait_result_t)
+ }  // namespace
+ 
+ // ------------------------------------------------------------------------------------------------------------- the interface
+-void dpuSlicesReadArgs() { readSliceArgs(); }
++void dpuSlicesReadArgs()
++{
++  readSliceArgs();
++  if (!gModeLock) gModeLock = IOLockAlloc();
++}
+ 
+ bool dpuSlicesWanted()
+ {
+@@ -1309,6 +1322,141 @@ bool startDisplayFollow()
    return gDisplayFollowOk;
  }
  
 +
-+unsigned gDpuModeIndex = 0;
-+
-+bool coldSwitchMode(unsigned modeIdx, bool verifyRate = false)
++IOReturn coldSwitchModeStatus(unsigned modeIdx, bool verifyRate = false, bool requireReady = false)
 +{
 +  constexpr unsigned kModeCount = sizeof(kModes) / sizeof(kModes[0]);
-+  if (modeIdx >= kModeCount || !gSleepIntf || !gColdConfigured) return false;
-+  const char *why = "closed";
-+  const bool open = sleepClockOpen(&why);
-+  if (!open) {
-+    note("mode: refused (%u Hz): clocks not open (%s)", kModes[modeIdx].hz, why);
-+    return false;
++  if (modeIdx >= kModeCount) return kIOReturnBadArgument;
++  if (!gSleepIntf || !gColdConfigured || !gModeLock) return kIOReturnNotReady;
++  if (requireReady && !flipReadyForMode()) return kIOReturnNotReady;
++
++  IOLockLock(gModeLock);
++  const uint32_t sleepFlags = __atomic_load_n(&gSleepFlags, __ATOMIC_ACQUIRE);
++  const bool panelOff = gA.panel && ((sleepFlags & ((1u << 2) | (1u << 3) | (1u << 4))) != 0);
++  if (gSleepState.stopped || gColdOff || panelOff) {
++    IOLockUnlock(gModeLock);
++    note("mode: refused (%u Hz): panel asleep", kModes[modeIdx].hz);
++    return kIOReturnNotReady;
 +  }
++  const unsigned fromIdx = __atomic_load_n(&gDpuModeIndex, __ATOMIC_ACQUIRE);
++  if (modeIdx == fromIdx) {
++    IOLockUnlock(gModeLock);
++    return kIOReturnSuccess;
++  }
++  const char *why = "closed";
++  if (!sleepClockOpen(&why)) {
++    IOLockUnlock(gModeLock);
++    note("mode: refused (%u Hz): clocks not open (%s)", kModes[modeIdx].hz, why);
++    return kIOReturnNotReady;
++  }
++
++  const uint32_t fromKbps = scanoutKbps(kModes[fromIdx]);
++  const uint32_t toKbps = scanoutKbps(kModes[modeIdx]);
++  bool raisedBw = false;
++  if (toKbps > fromKbps) {
++    panelBandwidth(toKbps);
++    if (const int status = sm8750_bandwidth_settle()) {
++      panelBandwidth(fromKbps);
++      IOLockUnlock(gModeLock);
++      note("mode: refused (%u Hz -> %u Hz): DRAM bandwidth vote failed (rpmh %d)",
++           kModes[fromIdx].hz, kModes[modeIdx].hz, status);
++      return kIOReturnIOError;
++    }
++    raisedBw = true;
++  }
++
 +  auto *intf = reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress());
 +  const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
 +  const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
@@ -4421,8 +4920,10 @@ index 3d59c75..913408a 100644
 +  const auto stopped = sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, true, "open", st);
 +  if (!stopped.ok) {
 +    flipPanelEnd(false);
++    if (raisedBw) panelBandwidth(fromKbps);
++    IOLockUnlock(gModeLock);
 +    note("mode: stop engines failed (%s)", stopped.why);
-+    return false;
++    return kIOReturnIOError;
 +  }
 +  cold::ModeBackup backup{};
 +  const char *applyWhy = "";
@@ -4438,9 +4939,15 @@ index 3d59c75..913408a 100644
 +         kModes[modeIdx].hz, unsigned(applied), applyWhy, started.why);
 +  }
 +  flipPanelEnd(false);
-+  if (!ok) return false;
-+  __atomic_store_n(&gDpuModeIndex, modeIdx, __ATOMIC_RELAXED);
++  if (!ok) {
++    if (raisedBw) panelBandwidth(fromKbps);
++    IOLockUnlock(gModeLock);
++    return kIOReturnIOError;
++  }
++  __atomic_store_n(&gDpuModeIndex, modeIdx, __ATOMIC_RELEASE);
++  gDpuModeSwitched = true;
 +  __atomic_store_n(&gDpuActiveHz, kModes[modeIdx].hz, __ATOMIC_RELEASE);
++  if (toKbps < fromKbps) panelBandwidth(toKbps);
 +  if (verifyRate) {
 +    const auto meas = sleep_scanout::measureRateGate(
 +        rd, [](uint32_t ms) { IOSleep(ms); }, []() -> uint64_t { return ::nowUs(); },
@@ -4450,6 +4957,7 @@ index 3d59c75..913408a 100644
 +      gSleepSvc->setProperty("sm8750-dpu-mode-hz", uint64_t(kModes[modeIdx].hz), 32);
 +      if (meas.intf[0].hz) gSleepSvc->setProperty("sm8750-dpu-refresh-mhz", uint64_t(meas.intf[0].hz) * 1000u, 64);
 +    }
++    IOLockUnlock(gModeLock);
 +    note("mode: switched to mode %u (%u Hz, progFetch %#x): measured intf1=%u Hz (df=%u) intf2=%u Hz (df=%u) over %llu ms",
 +         modeIdx, kModes[modeIdx].hz, backup.newProgFetch, meas.intf[0].hz, meas.intf[0].df, meas.intf[1].hz, meas.intf[1].df,
 +         (unsigned long long)(meas.elapsedUs / 1000));
@@ -4459,20 +4967,27 @@ index 3d59c75..913408a 100644
 +      gSleepSvc->setProperty("sm8750-dpu-mode-hz", uint64_t(kModes[modeIdx].hz), 32);
 +      gSleepSvc->setProperty("sm8750-dpu-refresh-mhz", uint64_t(kModes[modeIdx].hz) * 1000u, 64);
 +    }
++    IOLockUnlock(gModeLock);
 +    note("mode: fast-switched to mode %u (%u Hz, progFetch %#x)", modeIdx, kModes[modeIdx].hz, backup.newProgFetch);
 +  }
-+  return true;
++  return kIOReturnSuccess;
++}
++
++bool coldSwitchMode(unsigned modeIdx, bool verifyRate = false)
++{
++  return coldSwitchModeStatus(modeIdx, verifyRate, false) == kIOReturnSuccess;
 +}
 +
 +int dpuModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 +{
 +  constexpr unsigned kModeCount = sizeof(kModes) / sizeof(kModes[0]);
-+  int value = int(__atomic_load_n(&gDpuModeIndex, __ATOMIC_RELAXED));
++  int value = int(__atomic_load_n(&gDpuModeIndex, __ATOMIC_ACQUIRE));
 +  const int err = sysctl_handle_int(oidp, &value, 0, req);
 +  if (err || !req->newptr) return err;
 +  if (value < 0 || unsigned(value) >= kModeCount) return EINVAL;
-+  if (unsigned(value) == __atomic_load_n(&gDpuModeIndex, __ATOMIC_RELAXED)) return 0;
-+  return coldSwitchMode(unsigned(value)) ? 0 : EIO;
++  if (unsigned(value) == __atomic_load_n(&gDpuModeIndex, __ATOMIC_ACQUIRE)) return 0;
++  const IOReturn kr = coldSwitchModeStatus(unsigned(value), false, true);
++  return kr == kIOReturnSuccess ? 0 : (kr == kIOReturnBadArgument ? EINVAL : kr == kIOReturnNotReady ? EAGAIN : EIO);
 +}
 +
 +void registerDpuModeSysctl()
@@ -4492,9 +5007,11 @@ index 3d59c75..913408a 100644
  void sleepScanoutInit(IOService *dpu)
  {
    if (!dpu || gSleepSvc || gA.level < 2) return;
-@@ -1320,6 +1413,12 @@ void sleepScanoutInit(IOService *dpu)
+@@ -1319,7 +1467,14 @@ void sleepScanoutInit(IOService *dpu)
+   gSleepGcc = sleepMap(sleep_scanout::kGccDispPage, sleep_scanout::kGccDispPageSize, true);
    gSleepDispcc = sleepMap(sleep_scanout::kDispccPage, sleep_scanout::kDispccPageSize, true);
    gSleepIntf = sleepMap(sleep_scanout::kIntfPage, sleep_scanout::kIntfPageSize, false);
++  if (!gModeLock) gModeLock = IOLockAlloc();
    if (gSleepOn) coldInit();
 +  if (gColdConfigured) {
 +    registerDpuModeSysctl();
@@ -4505,6 +5022,65 @@ index 3d59c75..913408a 100644
    dpu->setProperty("IOPlatformSleepAction", sleep_scanout::kPlatformActionPriority, 32);
    dpu->setProperty("IOPlatformWakeAction", sleep_scanout::kPlatformActionPriority, 32);
    gSleepProbeLock = IOLockAlloc();
+@@ -1345,6 +1500,7 @@ void sleepScanoutPreSleep()
+     return;
+   }
+   if (!gSleepIntf) { gSleepScanoutStopped = false; publishScanout(gSleepSvc); return; }
++  if (gModeLock) IOLockLock(gModeLock);
+   const char *why = "closed";
+   const bool open = sleepClockOpen(&why);
+   auto *intf = reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress());
+@@ -1357,12 +1513,14 @@ void sleepScanoutPreSleep()
+   publishScanout(gSleepSvc);
+   note("sleep scanout: %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
+   if (out.ok) coldSleep(gSleepState.seq);
++  if (gModeLock) IOLockUnlock(gModeLock);
+ }
+ 
+ void sleepScanoutPostResume()
+ {
+   if (!gSleepSvc) return;
+   if (gSleepOn) {
++    if (gModeLock) IOLockLock(gModeLock);
+     gSleepExternalActive = false;
+     if (gSleepState.stopped) {
+       bool rebuilt = false;
+@@ -1382,11 +1540,24 @@ void sleepScanoutPostResume()
+     }
+     gSleepScanoutStopped = gSleepState.stopped;
+     publishScanout(gSleepSvc);
++    if (gModeLock) IOLockUnlock(gModeLock);
+   }
+   sleepProbeEnqueue(&gWakePending);
+ }
+ }  // namespace
+ 
++void dpuSlicesSyncSurveyBandwidth(int surveyModeIdx)
++{
++  constexpr unsigned kModeCount = sizeof(kModes) / sizeof(kModes[0]);
++  if (gModeLock) IOLockLock(gModeLock);
++  const int activeIdx = gDpuModeSwitched
++                            ? int(__atomic_load_n(&gDpuModeIndex, __ATOMIC_ACQUIRE))
++                            : (surveyModeIdx >= 0 && unsigned(surveyModeIdx) < kModeCount ? surveyModeIdx : -1);
++  if (activeIdx >= 0) panelBandwidth(scanoutKbps(kModes[activeIdx]));
++  else refreshScanoutBandwidth();
++  if (gModeLock) IOLockUnlock(gModeLock);
++}
++
+ void dpuSlicesStart(IOService *dpu)
+ {
+   const bool wantSlices = dpuSlicesWanted() && gA.level && !gService;
+@@ -1434,6 +1605,10 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
+ {
+   if (name && name->isEqualTo("IOPlatformSleepAction")) { sleepScanoutPreSleep(); *result = kIOReturnSuccess; return true; }
+   if (name && name->isEqualTo("IOPlatformWakeAction")) { sleepScanoutPostResume(); *result = kIOReturnSuccess; return true; }
++  if (name && name->isEqualTo(kSm8750DpuModeFunction)) {
++    *result = coldSwitchModeStatus(unsigned(uintptr_t(p1)), false, true);
++    return true;
++  }
+   if (!name) return false;
+   if (!gLock) {
+     if (!gA.panel || !name->isEqualTo("Sm8750DpuPanel")) return false;
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuSlices.h b/drivers/soc/display/Sm8750Dpu/DpuSlices.h
 index acb9c83..4ef89c9 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuSlices.h
@@ -4617,10 +5193,69 @@ index 6b52ab3..97d1dbb 100644
  void survey(Survey &s, Load load)
  {
 diff --git a/drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp b/drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp
-index 9293d79..32ea83c 100644
+index 9293d79..1af2455 100644
 --- a/drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/Sm8750Dpu.cpp
-@@ -757,6 +757,7 @@ IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *
+@@ -50,6 +50,7 @@ void dpuSlicesReadArgs();
+ void dpuSlicesStart(IOService *dpu);
+ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
+ void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout);
++void dpuSlicesSyncSurveyBandwidth(int surveyModeIdx);
+ 
+ extern "C" {
+ // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
+@@ -59,17 +60,38 @@ volatile int32_t sm8750_dpu_stage = 0;
+ extern volatile uint32_t sm8750_gcc_vote_owner;
+ }
+ 
+-// The DRAM bandwidth of the scanout, by the mode it runs in: before the survey knows that, the most demanding one.
++// The DRAM bandwidth of the panel's scanout, by the mode it runs in: before the survey knows that, the most demanding one. The panel's
++// worker says when it stops and starts, whoever changes the mode what it needs.
++static IOLock *gBandwidthLock;
+ static bool gScanning = true;
+ static constinit uint32_t gScanoutKbps = [] {
+   uint32_t most = 0;
+   for (const Mode &m : kModes) most = scanoutKbps(m) > most ? scanoutKbps(m) : most;
+   return most;
+ }();
++static void voteScanout()
++{
++  sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, gScanning ? gScanoutKbps : 0, gScanning ? kScanoutPeakKbps : 0);
++}
+ void scanoutBandwidth(bool on)
+ {
+-  __atomic_store_n(&gScanning, on, __ATOMIC_RELEASE);
+-  sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, on ? __atomic_load_n(&gScanoutKbps, __ATOMIC_ACQUIRE) : 0, on ? kScanoutPeakKbps : 0);
++  if (gBandwidthLock) IOLockLock(gBandwidthLock);
++  gScanning = on;
++  voteScanout();
++  if (gBandwidthLock) IOLockUnlock(gBandwidthLock);
++}
++void sm8750dpu::panelBandwidth(uint32_t kbps)
++{
++  if (gBandwidthLock) IOLockLock(gBandwidthLock);
++  gScanoutKbps = kbps;
++  voteScanout();
++  if (gBandwidthLock) IOLockUnlock(gBandwidthLock);
++}
++void sm8750dpu::refreshScanoutBandwidth()
++{
++  if (gBandwidthLock) IOLockLock(gBandwidthLock);
++  voteScanout();
++  if (gBandwidthLock) IOLockUnlock(gBandwidthLock);
+ }
+ 
+ namespace {
+@@ -728,6 +750,8 @@ IOService *Sm8750Dpu::probe(IOService *provider, SInt32 *score)
+ bool Sm8750Dpu::start(IOService *provider)
+ {
+   if (!IOService::start(provider)) return false;
++  gBandwidthLock = IOLockAlloc();
++  if (!gBandwidthLock) return false;
+   note("start: sm8750-dpu=%u smmu=%u measure=%u ms delay=%u repeat=%u samples=%u (MDSS %#llx, DPU %#llx, DSI %#llx/%#llx)", gArgs.level,
+        gArgs.smmu, gArgs.measure, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kMdss, (unsigned long long)kMdp,
+        (unsigned long long)kDsi[0], (unsigned long long)kDsi[1]);
+@@ -757,6 +781,7 @@ IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *
    IOReturn result = kIOReturnUnsupported;
    if (flipFunction(name, p1, p2, &result)) return result;
    if (vsyncFunction(name, p1, &result)) return result;
@@ -4628,7 +5263,7 @@ index 9293d79..32ea83c 100644
    if (name && name->isEqualTo(kSm8750DpuScanoutFunction))
      return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1));
    if (name && name->isEqualTo("IOPlatformSleepAction")) {
-@@ -797,7 +798,7 @@ void Sm8750Dpu::run()
+@@ -797,7 +822,7 @@ void Sm8750Dpu::run()
    reportClocks(s.clocks);
    if (s.clocks.readable) {
      stage(2, "MDSS, DPU and DSI registers (read only)");
@@ -4637,18 +5272,36 @@ index 9293d79..32ea83c 100644
      reportTop(s);
      reportPipes(s);
      reportCtls(s);
+@@ -808,9 +833,8 @@ void Sm8750Dpu::run()
+     reportDsi(s);
+     reportColdImage(s);
+     reportColdWords(s);
+-    if (const int m = s.dsiRead[0] ? matchMode(viewDsi(s.dsi[0]), true) : -1; m >= 0)
+-      __atomic_store_n(&gScanoutKbps, scanoutKbps(kModes[m]), __ATOMIC_RELEASE);
+-    scanoutBandwidth(__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE));
++    const int m = s.dsiRead[0] ? matchMode(viewDsi(s.dsi[0]), true) : -1;
++    dpuSlicesSyncSurveyBandwidth(m);
+   } else {
+     stage(2, "MDSS, DPU and DSI skipped: the gate is closed (docs/drivers/dpu.md section 8: the next step)");
+   }
 diff --git a/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h b/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
-index 62b8ce1..79f329d 100644
+index 62b8ce1..f9b7bbd 100644
 --- a/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
 +++ b/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
-@@ -52,6 +52,7 @@ struct Sm8750DpuVsyncRequest {
+@@ -52,8 +52,13 @@ struct Sm8750DpuVsyncRequest {
    uint64_t seq;                 // monotonic hardware vsync sequence number
    uint32_t irqLive;             // 1 if Sm8750Dpu is serving, not paused, and SPI 83 vsync IRQ is live
    uint32_t active;              // 1 if INTF1 vsync IRQ is currently enabled
 +  const volatile uint32_t *activeHzPtr;  // live Sm8750Dpu active refresh Hz (atomic)
  };
  
++// The panel's refresh rate: p1 is the mode's place in the board's kModes, a video-mode panel's. Returns kIOReturnSuccess once the panel is
++// scanned out in it, else it runs as before; kIOReturnNotReady while it is asleep or before B1b is ready.
++#define kSm8750DpuModeFunction "Sm8750DpuMode"
++
  // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
+ // surface, wiring and CPU map are held; that nobody draws into the surface meanwhile is the caller's to see to.
+ // A null surface selects the boot framebuffer.
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_dpout_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_dpout_host.cpp
 new file mode 100644
 index 0000000..3e684e0
@@ -4961,6 +5614,145 @@ index a0a8a14..c28358e 100644
  }
  
  static void testState()
+diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp
+index 1c242fa..022ee1d 100644
+--- a/drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp
++++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp
+@@ -1,13 +1,16 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // The panel's refresh is the boot chain's: no slice changes it. Its modes differ in pixel clock (DpuColdLink.h), so a porch switch
+ // cannot reach them. The store guard refuses the timing words a switch would write, and the old switch arguments start no slice.
++#include "DpuCold.h"
+ #include "DpuSliceArgs.h"
+ #include "DpuSlices.h"
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <initializer_list>
++#include <map>
+ #include <utility>
++#include <vector>
+ 
+ using namespace sm8750dpu;
+ using namespace sm8750dpu::slices;
+@@ -120,8 +123,117 @@ static void testArgs()
+   CHECK(args({{"sm8750-dpu", "2"}, {"sm8750-dpu-modes", "144"}}).ahbVote == 0);   // no slice that writes: no vote
+ }
+ 
++static void testPanelModes()
++{
++  constexpr unsigned n = sizeof(kModes) / sizeof(kModes[0]);
++  CHECK(n >= 1);
++  // 120 Hz MUST remain mode index 0 (UEFI default & NativeGopDisplay kTimingID + 0).
++  CHECK(kModes[0].hz == 120);
++  for (unsigned i = 0; i < n; ++i) CHECK(scanoutKbps(kModes[i]) > 0);
++
++  if (kPanelWidth == 1904 && kPanelHeight == 3040) {
++    // TB322FC (CSOT PP8807HB1-1): verify all 5 native modes in exact order with unified pixel clock.
++    constexpr unsigned expectedHz[5] = {120, 165, 144, 90, 60};
++    CHECK(n == 5);
++    for (unsigned i = 0; i < n && i < 5; ++i) {
++      CHECK(kModes[i].hz == expectedHz[i]);
++      CHECK(cold::samePixelClock(kModes[0], kModes[i]));
++    }
++    // Verify DRAM bandwidth ordering: 144/165 Hz need higher DRAM vote than 120 Hz, 90 Hz needs lower.
++    CHECK(scanoutKbps(kModes[1]) > scanoutKbps(kModes[0]));
++    CHECK(scanoutKbps(kModes[2]) > scanoutKbps(kModes[0]));
++    CHECK(scanoutKbps(kModes[3]) < scanoutKbps(kModes[0]));
++
++    struct MockColdIo {
++      std::map<uint64_t, uint32_t> reg;
++      std::vector<uint64_t> writes;
++      unsigned refused = 0;
++      uint32_t rd(uint64_t pa) const
++      {
++        const auto it = reg.find(pa);
++        return it == reg.end() ? 0u : it->second;
++      }
++      bool wr(uint64_t pa, uint32_t v, int = -1)
++      {
++        if (!cold::storeAllowed(pa)) {
++          ++refused;
++          return false;
++        }
++        writes.push_back(pa);
++        reg[pa] = v;
++        return true;
++      }
++      void delayUs(uint32_t) {}
++    };
++
++    auto seedMode = [](MockColdIo &io, const Mode &m) {
++      cold::Image im{};
++      CHECK(cold::image(m, &im));
++      for (unsigned l = 0; l < 2; ++l) {
++        io.reg[kDsi[l] + kDsiCtrl] = 0x77u;
++        io.reg[kDsi[l] + kDsiClkCtrl] = 0x23fu;
++        io.reg[kDsi[l] + kDsiActiveH] = im.dsi.activeH;
++        io.reg[kDsi[l] + kDsiActiveV] = im.dsi.activeV;
++        io.reg[kDsi[l] + kDsiTotal] = im.dsi.total;
++        io.reg[kDsi[l] + kDsiActiveHsync] = im.dsi.activeHsync;
++        io.reg[kDsi[l] + kDsiVsyncVpos] = im.dsi.vsyncVpos;
++        io.reg[intfReg(l + 1, kIntfConfig)] = 0x80800000u;
++        io.reg[intfReg(l + 1, kIntfHsyncCtl)] = im.intf.hsyncCtl;
++        io.reg[intfReg(l + 1, kIntfVsyncPeriod)] = im.intf.vsyncPeriod;
++        io.reg[intfReg(l + 1, kIntfVsyncWidth)] = im.intf.vsyncWidth;
++        io.reg[intfReg(l + 1, kIntfDispVStart)] = im.intf.dispVStart;
++        io.reg[intfReg(l + 1, kIntfDispVEnd)] = im.intf.dispVEnd;
++        io.reg[intfReg(l + 1, kIntfDispHctl)] = im.intf.dispHctl;
++        io.reg[intfReg(l + 1, kIntfDataHctl)] = im.intf.dataHctl;
++        io.reg[intfReg(l + 1, kIntfProgFetch)] = im.intf.vsyncPeriod - 20u * im.timing.htotal;
++      }
++    };
++
++    // Exhaustive 5x4 pairwise switch + rollback verification across all 5 TB322FC refresh rates.
++    for (unsigned a = 0; a < n; ++a) {
++      for (unsigned b = 0; b < n; ++b) {
++        if (a == b) continue;
++        MockColdIo io;
++        seedMode(io, kModes[a]);
++        const auto before = io.reg;
++        cold::ModeBackup bk{};
++        const char *why = "";
++        CHECK(cold::applyModeTiming(io, kModes[b], &bk, &why));
++        CHECK(io.refused == 0 && bk.valid && bk.targetHz == kModes[b].hz);
++
++        cold::Image imb{};
++        CHECK(cold::image(kModes[b], &imb));
++        for (unsigned l = 0; l < 2; ++l) {
++          CHECK(io.rd(kDsi[l] + kDsiActiveH) == imb.dsi.activeH);
++          CHECK(io.rd(kDsi[l] + kDsiActiveV) == imb.dsi.activeV);
++          CHECK(io.rd(kDsi[l] + kDsiTotal) == imb.dsi.total);
++          CHECK(io.rd(intfReg(l + 1, kIntfHsyncCtl)) == imb.intf.hsyncCtl);
++          CHECK(io.rd(intfReg(l + 1, kIntfVsyncPeriod)) == imb.intf.vsyncPeriod);
++          CHECK(io.rd(intfReg(l + 1, kIntfDispVStart)) == imb.intf.dispVStart);
++          CHECK(io.rd(intfReg(l + 1, kIntfDispVEnd)) == imb.intf.dispVEnd);
++          const uint32_t pf = io.rd(intfReg(l + 1, kIntfProgFetch));
++          CHECK(pf > imb.intf.dispVEnd && pf < imb.intf.vsyncPeriod);
++        }
++        // Must NEVER touch external DP (CTL1, LM4, DMA0, INTF0) or HW cursor pipes (DMA4, DMA5).
++        for (uint64_t pa : io.writes) {
++          CHECK(pa < ctlReg(1, 0) || pa >= ctlReg(2, 0));
++          CHECK(pa < intfReg(0, 0) || pa >= intfReg(1, 0));
++          CHECK(pa < kMdp + kLmBase + 4 * kLmStride || pa >= kMdp + kLmBase + 5 * kLmStride);
++          CHECK(pa < kMdp + kPipes[4].base || pa >= kMdp + kPipes[4].base + 0x400);
++          CHECK(pa < kMdp + kPipes[8].base || pa >= kMdp + kPipes[9].base + 0x400);
++        }
++
++        // Rollback restores every original DSI/INTF register bit-for-bit.
++        CHECK(cold::restoreModeTiming(io, bk) && io.refused == 0);
++        for (const auto &[pa, val] : before) CHECK(io.rd(pa) == val);
++      }
++    }
++  }
++}
++
+ int main()
+ {
++  testPanelModes();
+   testGuard();
+   testArgs();
+   std::printf(failures ? "Sm8750Dpu refresh host tests: %d failures\n" : "Sm8750Dpu refresh host tests: all passed\n", failures);
 diff --git a/drivers/soc/display/dpu/board-header.py b/drivers/soc/display/dpu/board-header.py
 index caedb2a..447a7f3 100644
 --- a/drivers/soc/display/dpu/board-header.py

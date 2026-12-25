@@ -29,7 +29,7 @@
 </div>
 
 > **Stock Green Bootloader Lock preserved**, all factory protected partitions untouched, and 100% reversible back to stock Android anytime.  
-> Latest verified build: **`636d5575`** (upstream `v0.15.0` TurnipMetal + backports · 193-file patch series · `32/32` live selfcheck PASS)
+> Latest verified build: **`c07917cb`** (upstream `v0.15.0` TurnipMetal + native System Settings 5-Hz / DP audio / UFS 4.1 pri-93 / Wi-Fi 1-copy TX / DVFS & thermal smooth · 219-file patch series · `33/33` live selfcheck PASS)
 
 ---
 
@@ -46,14 +46,14 @@
 
 | Feature | Status | Real-World Experience |
 | --- | :---: | --- |
-| **External 2K Display (USB-C DP Dual-Screen)** | ✅ Works | Plug-and-play native `2560×1440@60Hz` extended display over the long-edge USB-C port with 100% hardware zero-copy scanout, physical hotplug, and safe docked lock-screen handling |
-| **3K 165Hz Display, Night Shift & Auto-Rotate** | ✅ Works | Native `3040×1904` 16:10 Retina with hardware zero-copy flip and hardware cursor, 60–165Hz adaptive refresh, hardware Night Shift, auto-brightness, and 4-way auto-rotation with rotation lock |
+| **External 2K Display (USB-C DP Video & Audio)** | ✅ Works | Plug-and-play native `2560×1440@60Hz` zero-copy dual-screen; in-kernel DP audio driver ready (Gate A unplugged PASS; Gate B playback pending audio-capable DP monitor) |
+| **3K 165Hz Display, Night Shift & Auto-Rotate** | ✅ Works | Native `3040×1904` Retina with zero-copy flip & HW cursor, **native System Settings 60/90/120/144/165Hz switching (persists across `s2idle`)**, Smart VRR, Night Shift, ALS & 4-way rotate |
 | **GPU Acceleration & 4K Hardware Video** | ✅ Works | Adreno 830 **TurnipMetal** (`device_type=sgx`, 45 ms open, 1.88 TFLOPS) & Iris VPU 3.5 4K 10-bit HEVC zero-copy decode/encode (Open-GOP seek fix) |
 | **Multi-Touch, Touch Keyboard & Stylus** | ✅ Works | **QUPv3 GENI SE4 SE-DMA 16 MHz** (`1058→101 µs` read, `408→131 ms` cold-wake, palm rejection) + **EldenKeyboard `v3.4`** + **AP501U** stylus (4095 pressure) |
 | **Stereo Speakers, Dual Mics & Dual Cameras** | ✅ Works | Dual stereo speakers & mics; Front 8 MP & Rear 12.5 MP 30 fps CMIO cameras with **Rear GT9764 VCM AF (NEON CDAF)**, **runtime EEPROM LSC/AWB/AF cal**, & **5-CCT NEON Chromatix**, zero leak |
-| **Wi-Fi 6, Bluetooth 6 & UFS 4.1 Storage** | ✅ Works | 5 GHz WPA3 Wi-Fi 6 (PCIe0 MSI + DTIM stick PS fix, SMB) & BT 6 (BLE subrating disabled); UFS 4.1 **WriteBooster** + Hibern8 guard (`2.10–2.35 GB/s` write) |
-| **USB-C Hubs & Dual-Port Fast Charging** | ✅ Works | Long-edge USB-C hosts docks, mice, drives, and external monitors; both ports support stock 68 W PD/PPS charging (~50 W net into battery) with simultaneous hub + power |
-| **Deep Sleep, Charge Protection & On-Device OTA** | ✅ Works | Instant deep sleep & wake; zero UCSI/thermal flapping; low-wakeup menu bar for 80%/bypass charge limits, firmware limit unlock, & thermals; atomic on-device OTA with UEFI rollback |
+| **Wi-Fi 6, Bluetooth 6 & UFS 4.1 Storage** | ✅ Works | 5 GHz WPA3 Wi-Fi 6 (PCIe0 MSI + 1-copy direct-DMA TX `259.6 Mbps` + idle tick) & BT 6; UFS 4.1 **WriteBooster** + pri-93 delivery pool (Q16 `140K IOPS`, `irq2cb 12.4 µs`) |
+| **USB-C Hubs, Debugging & Fast Charging** | ✅ Works | Long-edge USB-C hosts hubs, storage, USB Ethernet/serial debug ([USB Debug Spec](docs/USB_HOST_DEBUG_SPEC.md); USB 3.0 deferred to `v0.16.0`); both ports support stock 68 W PD/PPS (~50 W net) |
+| **Deep Sleep, Thermal Tuning & On-Device OTA** | ✅ Works | Instant deep sleep & wake; idle DVFS churn `-48.6%`, sustained CPU sawtooth `-62.5%`; menu bar for Smart VRR & 80%/bypass charge limits; atomic on-device OTA with UEFI rollback |
 | **Dual Linear Haptics & Rear Torch** | ✅ Works | Dual X-axis linear haptics (`elden-haptic`) and 4-level rear LED torch controlled directly from the menu bar |
 | **Built-In microSD Reader** | 🚧 Driver Ready | Read-only storage driver and hotplug detection are live; pending physical TF card mount test |
 
@@ -102,7 +102,7 @@ Pre-built macOS companion apps are ready on [Releases](https://github.com/chenyu
 Using Claude Code, Cursor, Codex, Antigravity, or Gemini CLI? Paste this prompt so your agent reads the hardware safety redlines and guides you step by step:
 
 ```text
-Help me set up or update native macOS (v0.15.0 / 636d5575) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
+Help me set up or update native macOS (v0.15.0 / c07917cb) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
 First read SECURITY.md, docs/DEVELOPERS.md, config/elden_config.toml, and config/pitfall_registry.toml. Strictly enforce the LUN0 sda1..sda15 no-write redline, pass check_firmware_pins.py and verify_release.py before any flashing, and guide me step by step.
 ```
 
@@ -119,7 +119,7 @@ First read SECURITY.md, docs/DEVELOPERS.md, config/elden_config.toml, and config
 
 ## Developers & Structured Specs
 
-Hardware specs, partition layouts, all 54 automated hardware-pitfall guards, 106 experiment records, and 91+9 gate unit tests are maintained as structured configs:
+Hardware specs, partition layouts, all 55 automated hardware-pitfall guards, 112 experiment records, and 92+9 gate unit tests are maintained as structured configs:
 
 - **Developer guide**: [docs/DEVELOPERS.md](docs/DEVELOPERS.md)
 - **Board spec & single source of truth**: [boards/elden/board.toml](boards/elden/board.toml) · [config/elden_config.toml](config/elden_config.toml)

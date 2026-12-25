@@ -301,6 +301,21 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                 except ValueError:
                     errors.append(f"Unparseable sm8750-sleep-wake={wake_toks[0]}")
 
+        # Hard invariant (Pitfall #55): block known boot-arg typo 'sm8750-sleep-max-s=...'
+        # (XNU parses 'sm8750-sleep-max=<seconds>'; '-s' silently leaves max=0 s unlimited sleep!).
+        if any(t.startswith("sm8750-sleep-max-s=") for t in tokens):
+            errors.append(
+                "FORBIDDEN: boot-arg typo 'sm8750-sleep-max-s=...' is silently ignored by XNU "
+                "(leaves max=0 s unlimited sleep); use exact 'sm8750-sleep-max=<seconds>'"
+            )
+
+        # Hard invariant (Wave 11 UFS 4.1 delivery pool): validate native-ufs-deliver mode in {0, 1, 2}.
+        ufs_dlv_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("native-ufs-deliver=")]
+        if ufs_dlv_toks and ufs_dlv_toks[0] not in ("0", "1", "2"):
+            errors.append(
+                f"FORBIDDEN: unsupported native-ufs-deliver={ufs_dlv_toks[0]} (only 0, 1, or 2 allowed)"
+            )
+
         # Hard invariant (Perf P2/P3 / Pitfall #43): sm8750-gpu-llcc=1 (SCID 9/11) must keep
         # sm8750-llcc-island-live=1 (SCID 12 s2idle protection, P-NEG-1), sm8750-gpu-cohtest=1
         # (proves SMMU IO coherence for GPU-writable shared buffers), and sm8750-power-delay>=20

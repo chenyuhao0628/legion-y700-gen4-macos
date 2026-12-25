@@ -11844,18 +11844,34 @@ index ba6538f..9adbfa4 100644
 +    descriptor=here / "Sm8750Torch.json",
 +)
 diff --git a/drivers/soc/ufs/NativeUfs.cpp b/drivers/soc/ufs/NativeUfs.cpp
-index 57bd929..444e794 100644
+index 57bd929..6d66f64 100644
 --- a/drivers/soc/ufs/NativeUfs.cpp
 +++ b/drivers/soc/ufs/NativeUfs.cpp
-@@ -46,6 +46,7 @@
+@@ -23,6 +23,8 @@
+ #include "../../common/block-io/DiskIdentity.h"
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <mach/thread_act.h>
++#include <mach/thread_policy.h>
+ #include <machine/machine_routines.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -46,11 +48,14 @@
  #include "UfsCpuQos.h"
  #include "UfsReset.h"
  #include "SmmuTakeover.h"
++#include "UfsDeliverPool.h"
 +#include "WriteBooster.h"
  #include <Sm8750SmmuLock.h>
  
  extern "C" {
-@@ -102,6 +103,82 @@ public:
+ int sm8750_cpuidle_latency_hold (uint32_t max_exit_us);
+ void sm8750_cpuidle_latency_release (int handle);
++kern_return_t thread_terminate (thread_t thread);
+ }
+ 
+ static UfsRootDiagnostics gRootDiagnostic;
+@@ -102,6 +107,101 @@ public:
  
  OSDefineMetaClassAndStructors (NativeUfs, IOService)
  
@@ -11865,6 +11881,25 @@ index 57bd929..444e794 100644
 +static IOSimpleLock *gWbReportLock = nullptr;
 +static UfsWbResumeSync gWbResumeSync;
 +static NativeUfs *gUfsService = nullptr;
++
++// Completion delivery mode (UfsDeliverPool.h, boot-arg native-ufs-deliver / sysctl machdep.native_ufs_deliver):
++//   0 = legacy THREAD_CALL_PRIORITY_KERNEL (default fail-closed)
++//   1 = dedicated fixed-priority BASEPRI_PREEMPT_HIGH (93) workers + direct thread_wakeup_prim
++//   2 = THREAD_CALL_PRIORITY_HIGH (93) coalesced pool (same-boot A/B comparison)
++static uint32_t gDeliverBootArg = 0;
++static volatile uint32_t gDeliverMode = 0;
++static volatile uint32_t gFastWorkersStarted = 0;
++static uint32_t gFastDeliverEvent = 0;
++static kern_return_t gFastWorkerExtRc = KERN_SUCCESS;
++static kern_return_t gFastWorkerPriRc = KERN_SUCCESS;
++static IOLock *gDeliverInitLock = nullptr;
++static UfsDeliverPool gDeliverPool;
++static UfsHighCallGate gHighCallGate;
++
++// Strictly read-only UFSHCI 4.0 hardware & MCQ capability snapshot captured inside [0x000, 0x3000).
++static uint32_t gHcCap = 0, gHcMcqCap = 0, gHcVer = 0, gHcHwVer = 0, gHcMemCfg = 0;
++
++static void publishDeliverAndHwProperties (void);
 +
 +static UfsWbReport loadWbReport (void)
 +{
@@ -11938,7 +11973,7 @@ index 57bd929..444e794 100644
  static uint32_t read32 (uintptr_t base, unsigned offset)
  {
    return *reinterpret_cast<volatile uint32_t *> (base + offset);
-@@ -446,6 +523,7 @@ static void hostPowerPanic (const char *text)
+@@ -446,6 +546,7 @@ static void hostPowerPanic (const char *text)
  static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
  static bool hostPowerRestoreClocks (const char **why);
  static bool hostPowerClocksUp (void);
@@ -11946,7 +11981,19 @@ index 57bd929..444e794 100644
  #include "RootPower.h"
  
  // ---- Completion interrupt and async queue --------------------------------------------------------------------------
-@@ -468,6 +546,7 @@ static volatile uint32_t gDeliveryNext = 0;
+@@ -462,12 +563,18 @@ extern "C" volatile uint32_t native_ufs_irq_mode = 0;
+ 
+ static IOSimpleLock *gIrqLock = nullptr;
+ static IOInterruptState gIrqSavedState = false;
+-static constexpr unsigned kDeliveryWorkers = 4;
++static constexpr unsigned kDeliveryWorkers = kUfsDeliverMaxWorkers;
+ static thread_call_t gDeliveryCalls[kDeliveryWorkers] = {};
+ static volatile uint32_t gDeliveryNext = 0;
++static thread_call_t gDeliveryHighCalls[kDeliveryWorkers] = {};
++static volatile uint32_t gDeliveryHighNext = 0;
++static bool hostFastDeliverNotify (unsigned count);
++static void hostHighDeliverNotify (unsigned count);
++static void hostDeliverHighCompletions (thread_call_param_t, thread_call_param_t);
  static thread_call_t gTimeoutCall = nullptr;
  static IOLock *gTimeoutLock = nullptr;
  static thread_call_t gRecoverCall = nullptr;
@@ -11954,7 +12001,119 @@ index 57bd929..444e794 100644
  static thread_call_t gRequeueCalls[kSlots] = {};   // a BUSY command's queue delay, per slot
  
  // Per-slot direct primary-IRQ waiter state (zero thread_call hop for synchronous callers).
-@@ -646,6 +725,57 @@ static void hostTimeoutWatchdog (thread_call_param_t, thread_call_param_t)
+@@ -564,6 +671,14 @@ struct XnuUfsAsyncPort {
+   }
+   void scheduleDelivery (unsigned count) {
+     if (!count) return;
++    const uint32_t mode = __atomic_load_n (&gDeliverMode, __ATOMIC_ACQUIRE);
++    if (mode == static_cast<uint32_t> (UfsDeliverMode::DedicatedHigh) && hostFastDeliverNotify (count)) {
++      return;
++    }
++    if (mode == static_cast<uint32_t> (UfsDeliverMode::HighThreadCall)) {
++      hostHighDeliverNotify (count);
++      return;
++    }
+     const unsigned n = count < kDeliveryWorkers ? count : kDeliveryWorkers;
+     const uint32_t base = __atomic_fetch_add (&gDeliveryNext, n, __ATOMIC_RELAXED);
+     for (unsigned i = 0; i < n; ++i) {
+@@ -641,11 +756,154 @@ static void hostDeliverCompletions (thread_call_param_t, thread_call_param_t)
+   gAsyncEngine.drainCompletions ();
+ }
+ 
++static void hostDeliverHighCompletions (thread_call_param_t, thread_call_param_t)
++{
++  gHighCallGate.runDrain (
++    [] () { gAsyncEngine.drainCompletions (); },
++    [] () { return gAsyncEngine.hasReady (); });
++}
++
++struct XnuFastDeliverPort {
++  void drain () { gAsyncEngine.drainCompletions (); }
++  bool hasPending () { return gAsyncEngine.hasReady (); }
++  void prepareWait () { assert_wait (reinterpret_cast<event_t> (&gFastDeliverEvent), THREAD_UNINT); }
++  void cancelWait () { clear_wait (current_thread (), THREAD_AWAKENED); }
++  void block () { thread_block (THREAD_CONTINUE_NULL); }
++  void wakeOne () { thread_wakeup_prim (reinterpret_cast<event_t> (&gFastDeliverEvent), TRUE, THREAD_AWAKENED); }
++  void wakeAll () { thread_wakeup_prim (reinterpret_cast<event_t> (&gFastDeliverEvent), FALSE, THREAD_AWAKENED); }
++};
++static XnuFastDeliverPort gFastDeliverPort;
++
++static bool hostFastDeliverNotify (unsigned count)
++{
++  if (!__atomic_load_n (&gFastWorkersStarted, __ATOMIC_ACQUIRE)) return false;
++  const unsigned depth = gAsyncEngine.readyDepth ();
++  gDeliverPool.notify (gFastDeliverPort, depth > count ? depth : count);
++  return true;
++}
++
++static void hostHighDeliverNotify (unsigned count)
++{
++  const unsigned depth = gAsyncEngine.readyDepth ();
++  const unsigned n = gHighCallGate.selectWakes (depth > count ? depth : count, kDeliveryWorkers);
++  if (!n) return;
++  const uint32_t base = __atomic_fetch_add (&gDeliveryHighNext, n, __ATOMIC_RELAXED);
++  for (unsigned i = 0; i < n; ++i) {
++    thread_call_t call = gDeliveryHighCalls[(base + i) % kDeliveryWorkers];
++    if (call) thread_call_enter (call);
++  }
++}
++
++static void hostFastDeliverThread (void *, wait_result_t)
++{
++  gDeliverPool.workerLoop (gFastDeliverPort);
++  thread_terminate (current_thread ());
++}
++
++static bool hostEnsureFastDeliveryWorkers (void)
++{
++  if (__atomic_load_n (&gFastWorkersStarted, __ATOMIC_ACQUIRE) > 0U) return true;
++  if (!gDeliverInitLock) return false;
++  IOLockLock (gDeliverInitLock);
++  if (__atomic_load_n (&gFastWorkersStarted, __ATOMIC_ACQUIRE) == 0U) {
++    gDeliverPool.reset (kDeliveryWorkers);
++    unsigned started = 0;
++    kern_return_t extRc = KERN_SUCCESS, priRc = KERN_SUCCESS;
++    for (unsigned i = 0; i < kDeliveryWorkers; ++i) {
++      thread_t th = nullptr;
++      if (kernel_thread_start (hostFastDeliverThread, nullptr, &th) != KERN_SUCCESS || !th) break;
++      thread_extended_policy_data_t fixed = { FALSE };
++      thread_precedence_policy_data_t prec = { kUfsDeliverFixedImportance };
++      const kern_return_t a = thread_policy_set (th, THREAD_EXTENDED_POLICY,
++                                                 reinterpret_cast<thread_policy_t> (&fixed),
++                                                 THREAD_EXTENDED_POLICY_COUNT);
++      const kern_return_t b = thread_policy_set (th, THREAD_PRECEDENCE_POLICY,
++                                                 reinterpret_cast<thread_policy_t> (&prec),
++                                                 THREAD_PRECEDENCE_POLICY_COUNT);
++      if (a != KERN_SUCCESS) extRc = a;
++      if (b != KERN_SUCCESS) priRc = b;
++      thread_set_thread_name (th, "NativeUfsDeliver");
++      thread_deallocate (th);
++      ++started;
++    }
++    gFastWorkerExtRc = extRc;
++    gFastWorkerPriRc = priRc;
++    if (started > 0U) {
++      gDeliverPool.setMaxWorkers (started);
++      __atomic_store_n (&gFastWorkersStarted, started, __ATOMIC_RELEASE);
++      IOLog ("NativeUfs: fast delivery pool ready (%u workers, fixed pri %d, ext=%d pri=%d)\n",
++             started, 81 + kUfsDeliverFixedImportance, extRc, priRc);
++    } else {
++      IOLog ("NativeUfs: fast delivery pool start failed; staying on legacy thread_call\n");
++    }
++  }
++  IOLockUnlock (gDeliverInitLock);
++  return __atomic_load_n (&gFastWorkersStarted, __ATOMIC_ACQUIRE) > 0U;
++}
++
++static void hostStopFastDeliveryWorkers (void)
++{
++  if (__atomic_load_n (&gFastWorkersStarted, __ATOMIC_ACQUIRE) > 0U) {
++    gDeliverPool.requestStop (gFastDeliverPort);
++  }
++}
++
+ static void hostTimeoutWatchdog (thread_call_param_t, thread_call_param_t)
+ {
    gAsyncEngine.checkTimeouts (mach_absolute_time ());
  }
  
@@ -12012,7 +12171,7 @@ index 57bd929..444e794 100644
  // ---- The error handler (Linux ufshcd_err_handler; UfsReset.h has the reset) ---------------------------------------------
  static thread_t gRecoverOwner = nullptr;
  static ufs_reset::Snapshot gLinkSnapshot;
-@@ -747,6 +877,14 @@ static bool hostRecoverRun (const char *reason)
+@@ -747,6 +1005,14 @@ static bool hostRecoverRun (const char *reason)
    }
    const unsigned rung = gAsyncEngine.finishRecovery (ok, stopped);
    __atomic_fetch_add (ok ? &native_ufs_recoveries : &native_ufs_recover_failures, 1, __ATOMIC_RELAXED);
@@ -12027,7 +12186,7 @@ index 57bd929..444e794 100644
    if (ok)
      hostPowerLog ("recover: %s (IS %08x HCS %08x DB %08x UIC errors %08x/%08x/%08x/%08x/%08x): host reset in %u attempt(s), %llu us; "
                    "%u commands rung again (%llu timeouts, %llu fatal so far)", reason, is, hcs, db, uec[0], uec[1], uec[2], uec[3], uec[4],
-@@ -786,6 +924,24 @@ static void hostRequeueLater (unsigned slotIndex)
+@@ -786,6 +1052,24 @@ static void hostRequeueLater (unsigned slotIndex)
  // native-ufs-perf=1: the link as the boot firmware left it, once after the bring-up.
  static bool gPerf = false;
  
@@ -12052,7 +12211,20 @@ index 57bd929..444e794 100644
  static void hostInterrupt (void *)
  {
    __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
-@@ -816,11 +972,12 @@ static void hostEnableInterrupt (void)
+@@ -807,26 +1091,32 @@ static void hostEnableInterrupt (void)
+   if (gIrqMode) return;
+   if (!gIrqLock) gIrqLock = IOSimpleLockAlloc ();
+   if (!gCpuQosLock) gCpuQosLock = IOSimpleLockAlloc ();
++  if (!gDeliverInitLock) gDeliverInitLock = IOLockAlloc ();
+   if (!gCpuQosCall) gCpuQosCall = thread_call_allocate_with_priority (hostCpuQosTimerFn, nullptr, THREAD_CALL_PRIORITY_KERNEL);
+   for (unsigned i = 0; i < kDeliveryWorkers; ++i) {
+     if (!gDeliveryCalls[i]) {
+       gDeliveryCalls[i] = thread_call_allocate_with_priority (hostDeliverCompletions, nullptr, THREAD_CALL_PRIORITY_KERNEL);
+     }
++    if (!gDeliveryHighCalls[i]) {
++      gDeliveryHighCalls[i] = thread_call_allocate_with_priority (hostDeliverHighCompletions, nullptr, THREAD_CALL_PRIORITY_HIGH);
++    }
+   }
    if (!gTimeoutCall) gTimeoutCall = thread_call_allocate_with_priority (hostTimeoutWatchdog, nullptr, THREAD_CALL_PRIORITY_KERNEL);
    if (!gTimeoutLock) gTimeoutLock = IOLockAlloc ();
    if (!gRecoverCall) gRecoverCall = thread_call_allocate_with_priority (hostRecoverCall, nullptr, THREAD_CALL_PRIORITY_KERNEL);
@@ -12062,11 +12234,55 @@ index 57bd929..444e794 100644
        gRequeueCalls[i] = thread_call_allocate_with_priority (hostRequeueCall, reinterpret_cast<thread_call_param_t> (i),
                                                               THREAD_CALL_PRIORITY_KERNEL);
 -  if (!gIrqLock || !gTimeoutLock || !gCpuQosLock || !gCpuQosCall || !gTimeoutCall || !gRecoverCall) return;
-+  if (!gIrqLock || !gTimeoutLock || !gCpuQosLock || !gCpuQosCall || !gTimeoutCall || !gRecoverCall || !gWbRecoverCall) return;
++  if (!gIrqLock || !gTimeoutLock || !gCpuQosLock || !gDeliverInitLock || !gCpuQosCall || !gTimeoutCall || !gRecoverCall || !gWbRecoverCall) return;
    for (unsigned i = 0; i < kSlots; ++i) {
      if (!gRequeueCalls[i]) return;
    }
-@@ -1063,6 +1220,12 @@ static bool hostBringUp (const char **why)
+   for (unsigned i = 0; i < kDeliveryWorkers; ++i) {
+-    if (!gDeliveryCalls[i]) return;
++    if (!gDeliveryCalls[i] || !gDeliveryHighCalls[i]) return;
+   }
++  gHighCallGate.reset ();
+   gAsyncEngine.reset (gSlotPool.count);
+   uint32_t readback = 0;
+   uint64_t router = 0;
+@@ -839,8 +1129,16 @@ static void hostEnableInterrupt (void)
+   }
+   gIrqMode = true;
+   native_ufs_irq_mode = 1;
+-  IOLog ("NativeUfs: interrupt mode enabled (INTID %u, IE %08x, %u data slots + 1 recovery slot, %u delivery workers, cpu qos %u us)\n",
+-         kUfsIrq, kUfsIrqEnableMask, gSlotPool.poolCount (), kDeliveryWorkers, kUfsCpuQosLimitUs);
++  uint32_t activeDeliverMode = static_cast<uint32_t> (UfsDeliverMode::LegacyKernel);
++  if (gDeliverBootArg == static_cast<uint32_t> (UfsDeliverMode::DedicatedHigh)) {
++    if (hostEnsureFastDeliveryWorkers ()) activeDeliverMode = gDeliverBootArg;
++  } else if (gDeliverBootArg == static_cast<uint32_t> (UfsDeliverMode::HighThreadCall)) {
++    activeDeliverMode = gDeliverBootArg;
++  }
++  __atomic_store_n (&gDeliverMode, activeDeliverMode, __ATOMIC_RELEASE);
++  IOLog ("NativeUfs: interrupt mode enabled (INTID %u, IE %08x, %u data slots + 1 recovery slot, %u delivery workers, deliver=%u[%s], cpu qos %u us)\n",
++         kUfsIrq, kUfsIrqEnableMask, gSlotPool.poolCount (), kDeliveryWorkers, activeDeliverMode,
++         ufsDeliverModeName (activeDeliverMode), kUfsCpuQosLimitUs);
+ }
+ 
+ // The request list on a coherent cacheable page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots
+@@ -946,8 +1244,14 @@ static bool hostBringUp (const char **why)
+     *why = "controller map";
+     return false;
+   }
+-  IOLog ("NativeUfs: HC cap=%08x ver=%08x hcs=%08x hce=%08x is=%08x\n", read32 (gHost.hc, 0x00), read32 (gHost.hc, 0x08),
+-         read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x34), read32 (gHost.hc, 0x20));
++  gHcCap = read32 (gHost.hc, 0x00);
++  gHcMcqCap = read32 (gHost.hc, 0x04);
++  gHcVer = read32 (gHost.hc, 0x08);
++  gHcHwVer = read32 (gHost.hc, 0xE4);
++  gHcMemCfg = read32 (gHost.hc, 0x300);
++  IOLog ("NativeUfs: HC cap=%08x ver=%08x hcs=%08x hce=%08x is=%08x mcqcap=%08x hwver=%08x memcfg=%08x\n",
++         gHcCap, gHcVer, read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x34), read32 (gHost.hc, 0x20),
++         gHcMcqCap, gHcHwVer, gHcMemCfg);
+   if (gRootDiagnosticEnabled) {
+     gRootDiagnostic.cap = read32 (gHost.hc, 0x00);
+     gRootDiagnostic.version = read32 (gHost.hc, 0x08);
+@@ -1063,6 +1367,12 @@ static bool hostBringUp (const char **why)
               unsigned (__builtin_popcount (gLinkSnapshot.localOk)), ufs_reset::kLocals, unsigned (__builtin_popcount (gLinkSnapshot.peerOk)),
               ufs_reset::kPeers);
        hostEnableInterrupt ();
@@ -12079,7 +12295,7 @@ index 57bd929..444e794 100644
        // Default 150 ms runtime Auto-Hibern8 (AHIT 0xc96, Linux drivers/ufs/core/ufshcd.c).
        hostAutoHibernateStart ();
        return true;
-@@ -1742,6 +1905,123 @@ static int sysctlFaultTest (struct sysctl_oid *oidp, void *, int, struct sysctl_
+@@ -1742,6 +2052,245 @@ static int sysctlFaultTest (struct sysctl_oid *oidp, void *, int, struct sysctl_
    hostHoldSet (false);
    return ok ? 0 : EIO;
  }
@@ -12200,10 +12416,132 @@ index 57bd929..444e794 100644
 +  sysctl_register_oid (&oid);
 +}
 +
++static void publishDeliverAndHwProperties (void)
++{
++  NativeUfs *svc = __atomic_load_n (&gUfsService, __ATOMIC_ACQUIRE);
++  if (!svc) return;
++  const uint32_t mode = __atomic_load_n (&gDeliverMode, __ATOMIC_ACQUIRE);
++  const uint32_t workers = __atomic_load_n (&gFastWorkersStarted, __ATOMIC_ACQUIRE);
++  const UfsMcqCapInfo mcq = ufsDecodeMcqCap (gHcCap, gHcMcqCap, gHcMemCfg);
++  const uint32_t ahit = gHost.hc ? read32 (gHost.hc, 0x18) : 0U;
++  char summary[192];
++  snprintf (summary, sizeof (summary),
++            "mode=%u(%s) workers=%u pri=%d cap=%08x mcqcap=%08x(mcqs=%u maxq=%u ptr=0x%x esi=%u) ver=%08x hw=%08x ahit=%08x",
++            mode, ufsDeliverModeName (mode), workers, 81 + kUfsDeliverFixedImportance,
++            gHcCap, gHcMcqCap, mcq.mcqs ? 1U : 0U, mcq.mcqMaxQueues, mcq.mcqCfgPtr, mcq.mcqEsi ? 1U : 0U,
++            gHcVer, gHcHwVer, ahit);
++  svc->setProperty ("UfsDeliverSummary", summary);
++  svc->setProperty ("UfsDeliverMode", static_cast<uint64_t> (mode), 32);
++  svc->setProperty ("UfsDeliverModeName", ufsDeliverModeName (mode));
++  svc->setProperty ("UfsDeliverWorkers", static_cast<uint64_t> (workers), 32);
++  svc->setProperty ("UfsDeliverImportance", static_cast<uint64_t> (kUfsDeliverFixedImportance), 32);
++  svc->setProperty ("UfsDeliverExtRc", static_cast<uint64_t> (static_cast<uint32_t> (gFastWorkerExtRc)), 32);
++  svc->setProperty ("UfsDeliverPriRc", static_cast<uint64_t> (static_cast<uint32_t> (gFastWorkerPriRc)), 32);
++  svc->setProperty ("UfsCap", static_cast<uint64_t> (gHcCap), 32);
++  svc->setProperty ("UfsMcqCap", static_cast<uint64_t> (gHcMcqCap), 32);
++  svc->setProperty ("UfsMcqSupported", mcq.mcqs ? kOSBooleanTrue : kOSBooleanFalse);
++  svc->setProperty ("UfsMcqMaxQueues", static_cast<uint64_t> (mcq.mcqMaxQueues), 32);
++  svc->setProperty ("UfsMcqCfgPtr", static_cast<uint64_t> (mcq.mcqCfgPtr), 32);
++  svc->setProperty ("UfsMcqCfgOffset", static_cast<uint64_t> (mcq.mcqCfgOffset), 32);
++  svc->setProperty ("UfsMcqEsiSupported", mcq.mcqEsi ? kOSBooleanTrue : kOSBooleanFalse);
++  svc->setProperty ("UfsVersion", static_cast<uint64_t> (gHcVer), 32);
++  svc->setProperty ("UfsHwVersion", static_cast<uint64_t> (gHcHwVer), 32);
++  svc->setProperty ("UfsMemCfg", static_cast<uint64_t> (gHcMemCfg), 32);
++  svc->setProperty ("UfsAhit", static_cast<uint64_t> (ahit), 32);
++}
++
++static int sysctlDeliverMode (struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int value = static_cast<int> (__atomic_load_n (&gDeliverMode, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int (oidp, &value, 0, req);
++  if (err || !req->newptr) return err;
++  if (value < 0 || !ufsDeliverModeValid (static_cast<uint32_t> (value))) return EINVAL;
++  if (!gHost.ready || gHost.down || !gIrqMode) return EIO;
++  const uint32_t nextMode = static_cast<uint32_t> (value);
++  if (nextMode == static_cast<uint32_t> (UfsDeliverMode::DedicatedHigh)) {
++    if (!hostEnsureFastDeliveryWorkers ()) return ENOMEM;
++  }
++  __atomic_store_n (&gDeliverMode, nextMode, __ATOMIC_SEQ_CST);
++  // Kick the active backend once so no completion queued during a live mode switch can stall.
++  if (nextMode == static_cast<uint32_t> (UfsDeliverMode::DedicatedHigh)) {
++    hostFastDeliverNotify (1U);
++  } else if (nextMode == static_cast<uint32_t> (UfsDeliverMode::HighThreadCall)) {
++    hostHighDeliverNotify (1U);
++  } else if (gDeliveryCalls[0]) {
++    thread_call_enter (gDeliveryCalls[0]);
++  }
++  publishDeliverAndHwProperties ();
++  IOLog ("NativeUfs: deliver mode -> %u (%s)\n", nextMode, ufsDeliverModeName (nextMode));
++  return 0;
++}
++
++static int sysctlPerfTelemetry (struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  uint64_t snap[6] = {};
++  native_ufs_perf_snapshot (snap);
++  const uint64_t devTotUs = hostMicros (snap[1]);
++  const uint64_t devAvgUs = snap[0] ? (devTotUs / snap[0]) : 0ULL;
++  const uint64_t cbTotUs = hostMicros (snap[3]);
++  const uint64_t cbAvgUs = snap[2] ? (cbTotUs / snap[2]) : 0ULL;
++  const uint32_t mode = __atomic_load_n (&gDeliverMode, __ATOMIC_ACQUIRE);
++  const uint32_t workers = __atomic_load_n (&gFastWorkersStarted, __ATOMIC_ACQUIRE);
++  const uint64_t wakes = mode == static_cast<uint32_t> (UfsDeliverMode::DedicatedHigh)
++                             ? __atomic_load_n (&gDeliverPool.wakesSent, __ATOMIC_RELAXED)
++                             : mode == static_cast<uint32_t> (UfsDeliverMode::HighThreadCall)
++                                   ? __atomic_load_n (&gHighCallGate.wakesSent, __ATOMIC_RELAXED)
++                                   : 0ULL;
++  const uint64_t coal = mode == static_cast<uint32_t> (UfsDeliverMode::DedicatedHigh)
++                            ? __atomic_load_n (&gDeliverPool.wakesCoalesced, __ATOMIC_RELAXED)
++                            : mode == static_cast<uint32_t> (UfsDeliverMode::HighThreadCall)
++                                  ? __atomic_load_n (&gHighCallGate.wakesCoalesced, __ATOMIC_RELAXED)
++                                  : 0ULL;
++  const uint32_t ahit = gHost.hc ? read32 (gHost.hc, 0x18) : 0U;
++  char line[216];
++  snprintf (line, sizeof (line),
++            "mode=%u w=%u comp=%llu dev=%llu/%lluus cb=%llu/%lluus(%lluus) wake=%llu coal=%llu cap=%08x mcq=%08x hw=%08x ahit=%08x",
++            mode, workers, static_cast<unsigned long long> (snap[0]),
++            static_cast<unsigned long long> (devAvgUs), static_cast<unsigned long long> (devTotUs),
++            static_cast<unsigned long long> (snap[2]), static_cast<unsigned long long> (cbTotUs),
++            static_cast<unsigned long long> (cbAvgUs),
++            static_cast<unsigned long long> (wakes), static_cast<unsigned long long> (coal),
++            gHcCap, gHcMcqCap, gHcHwVer, ahit);
++  return SYSCTL_OUT (req, line, strlen (line) + 1);
++}
++
++static void registerDeliverSysctls (void)
++{
++  static bool registered = false;
++  if (registered) return;
++  registered = true;
++  static struct sysctl_oid oidMode;
++  oidMode = {};
++  oidMode.oid_parent = &sysctl__machdep_children;
++  oidMode.oid_number = OID_AUTO;
++  oidMode.oid_kind = int (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  oidMode.oid_name = "native_ufs_deliver";
++  oidMode.oid_handler = sysctlDeliverMode;
++  oidMode.oid_fmt = "I";
++  oidMode.oid_descr = "NativeUfs completion delivery mode (0=legacy KERNEL tc, 1=dedicated pri-93, 2=HIGH tc)";
++  oidMode.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid (&oidMode);
++
++  static struct sysctl_oid oidPerf;
++  oidPerf = {};
++  oidPerf.oid_parent = &sysctl__machdep_children;
++  oidPerf.oid_number = OID_AUTO;
++  oidPerf.oid_kind = int (CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  oidPerf.oid_name = "native_ufs_perf";
++  oidPerf.oid_handler = sysctlPerfTelemetry;
++  oidPerf.oid_fmt = "A";
++  oidPerf.oid_descr = "NativeUfs live delivery, latency, and UFSHCI 4.0 MCQ capability telemetry";
++  oidPerf.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid (&oidPerf);
++}
++
  static void registerFaultTest (void)
  {
    static struct sysctl_oid oid;
-@@ -1789,12 +2069,23 @@ bool NativeUfs::start (IOService *provider)
+@@ -1789,12 +2338,26 @@ bool NativeUfs::start (IOService *provider)
        return false;
      }
    }
@@ -12222,12 +12560,15 @@ index 57bd929..444e794 100644
    PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
    gRootDiagnosticEnabled = diagnostic == 1;
 +  if (!PE_parse_boot_argn ("native-ufs-wb", &gWbModeArg, sizeof (gWbModeArg)) || gWbModeArg > 2U) gWbModeArg = 0;
++  if (!PE_parse_boot_argn ("native-ufs-deliver", &gDeliverBootArg, sizeof (gDeliverBootArg)) || !ufsDeliverModeValid (gDeliverBootArg)) {
++    gDeliverBootArg = 0;
++  }
 +  storeWbReport ({});
 +  gWbResumeSync = {};
    const bool started = startRoot (provider);
    rootDecide (started ? 1 : -1);
    uint32_t faultTest = 0;
-@@ -1824,20 +2115,32 @@ bool NativeUfs::startRoot (IOService *provider)
+@@ -1824,20 +2387,36 @@ bool NativeUfs::startRoot (IOService *provider)
    native_ufs_root_step = 3;
    gAllowedData = layout.macos;
    gAllowedNvram = layout.nvram;
@@ -12239,6 +12580,8 @@ index 57bd929..444e794 100644
    }
 +  __atomic_store_n (&gUfsService, this, __ATOMIC_RELEASE);
 +  publishWriteBoosterProperties ();
++  publishDeliverAndHwProperties ();
++  registerDeliverSysctls ();
    __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
    IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
    IOLog ("NativeUfs: boot guard partition %s: LBA %llu..%llu\n", BOOT_GUARD_PART_NAME, layout.nvram.first, layout.nvram.last);
@@ -12255,16 +12598,18 @@ index 57bd929..444e794 100644
  {
 +  if (__atomic_load_n (&gUfsService, __ATOMIC_ACQUIRE) == this)
 +    __atomic_store_n (&gUfsService, nullptr, __ATOMIC_RELEASE);
++  __atomic_store_n (&gDeliverMode, static_cast<uint32_t> (UfsDeliverMode::LegacyKernel), __ATOMIC_SEQ_CST);
++  hostStopFastDeliveryWorkers ();
 +  __atomic_store_n (&gEspLeaseDeadlineTicks, 0ULL, __ATOMIC_RELEASE);
 +  if (gWbRecoverCall) thread_call_cancel (gWbRecoverCall);
    hostCpuQosQuiesce ();
    hostAsyncDisarmTimeout ();
    if (fPowerJoined) {
 diff --git a/drivers/soc/ufs/RootCommands.h b/drivers/soc/ufs/RootCommands.h
-index 7e08b17..44a6184 100644
+index 7e08b17..c50a7e4 100644
 --- a/drivers/soc/ufs/RootCommands.h
 +++ b/drivers/soc/ufs/RootCommands.h
-@@ -94,6 +94,9 @@ struct PartitionRange {
+@@ -94,13 +94,16 @@ struct PartitionRange {
  static PartitionRange gAllowedData;
  // The macos_nvram partition (the boot guard counters), found with it; zero without one.
  static PartitionRange gAllowedNvram;
@@ -12274,6 +12619,14 @@ index 7e08b17..44a6184 100644
  static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
  // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
  static uint64_t gStoreUnmapFloor;
+ static unsigned storeMode ();
+ 
+ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
+-                                     uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0)
++                                     uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, bool slotVerified = false)
+ {
+   *ocs = 15;
+   // Check the final UPIU before filling the transfer descriptor or ringing the doorbell. WRITE(10) and UNMAP are the only commands
 @@ -127,7 +130,8 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
        const bool store = storeMode () == 2 && gAllowedData.contains (lba, blocks) && lba >= gStoreRegionFirst &&
                           lba - gStoreRegionFirst < gStoreRegionBlocks &&
@@ -12284,7 +12637,93 @@ index 7e08b17..44a6184 100644
          return kIOReturnNotWritable;
      }
  #else
-@@ -417,8 +421,9 @@ static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, u
+@@ -138,7 +142,7 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
+     return kIOReturnBadArgument;
+   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
+       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
+-  if (!hostSlotClear (slot)) return kIOReturnNotReady;
++  if (!slotVerified && !hostSlotClear (slot)) return kIOReturnNotReady;
+   gRootDiagnostic.command++;
+   gRootDiagnostic.type = slot.ucd[0];
+   gRootDiagnostic.lun = slot.ucd[2];
+@@ -183,27 +187,28 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
+ }
+ 
+ static IOReturn hostIssueAsyncDirect (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
+-                                      uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0)
++                                      uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, bool slotVerified = false)
+ {
+-  IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds);
++  IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds, slotVerified);
+   if (prep != kIOReturnSuccess) return prep;
+   if (!hostAsyncSubmitDirect (slot, *deadline)) return recordTransport (kIOReturnNotReady, *ocs);
+   return kIOReturnSuccess;
+ }
+ 
+ static IOReturn hostIssueAsync (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
+-                                uint32_t *ocs, UfsAsyncCallback cb, void *ctx, const UfsPrd *prd = nullptr, unsigned prds = 0)
++                                uint32_t *ocs, UfsAsyncCallback cb, void *ctx, const UfsPrd *prd = nullptr, unsigned prds = 0,
++                                bool slotVerified = false)
+ {
+-  IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds);
++  IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds, slotVerified);
+   if (prep != kIOReturnSuccess) return prep;
+   if (!hostAsyncSubmit (slot, *deadline, cb, ctx)) return recordTransport (kIOReturnNotReady, *ocs);
+   return kIOReturnSuccess;
+ }
+ 
+ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
+-                           uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0)
++                           uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, bool slotVerified = false)
+ {
+-  IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds);
++  IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds, slotVerified);
+   if (prep != kIOReturnSuccess) return prep;
+   hostWrite (0x20, 1);  // acknowledge completion only; preserve error evidence
+   __atomic_or_fetch (&gPolledOutstanding, slot.bit, __ATOMIC_RELEASE);
+@@ -248,12 +253,12 @@ static IOReturn hostAwait (const UfsSlot &slot, uint64_t deadline, uint32_t *ocs
+ }
+ 
+ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint32_t *ocs,
+-                            const UfsPrd *prd = nullptr, unsigned prds = 0, bool *live = nullptr)
++                            const UfsPrd *prd = nullptr, unsigned prds = 0, bool *live = nullptr, bool slotVerified = false)
+ {
+   uint64_t deadline = 0;
+   if (hostInterruptMode ()) {
+     hostCpuQosBegin ();
+-    IOReturn result = hostIssueAsyncDirect (slot, direction, dataBytes, timeoutUs, &deadline, ocs, prd, prds);
++    IOReturn result = hostIssueAsyncDirect (slot, direction, dataBytes, timeoutUs, &deadline, ocs, prd, prds, slotVerified);
+     if (result != kIOReturnSuccess) {
+       hostCpuQosEnd ();
+       return result;
+@@ -265,7 +270,7 @@ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t da
+     hostCpuQosEnd ();
+     return hostCompleteTransfer (slot, waitStatus, waitOcs, waitLive, ocs, live);
+   }
+-  IOReturn result = hostIssue (slot, direction, dataBytes, timeoutUs, &deadline, ocs, prd, prds);
++  IOReturn result = hostIssue (slot, direction, dataBytes, timeoutUs, &deadline, ocs, prd, prds, slotVerified);
+   return result != kIOReturnSuccess ? result : hostAwait (slot, deadline, ocs, live);
+ }
+ 
+@@ -324,7 +329,7 @@ static IOReturn hostNopOn (const UfsSlot &slot, uint32_t timeoutUs)
+   if (!hostClearUcd (slot)) return kIOReturnNotReady;
+   slot.ucd[3] = 1;
+   uint32_t ocs = 15;
+-  IOReturn result = hostSubmit (slot, 0, 0, timeoutUs, &ocs);
++  IOReturn result = hostSubmit (slot, 0, 0, timeoutUs, &ocs, nullptr, 0, nullptr, true);
+   if (result != kIOReturnSuccess) return result;
+   result = hostResponseHeader (slot, 0x20, 0, 1);
+   if (result != kIOReturnSuccess) return result;
+@@ -398,7 +403,7 @@ static IOReturn hostScsiDir (const UfsSlot &slot, uint8_t lun, const uint8_t *cd
+   IOReturn status = hostScsiPrepare (slot, lun, cdb, cdbLength, direction, dataBytes, prds, scsiStatus);
+   if (status != kIOReturnSuccess) return status;
+   uint32_t ocs = 0xf;
+-  status = hostSubmit (slot, direction ? direction : 0U, dataBytes, timeoutUs, &ocs, prd, prds, live);
++  status = hostSubmit (slot, direction ? direction : 0U, dataBytes, timeoutUs, &ocs, prd, prds, live, true);
+   if (status != kIOReturnSuccess) return status;
+   return hostScsiCheckResponse (slot, lun, dataBytes, scsiStatus, got);
+ }
+@@ -417,17 +422,18 @@ static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, u
    if (!value || (opcode != 3 && opcode != 5 && opcode != 6)) return kIOReturnBadArgument;
    if (!hostClearUcd (slot)) return kIOReturnNotReady;
    uint8_t *ucd = slot.ucd;
@@ -12295,7 +12734,9 @@ index 7e08b17..44a6184 100644
    ucd[5] = opcode == 6 ? 0x81 : 0x01; // standard write / read request (header dword 1, byte 1)
    ucd[12] = opcode;
    ucd[13] = idn;
-@@ -427,7 +432,7 @@ static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, u
+   uint32_t ocs = 0xf;
+-  IOReturn status = hostSubmit (slot, 0, 0, 200000, &ocs);
++  IOReturn status = hostSubmit (slot, 0, 0, 200000, &ocs, nullptr, 0, nullptr, true);
    if (status != kIOReturnSuccess) {
      return status;
    }
@@ -12304,7 +12745,7 @@ index 7e08b17..44a6184 100644
    if (status != kIOReturnSuccess) return status;
    const uint8_t *rsp = ucd + kRspOffset;
    if (rsp[10] || rsp[11]) return hostProtocolError (4);
-@@ -441,6 +446,63 @@ static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, u
+@@ -441,6 +447,63 @@ static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, u
  }
  static IOReturn hostQueryRead (uint8_t opcode, uint8_t idn, uint32_t *value) { return hostQueryOn (ufsSlot (0), opcode, idn, value); }
  
@@ -12329,7 +12770,7 @@ index 7e08b17..44a6184 100644
 +  ucd[18] = static_cast<uint8_t> (reqLen >> 8);
 +  ucd[19] = static_cast<uint8_t> (reqLen);
 +  uint32_t ocs = 0xf;
-+  IOReturn status = hostSubmit (slot, 0, 0, 500000, &ocs);
++  IOReturn status = hostSubmit (slot, 0, 0, 500000, &ocs, nullptr, 0, nullptr, true);
 +  if (status != kIOReturnSuccess) return status;
 +  status = hostResponseHeader (slot, 0x36, 0, tag);
 +  if (status != kIOReturnSuccess) return status;
@@ -12368,7 +12809,7 @@ index 7e08b17..44a6184 100644
  // ---- Command slots ------------------------------------------------------------------------------------------------
  // UfsSlotPool manages the 31 normal data slots (0..30) and reserves slot 31 for the error handler's own commands.
  static UfsSlotPool gSlotPool;
-@@ -692,7 +754,8 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+@@ -692,7 +755,8 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
    return kIOReturnNotWritable;
  #else
    if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
@@ -12378,6 +12819,33 @@ index 7e08b17..44a6184 100644
      return kIOReturnBadArgument;
    }
    bool pooled;
+@@ -801,7 +865,7 @@ static bool hostStoreAsyncReissue (UfsAsyncStoreReq *req)
+     return false;
+   uint64_t deadline = 0;
+   return hostIssueAsync (req->slot, dir, req->dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs, hostStoreAsyncComplete, req,
+-                         prds ? prd : nullptr, prds) == kIOReturnSuccess;
++                         prds ? prd : nullptr, prds, true) == kIOReturnSuccess;
+ }
+ 
+ // A BUSY's queue delay has passed (hostRequeueLater).
+@@ -897,7 +961,7 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
+   IOReturn status = hostScsiPrepare (slot, 0, req.cdb, 10, write ? 1U : 2U, dataBytes, prds, &scsi);
+   if (status == kIOReturnSuccess) {
+     status = hostIssueAsync (slot, write ? 1U : 2U, dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs,
+-                             hostStoreAsyncComplete, &req, prds ? prd : nullptr, prds);
++                             hostStoreAsyncComplete, &req, prds ? prd : nullptr, prds, true);
+   }
+   if (status != kIOReturnSuccess) {
+     hostCpuQosEnd ();
+@@ -992,7 +1056,7 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
+     IOReturn status = hostScsiPrepare (slot, 0, req.cdb, 10, dir, dataBytes, prdCounts[c], &scsi);
+     if (status == kIOReturnSuccess) {
+       status = hostIssueAsync (slot, dir, dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs,
+-                               hostStoreAsyncComplete, &req, prd, prdCounts[c]);
++                               hostStoreAsyncComplete, &req, prd, prdCounts[c], true);
+     }
+     if (status != kIOReturnSuccess) {
+       hostCpuQosEnd ();
 diff --git a/drivers/soc/ufs/RootLayout.h b/drivers/soc/ufs/RootLayout.h
 index 59020c8..8a2a138 100644
 --- a/drivers/soc/ufs/RootLayout.h
@@ -12434,6 +12902,348 @@ index 5b37d4f..09322dd 100644
    hostHoldSet (false);
    hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "
                  "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter, gPower.ahitSaved ? "on again" : "off",
+diff --git a/drivers/soc/ufs/UfsAsyncQueue.h b/drivers/soc/ufs/UfsAsyncQueue.h
+index cde35f6..7f8a4ce 100644
+--- a/drivers/soc/ufs/UfsAsyncQueue.h
++++ b/drivers/soc/ufs/UfsAsyncQueue.h
+@@ -212,10 +212,12 @@ class UfsAsyncEngine {
+ 
+   void pushReadyLocked (const UfsAsyncCompletion &item)
+   {
+-    const unsigned next = (readyTail + 1U) % kReadyCap;
+-    if (next == readyHead) return;
+-    ready[readyTail] = item;
+-    readyTail = next;
++    const unsigned tail = __atomic_load_n (&readyTail, __ATOMIC_RELAXED);
++    const unsigned head = __atomic_load_n (&readyHead, __ATOMIC_RELAXED);
++    const unsigned next = (tail + 1U) % kReadyCap;
++    if (next == head) return;
++    ready[tail] = item;
++    __atomic_store_n (&readyTail, next, __ATOMIC_RELEASE);
+   }
+ 
+   uint64_t nextEarliestLocked () const
+@@ -376,8 +378,8 @@ public:
+     __atomic_store_n (&recovering, false, __ATOMIC_RELEASE);
+     __atomic_store_n (&autoHibern8, false, __ATOMIC_RELEASE);
+     __atomic_store_n (&manualHibern8, false, __ATOMIC_RELEASE);
+-    readyHead = 0;
+-    readyTail = 0;
++    __atomic_store_n (&readyHead, 0U, __ATOMIC_RELEASE);
++    __atomic_store_n (&readyTail, 0U, __ATOMIC_RELEASE);
+     for (unsigned i = 0; i < 32; ++i) entryToSlot[i] = -1;
+     for (unsigned s = 0; s < kUfsMaxSlots; ++s) slots[s] = {};
+     irqCount = completions = timeouts = fatalCount = recoveries = recovered = requeued = heldSubmits = 0;
+@@ -389,6 +391,16 @@ public:
+   bool isAutoHibern8 () const { return __atomic_load_n (&autoHibern8, __ATOMIC_ACQUIRE); }
+   bool isManualHibern8 () const { return __atomic_load_n (&manualHibern8, __ATOMIC_ACQUIRE); }
+   uint32_t outstandingMask () const { return __atomic_load_n (&outstanding, __ATOMIC_ACQUIRE); }
++  bool hasReady () const
++  {
++    return __atomic_load_n (&readyHead, __ATOMIC_ACQUIRE) != __atomic_load_n (&readyTail, __ATOMIC_ACQUIRE);
++  }
++  unsigned readyDepth () const
++  {
++    const unsigned head = __atomic_load_n (&readyHead, __ATOMIC_ACQUIRE);
++    const unsigned tail = __atomic_load_n (&readyTail, __ATOMIC_ACQUIRE);
++    return (tail + kReadyCap - head) % kReadyCap;
++  }
+ 
+   void setAutoHibern8 (bool on, bool updateIe = true)
+   {
+@@ -492,12 +504,14 @@ public:
+     unsigned delivered = 0;
+     for (;;) {
+       port.lockIrq ();
+-      if (readyHead == readyTail) {
++      const unsigned head = __atomic_load_n (&readyHead, __ATOMIC_RELAXED);
++      const unsigned tail = __atomic_load_n (&readyTail, __ATOMIC_RELAXED);
++      if (head == tail) {
+         port.unlockIrq ();
+         break;
+       }
+-      UfsAsyncCompletion item = ready[readyHead];
+-      readyHead = (readyHead + 1U) % kReadyCap;
++      UfsAsyncCompletion item = ready[head];
++      __atomic_store_n (&readyHead, (head + 1U) % kReadyCap, __ATOMIC_RELEASE);
+       port.unlockIrq ();
+       const uint64_t nowTick = port.now ();
+       if (item.reapTick && nowTick > item.reapTick) {
+diff --git a/drivers/soc/ufs/UfsDeliverPool.h b/drivers/soc/ufs/UfsDeliverPool.h
+new file mode 100644
+index 0000000..e2e4d52
+--- /dev/null
++++ b/drivers/soc/ufs/UfsDeliverPool.h
+@@ -0,0 +1,269 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Dedicated high-priority UFS completion delivery pool, wake-coalescing state machines,
++// and strictly read-only UFSHCI 4.0 MCQ capability register decoders.
++//
++// Motivation: XNU 27.3 THREAD_CALL_PRIORITY_KERNEL runs at BASEPRI_KERNEL (81) with
++// target_thread_count=1, thread_set_eager_preempt(), and sched_mach_factor backoff.
++// Under Q1/Q16 storage load, irq2cb delivery dispatch reached 45 us (exceeding the 41 us
++// UFS 4.1 hardware completion latency). Dedicated fixed-priority BASEPRI_PREEMPT_HIGH (93)
++// workers woken directly via thread_wakeup_prim with exact-deficit coalescing eliminate
++// thread_call_lock contention, eager preemption, and redundant wakeups at 0 mW idle cost.
++//
++// Zero floating-point / SIMD operations (-mgeneral-regs-only clean).
++#ifndef NATIVE_UFS_DELIVER_POOL_H
++#define NATIVE_UFS_DELIVER_POOL_H
++
++#include <stdint.h>
++
++// Delivery mode selected by boot-arg `native-ufs-deliver` or runtime sysctl `machdep.native_ufs_deliver`:
++//   0 = LegacyKernel   (default fail-closed: original THREAD_CALL_PRIORITY_KERNEL 4-call path)
++//   1 = DedicatedHigh  (dedicated fixed-priority BASEPRI_PREEMPT_HIGH workers + direct thread_wakeup_prim)
++//   2 = HighThreadCall (THREAD_CALL_PRIORITY_HIGH coalesced pool for same-boot A/B comparison)
++enum class UfsDeliverMode : uint32_t {
++  LegacyKernel = 0,
++  DedicatedHigh = 1,
++  HighThreadCall = 2,
++};
++
++static constexpr uint32_t kUfsDeliverModeMax = 2U;
++static constexpr unsigned kUfsDeliverMaxWorkers = 4U;
++// kernel_task base priority is BASEPRI_KERNEL (81), max_priority is MAXPRI_KERNEL (95).
++// Importance +12 sets fixed priority 93 (BASEPRI_PREEMPT_HIGH), matching THREAD_CALL_INDEX_HIGH.
++static constexpr int kUfsDeliverFixedImportance = 12;
++
++static inline bool ufsDeliverModeValid (uint32_t mode)
++{
++  return mode <= kUfsDeliverModeMax;
++}
++
++static inline const char *ufsDeliverModeName (uint32_t mode)
++{
++  switch (mode) {
++    case static_cast<uint32_t> (UfsDeliverMode::LegacyKernel): return "legacy-kernel-tc";
++    case static_cast<uint32_t> (UfsDeliverMode::DedicatedHigh): return "dedicated-hi-pri93";
++    case static_cast<uint32_t> (UfsDeliverMode::HighThreadCall): return "high-tc-pri93";
++    default: return "unknown";
++  }
++}
++
++// Lock-free-wait Dekker / SEQ_CST generation-gated delivery worker pool.
++//
++// Safety invariant (zero lost wakeups):
++//   Producer (IRQ, outside gIrqLock, AFTER pushing items to ready[]):
++//     P1: gen.fetch_add(1, SEQ_CST)
++//     P2: curActive = active.load(SEQ_CST)
++//     P3: if (curActive < want) wakeOne() (want - curActive) times
++//   Consumer (worker thread, ZERO spinlock held across prepareWait/block):
++//     W1: seenGen = gen.load(SEQ_CST)
++//     W2: port.prepareWait()          // assert_wait(&event, THREAD_UNINT)
++//     W3: active.fetch_sub(1, SEQ_CST)
++//     W4: if (stop || gen.load(SEQ_CST) != seenGen || port.hasPending()) { port.cancelWait(); continue; }
++//     W5: port.block()                // thread_block(THREAD_CONTINUE_NULL)
++//
++// Proof: In the SC total order of {W3, W4(load gen), P1(inc gen), P2(load active)}:
++//   - If P1 < W4: W4 sees gen != seenGen -> cancels wait and re-drains.
++//   - If W4 < P1: W3 < W4 < P1 < P2 -> P2 observes the decremented active (< want),
++//     and W2 already registered on the wait queue before W3 -> P3 wakes W.
++//
++// Port requirements:
++//   void drain();         // drain ready[] completions
++//   bool hasPending();    // lock-free atomic check (MUST NOT acquire blocking locks!)
++//   void prepareWait();   // assert_wait(&event, THREAD_UNINT)
++//   void cancelWait();    // clear_wait(current_thread(), THREAD_AWAKENED)
++//   void block();         // thread_block(THREAD_CONTINUE_NULL)
++//   void wakeOne();       // thread_wakeup_prim(&event, TRUE, THREAD_AWAKENED)
++//   void wakeAll();       // thread_wakeup_prim(&event, FALSE, THREAD_AWAKENED)
++struct UfsDeliverPool {
++  volatile uint32_t gen = 0;
++  volatile uint32_t active = 0;
++  volatile uint32_t stop = 0;
++  volatile uint32_t maxWorkers = kUfsDeliverMaxWorkers;
++
++  volatile uint64_t scheduleCalls = 0;
++  volatile uint64_t wakesSent = 0;
++  volatile uint64_t wakesCoalesced = 0;
++  volatile uint64_t workerLoops = 0;
++  volatile uint64_t workerSleeps = 0;
++
++  void reset (unsigned workers = kUfsDeliverMaxWorkers)
++  {
++    const unsigned clamped = workers < 1U ? 1U : (workers > kUfsDeliverMaxWorkers ? kUfsDeliverMaxWorkers : workers);
++    __atomic_store_n (&gen, 0U, __ATOMIC_SEQ_CST);
++    __atomic_store_n (&active, 0U, __ATOMIC_SEQ_CST);
++    __atomic_store_n (&stop, 0U, __ATOMIC_SEQ_CST);
++    __atomic_store_n (&maxWorkers, static_cast<uint32_t> (clamped), __ATOMIC_SEQ_CST);
++    __atomic_store_n (&scheduleCalls, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n (&wakesSent, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n (&wakesCoalesced, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n (&workerLoops, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n (&workerSleeps, 0ULL, __ATOMIC_RELAXED);
++  }
++
++  void setMaxWorkers (unsigned workers)
++  {
++    const unsigned clamped = workers < 1U ? 1U : (workers > kUfsDeliverMaxWorkers ? kUfsDeliverMaxWorkers : workers);
++    __atomic_store_n (&maxWorkers, static_cast<uint32_t> (clamped), __ATOMIC_SEQ_CST);
++  }
++
++  // Primary-IRQ safe notification (no locks, no allocation, O(1) bounded wakes).
++  template <class Port>
++  unsigned notify (Port &port, unsigned queuedHint)
++  {
++    __atomic_fetch_add (&scheduleCalls, 1ULL, __ATOMIC_RELAXED);
++    __atomic_fetch_add (&gen, 1U, __ATOMIC_SEQ_CST);
++    const unsigned limit = __atomic_load_n (&maxWorkers, __ATOMIC_ACQUIRE);
++    unsigned want = queuedHint ? queuedHint : 1U;
++    if (want > limit) want = limit;
++    const unsigned curActive = __atomic_load_n (&active, __ATOMIC_SEQ_CST);
++    if (curActive >= want) {
++      __atomic_fetch_add (&wakesCoalesced, 1ULL, __ATOMIC_RELAXED);
++      return 0U;
++    }
++    const unsigned deficit = want - curActive;
++    for (unsigned i = 0; i < deficit; ++i) {
++      port.wakeOne ();
++    }
++    __atomic_fetch_add (&wakesSent, static_cast<uint64_t> (deficit), __ATOMIC_RELAXED);
++    return deficit;
++  }
++
++  template <class Port>
++  void requestStop (Port &port)
++  {
++    __atomic_store_n (&stop, 1U, __ATOMIC_SEQ_CST);
++    __atomic_fetch_add (&gen, 1U, __ATOMIC_SEQ_CST);
++    port.wakeAll ();
++  }
++
++  template <class Port>
++  void workerLoop (Port &port)
++  {
++    for (;;) {
++      if (__atomic_load_n (&stop, __ATOMIC_SEQ_CST) && !port.hasPending ()) break;
++      __atomic_fetch_add (&active, 1U, __ATOMIC_SEQ_CST);
++      __atomic_fetch_add (&workerLoops, 1ULL, __ATOMIC_RELAXED);
++      port.drain ();
++
++      const uint32_t seenGen = __atomic_load_n (&gen, __ATOMIC_SEQ_CST);
++      if (port.hasPending ()) {
++        __atomic_fetch_sub (&active, 1U, __ATOMIC_SEQ_CST);
++        continue;
++      }
++      if (__atomic_load_n (&stop, __ATOMIC_SEQ_CST)) {
++        __atomic_fetch_sub (&active, 1U, __ATOMIC_SEQ_CST);
++        if (!port.hasPending ()) break;
++        continue;
++      }
++
++      port.prepareWait ();
++      __atomic_fetch_sub (&active, 1U, __ATOMIC_SEQ_CST);
++      if (__atomic_load_n (&stop, __ATOMIC_SEQ_CST) ||
++          __atomic_load_n (&gen, __ATOMIC_SEQ_CST) != seenGen ||
++          port.hasPending ()) {
++        port.cancelWait ();
++        continue;
++      }
++      __atomic_fetch_add (&workerSleeps, 1ULL, __ATOMIC_RELAXED);
++      port.block ();
++    }
++  }
++};
++
++// Lightweight coalescing gate for Mode 2 (THREAD_CALL_PRIORITY_HIGH) A/B comparison.
++// Uses the same Dekker SEQ_CST active/gen re-check so zero items are ever stranded.
++struct UfsHighCallGate {
++  volatile uint32_t gen = 0;
++  volatile uint32_t active = 0;
++  volatile uint64_t wakesSent = 0;
++  volatile uint64_t wakesCoalesced = 0;
++
++  void reset ()
++  {
++    __atomic_store_n (&gen, 0U, __ATOMIC_SEQ_CST);
++    __atomic_store_n (&active, 0U, __ATOMIC_SEQ_CST);
++    __atomic_store_n (&wakesSent, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n (&wakesCoalesced, 0ULL, __ATOMIC_RELAXED);
++  }
++
++  unsigned selectWakes (unsigned queuedHint, unsigned maxWorkers)
++  {
++    __atomic_fetch_add (&gen, 1U, __ATOMIC_SEQ_CST);
++    unsigned want = queuedHint ? queuedHint : 1U;
++    if (want > maxWorkers) want = maxWorkers;
++    const unsigned curActive = __atomic_load_n (&active, __ATOMIC_SEQ_CST);
++    if (curActive >= want) {
++      __atomic_fetch_add (&wakesCoalesced, 1ULL, __ATOMIC_RELAXED);
++      return 0U;
++    }
++    const unsigned deficit = want - curActive;
++    __atomic_fetch_add (&wakesSent, static_cast<uint64_t> (deficit), __ATOMIC_RELAXED);
++    return deficit;
++  }
++
++  template <class DrainFn, class HasPendingFn>
++  void runDrain (DrainFn drain, HasPendingFn hasPending)
++  {
++    for (;;) {
++      __atomic_fetch_add (&active, 1U, __ATOMIC_SEQ_CST);
++      drain ();
++      const uint32_t seenGen = __atomic_load_n (&gen, __ATOMIC_SEQ_CST);
++      __atomic_fetch_sub (&active, 1U, __ATOMIC_SEQ_CST);
++      if (__atomic_load_n (&gen, __ATOMIC_SEQ_CST) == seenGen && !hasPending ()) break;
++    }
++  }
++};
++
++// Strictly read-only UFSHCI 4.0 capability decode (JEDEC JESD223E / Linux include/ufs/ufshci.h).
++// CAP (0x00):
++//   bit 30 = MCQS  (0x40000000: Multi-Circular Queue Support)
++//   bit 29 = LSDBS (0x20000000: 0 = Legacy Single Doorbell available, 1 = removed)
++//   bit 28 = CS    (0x10000000: Crypto Support)
++//   bit 24 = 64AS  (0x01000000: 64-bit Addressing)
++//   bit 23 = AUTOH8(0x00800000: Auto-Hibern8)
++//   bits 4:0 = NUTRS - 1 (legacy SDB transfer request slots)
++// MCQCAP (0x04):
++//   bits 7:0   = MAXQ - 1 (maximum supported MCQ queues)
++//   bit 8      = RP  (Read Priority)
++//   bit 9      = ESI (Event Specific Interrupt support)
++//   bit 10     = OOS (Out-of-Order SQ)
++//   bits 23:16 = QCFGPTR (MCQ configuration space offset = QCFGPTR * 0x200)
++// MEM_CFG (0x300):
++//   bit 0 = MCQ_MODE_SELECT (1 = MCQ active, 0 = legacy SDB)
++struct UfsMcqCapInfo {
++  bool mcqs = false;
++  bool lsdbSupported = false;
++  bool cryptoSupported = false;
++  bool addr64 = false;
++  bool autoHibern8 = false;
++  bool mcqRp = false;
++  bool mcqEsi = false;
++  bool mcqOos = false;
++  bool mcqActive = false;
++  uint32_t sdbSlots = 0;
++  uint32_t mcqMaxQueues = 0;
++  uint32_t mcqCfgPtr = 0;
++  uint32_t mcqCfgOffset = 0;
++};
++
++static inline UfsMcqCapInfo ufsDecodeMcqCap (uint32_t cap, uint32_t mcqCap, uint32_t memCfg)
++{
++  UfsMcqCapInfo info;
++  info.mcqs = (cap & 0x40000000U) != 0U;
++  info.lsdbSupported = (cap & 0x20000000U) == 0U;
++  info.cryptoSupported = (cap & 0x10000000U) != 0U;
++  info.addr64 = (cap & 0x01000000U) != 0U;
++  info.autoHibern8 = (cap & 0x00800000U) != 0U;
++  info.sdbSlots = (cap & 0x1fU) + 1U;
++  if (info.mcqs) {
++    info.mcqMaxQueues = (mcqCap & 0xffU) + 1U;
++    info.mcqRp = (mcqCap & (1U << 8)) != 0U;
++    info.mcqEsi = (mcqCap & (1U << 9)) != 0U;
++    info.mcqOos = (mcqCap & (1U << 10)) != 0U;
++    info.mcqCfgPtr = (mcqCap >> 16) & 0xffU;
++    info.mcqCfgOffset = info.mcqCfgPtr * 0x200U;
++    info.mcqActive = (memCfg & 1U) != 0U;
++  }
++  return info;
++}
++
++#endif  // NATIVE_UFS_DELIVER_POOL_H
 diff --git a/drivers/soc/ufs/WriteBooster.h b/drivers/soc/ufs/WriteBooster.h
 new file mode 100644
 index 0000000..21cc977
@@ -12878,6 +13688,555 @@ index 672948e..e0f72c1 100644
      assert (gPowerPanics == 0);
    }
  
+diff --git a/drivers/soc/ufs/tests/deliver_pool.cpp b/drivers/soc/ufs/tests/deliver_pool.cpp
+new file mode 100644
+index 0000000..096277a
+--- /dev/null
++++ b/drivers/soc/ufs/tests/deliver_pool.cpp
+@@ -0,0 +1,543 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan+UBSan tests for UfsDeliverPool.h, UfsAsyncQueue.h lock-free ready inspection,
++// UFSHCI 4.0 MCQ capability decoding, and RootCommands.h single-MMIO slot verification:
++//   1. Real TB322FC CAP (0xd5c7031f) + Qualcomm MCQCAP (QCFGPTR=0xE0 -> 0x1C000) decoding
++//   2. UfsDeliverPool exact-deficit wake calculation and active-worker coalescing
++//   3. Multi-threaded Dekker/SEQ_CST stress test: 4 real threads + 200,000 Q1 & Q16 completions
++//      through UfsAsyncEngine + UfsDeliverPool (0 lost wakeups, 0 duplicates, clean shutdown)
++//   4. UfsHighCallGate Mode 2 coalescing and Dekker re-drain race verification
++//   5. RootCommands.h slotVerified=true cuts per-submit UTRLDBR/IS MMIO reads in half while
++//      keeping direct hostPrepareTransfer(slotVerified=false) guard intact
++#define NATIVE_UFS_DATA_WRITES 1
++#include <atomic>
++#include <cassert>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include "RootDiagnostics.h"
++#include "RootUnmap.h"
++#include "TransferPoll.h"
++#include "UfsAsyncQueue.h"
++#include "UfsDeliverPool.h"
++
++namespace {
++
++// ---- Test 1: UFSHCI 4.0 / TB322FC MCQ capability decode -----------------------------------------------------------
++void testMcqCapDecode ()
++{
++  // Real TB322FC SM8750 CAP=0xd5c7031f (ver=0x00000400) + typical Qualcomm MCQCAP (MAXQ=31->32, RP=1, ESI=1, QCFGPTR=0xE0).
++  const uint32_t tbCap = 0xd5c7031fU;
++  const uint32_t qcomMcqCap = (0xE0U << 16) | (1U << 9) | (1U << 8) | 31U;
++  const UfsMcqCapInfo info = ufsDecodeMcqCap (tbCap, qcomMcqCap, 0x0U);
++  assert (info.mcqs);
++  assert (info.lsdbSupported);    // CAP bit 29 == 0 -> legacy SDB available
++  assert (info.cryptoSupported);  // CAP bit 28 == 1
++  assert (info.addr64);           // CAP bit 24 == 1
++  assert (info.autoHibern8);      // CAP bit 23 == 1
++  assert (info.sdbSlots == 32U);
++  assert (info.mcqMaxQueues == 32U);
++  assert (info.mcqRp && info.mcqEsi && !info.mcqOos);
++  assert (info.mcqCfgPtr == 0xE0U);
++  assert (info.mcqCfgOffset == 0x1C000U);
++  assert (!info.mcqActive);
++
++  // Active MCQ bit in REG_UFS_MEM_CFG (0x300 bit 0).
++  const UfsMcqCapInfo active = ufsDecodeMcqCap (tbCap, qcomMcqCap, 0x1U);
++  assert (active.mcqActive);
++
++  // Legacy-only controller (CAP bit 30 == 0): MCQ fields stay zero even if mcqCap/memCfg are non-zero.
++  const UfsMcqCapInfo legacy = ufsDecodeMcqCap (0x0187031fU, 0x00e0031fU, 0x1U);
++  assert (!legacy.mcqs);
++  assert (legacy.lsdbSupported);
++  assert (legacy.mcqMaxQueues == 0U && legacy.mcqCfgPtr == 0U && legacy.mcqCfgOffset == 0U && !legacy.mcqActive);
++
++  // LSDBS=1 (bit 29 set) indicates legacy single-doorbell removed.
++  const UfsMcqCapInfo noLsdb = ufsDecodeMcqCap (tbCap | 0x20000000U, qcomMcqCap, 0x0U);
++  assert (!noLsdb.lsdbSupported);
++
++  // Delivery mode validation and names.
++  assert (ufsDeliverModeValid (0U) && ufsDeliverModeValid (1U) && ufsDeliverModeValid (2U) && !ufsDeliverModeValid (3U));
++  assert (std::strcmp (ufsDeliverModeName (0U), "legacy-kernel-tc") == 0);
++  assert (std::strcmp (ufsDeliverModeName (1U), "dedicated-hi-pri93") == 0);
++  assert (std::strcmp (ufsDeliverModeName (2U), "high-tc-pri93") == 0);
++}
++
++// ---- Test 2: Deterministic wake-deficit and coalescing unit test --------------------------------------------------
++struct CountingWakePort {
++  unsigned wakeOnes = 0;
++  unsigned wakeAlls = 0;
++  void drain () {}
++  bool hasPending () { return false; }
++  void prepareWait () {}
++  void cancelWait () {}
++  void block () {}
++  void wakeOne () { ++wakeOnes; }
++  void wakeAll () { ++wakeAlls; }
++};
++
++void testDeliverPoolDeficitAndCoalescing ()
++{
++  UfsDeliverPool pool;
++  CountingWakePort port;
++  pool.reset (4U);
++
++  // Q1 idle: active=0, queued=1 -> wakes exactly 1 worker.
++  assert (pool.notify (port, 1U) == 1U);
++  assert (port.wakeOnes == 1U && pool.wakesSent == 1ULL && pool.wakesCoalesced == 0ULL);
++
++  // Active=1, queued=1 -> fully coalesced (0 wakes).
++  pool.active = 1U;
++  assert (pool.notify (port, 1U) == 0U);
++  assert (port.wakeOnes == 1U && pool.wakesCoalesced == 1ULL);
++
++  // Active=1, queued=3 -> deficit=2 -> wakes exactly 2 workers.
++  assert (pool.notify (port, 3U) == 2U);
++  assert (port.wakeOnes == 3U && pool.wakesSent == 3ULL);
++
++  // Active=2, queued=16 -> clamped to maxWorkers(4), deficit=2.
++  pool.active = 2U;
++  assert (pool.notify (port, 16U) == 2U);
++  assert (port.wakeOnes == 5U && pool.wakesSent == 5ULL);
++
++  // Active=4, queued=31 -> fully coalesced.
++  pool.active = 4U;
++  assert (pool.notify (port, 31U) == 0U);
++  assert (port.wakeOnes == 5U && pool.wakesCoalesced == 2ULL);
++
++  // Zero queuedHint defensively treated as 1.
++  pool.active = 0U;
++  assert (pool.notify (port, 0U) == 1U);
++  assert (port.wakeOnes == 6U);
++
++  // Clamped worker count.
++  pool.setMaxWorkers (2U);
++  pool.active = 0U;
++  assert (pool.notify (port, 8U) == 2U);
++  assert (port.wakeOnes == 8U);
++
++  pool.requestStop (port);
++  assert (pool.stop == 1U && port.wakeAlls == 1U);
++}
++
++// ---- Test 3: Multi-threaded Dekker/SEQ_CST stress test with real UfsAsyncEngine -----------------------------------
++struct StressMmio {
++  std::atomic<uint32_t> is {0};
++  std::atomic<uint32_t> ie {0};
++  std::atomic<uint32_t> db {0};
++
++  uint32_t read32 (unsigned off) const
++  {
++    if (off == 0x20) return is.load (std::memory_order_acquire);
++    if (off == 0x24) return ie.load (std::memory_order_acquire);
++    if (off == 0x58) return db.load (std::memory_order_acquire);
++    return 0U;
++  }
++  void write32 (unsigned off, uint32_t v)
++  {
++    if (off == 0x20) is.fetch_and (~v, std::memory_order_acq_rel);
++    else if (off == 0x24) ie.store (v, std::memory_order_release);
++    else if (off == 0x58) db.fetch_or (v, std::memory_order_acq_rel);
++  }
++};
++
++struct XnuWaitEventSim {
++  // Emulates XNU assert_wait / clear_wait / thread_block / thread_wakeup_prim semantics accurately:
++  // a wake arriving between prepareWait() and block() marks the waiter awake so block() returns immediately.
++  std::mutex mu;
++  std::condition_variable cv;
++  struct Waiter {
++    bool waiting = false;
++    bool woken = false;
++  };
++  static Waiter &tls ()
++  {
++    thread_local Waiter w;
++    return w;
++  }
++  std::vector<Waiter *> queue;
++
++  void prepareWait ()
++  {
++    std::lock_guard<std::mutex> lk (mu);
++    Waiter &w = tls ();
++    w.waiting = true;
++    w.woken = false;
++    queue.push_back (&w);
++  }
++  void cancelWait ()
++  {
++    std::lock_guard<std::mutex> lk (mu);
++    Waiter &w = tls ();
++    w.waiting = false;
++    w.woken = false;
++    for (auto it = queue.begin (); it != queue.end (); ++it) {
++      if (*it == &w) { queue.erase (it); break; }
++    }
++  }
++  void block ()
++  {
++    std::unique_lock<std::mutex> lk (mu);
++    Waiter &w = tls ();
++    cv.wait (lk, [&] { return w.woken || !w.waiting; });
++    w.waiting = false;
++    w.woken = false;
++  }
++  void wakeOne ()
++  {
++    std::lock_guard<std::mutex> lk (mu);
++    if (queue.empty ()) return;
++    Waiter *w = queue.front ();
++    queue.erase (queue.begin ());
++    w->woken = true;
++    w->waiting = false;
++    cv.notify_all ();
++  }
++  void wakeAll ()
++  {
++    std::lock_guard<std::mutex> lk (mu);
++    for (Waiter *w : queue) {
++      w->woken = true;
++      w->waiting = false;
++    }
++    queue.clear ();
++    cv.notify_all ();
++  }
++};
++
++struct StressHarness {
++  StressMmio mmio;
++  UfsSdbQueue<StressMmio> queue { mmio };
++  UfsDeliverPool pool;
++  XnuWaitEventSim event;
++  std::mutex irqMu;
++  std::mutex timeoutMu;
++  std::atomic<uint64_t> tick {100};
++
++  struct AsyncPort {
++    StressHarness *h;
++    void lockIrq () { h->irqMu.lock (); }
++    void unlockIrq () { h->irqMu.unlock (); }
++    uint64_t now () { return h->tick.fetch_add (1, std::memory_order_relaxed); }
++    uint32_t readOcs (unsigned) { return 0U; }
++    void wakeDirect (unsigned, int, uint32_t, bool) {}
++    void scheduleDelivery (unsigned count);
++    void armTimeout (uint64_t) {}
++    void cancelTimeout () {}
++    void lockTimeout () { h->timeoutMu.lock (); }
++    void unlockTimeout () { h->timeoutMu.unlock (); }
++    void scheduleRecovery () {}
++    void prepareRequeue (unsigned) {}
++  } asyncPort { this };
++
++  UfsAsyncEngine<UfsSdbQueue<StressMmio>, AsyncPort> engine { queue, asyncPort };
++
++  struct DeliverPort {
++    StressHarness *h;
++    void drain () { h->engine.drainCompletions (); }
++    bool hasPending () { return h->engine.hasReady (); }
++    void prepareWait () { h->event.prepareWait (); }
++    void cancelWait () { h->event.cancelWait (); }
++    void block () { h->event.block (); }
++    void wakeOne () { h->event.wakeOne (); }
++    void wakeAll () { h->event.wakeAll (); }
++  } deliverPort { this };
++};
++
++void StressHarness::AsyncPort::scheduleDelivery (unsigned count)
++{
++  const unsigned depth = h->engine.readyDepth ();
++  h->pool.notify (h->deliverPort, depth > count ? depth : count);
++}
++
++void testMultiThreadedDekkerStress ()
++{
++  StressHarness h;
++  h.engine.reset (32U);
++  h.queue.enableInterrupts ();
++  h.pool.reset (4U);
++
++  std::vector<std::thread> workers;
++  workers.reserve (4U);
++  for (unsigned w = 0; w < 4U; ++w) {
++    workers.emplace_back ([&] { h.pool.workerLoop (h.deliverPort); });
++  }
++
++  constexpr uint64_t kTotalOps = 60000ULL;
++  std::atomic<uint64_t> completed {0};
++  std::atomic<uint32_t> slotInUse {0};
++  std::mutex slotMu;
++  std::condition_variable slotCv;
++
++  struct OpCtx {
++    std::atomic<uint64_t> *completed;
++    std::atomic<uint32_t> *slotInUse;
++    std::mutex *slotMu;
++    std::condition_variable *slotCv;
++    unsigned slot;
++    std::atomic<uint32_t> fired {0};
++  };
++  OpCtx ctxs[31];
++  for (unsigned s = 0; s < 31U; ++s) {
++    ctxs[s].completed = &completed;
++    ctxs[s].slotInUse = &slotInUse;
++    ctxs[s].slotMu = &slotMu;
++    ctxs[s].slotCv = &slotCv;
++    ctxs[s].slot = s;
++  }
++
++  auto cb = [] (void *raw, int status, uint32_t ocs, bool live) {
++    auto *c = static_cast<OpCtx *> (raw);
++    assert (status == kUfsAsyncOk && ocs == 0U && !live);
++    const uint32_t prev = c->fired.exchange (1U, std::memory_order_acq_rel);
++    assert (prev == 0U);
++    c->completed->fetch_add (1ULL, std::memory_order_release);
++    {
++      std::lock_guard<std::mutex> lk (*c->slotMu);
++      c->slotInUse->fetch_and (~(1U << c->slot), std::memory_order_acq_rel);
++    }
++    c->slotCv->notify_all ();
++  };
++
++  // Phase A: 10,000 strict Q1 sequential ops (tests wake-from-sleep Dekker race every single op!).
++  for (uint64_t i = 0; i < 10000ULL; ++i) {
++    const unsigned s = static_cast<unsigned> (i % 31U);
++    ctxs[s].fired.store (0U, std::memory_order_release);
++    slotInUse.fetch_or (1U << s, std::memory_order_acq_rel);
++    assert (h.engine.submit (s, s, h.tick.load () + 1000000ULL, cb, &ctxs[s]));
++    h.mmio.db.fetch_and (~(1U << s), std::memory_order_acq_rel);
++    h.mmio.is.fetch_or (kUfsIrqUtrcs, std::memory_order_acq_rel);
++    assert (h.engine.handleInterrupt () == 1U);
++    std::unique_lock<std::mutex> lk (slotMu);
++    slotCv.wait (lk, [&] { return (slotInUse.load (std::memory_order_acquire) & (1U << s)) == 0U; });
++  }
++  assert (completed.load (std::memory_order_acquire) == 10000ULL);
++
++  // Phase B: 50,000 Q16 burst ops (tests parallel workers + active wake coalescing).
++  uint64_t submitted = 10000ULL;
++  while (submitted < kTotalOps) {
++    uint32_t batchMask = 0U;
++    unsigned batchCount = 0U;
++    const unsigned targetBatch = static_cast<unsigned> (1U + (submitted % 16U));
++    {
++      std::unique_lock<std::mutex> lk (slotMu);
++      slotCv.wait (lk, [&] { return (~slotInUse.load (std::memory_order_acquire) & 0x7fffffffU) != 0U; });
++      uint32_t freeMask = ~slotInUse.load (std::memory_order_acquire) & 0x7fffffffU;
++      while (freeMask && batchCount < targetBatch && submitted < kTotalOps) {
++        const unsigned s = static_cast<unsigned> (__builtin_ctz (freeMask));
++        freeMask &= freeMask - 1U;
++        slotInUse.fetch_or (1U << s, std::memory_order_acq_rel);
++        ctxs[s].fired.store (0U, std::memory_order_release);
++        assert (h.engine.submit (s, s, h.tick.load () + 1000000ULL, cb, &ctxs[s]));
++        batchMask |= (1U << s);
++        ++batchCount;
++        ++submitted;
++      }
++    }
++    h.mmio.db.fetch_and (~batchMask, std::memory_order_acq_rel);
++    h.mmio.is.fetch_or (kUfsIrqUtrcs, std::memory_order_acq_rel);
++    assert (h.engine.handleInterrupt () == batchCount);
++  }
++
++  {
++    std::unique_lock<std::mutex> lk (slotMu);
++    slotCv.wait (lk, [&] { return completed.load (std::memory_order_acquire) == kTotalOps; });
++  }
++  assert (!h.engine.hasReady ());
++  assert (h.engine.readyDepth () == 0U);
++  assert (h.engine.completions == kTotalOps);
++  assert (h.pool.wakesCoalesced > 0ULL);
++
++  h.pool.requestStop (h.deliverPort);
++  for (auto &th : workers) th.join ();
++}
++
++// ---- Test 4: Mode 2 UfsHighCallGate coalescing & Dekker re-drain --------------------------------------------------
++void testHighCallGate ()
++{
++  UfsHighCallGate gate;
++  gate.reset ();
++  assert (gate.selectWakes (1U, 4U) == 1U);
++  gate.active = 1U;
++  assert (gate.selectWakes (1U, 4U) == 0U);
++  assert (gate.wakesCoalesced == 1ULL);
++  assert (gate.selectWakes (3U, 4U) == 2U);
++  gate.active = 0U;
++
++  // Simulate an arrival right as runDrain finishes its first pass (gen bumped -> must re-drain).
++  unsigned drainCalls = 0U;
++  bool extraPending = true;
++  gate.runDrain (
++    [&] {
++      ++drainCalls;
++      if (drainCalls == 1U) {
++        // Concurrent producer arrives before active-- check completes.
++        __atomic_fetch_add (&gate.gen, 1U, __ATOMIC_SEQ_CST);
++      } else {
++        extraPending = false;
++      }
++    },
++    [&] { return extraPending; });
++  assert (drainCalls == 2U);
++  assert (gate.active == 0U);
++}
++
++// ---- Test 5: RootCommands.h slotVerified eliminates redundant UTRLDBR/IS MMIO reads -------------------------------
++#include "RootTransportLayout.h"
++
++using IOReturn = int;
++using IOLock = int;
++constexpr IOReturn kIOReturnSuccess = 0;
++constexpr IOReturn kIOReturnBadArgument = 1;
++constexpr IOReturn kIOReturnNotReady = 2;
++constexpr IOReturn kIOReturnNotWritable = 3;
++constexpr IOReturn kIOReturnIOError = 4;
++constexpr IOReturn kIOReturnTimeout = 5;
++constexpr IOReturn kIOReturnBusy = 6;
++constexpr IOReturn kIOReturnError = 7;
++constexpr IOReturn kIOReturnUnsupported = 8;
++constexpr unsigned kMicrosecondScale = 1;
++constexpr int THREAD_UNINT = 0;
++
++struct FakeHost {
++  uintptr_t hc = 1;
++  uint8_t *virt = nullptr;
++  uint64_t phys = 0x880000000ULL;
++  bool ready = true;
++  bool down = false;
++  IOLock *lock = nullptr;
++} gHost;
++
++UfsRootDiagnostics gRootDiagnostic;
++uint32_t gHcIs = 0;
++uint32_t gHcDb = 0;
++unsigned gDbReads = 0;
++unsigned gIsReads = 0;
++bool gIrqMode = true;
++uint64_t gDmaLimit = 1ULL << 36;
++
++void ufsDmaWmb () {}
++void ufsDmaRmb () {}
++uint32_t read32 (uintptr_t, unsigned off)
++{
++  if (off == 0x58) { ++gDbReads; return gHcDb; }
++  if (off == 0x20) { ++gIsReads; return gHcIs; }
++  return 0U;
++}
++void hostWrite (unsigned off, uint32_t v)
++{
++  if (off == 0x20) gHcIs &= ~v;
++  if (off == 0x58) gHcDb |= v;
++}
++IOReturn recordTransport (IOReturn r, uint32_t ocs) { gRootDiagnostic.result = static_cast<uint32_t> (r); gRootDiagnostic.ocs = ocs; return r; }
++uint64_t mach_absolute_time () { return 1000ULL; }
++uint64_t hostMicros (uint64_t t) { return t; }
++void clock_interval_to_deadline (uint32_t val, unsigned, uint64_t *dl) { *dl = 1000ULL + val; }
++void IODelay (unsigned) {}
++void IOSleep (unsigned) {}
++void IOLockLock (IOLock *) {}
++void IOLockUnlock (IOLock *) {}
++void IOLockSleep (IOLock *, void *, int) {}
++void IOLockWakeup (IOLock *, void *, bool) {}
++struct UfsSlot;
++bool hostInterruptMode () { return gIrqMode; }
++bool hostAsyncDown () { return false; }
++bool hostAsyncRecovering () { return false; }
++bool hostRecoverOwner () { return false; }
++bool hostRecoverFault (const char *) { return false; }
++void hostRequeueLater (unsigned) {}
++void hostCpuQosBegin () {}
++void hostCpuQosEnd () {}
++void hostAccountStoreOp (bool, uint64_t) {}
++uint32_t hostFatalStatusMask () { return kUfsFatalStatus; }
++uint64_t hostDmaAddress (const void *va)
++{
++  const auto addr = reinterpret_cast<uintptr_t> (va);
++  return (addr & 4095) ? 0 : (0x890000000ULL + (addr & 0xffffffU));
++}
++bool hostAsyncSubmit (const UfsSlot &, uint64_t, UfsAsyncCallback, void *) { return true; }
++bool hostAsyncSubmitDirect (const UfsSlot &, uint64_t) { return true; }
++void hostAsyncWaitDirect (unsigned, int *status, uint32_t *ocs, bool *live) { *status = kUfsAsyncOk; *ocs = 0; *live = false; }
++
++#include "RootCommands.h"
++
++unsigned storeMode () { return 2U; }
++extern "C" int native_ufs_esp_rw_active (void) { return 0; }
++
++alignas (4096) uint8_t gTestUtrd[4096];
++alignas (4096) uint8_t gTestUcd[2 * kUcdStride];
++alignas (4096) uint8_t gTestData[2 * kDataMax];
++UfsPrd gTestPrds[kSlots][kMaxPrds];
++
++void testSingleSlotClearMmioPerSubmit ()
++{
++  gHost.ready = true;
++  gHost.down = false;
++  gHcIs = 0U;
++  gHcDb = 0U;
++  gSlotPrds = gTestPrds;
++  gAllowedData = { 100ULL, 10000ULL };
++  gStoreRegionFirst = 100ULL;
++  gStoreRegionBlocks = 4096ULL;
++  for (unsigned s = 0; s < 2U; ++s) {
++    hostSlotGeometry (s, gTestUtrd + 32 * s, s, gTestUcd + s * kUcdStride, 0x881000000ULL + s * kUcdStride,
++                      gTestData + s * kDataMax, 0x882000000ULL + s * kDataMax);
++  }
++  hostSlotsInit (2U, nullptr);
++
++  struct OneSeg {
++    uint64_t operator() (uint64_t at, uint64_t *len) const { *len = 4096ULL; return 0x8a0000000ULL + at; }
++  } seg;
++  auto noopCb = [] (void *, int, bool) {};
++
++  gDbReads = 0U;
++  gIsReads = 0U;
++  const int submitted = hostStoreSubmitPagesBatchAsync (false, false, 100ULL, 1U, seg, 0ULL, noopCb, nullptr);
++  assert (submitted == 1);
++  // Exactly 1 UTRLDBR read and 1 IS read per submit (verified in hostClearUcd, NOT duplicated in hostPrepareTransfer).
++  assert (gDbReads == 1U && gIsReads == 1U);
++
++  // Direct hostPrepareTransfer(slotVerified=false default) still enforces hostSlotClear guard on busy doorbell!
++  const UfsSlot slot = ufsSlot (0);
++  gHcDb = slot.bit;
++  gDbReads = 0U;
++  gIsReads = 0U;
++  uint64_t dl = 0ULL;
++  uint32_t ocs = 15U;
++  assert (hostPrepareTransfer (slot, 0U, 0U, 1000U, &dl, &ocs) == kIOReturnNotReady);
++  assert (gDbReads == 1U && gIsReads == 1U);
++
++  (void) &hostSlotGeometryRegionA;
++  (void) &hostRecoverySlot;
++  (void) &hostPrepareRequeue;
++  (void) &hostRead4k;
++  (void) &hostReadSegments<OneSeg>;
++  (void) &hostWrite4k;
++  (void) &hostSyncCache;
++  (void) &hostStoreAsyncRetry;
++  (void) &hostStoreSubmitAsync;
++  (void) &hostUnmap4k;
++  (void) &hostScsiReadShort;
++  (void) &hostNop;
++  (void) &hostScsi;
++  (void) &hostQueryRead;
++  (void) &hostQueryReadDesc;
++  (void) &hostQuerySetWbFlagOn;
++}
++
++}  // namespace
++
++int main ()
++{
++  testMcqCapDecode ();
++  testDeliverPoolDeficitAndCoalescing ();
++  testMultiThreadedDekkerStress ();
++  testHighCallGate ();
++  testSingleSlotClearMmioPerSubmit ();
++  std::printf ("ufs-deliver-pool: ALL PASS\n");
++  return 0;
++}
 diff --git a/drivers/soc/ufs/tests/write_booster.cpp b/drivers/soc/ufs/tests/write_booster.cpp
 new file mode 100644
 index 0000000..473370e

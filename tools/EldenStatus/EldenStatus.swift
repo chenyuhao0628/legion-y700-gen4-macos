@@ -640,7 +640,10 @@ final class StatusPopoverController: NSViewController {
     private let refreshSelector = RefreshSelector()
     private let dailySeg = NSSegmentedControl(labels: ["90 Hz", "120 Hz"], trackingMode: .selectOne, target: nil, action: nil)
     private let idleDrop = NSSwitch()
+    private let thermalCap = NSSwitch()
+    private let batterySmart = NSSwitch()
     private lazy var autoSubRow = makeAutoOptions()
+    private lazy var autoSmartRow = makeAutoSmartOptions()
     private let refreshConfigPath = "/Users/Shared/elden-refresh.json"
 
     private let chargeSeg = NSSegmentedControl(labels: ["标准", "80%", "40–60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
@@ -725,7 +728,7 @@ final class StatusPopoverController: NSViewController {
         let header = Theme.row([Theme.icon("display"), title, Theme.spacer(), refreshRate])
         refreshSelector.target = self
         refreshSelector.action = #selector(changeRefreshMode(_:))
-        return PanelSection(rows: [header, refreshSelector, autoSubRow])
+        return PanelSection(rows: [header, refreshSelector, autoSubRow, autoSmartRow])
     }
 
     private func makeAutoOptions() -> NSStackView {
@@ -740,6 +743,18 @@ final class StatusPopoverController: NSViewController {
         let daily = Theme.label("日常", size: 12, color: .secondaryLabelColor)
         let idle = Theme.label("静置降至 60 Hz", size: 12, color: .secondaryLabelColor)
         return Theme.row([daily, dailySeg, Theme.spacer(), idle, idleDrop], spacing: 7)
+    }
+
+    private func makeAutoSmartOptions() -> NSStackView {
+        thermalCap.target = self
+        thermalCap.action = #selector(refreshAutoOptionChanged(_:))
+        thermalCap.setAccessibilityLabel("高负载温控降刷")
+        batterySmart.target = self
+        batterySmart.action = #selector(refreshAutoOptionChanged(_:))
+        batterySmart.setAccessibilityLabel("离电智能省电")
+        let thermLbl = Theme.label("温控降刷", size: 12, color: .secondaryLabelColor)
+        let battLbl = Theme.label("离电省电", size: 12, color: .secondaryLabelColor)
+        return Theme.row([thermLbl, thermalCap, Theme.spacer(), battLbl, batterySmart], spacing: 7)
     }
 
     private func makeFwUnlockRow() -> NSStackView {
@@ -803,8 +818,11 @@ final class StatusPopoverController: NSViewController {
             "daily_hz": 120,
             "idle_drop": true,
             "idle_sec": 4.0,
+            "battery_idle_sec": 2.5,
             "game_hz": 165,
             "low_power_hz": 60,
+            "thermal_cap": true,
+            "battery_smart": true,
             "game_apps": [
                 "steam", "moonlight", "dolphin", "ppsspp", "retroarch", "pcsx2",
                 "crossover", "whisky", "minecraft", "genshin", "starrail", "wuthering",
@@ -830,7 +848,13 @@ final class StatusPopoverController: NSViewController {
         dailySeg.selectedSegment = (daily == 90) ? 0 : 1
         let dropWhenIdle = (dict["idle_drop"] as? Bool) ?? true
         idleDrop.state = dropWhenIdle ? .on : .off
-        autoSubRow.isHidden = refreshSelector.selectedSegment != 0
+        let thermOn = (dict["thermal_cap"] as? Bool) ?? true
+        thermalCap.state = thermOn ? .on : .off
+        let battOn = (dict["battery_smart"] as? Bool) ?? true
+        batterySmart.state = battOn ? .on : .off
+        let hideAuto = refreshSelector.selectedSegment != 0
+        autoSubRow.isHidden = hideAuto
+        autoSmartRow.isHidden = hideAuto
     }
 
     @objc private func changeRefreshMode(_ sender: RefreshSelector) {
@@ -840,7 +864,9 @@ final class StatusPopoverController: NSViewController {
         var dict = loadRefreshConfigDict()
         dict["mode"] = mode
         saveRefreshConfigDict(dict)
-        autoSubRow.isHidden = (mode != "auto")
+        let hideAuto = (mode != "auto")
+        autoSubRow.isHidden = hideAuto
+        autoSmartRow.isHidden = hideAuto
         resizePanel()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
@@ -851,6 +877,8 @@ final class StatusPopoverController: NSViewController {
         var dict = loadRefreshConfigDict()
         dict["daily_hz"] = (dailySeg.selectedSegment == 0) ? 90 : 120
         dict["idle_drop"] = (idleDrop.state == .on)
+        dict["thermal_cap"] = (thermalCap.state == .on)
+        dict["battery_smart"] = (batterySmart.state == .on)
         saveRefreshConfigDict(dict)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.update(with: EldenSnapshot.collect())

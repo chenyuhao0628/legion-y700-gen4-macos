@@ -17,15 +17,35 @@ struct RefreshConfig: Codable {
     var mode: String = "auto"         // "auto" | "60" | "90" | "120" | "144" | "165"
     var daily_hz: Int = 120           // 90 or 120
     var idle_drop: Bool = true        // drop to 60 Hz after idle_sec
-    var idle_sec: Double = 4.0        // seconds of HID idle before dropping to 60 Hz
+    var idle_sec: Double = 4.0        // seconds of HID idle before dropping to 60 Hz on AC
+    var battery_idle_sec: Double = 2.5 // faster static reading drop to 60 Hz when unplugged
     var game_hz: Int = 165            // 144 or 165
     var low_power_hz: Int = 60        // Hz when Low Power Mode is active or battery <= 20%
+    var thermal_cap: Bool = true      // step down auto Hz under sustained thermal pressure (saves 0.9-1.7 W)
+    var battery_smart: Bool = true    // unplugged adaptive ceiling (<=40%) & faster idle drop
     var game_apps: [String] = [
         "steam", "moonlight", "dolphin", "ppsspp", "retroarch", "pcsx2",
         "crossover", "whisky", "minecraft", "genshin", "starrail", "wuthering",
         "ryujinx", "citra", "openemu", "geforcenow", "parsec", "chiaki", "rpcs3",
         "xcode", "blender", "unity"
     ]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = RefreshConfig()
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? d.mode
+        daily_hz = try c.decodeIfPresent(Int.self, forKey: .daily_hz) ?? d.daily_hz
+        idle_drop = try c.decodeIfPresent(Bool.self, forKey: .idle_drop) ?? d.idle_drop
+        idle_sec = try c.decodeIfPresent(Double.self, forKey: .idle_sec) ?? d.idle_sec
+        battery_idle_sec = try c.decodeIfPresent(Double.self, forKey: .battery_idle_sec) ?? d.battery_idle_sec
+        game_hz = try c.decodeIfPresent(Int.self, forKey: .game_hz) ?? d.game_hz
+        low_power_hz = try c.decodeIfPresent(Int.self, forKey: .low_power_hz) ?? d.low_power_hz
+        thermal_cap = try c.decodeIfPresent(Bool.self, forKey: .thermal_cap) ?? d.thermal_cap
+        battery_smart = try c.decodeIfPresent(Bool.self, forKey: .battery_smart) ?? d.battery_smart
+        game_apps = try c.decodeIfPresent([String].self, forKey: .game_apps) ?? d.game_apps
+    }
 }
 
 struct RefreshHint: Codable {
@@ -156,6 +176,7 @@ private final class CachedIOService {
 private let gHidService = CachedIOService("IOHIDSystem")
 private let gGopService = CachedIOService("NativeGopDisplay")
 private let gBattService = CachedIOService("AppleSmartBattery")
+private let gThermalService = CachedIOService("Sm8750Thermal")
 
 private func hidIdleSeconds() -> Double {
     guard let prop = gHidService.property("HIDIdleTime" as CFString) else { return 0 }
@@ -336,11 +357,196 @@ private func syncLockscreenDisplayConfigIfNeeded() -> Bool {
     return wroteAny
 }
 
-private func readBatteryLow() -> Bool {
-    guard let dict = gBattService.properties() else { return false }
-    let ext = (dict["ExternalConnected"] as? Bool) ?? ((dict["ExternalConnected"] as? NSNumber)?.intValue != 0)
-    let pct = (dict["CurrentCapacity"] as? NSNumber)?.intValue ?? 100
-    return !ext && pct <= 20
+struct BatteryReading {
+    var externalConnected: Bool = true
+    var percent: Int = 100
+    var isLow: Bool { !externalConnected && percent <= 20 }
+}
+
+struct ThermalReading {
+    var thermalState: Int = 0
+    var xoC: Double = 0
+    var skinC: Double = 0
+}
+
+enum ThermalVrrTier: Int, Equatable {
+    case normal = 0
+    case warm = 1   // thermal-state >= 1 or XO/skin >= 44 C -> game 120 Hz, daily 90 Hz
+    case hot = 2    // thermal-state >= 2 or XO >= 50 C or skin >= 48 C -> game 90 Hz, daily 60 Hz
+}
+
+struct ThermalVrrTracker {
+    static let exitDwellSec: Double = 10.0
+    private(set) var tier: ThermalVrrTier = .normal
+    private var coolSince: Double? = nil
+
+    mutating func update(_ r: ThermalReading, now: Double) -> ThermalVrrTier {
+        let hotEnter = r.thermalState >= 2 || r.xoC >= 50.0 || r.skinC >= 48.0
+        let warmEnter = r.thermalState >= 1 || r.xoC >= 44.0 || r.skinC >= 44.0
+
+        if hotEnter {
+            tier = .hot
+            coolSince = nil
+            return tier
+        }
+
+        switch tier {
+        case .normal:
+            if warmEnter {
+                tier = .warm
+                coolSince = nil
+            }
+        case .warm:
+            let warmExitOk = r.thermalState == 0 && r.xoC <= 41.0 && r.skinC <= 41.0
+            if warmExitOk {
+                if let start = coolSince, now >= start {
+                    if now - start >= Self.exitDwellSec {
+                        tier = .normal
+                        coolSince = nil
+                    }
+                } else {
+                    coolSince = now
+                }
+            } else {
+                coolSince = nil
+            }
+        case .hot:
+            let hotExitOk = r.thermalState <= 1 && r.xoC <= 47.0 && r.skinC <= 45.0
+            if hotExitOk {
+                if let start = coolSince, now >= start {
+                    if now - start >= Self.exitDwellSec {
+                        tier = .warm
+                        coolSince = nil
+                    }
+                } else {
+                    coolSince = now
+                }
+            } else {
+                coolSince = nil
+            }
+        }
+        return tier
+    }
+}
+
+struct RefreshDecision: Equatable {
+    var targetHz: Int
+    var reason: String
+    var idleDropped: Bool
+    var fixedOverride: Bool
+}
+
+private func resolveRefreshDecision(
+    cfg: RefreshConfig,
+    idle: Double,
+    lowPowerMode: Bool,
+    battery: BatteryReading,
+    isGame: Bool,
+    thermalTier: ThermalVrrTier
+) -> RefreshDecision {
+    switch cfg.mode {
+    case "60":
+        return RefreshDecision(targetHz: 60, reason: "手动省电", idleDropped: false, fixedOverride: true)
+    case "90":
+        return RefreshDecision(targetHz: 90, reason: "手动均衡", idleDropped: false, fixedOverride: true)
+    case "120":
+        return RefreshDecision(targetHz: 120, reason: "手动流畅", idleDropped: false, fixedOverride: true)
+    case "144":
+        return RefreshDecision(targetHz: 144, reason: "手动高刷", idleDropped: false, fixedOverride: true)
+    case "165":
+        return RefreshDecision(targetHz: 165, reason: "手动游戏", idleDropped: false, fixedOverride: true)
+    default: // "auto"
+        let lowPwr = lowPowerMode || battery.isLow
+        if lowPwr {
+            return RefreshDecision(
+                targetHz: cfg.low_power_hz,
+                reason: lowPowerMode ? "自动 · 低电量模式" : "自动 · 电量偏低",
+                idleDropped: false,
+                fixedOverride: true
+            )
+        }
+
+        let unpluggedSmart = cfg.battery_smart && !battery.externalConnected
+        let midLowBattery = unpluggedSmart && battery.percent <= 40
+
+        if isGame {
+            var hz = (cfg.game_hz == 144) ? 144 : 165
+            var reason = "自动 · 游戏加速"
+            if midLowBattery && hz > 120 {
+                hz = 120
+                reason = "自动 · 电池均衡"
+            }
+            if cfg.thermal_cap {
+                if thermalTier == .hot && hz > 90 {
+                    hz = 90
+                    reason = "自动 · 高温保护"
+                } else if thermalTier == .warm && hz > 120 {
+                    hz = 120
+                    reason = "自动 · 温控降刷"
+                }
+            }
+            return RefreshDecision(targetHz: hz, reason: reason, idleDropped: false, fixedOverride: true)
+        }
+
+        var activeDaily = (cfg.daily_hz == 90) ? 90 : 120
+        var activeReason = "自动 · 日常交互"
+        if midLowBattery && activeDaily > 90 {
+            activeDaily = 90
+            activeReason = "自动 · 电池均衡"
+        }
+        if cfg.thermal_cap {
+            if thermalTier == .hot && activeDaily > 60 {
+                activeDaily = 60
+                activeReason = "自动 · 高温保护"
+            } else if thermalTier == .warm && activeDaily > 90 {
+                activeDaily = 90
+                activeReason = "自动 · 温控降刷"
+            }
+        }
+
+        if activeDaily <= 60 {
+            return RefreshDecision(targetHz: 60, reason: activeReason, idleDropped: false, fixedOverride: true)
+        }
+
+        let baseIdle = max(1.5, cfg.idle_sec)
+        let battIdle = max(1.5, cfg.battery_idle_sec)
+        let idleThreshold = unpluggedSmart ? min(baseIdle, battIdle) : baseIdle
+        if cfg.idle_drop && idle >= idleThreshold {
+            return RefreshDecision(
+                targetHz: 60,
+                reason: unpluggedSmart ? "自动 · 离电静置省电" : "自动 · 静置省电",
+                idleDropped: true,
+                fixedOverride: false
+            )
+        }
+        return RefreshDecision(targetHz: activeDaily, reason: activeReason, idleDropped: false, fixedOverride: false)
+    }
+}
+
+private func readBatteryReading() -> BatteryReading {
+    var out = BatteryReading()
+    if let extProp = gBattService.property("ExternalConnected" as CFString) {
+        if let b = extProp as? Bool { out.externalConnected = b }
+        else if let n = extProp as? NSNumber { out.externalConnected = n.intValue != 0 }
+    }
+    if let pctProp = gBattService.property("CurrentCapacity" as CFString) as? NSNumber {
+        out.percent = pctProp.intValue
+    }
+    return out
+}
+
+private func readThermalReading() -> ThermalReading {
+    var out = ThermalReading()
+    if let ts = gThermalService.property("thermal-state" as CFString) as? NSNumber {
+        out.thermalState = ts.intValue
+    }
+    if let xo = gThermalService.property("xo-mC" as CFString) as? NSNumber {
+        out.xoC = Double(xo.intValue) / 1000.0
+    }
+    if let sk = gThermalService.property("skin-mC" as CFString) as? NSNumber {
+        out.skinC = Double(sk.intValue) / 1000.0
+    }
+    return out
 }
 
 private func isKernelLowPowerMode() -> Bool {
@@ -403,6 +609,7 @@ var cfgMtime = fileMtime(kConfigPath)
 var hintMtime = fileMtime(kHintPath)
 var wsPlistMtime: TimeInterval = -1   // force initial check on daemon startup
 var lastWsSyncCheck: TimeInterval = 0
+var wsConvergedChecks: Int = 0
 
 var lastAppliedMode: Int32 = readSysctlInt32("machdep.sm8750_dpu_mode") ?? 1
 var lastWrittenKey: RefreshStateKey? = nil
@@ -410,9 +617,12 @@ var lastMetaCheck: TimeInterval = 0
 var lastPowerCheck: TimeInterval = 0
 var lastModeSync: TimeInterval = 0
 var cachedLowPower = false
-var cachedBattLow = false
+var cachedBattery = BatteryReading()
 var cachedDisplayOn = true
 var cachedIsGame = false
+var cachedIdleDropped = false
+var thermalTracker = ThermalVrrTracker()
+var cachedThermalTier: ThermalVrrTier = .normal
 
 func recomputeIsGame(_ cfg: RefreshConfig, _ hint: RefreshHint) -> Bool {
     let hay = (hint.front_bundle + " " + hint.front_name).lowercased()
@@ -424,8 +634,9 @@ cachedIsGame = recomputeIsGame(cfg, hint)
 while true {
     let now = Date().timeIntervalSince1970
 
-    // Throttle filesystem stat() and display-power checks to <= 2 Hz (every 500 ms).
-    if now - lastMetaCheck >= 0.5 || lastWrittenKey == nil {
+    // Throttle filesystem stat() and display-power checks: 1 Hz while dark/idle-dropped, 2 Hz while active.
+    let metaPeriod = (cachedDisplayOn && !cachedIdleDropped) ? 0.5 : 1.0
+    if now - lastMetaCheck >= metaPeriod || lastWrittenKey == nil {
         lastMetaCheck = now
         let cm = fileMtime(kConfigPath)
         if cm != cfgMtime {
@@ -445,70 +656,61 @@ while true {
             }
         }
 
-        let wm = fileMtime(kWsGlobalPlistPath)
-        if wm != wsPlistMtime || (now - lastWsSyncCheck) >= 2.0 {
-            lastWsSyncCheck = now
-            wsPlistMtime = wm
-            if syncLockscreenDisplayConfigIfNeeded() {
-                wsPlistMtime = fileMtime(kWsGlobalPlistPath)
+        cachedDisplayOn = isDisplayOn()
+
+        // Pitfall #42: fast 2.0 s cfprefsd convergence after startup or plist change; once 3 clean
+        // checks pass, relax steady-state re-check to 30 s while display is on (0 XPC wakeups while dark).
+        if cachedDisplayOn {
+            let wm = fileMtime(kWsGlobalPlistPath)
+            if wm != wsPlistMtime {
+                wsConvergedChecks = 0
+            }
+            let dueFast = (wsConvergedChecks < 3) && ((now - lastWsSyncCheck) >= 2.0)
+            let dueSteady = (now - lastWsSyncCheck) >= 30.0
+            if wm != wsPlistMtime || dueFast || dueSteady {
+                lastWsSyncCheck = now
+                wsPlistMtime = wm
+                if syncLockscreenDisplayConfigIfNeeded() {
+                    wsPlistMtime = fileMtime(kWsGlobalPlistPath)
+                    wsConvergedChecks = 0
+                } else {
+                    wsConvergedChecks = min(wsConvergedChecks + 1, 3)
+                }
             }
         }
-
-        cachedDisplayOn = isDisplayOn()
     }
 
     if now - lastPowerCheck >= 2.0 || lastWrittenKey == nil {
         lastPowerCheck = now
         cachedLowPower = isKernelLowPowerMode() || hint.low_power
-        cachedBattLow = readBatteryLow()
+        cachedBattery = readBatteryReading()
+        if cfg.thermal_cap {
+            cachedThermalTier = thermalTracker.update(readThermalReading(), now: now)
+        } else {
+            thermalTracker = ThermalVrrTracker()
+            cachedThermalTier = .normal
+        }
     }
 
     var sleepUs: useconds_t = 1_000_000
 
     if cachedDisplayOn {
-        let idle = (cfg.mode == "auto" && cfg.idle_drop && !(cachedLowPower || cachedBattLow) && !cachedIsGame)
-            ? hidIdleSeconds()
-            : 0.0
+        let lowPwrFlag = cachedLowPower || cachedBattery.isLow
+        let needIdle = (cfg.mode == "auto" && cfg.idle_drop && !lowPwrFlag && !cachedIsGame &&
+                        !(cfg.thermal_cap && cachedThermalTier == .hot))
+        let idle = needIdle ? hidIdleSeconds() : 0.0
 
-        var targetHz = 120
-        var reason = "日常交互"
-        var idleDropped = false
-        var fixedOverride = false
+        let decision = resolveRefreshDecision(
+            cfg: cfg,
+            idle: idle,
+            lowPowerMode: cachedLowPower,
+            battery: cachedBattery,
+            isGame: cachedIsGame,
+            thermalTier: cachedThermalTier
+        )
+        cachedIdleDropped = decision.idleDropped
 
-        switch cfg.mode {
-        case "60":
-            targetHz = 60; reason = "手动省电"
-        case "90":
-            targetHz = 90; reason = "手动均衡"
-        case "120":
-            targetHz = 120; reason = "手动流畅"
-        case "144":
-            targetHz = 144; reason = "手动高刷"
-        case "165":
-            targetHz = 165; reason = "手动游戏"
-        default: // "auto"
-            let lowPwr = cachedLowPower || cachedBattLow
-            let idleThreshold = max(1.5, cfg.idle_sec)
-
-            if lowPwr {
-                targetHz = cfg.low_power_hz
-                reason = cachedLowPower ? "自动 · 低电量模式" : "自动 · 电量偏低"
-                fixedOverride = true
-            } else if cachedIsGame {
-                targetHz = cfg.game_hz
-                reason = "自动 · 游戏加速"
-                fixedOverride = true
-            } else if cfg.idle_drop && idle >= idleThreshold {
-                targetHz = 60
-                reason = "自动 · 静置省电"
-                idleDropped = true
-            } else {
-                targetHz = (cfg.daily_hz == 90) ? 90 : 120
-                reason = "自动 · 日常交互"
-            }
-        }
-
-        let targetIdx = modeIndex(forHz: targetHz)
+        let targetIdx = modeIndex(forHz: decision.targetHz)
         // Re-read kernel sysctl only when switching or periodically (every 2 s) to detect external changes.
         if targetIdx != lastAppliedMode || (now - lastModeSync) >= 2.0 {
             lastModeSync = now
@@ -524,12 +726,11 @@ while true {
             }
         }
 
-        let lowPwrFlag = cachedLowPower || cachedBattLow
         let key = RefreshStateKey(
             active_hz: hz(forModeIndex: lastAppliedMode),
             mode_index: Int(lastAppliedMode),
             config_mode: cfg.mode,
-            reason: reason,
+            reason: decision.reason,
             low_power: lowPwrFlag,
             display_on: true
         )
@@ -548,9 +749,15 @@ while true {
             lastWrittenKey = key
         }
 
-        sleepUs = nextPollIntervalUs(displayOn: true, mode: cfg.mode, idleDropped: idleDropped, fixedOverride: fixedOverride)
+        sleepUs = nextPollIntervalUs(
+            displayOn: true,
+            mode: cfg.mode,
+            idleDropped: decision.idleDropped,
+            fixedOverride: decision.fixedOverride
+        )
     } else {
-        let lowPwrFlag = cachedLowPower || cachedBattLow
+        cachedIdleDropped = false
+        let lowPwrFlag = cachedLowPower || cachedBattery.isLow
         let key = RefreshStateKey(
             active_hz: hz(forModeIndex: lastAppliedMode),
             mode_index: Int(lastAppliedMode),

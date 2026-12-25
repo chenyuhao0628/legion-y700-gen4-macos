@@ -29,7 +29,7 @@
 </div>
 
 > **保留原厂 Bootloader 绿锁**，不解锁、不动原厂保护分区，随时一键无损回原厂安卓。  
-> 当前最新稳定版：**`636d5575`**（上游 `v0.15.0` TurnipMetal + 精选补丁 · 193 文件分包 · 实机自检 `32/32` PASS）
+> 当前最新稳定版：**`c07917cb`**（上游 `v0.15.0` TurnipMetal + 原生系统设置 5 档刷新率/外屏 DP 音频/UFS 4.1 专用队列/Wi-Fi 直写 DMA/功耗温控精调 · 219 文件分包 · 实机自检 `33/33` PASS）
 
 ---
 
@@ -46,14 +46,14 @@
 
 | 模块 | 状态 | 实际体验 |
 | --- | :---: | --- |
-| **外接 2K 显示器（USB-C DP 双屏）** | ✅ 可用 | 长边 Type-C 接扩展坞/显示器即插即用，原生 `2560×1440@60Hz` 硬件零拷贝双屏扩展，支持物理热插拔，插坞锁屏不死机 |
-| **3K 165Hz 内屏 & 护眼 / 旋屏** | ✅ 可用 | 原生 `3040×1904` 视网膜屏 + 硬件零拷贝显示与硬件光标，支持 60–165Hz 自适应高刷、硬件夜览、自动亮度与四向自动旋屏（可一键锁定） |
+| **外接 2K 显示器（USB-C DP 音画）** | ✅ 可用 | 长边 Type-C 即插即用原生 `2560×1440@60Hz` 零拷贝双屏扩展；内置内核 DP 音频驱动（未插外屏 Gate A 零回归已验，插屏音频 Gate B 待音频 DP 屏实测） |
+| **3K 165Hz 内屏 & 护眼 / 旋屏** | ✅ 可用 | 原生 `3040×1904` 视网膜屏 + 零拷贝与硬件光标，**支持系统设置原生切换 60/90/120/144/165Hz（深睡保持）**、智能温控 VRR、硬件夜览、自动亮度与四向旋屏 |
 | **GPU 加速 & 4K 视频硬解** | ✅ 可用 | Adreno 830 原生 **TurnipMetal**（`device_type=sgx`、冷启动 45 ms、1.88 TFLOPS）与 Iris VPU 3.5 4K 10-bit HEVC 硬解（含 Open-GOP 拖动修复） |
 | **触控、软键盘 & 压感手写笔** | ✅ 可用 | 硬件 **QUPv3 GENI SE4 SE-DMA 16 MHz**（读包 `1058→101 µs`，冷唤醒 `408→131 ms`，防误触，深睡零回退）+ **EldenKeyboard `v3.4`** + **AP501U** 压感笔 |
 | **扬声器、麦克风 & 前后双摄** | ✅ 可用 | 双扬声器 + 双麦；前后双摄（8MP/12.5MP）30 fps 原生 CMIO 扩展，支持**后置 GT9764 自动对焦（NEON CDAF）**、**动态读取本机 EEPROM 校准**与 **5 色温 NEON Chromatix 色彩管线**，停流零漏电 |
-| **Wi-Fi 6、蓝牙 6 & UFS 4.1 存储** | ✅ 可用 | 5 GHz WPA3 Wi-Fi 6（PCIe0 MSI + DTIM 省电不丢包）与蓝牙 6（禁 BLE Subrating 防断连）；UFS 4.1 **WriteBooster** + Hibern8 守卫（`2.10–2.35 GB/s`） |
-| **USB-C 扩展坞 & 双口快充** | ✅ 可用 | 长边口支持扩展坞、键鼠、U 盘、移动硬盘与外接显示器；双口均支持原厂 68W PD/PPS 快充（实测约 50W 入电池），可边用扩展坞边充电 |
-| **深度休眠、充放保护 & 机内更新** | ✅ 可用 | 电源键一键深睡秒醒；UCSI/温控消抖零刷屏；菜单栏低唤醒切换 80% / 旁路充放保护与固件限充一键解除；支持免 9008 机内原子 OTA 与自动回滚 |
+| **Wi-Fi 6、蓝牙 6 & UFS 4.1 存储** | ✅ 可用 | 5 GHz WPA3 Wi-Fi 6（PCIe0 MSI + 直写 DMA TX `259.6 Mbps` + 省电退避）与蓝牙 6；UFS 4.1 **WriteBooster** + 专用高优队列（Q16 `140K IOPS`，`irq2cb 12.4 µs`） |
+| **USB-C 扩展坞、调试 & 双口快充** | ✅ 可用 | 长边口支持扩展坞/键鼠/存储/USB 网卡与串口调试（见 [USB 调试手册](docs/USB_HOST_DEBUG_SPEC.md)；USB 3.0 延后至 `v0.16.0`）；双口支持原厂 68W PD/PPS 快充（~50W 入电池） |
+| **深度休眠、温控调优 & 机内更新** | ✅ 可用 | 电源键一键深睡秒醒；空载 DVFS 跳频 `-48.6%`、烤机温度锯齿 `-62.5%`；菜单栏低唤醒切换智能 VRR 与 80%/旁路充放保护；免 9008 机内原子 OTA 与自动回滚 |
 | **双线性马达 & 后置手电筒** | ✅ 可用 | 双 X 轴线性马达震动反馈（免密码触发）与四档亮度后置手电筒（菜单栏一键开关） |
 | **内置 microSD 读卡器** | 🚧 驱动就绪 | 只读存储驱动与热插拔检测已上线，待实体 TF 卡完成挂载验盘 |
 
@@ -102,7 +102,7 @@
 在用 Claude Code、Cursor、Codex、Antigravity 或 Gemini CLI？直接把下面这段话发给它，它会自动读完本仓库的硬件红线和校验脚本，一步步带你体检、构建或安全更新：
 
 ```text
-请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.15.0 / 636d5575）。
+请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.15.0 / c07917cb）。
 先阅读 SECURITY.md、docs/DEVELOPERS.zh.md、config/elden_config.toml 和 config/pitfall_registry.toml，严格遵守 LUN0 保护分区 sda1..sda15 禁写红线，刷写前必须通过 check_firmware_pins.py 与 verify_release.py 门禁，再一步步引导我操作。
 ```
 
@@ -119,7 +119,7 @@
 
 ## 开发者与技术文档
 
-全部硬件参数、分区表、54 条实机踩坑自动化守卫、106 条实机台账与 91+9 项门禁单测均已结构化沉淀：
+全部硬件参数、分区表、55 条实机踩坑自动化守卫、112 条实机台账与 92+9 项门禁单测均已结构化沉淀：
 
 - **开发者入口**：[docs/DEVELOPERS.zh.md](docs/DEVELOPERS.zh.md)（[English](docs/DEVELOPERS.md)）
 - **板级配置与真源**：[boards/elden/board.toml](boards/elden/board.toml) · [config/elden_config.toml](config/elden_config.toml)
