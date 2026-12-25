@@ -21,6 +21,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Python test dependencies
+        run: python3 -m pip install --quiet cryptography
+
       - name: Run safety-gate & compliance unit tests
         run: python3 -m unittest discover -s tests -v
 
