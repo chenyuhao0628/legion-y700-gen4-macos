@@ -8,7 +8,7 @@
 
 **免解 Bootloader · 保留原厂绿锁 · 随时一键无损回原厂安卓**
 
-[English](README.en.md) · [核心亮点](#为什么装它) · [功能一览](#现在都能用什么) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [配套工具 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错指南](docs/TROUBLESHOOTING.md) · [开发者文档](docs/DEVELOPERS.zh.md)
+[English](README.en.md) · [核心亮点](#为什么装它) · [功能一览](#现在都能用什么) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [其他代数（二/三/五代）](#其他代数支持说明) · [配套工具 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错指南](docs/TROUBLESHOOTING.md) · [开发者文档](docs/DEVELOPERS.zh.md)
 
 <table>
   <tr>
@@ -132,6 +132,21 @@
    ```
 
 </details>
+
+---
+
+## 其他代数支持说明
+
+> **跨代红线提醒**：本仓库目前仅适配 **Y700 四代（`TB322FC` / 骁龙 8 至尊版 `SM8750P`）**。各代 SoC、GPU、外设与分区表完全不同，**严禁将四代的镜像、分区表、补丁或刷写脚本直接用于二代、三代或五代设备**。
+
+| 机型代数 | 常见型号（以实机为准） | SoC / GPU | 支持状态 |
+| --- | --- | --- | :---: |
+| **Y700 二代（2023）** | `TB320FC` | 骁龙 8+ Gen 1（`SM8475`） / Adreno 730 | 🔍 征集实机体检与评估（[Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
+| **Y700 三代（2024/2025）** | `TB321FU` | 骁龙 8 Gen 3（`SM8650`） / Adreno 750 | 🔍 征集实机体检与评估（[Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
+| **Y700 四代（2025）** | `TB322FC`（`elden`） | 骁龙 8 至尊版（`SM8750P`） / Adreno 830 | ✅ **已完整支持（本仓库主分支）** |
+| **Y700 五代（2026）** | `TB323FU`（含衍生版） | 第五代骁龙 8 至尊版（`SM8850`） / Adreno 840 | 🔍 征集实机体检与评估（[Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
+
+作者手头目前没有二 / 三 / 五代实机。如果你手头有上述机型并愿意协助推进移植，欢迎前往置顶贴 **[Issue #7：Y700 二 / 三 / 五代跨代适配征集与 AI 只读体检指南](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)**，直接复制里面的 **100% 只读 AI 体检 Prompt** 跑一份脱敏硬件评估报告贴在评论区，方便社区统一汇总硬件参数与上游支持现状。
 
 ---
 

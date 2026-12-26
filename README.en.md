@@ -8,7 +8,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 **No Bootloader Unlock Needed · Keeps Stock Green Lock · Lossless One-Command Return to Android**
 
-[中文](README.md) · [Highlights](#why-run-it) · [What Works](#whats-working) · [Get Started](#how-to-get-started) · [First-Time Install](docs/FIRST_INSTALL.md) · [Companion Tools (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Developer Guide](docs/DEVELOPERS.md)
+[中文](README.md) · [Highlights](#why-run-it) · [What Works](#whats-working) · [Get Started](#how-to-get-started) · [First-Time Install](docs/FIRST_INSTALL.md) · [Gen 2 / 3 / 5](#other-y700-generations) · [Companion Tools (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Developer Guide](docs/DEVELOPERS.md)
 
 <table>
   <tr>
@@ -132,6 +132,21 @@ Confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and w
    ```
 
 </details>
+
+---
+
+## Other Y700 Generations
+
+> **Cross-Generation Safety Warning**: This repository targets **Lenovo Legion Y700 Gen 4 (`TB322FC` / Snapdragon 8 Elite `SM8750P`) only**. Because each generation uses a different SoC, GPU, peripheral set, and partition table, **never flash Gen 4 images, GPT layouts, patches, or flashing scripts onto Gen 2, Gen 3, or Gen 5 hardware**.
+
+| Generation | Typical Model (verify on-device) | SoC / GPU | Status |
+| --- | --- | --- | :---: |
+| **Y700 Gen 2 (2023)** | `TB320FC` | Snapdragon 8+ Gen 1 (`SM8475`) / Adreno 730 | 🔍 Seeking read-only hardware audit ([Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
+| **Y700 Gen 3 (2024/2025)** | `TB321FU` | Snapdragon 8 Gen 3 (`SM8650`) / Adreno 750 | 🔍 Seeking read-only hardware audit ([Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
+| **Y700 Gen 4 (2025)** | `TB322FC` (`elden`) | Snapdragon 8 Elite (`SM8750P`) / Adreno 830 | ✅ **Fully supported (`main`)** |
+| **Y700 Gen 5 (2026)** | `TB323FU` (incl. variants) | Snapdragon 8 Elite Gen 5 (`SM8850`) / Adreno 840 | 🔍 Seeking read-only hardware audit ([Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
+
+The author does not currently own Gen 2 / Gen 3 / Gen 5 hardware. If you have one of these tablets and want to help evaluate porting feasibility, see pinned **[Issue #7: Multi-Generation Read-Only Hardware Audit & AI Prompt](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)** — copy the 100% read-only AI prompt there to generate a privacy-redacted hardware dossier and share it in the thread.
 
 ---
 
