@@ -37,15 +37,39 @@ python3 scripts/elden_gpt_carve.py --gpt-main <你的原厂gpt_main0.bin> --insp
 | --- | --- | --- | --- |
 | **Android 15 `1.5.10.096`**（仓库默认基线） | `2597c218...`（AOSP `testkey`） | `0` | **直通免解 BL 绿锁**：固件 100% 命中仓库默认 pin，直接进入第 2 步。 |
 | **Android 15 `1.1.11.073`**（lolinet 官方 9008 包 `TB322FC_S200001_2506121310_250612_PRC.7z`） | `2597c218...`（AOSP `testkey`） | `1738713600`（`vbmeta rb=0`） | **双路线任选**：① **免解 BL 绿锁**：签名时加 `--match-reference-rollback` 继承 `1738713600`，并同步本机差异固件 pin；② **在 `.073` 解锁 BL**（见下方 1.3），彻底解除 AVB 密钥与回滚限制。 |
-| **Android 16 `1.5.10.259` / `1.5.10.358`** | `8fcb864f...`（联想私有 OEM 密钥） | `boot=1738713600`（另 `vbmeta_system@loc2=1777939200`、`recovery@loc1=1`） | ⚠️ **排查中（请先跑离线只读体检，勿盲目降级）**：锁 BL 态无法用公开 `testkey` 签过 OEM `vbmeta`；社区已有锁 BL `.259` 全刷 `.073` 后 A 槽不可启动的实机反馈（Issue #4），尽管 `LTBox` 对 TB322FC `abl.elf` 的静态分析显示 ABL 未编入 AVB 回滚拒启分支，但仍需先用 `python3 scripts/elden_avb_downgrade_diag.py compare --old <073目录> --new <259目录> --markdown` 核查两包 `vbmeta_system`、ABL 与高通 MBN 底层 ARB 差异再决定走降级还是「保留 `.259` 底包 + testkey `abl_a` 重签」路线。 |
+| **Android 16 `1.5.10.259` / `1.5.10.358`** | `8fcb864f...`（联想私有 OEM 密钥） | `boot=1738713600`（另 `vbmeta_system@loc2=1777939200`、`recovery@loc1=1`） | **推荐优先评估「免降级整机 · LUN4 三分区 testkey 重签」路线（见下方 1.3）**：`ZUXOS 1.5.10.138` 及更早版本为 AOSP `testkey`（`.259`/`.358` 已切联想 OEM 密钥）；`LTBox`（PR #96 / Issues #86–#87）已在 TB322FC `.259` 实机证实：**无需全量降级 `.259` 底层（`xbl`/`tz`/`super`/`userdata` 均不动）**，仅换旧版 testkey `abl_a` + 用 AOSP `testkey` 重签 `vbmeta_a`/`boot_a`（保留原厂回滚值与 `vbmeta_system`/`recovery` 原厂链公钥）即可在锁 BL 绿锁下运行。动手前请先跑 `scripts/elden_avb_downgrade_diag.py compare` 核对本地包，再用 `scripts/elden_resign_testkey_chain.py` 生成并通过 Stage A 原厂安卓绿锁冒烟测试。 |
 
-### 1.3 关于 `.259` / `.358` 降级 `.073` 后的「锁 BL 绿锁」vs「解锁 BL」对比
+### 1.3 关于 `.259` / `.358` 用户的两条路线对比
 
-- **路线 A（保持锁 BL 绿锁，留在 `.073`）**：无需申请或执行解锁；只需在签名 `boot_a` 时传 `--match-reference-rollback`（生成 `rb=1738713600` 的 AOSP `testkey` 镜像），并在第 2 步将 `.073` 中与 `.096` 哈希不同的 `.mbn` 固件同步到本地源码 pin 中重新编译。
-- **路线 B（在 `.073` 解锁 BL，自由度最高）**：`.073` 的 `abl.elf` 允许直接解锁：
-  1. 9008 全量刷入官方 `.073` 后先开机进安卓「开发者选项」打开 **OEM 解锁**；
-  2. 重启进入 `fastboot`，依次执行 `fastboot oem unlock` -> 设备重置后**在首次开机前立即再进 `fastboot`** 执行 `fastboot flashing unlock_critical`；
-  3. 解锁完成后，AVB 公钥与 `rollback_index` 校验均不再拦截（橙色提示可正常引导）。如果你手里还有 `1.5.10.096` 包，此时可刷回 `.096` 实现仓库全部固件 pin 零修改直通；若留在 `.073` 或刷回 `.259` 基带/XBL，按第 2 步同步对应固件 pin 即可（运行时 `.mbn` 必须与平板当前槽位的 TZ/XBL 匹配）。
+- **路线 1（推荐优先：免降级整机 · LUN4 三分区 testkey 链重签，参考 `LTBox` PR #96）**：
+  - **原理与红线优势**：不降级 `.259`/`.358` 的 `xbl`/`tz`/`hyp`/`modem`/`vendor`/`super`/`userdata`，也**不触碰 LUN0 `sda1..sda15`**（含位于 `sda12` 的 `vbmeta_system_a`）；仅在 **LUN4** 写入 3 个分区：`boot_a` -> `vbmeta_a` -> **`abl_a`（最后写入，取自 `.073`/`.096`/`.138` 的 AOSP testkey `abl.elf`）**。重签后的 `vbmeta_a` 仅将 `boot@loc3` 链公钥改为 AOSP `testkey`，原样保留 `vbmeta_system@loc2`（`8fcb864f...`、`rb=1777939200`）、`recovery@loc1`（`8fcb864f...`、`rb=1`）及全部 hash/hashtree 描述符，**零回滚索引倒退**。
+  - **两步安全验证（先原厂安卓冒烟、再切 macOS UEFI）**：
+    ```bash
+    # Step 1 (Stage A 冒烟，不动 GPT/userdata)：重签 .259 原厂 boot_a + vbmeta_a + 核验 .073 testkey abl.elf
+    python3 scripts/elden_resign_testkey_chain.py \
+      --stock-vbmeta <259原厂vbmeta_a.img> \
+      --stock-boot <259原厂boot_a.img> \
+      --abl <073或096或138的abl.elf> \
+      --avb-key <AOSP_testkey_rsa4096.pem> \
+      --rawprogram4 <259官方rawprogram4.xml> \
+      --out-dir /tmp/elden-259-stageA
+    # 先干跑 qdl -n 核对仅写 LUN4 三分区，实刷后验证 .259 原厂安卓锁 BL 绿锁正常开机！
+    # （若异常，用同目录自动生成的 restore_stock_lun4.xml 3 秒写回原厂 3 分区即可恢复）
+
+    # Step 2 (Stage B 切 macOS UEFI)：加 --raw-esp-boot 生成 macOS boot_a，再同步第 2 步 .259 本地固件 pin
+    python3 scripts/elden_resign_testkey_chain.py \
+      --stock-vbmeta <259原厂vbmeta_a.img> \
+      --stock-boot <259原厂boot_a.img> \
+      --abl <073或096或138的abl.elf> \
+      --avb-key <AOSP_testkey_rsa4096.pem> \
+      --raw-esp-boot "$REL/boot-elden-esp-raw.img" \
+      --rawprogram4 <259官方rawprogram4.xml> \
+      --out-dir /tmp/elden-259-stageB
+    ```
+  - 亦可用开源 GUI 工具 [`miner7222/LTBox`](https://github.com/miner7222/LTBox)（PR #96：固件刷写向导中提供 testkey `abl.elf`）将 `.259` 切换为 testkey 信任链后，再按本文第 2～7 步装机。
+- **路线 2（备选：全量降级 `.073` 后锁 BL 绿锁或解锁 BL）**：
+  - ⚠️ 已有锁 BL `.259` 实机反馈直接刷 `.073` 后 A 槽不可启动（Issue #4，排查中）。若仍计划降级 `.073`，请务必先运行 `scripts/elden_avb_downgrade_diag.py compare --old <073目录> --new <259目录> --markdown` 确认高通 MBN 底层无 ARB 升级，并确保全量覆盖全部 LUN（含 `abl_a`/`xbl_a`/`super`）及清空 `userdata`+`metadata`。
+  - 若在 `.073` 解锁 BL：进安卓「开发者选项」打开 **OEM 解锁** -> `fastboot oem unlock` -> 设备重置后**在首次开机前立即再进 `fastboot`** 执行 `fastboot flashing unlock_critical`。解锁后 AVB 公钥与 `rollback_index` 均不再拦截。
 
 ---
 

@@ -23,11 +23,9 @@
    # 若需评估 .259/.358 -> .073 跨版本降级或排查锁 BL A 槽不可启动（纯离线只读，无第三方依赖）：
    python3 scripts/elden_avb_downgrade_diag.py compare --old <073解包目录> --new <259解包目录> --markdown
    ```
-2. 若 `pubkey_matches_aosp_testkey: false`（如 `.259` / `.358` 的 `8fcb864f...`）：
-   - ⚠️ **注意（Issue #4 排查中）**：已有锁 BL `.259` 实机反馈 9008 刷 `.073` 后 A 槽不可启动（刷回 `.259` 可恢复）。在动手前请务必先留存完整原机备份，并用上述 `elden_avb_downgrade_diag.py` 核对：① 两包 `abl.elf` 是否确实无 AVB 回滚拦截分支；② `xbl`/`tz`/`hyp`/`abl` 等高通 MBN 底层 `anti_rollback_version` 是否在 `.259` 升高；③ 目标 `.073` 包的 `rawprogram*.xml`/`patch*.xml` 是否完整覆盖 `abl_a`/`xbl_a`/`super` 且同步清理 `userdata`+`metadata`。
-   - 若确认当前机可安全进入 `.073`：
-     - **保持锁 BL 绿锁**：用 `scripts/elden-sign-boot.py sign --input <raw.img> --output <out.img> --key <testkey.pem> --reference <073原厂boot_a.img> --match-reference-rollback` 继承 `rb=1738713600`，并同步本机差异固件 pin；
-     - **在 `.073` 解锁 BL**：进开发者选项开 OEM 解锁 -> `fastboot oem unlock` -> 重置后未进系统前立即 `fastboot flashing unlock_critical`，彻底解除 AVB 密钥与回滚索引限制（详见 [`docs/FIRST_INSTALL.md`](FIRST_INSTALL.md) 第 1.3 节）。
+2. 若 `pubkey_matches_aosp_testkey: false`（如 `.259` / `.358` 的 `8fcb864f...`；社区实证 `1.5.10.138` 及更早版本仍为 AOSP `testkey`）：
+   - **优先推荐（免降级整机 · LUN4 三分区 testkey 重签）**：依据 `LTBox`（PR #96 / Issues #86–#87）在 TB322FC `.259` 上的真机验证，`.259` 底层 XBL/TZ 可直接加载旧版 testkey `abl.elf`（来自 `.073`/`.096`/`.138`）。使用 `scripts/elden_resign_testkey_chain.py`（详见 [`docs/FIRST_INSTALL.md`](FIRST_INSTALL.md) 第 1.3 节）可**不降级 `.259` 整机、不碰 LUN0 `sda1..sda15`**，仅在 LUN4 重签并写入 `boot_a` + `vbmeta_a`（保留 `vbmeta_system` 与 `recovery` 的原厂 OEM 链及全部回滚值）+ testkey `abl_a`（最后写入），先做原厂安卓绿锁冒烟再切 macOS UEFI。
+   - **若计划全量降级 `.073`**：⚠️ 已有锁 BL `.259` 实机反馈刷 `.073` 后 A 槽不可启动（Issue #4，刷回 `.259` 可恢复）。动手前请务必先留存完整备份，并用 `scripts/elden_avb_downgrade_diag.py compare` 核对：① 两包 `abl.elf` 是否均为 `RollbackProtection=NO`；② `xbl`/`tz`/`hyp`/`abl` 等高通 MBN 底层 `anti_rollback_version` 是否在 `.259` 升高；③ 目标 `.073` 包的 `rawprogram*.xml`/`patch*.xml` 是否完整覆盖 `abl_a`/`xbl_a`/`super` 且同步清理 `userdata`+`metadata`。
 
 ---
 
