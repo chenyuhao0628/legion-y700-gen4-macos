@@ -2140,7 +2140,15 @@ def check_build_board_forwarding_patch(patch_text: str) -> list[str]:
     if not dts:
         errors.append("BUILD BOARD-LEAK GUARD: missing boards/elden/elden.dts in elden patch (Pitfall #63)")
     else:
-        for tok in ("/* XNU_RAM_REG */", "ramoops@c2000000", "0xc2000000", "0x400000", "0xfc800000"):
+        for tok in (
+            "/* XNU_RAM_REG */",
+            "ramoops@c2000000",
+            "0xc2000000",
+            "0x400000",
+            "0xfc800000",
+            "lost-reg-mem@9b09c000",
+            "lost-reg-mem2@9eb80000",
+        ):
             if tok not in dts:
                 errors.append(f"BUILD BOARD-LEAK GUARD: boards/elden/elden.dts missing '{tok}' (Pitfall #63)")
     tb = _extract_patch_section(patch_text, "tools/build")
@@ -2157,6 +2165,12 @@ def check_build_board_forwarding_patch(patch_text: str) -> list[str]:
     aud = _extract_patch_section(patch_text, "tools/build-support/audio.py")
     if not aud or "meta['erhai_board'] = board_name" not in aud:
         errors.append("BUILD BOARD-LEAK GUARD: tools/build-support/audio.py missing board-isolated compiler_inputs cache key (Pitfall #63)")
+    desk = _extract_patch_section(patch_text, "tools/build-support/desktop.py")
+    if not desk or "Library/Firmware/Sm8750Video-elden" not in desk or "board_member" not in desk:
+        errors.append("BUILD BOARD-LEAK GUARD: tools/build-support/desktop.py missing Sm8750Video-elden Project staging (Pitfall #63)")
+    vs = _extract_patch_section(patch_text, "userland/video-service/build.py")
+    if not vs or "ERHAI_BOARD" not in vs:
+        errors.append("BUILD BOARD-LEAK GUARD: userland/video-service/build.py missing ERHAI_BOARD board.toml selection (Pitfall #63)")
     return errors
 
 

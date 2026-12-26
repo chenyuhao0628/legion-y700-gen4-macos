@@ -10,7 +10,7 @@ Thank you for helping bring up native macOS 27.3 on the Lenovo Legion Y700 Gen 4
 Full machine-readable track specs, safety gates, and acceptance criteria live in [`config/roadmap.toml`](config/roadmap.toml).  
 完整的路线图、安全门禁与验收标准见 [`config/roadmap.toml`](config/roadmap.toml)。
 
-- **Verified `KNOWN_GOOD` baseline (`1dad30f0`, upstream `v0.15.0` `c5dee36` TurnipMetal + Waves 1–19, `33/33` live selfcheck, `229`-file patch series)**:
+- **Verified `KNOWN_GOOD` baseline (`1dad30f0`, upstream `v0.15.0` `c5dee36` TurnipMetal + Waves 1–19, `33/33` live selfcheck, `230`-file patch series)**:
   - Native macOS System Settings 60/90/120/144/165 Hz switching (`get_block(0x41)` `s2idle` retention), Smart VRR, USB-C DisplayPort Alt-Mode native 2K 60Hz dual-display (`elden-dp-mode=6`, 100% hardware UBWC 5.0 zero-copy, physical hotplug, `Sm8750Policy` docked sleep guard) + in-kernel external DP audio (`sm8750-audio-dp`, Gate A PASS)
   - 3K 60–165 Hz DPU UBWC 5.0 zero-copy flip + direct location-9 Night Shift + 2-LM `singlePair` HW cursor, Adreno 830 TurnipMetal (`device_type="sgx"`, `1.88 TFLOPS`) + 6 MiB LLCC/IFPC, Wi-Fi 6 PCIe0 MSI + 1-copy direct-to-DMA TX (`259.6 Mbps`) + DTIM stick PS fix, Bluetooth 6 (BLE subrating disabled), Iris VPU 3.5 (Open-GOP seek fix), KeyStore/SecureToken fixes, +11 on-demand Apple KC kexts (incl. USB Ethernet/DriverKit/BPF/Billboard), `ml-timeout-debug-ack=0`, UFS 4.1 runtime WriteBooster (`native-ufs-wb=1`) + pri-93 delivery pool (`native-ufs-deliver=1`, `140K IOPS`) + Hibern8 resume guard
   - Hardware QUPv3 GENI SE4 SE-DMA 16 MHz touch (`elden-touch-dma=1 elden-touch-dma-hz=16000000`, `101 µs` read / `131 ms` cold-wake reload, `AP501U` active stylus + 200 ms palm rejection)

@@ -13,7 +13,7 @@
 | [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 65 条实机踩坑记录的机器可校验索引，1:1 映射到 `verify_release.py`、`tablet_selfcheck.py`、`elden-pack-boot.sh` 与 `tests/` 中的自动化守卫 |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | 结构化实机试验台账（`#1..#N`、Profile、8 位 SHA-256、状态与实测结果） |
 | [`config/roadmap.toml`](../config/roadmap.toml) | 项目路线图规范（`T1_near` / `T2_mid` / `T3_long`）：已完成与待推进轨道、上游参考、安全门禁与验收标准 |
-| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | 按子系统拆分的纯文本补丁集（8 份补丁、229 个文件、0-fuzz、零二进制占位），基于上游 `v0.15.0`（`c5dee36`，TurnipMetal） |
+| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | 按子系统拆分的纯文本补丁集（8 份补丁、230 个文件、0-fuzz、零二进制占位），基于上游 `v0.15.0`（`c5dee36`，TurnipMetal） |
 | [`docs/PERFORMANCE_OPTIMIZATION_SPEC.md`](PERFORMANCE_OPTIMIZATION_SPEC.md) · [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md) | 实机性能/功耗 A/B 优化台账（Waves 1–16）与 USB-C 主机 / `en1` 调试手册（USB 3.0 延后至 `v0.16.0`） |
 | [`SECURITY.md`](../SECURITY.md) | 硬件安全红线、禁用驱动清单与无损还原原厂安卓流程 |
 

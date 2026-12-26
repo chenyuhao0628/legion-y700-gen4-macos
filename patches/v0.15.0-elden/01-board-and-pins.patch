@@ -487,10 +487,10 @@ index 0000000..45b704e
 +reboot_mode_bootloader = 0x02
 diff --git a/boards/elden/elden.dts b/boards/elden/elden.dts
 new file mode 100644
-index 0000000..2f88ea1
+index 0000000..7bf75e3
 --- /dev/null
 +++ b/boards/elden/elden.dts
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,33 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Board device-tree reservations for Lenovo Legion Y700 Gen 4 (TB322FC / elden / SM8750P).
 +// Derived from verified TB322FC vendor_dtb_06.dts, dtbo_51.dts, and live ABL reserved-memory FDT.
@@ -511,6 +511,9 @@ index 0000000..2f88ea1
 +        ramoops@c2000000 { compatible = "ramoops"; reg = <0 0xc2000000 0 0x400000>; no-map; };
 +        framebuffer@fc800000 { reg = <0 0xfc800000 0 0x2b00000>; no-map; };
 +        gunyah-hyp@80000000 { reg = <0 0x80000000 0 0x1200000>; no-map; };
++        /* Stock no-map regions the mainline device tree lacks; ABL lists them as RAM. */
++        lost-reg-mem@9b09c000 { reg = <0 0x9b09c000 0 0x4000>; no-map; };
++        lost-reg-mem2@9eb80000 { reg = <0 0x9eb80000 0 0x80000>; no-map; };
 +    };
 +};
 +&cpu0 { unixnu,cluster-type = "E"; };

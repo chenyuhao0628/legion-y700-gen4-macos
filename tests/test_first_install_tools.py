@@ -144,6 +144,15 @@ class TestFirstInstallTools(unittest.TestCase):
         self.assertEqual(lay512["macos"]["start_sector"], 6_498_728)
         self.assertEqual(lay512["macos"]["num_sectors"], 117_372_499)
 
+        # 1b. 512 GB dual-boot layout (explicit macos_esp_start_lba = 86,835,200 -> 140.27 GiB macos)
+        res_512_dual = gpt_mod.carve_lun0_gpt(stock_512, board_toml=BOARD_TOML, macos_esp_start_lba=86_835_200)
+        lay512_dual = res_512_dual["layout"]
+        self.assertEqual(lay512_dual["userdata"]["num_sectors"], 80_862_808)
+        self.assertEqual(lay512_dual["macos_esp"]["start_sector"], 86_835_200)
+        self.assertEqual(lay512_dual["macos_nvram"]["start_sector"], 87_097_344)
+        self.assertEqual(lay512_dual["macos"]["start_sector"], 87_099_392)
+        self.assertEqual(lay512_dual["macos"]["num_sectors"], 36_771_835)
+
         # Generated qdl XMLs + updated elden_config.toml must pass verify_release.py::check_qdl_xml
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

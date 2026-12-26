@@ -238,10 +238,10 @@ index cce3f9f..4729411 100644
  
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
 diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
-index 7bd8339..3af4d13 100644
+index 7bd8339..16a928f 100644
 --- a/tools/build-support/desktop.py
 +++ b/tools/build-support/desktop.py
-@@ -23,7 +23,7 @@ BUNDLE = 'TurnipMetal.bundle'
+@@ -23,10 +23,11 @@ BUNDLE = 'TurnipMetal.bundle'
  # Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
  # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed.
  PROJECT_MOUNTS = (
@@ -250,7 +250,22 @@ index 7bd8339..3af4d13 100644
      'Library/Application Support/onepluspad-2pro-macos',
      'Library/Firmware/Adreno830',
      'Library/Firmware/Sm8750Video',
-@@ -140,9 +140,10 @@ def video_firmware():
++    *(('Library/Firmware/Sm8750Video-elden',) if os.environ.get('ERHAI_BOARD') == 'elden' else ()),
+     'Library/Firmware/WCN7860',
+     'Library/Firmware/novatek',
+     'System/Library/Extensions',
+@@ -127,7 +128,9 @@ def touch_firmware():
+ 
+ def video_firmware():
+     """The Iris VPU firmware at the path Sm8750Video reads, checked against its stock pin."""
+-    member = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['video']['firmware_path']
++    board_name = os.environ.get('ERHAI_BOARD', 'erhai')
++    board_member = tomllib.loads((PROJECT / f'boards/{board_name}/board.toml').read_text())['video']['firmware_path']
++    member = board_member if (PROJECT / 'firmware/vendor/erhai' / board_member).is_file() else tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['video']['firmware_path']
+     pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
+     pin, = [f for f in pins['file'] if f['path'] == member]
+     src = PROJECT / 'firmware/vendor/erhai' / member
+@@ -140,9 +143,10 @@ def video_firmware():
  def display_override(work):
      """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
      driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
@@ -263,7 +278,7 @@ index 7bd8339..3af4d13 100644
      vendor, product = hidpi['vendor_id'], hidpi['product_id']
      modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
               for pct in hidpi['scales_percent']]
-@@ -180,8 +181,15 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -180,8 +184,15 @@ def desktop_recipe(output, recipe, work, development=False):
      for file, mode in rot_entries:
          add(file, str(file.relative_to(rot)), mode=mode)
      utilities = output / 'utilities/install'
@@ -280,7 +295,7 @@ index 7bd8339..3af4d13 100644
      for src, target in firmware_entries():
          add(src, target)
      add(*touch_firmware())
-@@ -199,9 +207,10 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -199,9 +210,10 @@ def desktop_recipe(output, recipe, work, development=False):
      add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
      add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
      add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')

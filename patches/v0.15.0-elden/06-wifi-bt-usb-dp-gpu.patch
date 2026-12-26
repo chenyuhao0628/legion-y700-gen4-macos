@@ -8614,3 +8614,16 @@ index 80f940a..1561b4c 100644
  - (MTLTextureSwizzleChannels)swizzle { return _shape.swizzle; }
  - (BOOL)allowGPUOptimizedContents { return _shape.optimizedContents; }
  - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
+diff --git a/userland/video-service/build.py b/userland/video-service/build.py
+index 224878b..6d46be1 100644
+--- a/userland/video-service/build.py
++++ b/userland/video-service/build.py
+@@ -23,7 +23,7 @@ RATING = 300
+ def host_inventory(work):
+     """The decoder list Sm8750VideoVTHost.cpp sends, made by the same code: [{'Codec': short name, 'Entry': entry}]."""
+     work.mkdir(parents=True, exist_ok=True)
+-    subprocess.run([sys.executable, VIDEO / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
++    subprocess.run([sys.executable, VIDEO / 'video-pin.py', PROJECT / f"boards/{os.environ.get('ERHAI_BOARD', 'erhai')}/board.toml",
+                     PROJECT / 'pins/vendor-firmware.lock.toml', work / 'ErhaiVideoBoard.h'], check=True)
+     tool = work / 'video-service-inventory'
+     # Without -Wall: the imported video headers do not build warning-free with GCC.

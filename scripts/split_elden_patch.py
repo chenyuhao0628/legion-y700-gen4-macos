@@ -50,6 +50,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "drivers/soc/dp/",
             "drivers/soc/gpu/",
             "drivers/soc/video/",
+            "userland/video-service/",
             "userland/metal/",
         ),
     ),
