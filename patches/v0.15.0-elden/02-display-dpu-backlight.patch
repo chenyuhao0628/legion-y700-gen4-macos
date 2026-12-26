@@ -1625,6 +1625,41 @@ index be6dbde..cfa6fba 100644
  
  #ifdef __cplusplus
  }
+diff --git a/drivers/soc/display/NativeGopDisplay/GopCompose.h b/drivers/soc/display/NativeGopDisplay/GopCompose.h
+index 6ba4a58..b32f830 100644
+--- a/drivers/soc/display/NativeGopDisplay/GopCompose.h
++++ b/drivers/soc/display/NativeGopDisplay/GopCompose.h
+@@ -541,6 +541,7 @@ struct InFlight {
+     uint32_t id = 0;
+     uint64_t serial = 0;
+     uint64_t start = 0;
++    bool cursorOnly = false;
+   };
+   Entry entry[N];
+   unsigned first = 0, count = 0;
+@@ -563,6 +564,22 @@ struct InFlight {
+     --count;
+     return true;
+   }
++  // Remove unstarted cursor-only swaps (serial > takenSerial) whose Layer 1 state was superseded
++  // in the waiting slot before the copy thread took them, keeping remaining entries in FIFO order.
++  unsigned takeSupersededCursor(uint64_t takenSerial, Entry *out, unsigned maxOut)
++  {
++    unsigned removed = 0, write = 0;
++    for (unsigned i = 0; i < count; ++i) {
++      const Entry &e = entry[(first + i) % N];
++      if (e.cursorOnly && e.serial > takenSerial && removed < maxOut) {
++        out[removed++] = e;
++      } else {
++        entry[(first + write++) % N] = e;
++      }
++    }
++    count = write;
++    return removed;
++  }
+ };
+ // The copy thread takes the waiting job (under the lock) and is busy with it until finishJob.
+ inline bool takeJob(Slot &slot, Busy &busy, Job *job)
 diff --git a/drivers/soc/display/NativeGopDisplay/GopRefresh.h b/drivers/soc/display/NativeGopDisplay/GopRefresh.h
 index 038723e..aa172f1 100644
 --- a/drivers/soc/display/NativeGopDisplay/GopRefresh.h
@@ -1719,7 +1754,7 @@ index 0000000..ca54e2f
 +
 +}  // namespace goprotate
 diff --git a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-index 6c7c3fb..8630ef1 100644
+index 6c7c3fb..487d32b 100644
 --- a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 @@ -46,10 +46,13 @@
@@ -1736,7 +1771,26 @@ index 6c7c3fb..8630ef1 100644
  #include "GopDensity.h"
  #include "GopPanelPower.h"
  #include "ErhaiBacklightClient.h"
-@@ -340,6 +343,9 @@ public:
+@@ -164,6 +167,7 @@ static constexpr size_t kSwapDropReasons = 1164;
+ static constexpr size_t kSwapInfoA = 1072;
+ static constexpr size_t kSwapAcceptedTime = 1080;
+ static constexpr size_t kSwapInfoB = 1136;
++static constexpr size_t kSwapLayerFence = 3304;    // 0xce8: layer i's IOFence* at + 8 * i (27.3 IOMFB surface_complete / abort_swap_gated)
+ static constexpr size_t kSwapMainSurface = 3336;
+ static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
+ static constexpr size_t kSwapLayer1X = 97;
+@@ -270,6 +274,10 @@ IOReturn iomfbRelbufInfoDispatch(IOMobileFramebufferLegacy *, uint32_t, uint64_t
+     __asm("__ZN25IOMobileFramebufferLegacy26relbufinfo_notify_dispatchEjyy");
+ void iomfbSwapNotifyDispatch(IOMobileFramebufferLegacy *, uint64_t, uint64_t, uint64_t)
+     __asm("__ZN25IOMobileFramebufferLegacy26swap_notify_dispatch_gatedEyyy");
++void iomfbSwapCompleteGated(IOMobileFramebufferLegacy *, bool)
++    __asm("__ZN25IOMobileFramebufferLegacy19swap_complete_gatedEb");
++class IOFence;
++void ioFenceComplete(IOFence *, IOReturn) __asm("__ZN7IOFence8completeEi");
+ #endif
+ IOReturn userClientSendAsyncResult(io_user_reference_t *reference, IOReturn, io_user_reference_t *args, UInt32 count, IOOptionBits)
+     __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");   // protected in IOUserClient.h
+@@ -340,6 +348,9 @@ public:
      IOReturn surface_layer_unmap(IOMFB::AP::DisplayedData *, unsigned int) override;
      IOReturn set_display_device(unsigned int) override;
      IOReturn set_digital_out_mode(unsigned int, unsigned int) override;
@@ -1746,7 +1800,7 @@ index 6c7c3fb..8630ef1 100644
      IOReturn get_dot_pitch(unsigned int *) override;
      IOReturn get_gamma_table(IOMFBGammaTable *) override;
      IOReturn set_gamma_table(IOMFBGammaTable *) override;
-@@ -361,16 +367,43 @@ public:
+@@ -361,20 +372,50 @@ public:
      bool are_timings_enabled() const override;
      IOReturn do_power_state_change_gated() override;
      IOReturn get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *, bool) const override;
@@ -1792,7 +1846,14 @@ index 6c7c3fb..8630ef1 100644
  
      bool readFramebuffer();
      bool clean_queue_gated();
-@@ -386,7 +419,7 @@ private:
+     void program_hardware_gated();
++#if NATIVE_GOP_IOMFB_ABI == 2
++    void releaseSwapSurfacesForDrop(IOMFBSwapIORequest *swap);
++#endif
+     bool completeInFlight();
+     struct FrameStats;
+     void sampleRow(const uint32_t *line, const uint8_t *source, unsigned pixelBytes, uint64_t y, uint64_t width, uint64_t height,
+@@ -386,7 +427,7 @@ private:
      struct BandWork;
      static void copyBandThreadMain(void *, wait_result_t);
      void composeBand(const gopcompose::RowSource &, const gopcompose::RowSource &, bool, bool, const gopcompose::Overlay &,
@@ -1801,7 +1862,7 @@ index 6c7c3fb..8630ef1 100644
      const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *, bool *cached);
      void releaseSurfaceMaps();
      void stopCopies();
-@@ -419,6 +452,17 @@ private:
+@@ -419,6 +460,17 @@ private:
      static constexpr unsigned kSwapInfoRing = 6;
  
      PE_Video fVideo;
@@ -1819,7 +1880,32 @@ index 6c7c3fb..8630ef1 100644
      uint64_t fVideoPhys;
      IOMemoryMap *fScanoutMap;
      uint8_t *fScanout;
-@@ -658,6 +702,7 @@ private:
+@@ -507,6 +559,7 @@ private:
+     gopcompose::Slot fSlot;           // fCopyLock: the waiting job (its base and overlay retained)
+     gopcompose::Busy fBusy;           // fCopyLock: the job the thread draws
+     uint64_t fDoneSerial;             // fCopyLock: the last job done
++    uint64_t fTakenSerial = 0;        // fCopyLock: highest job serial taken by the copy thread
+     uint64_t fWaitSerial;             // fCopyLock: the job the oldest swap in flight needs done (0: none waits)
+     bool fCopyStop, fCopyThreadDone;
+     uint64_t fCopiesSkipped;
+@@ -525,6 +578,7 @@ private:
+     uint64_t fUnfinishedJobs, fRetries, fRefreshAborts;
+     uint64_t fDeferred, fDeferNs, fDeferMaxNs;
+     uint64_t fCursorJobs, fCursorNs, fCursorMaxNs, fCursorForced;
++    uint64_t fCursorSuperseded = 0, fCursorSupersededPublished = 0;
+     int32_t fCursorX, fCursorY;       // copy thread: where the cursor was drawn last (its layer origin)
+     uint32_t fCursorLogs;
+     uint32_t fGlyphW, fGlyphH;        // copy thread: the cursor surface's size last logged
+@@ -609,7 +663,7 @@ private:
+     bool dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete = false,
+                  const gopcompose::BaseGeometry *geometry = nullptr, bool keepBase = false,
+                  IOSurface *cursorSurface = nullptr, const gopcompose::Overlay *cursorOverlay = nullptr,
+-                 const Rect *cursorOnPanel = nullptr);
++                 const Rect *cursorOnPanel = nullptr, bool cursorDirty = false);
+     // The Sm8750Dpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
+     //   sm8750-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to Sm8750Dpu's
+     //                           PCC (Sm8750DpuColorMatrix / Sm8750DpuGammaTable); 2 also lets Sm8750Dpu read a whole 0xc0c-byte table
+@@ -658,6 +712,7 @@ private:
      IOInterruptEventSource *fVsyncEvent = nullptr;
      bool fDpuVsyncRegistered = false;
      bool fHwVsyncLive = false;
@@ -1827,7 +1913,7 @@ index 6c7c3fb..8630ef1 100644
      volatile uint64_t fVsyncAbs = 0;
      volatile uint64_t fVsyncPrevAbs = 0;
      volatile uint64_t fVsyncSeq = 0;
-@@ -728,6 +773,10 @@ IOService *NativeGopDisplay::probe(IOService *provider, SInt32 *score)
+@@ -728,6 +783,10 @@ IOService *NativeGopDisplay::probe(IOService *provider, SInt32 *score)
      // The pinned descriptor's second personality (NativeGopDisplayRole sm8750-dp-fake) was a test display: never taken.
      if (getProperty("NativeGopDisplayRole"))
          return nullptr;
@@ -1838,7 +1924,7 @@ index 6c7c3fb..8630ef1 100644
      IORegistryEntry *node = adtNode(provider);
      uint64_t marker = 0;
      unsigned enabled = adtNumber(node, "native-gop-display", &marker) && marker;
-@@ -783,6 +832,15 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -783,6 +842,15 @@ bool NativeGopDisplay::readFramebuffer()
      if (size && fVideo.v_rowBytes * fVideo.v_height > size)
          GOPLOG("the framebuffer (%lu bytes) is larger than the ADT's region (%llu bytes)\n",
                fVideo.v_rowBytes * fVideo.v_height, size);
@@ -1854,7 +1940,7 @@ index 6c7c3fb..8630ef1 100644
      return true;
  }
  
-@@ -790,10 +848,10 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -790,10 +858,10 @@ bool NativeGopDisplay::readFramebuffer()
  void NativeGopDisplay::drawBars()
  {
      static const uint32_t colors[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
@@ -1869,7 +1955,7 @@ index 6c7c3fb..8630ef1 100644
      }
  }
  
-@@ -804,16 +862,98 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -804,16 +872,98 @@ bool NativeGopDisplay::start(IOService *provider)
      setProperty("frames-shown-definition", "distinct content: DPU target latched or completed framebuffer copy; not full panel scan");
      fStatusLog = 0;
      PE_parse_boot_argn("native-gop-display-status", &fStatusLog, sizeof(fStatusLog));
@@ -1971,7 +2057,7 @@ index 6c7c3fb..8630ef1 100644
      char mm[32] = {};
      if (PE_parse_boot_arg_str("native-gop-display-mm", mm, sizeof(mm))) {
          uint32_t w = 0, h = 0;
-@@ -936,7 +1076,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -936,7 +1086,7 @@ bool NativeGopDisplay::start(IOService *provider)
      PE_parse_boot_argn("sm8750-dpu-flip", &dpuFlip, sizeof(dpuFlip));
      unsigned flip = dpuLevel >= 2 && dpuFlip >= 4 ? 1 : 0;
      PE_parse_boot_argn("native-gop-display-flip", &flip, sizeof(flip));
@@ -1980,7 +2066,7 @@ index 6c7c3fb..8630ef1 100644
      unsigned hwCursor = 1;
      PE_parse_boot_argn("native-gop-display-hw-cursor", &hwCursor, sizeof(hwCursor));
      fHwCursor = false;
-@@ -970,7 +1110,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -970,7 +1120,7 @@ bool NativeGopDisplay::start(IOService *provider)
                 fVblIdleStop ? "stops while nothing moves (native-gop-display-vbl=2)" : "runs while the display is on");
      if (!readFramebuffer())
          return false;
@@ -1989,7 +2075,7 @@ index 6c7c3fb..8630ef1 100644
                                                                           kIODirectionInOut);
      if (memory) {
          fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-@@ -981,7 +1121,7 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -981,7 +1131,7 @@ bool NativeGopDisplay::start(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -1998,7 +2084,7 @@ index 6c7c3fb..8630ef1 100644
      // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
      // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
      // 2026-11-12), a graphics boot's is cleared to black; native-gop-display-fill=0xRRGGBB paints a colour, -bars=1 the colour bars.
-@@ -999,9 +1139,9 @@ bool NativeGopDisplay::start(IOService *provider)
+@@ -999,9 +1149,9 @@ bool NativeGopDisplay::start(IOService *provider)
      if (plan.kind == gopcompose::StartFill::Bars) {
          drawBars();
      } else if (plan.kind != gopcompose::StartFill::Keep) {
@@ -2011,7 +2097,7 @@ index 6c7c3fb..8630ef1 100644
                  row[x] = plan.pixel;
          }
      }
-@@ -1096,6 +1236,33 @@ void NativeGopDisplay::stop(IOService *provider)
+@@ -1096,6 +1246,33 @@ void NativeGopDisplay::stop(IOService *provider)
      fRow = nullptr;
      fLine = nullptr;
      fOverlayRow = nullptr;
@@ -2045,7 +2131,7 @@ index 6c7c3fb..8630ef1 100644
      if (fThumbLuma)
          IOFree(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
      if (fThumbCount)
-@@ -1106,8 +1273,7 @@ void NativeGopDisplay::stop(IOService *provider)
+@@ -1106,8 +1283,7 @@ void NativeGopDisplay::stop(IOService *provider)
              reinterpret_cast<const OSObject *>(surface)->release();
          surface = nullptr;
      }
@@ -2055,7 +2141,7 @@ index 6c7c3fb..8630ef1 100644
      OSSafeReleaseNULL(fGpu);
      OSSafeReleaseNULL(fGpuFrameSymbol);
      OSSafeReleaseNULL(fDpu);
-@@ -1123,7 +1289,9 @@ bool NativeGopDisplay::start_hardware()
+@@ -1123,7 +1299,9 @@ bool NativeGopDisplay::start_hardware()
  {
      if (!createDisplayAttributes())
          return false;
@@ -2066,7 +2152,7 @@ index 6c7c3fb..8630ef1 100644
      fVBL = IOTimerEventSource::timerEventSource(this, vblFired);
      if (!fVBL || getWorkLoop()->addEventSource(fVBL) != kIOReturnSuccess) {   // the work loop of the family's command gate
          GOPLOG("Failed to create VBL timer\n");
-@@ -1139,10 +1307,12 @@ bool NativeGopDisplay::start_hardware()
+@@ -1139,10 +1317,12 @@ bool NativeGopDisplay::start_hardware()
          fDefer = gopcompose::kDeferNever;
          GOPLOG("no work-loop source for the deferred completions: every swap completes at once, flip mode off\n");
      }
@@ -2083,7 +2169,7 @@ index 6c7c3fb..8630ef1 100644
      }
      fVBL->enable();
      if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
-@@ -1158,11 +1328,13 @@ bool NativeGopDisplay::start_hardware()
+@@ -1158,11 +1338,13 @@ bool NativeGopDisplay::start_hardware()
      // (0), WindowServer kept the display disabled and composited a virtual one as the main display.
  #if NATIVE_GOP_IOMFB_ABI == 2
      setProperty("SupportRelbufInfoCb", 1ULL, 32);
@@ -2101,7 +2187,7 @@ index 6c7c3fb..8630ef1 100644
  #endif
      return true;
  }
-@@ -1191,6 +1363,7 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
+@@ -1191,6 +1373,7 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
              }
              fDpuVsyncRegistered = false;
          }
@@ -2109,7 +2195,16 @@ index 6c7c3fb..8630ef1 100644
          getWorkLoop()->removeEventSource(fVsyncEvent);
      }
      if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
-@@ -1438,11 +1611,12 @@ IOReturn NativeGopDisplay::swap_begin_gated()
+@@ -1257,6 +1440,8 @@ IOReturn NativeGopDisplay::swap_begin_gated()
+         fVBLDue = 0;
+         return kIOReturnSuccess;
+     }
++    if (!at<IOMFBSwapIORequest *>(this, kCurrentSwap))
++        completeInFlight();
+     uint64_t frames = fFrames;
+     bool timedHeld = false;
+     while (!fInFlight.full() && clean_queue_gated()) {
+@@ -1438,11 +1623,12 @@ IOReturn NativeGopDisplay::swap_begin_gated()
          fVBLDue = 0;
          return kIOReturnSuccess;
      }
@@ -2123,7 +2218,7 @@ index 6c7c3fb..8630ef1 100644
          if (waitUs < 500ull)
              waitUs = 500ull;
          if (waitUs > 16000ull)
-@@ -1451,11 +1625,19 @@ IOReturn NativeGopDisplay::swap_begin_gated()
+@@ -1451,11 +1637,19 @@ IOReturn NativeGopDisplay::swap_begin_gated()
          return fVBL->setTimeoutUS(static_cast<UInt32>(waitUs));
      }
      uint64_t period;
@@ -2144,7 +2239,7 @@ index 6c7c3fb..8630ef1 100644
  bool NativeGopDisplay::vsyncClientsWanted() const
  {
  #if NATIVE_GOP_IOMFB_ABI == 2
-@@ -1472,8 +1654,9 @@ uint64_t NativeGopDisplay::effectivePeriodAbs() const
+@@ -1472,8 +1666,9 @@ uint64_t NativeGopDisplay::effectivePeriodAbs() const
      const uint64_t calibrated = __atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_ACQUIRE);
      if (calibrated)
          return calibrated;
@@ -2155,7 +2250,7 @@ index 6c7c3fb..8630ef1 100644
      return nominal;
  }
  
-@@ -1541,7 +1724,7 @@ IOService *NativeGopDisplay::lookupDpuForVsync(bool allowThrottle)
+@@ -1541,7 +1736,7 @@ IOService *NativeGopDisplay::lookupDpuForVsync(bool allowThrottle)
  
  void NativeGopDisplay::ensureDpuVsync()
  {
@@ -2164,7 +2259,7 @@ index 6c7c3fb..8630ef1 100644
          return;
      IOService *dpu = lookupDpuForVsync(!fDpuVsyncRegistered);
      if (!dpu)
-@@ -1558,6 +1741,7 @@ void NativeGopDisplay::ensureDpuVsync()
+@@ -1558,6 +1753,7 @@ void NativeGopDisplay::ensureDpuVsync()
              GOPLOG("hardware vsync subscribed via Sm8750Dpu (irqLive %u)\n", req.irqLive);
          }
          fHwVsyncLive = req.irqLive != 0;
@@ -2172,7 +2267,7 @@ index 6c7c3fb..8630ef1 100644
          if (req.timestampAbs && !__atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE)) {
              __atomic_store_n(&fVsyncAbs, req.timestampAbs, __ATOMIC_RELEASE);
              __atomic_store_n(&fVsyncSeq, req.seq, __ATOMIC_RELEASE);
-@@ -1567,6 +1751,7 @@ void NativeGopDisplay::ensureDpuVsync()
+@@ -1567,6 +1763,7 @@ void NativeGopDisplay::ensureDpuVsync()
  
  void NativeGopDisplay::dpuVsyncActivity()
  {
@@ -2180,7 +2275,7 @@ index 6c7c3fb..8630ef1 100644
      if (!fDpuVsyncSymbol)
          return;
      IOService *dpu = lookupDpuForVsync(true);
-@@ -1583,6 +1768,7 @@ void NativeGopDisplay::dpuVsyncActivity()
+@@ -1583,6 +1780,7 @@ void NativeGopDisplay::dpuVsyncActivity()
  
  void NativeGopDisplay::dpuVsyncDisable()
  {
@@ -2188,7 +2283,7 @@ index 6c7c3fb..8630ef1 100644
      if (!fDpuVsyncSymbol)
          return;
      IOService *dpu = lookupDpuForVsync(false);
-@@ -1616,10 +1802,18 @@ void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t
+@@ -1616,10 +1814,18 @@ void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t
  void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, int)
  {
      auto *display = static_cast<NativeGopDisplay *>(owner);
@@ -2208,7 +2303,7 @@ index 6c7c3fb..8630ef1 100644
      if (edgeAbs && display->fPeriodTracker.record(edgeAbs, nominalAbs))
          __atomic_store_n(&display->fCalibratedPeriodAbs, display->fPeriodTracker.periodAbs, __ATOMIC_RELEASE);
      display->dispatchVsyncNotify(edgeAbs, display->effectivePeriodAbs());
-@@ -1947,6 +2141,7 @@ IOService *NativeGopDisplay::dpuService(bool now)
+@@ -1947,6 +2153,7 @@ IOService *NativeGopDisplay::dpuService(bool now)
  // message to the interested clients. Their handlers run here, inside the framebuffer's gated power change: they only record it.
  void NativeGopDisplay::publishDisplayPower(bool on)
  {
@@ -2216,7 +2311,7 @@ index 6c7c3fb..8630ef1 100644
      setProperty("sm8750-display-power", on);
      if (fPowerPublished && on == fPowerPublishedOn)
          return;
-@@ -2173,7 +2368,7 @@ void NativeGopDisplay::program_hardware_gated()
+@@ -2173,7 +2380,7 @@ void NativeGopDisplay::program_hardware_gated()
              reinterpret_cast<const OSObject *>(surface)->retain();
      if (change.base) {
          if (!fFrames++) {   // WindowServer's first frame: the verbose boot console stops drawing over the framebuffer
@@ -2225,16 +2320,142 @@ index 6c7c3fb..8630ef1 100644
              uint64_t ns = 0;
              absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
              fFirstFrameMs = ns / 1000000ull;
-@@ -2243,6 +2438,8 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
+@@ -2194,12 +2401,25 @@ void NativeGopDisplay::program_hardware_gated()
+     // The job and the completion rule in one step under the lock: the copy thread cannot take a job that reads a surface this swap
+     // releases between the check and the offer (the offer merges such a job into this one, which reads only what stays on screen).
+     retainJob(job);
++    const bool isCursorOnlySwap = (layers.mask == 2u);
++    const bool touchesCursor = (layers.mask & 2u) != 0;
++#if NATIVE_GOP_IOMFB_ABI == 2
++    decltype(fInFlight)::Entry superseded[16];
++    unsigned supersededCount = 0;
++#endif
+     IOLockLock(fCopyLock);
+     const gopcompose::Admission admission = gopcompose::admitSwap(fSlot, fBusy, job, change, fDefer);
++#if NATIVE_GOP_IOMFB_ABI == 2
++    // Drop unstarted cursor-only swaps whose Layer 1 surface was superseded in fSlot before the copy thread took them,
++    // releasing their IOSurface useCount immediately so WindowServer's 3-entry cursor pool cannot exhaust and dirty-recycle.
++    if (admission.hadJob && admission.offer == gopcompose::Offer::Merged && touchesCursor)
++        supersededCount = fInFlight.takeSupersededCursor(fTakenSerial, superseded, 16);
++#endif
+     const uint64_t waitSerial = admission.waitSerial > fInFlight.lastSerial() ? admission.waitSerial : fInFlight.lastSerial();
+     const bool wait = fInFlight.mustWait(waitSerial, fDoneSerial);
+-    if (wait && fInFlight.empty())
+-        fWaitSerial = waitSerial;
++    if (wait)
++        fInFlight.push({swap, swapID, waitSerial, mach_absolute_time(), isCursorOnlySwap});
++    fWaitSerial = fInFlight.empty() ? 0 : fInFlight.front().serial;
+     if (wait && admission.abortBusy)   // the refresh in the way stops at its next row
+         __atomic_store_n(&fAbortSerial, fBusy.serial, __ATOMIC_RELEASE);
+     if (admission.hadJob) {
+@@ -2208,6 +2428,7 @@ void NativeGopDisplay::program_hardware_gated()
+         IOLockWakeup(fCopyLock, &fSlot, true);
+     }
+     IOLockUnlock(fCopyLock);
++    __atomic_store_n(&fInFlightCount, fInFlight.count, __ATOMIC_RELEASE);
+     if (admission.hadJob && admission.offer == gopcompose::Offer::Merged) {
+         if (!admission.displaced.refresh)
+             fCopiesSkipped++;   // a swap's job the copy thread had no time for: this newer state replaces it
+@@ -2216,16 +2437,57 @@ void NativeGopDisplay::program_hardware_gated()
+     for (const void *released : change.released)   // still held by any job that reads them
+         if (released)
+             reinterpret_cast<const OSObject *>(released)->release();
++#if NATIVE_GOP_IOMFB_ABI == 2
++    for (unsigned i = 0; i < supersededCount; ++i) {
++        IOMFBSwapIORequest *const oldSwap = superseded[i].swap;
++        at<uint32_t>(oldSwap, kSwapDropReasons) |= 1u;
++        releaseSwapSurfacesForDrop(oldSwap);
++        at<IOMFBSwapIORequest *>(this, kCurrentSwap) = oldSwap;
++        iomfbSwapCompleteGated(this, false);
++        ++fCursorSuperseded;
++    }
++    if (supersededCount && fCursorSuperseded != fCursorSupersededPublished) {
++        fCursorSupersededPublished = fCursorSuperseded;
++        setProperty("cursor-swaps-superseded", fCursorSuperseded, 64);
++    }
++#endif
+     if (wait) {
+-        fInFlight.push({swap, swapID, waitSerial, mach_absolute_time()});
+-        __atomic_store_n(&fInFlightCount, fInFlight.count, __ATOMIC_RELEASE);
+         fPipe.pending = true;
+         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = nullptr;
+         return;
+     }
++    at<IOMFBSwapIORequest *>(this, kCurrentSwap) = swap;
+     swap_complete_gated();
+ }
+ 
++#if NATIVE_GOP_IOMFB_ABI == 2
++// NativeGopDisplay overrides swap_layer_map() and surface_layer_unmap() to no-ops (matching AppleParavirtDisplay: no
++// IODMACommand / surface_map()), whereas IOMobileFramebufferLegacy::surface_complete(IOMFBSwapIORequest *, uint, bool)
++// called by swap_complete_gated(false) makes a hardcoded non-virtual call to surface_unmap() whenever
++// swap->surfaces[layer] != nullptr, executing unpaired IOSurface::complete() + mem->complete(0) (_wireCount underflow
++// panic) + deviceUnlockSurface(1). Completing each layer's IOFence and releasing/nulling its IOSurface pointer first
++// (matching abort_swap_gated's unmapped dmaCmd==nullptr branch) makes surface_complete() skip surface_unmap() while
++// swap_complete_gated(false) still retires the swap cleanly (notify_swap_done_gated -> finishSwap, Dropped, release).
++void NativeGopDisplay::releaseSwapSurfacesForDrop(IOMFBSwapIORequest *swap)
++{
++    if (!swap)
++        return;
++    for (unsigned layer = 0; layer < kSwapLayerCount; ++layer) {
++        IOFence *&fence = at<IOFence *>(swap, kSwapLayerFence + 8 * layer);
++        if (fence) {
++            ioFenceComplete(fence, kIOReturnSuccess);
++            reinterpret_cast<OSObject *>(fence)->release();
++            fence = nullptr;
++        }
++        IOSurface *&surface = at<IOSurface *>(swap, kSwapMainSurface + 8 * layer);
++        if (surface) {
++            reinterpret_cast<OSObject *>(surface)->release();
++            surface = nullptr;
++        }
++    }
++}
++#endif
++
+ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry)
+ {
+     if (surface)
+@@ -2241,8 +2503,10 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
+ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete,
+                                const gopcompose::BaseGeometry *geometry, bool keepBase,
                                 IOSurface *cursorSurface, const gopcompose::Overlay *cursorOverlay,
-                                const Rect *cursorOnPanel)
+-                               const Rect *cursorOnPanel)
++                               const Rect *cursorOnPanel, bool cursorDirty)
  {
 +    if (fDpOut)
 +        return dpOutFlip(surface, request, producerComplete, geometry);
      if (!fDpu) {
          const uint64_t now = mach_absolute_time();
          if (now < fDpuLookupNext)
-@@ -2887,11 +3084,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
+@@ -2295,7 +2559,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
+     if (!keepBase && !surface) {
+         request->cursor.op = kSm8750DpuCursorHide;
+     } else if (fHwCursor && cursorSurface && cursorOverlay && cursorOverlay->visible && cursorOnPanel && !cursorOnPanel->empty()) {
+-        request->cursor.op = kSm8750DpuCursorShow;
++        request->cursor.op = cursorDirty ? kSm8750DpuCursorShowDirty : kSm8750DpuCursorShow;
+         request->cursor.surface = cursorSurface;
+         request->cursor.memory = ioSurfaceMemory(cursorSurface);
+         request->cursor.offset = ioSurfaceBaseOffset(cursorSurface);
+@@ -2570,7 +2834,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
+         erhaiTrace(fTrace, kErhaiTraceFlipRequest, uint32_t(job.content));
+         const bool flipOk = dpuFlip(plan.cursorOnlyFlip ? nullptr : base, &request, frameCovered,
+                                     (!plan.cursorOnlyFlip && scaled) ? &geometry : nullptr,
+-                                    plan.cursorOnlyFlip, cursor, &o, &onPanel);
++                                    plan.cursorOnlyFlip, cursor, &o, &onPanel, job.overlayChanged);
+         erhaiTrace(fTrace, kErhaiTraceFlipDone, uint32_t(job.content), request.result | (request.latched ? 1u << 16 : 0u),
+                    request.latchUs);
+         if (flipOk) {
+@@ -2735,6 +2999,8 @@ void NativeGopDisplay::copyLoop()
+             IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
+             continue;
+         }
++        if (job.serial > fTakenSerial)
++            fTakenSerial = job.serial;
+         uint64_t waited = 0;
+         absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
+         IOLockUnlock(fCopyLock);
+@@ -2887,11 +3153,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
          }
      } else {
          const auto *display = read->display;
@@ -2249,7 +2470,7 @@ index 6c7c3fb..8630ef1 100644
          width = GOP_SHOT_WIDTH;
          height = GOP_SHOT_HEIGHT;
      }
-@@ -2961,10 +3158,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
+@@ -2961,10 +3227,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
                                  : kIOReturnNotFound;
      display->holdFrame(false);
      OSSafeReleaseNULL(dpu);
@@ -2261,7 +2482,7 @@ index 6c7c3fb..8630ef1 100644
      if (request.error)
          return request.error;
      if (!req->oldptr || read.header.source != GOP_SHOT_BOOT)
-@@ -3078,6 +3273,42 @@ bool NativeGopDisplay::ensureBuffers()
+@@ -3078,6 +3342,42 @@ bool NativeGopDisplay::ensureBuffers()
          GOPLOG("no memory for the row buffers\n");
          return false;
      }
@@ -2304,7 +2525,7 @@ index 6c7c3fb..8630ef1 100644
      fTables->init();
      fLine = line;
      return true;
-@@ -3138,19 +3369,20 @@ struct NativeGopDisplay::BandWork {
+@@ -3138,19 +3438,20 @@ struct NativeGopDisplay::BandWork {
      BandResult *result;
      IOLock *doneLock;
      uint32_t *pending;
@@ -2331,7 +2552,7 @@ index 6c7c3fb..8630ef1 100644
      const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
      const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
      auto *scaleRows = scaled ? static_cast<uint32_t *>(IOMalloc(scaleBytes)) : nullptr;
-@@ -3165,65 +3397,110 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
+@@ -3165,65 +3466,110 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
              if (x >= geometry.destination.x && x < geometry.destination.right())
                  xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
      }
@@ -2479,7 +2700,7 @@ index 6c7c3fb..8630ef1 100644
      IOLockLock(w->doneLock);
      if (*w->pending)
          --*w->pending;
-@@ -3316,7 +3593,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3316,7 +3662,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          bzero(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
          bzero(fThumbCount, kThumbCols * kThumbRows * sizeof(uint32_t));
      }
@@ -2488,7 +2709,7 @@ index 6c7c3fb..8630ef1 100644
      const uint64_t width = fVideo.v_width, height = fVideo.v_height;
      const bool halfFloat = haveBase && baseRows.format == gopcompose::kFormatRGhA;
      bool aborted = false;
-@@ -3328,9 +3605,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3328,9 +3674,25 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      unsigned bandCount = 0;
      for (unsigned i = 0; i < plan.count && bandCount < 16; i++) {
          const Rect &r = plan.rect[i];
@@ -2516,7 +2737,7 @@ index 6c7c3fb..8630ef1 100644
              works[bandCount].owner = this;
              works[bandCount].base = &baseRows;
              works[bandCount].cursor = &cursorRows;
-@@ -3344,6 +3637,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3344,6 +3706,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
              works[bandCount].rect = {r.x, slice.y0, r.w, slice.y1 - slice.y0};
              works[bandCount].job = job;
              works[bandCount].result = &results[bandCount];
@@ -2524,7 +2745,7 @@ index 6c7c3fb..8630ef1 100644
              ++bandCount;
          }
      }
-@@ -3365,13 +3659,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3365,13 +3728,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          if (started) {
              thread_deallocate(thread);
          } else {
@@ -2540,7 +2761,7 @@ index 6c7c3fb..8630ef1 100644
      }
      if (bandLock) {
          IOLockLock(bandLock);
-@@ -3401,12 +3695,33 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3401,12 +3764,33 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          // row partition and without concurrent writes to fThumbLuma/fThumbCount.
          __asm__ volatile("dsb sy" ::: "memory");
          for (uint64_t y = 0; y < height; y += kSampleStep) {
@@ -2576,7 +2797,7 @@ index 6c7c3fb..8630ef1 100644
      if (aborted)   // no statistics, no thumbnail (it is taken again)
          return true;
      *copied = bandCount != 0;
-@@ -3457,10 +3772,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3457,10 +3841,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      }
      if (refresh)
          return false;
@@ -2593,7 +2814,7 @@ index 6c7c3fb..8630ef1 100644
      if (!fFirstLitLogged && stats.samples && fLastLitPerMille >= 500) {   // the login window (or a desktop) reached the panel
          fFirstLitLogged = true;
          uint64_t nowNs = 0;
-@@ -3500,7 +3817,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
+@@ -3500,7 +3886,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
          const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
          gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables);
          const uint32_t wanted = fLine[x];
@@ -2604,7 +2825,7 @@ index 6c7c3fb..8630ef1 100644
          if (shown != wanted && !bad++) {
              fAuditX = x;
              fAuditY = y;
-@@ -3604,7 +3923,7 @@ static OSDictionary *point(uint32_t x, uint32_t y)
+@@ -3604,7 +3992,7 @@ static OSDictionary *point(uint32_t x, uint32_t y)
  }
  
  // IOAVTiming describes the full uncompressed raster.
@@ -2613,7 +2834,7 @@ index 6c7c3fb..8630ef1 100644
                           const sm8750dpu::Mode *mode)
  {
      const uint32_t hsync = mode ? mode->hsync : 32, hbp = mode ? mode->hbp : 80, hfp = mode ? mode->hfp : 48;
-@@ -3623,12 +3942,12 @@ static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_
+@@ -3623,12 +4011,12 @@ static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_
      at<uint32_t>(data, 48) = vbp;
      at<uint32_t>(data, 52) = vfp;
      at<uint32_t>(data, 56) = hz << 16;
@@ -2628,7 +2849,7 @@ index 6c7c3fb..8630ef1 100644
      ioavTimingSetColorElements(timing, colors);
      const bool ok = timings->setObject(timing);
      timing->release();
-@@ -3642,7 +3961,7 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3642,7 +4030,7 @@ bool NativeGopDisplay::createDisplayAttributes()
      uint64_t words[goprefresh::kWords] = {};
      get_timing_attributes_gated(reinterpret_cast<IOMFB::RefreshTimingAttributes *>(words), false);
      if (!iomfbSetDisplayRefreshProperties(this)) {
@@ -2637,7 +2858,7 @@ index 6c7c3fb..8630ef1 100644
          return false;
      }
      uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
-@@ -3652,7 +3971,8 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3652,7 +4040,8 @@ bool NativeGopDisplay::createDisplayAttributes()
      OSDictionary *whitePoint = point(sm8750dpu::kPanelWhiteX, sm8750dpu::kPanelWhiteY);
      OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
      OSDictionary *scalingLimits = OSDictionary::withCapacity(2), *numLayers = OSDictionary::withCapacity(1);
@@ -2647,7 +2868,7 @@ index 6c7c3fb..8630ef1 100644
      OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
      do {
          if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !numLayers || !colors ||
-@@ -3662,23 +3982,50 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3662,23 +4051,50 @@ bool NativeGopDisplay::createDisplayAttributes()
          at<uint32_t>(color, kElementScore) = kColorID;
          if (!colors->setObject(color) || !timingColors->setObject(color))
              break;
@@ -2715,7 +2936,7 @@ index 6c7c3fb..8630ef1 100644
          if (!(appendDictionary(chromaticity, "Red", point(sm8750dpu::kPanelRedX, sm8750dpu::kPanelRedY)) &&
                appendDictionary(chromaticity, "Green", point(sm8750dpu::kPanelGreenX, sm8750dpu::kPanelGreenY)) &&
                appendDictionary(chromaticity, "Blue", point(sm8750dpu::kPanelBlueX, sm8750dpu::kPanelBlueY))))
-@@ -3739,11 +4086,19 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3739,11 +4155,19 @@ bool NativeGopDisplay::createDisplayAttributes()
          // QuartzCore (AppleDisplay::update_display_limits) defaults IOMFBSupportsICC to true when absent;
          // neither NativeGopDisplay nor Sm8750Dpu implements IOMFB per-layer ICC LUT/matrix hooks yet.
          setProperty("IOMFBSupportsICC", kOSBooleanFalse);
@@ -2740,7 +2961,7 @@ index 6c7c3fb..8630ef1 100644
          done = setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) &&
              setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&
              setProperty("IOMFBMaxSrcPixels", sourceLimits) && setProperty("IOMFBScalingLimits", scalingLimits);
-@@ -3760,7 +4115,9 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3760,7 +4184,9 @@ bool NativeGopDisplay::createDisplayAttributes()
      OSSafeReleaseNULL(timings);
      OSSafeReleaseNULL(timingColors);
      OSSafeReleaseNULL(color);
@@ -2751,7 +2972,7 @@ index 6c7c3fb..8630ef1 100644
          GOPLOG("createDisplayAttributes failed (%s)\n", done ? "set_digital_out_mode" : "an element or a property");
          return false;
      }
-@@ -3776,11 +4133,12 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3776,11 +4202,12 @@ bool NativeGopDisplay::createDisplayAttributes()
  IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *attributes, bool fixed) const
  {
      uint64_t *words = reinterpret_cast<uint64_t *>(attributes);
@@ -2766,7 +2987,7 @@ index 6c7c3fb..8630ef1 100644
                 static_cast<unsigned long long>(words[goprefresh::kMinFixed]));
      return 1;
  }
-@@ -3790,19 +4148,111 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
+@@ -3790,19 +4217,111 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
  {
      if (colorID != kColorID)
          return kIOReturnBadArgument;
@@ -2798,7 +3019,7 @@ index 6c7c3fb..8630ef1 100644
 +    }
 +    uint32_t mode = 0;
 +    if (!goprefresh::timingIndex(timingID, kTimingID, kPanelModes, &mode))
-         return kIOReturnBadArgument;
++        return kIOReturnBadArgument;
 +    const uint32_t curTiming = __atomic_load_n(&fTimingID, __ATOMIC_ACQUIRE);
 +    const uint32_t wantHz = sm8750dpu::kModes[mode].hz;
 +    const volatile uint32_t *const activeHzPtr = __atomic_load_n(&fDpuActiveHzPtr, __ATOMIC_ACQUIRE);
@@ -2827,7 +3048,7 @@ index 6c7c3fb..8630ef1 100644
 +{
 +    uint32_t mode = 0;
 +    if (!goprefresh::timingIndex(timingID, kTimingID, kPanelModes, &mode))
-+        return kIOReturnBadArgument;
+         return kIOReturnBadArgument;
 +    const uint32_t wantHz = sm8750dpu::kModes[mode].hz;
 +    const bool rateChanged = (timingID != __atomic_load_n(&fTimingID, __ATOMIC_ACQUIRE)) ||
 +                             (wantHz != __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE));
@@ -2880,7 +3101,7 @@ index 6c7c3fb..8630ef1 100644
  // AppleParavirtDisplay: dots per inch from the physical width (IOMobileFramebufferLegacy's reads "dot-pitch" of the AppleARMIODevice,
  // which this provider is not), in integer arithmetic.
  IOReturn NativeGopDisplay::get_dot_pitch(unsigned int *pitch)
-@@ -4049,12 +4499,361 @@ public:
+@@ -4049,12 +4568,361 @@ public:
  
  OSDefineMetaClassAndStructors(AppleParavirtGPU, IOService)
  
@@ -3245,7 +3466,7 @@ index 6c7c3fb..8630ef1 100644
      return true;
  }
 diff --git a/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp b/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
-index 2a5d5e2..27f8d14 100644
+index 2a5d5e2..e9bcc7f 100644
 --- a/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 @@ -2043,7 +2043,7 @@ static void testRefreshContract()
@@ -3305,7 +3526,136 @@ index 2a5d5e2..27f8d14 100644
  // The Night Shift observer's helpers (GopColorLog.h): two's-complement S31.32 as QuartzCore sends set_matrix's words, 16.16 corrections.
  #include "../GopColorLog.h"
  static void testColorLog()
-@@ -2346,6 +2387,7 @@ int main()
+@@ -2342,10 +2383,136 @@ static void testFrameInfo()
+     CHECK(count == 5 && mask == 0);
+ }
+ 
++static void testSupersededCursorInFlight()
++{
++  // 1. Ring-buffer compaction with wraparound, mixed base/cursor entries, and takenSerial boundary.
++  int s1 = 1, s2 = 2, s3 = 3, s4 = 4, s5 = 5, s6 = 6;
++  InFlight<int, 4> q;
++  q.push({&s1, 1, 1, 0, true});
++  q.push({&s2, 2, 2, 0, true});
++  InFlight<int, 4>::Entry popped{};
++  CHECK(q.popDone(2, &popped) && popped.id == 1);
++  CHECK(q.popDone(2, &popped) && popped.id == 2);
++  CHECK(q.empty() && q.first == 2);
++
++  // [id=3 serial=3 cursorOnly (taken!), id=4 serial=4 cursorOnly (in fSlot), id=5 serial=5 base (in fSlot), id=6 serial=6 cursorOnly (in fSlot)]
++  q.push({&s3, 3, 3, 0, true});
++  q.push({&s4, 4, 4, 0, true});
++  q.push({&s5, 5, 5, 0, false});
++  q.push({&s6, 6, 6, 0, true});
++  InFlight<int, 4>::Entry out[4]{};
++  const unsigned n = q.takeSupersededCursor(3, out, 4);
++  CHECK(n == 2 && out[0].id == 4 && out[1].id == 6);
++  CHECK(q.count == 2 && q.front().id == 3 && q.lastSerial() == 5);
++  CHECK(q.popDone(3, &popped) && popped.id == 3);
++  CHECK(q.popDone(5, &popped) && popped.id == 5 && q.empty());
++
++  // 2. Simulate 165 Hz (6 ms) cursor submissions against a 60 Hz (16.67 ms) panel with QuartzCore's 4-surface pool (3 pool + 1 active).
++  // Dropping superseded cursor-only swaps keeps concurrent kernel in-use cursor surfaces <= 3 (at most 2 in the 3-entry pool),
++  // preventing pool exhaustion and dirty-surface recycling.
++  int surf[4] = {0, 1, 2, 3};
++  unsigned useCount[4] = {0, 0, 0, 0};
++  int displayed = 0;
++  useCount[displayed] = 1;
++  int activeSlot = 0;
++  int pool[3] = {1, 2, 3};
++  Pipeline pipe;
++  Slot slot;
++  Busy busy;
++  InFlight<int, 16> inflight;
++  uint64_t takenSerial = 0, doneSerial = 0;
++  uint64_t nextLatchUs = 0;
++  bool flipping = false;
++  unsigned droppedCount = 0, maxInUse = 0, poolExhausted = 0;
++
++  {
++    int base = 99;
++    SwapLayers init;
++    init.mask = 3;
++    init.surface[0] = &base;
++    init.surface[1] = &surf[0];
++    LayerChange ch;
++    Job j = pipe.swapJob(init, true, &ch);
++    takenSerial = doneSerial = j.serial;
++  }
++
++  for (uint64_t t = 0; t <= 1200000; t += 6060) {  // 165 Hz cursor ticks over 1.2 s
++    if (flipping && t >= nextLatchUs) {
++      uint64_t done = 0;
++      finishJob(busy, &done, inflight.empty() ? 0 : inflight.front().serial);
++      doneSerial = done;
++      flipping = false;
++      InFlight<int, 16>::Entry e{};
++      while (inflight.popDone(doneSerial, &e)) {
++        const int newIdx = *e.swap;
++        if (displayed >= 0) --useCount[displayed];
++        displayed = newIdx;
++      }
++      Job next{};
++      if (takeJob(slot, busy, &next)) {
++        if (next.serial > takenSerial) takenSerial = next.serial;
++        flipping = true;
++        nextLatchUs = t + 16667;
++      }
++    }
++
++    int chosenPos = -1;
++    for (int i = 0; i < 3; ++i) {
++      if (useCount[pool[i]] == 0) { chosenPos = i; break; }
++    }
++    if (chosenPos < 0) {
++      ++poolExhausted;
++      continue;
++    }
++    const int chosen = pool[chosenPos];
++    for (int i = chosenPos; i < 2; ++i) pool[i] = pool[i + 1];
++    pool[2] = activeSlot;
++    activeSlot = chosen;
++
++    ++useCount[chosen];
++    SwapLayers sw;
++    sw.mask = 2;
++    sw.surface[1] = &surf[chosen];
++    sw.x1 = int32_t(t & 0xff);
++    sw.y1 = 100;
++    LayerChange ch;
++    Job job = pipe.swapJob(sw, true, &ch);
++    const Admission adm = admitSwap(slot, busy, job, ch, kDeferAlways);
++    if (adm.hadJob && adm.offer == Offer::Merged) {
++      InFlight<int, 16>::Entry sup[16]{};
++      const unsigned nSup = inflight.takeSupersededCursor(takenSerial, sup, 16);
++      for (unsigned i = 0; i < nSup; ++i) {
++        --useCount[*sup[i].swap];
++        ++droppedCount;
++      }
++    }
++    const uint64_t ws = adm.waitSerial > inflight.lastSerial() ? adm.waitSerial : inflight.lastSerial();
++    if (inflight.mustWait(ws, doneSerial))
++      inflight.push({&surf[chosen], uint32_t(job.serial), ws, t, true});
++    if (!flipping) {
++      Job next{};
++      if (takeJob(slot, busy, &next)) {
++        if (next.serial > takenSerial) takenSerial = next.serial;
++        flipping = true;
++        nextLatchUs = t + 16667;
++      }
++    }
++
++    unsigned inUseNow = 0;
++    for (int i = 0; i < 4; ++i)
++      if (useCount[i] > 0) ++inUseNow;
++    if (inUseNow > maxInUse) maxInUse = inUseNow;
++  }
++  CHECK(poolExhausted == 0);
++  CHECK(maxInUse <= 3);
++  CHECK(droppedCount > 50);
++}
++
+ int main()
  {
      testPresentationContent();
      testRefreshContract();
@@ -3313,6 +3663,14 @@ index 2a5d5e2..27f8d14 100644
      testVsyncPacing();
      testPeriodTracker();
      testTimedPresent();
+@@ -2359,6 +2526,7 @@ int main()
+   testCompose();
+   testLayers();
+   testJobs();
++  testSupersededCursorInFlight();
+   testPanel();
+   testRefresh();
+   testDamage();
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuCold.h b/drivers/soc/display/Sm8750Dpu/DpuCold.h
 index 36d99c3..c0518f0 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuCold.h
@@ -4719,7 +5077,7 @@ index f59ca38..45f9209 100644
    // framebuffer wakes nothing here).
    for (;;) {
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.h b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
-index 5cee15c..ee9c188 100644
+index 5cee15c..c9c54a4 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
 @@ -547,7 +547,7 @@ class Flipper {
@@ -4731,15 +5089,43 @@ index 5cee15c..ee9c188 100644
      const uint32_t mask = baseFlush | curFlush;
      if (!mask) {
        Latch l{};
-@@ -1080,7 +1080,7 @@ class Flipper {
+@@ -851,7 +851,7 @@ class Flipper {
+   {
+     Need n;
+     if (c.op == kSm8750DpuCursorKeep || c.op == kSm8750DpuCursorHide) return n;
+-    if (c.op != kSm8750DpuCursorShow) {
++    if (c.op != kSm8750DpuCursorShow && c.op != kSm8750DpuCursorShowDirty) {
+       n.result = kSm8750DpuFlipFormat;
+       return n;
+     }
+@@ -1023,7 +1023,8 @@ class Flipper {
+       out.apply = cursorReady;
+       return kSm8750DpuFlipShown;
+     }
+-    if (c.op != kSm8750DpuCursorShow) return kSm8750DpuFlipFormat;
++    if (c.op != kSm8750DpuCursorShow && c.op != kSm8750DpuCursorShowDirty) return kSm8750DpuFlipFormat;
++    const bool effectiveDirty = dirtyPixels || c.op == kSm8750DpuCursorShowDirty;
+     if (!cursorReady) return kSm8750DpuFlipOff;
+     const Need need = checkCursor(c);
+     if (need.result != kSm8750DpuFlipShown) return need.result;
+@@ -1080,7 +1081,7 @@ class Flipper {
      ++st.cursorCleans;
      const uint32_t iova = smmu::cursorSlotIova(unsigned(cs)) + uint32_t(c.offset);
      out.target = cursor::plan(iova, uint32_t(c.rowBytes), uint32_t(c.width), uint32_t(c.height), c.panelX, c.panelY,
 -                              c.glyphX, c.glyphY, c.glyphW, c.glyphH, dirtyPixels);
-+                              c.glyphX, c.glyphY, c.glyphW, c.glyphH, dirtyPixels, cursorDefaults.singlePair);
++                              c.glyphX, c.glyphY, c.glyphW, c.glyphH, effectiveDirty, cursorDefaults.singlePair);
      out.apply = true;
      out.slot = out.target.visible() ? cs : -1;
      return kSm8750DpuFlipShown;
+@@ -1209,7 +1210,7 @@ class Flipper {
+                    r.flagsRowBytes ? start : 0, r.flagsRowBytes};
+     const bool baseChanged = !(s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t));
+     const bool curNewProgram = pc.apply && (!cursorProgrammedValid || !cursorProgrammed.sameGeometry(pc.target) ||
+-                                            cursorSlots.pending >= 0);
++                                            pc.target.dirtyPixels || cursorSlots.pending >= 0);
+     const bool curNeedsWait = pc.apply && (curNewProgram || !cursorCurrent.sameGeometry(pc.target));
+     if (!baseChanged && !curNeedsWait) {
+       ++st.reshows;
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlipKernel.h b/drivers/soc/display/Sm8750Dpu/DpuFlipKernel.h
 index 29c38ec..f47a4aa 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlipKernel.h
@@ -5305,7 +5691,7 @@ index 9293d79..1af2455 100644
      stage(2, "MDSS, DPU and DSI skipped: the gate is closed (docs/drivers/dpu.md section 8: the next step)");
    }
 diff --git a/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h b/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
-index 62b8ce1..f9b7bbd 100644
+index 62b8ce1..81f7190 100644
 --- a/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
 +++ b/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
 @@ -52,8 +52,13 @@ struct Sm8750DpuVsyncRequest {
@@ -5322,6 +5708,20 @@ index 62b8ce1..f9b7bbd 100644
  // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
  // surface, wiring and CPU map are held; that nobody draws into the surface meanwhile is the caller's to see to.
  // A null surface selects the boot framebuffer.
+@@ -88,9 +93,10 @@ enum Sm8750DpuFlipResult : uint32_t {
+ };
+ 
+ enum Sm8750DpuCursorOp : uint32_t {
+-  kSm8750DpuCursorKeep = 0,    // leave hardware cursor unchanged
+-  kSm8750DpuCursorHide = 1,    // unstage DMA4/DMA5 atomically with this flip
+-  kSm8750DpuCursorShow = 2,    // program/clean DMA4/DMA5 atomically with this flip
++  kSm8750DpuCursorKeep = 0,       // leave hardware cursor unchanged
++  kSm8750DpuCursorHide = 1,       // unstage DMA4/DMA5 atomically with this flip
++  kSm8750DpuCursorShow = 2,       // program/clean DMA4/DMA5 atomically with this flip
++  kSm8750DpuCursorShowDirty = 3,  // same as Show, plus mark cursor pixels dirty (in-place redraw on full-frame flip)
+ };
+ 
+ struct Sm8750DpuCursorRequest {
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_dpout_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_dpout_host.cpp
 new file mode 100644
 index 0000000..3e684e0
@@ -5385,7 +5785,7 @@ index 0000000..3e684e0
 +    return 0;
 +}
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
-index ff516b8..cdfb2b4 100644
+index ff516b8..fae05e8 100644
 --- a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
 @@ -1852,15 +1852,33 @@ static void testCompressedOddCursor()
@@ -5427,6 +5827,23 @@ index ff516b8..cdfb2b4 100644
    }
  
    // 4-LM Erhai topology: DMA4 on LM0+LM1 (left 0..1695), DMA5 on LM2+LM3 (right 1696..3391), stage 6.
+@@ -2044,6 +2062,16 @@ static void testCursorOnlyMoves()
+   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.dpu.frameCount == frames + 1);
+   CHECK(r.f.cursorCurrent.sameGeometry(r.f.cursorProgrammed) && r.f.st.cursorOnlyFlips == 3);
+ 
++  // Same base + same cursor geometry: plain Show is a reshow (0 frames), while ShowDirty forces a DMA4/DMA5 latch.
++  const uint32_t fBeforeReshow = r.dpu.frameCount;
++  q = req(&d1);
++  q.cursor = curReq(&c0, 2200, 360);
++  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 0 && r.dpu.frameCount == fBeforeReshow);
++  q = req(&d1);
++  q.cursor = curReq(&c0, 2200, 360);
++  q.cursor.op = kSm8750DpuCursorShowDirty;
++  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.dpu.frameCount == fBeforeReshow + 1);
++
+   q = req(nullptr);
+   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.slots.shown == -1 && r.f.cursorSlots.shown == -1);
+   r.letGo();
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
 index a0a8a14..c28358e 100644
 --- a/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp

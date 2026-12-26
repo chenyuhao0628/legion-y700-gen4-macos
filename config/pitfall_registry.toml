@@ -849,3 +849,15 @@ guards = [
   "scripts/builder/elden-pack-boot.sh::token:Sm8750Video-elden",
   "test_verify_release.py::test_pitfall66_video_project_image_and_pre_pas_teardown_guards",
 ]
+
+[[pitfalls]]
+id = 67
+workspace_ids = [69]
+severity = "P1"
+subsystem = "native_gop_display_hw_cursor_pool_and_iomfb_drop_unmap"
+summary = "Hardware cursor remnants / double cursors under VRR/refreshd rate mismatch (Issue #5) & IOMFB drop-path _wireCount underflow: (1) QuartzCore CA::WindowServer::IOMFBDisplay::set_cursor_surface holds a 3-entry cursor pool + 1 active slot (4 CA Cursor IOSurfaces); when WindowServer submits at 165 Hz while elden-refreshd drops DPU to 90/60 Hz, merging unstarted cursor-only swaps in NativeGopDisplay::fSlot without retiring the superseded IOMFBSwapIORequest from fInFlight leaves >=4 cursor IOSurfaces pinned InUse, forcing set_cursor_surface to evict cur_slot[1] via Surface::unref and pop that exact uncleared IOSurface back 5 us later via allocate_surface with prev_dirty_rect={0,0,0,0} (0 pixel bzero -> cursor ghosting baked into IOSurface CPU memory). Fix: pop unstarted cursor-only swaps (serial > fTakenSerial) via InFlight::takeSupersededCursor when Offer::Merged touches Layer 1, drain completeInFlight() on swap_begin_gated(), and propagate job.overlayChanged via kSm8750DpuCursorShowDirty=3 (accepted in BOTH checkCursor() and prepareCursor() + curNewProgram). (2) Because NativeGopDisplay overrides swap_layer_map/surface_layer_unmap to no-ops (no surface_map/IODMACommand), IOMobileFramebufferLegacy::surface_complete(IOMFBSwapIORequest*, uint, bool) called by swap_complete_gated(false) makes a hardcoded non-virtual call to surface_unmap(), executing unpaired IOSurface::complete() + mem->complete(0) (IOGeneralMemoryDescriptor::_wireCount underflow panic on 2nd drop) + deviceUnlockSurface(1). Always call releaseSwapSurfacesForDrop(oldSwap) (IOFence::complete(0) + fence->release() + surface->release() + null swap->surfaces[layer]) BEFORE iomfbSwapCompleteGated(this, false)."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_cursor_superseded_retire_and_show_dirty_patch",
+  "test_verify_release.py::test_pitfall67_cursor_superseded_retire_and_show_dirty_guards",
+]

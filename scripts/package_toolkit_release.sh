@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.15.0-elden-toolkit4.2"
+VERSION="v0.15.0-elden-toolkit4.3"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -207,11 +207,17 @@ PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.15.0-elden/*.patc
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代 (\`TB322FC\` / \`elden\`) 工具包发布 — \`${VERSION}\`
 
-基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–19）** 构建，实机验收基线 **\`1dad30f0\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
+基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–19 + Issue #5 硬件光标修复）** 构建，实机验收基线 **\`8814d54c\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
 
 > **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置和纯文本补丁，**不含**任何苹果 macOS 镜像或联想/高通专有固件。
 
-### 相比 \`v0.15.0-elden-toolkit4.1\` 的增量更新
+### 相比 \`v0.15.0-elden-toolkit4.2\` 的增量更新
+- **硬件光标切换残片 / 多光标重影根治（Issue #5，Pitfall #67，新基线 \`8814d54c\`）**：
+  - 修复 \`NativeGopDisplay\`（\`GopCompose.h\` / \`NativeGopDisplay.cpp\`）在高刷新率提交与低刷新率扫描（90/60 Hz）错配时，被 \`fSlot\` 合并覆盖的旧纯光标 swap 滞留 \`fInFlight\` 导致 \`WindowServer\` 3+1 光标池耗尽、未清零复用的问题：被覆盖后立即释放 \`IOFence\` 并安全退场，同时规避 \`IOMobileFramebufferLegacy::surface_complete\` 非虚调用 \`surface_unmap()\` 的下溢隐患；
+  - \`Sm8750Dpu\`（\`Sm8750DpuFlipClient.h\` / \`DpuFlip.h\`）新增 \`kSm8750DpuCursorShowDirty\` 并在全帧翻转路径透传光标像素脏标记，实机 165/120/90/60 Hz + 实时动画 25/25 轮（7,000 次切换）0 残影；
+  - \`verify_release.py\` 与 \`tests/test_verify_release.py\` 同步新增 Pitfall #67 回归守卫。
+
+### 此前 \`v0.15.0-elden-toolkit4.2\` 包含的重点更新
 - **锁屏睡眠稳定性修复与 \`EldenPowerKeySleep\` 守护进程（Issue #3，Pitfalls #63–#64, #66）**：
   - 修复 \`tools/build-support/desktop.py\` 在 \`ERHAI_BOARD=elden\` 下 \`PROJECT_MOUNTS\` 与 \`video_firmware()\` 对 \`Library/Firmware/Sm8750Video-elden\` 的严格挂载（消除回退一加固件的隐患），并在 \`Sm8750Video\`（\`VideoBringup.h\`）中对 PAS 启动前的固件读取/校验失败（阶段 30..33）先完整下电 GDSC/时钟/SMMU/DMA 再置软解回退标志，彻底根除 \`V9c quarantine (power-held 1)\` 在 \`s2idle\` 撤回 \`BCM MM1\` 时引发的 32 秒看门狗硬重启（感谢 @BLACKXUAN233 精准定位），同时在 \`verify_release.py\` 与 \`elden-pack-boot.sh\` 新增 \`BOOT.BIN\` 内嵌 \`DBRDISK1\`（\`scratch-project.img\`）二进制直检；
   - 修复上游 \`tools/build\` 跨 Docker 容器丢失 \`ERHAI_BOARD=elden\` 环境变量并补齐纯净开源 **\`boards/elden/elden.dts\`**（防止从零构建时误编入一加 \`Tianma NT36532\` 面板驱动与错误 \`ramoops\` 地址导致锁屏 \`s2idle\` 闪屏看门狗硬重启，并在 \`verify_release.py\` 新增 \`BOOT.BIN\` 跨板符号拦截）；
@@ -232,11 +238,17 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
 
-Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–19)** and verified against hardware baseline **\`1dad30f0\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
+Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–19 + Issue #5 HW cursor fix)** and verified against hardware baseline **\`8814d54c\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
 
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, and pure-text subsystem patches. It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
-### What's New Since \`v0.15.0-elden-toolkit4.1\`
+### What's New Since \`v0.15.0-elden-toolkit4.2\`
+- **Hardware Cursor Remnant / Double-Cursor Root-Cause Fix (Issue #5, Pitfall #67, baseline \`8814d54c\`)**:
+  - Fixed \`NativeGopDisplay\` (\`GopCompose.h\` / \`NativeGopDisplay.cpp\`) so unstarted cursor-only swaps superseded in \`fSlot\` are retired immediately (completing/releasing their \`IOFence\` and releasing/nulling \`IOSurface*\` before \`swap_complete_gated(false)\` to avoid \`IOMFB\`'s non-virtual \`surface_unmap()\` underflow), preventing \`WindowServer\`'s 3+1 cursor pool from exhausting into uncleared surface reuse under 90/60 Hz VRR rate mismatch;
+  - Added \`kSm8750DpuCursorShowDirty\` in \`Sm8750Dpu\` (\`Sm8750DpuFlipClient.h\` / \`DpuFlip.h\`) and propagated \`job.overlayChanged\` on full-frame flips (verified 25/25 trials, 7,000 rapid switches, 0 dirty surfaces across 165/120/90/60 Hz + live animation, 0 \`QuartzCore\` pool evictions on 60 Hz \`dtrace\`);
+  - Added Pitfall #67 regression guards to \`verify_release.py\` and \`tests/test_verify_release.py\`.
+
+### Previous Highlights from \`v0.15.0-elden-toolkit4.2\`
 - **Lockscreen / \`s2idle\` Sleep Stability Fixes & \`EldenPowerKeySleep\` Companion Daemon (Issue #3, Pitfalls #63–#64, #66)**:
   - Enforced strict \`Library/Firmware/Sm8750Video-elden\` \`PROJECT_MOUNTS\` + zero-fallback \`video_firmware()\` in \`tools/build-support/desktop.py\`, updated \`Sm8750Video\` (\`VideoBringup.h\`) to cleanly tear down VPU GDSCs/clocks/SMMU/DMA before latching software-decode fallback on pre-PAS firmware errors (stages 30..33, preventing \`V9c quarantine (power-held 1)\` from deadlocking \`s2idle\` \`BCM MM1\` withdrawal — root cause identified by @BLACKXUAN233), and added embedded \`DBRDISK1\` \`scratch-project.img\` binary inspection in \`verify_release.py\` and \`elden-pack-boot.sh\`;
   - Fixed \`tools/build\` board environment forwarding (\`ERHAI_BOARD=elden\`) across all Docker build stages, added clean-room **\`boards/elden/elden.dts\`**, and enforced \`BOOT.BIN\` board-leak guards in \`verify_release.py\` (blocking accidental \`Tianma NT36532\` / \`ktz8866\` builds that hard-reset on \`s2idle\` panel suspend);

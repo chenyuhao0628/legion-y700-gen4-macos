@@ -10,10 +10,10 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | --- | --- |
 | [`boards/elden/board.toml`](../boards/elden/board.toml) + [`gop.toml`](../boards/elden/gop.toml) | Verified TB322FC hardware spec: panel (`CSOT PP8807HB1-1` `1904×3040` / 16:10 HiDPI, `v0.15.0` `gop.toml`), dual USB-C thermistors (`0x747`/`0x147`), sensors (`CB3`, `a-x+y-z`), RTC (`0xb0`), SIP (`lp-sip0=0x6f` + `lp-sip1/2/3=1` + `lp-smb1=1`), WCD9395 capture, camera `WL2868C`/`GC08A8`/`S5KJNS` |
 | [`config/elden_config.toml`](../config/elden_config.toml) | Partition LBAs (`sda1..sda15` redlines, `sda17..sda19` macOS layout), AVB green-lock rules, Lenovo firmware SHA-256 pins, banned module list, and build profiles |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 66 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, `elden-pack-boot.sh`, `tests/test_verify_release.py`, and `tests/test_elden_ota.py` |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 67 real-hardware pitfalls mapped 1:1 to executable guards in `verify_release.py`, `tablet_selfcheck.py`, `elden-pack-boot.sh`, `tests/test_verify_release.py`, and `tests/test_elden_ota.py` |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
-| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | Subsystem-split pure-text patch series (8 patches, 232 files, 0-fuzz, zero binary placeholders) on top of upstream `v0.15.0` (`c5dee36`, TurnipMetal) |
+| [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | Subsystem-split pure-text patch series (8 patches, 233 files, 0-fuzz, zero binary placeholders) on top of upstream `v0.15.0` (`c5dee36`, TurnipMetal) |
 | [`docs/PERFORMANCE_OPTIMIZATION_SPEC.md`](PERFORMANCE_OPTIMIZATION_SPEC.md) · [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md) | Empirical A/B optimization ledger (Waves 1–16) and USB-C Host / `en1` CDC-NCM PC debugging spec (USB 3.0 deferred to `v0.16.0`) |
 | [`SECURITY.md`](../SECURITY.md) | Hardware safety redlines, banned modules, and lossless stock Android recovery |
 
@@ -43,7 +43,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
    bash tools/EldenOta/build_elden_ota.sh && bash tools/EldenHaptics/build_elden_haptic.sh && bash tools/EldenStatus/build_elden_status.sh
    ```
    (`elden-ota` backs up to `EFI/DARWIN/BOOT.PREV.BIN` for native UEFI `macos_nvram` 2-fail auto-rollback, clears `ErhaiBootMailbox`, and clears `autoLoginUserScreenLocked` unless `--keep-screen-lock` is passed. `EldenStatus` detects firmware 80% BATTMGR charge holds via `0x30 prop=24..26` and exposes an explicit one-click unlock via `elden-clear-fw-charge-ctrl=1` (`0x31 prop=24=0`, 0 boot auto-writes). When updating `EldenStatus.app`/`elden-refreshd`/`elden-ota`, replace in place and run `launchctl kickstart -k` without deleting existing `LaunchAgents/*.plist` so macOS BTM preserves its UUID.)
-6. **Key board boot-args, runtime sysctls & camera CLI (`KNOWN_GOOD 1dad30f0`, `33/33` live selfcheck)**:
+6. **Key board boot-args, runtime sysctls & camera CLI (`KNOWN_GOOD 8814d54c`, `33/33` live selfcheck)**:
    - Storage / Touch / CPU / Camera AF: `native-ufs-wb=1 native-ufs-deliver=1`, `elden-touch-dma=1 elden-touch-dma-hz=16000000`, `ml-timeout-debug-ack=0`, `elden-cam-af=1`.
    - Runtime tuning sysctls: `machdep.native_ufs_deliver={0,1,2}`, `kern.erhai_cpu.{interactive_floor_mode,up_rate_limit_us,down_rate_limit_us,thermal_smooth}`, `machdep.sm8750_wifi_{tx_opt,idle_tick,ps,poll_adapt}`, `kern.elden_dp_audio={0,1}`.
    - Camera CLI: `erhai-camera --rear|--front OUT.png [--frames N] [--focus 0..1023|--af] [--no-cal] [--no-chromatix]`, and standalone RO dump `erhai-camera --dump-eeprom rear|front [OUT.bin]`; CMIO plist kill-switches: `EepromCalibration` & `ChromatixPipeline` under `org.erhai.camera.extension`.

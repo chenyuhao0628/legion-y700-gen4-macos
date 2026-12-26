@@ -7,7 +7,7 @@
 schema_version = 1
 updated_at = "2026-12-25"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "1dad30f0"
+baseline_sha8 = "8814d54c"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks

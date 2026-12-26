@@ -2370,6 +2370,77 @@ def check_video_pre_pas_powerdown_and_project_mount_patch(patch_text: str) -> li
     return errors
 
 
+def check_cursor_superseded_retire_and_show_dirty_patch(patch_text: str) -> list[str]:
+    """Ensure NativeGopDisplay retires superseded unstarted cursor-only swaps cleanly (completing/releasing
+    IOFence & releasing/nulling IOSurface* BEFORE swap_complete_gated(false) so IOMFB's hardcoded non-virtual
+    surface_unmap() cannot underflow _wireCount/prepareCount) and Sm8750Dpu accepts kSm8750DpuCursorShowDirty
+    in both checkCursor() and prepareCursor() (Issue #5, Pitfall #67)."""
+    errors: list[str] = []
+    gc = _extract_patch_section(patch_text, "drivers/soc/display/NativeGopDisplay/GopCompose.h")
+    if not gc:
+        errors.append("HW CURSOR POOL GUARD: missing NativeGopDisplay/GopCompose.h in elden patch (Pitfall #67)")
+    else:
+        gc_added = _active_diff_code(gc, added_only=True)
+        for tok in (
+            "bool cursorOnly = false;",
+            "takeSupersededCursor(uint64_t takenSerial",
+        ):
+            if tok not in gc_added:
+                errors.append(f"HW CURSOR POOL GUARD: GopCompose.h missing '{tok}' (Pitfall #67)")
+
+    ngd = _extract_patch_section(patch_text, "drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
+    if not ngd:
+        errors.append("HW CURSOR POOL GUARD: missing NativeGopDisplay/NativeGopDisplay.cpp in elden patch (Pitfall #67)")
+    else:
+        ngd_added = _active_diff_code(ngd, added_only=True)
+        for tok in (
+            "static constexpr size_t kSwapLayerFence = 3304;",
+            '__asm("__ZN7IOFence8completeEi")',
+            '__asm("__ZN25IOMobileFramebufferLegacy19swap_complete_gatedEb")',
+            "takeSupersededCursor(fTakenSerial, superseded",
+            "releaseSwapSurfacesForDrop(oldSwap);",
+            "iomfbSwapCompleteGated(this, false);",
+            "ioFenceComplete(fence, kIOReturnSuccess);",
+            "kSm8750DpuCursorShowDirty",
+            "completeInFlight();",
+        ):
+            if tok not in ngd_added:
+                errors.append(f"HW CURSOR POOL GUARD: NativeGopDisplay.cpp missing '{tok}' (Pitfall #67)")
+        rel_idx = ngd_added.find("releaseSwapSurfacesForDrop(oldSwap);")
+        cmp_idx = ngd_added.find("iomfbSwapCompleteGated(this, false);")
+        if rel_idx >= 0 and cmp_idx >= 0 and rel_idx > cmp_idx:
+            errors.append(
+                "HW CURSOR POOL GUARD: releaseSwapSurfacesForDrop(oldSwap) must run BEFORE "
+                "iomfbSwapCompleteGated(this, false) to avoid surface_unmap() _wireCount underflow panic (Pitfall #67)"
+            )
+
+    fc = _extract_patch_section(patch_text, "drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h")
+    if not fc or "kSm8750DpuCursorShowDirty = 3" not in _active_diff_code(fc, added_only=True):
+        errors.append("HW CURSOR POOL GUARD: Sm8750DpuFlipClient.h missing kSm8750DpuCursorShowDirty = 3 (Pitfall #67)")
+
+    df = _extract_patch_section(patch_text, "drivers/soc/display/Sm8750Dpu/DpuFlip.h")
+    if not df:
+        errors.append("HW CURSOR POOL GUARD: missing Sm8750Dpu/DpuFlip.h in elden patch (Pitfall #67)")
+    else:
+        df_added = _active_diff_code(df, added_only=True)
+        if df_added.count("c.op != kSm8750DpuCursorShow && c.op != kSm8750DpuCursorShowDirty") < 2:
+            errors.append(
+                "HW CURSOR POOL GUARD: DpuFlip.h must accept kSm8750DpuCursorShowDirty in BOTH "
+                "checkCursor() and prepareCursor() (Pitfall #67)"
+            )
+        if "pc.target.dirtyPixels" not in df_added:
+            errors.append("HW CURSOR POOL GUARD: DpuFlip.h curNewProgram missing pc.target.dirtyPixels (Pitfall #67)")
+
+    gh = _extract_patch_section(patch_text, "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp")
+    if not gh or "testSupersededCursorInFlight" not in _active_diff_code(gh, added_only=True):
+        errors.append("HW CURSOR POOL GUARD: gop_host.cpp missing testSupersededCursorInFlight regression test (Pitfall #67)")
+
+    dfh = _extract_patch_section(patch_text, "drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp")
+    if not dfh or "kSm8750DpuCursorShowDirty" not in _active_diff_code(dfh, added_only=True):
+        errors.append("HW CURSOR POOL GUARD: dpu_flip_host.cpp missing kSm8750DpuCursorShowDirty regression test (Pitfall #67)")
+    return errors
+
+
 def check_launchd_inplace_update_safety(roots: list[Path]) -> list[str]:
     """Ensure deploy/build/update scripts never rm/unlink installed LaunchAgents/LaunchDaemons plists (breaks macOS BTM UUID, Pitfall #59)."""
     errors: list[str] = []

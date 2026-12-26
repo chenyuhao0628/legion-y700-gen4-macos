@@ -2601,6 +2601,28 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 f"Leaked OnePlus VPU 4 KiB block inside scratch-project.img must be blocked: {errs_op}",
             )
 
+    def test_pitfall67_cursor_superseded_retire_and_show_dirty_guards(self) -> None:
+        """Pitfall #67 (Issue #5): superseded cursor-only swap retirement + IOFence pre-release + ShowDirty DPU op."""
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_cursor_superseded_retire_and_show_dirty_patch(patch_all), [])
+        self.assertTrue(vr.check_cursor_superseded_retire_and_show_dirty_patch(""))
+
+        # Counterexample 1: calling iomfbSwapCompleteGated(this, false) without releaseSwapSurfacesForDrop(oldSwap)
+        bad_unmap = patch_all.replace("releaseSwapSurfacesForDrop(oldSwap);", "// missing unmap guard")
+        self.assertTrue(vr.check_cursor_superseded_retire_and_show_dirty_patch(bad_unmap))
+
+        # Counterexample 2: omitting kSm8750DpuCursorShowDirty from checkCursor() (only 1 occurrence left in DpuFlip.h)
+        bad_dpu = patch_all.replace(
+            "if (c.op != kSm8750DpuCursorShow && c.op != kSm8750DpuCursorShowDirty) {",
+            "if (c.op != kSm8750DpuCursorShow) {",
+            1,
+        )
+        self.assertTrue(vr.check_cursor_superseded_retire_and_show_dirty_patch(bad_dpu))
+
+        # Counterexample 3: removing takeSupersededCursor retirement hook
+        bad_queue = patch_all.replace("takeSupersededCursor(fTakenSerial, superseded", "noop(0, superseded")
+        self.assertTrue(vr.check_cursor_superseded_retire_and_show_dirty_patch(bad_queue))
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"
