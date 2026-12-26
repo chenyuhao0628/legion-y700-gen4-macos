@@ -14,16 +14,18 @@
 ### 实测版本与密钥真相
 1. **ZUXOS `1.5.10.096`（Android 15，仓库默认基线）**：`boot_a` 与 `vbmeta_a` 均采用标准 **AOSP `testkey`**（`2597c218aae470a130f61162feaae70afd97f011`），且 `rollback_index = 0`。
 2. **ZUXOS `1.1.11.073`（Android 15，lolinet 公开官方 9008 全量包 `TB322FC_S200001_2506121310_250612_PRC.7z`）**：`boot_a` 与 `vbmeta_a` 同样采用标准 **AOSP `testkey`（`2597c218...`）**，`vbmeta rb = 0`，`boot_a rb = 1738713600`，且其 `abl.elf` 支持正常解锁 BL。
-3. **零售高版本 Android 16 ZUXOS `1.5.10.259` / `1.5.10.358`**：实测 `vbmeta_a` 与 `boot_a` 均已切换为**联想私有 OEM 密钥（`8fcb864f...`）** 且 `rb = 1738713600`。因此在未解锁 BL 的 `.259`/`.358` 上，无法直接用公开 AOSP `testkey` 签过 OEM `vbmeta` 链。
+3. **零售高版本 Android 16 ZUXOS `1.5.10.259` / `1.5.10.358`**：实测 `vbmeta_a`、`vbmeta_system_a`、`boot_a`、`recovery_a` 均已切换为**联想私有 OEM 密钥（`8fcb864f...`）**，且 4 个 AVB 链槽位实测回滚值为 `vbmeta@0 = 0`、`recovery@1 = 1`、`vbmeta_system@2 = 1777939200`（2026-05-05）、`boot@3 = 1738713600`（2025-02-05）。因此在未解锁 BL 的 `.259`/`.358` 上，无法直接用公开 AOSP `testkey` 签过 OEM `vbmeta` 链。
 
 ### 安全处理路径
-1. 先跑只读全量体检，确认本机 `boot_a` 的真实 `pubkey_sha1` 与 `rollback_index`：
+1. 先跑只读全量体检，确认本机 `boot_a` 的真实 `pubkey_sha1` 与 `rollback_index`，以及两版官方包的 AVB / ABL / MBN 完整差异：
    ```bash
    python3 scripts/elden-sign-boot.py inspect <你的原厂boot_a.img>
+   # 若需评估 .259/.358 -> .073 跨版本降级或排查锁 BL A 槽不可启动（纯离线只读，无第三方依赖）：
+   python3 scripts/elden_avb_downgrade_diag.py compare --old <073解包目录> --new <259解包目录> --markdown
    ```
 2. 若 `pubkey_matches_aosp_testkey: false`（如 `.259` / `.358` 的 `8fcb864f...`）：
-   - 先备份本机 `gpt_main0.bin`、`boot_a`、`vbmeta_a` 与个人数据，再用**官方完整 9008 线刷包（含匹配 GPT）**刷至 **ZUXOS `1.1.11.073`**（或 `1.5.10.096`；TB322FC 无熔丝防降级拦截）。
-   - 刷至 `.073` 后可任选：
+   - ⚠️ **注意（Issue #4 排查中）**：已有锁 BL `.259` 实机反馈 9008 刷 `.073` 后 A 槽不可启动（刷回 `.259` 可恢复）。在动手前请务必先留存完整原机备份，并用上述 `elden_avb_downgrade_diag.py` 核对：① 两包 `abl.elf` 是否确实无 AVB 回滚拦截分支；② `xbl`/`tz`/`hyp`/`abl` 等高通 MBN 底层 `anti_rollback_version` 是否在 `.259` 升高；③ 目标 `.073` 包的 `rawprogram*.xml`/`patch*.xml` 是否完整覆盖 `abl_a`/`xbl_a`/`super` 且同步清理 `userdata`+`metadata`。
+   - 若确认当前机可安全进入 `.073`：
      - **保持锁 BL 绿锁**：用 `scripts/elden-sign-boot.py sign --input <raw.img> --output <out.img> --key <testkey.pem> --reference <073原厂boot_a.img> --match-reference-rollback` 继承 `rb=1738713600`，并同步本机差异固件 pin；
      - **在 `.073` 解锁 BL**：进开发者选项开 OEM 解锁 -> `fastboot oem unlock` -> 重置后未进系统前立即 `fastboot flashing unlock_critical`，彻底解除 AVB 密钥与回滚索引限制（详见 [`docs/FIRST_INSTALL.md`](FIRST_INSTALL.md) 第 1.3 节）。
 

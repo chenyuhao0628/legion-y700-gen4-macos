@@ -37,7 +37,7 @@ python3 scripts/elden_gpt_carve.py --gpt-main <你的原厂gpt_main0.bin> --insp
 | --- | --- | --- | --- |
 | **Android 15 `1.5.10.096`**（仓库默认基线） | `2597c218...`（AOSP `testkey`） | `0` | **直通免解 BL 绿锁**：固件 100% 命中仓库默认 pin，直接进入第 2 步。 |
 | **Android 15 `1.1.11.073`**（lolinet 官方 9008 包 `TB322FC_S200001_2506121310_250612_PRC.7z`） | `2597c218...`（AOSP `testkey`） | `1738713600`（`vbmeta rb=0`） | **双路线任选**：① **免解 BL 绿锁**：签名时加 `--match-reference-rollback` 继承 `1738713600`，并同步本机差异固件 pin；② **在 `.073` 解锁 BL**（见下方 1.3），彻底解除 AVB 密钥与回滚限制。 |
-| **Android 16 `1.5.10.259` / `1.5.10.358`** | `8fcb864f...`（联想私有 OEM 密钥） | `1738713600` | 锁 BL 态无法用公开 `testkey` 签过 OEM `vbmeta`：**先用官方 9008 全量包（含匹配 GPT）刷至 `1.1.11.073`**（TB322FC 实测无熔丝防降级拦截），再从 `.073` 选 ① 免解 BL 绿锁 或 ② 解锁 BL（解锁后还可按需再刷 `1.5.10.096` 获得零改代码 pin 匹配）。 |
+| **Android 16 `1.5.10.259` / `1.5.10.358`** | `8fcb864f...`（联想私有 OEM 密钥） | `boot=1738713600`（另 `vbmeta_system@loc2=1777939200`、`recovery@loc1=1`） | ⚠️ **排查中（请先跑离线只读体检，勿盲目降级）**：锁 BL 态无法用公开 `testkey` 签过 OEM `vbmeta`；社区已有锁 BL `.259` 全刷 `.073` 后 A 槽不可启动的实机反馈（Issue #4），尽管 `LTBox` 对 TB322FC `abl.elf` 的静态分析显示 ABL 未编入 AVB 回滚拒启分支，但仍需先用 `python3 scripts/elden_avb_downgrade_diag.py compare --old <073目录> --new <259目录> --markdown` 核查两包 `vbmeta_system`、ABL 与高通 MBN 底层 ARB 差异再决定走降级还是「保留 `.259` 底包 + testkey `abl_a` 重签」路线。 |
 
 ### 1.3 关于 `.259` / `.358` 降级 `.073` 后的「锁 BL 绿锁」vs「解锁 BL」对比
 
