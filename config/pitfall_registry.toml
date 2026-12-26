@@ -861,3 +861,15 @@ guards = [
   "verify_release.py::check_cursor_superseded_retire_and_show_dirty_patch",
   "test_verify_release.py::test_pitfall67_cursor_superseded_retire_and_show_dirty_guards",
 ]
+
+[[pitfalls]]
+id = 68
+workspace_ids = [70]
+severity = "P1"
+subsystem = "sm8750_dpu_2lm_qseed4_scaling"
+summary = "Upstream Sm8750Dpu/DpuFlip.h hardcoded scaleReady = path.count == 4 (OnePlus Pad 2 Pro 4-LM VIG0..3 topology), causing TB322FC 2-LM VIG0+VIG1 (path.count == 2) to report scaleReady=false and refuse every non-native HiDPI resolution (250%/225%/175%/150%) with kSm8750DpuFlipSize. NativeGopDisplay then fell back to 4-band single-buffered CPU bilinear compose() into boot framebuffer fScanout, causing fixed-position tearing/splitting during fast scrolling (Issue #6, diagnosed & verified with @znc15). Fix: enable scaleReady = path.count == 2 || path.count == 4 in DpuFlip.h (keeping kPipes[ps.pipe].vig && !multirect && !offset[0] && scale::capture checks intact so DMA0 multirect / address-offset topologies still stay disabled) and cover 2-LM VIG0+VIG1 QSEED4 (plain + UBWC + singlePair DMA4 cursor + invalidateCleanEpochs + toBoot) in dpu_flip_host.cpp. Note: QSEED4 COEF_LUT (+0xb00..+0xb80) is a double-buffered shadow bank (reads return the inactive bank), so cold sleep/wake reloads LUT cleanly on first post-wake flip via sleepScanoutPostResume -> flipPanelEnd -> invalidateCleanEpochs() (programmedValid=false) rather than copying +0xb00 in DpuCold::capture()."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_dpu_2lm_qseed4_scaling_patch",
+  "test_verify_release.py::test_pitfall68_dpu_2lm_qseed4_scaling_guards",
+]

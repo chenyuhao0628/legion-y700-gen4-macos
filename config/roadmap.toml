@@ -5,9 +5,9 @@
 
 [meta]
 schema_version = 1
-updated_at = "2026-12-25"
+updated_at = "2026-12-26"
 baseline_profile = "gpu_touch_wifi_usb_s4b6b_dpuflip"
-baseline_sha8 = "8814d54c"
+baseline_sha8 = "174b7796"
 
 # ============================================================================
 # Tier 1: Completed Foundation & Near-Term High ROI Tracks
@@ -410,7 +410,7 @@ status = "done"
 risk = "medium"
 scope = ["kernel"]
 title = "DPU Hardware Zero-Copy Flip & Native Scanout"
-summary = "DONE & verified full-screen on TB322FC (7cfb891c -> ee5d8b62, profile gpu_touch_wifi_usb_s4b6b_dpuflip): extended DpuCursor.h/DpuFlip.h for TB322FC 2-LM source-split pair (singlePair=true via LM1.OP_MODE bit 31: single DMA4 staged on BOTH LM0+LM1 with pair-global outX in [0,1904), ASan/UBSan tested), generated portrait 1904x3040 DisplayProductID-8750 via ELDEN_HIDPI_PORTRAIT=1, and aligned Sm8750Sensors via right-handed sm8750-sensors-axes=a-x+y-z. Verified edge-to-edge zero-letterbox scanout and full LM0/seam/LM1 right-half cursor sweep (dst_x=1776 held >30 s: frames-flipped=141, frames-copied=0, cursor-flips 2->8, cursor-only-flips=6, 0 underruns / 0 late latches / 0 latch timeouts); instant fallback to copy=2 + rotate=90 retained."
+summary = "DONE & verified full-screen on TB322FC (7cfb891c -> 174b7796, profile gpu_touch_wifi_usb_s4b6b_dpuflip): extended DpuCursor.h/DpuFlip.h for TB322FC 2-LM source-split pair (singlePair=true via LM1.OP_MODE bit 31: single DMA4 staged on BOTH LM0+LM1 with pair-global outX in [0,1904), Issue #5 superseded cursor-only swap retirement & ShowDirty op, and Issue #6 2-LM VIG0+VIG1 QSEED4 hardware scaling across all 5 HiDPI scales 150%-250% & 60-165 Hz with 0 underruns / 0 copied, ASan/UBSan tested), generated portrait 1904x3040 DisplayProductID-8750 via ELDEN_HIDPI_PORTRAIT=1, and aligned Sm8750Sensors via right-handed sm8750-sensors-axes=a-x+y-z; instant fallback to copy=2 + rotate=90 retained."
 references = [
   "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.cpp",
   "upstream:drivers/soc/display/SwapChainTimeline.h",

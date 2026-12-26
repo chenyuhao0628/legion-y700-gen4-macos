@@ -2623,6 +2623,23 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         bad_queue = patch_all.replace("takeSupersededCursor(fTakenSerial, superseded", "noop(0, superseded")
         self.assertTrue(vr.check_cursor_superseded_retire_and_show_dirty_patch(bad_queue))
 
+    def test_pitfall68_dpu_2lm_qseed4_scaling_guards(self) -> None:
+        """Pitfall #68 (Issue #6): 2-LM VIG0+VIG1 QSEED4 hardware scaling guard + host regression test."""
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_dpu_2lm_qseed4_scaling_patch(patch_all), [])
+        self.assertTrue(vr.check_dpu_2lm_qseed4_scaling_patch(""))
+
+        # Counterexample 1: reverting scaleReady back to upstream 4-pipe-only
+        bad_scale = patch_all.replace(
+            "scaleReady = path.count == 2 || path.count == 4;",
+            "scaleReady = path.count == 4;",
+        )
+        self.assertTrue(vr.check_dpu_2lm_qseed4_scaling_patch(bad_scale))
+
+        # Counterexample 2: dropping 2-pipe QSEED host test
+        bad_test = patch_all.replace("testTwoPipeQseed", "testRemoved")
+        self.assertTrue(vr.check_dpu_2lm_qseed4_scaling_patch(bad_test))
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

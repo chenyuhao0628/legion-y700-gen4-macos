@@ -1,7 +1,7 @@
 # Dual Camera (`GC08A8` 8 MP Front + `S5KJNS` 50 MP / 12.5 MP Rear) Bring-Up Spec, Safety Gates & Counterexamples
 
 > **Target**: Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`, SM8750P)
-> **Status**: **DONE & Verified on Hardware** (`2241dacd` → `64d1164e`, current `KNOWN_GOOD` `8814d54c`; Front GC08A8 C0–C3 + Rear S5KJNS R1–R3 + Rear GT9764 VCM AF & NEON CDAF + Runtime Per-Unit EEPROM LSC/AWB/AF Calibration + Userland NEON Chromatix Color Pipeline + Dual-Camera Lenovo `CMIOExtension`)
+> **Status**: **DONE & Verified on Hardware** (`2241dacd` → `64d1164e`, current `KNOWN_GOOD` `174b7796`; Front GC08A8 C0–C3 + Rear S5KJNS R1–R3 + Rear GT9764 VCM AF & NEON CDAF + Runtime Per-Unit EEPROM LSC/AWB/AF Calibration + Userland NEON Chromatix Color Pipeline + Dual-Camera Lenovo `CMIOExtension`)
 > **Machine-Checked Truth**: `boards/elden/board.toml` (`[camera]`, `[camera.wl2868c]`, `[camera.front]`, `[camera.rear]`), `config/pitfall_registry.toml` (Pitfalls #33, #38, #53), `scripts/verify_release.py`, `tests/test_verify_release.py`.
 
 ---

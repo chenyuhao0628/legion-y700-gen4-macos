@@ -651,6 +651,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             errors.extend(_vr.check_usb_sleep_hold_and_bt_park_patch(patch_all))
             errors.extend(_vr.check_video_pre_pas_powerdown_and_project_mount_patch(patch_all))
             errors.extend(_vr.check_cursor_superseded_retire_and_show_dirty_patch(patch_all))
+            errors.extend(_vr.check_dpu_2lm_qseed4_scaling_patch(patch_all))
         launchd_roots = [repo_root / "scripts", repo_root / "tools"]
         if workspace_root is not None:
             launchd_roots.append(workspace_root.resolve() / "elden-9008/scripts")

@@ -5077,7 +5077,7 @@ index f59ca38..45f9209 100644
    // framebuffer wakes nothing here).
    for (;;) {
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.h b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
-index 5cee15c..c9c54a4 100644
+index 5cee15c..5afb3c6 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
 @@ -547,7 +547,7 @@ class Flipper {
@@ -5089,6 +5089,15 @@ index 5cee15c..c9c54a4 100644
      const uint32_t mask = baseFlush | curFlush;
      if (!mask) {
        Latch l{};
+@@ -679,7 +679,7 @@ class Flipper {
+       hw.note("B1b: not flippable: %s", path.why);
+       return false;
+     }
+-    scaleReady = path.count == 4;
++    scaleReady = path.count == 2 || path.count == 4;
+     for (unsigned i = 0; i < path.count && scaleReady; ++i) {
+       const PipeState &ps = path.pipe[i];
+       scaleReady = kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
 @@ -851,7 +851,7 @@ class Flipper {
    {
      Need n;
@@ -5785,10 +5794,47 @@ index 0000000..3e684e0
 +    return 0;
 +}
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
-index ff516b8..fae05e8 100644
+index ff516b8..027d2cf 100644
 --- a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
-@@ -1852,15 +1852,33 @@ static void testCompressedOddCursor()
+@@ -354,6 +354,27 @@ static void bootState(DpuModel &d, int variant = 0)
+     }
+     set(c + kCtlPipeActive, 0xfu << 16);
+     set(c + kCtlFetchActive, 0xfu << 16);
++  } else if (variant == 4) {
++    set(c + kCtlLayerActive, 0x3);
++    for (unsigned v = 0; v < 2; ++v) {
++      const uint64_t b = kMdp + kPipes[v].base;
++      set(b + 0xa00, scale::kQseed4Version);
++      set(b + kSrcSize, kPanelHeight << 16 | (kPanelWidth / 2));
++      set(b + kOutSize, kPanelHeight << 16 | (kPanelWidth / 2));
++      set(b + kSrcXy, v * (kPanelWidth / 2));
++      set(b + kSrc0Addr, uint32_t(kSplash));
++      set(b + kYStride0, kSplashStride);
++      set(b + kSrcFormat, 0x000237ff);
++      set(b + kUnpack, 0x03020001);
++      set(b + kUbwcStatic, 0xc0000101u);
++      set(b + kFetchConfig, 0x00000087u);
++      set(b + kQosCtrl, 0x00000001u);
++      set(kMdp + kLmBase + kLmStride * v + lmStage(0) + kLmFgSrcSel, 0xc040u | v);
++      set(kMdp + kLmBase + kLmStride * v + kLmOutSize, kPanelHeight << 16 | (kPanelWidth / 2));
++      set(kMdp + kLmBase + kLmStride * v + kLmOpMode, v ? 0x80000000u : 0u);
++    }
++    set(c + kCtlPipeActive, 1u << 16 | 1u << 17);
++    set(c + kCtlFetchActive, 1u << 16 | 1u << 17);
+   } else {
+     for (unsigned v = 0; v < 2; ++v) {
+       const uint64_t b = kMdp + kPipes[v].base;
+@@ -370,7 +391,7 @@ static void bootState(DpuModel &d, int variant = 0)
+     set(kMdp + kLmBase + lmStage(0) + kLmFgSrcSel, 0xc040);
+     set(kMdp + kLmBase + kLmStride + lmStage(0) + kLmFgSrcSel, 0xc041);
+   }
+-  if (variant != 3) {
++  if (variant != 3 && variant != 4) {
+     set(kMdp + kLmBase + kLmOutSize, 2400u << 16 | 1696);
+     set(kMdp + kLmBase + kLmStride + kLmOutSize, 2400u << 16 | 1696);
+     set(kMdp + kLmBase + kLmStride + kLmOpMode, 0x80000000);
+@@ -1852,15 +1873,33 @@ static void testCompressedOddCursor()
  
  static void testCursorPlane()
  {
@@ -5827,7 +5873,7 @@ index ff516b8..fae05e8 100644
    }
  
    // 4-LM Erhai topology: DMA4 on LM0+LM1 (left 0..1695), DMA5 on LM2+LM3 (right 1696..3391), stage 6.
-@@ -2044,6 +2062,16 @@ static void testCursorOnlyMoves()
+@@ -2044,6 +2083,16 @@ static void testCursorOnlyMoves()
    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.dpu.frameCount == frames + 1);
    CHECK(r.f.cursorCurrent.sameGeometry(r.f.cursorProgrammed) && r.f.st.cursorOnlyFlips == 3);
  
@@ -5844,6 +5890,103 @@ index ff516b8..fae05e8 100644
    q = req(nullptr);
    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.slots.shown == -1 && r.f.cursorSlots.shown == -1);
    r.letGo();
+@@ -2051,6 +2100,88 @@ static void testCursorOnlyMoves()
+   CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0);
+ }
+ 
++static void testTwoPipeQseed()
++{
++  // Negative checks: 2-pipe address-offset (variant 1) and DMA0 multirect (variant 2) must stay scaleReady == false.
++  {
++    Rig r1(1);
++    CHECK(r1.ready() && !r1.f.scaleReady);
++    Rig r2(2);
++    CHECK(r2.ready() && !r2.f.scaleReady);
++  }
++  // 2-LM source-split VIG0+VIG1 with QSEED4 (TB322FC / elden topology): upscale (250%, 225%), native (200%),
++  // downscale (175%, 150%), plain + UBWC compressed + 2-LM singlePair DMA4 cursor + invalidateCleanEpochs + toBoot.
++  Rig r(4);
++  r.hw.attachIrq();
++  CHECK(r.ready() && r.f.scaleReady && r.f.ubwcReady && r.f.cursorReady && r.f.cursorDefaults.singlePair);
++  FakeSurface cur(0x8e0000000ull, 64ull * 256);
++  std::vector<FakeSurface> surfs;
++  surfs.reserve(16);
++  const uint64_t vig0 = kMdp + kPipes[0].base, vig1 = kMdp + kPipes[1].base;
++  const unsigned scales[] = {250, 225, 200, 175, 150};
++  for (unsigned idx = 0; idx < 5; ++idx) {
++    const unsigned pct = scales[idx];
++    const uint32_t sw = 2u * ((kPanelWidth * 100u + pct / 2u) / pct);
++    const uint32_t sh = 2u * ((kPanelHeight * 100u + pct / 2u) / pct);
++    const uint32_t stride = ((sw * 4u) + 255u) & ~255u;
++    const uint32_t fStride = (((sw + 15u) / 16u) + 63u) & ~63u;
++    const uint32_t fBytes = ((((sh + 3u) / 4u) * fStride) + 4095u) & ~4095u;
++    const uint64_t pixBytes = uint64_t((sh + 15u) / 16u * 16u) * stride;
++    const uint64_t totalBytes = fBytes + pixBytes;
++    if (totalBytes + 4096u > smmu::kSlotBytes - smmu::kGuardPages * 4096ull) continue;
++    surfs.emplace_back(0x900000000ull + uint64_t(idx) * 0x10000000ull, uint64_t(sh) * stride);
++    FakeSurface &plain = surfs.back();
++    Sm8750DpuFlipRequest qp = req(&plain, stride);
++    qp.width = qp.sourceWidth = sw;
++    qp.height = qp.sourceHeight = sh;
++    qp.cursor = curReq(&cur, int32_t(kPanelWidth / 2) - 16, 200);
++    CHECK(r.f.request(qp) == kSm8750DpuFlipShown && qp.latched == 1);
++    CHECK(r.f.current.sourceWidth == sw && r.f.current.sourceHeight == sh);
++    const bool expectScaled = (sw != kPanelWidth || sh != kPanelHeight);
++    CHECK(((r.dpu.rd(vig0 + 0xa04) & 1u) != 0) == expectScaled);
++    CHECK(((r.dpu.rd(vig1 + 0xa04) & 1u) != 0) == expectScaled);
++    if (expectScaled) {
++      // Seam overfetch: VIG0 right fetch > 0 (bits 31:24), VIG1 left fetch > 0 (bits 15:8).
++      CHECK((r.dpu.rd(vig0 + 0x100) >> 24) > 0);
++      CHECK(((r.dpu.rd(vig1 + 0x100) >> 8) & 0xffu) > 0);
++    }
++    // UBWC compressed scaled flip + 2-LM singlePair cursor.
++    surfs.emplace_back(0x980000000ull + uint64_t(idx) * 0x10000000ull, totalBytes);
++    FakeSurface &ubwcSurf = surfs.back();
++    Sm8750DpuFlipRequest qu = req(&ubwcSurf, stride);
++    qu.width = qu.sourceWidth = sw;
++    qu.height = qu.sourceHeight = sh;
++    qu.flagsBytes = fBytes;
++    qu.flagsRowBytes = fStride;
++    qu.cursor = curReq(&cur, int32_t(kPanelWidth / 2) + 80, 220);
++    CHECK(r.f.request(qu) == kSm8750DpuFlipShown && qu.latched == 1);
++    const uint32_t op0 = r.dpu.rd(vig0 + kOpMode);
++    CHECK((op0 & ubwc::kOpModeDecompress) != 0);
++    CHECK(((op0 & scale::kPixelExtension) != 0) == expectScaled);
++    CHECK(r.f.fsr() == 0 && r.f.underruns() == 0);
++  }
++  // Verify invalidateCleanEpochs() forces scaler reprogramming on next identical scaled flip.
++  const uint32_t sw250 = 2u * ((kPanelWidth * 100u + 125u) / 250u);
++  const uint32_t sh250 = 2u * ((kPanelHeight * 100u + 125u) / 250u);
++  const uint32_t st250 = ((sw250 * 4u) + 255u) & ~255u;
++  FakeSurface s250(0x9e0000000ull, uint64_t(sh250) * st250);
++  Sm8750DpuFlipRequest q250 = req(&s250, st250);
++  q250.width = q250.sourceWidth = sw250;
++  q250.height = q250.sourceHeight = sh250;
++  CHECK(r.f.request(q250) == kSm8750DpuFlipShown);
++  r.f.invalidateCleanEpochs();
++  r.dpu.regs[vig0 + 0xa04] = 0u;
++  r.dpu.regs[vig1 + 0xa04] = 0u;
++  CHECK(r.f.request(q250) == kSm8750DpuFlipShown);
++  CHECK((r.dpu.rd(vig0 + 0xa04) & 1u) != 0 && (r.dpu.rd(vig1 + 0xa04) & 1u) != 0);
++
++  Sm8750DpuFlipRequest qBoot = req(nullptr);
++  CHECK(r.f.request(qBoot) == kSm8750DpuFlipShown && qBoot.latched == 1);
++  CHECK((r.dpu.rd(vig0 + 0xa04) & 1u) == 0 && (r.dpu.rd(vig1 + 0xa04) & 1u) == 0);
++  r.letGo();
++  CHECK(r.dpu.refusedStores == 0 && r.hw.liveCookies == 0 && cur.refs == 0);
++}
++
+ int main(int argc, char **argv)
+ {
+   if (argc > 1) {   // dpu_flip_host N: step N against the model, its log lines as the kernel prints them (docs/drivers/dpu.md §8)
+@@ -2094,6 +2225,7 @@ int main(int argc, char **argv)
+   testVblankOffDelay();
+   testCursorPlane();
+   testCursorOnlyMoves();
++  testTwoPipeQseed();
+   if (failures) {
+     std::printf("%d failures\n", failures);
+     return 1;
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
 index a0a8a14..c28358e 100644
 --- a/drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp

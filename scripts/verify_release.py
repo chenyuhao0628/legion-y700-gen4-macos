@@ -2441,6 +2441,31 @@ def check_cursor_superseded_retire_and_show_dirty_patch(patch_text: str) -> list
     return errors
 
 
+def check_dpu_2lm_qseed4_scaling_patch(patch_text: str) -> list[str]:
+    """Ensure Sm8750Dpu enables QSEED4 full-panel hardware scaling on TB322FC 2-LM VIG0+VIG1
+    (path.count == 2 || path.count == 4) rather than upstream 4-pipe-only (path.count == 4),
+    avoiding single-buffered CPU compose fallback splits on non-200% HiDPI resolutions (Issue #6, Pitfall #68)."""
+    errors: list[str] = []
+    df = _extract_patch_section(patch_text, "drivers/soc/display/Sm8750Dpu/DpuFlip.h")
+    if not df:
+        errors.append("DPU 2-LM QSEED4 GUARD: missing Sm8750Dpu/DpuFlip.h in elden patch (Pitfall #68)")
+    else:
+        df_added = _active_diff_code(df, added_only=True)
+        if "scaleReady = path.count == 2 || path.count == 4;" not in df_added:
+            errors.append(
+                "DPU 2-LM QSEED4 GUARD: DpuFlip.h must enable scaleReady for 2-pipe (path.count == 2 || path.count == 4) (Pitfall #68)"
+            )
+    dfh = _extract_patch_section(patch_text, "drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp")
+    if not dfh:
+        errors.append("DPU 2-LM QSEED4 GUARD: missing Sm8750Dpu/tests/dpu_flip_host.cpp in elden patch (Pitfall #68)")
+    else:
+        dfh_added = _active_diff_code(dfh, added_only=True)
+        for tok in ("variant == 4", "testTwoPipeQseed"):
+            if tok not in dfh_added:
+                errors.append(f"DPU 2-LM QSEED4 GUARD: dpu_flip_host.cpp missing '{tok}' regression test (Pitfall #68)")
+    return errors
+
+
 def check_launchd_inplace_update_safety(roots: list[Path]) -> list[str]:
     """Ensure deploy/build/update scripts never rm/unlink installed LaunchAgents/LaunchDaemons plists (breaks macOS BTM UUID, Pitfall #59)."""
     errors: list[str] = []

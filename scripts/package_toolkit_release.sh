@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.15.0-elden-toolkit4.3"
+VERSION="v0.15.0-elden-toolkit4.4"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -207,12 +207,18 @@ PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.15.0-elden/*.patc
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代 (\`TB322FC\` / \`elden\`) 工具包发布 — \`${VERSION}\`
 
-基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–19 + Issue #5 硬件光标修复）** 构建，实机验收基线 **\`8814d54c\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
+基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–19 + Issue #5 硬件光标修复 + Issue #6 2-LM 硬件缩放）** 构建，实机验收基线 **\`174b7796\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
 
 > **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置和纯文本补丁，**不含**任何苹果 macOS 镜像或联想/高通专有固件。
 
-### 相比 \`v0.15.0-elden-toolkit4.2\` 的增量更新
-- **硬件光标切换残片 / 多光标重影根治（Issue #5，Pitfall #67，新基线 \`8814d54c\`）**：
+### 相比 \`v0.15.0-elden-toolkit4.3\` 的增量更新
+- **非默认 HiDPI 缩放分辨率高速滑动分裂根治 — 2-LM QSEED4 硬件缩放（Issue #6，Pitfall #68，新基线 \`174b7796\`）**：
+  - 修复 \`Sm8750Dpu\`（\`DpuFlip.h\`）沿用上游 4 管线硬编码（\`scaleReady = path.count == 4\`）导致 TB322FC 2-LM（\`VIG0+VIG1\`）在非 200% 缩放档位下被拒并退回 CPU 单缓冲软缩放撕裂的问题，放开 2 管线 QSEED4（\`path.count == 2 || path.count == 4\`，保留 VIG/非 multirect/零偏移校验），感谢 @znc15 提供复现与实测补丁；
+  - 实机全矩阵验证覆盖全部 5 档 HiDPI 缩放（\`250%/225%/200%/175%/150%\`）× \`60/90/120/144/165 Hz\`（含 \`150% @ 165 Hz\` 12 秒全屏不可压缩随机噪点压测），全程 \`0 underrun / 0 decode-error / 0 copied / 0 refused\`；
+  - \`dpu_flip_host.cpp\`、\`verify_release.py\` 与 \`tests/test_verify_release.py\` 同步新增 2-LM QSEED4 ASan/UBSan 单测与 Pitfall #68 回归守卫。
+
+### 此前 \`v0.15.0-elden-toolkit4.3\` 包含的重点更新
+- **硬件光标切换残片 / 多光标重影根治（Issue #5，Pitfall #67）**：
   - 修复 \`NativeGopDisplay\`（\`GopCompose.h\` / \`NativeGopDisplay.cpp\`）在高刷新率提交与低刷新率扫描（90/60 Hz）错配时，被 \`fSlot\` 合并覆盖的旧纯光标 swap 滞留 \`fInFlight\` 导致 \`WindowServer\` 3+1 光标池耗尽、未清零复用的问题：被覆盖后立即释放 \`IOFence\` 并安全退场，同时规避 \`IOMobileFramebufferLegacy::surface_complete\` 非虚调用 \`surface_unmap()\` 的下溢隐患；
   - \`Sm8750Dpu\`（\`Sm8750DpuFlipClient.h\` / \`DpuFlip.h\`）新增 \`kSm8750DpuCursorShowDirty\` 并在全帧翻转路径透传光标像素脏标记，实机 165/120/90/60 Hz + 实时动画 25/25 轮（7,000 次切换）0 残影；
   - \`verify_release.py\` 与 \`tests/test_verify_release.py\` 同步新增 Pitfall #67 回归守卫。
@@ -238,12 +244,18 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
 
-Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–19 + Issue #5 HW cursor fix)** and verified against hardware baseline **\`8814d54c\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
+Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–19 + Issue #5 HW cursor fix + Issue #6 2-LM QSEED4 scaling)** and verified against hardware baseline **\`174b7796\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
 
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, and pure-text subsystem patches. It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
-### What's New Since \`v0.15.0-elden-toolkit4.2\`
-- **Hardware Cursor Remnant / Double-Cursor Root-Cause Fix (Issue #5, Pitfall #67, baseline \`8814d54c\`)**:
+### What's New Since \`v0.15.0-elden-toolkit4.3\`
+- **2-LM QSEED4 Hardware Scaling Across All HiDPI Resolutions & 60–165 Hz (Issue #6, Pitfall #68, baseline \`174b7796\`)**:
+  - Fixed \`Sm8750Dpu\` (\`DpuFlip.h\`) where upstream's 4-pipe-only \`scaleReady = path.count == 4\` disabled QSEED4 hardware scaling on TB322FC's 2-LM \`VIG0+VIG1\` display path, forcing non-200% HiDPI resolutions onto single-buffered CPU bilinear \`compose()\` with visible scrolling splits (thanks to @znc15 for the report, root cause, and initial patch);
+  - Enabled \`scaleReady = path.count == 2 || path.count == 4\` (retaining VIG / non-multirect / zero-offset / QSEED4 capture guards) and verified all 5 HiDPI scales (\`250%/225%/200%/175%/150%\`) × \`60/90/120/144/165 Hz\` on live TB322FC hardware (including 12 s worst-case incompressible RGB noise at \`150% @ 165 Hz\`) with \`0 underruns / 0 decode-errors / 0 copied / 0 steady-state refusals\`;
+  - Added 2-LM QSEED4 ASan/UBSan tests in \`dpu_flip_host.cpp\` and Pitfall #68 guards in \`verify_release.py\` and \`tests/test_verify_release.py\`.
+
+### Previous Highlights from \`v0.15.0-elden-toolkit4.3\`
+- **Hardware Cursor Remnant / Double-Cursor Root-Cause Fix (Issue #5, Pitfall #67)**:
   - Fixed \`NativeGopDisplay\` (\`GopCompose.h\` / \`NativeGopDisplay.cpp\`) so unstarted cursor-only swaps superseded in \`fSlot\` are retired immediately (completing/releasing their \`IOFence\` and releasing/nulling \`IOSurface*\` before \`swap_complete_gated(false)\` to avoid \`IOMFB\`'s non-virtual \`surface_unmap()\` underflow), preventing \`WindowServer\`'s 3+1 cursor pool from exhausting into uncleared surface reuse under 90/60 Hz VRR rate mismatch;
   - Added \`kSm8750DpuCursorShowDirty\` in \`Sm8750Dpu\` (\`Sm8750DpuFlipClient.h\` / \`DpuFlip.h\`) and propagated \`job.overlayChanged\` on full-frame flips (verified 25/25 trials, 7,000 rapid switches, 0 dirty surfaces across 165/120/90/60 Hz + live animation, 0 \`QuartzCore\` pool evictions on 60 Hz \`dtrace\`);
   - Added Pitfall #67 regression guards to \`verify_release.py\` and \`tests/test_verify_release.py\`.
