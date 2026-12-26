@@ -1,0 +1,1529 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const s = localStorage.getItem("y700-color-scheme");
+      if (s === "light" || s === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = s;
+      }
+    } catch {}
+  </script>
+  <title>Y700 macOS</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      /* Soft atmospheric gradient canvas + stepped tonal panels (zero harsh contrast jumps) */
+      --canvas-top: light-dark(#e9eff8, #0e1420);
+      --canvas-mid: light-dark(#f4f6fb, #121a28);
+      --canvas-end: light-dark(#eceff6, #0c111b);
+      --glow-a: light-dark(rgb(186 208 245 / 0.45), rgb(37 64 112 / 0.28));
+      --glow-b: light-dark(rgb(218 208 246 / 0.36), rgb(64 46 105 / 0.22));
+
+      /* Stepped tonal layers */
+      --panel-1: light-dark(rgb(255 255 255 / 0.82), rgb(24 33 48 / 0.80));
+      --panel-2: light-dark(rgb(239 244 250 / 0.82), rgb(31 42 61 / 0.78));
+      --panel-hover: light-dark(rgb(232 238 247 / 0.92), rgb(38 51 73 / 0.90));
+      --rim: light-dark(rgb(255 255 255 / 0.92), rgb(255 255 255 / 0.08));
+      --line: light-dark(rgb(15 23 42 / 0.08), rgb(255 255 255 / 0.09));
+      --line-strong: light-dark(rgb(15 23 42 / 0.16), rgb(255 255 255 / 0.17));
+
+      /* Layered soft elevation shadows */
+      --shadow-1:
+        0 1px 2px light-dark(rgb(15 23 42 / 0.04), rgb(0 0 0 / 0.24)),
+        0 18px 42px -18px light-dark(rgb(15 23 42 / 0.12), rgb(0 0 0 / 0.52));
+      --shadow-2:
+        0 1px 2px light-dark(rgb(15 23 42 / 0.03), rgb(0 0 0 / 0.20)),
+        0 8px 22px -12px light-dark(rgb(15 23 42 / 0.09), rgb(0 0 0 / 0.40));
+      --device-drop: drop-shadow(0 20px 28px light-dark(rgb(15 23 42 / 0.18), rgb(0 0 0 / 0.55)));
+
+      --text: light-dark(#121826, #eef2f8);
+      --text-muted: light-dark(#566173, #96a3b8);
+      --accent: light-dark(#2563eb, #60a5fa);
+      --accent-soft: light-dark(rgb(37 99 235 / 0.10), rgb(96 165 250 / 0.16));
+
+      /* Harmonious semantic signal palette */
+      --sig-ok: light-dark(#0f9d74, #34d399);
+      --sig-warn: light-dark(#d97706, #fbbf24);
+      --sig-active: light-dark(#2563eb, #60a5fa);
+      --sig-stop: light-dark(#dc2626, #f87171);
+      --sig-muted: light-dark(#64748b, #94a3b8);
+
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", system-ui, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+      --text-h2: 1.25rem;
+      --text-body: 0.9375rem;
+      --text-sm: 0.8125rem;
+      --radius-lg: 22px;
+      --radius-md: 14px;
+      --radius-sm: 9px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+      --max-w: 1080px;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      min-block-size: 100%;
+      scroll-behavior: smooth;
+      scroll-padding-top: 76px;
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      background:
+        radial-gradient(900px 560px at 14% 0%, var(--glow-a), transparent 62%),
+        radial-gradient(840px 520px at 88% 10%, var(--glow-b), transparent 58%),
+        linear-gradient(180deg, var(--canvas-top) 0%, var(--canvas-mid) 48%, var(--canvas-end) 100%);
+      background-attachment: fixed;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+    }
+
+    body {
+      margin: 0;
+      min-block-size: 100dvh;
+      font-size: var(--text-body);
+      font-variant-numeric: tabular-nums;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .wrap {
+      max-inline-size: var(--max-w);
+      margin-inline: auto;
+      padding-inline: clamp(1rem, 3vw, 2rem);
+    }
+
+    /* Floating glass single-line navigation */
+    .topbar {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 30;
+      padding-block: 0.75rem;
+      background: color-mix(in srgb, var(--canvas-top) 72%, transparent);
+      backdrop-filter: blur(16px);
+      border-block-end: 1px solid var(--line);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .brand {
+      font-size: 1.0625rem;
+      font-weight: 750;
+      letter-spacing: -0.03em;
+      color: var(--text);
+      white-space: nowrap;
+      flex: none;
+    }
+
+    /* Segmented page switcher: 5 single-model pages + dynamic compare page */
+    .page-nav {
+      display: flex;
+      align-items: center;
+      gap: 0.2rem;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow-2);
+      overflow-x: auto;
+      scrollbar-width: none;
+      max-inline-size: 100%;
+    }
+    .page-nav::-webkit-scrollbar { display: none; }
+
+    .nav-sep {
+      inline-size: 1px;
+      block-size: 18px;
+      background: var(--line-strong);
+      margin-inline: 0.25rem;
+      flex: none;
+    }
+
+    .page-tab {
+      position: relative;
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.42rem 0.9rem;
+      border: 0;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease);
+    }
+    .page-tab:hover { color: var(--text); }
+    .page-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .page-tab[aria-selected="true"] {
+      background: var(--panel-1);
+      color: var(--text);
+      box-shadow: 0 1px 3px light-dark(rgb(15 23 42 / 0.08), rgb(0 0 0 / 0.35));
+    }
+
+    .dot {
+      inline-size: 7px;
+      block-size: 7px;
+      border-radius: 999px;
+      flex: none;
+    }
+    .dot-ok { background: var(--sig-ok); }
+    .dot-warn { background: var(--sig-warn); }
+    .dot-active { background: var(--sig-active); }
+    .dot-muted { background: var(--sig-muted); }
+
+    .theme-btn {
+      flex: none;
+      min-block-size: 32px;
+      padding: 0.32rem 0.72rem;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--panel-1);
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      box-shadow: var(--shadow-2);
+      transition: color 160ms var(--ease), background-color 160ms var(--ease);
+    }
+    .theme-btn:hover { color: var(--text); background: var(--panel-hover); }
+    .theme-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .theme-btn .label-dark { display: none; }
+    .theme-btn .label-light { display: inline; }
+    @media (prefers-color-scheme: light) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .theme-btn .label-dark { display: inline; }
+      :root:not(:has(> head > meta[name="color-scheme"][content="dark"])) .theme-btn .label-light { display: none; }
+    }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) .theme-btn .label-dark { display: inline; }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) .theme-btn .label-light { display: none; }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-btn .label-dark { display: none; }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-btn .label-light { display: inline; }
+
+    @media (max-width: 720px) {
+      .topbar-inner { flex-wrap: wrap; gap: 0.6rem; }
+      .page-nav { order: 3; inline-size: 100%; }
+    }
+
+    main {
+      padding-block: clamp(1.5rem, 3.5vw, 2.5rem) 3rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    /* Primary Stepped Panel (Step 1) */
+    .card-step1 {
+      border-radius: var(--radius-lg);
+      background: var(--panel-1);
+      backdrop-filter: blur(18px);
+      border: 1px solid var(--rim);
+      box-shadow: var(--shadow-1);
+      padding: clamp(1.35rem, 3.2vw, 2.35rem);
+    }
+
+    /* Single-Model Showcase Grid */
+    .model-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+      gap: clamp(1.5rem, 3.5vw, 2.75rem);
+      align-items: center;
+    }
+    @media (max-width: 820px) {
+      .model-grid { grid-template-columns: 1fr; }
+    }
+    .model-grid > * { min-inline-size: 0; }
+
+    /* Step 2 recessed pedestal for official product photography */
+    .photo-stage {
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      padding: clamp(1.25rem, 3vw, 2rem);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1rem;
+    }
+
+    .photo-box {
+      inline-size: 100%;
+      block-size: clamp(230px, 32vw, 320px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: 0;
+      overflow: hidden;
+    }
+
+    .photo-box img {
+      inline-size: 100%;
+      block-size: 100%;
+      object-fit: contain;
+      object-position: center;
+      filter: var(--device-drop);
+      transition: opacity 200ms var(--ease), transform 260ms var(--ease);
+    }
+
+    .photo-box img.framed-shot {
+      inline-size: auto;
+      block-size: auto;
+      max-inline-size: 100%;
+      max-block-size: 100%;
+      border-radius: 12px;
+      filter: none;
+      box-shadow: var(--shadow-1);
+    }
+
+    .angle-switch {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 999px;
+      background: var(--panel-1);
+      border: 1px solid var(--line);
+      gap: 2px;
+    }
+    .angle-btn {
+      padding: 0.25rem 0.72rem;
+      border: 0;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 160ms var(--ease), color 160ms var(--ease);
+    }
+    .angle-btn[aria-pressed="true"] {
+      background: var(--panel-2);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .angle-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+    /* Model Info Column */
+    .model-info {
+      display: flex;
+      flex-direction: column;
+      gap: 1.15rem;
+    }
+
+    .title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.45rem 0.8rem;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(1.75rem, 3.2vw, 2.25rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+    }
+
+    .sku {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .status-line {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-weight: 650;
+      font-size: var(--text-body);
+    }
+
+    .spec-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem 1rem;
+      color: var(--text-muted);
+      font-size: var(--text-sm);
+      padding-block-end: 0.9rem;
+      border-block-end: 1px solid var(--line);
+    }
+
+    /* Experience meters */
+    .meters {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .meter-row {
+      display: grid;
+      grid-template-columns: 5.2rem 1fr auto;
+      align-items: center;
+      gap: 0.75rem;
+      font-size: var(--text-sm);
+    }
+    @media (max-width: 480px) {
+      .meter-row { grid-template-columns: 1fr auto; gap: 0.25rem 0.6rem; }
+      .meter-track { grid-column: 1 / -1; order: 3; }
+    }
+
+    .meter-name { font-weight: 550; color: var(--text); }
+    .meter-track {
+      block-size: 6px;
+      border-radius: 999px;
+      background: var(--line);
+      overflow: hidden;
+    }
+    .meter-fill {
+      block-size: 100%;
+      inline-size: 100%;
+      border-radius: 999px;
+      transform-origin: left center;
+      transform: scaleX(var(--pct, 0));
+      transition: transform 320ms var(--ease);
+    }
+    .meter-val { color: var(--text-muted); text-align: end; }
+
+    .action-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.85rem 1.25rem;
+      padding-block-start: 0.35rem;
+    }
+
+    .cta-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      min-block-size: 40px;
+      padding: 0.5rem 1.2rem;
+      border: 0;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #ffffff;
+      font-family: inherit;
+      font-size: var(--text-sm);
+      font-weight: 650;
+      cursor: pointer;
+      text-decoration: none;
+      box-shadow: 0 6px 18px -8px color-mix(in srgb, var(--accent) 65%, transparent);
+      transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+    }
+    .cta-btn:hover { opacity: 0.92; transform: translateY(-1px); text-decoration: none; }
+    .cta-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .cta-btn[data-copied] { background: var(--sig-ok); }
+
+    .copy-tip {
+      font-size: var(--text-sm);
+      font-weight: 600;
+      opacity: 0;
+      transition: opacity 150ms var(--ease);
+    }
+    [data-copied] + .copy-tip { opacity: 1; color: var(--sig-ok); }
+    [data-failed] + .copy-tip { opacity: 1; color: var(--sig-stop); }
+
+    /* Stepped Highlights Row (3 crisp tiles, self-explanatory) */
+    .highlights {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.9rem;
+    }
+    @media (max-width: 760px) {
+      .highlights { grid-template-columns: 1fr; }
+    }
+
+    .hi-tile {
+      border-radius: var(--radius-md);
+      background: var(--panel-1);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--rim);
+      box-shadow: var(--shadow-2);
+      padding: 1.05rem 1.2rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+    }
+    .hi-tile strong {
+      font-size: var(--text-body);
+      font-weight: 650;
+    }
+    .hi-tile span {
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    /* Dynamic Free-Pick Compare View */
+    .compare-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.85rem 1.25rem;
+      padding-block-end: 1.25rem;
+      border-block-end: 1px solid var(--line);
+    }
+
+    .picker-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.6rem;
+    }
+
+    .model-select {
+      min-block-size: 38px;
+      padding: 0.38rem 0.85rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line-strong);
+      background: var(--panel-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--text-body);
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .model-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .swap-btn {
+      min-inline-size: 36px;
+      min-block-size: 36px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--panel-2);
+      color: var(--text-muted);
+      font-size: var(--text-body);
+      cursor: pointer;
+      transition: background-color 150ms var(--ease), color 150ms var(--ease);
+    }
+    .swap-btn:hover { background: var(--panel-hover); color: var(--text); }
+    .swap-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .diff-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .diff-toggle input { accent-color: var(--accent); cursor: pointer; }
+
+    .cmp-heroes {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+      padding-block: 1.25rem;
+    }
+    @media (max-width: 640px) {
+      .cmp-heroes { gap: 0.65rem; }
+    }
+
+    .cmp-hero {
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      padding: 1.1rem;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.7rem;
+      text-align: center;
+      min-inline-size: 0;
+    }
+
+    .cmp-img-box {
+      inline-size: 100%;
+      block-size: clamp(120px, 19vw, 185px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: 0;
+      overflow: hidden;
+    }
+    .cmp-img-box img {
+      inline-size: 100%;
+      block-size: 100%;
+      object-fit: contain;
+      object-position: center;
+      filter: var(--device-drop);
+    }
+
+    .cmp-name {
+      font-weight: 700;
+      font-size: var(--text-body);
+    }
+
+    .cmp-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .cmp-rows {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .cmp-row {
+      display: grid;
+      grid-template-columns: 6.5rem minmax(0, 1fr) minmax(0, 1fr);
+      gap: 0.6rem 1.25rem;
+      align-items: center;
+      padding-block: 0.85rem;
+      border-block-start: 1px solid var(--line);
+      font-size: var(--text-sm);
+    }
+    .cmp-row[hidden] { display: none; }
+    .cmp-row[data-same="true"] { opacity: 0.62; }
+    @media (max-width: 640px) {
+      .cmp-row {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 0.35rem 0.75rem;
+      }
+      .cmp-key { grid-column: 1 / -1; }
+    }
+
+    .cmp-key { font-weight: 600; color: var(--text-muted); }
+    .cmp-cell { min-inline-size: 0; display: flex; flex-direction: column; gap: 0.35rem; }
+
+    /* Collapsed Engineering Vault (quiet & completely hidden by default) */
+    .eng-vault {
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow-2);
+      overflow: hidden;
+    }
+
+    .eng-vault > summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.9rem 1.2rem;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: background-color 160ms var(--ease), color 160ms var(--ease);
+    }
+    .eng-vault > summary::-webkit-details-marker { display: none; }
+    .eng-vault > summary:hover { background: var(--panel-hover); color: var(--text); }
+    .eng-vault > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+    .eng-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+    }
+    .eng-title::before {
+      content: "";
+      inline-size: 0.5em;
+      block-size: 0.5em;
+      border-inline-end: 2px solid currentColor;
+      border-block-end: 2px solid currentColor;
+      rotate: -45deg;
+      transition: rotate 180ms var(--ease);
+    }
+    .eng-vault[open] > summary .eng-title::before { rotate: 45deg; }
+
+    @media (prefers-reduced-motion: no-preference) {
+      details::details-content {
+        interpolate-size: allow-keywords;
+        overflow: clip;
+        contain: layout;
+        transition: block-size 220ms var(--ease), content-visibility 220ms var(--ease);
+        transition-behavior: allow-discrete;
+      }
+      details:not([open])::details-content { block-size: 0; }
+    }
+
+    .eng-inner {
+      padding: 0 1.2rem 1.2rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+      font-size: var(--text-sm);
+      min-inline-size: 0;
+    }
+
+    code, pre { font-family: var(--font-mono); font-size: var(--text-sm); }
+    code {
+      padding: 0.08em 0.35em;
+      border-radius: 4px;
+      background: var(--panel-1);
+      overflow-wrap: anywhere;
+    }
+
+    .eng-table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--panel-1);
+    }
+    .eng-table {
+      inline-size: 100%;
+      border-collapse: collapse;
+      font-size: var(--text-sm);
+    }
+    .eng-table th, .eng-table td {
+      padding: 0.55rem 0.75rem;
+      text-align: start;
+      border-block-end: 1px solid var(--line);
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+    .eng-table tr:last-child td, .eng-table tr:last-child th { border-block-end: 0; }
+    .eng-table thead th { background: var(--panel-2); font-weight: 600; white-space: nowrap; }
+    .eng-table code { word-break: break-all; }
+
+    .checklist { list-style: none; margin: 0; padding: 0; }
+    .checklist li {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.6rem;
+      padding-block: 0.5rem;
+      border-block-end: 1px solid var(--line);
+    }
+    .checklist li:last-child { border-block-end: 0; }
+    .checklist input { margin-block-start: 0.2rem; accent-color: var(--accent); cursor: pointer; }
+    .checklist label { cursor: pointer; }
+    .checklist label strong { display: block; color: var(--text); }
+    .checklist label span { color: var(--text-muted); }
+    .checklist li:has(input:checked) label strong { text-decoration: line-through; color: var(--text-muted); }
+
+    .code-box {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--panel-1);
+      overflow: hidden;
+    }
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding: 0.4rem 0.7rem;
+      border-block-end: 1px solid var(--line);
+      color: var(--text-muted);
+    }
+    .copy-mini {
+      min-inline-size: 24px;
+      min-block-size: 26px;
+      padding: 0.15rem 0.6rem;
+      border: 1px solid var(--line-strong);
+      border-radius: 5px;
+      background: var(--panel-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--text-sm);
+      cursor: pointer;
+    }
+    .copy-mini[data-copied] { border-color: var(--sig-ok); color: var(--sig-ok); }
+    .code-box pre {
+      margin: 0;
+      padding: 0.75rem 0.9rem;
+      overflow-x: auto;
+      max-block-size: 280px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .eng-list {
+      margin: 0;
+      padding-inline-start: 1.15rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+      color: var(--text-muted);
+    }
+    .eng-list strong { color: var(--text); }
+
+    .sr-only {
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+
+    footer {
+      padding-block: 0.5rem 2rem;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.5rem 1rem;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand">Y700 macOS</div>
+      <div class="page-nav" role="tablist" aria-label="机型页面切换" id="page-tablist">
+        <button type="button" class="page-tab" role="tab" id="ptab-gen4" aria-selected="false" tabindex="-1" data-view="gen4">
+          <span class="dot dot-ok" aria-hidden="true"></span>四代
+        </button>
+        <button type="button" class="page-tab" role="tab" id="ptab-gen5" aria-selected="false" tabindex="-1" data-view="gen5">
+          <span class="dot dot-active" aria-hidden="true"></span>五代
+        </button>
+        <button type="button" class="page-tab" role="tab" id="ptab-wuji" aria-selected="true" tabindex="0" data-view="wuji">
+          <span class="dot dot-warn" aria-hidden="true"></span>无极
+        </button>
+        <button type="button" class="page-tab" role="tab" id="ptab-gen3" aria-selected="false" tabindex="-1" data-view="gen3">
+          <span class="dot dot-muted" aria-hidden="true"></span>三代
+        </button>
+        <button type="button" class="page-tab" role="tab" id="ptab-gen2" aria-selected="false" tabindex="-1" data-view="gen2">
+          <span class="dot dot-muted" aria-hidden="true"></span>二代
+        </button>
+        <span class="nav-sep" aria-hidden="true"></span>
+        <button type="button" class="page-tab" role="tab" id="ptab-compare" aria-selected="false" tabindex="-1" data-view="compare">机型对比</button>
+      </div>
+      <button type="button" class="theme-btn" id="theme-toggle">
+        <span class="label-dark">深色</span>
+        <span class="label-light">浅色</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="wrap" id="view-root" role="tabpanel" aria-labelledby="ptab-wuji"></main>
+
+  <footer class="wrap">
+    <span>2026-12-26</span>
+    <span><a href="README.md">归档</a> · <a href="../FIRST_INSTALL.md">四代安装</a> · <a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7" target="_blank" rel="noopener">GitHub #7</a></span>
+  </footer>
+
+  <!-- Shared hidden copy sources (always accessible for Invoker Commands) -->
+  <pre class="sr-only" aria-hidden="true"><code id="prompt-general">我有一台联想拯救者 Y700（请按我的实际机型填写或通过 ADB 自动识别：二代 TB320FC / 三代 TB321FU / 五代 TB323FU / 无极 TB324ZC），想评估给它移植原生 macOS 的可行性，并采集一份规范的硬件体检与适配档案。
+
+请参考仓库 https://github.com/chenyuhao0628/legion-y700-gen4-macos 的工程规范与板级硬件契约结构，但严禁跨代套用四代 TB322FC 的驱动、分区 LBA、补丁或固件。
+绝对安全红线：全程 100% 只读检查与评估，严禁写盘、刷机、改分区表、解锁 Bootloader 或运行四代刷写脚本。
+
+请按 5 个阶段带我完成：
+- 阶段 0：确认机型规格、ADB/Root 状态、ZUI/ZUXOS 版本与锁状态、是否有官方 9008 线刷包及电脑工具环境（缺项标待补充）。
+- 阶段 1：ADB 只读采集型号/平台/AVB 状态、CPU 与 16KB/4KB 页表与 Gunyah 状态、屏幕/触控/双 Type-C/I2C/SPI/无线/功放/传感器/相机拓扑。
+- 阶段 2（如有线刷包或只读备份）：离线解析 boot_a &amp; vbmeta_a（pubkey_sha1 / rollback_index / 大小）与 LUN0 gpt_main0.bin 4K LBA 禁写红线。
+- 阶段 3（如有包）：dtc 反编译 dtbo/vendor_boot，按 boards/elden/board.toml 结构整理 reserved-memory、高危外设（功放/充电/热敏）与固件清单。
+- 阶段 4：联网核实同机型与同 SoC 上游 UEFI / UniXNU / NativeMetal 真实进展（区分源码联调与真机验证）。
+
+最终输出脱敏后的《Y700_&lt;MODEL&gt;_macOS_评估与硬件体检报告.md》（含 Go/No-Go 门禁、子系统难度矩阵、MVP 路线图；剔除序列号、MAC、SSID、局域网 IP 与本机路径，严禁打包任何专有二进制）。</code></pre>
+
+  <script>
+    const MODEL_ORDER = ["gen4", "gen5", "wuji", "gen3", "gen2"];
+
+    const MODELS = {
+      gen4: {
+        id: "gen4",
+        name: "Y700 四代",
+        sku: "TB322FC",
+        dot: "dot-ok",
+        status: "已可独立日用",
+        specs: ["8.8\" 165Hz LCD", "骁龙 8 至尊版", "16+512 / 12+256", "脱机开机"],
+        images: [
+          { label: "正面", src: "assets/tb322fc-gen4-upright.webp" },
+          { label: "背面", src: "assets/tb322fc-gen4-back.webp" },
+          { label: "macOS 实机", src: "../images/desktop-showcase.png", framed: true }
+        ],
+        compareImg: "assets/tb322fc-gen4-upright.webp",
+        cta: { type: "link", text: "安装手册", href: "../FIRST_INSTALL.md" },
+        meters: [
+          ["独立开机", 1.00, "脱机 + 6 秒 OTA", "var(--sig-ok)"],
+          ["屏幕高刷", 1.00, "5-165Hz + 夜览", "var(--sig-ok)"],
+          ["图形流畅", 0.96, "金属加速 + 零拷贝", "var(--sig-ok)"],
+          ["无线蓝牙", 0.96, "Wi-Fi / BT / AirDrop", "var(--sig-ok)"],
+          ["声音影音", 0.95, "双扬 + 双麦 + 硬解", "var(--sig-ok)"],
+          ["深度休眠", 0.94, "真深睡稳定唤醒", "var(--sig-ok)"]
+        ],
+        highlights: [
+          ["免电脑开机", "独立启动与自动回滚"],
+          ["真深度休眠", "合盖低功耗待机唤醒"],
+          ["全外设闭环", "双扬双麦、前后摄、手写笔"]
+        ],
+        compareFields: {
+          soc: "SM8750P / Adreno 830",
+          screen: "8.8\" 3040×1904 165Hz LCD",
+          ram: "16GB / 12GB 全量可用",
+          boot: "脱机独立开机（支持绿锁）",
+          sleep: "真深度休眠（s2idle state 3）",
+          gap: "无明显阻塞（成熟主力）"
+        },
+        engFields: {
+          pages: "原生 16 KiB 页表",
+          bootStack: "boot_a + macos_esp (sda17) + BOOT.PREV.BIN",
+          storage: "LUN0 切分 sda17..19（proinfo=sda1），140K IOPS",
+          display: "CSOT PP8807HB1-1 + AW99706 + UBWC 5.0 + QSEED4",
+          gpu: "Adreno 830（v0.15.0 TurnipMetal）",
+          touch: "NT36536 SPI4 101us + AP501U 主动笔",
+          wifiBt: "WCN7851/7861 Wi-Fi 6 + BT 6 + AirDrop",
+          audio: "双 AW88461 + WCD9395 双麦",
+          vpuDp: "Iris VPU 3.5 编解码 + 2K UBWC 外接 DP",
+          sleep: "s2idle state 3（CXSD + DDR）"
+        },
+        engExtraHtml: `
+          <ul class="eng-list">
+            <li><strong>实机基线</strong>：<code>174b7796</code>（<code>gpu_touch_wifi_usb_s4b6b_dpuflip</code>），支持免 Linux 本地组装。</li>
+            <li><strong>文档</strong>：<a href="../FIRST_INSTALL.md">FIRST_INSTALL.md</a> · <a href="../TROUBLESHOOTING.md">TROUBLESHOOTING.md</a> · <a href="../PREBUILT_AND_INSTALLER_SPEC.md">PREBUILT_AND_INSTALLER_SPEC.md</a></li>
+          </ul>`
+      },
+
+      gen5: {
+        id: "gen5",
+        name: "Y700 五代",
+        sku: "TB323FU",
+        dot: "dot-active",
+        status: "上游已跑通桌面",
+        specs: ["8.8\" 165Hz LCD", "第五代骁龙 8 至尊版", "16+512 样本", "联机引导"],
+        images: [
+          { label: "官方图", src: "assets/tb323fu-gen5.webp" }
+        ],
+        compareImg: "assets/tb323fu-gen5.webp",
+        cta: { type: "link", text: "上游仓库", href: "https://github.com/juniorWee/y700-gen5-macos", external: true },
+        meters: [
+          ["独立开机", 0.52, "需电脑，菜单测试中", "var(--sig-active)"],
+          ["屏幕高刷", 0.96, "165Hz + 四向旋转", "var(--sig-ok)"],
+          ["图形流畅", 0.95, "NativeMetal 165 帧", "var(--sig-ok)"],
+          ["无线蓝牙", 0.92, "Wi-Fi 7 / BT / AirDrop", "var(--sig-ok)"],
+          ["声音影音", 0.90, "双扬 + 4K 全格式硬解", "var(--sig-ok)"],
+          ["深度休眠", 0.25, "仅熄屏，无真深睡", "var(--sig-stop)"]
+        ],
+        highlights: [
+          ["桌面已可用", "165Hz、蓝牙、AirDrop、4K 硬解"],
+          ["双系统菜单", "32 KiB 菜单已在内存测通"],
+          ["待补短板", "缺深度休眠，仅单台实机样本"]
+        ],
+        compareFields: {
+          soc: "SM8850P / Adreno 840",
+          screen: "8.8\" 3040×1904 165Hz LCD",
+          ram: "16GB（可用 13GB）",
+          boot: "需解 BL + Root，电脑 fastboot boot",
+          sleep: "仅熄屏（WFI 方案待重测）",
+          gap: "缺真深睡、脱机开机未刷入、缺多机样本"
+        },
+        engFields: {
+          pages: "4 KiB-only（原生 4K 39/47-bit VA 补丁）",
+          bootStack: "LTBox + efisp + fastboot boot；stage0 双系统菜单 RAM 已通",
+          storage: "F2FS pinned 文件，ShengUfs DMA-Coherent 4.46 GB/s 读",
+          display: "NT36523 LCD + AW99706 + D65 校准",
+          gpu: "Adreno 840（NativeMetal 1200 MHz）",
+          touch: "NT36536 + 自研 26/9 键拼音软键盘",
+          wifiBt: "WCN7860 Wi-Fi 7 + BaldurBluetooth (encoding=3 + HCI shim)",
+          audio: "双 AW88461 (-20 dB 防烧) + 麦克风部分可用",
+          vpuDp: "Iris VPU 4.0（4K 296fps）+ 4K60 外接 DP",
+          sleep: "baldur-sleep WFI/retention（首测 MAX_CPUS panic 待重测）"
+        },
+        engExtraHtml: `
+          <ul class="eng-list">
+            <li><strong>上游</strong>：<a href="https://github.com/juniorWee/y700-gen5-macos" target="_blank" rel="noopener">juniorWee/y700-gen5-macos</a>（ZUXOS 2.0.12.043，16+512）。</li>
+            <li><strong>许可注意</strong>：<code>BaldurBluetooth</code> 为 BSD-2-Clause-Patent 可直接复用；<code>ath12k</code> 与 <code>VideoGeometry.h</code> 为 GPL-2.0 仅限自用。</li>
+          </ul>`
+      },
+
+      wuji: {
+        id: "wuji",
+        name: "Y700 无极",
+        sku: "TB324ZC",
+        dot: "dot-warn",
+        status: "底层可行 · 暂不可刷",
+        specs: ["8.4\" 165Hz OLED", "第五代骁龙 8 至尊领先版", "12+256", "5G"],
+        images: [
+          { label: "正面", src: "assets/tb324zc-wuji-front.webp" },
+          { label: "光环背面", src: "assets/tb324zc-wuji-back.webp" }
+        ],
+        compareImg: "assets/tb324zc-wuji-front.webp",
+        cta: { type: "copy", text: "复制体检 Prompt", target: "prompt-general" },
+        meters: [
+          ["独立开机", 0.22, "暂需电脑引导", "var(--sig-warn)"],
+          ["屏幕高刷", 0.72, "OLED 120Hz 已验", "var(--sig-warn)"],
+          ["图形流畅", 0.64, "驱动就绪待实机", "var(--sig-warn)"],
+          ["无线蓝牙", 0.48, "Wi-Fi 通，蓝牙待修", "var(--sig-warn)"],
+          ["声音影音", 0.42, "功放需校准", "var(--sig-warn)"],
+          ["深度休眠", 0.18, "无系统休眠", "var(--sig-stop)"]
+        ],
+        highlights: [
+          ["1. 补 2.5 离线包", "核对 Android 17 分区与固件差异"],
+          ["2. 等上游进桌面", "同机型 macOS 仓 CI 联调中"],
+          ["3. 补蓝牙与脱机", "蓝牙可借五代方案，脱机待补"]
+        ],
+        compareFields: {
+          soc: "SM8850P / Adreno 840v2",
+          screen: "8.4\" 2560×1600 165Hz OLED",
+          ram: "12GB（目标 10.5-11.2GB）",
+          boot: "暂需解 BL + 电脑 fastboot boot",
+          sleep: "无系统休眠（仅 PSCI C4 空闲）",
+          gap: "缺 ZUXOS 2.5 离线包、CI 未进桌面、缺蓝牙与深睡"
+        },
+        engFields: {
+          pages: "4 KiB-only（原生 4K 补丁 + 12G 内存图）",
+          bootStack: "uefi-wuji 缺 UFSDxe，190 MiB 包超 boot_a；脱机需补 UFSDxe 或 stage0",
+          storage: "LUN0 14 分区（proinfo=sda13，userdata=sda14），2.5 LBA 待核",
+          display: "天马 RM693A0 OLED CMD + DCS 调光 + sgm66075",
+          gpu: "Adreno 840v2 (0x44050A01, 18M GMEM, UBWC 6.0) · NativeMetal-wuji",
+          touch: "Goodix GT9976N SPI19（iPadOS 125Hz 已通，macOS/笔待测）",
+          wifiBt: "WCN7860 Wi-Fi 6（避让 0xB0000000）；wuji-bt=0（可迁五代 encoding=3）",
+          audio: "双 AW88480（高危防烧，首测 ≥20 dB 衰减，禁套 AW88461）",
+          vpuDp: "VPU 4.0 未迁；ADB 已确认 9ad2000 DP 节点，待查 SBU 开关",
+          sleep: "sleep-disabled=1，仅 PSCI C4 空闲"
+        },
+        engExtraHtml: `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+            <strong>ZUXOS 2.5 M0 离线只读核验清单</strong>
+            <span id="m0-progress" style="color:var(--text-muted);">已完成 0 / 5</span>
+          </div>
+          <ul class="checklist" id="m0-checklist">
+            <li><input type="checkbox" id="m0-1" data-m0="avb"><label for="m0-1"><strong>1. AVB 签名与防回滚</strong><span>avbtool 检查 boot_a / vbmeta_a 大小、pubkey_sha1、rollback_index。</span></label></li>
+            <li><input type="checkbox" id="m0-2" data-m0="gpt"><label for="m0-2"><strong>2. LUN0 4K LBA 表</strong><span>锁定 sda1..sda13（proinfo=sda13），核对 sda14 是否仍为 5661992..61390842。</span></label></li>
+            <li><input type="checkbox" id="m0-3" data-m0="dtb"><label for="m0-3"><strong>3. DTB / DTBO Diff</strong><span>反编译 dtb_idx=8 / dtbo_idx=35，比对 reserved-memory、sgm66075、AW88480、BT_EN、DP。</span></label></li>
+            <li><input type="checkbox" id="m0-4" data-m0="xbl"><label for="m0-4"><strong>4. xbl_config DXE 核对</strong><span>核实 FD 0xC6900000、6 个必需 DXE，并顺查是否自带 UFSDxe。</span></label></li>
+            <li><input type="checkbox" id="m0-5" data-m0="fw"><label for="m0-5"><strong>5. 固件 SHA-256 比对</strong><span>核对 4 个 gen80200_*、aw882xx_acf.bin、vpu40_2v.mbn、peach 与蓝牙固件。</span></label></li>
+          </ul>
+          <div class="code-box">
+            <div class="code-bar">
+              <span>M0 离线核验命令</span>
+              <span style="display:inline-flex;align-items:center;gap:0.45rem;">
+                <button type="button" class="copy-mini" command="--copy" commandfor="cmd-wuji-m0">复制</button>
+                <span class="copy-tip" role="status"></span>
+              </span>
+            </div>
+            <pre tabindex="0"><code id="cmd-wuji-m0">ls -l boot_a.img init_boot_a.img vendor_boot_a.img vbmeta_a.img
+avbtool info_image --image boot_a.img
+avbtool info_image --image vbmeta_a.img
+shasum -a 256 vendor_firmware/gen80200_{gmu.bin,sqe.fw,zap.mbn,aqe.fw} vendor_firmware/aw882xx_acf.bin vendor_firmware/vpu40_2v.mbn
+dtc -I dtb -O dts -o wuji_zuxos25_dtb.dts extracted_dtb_8.dtb
+dtc -I dtb -O dts -o wuji_zuxos25_dtbo.dts extracted_dtbo_35.dtbo</code></pre>
+          </div>
+          <div class="eng-table-wrap">
+            <table class="eng-table">
+              <thead><tr><th>ZUXOS 2.0.10.262 锚点</th><th>大小与 SHA-256</th></tr></thead>
+              <tbody>
+                <tr><td><code>gen80200_gmu.bin</code></td><td><code>114,231 B</code> · <code>259c6a9f3b59333da4d99a966dc313853b571989b35022464ceb38e9aaef4e8c</code></td></tr>
+                <tr><td><code>gen80200_sqe.fw</code></td><td><code>121,172 B</code> · <code>1f1c7bae8050a9910902ec42b3d741ff3a68bc21114dea966a502ade2a9b606d</code></td></tr>
+                <tr><td><code>gen80200_zap.mbn</code></td><td><code>12,288 B</code> · <code>218140bf234184d45a03558793c863b5d66dde7a6c20d0d0d3c067d8ab8e425b</code></td></tr>
+                <tr><td><code>gen80200_aqe.fw</code></td><td><code>25,880 B</code> · <code>ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <ul class="eng-list">
+            <li><strong>上游</strong>：<a href="https://github.com/K1ym/UniXNU-wuji-macos" target="_blank" rel="noopener">K1ym/UniXNU-wuji-macos</a> · <a href="https://github.com/K1ym/NativeMetal-wuji" target="_blank" rel="noopener">NativeMetal-wuji</a> · <a href="https://github.com/K1ym/uefi-wuji" target="_blank" rel="noopener">uefi-wuji</a> · <a href="https://github.com/miner7222/LTBox" target="_blank" rel="noopener">LTBox</a></li>
+            <li><strong>红线</strong>：TLMM 实址 <code>0x0F100000</code>；禁写 SMMU 全局与 INTID 240；无极与五代共用 <code>0xFC800000</code> 显存与 <code>GPIO101</code> 音量上键。</li>
+          </ul>`
+      },
+
+      gen3: {
+        id: "gen3",
+        name: "Y700 三代",
+        sku: "TB321FU",
+        dot: "dot-muted",
+        status: "征集实机体检",
+        specs: ["8.8\" 165Hz LCD", "骁龙 8 Gen 3", "12+256 / 16+512", "待建档"],
+        images: [
+          { label: "官方图", src: "assets/tb321fu-gen3.webp" }
+        ],
+        compareImg: "assets/tb321fu-gen3.webp",
+        cta: { type: "copy", text: "复制体检 Prompt", target: "prompt-general" },
+        meters: [
+          ["独立开机", 0.15, "待实机确认", "var(--sig-muted)"],
+          ["屏幕高刷", 0.20, "待采集档案", "var(--sig-muted)"],
+          ["图形流畅", 0.35, "社区已有探索", "var(--sig-muted)"],
+          ["无线蓝牙", 0.20, "待采集档案", "var(--sig-muted)"],
+          ["声音影音", 0.15, "待核功放参数", "var(--sig-muted)"],
+          ["深度休眠", 0.10, "待评估", "var(--sig-muted)"]
+        ],
+        highlights: [
+          ["复制提示词", "发给 AI 助手只读采集"],
+          ["100% 只读", "不解锁、不刷机、自动脱敏"],
+          ["回帖 Issue #7", "实测数据同步更新本页"]
+        ],
+        compareFields: {
+          soc: "SM8650 / Adreno 750",
+          screen: "8.8\" 2560×1600 165Hz LCD",
+          ram: "12GB / 16GB",
+          boot: "待实机核验 AVB 与解锁条件",
+          sleep: "待实机评估",
+          gap: "缺本帖实机只读体检报告"
+        },
+        engFields: {
+          pages: "待实机确认 TGran16",
+          bootStack: "待核实国行/国际版 AVB 与 9008",
+          storage: "待解析本机 LUN0 GPT",
+          display: "8.8\" 2560×1600 165Hz，待核面板 DTB",
+          gpu: "Adreno 750（参考社区 NativeMetal）",
+          touch: "待采集实机触控节点",
+          wifiBt: "待采集无线芯片信息",
+          audio: "待核功放型号与防烧配置",
+          vpuDp: "待评估",
+          sleep: "待评估"
+        },
+        engExtraHtml: `
+          <ul class="eng-list">
+            <li><strong>外部参考</strong>：<code>Nothing1024/y700-gen3-macos</code> · <code>UniXNU-caihong</code> / <code>houji</code>。</li>
+            <li><strong>提报入口</strong>：<a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7" target="_blank" rel="noopener">GitHub Issue #7</a></li>
+          </ul>`
+      },
+
+      gen2: {
+        id: "gen2",
+        name: "Y700 二代",
+        sku: "TB320FC",
+        dot: "dot-muted",
+        status: "征集实机体检",
+        specs: ["8.8\" 144Hz LCD", "骁龙 8+ Gen 1", "12+256 / 16+512", "待建档"],
+        images: [
+          { label: "官方图", src: "assets/tb320fc-gen2.webp" }
+        ],
+        compareImg: "assets/tb320fc-gen2.webp",
+        cta: { type: "copy", text: "复制体检 Prompt", target: "prompt-general" },
+        meters: [
+          ["独立开机", 0.10, "待实机确认", "var(--sig-muted)"],
+          ["屏幕高刷", 0.15, "待采集档案", "var(--sig-muted)"],
+          ["图形流畅", 0.20, "待核驱动支持", "var(--sig-muted)"],
+          ["无线蓝牙", 0.15, "待采集档案", "var(--sig-muted)"],
+          ["声音影音", 0.10, "待核功放参数", "var(--sig-muted)"],
+          ["深度休眠", 0.10, "待评估", "var(--sig-muted)"]
+        ],
+        highlights: [
+          ["复制提示词", "发给 AI 助手只读采集"],
+          ["100% 只读", "不解锁、不刷机、自动脱敏"],
+          ["回帖 Issue #7", "实测数据同步更新本页"]
+        ],
+        compareFields: {
+          soc: "SM8475 / Adreno 730",
+          screen: "8.8\" 2560×1600 144Hz LCD",
+          ram: "12GB / 16GB",
+          boot: "待实机核验 AVB 与解锁条件",
+          sleep: "待实机评估",
+          gap: "缺页表与本机只读体检报告"
+        },
+        engFields: {
+          pages: "待实机核验 TGran16",
+          bootStack: "待核实 AVB 公钥与 9008",
+          storage: "UFS 3.1 + TF，待解析 LUN0 GPT",
+          display: "8.8\" 2560×1600 144Hz，待核面板 DTB",
+          gpu: "Adreno 730（待核 Metal 支持度）",
+          touch: "待采集实机触控节点",
+          wifiBt: "待采集无线芯片信息",
+          audio: "待核功放型号",
+          vpuDp: "待评估",
+          sleep: "待评估"
+        },
+        engExtraHtml: `
+          <ul class="eng-list">
+            <li><strong>同平台参考</strong>：<code>UniXNU-pong</code> / <code>mondrian</code> / <code>gts8wifi</code>。</li>
+            <li><strong>提报入口</strong>：<a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7" target="_blank" rel="noopener">GitHub Issue #7</a></li>
+          </ul>`
+      }
+    };
+
+    const COMPARE_SPEC_LABELS = [
+      ["soc", "芯片与显卡"],
+      ["screen", "屏幕"],
+      ["ram", "内存"],
+      ["boot", "开机方式"],
+      ["sleep", "待机休眠"],
+      ["gap", "当前主要缺口"]
+    ];
+
+    const ENG_FIELD_LABELS = [
+      ["pages", "页表粒度"],
+      ["bootStack", "引导与 UEFI"],
+      ["storage", "存储与分区"],
+      ["display", "显示与背光"],
+      ["gpu", "GPU 栈"],
+      ["touch", "触控与键盘"],
+      ["wifiBt", "Wi-Fi 与蓝牙"],
+      ["audio", "音频与防烧"],
+      ["vpuDp", "硬解与外接 DP"],
+      ["sleep", "休眠底层"]
+    ];
+
+    const viewRoot = document.getElementById("view-root");
+    const navTabs = Array.from(document.querySelectorAll(".page-tab"));
+
+    let currentView = "wuji";
+    let cmpLeft = "wuji";
+    let cmpRight = "gen4";
+    let cmpOnlyDiff = false;
+
+    function renderModelPage(id) {
+      const m = MODELS[id];
+      const hasMulti = m.images.length > 1;
+      const firstImg = m.images[0];
+
+      const ctaHtml = m.cta.type === "copy"
+        ? `<button type="button" class="cta-btn" command="--copy" commandfor="${m.cta.target}">${m.cta.text}</button><span class="copy-tip" role="status"></span>`
+        : `<a class="cta-btn" href="${m.cta.href}" ${m.cta.external ? 'target="_blank" rel="noopener"' : ""}>${m.cta.text}</a>`;
+
+      viewRoot.innerHTML = `
+        <section class="card-step1" aria-label="${m.name}">
+          <div class="model-grid">
+            <div class="photo-stage">
+              <div class="photo-box">
+                <img id="active-photo" src="${firstImg.src}" alt="${m.name} ${firstImg.label}" class="${firstImg.framed ? "framed-shot" : ""}">
+              </div>
+              ${hasMulti ? `
+                <div class="angle-switch" role="group" aria-label="切换视图">
+                  ${m.images.map((im, i) => `
+                    <button type="button" class="angle-btn" data-idx="${i}" aria-pressed="${i === 0}">${im.label}</button>
+                  `).join("")}
+                </div>
+              ` : ""}
+            </div>
+
+            <div class="model-info">
+              <div class="title-row">
+                <h1>${m.name}</h1>
+                <span class="sku">${m.sku}</span>
+              </div>
+              <div class="status-line">
+                <span class="dot ${m.dot}" aria-hidden="true"></span>
+                <span>${m.status}</span>
+              </div>
+              <div class="spec-strip">${m.specs.map((s) => `<span>${s}</span>`).join("")}</div>
+
+              <ul class="meters" aria-label="体验成熟度">
+                ${m.meters.map(([label, pct, val, color]) => `
+                  <li class="meter-row">
+                    <span class="meter-name">${label}</span>
+                    <div class="meter-track" role="progressbar" aria-label="${label}" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100">
+                      <div class="meter-fill" style="--pct:${pct};background:${color}"></div>
+                    </div>
+                    <span class="meter-val">${val}</span>
+                  </li>
+                `).join("")}
+              </ul>
+
+              <div class="action-row">
+                ${ctaHtml}
+                <a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7" target="_blank" rel="noopener" style="font-size:var(--text-sm);">GitHub #7</a>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="highlights" aria-label="关键要点">
+          ${m.highlights.map(([t, s]) => `
+            <div class="hi-tile">
+              <strong>${t}</strong>
+              <span>${s}</span>
+            </div>
+          `).join("")}
+        </section>
+
+        <details class="eng-vault">
+          <summary>
+            <span class="eng-title">工程细节</span>
+            <span>${m.sku}</span>
+          </summary>
+          <div class="eng-inner">
+            <div class="eng-table-wrap">
+              <table class="eng-table">
+                <tbody>
+                  ${ENG_FIELD_LABELS.map(([k, label]) => `
+                    <tr><th scope="row" style="white-space:nowrap;width:7.5rem;">${label}</th><td>${m.engFields[k]}</td></tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+            ${m.engExtraHtml}
+          </div>
+        </details>
+      `;
+
+      // Bind angle switcher
+      const imgEl = document.getElementById("active-photo");
+      viewRoot.querySelectorAll(".angle-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const item = m.images[Number(btn.dataset.idx)];
+          imgEl.src = item.src;
+          imgEl.alt = `${m.name} ${item.label}`;
+          imgEl.classList.toggle("framed-shot", Boolean(item.framed));
+          viewRoot.querySelectorAll(".angle-btn").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+        });
+      });
+
+      // Bind M0 checklist persistence if present (Wuji page)
+      const boxes = Array.from(viewRoot.querySelectorAll('#m0-checklist input[type="checkbox"]'));
+      const prog = document.getElementById("m0-progress");
+      if (boxes.length && prog) {
+        const KEY = "y700-tb324zc-m0-checks";
+        const sync = () => { prog.textContent = `已完成 ${boxes.filter((b) => b.checked).length} / ${boxes.length}`; };
+        try {
+          const saved = JSON.parse(localStorage.getItem(KEY) || "{}");
+          for (const b of boxes) if (saved[b.dataset.m0]) b.checked = true;
+        } catch {}
+        sync();
+        boxes.forEach((b) => b.addEventListener("change", () => {
+          sync();
+          try {
+            const st = {};
+            for (const x of boxes) st[x.dataset.m0] = x.checked;
+            localStorage.setItem(KEY, JSON.stringify(st));
+          } catch {}
+        }));
+      }
+    }
+
+    function renderComparePage() {
+      const a = MODELS[cmpLeft];
+      const b = MODELS[cmpRight];
+
+      const optionsHtml = (selected) => MODEL_ORDER.map((id) => {
+        const m = MODELS[id];
+        return `<option value="${id}" ${id === selected ? "selected" : ""}>${m.name} (${m.sku})</option>`;
+      }).join("");
+
+      const meterRows = a.meters.map(([label, pctA, valA, colA], i) => {
+        const [, pctB, valB, colB] = b.meters[i];
+        const same = valA === valB && pctA === pctB;
+        return `
+          <div class="cmp-row" data-same="${same}" ${cmpOnlyDiff && same ? "hidden" : ""}>
+            <div class="cmp-key">${label}</div>
+            <div class="cmp-cell">
+              <div class="meter-track"><div class="meter-fill" style="--pct:${pctA};background:${colA}"></div></div>
+              <span>${valA}</span>
+            </div>
+            <div class="cmp-cell">
+              <div class="meter-track"><div class="meter-fill" style="--pct:${pctB};background:${colB}"></div></div>
+              <span>${valB}</span>
+            </div>
+          </div>`;
+      }).join("");
+
+      const specRows = COMPARE_SPEC_LABELS.map(([k, label]) => {
+        const va = a.compareFields[k];
+        const vb = b.compareFields[k];
+        const same = va === vb;
+        return `
+          <div class="cmp-row" data-same="${same}" ${cmpOnlyDiff && same ? "hidden" : ""}>
+            <div class="cmp-key">${label}</div>
+            <div class="cmp-cell"><span>${va}</span></div>
+            <div class="cmp-cell"><span>${vb}</span></div>
+          </div>`;
+      }).join("");
+
+      const engRows = ENG_FIELD_LABELS.map(([k, label]) => `
+        <tr>
+          <th scope="row" style="white-space:nowrap;">${label}</th>
+          <td>${a.engFields[k]}</td>
+          <td>${b.engFields[k]}</td>
+        </tr>`).join("");
+
+      viewRoot.innerHTML = `
+        <section class="card-step1" aria-label="机型自由对比">
+          <div class="compare-bar">
+            <div class="picker-group">
+              <select class="model-select" id="sel-left" aria-label="左侧机型">${optionsHtml(cmpLeft)}</select>
+              <button type="button" class="swap-btn" id="btn-swap" aria-label="互换左右机型">⇄</button>
+              <select class="model-select" id="sel-right" aria-label="右侧机型">${optionsHtml(cmpRight)}</select>
+            </div>
+            <label class="diff-toggle">
+              <input type="checkbox" id="chk-diff" ${cmpOnlyDiff ? "checked" : ""}>
+              <span>仅看差异</span>
+            </label>
+          </div>
+
+          <div class="cmp-heroes">
+            <div class="cmp-hero">
+              <div class="cmp-img-box"><img src="${a.compareImg}" alt="${a.name}"></div>
+              <div class="cmp-name">${a.name} <span class="sku">${a.sku}</span></div>
+              <div class="cmp-status"><span class="dot ${a.dot}" aria-hidden="true"></span>${a.status}</div>
+            </div>
+            <div class="cmp-hero">
+              <div class="cmp-img-box"><img src="${b.compareImg}" alt="${b.name}"></div>
+              <div class="cmp-name">${b.name} <span class="sku">${b.sku}</span></div>
+              <div class="cmp-status"><span class="dot ${b.dot}" aria-hidden="true"></span>${b.status}</div>
+            </div>
+          </div>
+
+          <div class="cmp-rows">
+            ${meterRows}
+            ${specRows}
+          </div>
+        </section>
+
+        <details class="eng-vault">
+          <summary>
+            <span class="eng-title">工程细节对比</span>
+            <span>${a.sku} vs ${b.sku}</span>
+          </summary>
+          <div class="eng-inner">
+            <div class="eng-table-wrap">
+              <table class="eng-table">
+                <thead>
+                  <tr><th>子系统</th><th>${a.name} (${a.sku})</th><th>${b.name} (${b.sku})</th></tr>
+                </thead>
+                <tbody>${engRows}</tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+      `;
+
+      document.getElementById("sel-left").addEventListener("change", (e) => { cmpLeft = e.target.value; renderComparePage(); });
+      document.getElementById("sel-right").addEventListener("change", (e) => { cmpRight = e.target.value; renderComparePage(); });
+      document.getElementById("btn-swap").addEventListener("click", () => { [cmpLeft, cmpRight] = [cmpRight, cmpLeft]; renderComparePage(); });
+      document.getElementById("chk-diff").addEventListener("change", (e) => { cmpOnlyDiff = e.target.checked; renderComparePage(); });
+    }
+
+    function switchView(view, updateHash = true, focusTab = false) {
+      if (view !== "compare" && !MODELS[view]) view = "wuji";
+      currentView = view;
+      for (const tab of navTabs) {
+        const on = tab.dataset.view === view;
+        tab.setAttribute("aria-selected", String(on));
+        tab.tabIndex = on ? 0 : -1;
+        if (on && focusTab) {
+          tab.focus();
+          tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      }
+      viewRoot.setAttribute("aria-labelledby", `ptab-${view}`);
+      if (view === "compare") {
+        document.title = "机型对比 · Y700 macOS";
+        renderComparePage();
+      } else {
+        document.title = `${MODELS[view].name} · Y700 macOS`;
+        renderModelPage(view);
+      }
+      if (updateHash && location.hash !== `#${view}`) {
+        history.replaceState(null, "", `#${view}`);
+      }
+    }
+
+    navTabs.forEach((tab, idx) => {
+      tab.addEventListener("click", () => switchView(tab.dataset.view, true, false));
+      tab.addEventListener("keydown", (e) => {
+        let next = null;
+        if (e.key === "ArrowRight") next = navTabs[(idx + 1) % navTabs.length];
+        else if (e.key === "ArrowLeft") next = navTabs[(idx - 1 + navTabs.length) % navTabs.length];
+        else if (e.key === "Home") next = navTabs[0];
+        else if (e.key === "End") next = navTabs[navTabs.length - 1];
+        if (next) {
+          e.preventDefault();
+          switchView(next.dataset.view, true, true);
+        }
+      });
+    });
+
+    window.addEventListener("hashchange", () => {
+      const h = location.hash.replace(/^#/, "");
+      if (h) switchView(h, false, false);
+    });
+
+    // Two-state OS-aware Dark Mode Toggle
+    const themeMeta = document.querySelector('meta[name="color-scheme"]');
+    const themeBtn = document.getElementById("theme-toggle");
+    const sysScheme = () => (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    const curScheme = () => ((themeMeta.content === "light" || themeMeta.content === "dark") ? themeMeta.content : sysScheme());
+
+    themeBtn.addEventListener("click", () => {
+      const target = curScheme() === "dark" ? "light" : "dark";
+      const sys = sysScheme();
+      try {
+        if (target === sys) { localStorage.removeItem("y700-color-scheme"); themeMeta.content = "light dark"; }
+        else { localStorage.setItem("y700-color-scheme", target); themeMeta.content = target; }
+      } catch {
+        themeMeta.content = target === sys ? "light dark" : target;
+      }
+    });
+    window.addEventListener("storage", (e) => {
+      if (e.key === "y700-color-scheme") {
+        themeMeta.content = (e.newValue === "light" || e.newValue === "dark") ? e.newValue : "light dark";
+      }
+    });
+
+    // Copy Button (Invoker Commands + click fallback + legacy file:// fallback)
+    const copyTimers = new WeakMap();
+    let lastMsg = "";
+    function reportCopy(btn, ok) {
+      const tip = btn.nextElementSibling;
+      clearTimeout(copyTimers.get(btn));
+      btn.removeAttribute("data-copied");
+      btn.removeAttribute("data-failed");
+      let msg = ok ? "已复制" : "复制失败";
+      if (msg === lastMsg) msg += "\u00A0";
+      lastMsg = msg;
+      if (tip) tip.textContent = "";
+      void btn.offsetWidth;
+      btn.setAttribute(ok ? "data-copied" : "data-failed", "");
+      if (tip) requestAnimationFrame(() => { tip.textContent = msg; });
+      copyTimers.set(btn, setTimeout(() => {
+        btn.removeAttribute("data-copied");
+        btn.removeAttribute("data-failed");
+        if (tip) tip.textContent = "";
+      }, 2000));
+    }
+    function legacyCopy(text) {
+      const prev = document.activeElement;
+      const ta = Object.assign(document.createElement("textarea"), { value: text });
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+      document.body.append(ta);
+      ta.select();
+      try { return document.execCommand("copy"); }
+      finally { ta.remove(); prev?.focus({ preventScroll: true }); }
+    }
+    async function runCopy(btn, target) {
+      const text = target.textContent.trim();
+      if (!text) return;
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else if (!legacyCopy(text)) throw new Error("copy failed");
+        reportCopy(btn, true);
+      } catch {
+        reportCopy(btn, legacyCopy(text));
+      }
+    }
+    if ("CommandEvent" in window) {
+      document.addEventListener("command", (e) => {
+        if (e.command === "--copy") runCopy(e.source, e.target);
+      }, true);
+    } else {
+      document.addEventListener("click", (e) => {
+        if (e.defaultPrevented) return;
+        const btn = e.target.closest('button[command="--copy"]');
+        if (!btn) return;
+        const target = document.getElementById(btn.getAttribute("commandfor"));
+        if (target) runCopy(btn, target);
+      });
+    }
+
+    const initHash = location.hash.replace(/^#/, "");
+    switchView(initHash || "wuji", false, false);
+  </script>
+</body>
+</html>
