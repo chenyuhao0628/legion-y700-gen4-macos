@@ -1,5 +1,5 @@
 diff --git a/drivers/soc/bluetooth/BtBringup.h b/drivers/soc/bluetooth/BtBringup.h
-index d778fed..4358c13 100644
+index d778fed..f5f62c0 100644
 --- a/drivers/soc/bluetooth/BtBringup.h
 +++ b/drivers/soc/bluetooth/BtBringup.h
 @@ -178,10 +178,19 @@ struct Port {
@@ -203,6 +203,34 @@ index d778fed..4358c13 100644
    if (rc) {
      safeOff(b, hw, o);
      return kBtSetup;
+@@ -785,9 +911,12 @@ inline int bringUp(Bringup &b, const Hw &hw, const Options &o, const FwIo &fw, u
+ // is parked and restored. Full power-down (safeOff) is used when bring-up was incomplete.
+ enum class SleepMode : uint8_t { kQuiesce = 0, kParkUart = 1 };
+ 
+-inline SleepMode sleepMode(bool transportReady, bool controllerUp, bool btEnHigh, bool railsHeld, uint32_t baud)
++inline SleepMode sleepMode(bool transportReady, bool controllerUp, bool btEnHigh, bool railsHeld, uint32_t baud,
++                           bool parkAllowed = true)
+ {
+-  return (transportReady && controllerUp && btEnHigh && railsHeld && baud != 0) ? SleepMode::kParkUart : SleepMode::kQuiesce;
++  return (parkAllowed && transportReady && controllerUp && btEnHigh && railsHeld && baud != 0)
++             ? SleepMode::kParkUart
++             : SleepMode::kQuiesce;
+ }
+ 
+ namespace detail {
+@@ -820,6 +949,12 @@ inline int uartSuspend(Bringup &b, const Hw &hw)
+     hw.write(hw.ctx, kWinSe, kSeIrqEn, 0, "interrupt outputs off (polled)");
+     u.engineUp = false;
+   }
++  if (p.capturePeri) {
++    // WCN7861 IBS enters UART sleep across s2idle while SE6 clocks are off; arm host wake-indication
++    // before the first post-wake TX while keeping any RTS/CTS-paused H4 frame counters intact.
++    p.chipSleeping = true;
++    p.pendingWakeAck = false;
++  }
+   detail::withdrawClockVotes(u, hw);
+   return kBtOk;
+ }
 diff --git a/drivers/soc/bluetooth/BtFirmware.c b/drivers/soc/bluetooth/BtFirmware.c
 index 9638283..3e01352 100644
 --- a/drivers/soc/bluetooth/BtFirmware.c
@@ -1013,10 +1041,40 @@ index 1d99dc5..5916f5f 100644
    r.nvmPlan = planDownload(nvmBuffer, bytes, bytes, true);
    e = s.download(r.nvm, bytes, r.nvmPlan, nvmBuffer);
 diff --git a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
-index f08fe12..dc4e0c2 100644
+index f08fe12..e0f5e23 100644
 --- a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
 +++ b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
-@@ -738,6 +738,9 @@ Options bringupOptions(unsigned level, bool haveAddress)
+@@ -34,6 +34,7 @@ void *operator new(size_t, void *) noexcept;
+ #include "Address.h"
+ #include "qbt_transport.h"
+ #include <sys/errno.h>
++#include <sys/sysctl.h>
+ #include "BtFirmware.h"
+ #include "BtRpmh.h"
+ #include "ErhaiBtHciShim.h"
+@@ -55,9 +56,12 @@ namespace {
+ 
+ struct Args {
+   bool enabled;
++  bool park;
+   uint32_t delay;
+ };
+ Args gArgs;
++volatile uint32_t gBtPark = 1;
++bool gBtParkOidRegistered = false;
+ 
+ uint32_t bootArg(const char *name, uint32_t fallback)
+ {
+@@ -69,6 +73,8 @@ uint32_t bootArg(const char *name, uint32_t fallback)
+ void readArgs()
+ {
+   gArgs.enabled = bootArg("sm8750-bt", 0) != 0;
++  gArgs.park = bootArg("sm8750-bt-park", 1) != 0;
++  __atomic_store_n(&gBtPark, gArgs.park ? 1u : 0u, __ATOMIC_RELEASE);
+   // The Wi-Fi driver reads the same PMIC peripherals over the observer channel without the PMU lock: start after it.
+   gArgs.delay = bootArg("sm8750-wifi", 0) >= 1 ? 2 : 0;
+ }
+@@ -738,6 +744,9 @@ Options bringupOptions(unsigned level, bool haveAddress)
    o.setup.operBaud = kOperBaud;
    o.setup.peri = true;
    o.setup.resetFirst = true;
@@ -1026,7 +1084,74 @@ index f08fe12..dc4e0c2 100644
    o.setup.ibs = 0;     // in-band sleep is no byte protocol the Apple H4 client speaks
    o.setup.deepSleep = 0;
    o.setup.address = haveAddress ? gAddress : nullptr;
-@@ -1020,6 +1023,14 @@ void Sm8750Bluetooth::transportResult()
+@@ -844,6 +853,49 @@ void reportSetup(const SetupResult &r, const Port &p, bool haveAddress)
+ 
+ }  // namespace
+ 
++SYSCTL_DECL(_machdep);
++
++namespace {
++struct sysctl_oid gOidBtPark;
++
++int sysctlBtPark(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int v = int(__atomic_load_n(&gBtPark, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int(oidp, &v, 0, req);
++  if (err || !req->newptr) return err;
++  if (v != 0 && v != 1) return EINVAL;
++  __atomic_store_n(&gBtPark, uint32_t(v), __ATOMIC_RELEASE);
++  note("sleep mode runtime gate machdep.sm8750_bt_park=%d (%s)", v,
++       v ? "kParkUart (keep BT_EN high across s2idle)" : "kQuiesce (full BT_EN off across s2idle)");
++  return 0;
++}
++
++void registerBtParkSysctl()
++{
++  if (gBtParkOidRegistered) return;
++  gOidBtPark.oid_parent = &sysctl__machdep_children;
++  gOidBtPark.oid_number = OID_AUTO;
++  gOidBtPark.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
++  gOidBtPark.oid_arg1 = nullptr;
++  gOidBtPark.oid_arg2 = 0;
++  gOidBtPark.oid_name = "sm8750_bt_park";
++  gOidBtPark.oid_handler = sysctlBtPark;
++  gOidBtPark.oid_fmt = "I";
++  gOidBtPark.oid_descr = "Sm8750Bluetooth: 1=park GENI UART across sleep (default), 0=full BT_EN power-off across sleep";
++  gOidBtPark.oid_version = SYSCTL_OID_VERSION;
++  gOidBtPark.oid_refcnt = 0;
++  sysctl_register_oid(&gOidBtPark);
++  gBtParkOidRegistered = true;
++}
++
++void unregisterBtParkSysctl()
++{
++  if (!gBtParkOidRegistered) return;
++  sysctl_unregister_oid(&gOidBtPark);
++  gBtParkOidRegistered = false;
++}
++}  // namespace
++
+ // ------------------------------------------------------------------------------------------------------------ the service
+ class Sm8750Bluetooth : public IOService {
+   OSDeclareDefaultStructors(Sm8750Bluetooth)
+@@ -925,6 +977,8 @@ bool Sm8750Bluetooth::start(IOService *provider)
+     publishResource("Sm8750BluetoothStack", this);
+     note("bt-path1: bluetooth service published, address present, POSIX H4 endpoint requested at 3200000");
+   }
++  registerBtParkSysctl();
++  setProperty("sm8750-bt-park", __atomic_load_n(&gBtPark, __ATOMIC_ACQUIRE) != 0);
+   fJoined = sm8750power::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
+   thread_t t = nullptr;
+   if (kernel_thread_start(&Sm8750Bluetooth::thread, this, &t) != KERN_SUCCESS) {
+@@ -939,6 +993,7 @@ bool Sm8750Bluetooth::start(IOService *provider)
+ 
+ void Sm8750Bluetooth::stop(IOService *provider)
+ {
++  unregisterBtParkSysctl();
+   fUartIrq.destroy();
+   if (fTransport) qbt_transport_unregister_sysctls();
+   if (fShim) {
+@@ -1020,6 +1075,14 @@ void Sm8750Bluetooth::transportResult()
  {
    if (!fBootError) {
      const bool freshBringup = (gB.port.raw != gStream);
@@ -1041,16 +1166,17 @@ index f08fe12..dc4e0c2 100644
      gB.port.raw = gStream;
      gB.port.rawCap = sizeof gStream;
      // Reset shim/stream state only on a fresh bring-up so a repeated healthy power query keeps live LE handles intact.
-@@ -1039,7 +1050,7 @@ void Sm8750Bluetooth::transportResult()
+@@ -1039,7 +1102,8 @@ void Sm8750Bluetooth::transportResult()
    setProperty("sm8750-bt-irq-active", fUartIrq.attached);
    qbt_transport_boot_result(fBootError, gB.setup.build, kOperBaud);
    setProperty("sm8750-bt-host-ready", fBootError == 0);
 -  note("bt-path1: H4 controller %s error=%d (fixed 3200000, IBS disabled)", fBootError ? "unavailable" : "ready", fBootError);
-+  note("bt-path1: H4 controller %s error=%d (fixed %u, IBS disabled)", fBootError ? "unavailable" : "ready", fBootError, kOperBaud);
++  note("bt-path1: H4 controller %s error=%d (fixed %u, IBS %s)", fBootError ? "unavailable" : "ready", fBootError, kOperBaud,
++       gB.port.capturePeri ? "enabled" : "disabled");
  }
  
  // LE Meta 0x3e: [0x3e][len][subevent][status][handle lo][handle hi]...; Disconnection Complete 0x05: [05][04][status][handle][reason].
-@@ -1087,7 +1098,15 @@ void Sm8750Bluetooth::pump()
+@@ -1087,7 +1151,15 @@ void Sm8750Bluetooth::pump()
    Port &p = gB.port;
    const bool attached = qbt_transport_active();
    if (attached != fSessionActive) {
@@ -1067,7 +1193,7 @@ index f08fe12..dc4e0c2 100644
      fSessionActive = attached;
    }
    auto deliverToTty = [&](const uint8_t *buf, size_t len) -> size_t {
-@@ -1108,7 +1127,7 @@ void Sm8750Bluetooth::pump()
+@@ -1108,7 +1180,7 @@ void Sm8750Bluetooth::pump()
          ++fRxPackets;
          if (type == kH4Event && bytes >= 5 && packet[0] == kEvCommandComplete) {
            ++fCompletions;
@@ -1076,7 +1202,7 @@ index f08fe12..dc4e0c2 100644
              note("bt-path1: command complete opcode=%04x status=%02x", le16(packet + 3), bytes > 5 ? packet[5] : 255);
          }
          if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
-@@ -1127,8 +1146,16 @@ void Sm8750Bluetooth::pump()
+@@ -1127,8 +1199,16 @@ void Sm8750Bluetooth::pump()
        drainShimRx();
      }
    };
@@ -1093,7 +1219,7 @@ index f08fe12..dc4e0c2 100644
    flush();
    if (!attached) {
      qbt_transport_finish_close();
-@@ -1145,6 +1172,12 @@ void Sm8750Bluetooth::pump()
+@@ -1145,6 +1225,12 @@ void Sm8750Bluetooth::pump()
        });
        if (!action) break;
        if (action == 2) {
@@ -1106,7 +1232,7 @@ index f08fe12..dc4e0c2 100644
          drainShimRx();
          continue;
        }
-@@ -1153,6 +1186,23 @@ void Sm8750Bluetooth::pump()
+@@ -1153,6 +1239,23 @@ void Sm8750Bluetooth::pump()
          note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)fShim->lastLeMaskFrom,
               (unsigned long long)fShim->lastLeMaskTo);
        ++fTxPackets;
@@ -1130,7 +1256,7 @@ index f08fe12..dc4e0c2 100644
        // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
        const int rc = portSend(p, fShim->txBuf, n, 1000);
        fShim->consumeForwarded();
-@@ -1173,6 +1223,7 @@ void Sm8750Bluetooth::pump()
+@@ -1173,6 +1276,7 @@ void Sm8750Bluetooth::pump()
          return;
        }
        (void)portPoll(p);
@@ -1138,7 +1264,7 @@ index f08fe12..dc4e0c2 100644
        flush();
      }
      if (__atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE)) {
-@@ -1206,6 +1257,12 @@ void Sm8750Bluetooth::pump()
+@@ -1206,6 +1310,12 @@ void Sm8750Bluetooth::pump()
      setProperty("sm8750-bt-h4-resyncs", framing.resyncs, 64);
      setProperty("sm8750-bt-h4-oversized", framing.oversized, 64);
      setProperty("sm8750-bt-h4-ibs", framing.ibs, 64);
@@ -1151,6 +1277,17 @@ index f08fe12..dc4e0c2 100644
      note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu IBS=%llu",
           p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports, (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts,
           framing.resyncs, framing.oversized, framing.ibs);
+@@ -1460,7 +1570,9 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
+       IOLockUnlock(fLock);
+       return sm8750power::kAckNow;
+     }
+-    if (sleepMode(fTransport && !fBootError, gB.up, gB.power.high, gB.power.railsHeld, gB.port.baud) == SleepMode::kParkUart) {
++    const bool allowPark = __atomic_load_n(&gBtPark, __ATOMIC_ACQUIRE) != 0;
++    setProperty("sm8750-bt-park", allowPark);
++    if (sleepMode(fTransport && !fBootError, gB.up, gB.power.high, gB.power.railsHeld, gB.port.baud, allowPark) == SleepMode::kParkUart) {
+       fUartIrq.mask(true);
+       const int rc = uartSuspend(gB, gHw);
+       if (rc == kBtOk) {
 diff --git a/drivers/soc/bluetooth/tests/hci_shim.cpp b/drivers/soc/bluetooth/tests/hci_shim.cpp
 index 552cd7d..ea94254 100644
 --- a/drivers/soc/bluetooth/tests/hci_shim.cpp
@@ -1224,6 +1361,73 @@ index 552cd7d..ea94254 100644
    testLeEventMaskAndLinkReadySynthesis();
    testPlacementNewAndPassiveBle50();
    testSrsAtomicScanTranslation();
+diff --git a/drivers/soc/bluetooth/tests/sleep_resume_host.cpp b/drivers/soc/bluetooth/tests/sleep_resume_host.cpp
+index c4df015..d34d61a 100644
+--- a/drivers/soc/bluetooth/tests/sleep_resume_host.cpp
++++ b/drivers/soc/bluetooth/tests/sleep_resume_host.cpp
+@@ -391,6 +391,8 @@ static void testTtyBlockingWriteAndSelect()
+ static void testSleepModeSelection()
+ {
+   CHECK(sleepMode(true, true, true, true, 3200000) == SleepMode::kParkUart);
++  CHECK(sleepMode(true, true, true, true, 3200000, true) == SleepMode::kParkUart);
++  CHECK(sleepMode(true, true, true, true, 3200000, false) == SleepMode::kQuiesce);
+   CHECK(sleepMode(false, true, true, true, 3200000) == SleepMode::kQuiesce);
+   CHECK(sleepMode(true, false, true, true, 3200000) == SleepMode::kQuiesce);
+   CHECK(sleepMode(true, true, false, true, 3200000) == SleepMode::kQuiesce);
+@@ -398,6 +400,45 @@ static void testSleepModeSelection()
+   CHECK(sleepMode(true, true, true, true, 0) == SleepMode::kQuiesce);
+ }
+ 
++static void testWcn7861IbsParkResumeAndPartialH4Frame()
++{
++  SleepBoard b;
++  const Hw hw = hwFor(b);
++  const Options o = level4Options();
++  Bringup wb;
++  CHECK(bringUp(wb, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && wb.up);
++  uint8_t stream[256] = {};
++  wb.port.raw = stream;
++  wb.port.rawCap = sizeof stream;
++  wb.port.rawHave = 0;
++  wb.port.capturePeri = true;
++  wb.port.chipSleeping = false;
++  wb.port.pendingWakeAck = true;
++
++  // Simulate an H4 event [0x04, 0x0e, 0x04, 0x01, 0xfd, 0x10, 0x00] paused mid-packet by RFR:
++  // first 4 bytes drained before sleep, remaining 3 bytes (including payload byte 0xfd!) arrive on resume,
++  // followed by an IBS 0xfd wake indication from a Bluetooth keyboard.
++  b.rxFifo.push_back(0x04);
++  b.rxFifo.push_back(0x0e);
++  b.rxFifo.push_back(0x04);
++  b.rxFifo.push_back(0x01);
++  CHECK(uartSuspend(wb, hw) == kBtOk);
++  CHECK(wb.port.chipSleeping && !wb.port.pendingWakeAck);
++  CHECK(wb.port.rawHave == 4 && wb.port.rawH4BodyNeed == 3);
++
++  b.se.clear();
++  CHECK(uartResume(wb, hw, o) == kBtOk);
++  CHECK(wb.port.chipSleeping);
++
++  // Remaining 3 payload bytes (0xfd inside H4 body MUST NOT be stripped as IBS!) + boundary IBS 0xfd wake ind:
++  const uint8_t tailAndWake[] = {0xfd, 0x10, 0x00, kIbsWakeInd};
++  for (uint8_t byte : tailAndWake) b.rxFifo.push_back(byte);
++  CHECK(portPoll(wb.port) == sizeof tailAndWake);
++  CHECK(wb.port.rawHave == 7);
++  CHECK(stream[4] == 0xfd && stream[5] == 0x10 && stream[6] == 0x00);
++  CHECK(wb.port.rawH4BodyNeed == 0 && !wb.port.chipSleeping && wb.port.pendingWakeAck);
++}
++
+ static void testUartSuspendResumePreservesControllerAndState()
+ {
+   SleepBoard b;
+@@ -533,6 +574,7 @@ int main()
+   testTtyBlockingWriteAndSelect();
+   testSleepModeSelection();
+   testUartSuspendResumePreservesControllerAndState();
++  testWcn7861IbsParkResumeAndPartialH4Frame();
+   if (failures) {
+     std::printf("sleep_resume_host: %d failure(s)\n", failures);
+     return 1;
 diff --git a/drivers/soc/dp/DpEdid.h b/drivers/soc/dp/DpEdid.h
 index efd4815..1974e73 100644
 --- a/drivers/soc/dp/DpEdid.h
@@ -2177,10 +2381,10 @@ index 0000000..f008f07
 +
 +}  // namespace sm8750dp
 diff --git a/drivers/soc/dp/Sm8750Dp.cpp b/drivers/soc/dp/Sm8750Dp.cpp
-index 59ddb6d..e8ada49 100644
+index 59ddb6d..65fd285 100644
 --- a/drivers/soc/dp/Sm8750Dp.cpp
 +++ b/drivers/soc/dp/Sm8750Dp.cpp
-@@ -1,18 +1,1917 @@
+@@ -1,18 +1,1920 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
 -// Port-state adapter for the SM8750 DisplayPort models; no MMIO or mux writes.
 +// Port-state adapter & TB322FC (elden) DP-0/DP-1/DP-2 (S1 AUX/EDID + S2a Link Training/TPG) driver.
@@ -4090,6 +4294,9 @@ index 59ddb6d..e8ada49 100644
 +            constexpr uint32_t kSigCh = sm8750dp::kChAttach | sm8750dp::kChDetach |
 +                                        sm8750dp::kChDpEnter | sm8750dp::kChDpExit |
 +                                        sm8750dp::kChHpdUp | sm8750dp::kChHpdDown;
++            if (step.changes & kSigCh) {
++                self->messageClients(kIOMessageServicePropertyChange, const_cast<char *>("AltMode"));
++            }
 +            if (self->bootDpArg == 1u && (step.changes & kSigCh)) {
 +                const int32_t m = __atomic_load_n(&self->ctrlMode, __ATOMIC_ACQUIRE);
 +                self->kickWork((m == 1 || m == 2 || m >= 4) ? 1u : 2u);
@@ -4100,7 +4307,7 @@ index 59ddb6d..e8ada49 100644
          auto plan = sm8750dp::plugPlan(state);
          self->setProperty("HPD", state.hpd ? kOSBooleanTrue : kOSBooleanFalse);
          self->setProperty("AltMode", state.dp ? kOSBooleanTrue : kOSBooleanFalse);
-@@ -20,15 +1919,102 @@ class Sm8750Dp : public IOService {
+@@ -20,15 +1922,102 @@ class Sm8750Dp : public IOService {
          self->setProperty("Orientation", state.orientation, 32);
          auto mux = sm8750dp::wcdPlan(state.dp, plan.usb3, state.orientation);
          self->setProperty("SBUPlanValid", (mux.valid && (!state.dp || plan.drive)) ? kOSBooleanTrue : kOSBooleanFalse);
@@ -4843,7 +5050,7 @@ index 0a19978..8e35c80 100644
    RoleDecision role;
    bool known = false;                // some witness says whether a cable is in
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-index b8ee3ba..cf625ea 100644
+index b8ee3ba..2868a80 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 @@ -75,6 +75,8 @@
@@ -4939,7 +5146,7 @@ index b8ee3ba..cf625ea 100644
                   const RoleSwitch &rs, char *line, size_t size)
  {
    using namespace sm8750ucsi;
-@@ -1871,34 +1917,43 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
+@@ -1871,34 +1917,50 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
    else snprintf(ucsi, sizeof ucsi, "ErhaiPower: %s", w.ucsiReady ? "fresh" : "waiting/stale");
    self->setProperty("sm8750-usbhost-ucsi", ucsi);
    char port[220];
@@ -4963,6 +5170,13 @@ index b8ee3ba..cf625ea 100644
 +  const char *effectiveWhy = (erhaiusb::hsMuxGpio >= 0 && (mux.port == 2 || gActiveHostPort == 2)) ? mux.why : v.role.why;
 +  self->setProperty("sm8750-usbhost-role", roleName(effectiveRole));
 +  self->setProperty("sm8750-usbhost-role-why", effectiveWhy);
++  {
++    static int lastNotifiedRole = -1;
++    const int curRole = int(effectiveRole);
++    if (__atomic_exchange_n(&lastNotifiedRole, curRole, __ATOMIC_ACQ_REL) != curRole) {
++      self->messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-usbhost-role"));
++    }
++  }
    self->setProperty("sm8750-usbhost-vbus", v.vbus == 1 ? "source" : v.vbus == 0 ? "sink" : "-");
 -  char hand[120];
 +  if (erhaiusb::hsMuxGpio >= 0) {
@@ -4997,7 +5211,7 @@ index b8ee3ba..cf625ea 100644
    self->setProperty("sm8750-usbhost-summary", line);
  }
  
-@@ -1918,13 +1973,26 @@ void portManager(IOService *self)
+@@ -1918,13 +1980,26 @@ void portManager(IOService *self)
    RoleSwitch rs;
    rs.enabled = gArgs.handoff != 0;
    rs.debounceMs = gArgs.debounce;
@@ -5028,7 +5242,7 @@ index b8ee3ba..cf625ea 100644
    if (gArgs.handoff == 6) {
      // Resolve the real library closure while CDC still runs. A missing class
      // must never consume a controller loan or erase its own failure evidence.
-@@ -1932,7 +2000,8 @@ void portManager(IOService *self)
+@@ -1932,7 +2007,8 @@ void portManager(IOService *self)
    }
    if (ucsiOn) sm8750_usbc_wake_attach(usbcWake, nullptr);
    if (gArgs.handoff && bootArg("sm8750-usbhost-test-loan", 0)) registerLoanSysctl();
@@ -5038,7 +5252,7 @@ index b8ee3ba..cf625ea 100644
    if (gArgs.uor) note("ucsi: SET_UOR disabled: Sm8750Power owns the mailbox");
    stage(41, "port manager: running (event-driven)");
    bool first = true;   // the properties from the start ("waiting for Sm8750Power's DSP channel")
-@@ -1941,6 +2010,12 @@ void portManager(IOService *self)
+@@ -1941,6 +2017,12 @@ void portManager(IOService *self)
      const uint64_t now = nowMs();
      bool viewDirty = first;
      first = false;
@@ -5051,7 +5265,7 @@ index b8ee3ba..cf625ea 100644
      // Messages from the relay.
      RelayMessage msg;
      while (rxPop(msg)) {
-@@ -1959,6 +2034,7 @@ void portManager(IOService *self)
+@@ -1959,6 +2041,7 @@ void portManager(IOService *self)
          lastPan[2] = uint8_t(p.svid);
        }
      }
@@ -5059,7 +5273,7 @@ index b8ee3ba..cf625ea 100644
      if (ucsiOn) {
        Sm8750UsbcObservation observed = {};
        sm8750_usbc_observation(&observed);
-@@ -1966,59 +2042,120 @@ void portManager(IOService *self)
+@@ -1966,59 +2049,120 @@ void portManager(IOService *self)
        if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
          if (observed.generation != previous.generation) w.panSeen = false;
          ready = fresh;
@@ -5201,7 +5415,7 @@ index b8ee3ba..cf625ea 100644
          traceStep(trace::kRelease);
          uint32_t st = dwc3Ask(sm8750usb::kAskRelease, 2000);
          // Not done in time: cancelled. A release the USB thread already took is waited out, and a released controller is lent
-@@ -2029,8 +2166,29 @@ void portManager(IOService *self)
+@@ -2029,8 +2173,29 @@ void portManager(IOService *self)
          gLoanFailure = "none";
          if (!free) loanFailure("gadget-release");
          else traceStep(trace::kReleased);
@@ -5233,7 +5447,7 @@ index b8ee3ba..cf625ea 100644
            gLoan.returning();
            bool reclaimed = st == sm8750usb::kHoDevice;
            if ((free && gReturnSafe) || st == sm8750usb::kHoUnsafe)
-@@ -2039,13 +2197,20 @@ void portManager(IOService *self)
+@@ -2039,13 +2204,20 @@ void portManager(IOService *self)
            if (gLoan.phase == LoanPhase::device) gTrace.end();
            note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
            publishLoan(self, gLoan.phase == LoanPhase::device ? "device after a failed start" : "held for the boot guard");
@@ -5255,7 +5469,7 @@ index b8ee3ba..cf625ea 100644
        const bool reclaimed = stopped && dwc3Ask(sm8750usb::kAskReclaim, 5000) == sm8750usb::kHoDevice;
        gLoan.returned(stopped, stopped, reclaimed);
        if (reclaimed) gTrace.end();
-@@ -2053,8 +2218,9 @@ void portManager(IOService *self)
+@@ -2053,8 +2225,9 @@ void portManager(IOService *self)
        if (loanEndBars(ended) || !reclaimed) rs.failedThisConnection = true; // not again until the partner goes away
        note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
        publishLoan(self, reclaimed ? "device" : "held for the boot guard");
@@ -5266,7 +5480,7 @@ index b8ee3ba..cf625ea 100644
      if (gLive.active && nowMs() >= gLive.nextPoll) {
        livePoll(gLive);
        gLive.nextPoll = nowMs() + gArgs.period;
-@@ -2086,12 +2252,36 @@ class Sm8750UsbHost : public IOService {
+@@ -2086,12 +2259,36 @@ class Sm8750UsbHost : public IOService {
   public:
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;

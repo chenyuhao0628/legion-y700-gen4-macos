@@ -1,34 +1,31 @@
 # 常见报错与排错指南（TB322FC / `elden`）
 
-面向首次上手、不同 ZUXOS 版本（如 Android 15 `1.5.10.096` vs Android 16 `1.5.10.259`/`.358`）或不同容量（12+256 vs 16+512）用户的速查表。按脚本输出的关键字定位原因与安全处理动作。
+面向首次上手（完整从零安装请先读 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](FIRST_INSTALL.md)**）、不同 ZUXOS 版本（`1.5.10.096` / `1.1.11.073` / `1.5.10.259` / `1.5.10.358`）或不同容量（12+256 vs 16+512）用户的速查手册。
 
 ---
 
-## 1. AVB 签名与 `rollback_index` 报错 {#avb-rollback-index}
+## 1. AVB 签名与 `rollback_index` / OEM 公钥报错 {#avb-rollback-index}
 
 ### 常见报错
 - `FAIL [rollback_index_mismatch]: REFUSING rollback_index=1738713600 (expected 0 ...)`
 - `GREEN LOCK REDLINE VIOLATION: rollback_index=1738713600 (MUST be 0)`
-- `FAIL [pubkey_mismatch]: Public key SHA-1 ... != expected AOSP testkey 2597c218...`
+- `FAIL [pubkey_mismatch]: Public key SHA-1 8fcb864f... != expected AOSP testkey 2597c218...`
 
-### 原因说明
-- 本仓库默认验证基线是 **ZUXOS `1.5.10.096`**（Android 15，安全补丁 `2025-12-01`），其原厂 `boot_a` 与 `vbmeta_a` 均为 AOSP `testkey`（SHA-1 `2597c218aae470a130f61162feaae70afd97f011`）且 `rollback_index = 0`。
-- Android 16 高版本（如 `1.5.10.259`、`1.5.10.358`）的原厂 `boot_a` 通常将 `rollback_index` 设为了 **`1738713600`**（但 AVB 主链公钥往往依然是标准 AOSP `testkey` `2597c218...`）。
+### 实测版本与密钥真相
+1. **ZUXOS `1.5.10.096`（Android 15，仓库默认基线）**：`boot_a` 与 `vbmeta_a` 均采用标准 **AOSP `testkey`**（`2597c218aae470a130f61162feaae70afd97f011`），且 `rollback_index = 0`。
+2. **ZUXOS `1.1.11.073`（Android 15，lolinet 公开官方 9008 全量包 `TB322FC_S200001_2506121310_250612_PRC.7z`）**：`boot_a` 与 `vbmeta_a` 同样采用标准 **AOSP `testkey`（`2597c218...`）**，`vbmeta rb = 0`，`boot_a rb = 1738713600`，且其 `abl.elf` 支持正常解锁 BL。
+3. **零售高版本 Android 16 ZUXOS `1.5.10.259` / `1.5.10.358`**：实测 `vbmeta_a` 与 `boot_a` 均已切换为**联想私有 OEM 密钥（`8fcb864f...`）** 且 `rb = 1738713600`。因此在未解锁 BL 的 `.259`/`.358` 上，无法直接用公开 AOSP `testkey` 签过 OEM `vbmeta` 链。
 
-### 怎么排查与处理
-1. 先跑只读全量体检，确认本机 `boot_a` 的真实公钥与 `props`（不会因 `rb != 0` 提前中止）：
+### 安全处理路径
+1. 先跑只读全量体检，确认本机 `boot_a` 的真实 `pubkey_sha1` 与 `rollback_index`：
    ```bash
    python3 scripts/elden-sign-boot.py inspect <你的原厂boot_a.img>
    ```
-2. 根据结果二选一（全程免解 BL）：
-   - **路线 A（推荐，零改源码）**：用**官方完整 9008 线刷包（含对应 GPT，不用魔改包）**将平板降级到 **ZUXOS `1.5.10.096`**。TB322FC（Gen4）无 rollback-index 降级拦截，降级后 `boot_a` 回到 `rb = 0`，且全部固件 100% 命中仓库现有 pin（注意全量 9008 会清空 `userdata`，务必先备份）。
-   - **路线 B（免降级留在当前 Android 16 版本）**：仅在 `inspect` 输出确认 `pubkey_matches_aosp_testkey: true`（`2597c218...`）时可用。校验与签名时显式继承本机原厂 `rollback_index`（**绝不要签出高于本机原厂的值**）：
-     ```bash
-     python3 scripts/elden-sign-boot.py verify <原厂boot_a.img> --expected-rollback-index 1738713600
-     python3 scripts/elden-sign-boot.py sign --input <raw.img> --output <out.img> \
-       --key <testkey.pem> --reference <原厂boot_a.img> --match-reference-rollback
-     ```
-     同时如 `verify_release.py` 校验 `boot_a`，需同步调整本地 `config/elden_config.toml` 中 `[avb_redlines].required_rollback_index`；若 `zap`/`vpu35` 哈希不同，另见第 2 节。
+2. 若 `pubkey_matches_aosp_testkey: false`（如 `.259` / `.358` 的 `8fcb864f...`）：
+   - 先备份本机 `gpt_main0.bin`、`boot_a`、`vbmeta_a` 与个人数据，再用**官方完整 9008 线刷包（含匹配 GPT）**刷至 **ZUXOS `1.1.11.073`**（或 `1.5.10.096`；TB322FC 无熔丝防降级拦截）。
+   - 刷至 `.073` 后可任选：
+     - **保持锁 BL 绿锁**：用 `scripts/elden-sign-boot.py sign --input <raw.img> --output <out.img> --key <testkey.pem> --reference <073原厂boot_a.img> --match-reference-rollback` 继承 `rb=1738713600`，并同步本机差异固件 pin；
+     - **在 `.073` 解锁 BL**：进开发者选项开 OEM 解锁 -> `fastboot oem unlock` -> 重置后未进系统前立即 `fastboot flashing unlock_critical`，彻底解除 AVB 密钥与回滚索引限制（详见 [`docs/FIRST_INSTALL.md`](FIRST_INSTALL.md) 第 1.3 节）。
 
 ---
 
@@ -38,19 +35,15 @@
 - `[MISSING] elden_wifi_fw/amss20.bin` 等 6 个 Wi-Fi 文件缺失
 - `[FAIL] elden_gpu_fw/gen80000_zap.mbn` 或 `[FAIL] elden_video_fw/vpu35_4v.mbn`
 - `[BANNED] ... matches BANNED OnePlus Pad 2 Pro (erhai) ...`
-- `verify_release.py`: `Lenovo gen80000_zap.mbn / vpu35_4v.mbn SHA-256 NOT found in BOOT.BIN`
 
 ### 原因与处理
-1. **Wi-Fi 6 个文件 `[MISSING]`**：`amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg` 位于平板的 **`modem_a` 分区**（通常在 `/image/peach/`），不在 `vendor_a`。GPU / 触控 / VPU / 功放 ACF 才在 `vendor_a/firmware/`。
-2. **`gen80000_zap.mbn` / `vpu35_4v.mbn` 哈希 `[FAIL]`**：
-   - 仓库默认 pin 来自 **ZUXOS `1.5.10.096`**。不同 ZUXOS 版本的 `.mbn` 即使内容段一致，尾部高通 PIL 签名段不同也会导致 SHA-256 变化，且运行时必须与平板当前 XBL/TZ 固件版本匹配。
-   - **走路线 A（降级到 `1.5.10.096`）**：从 `1.5.10.096` 的 `vendor_a` 提取即可直接全部 PASS。
-   - **走路线 B（留在当前 ZUXOS）**：必须把本机实测哈希同步更新到 `config/elden_config.toml`、`drivers/soc/gpu/erhai/StockFirmware.h`（ZAP）和 `manifest.toml`（VPU35）后，带 `ERHAI_BOARD=elden` 重新编译并打包 `BOOT.BIN`。
-3. **`[BANNED]` 命中一加固件**：严禁混用一加 Pad 2 Pro（`erhai`）的 `zap`/`amss20`/`vpu35`/`aw882xx_acf.bin`，请从联想 TB322FC 本机分区重新提取。
+1. **Wi-Fi 6 个文件 `[MISSING]`**：`amss20.bin`、`phy_ucode20.elf`、`aux_ucode20.elf`、`bdwlan.elf`、`regdb.bin`、`qdss_trace_config_v2.cfg` 位于平板 **`modem_a` 分区**（`/image/peach/`），不在 `vendor_a`。GPU / 触控 / VPU / 功放 ACF 在 `vendor_a:/firmware/`。
+2. **不同 ZUXOS 版本 `.mbn` 哈希 `[FAIL]`**：不同底包（如 `.073` vs `.096`）的高通 PIL 签名段不同，且运行时 `.mbn` 必须与平板当前槽位的 XBL/TZ 匹配。若留在 `.073`/`.259`，请按 [`docs/FIRST_INSTALL.md`](FIRST_INSTALL.md) 第 2 节将本机实测哈希同步更新到 `config/elden_config.toml`、`StockFirmware.h`、`pins/vendor-firmware.lock.toml`、`boards/erhai/board.toml` 与 `pins/audio.lock.toml` 后重新编译。
+3. **`[BANNED]` 命中一加固件**：严禁混用一加 Pad 2 Pro（`erhai`）固件，请从本机 TB322FC 分区重新提取。
 
 ---
 
-## 3. 分区 LBA 与 QDL XML（256GB / 自定义分区）报错 {#qdl-xml-lba}
+## 3. 分区 LBA 与 QDL XML（首次安装 / 256GB / 512GB）报错 {#qdl-xml-lba}
 
 ### 常见报错
 - `REDLINE VIOLATION: XML <program ...> writes LUN0 [...], overlapping protected sda1..sda15 [6..5972391]!`
@@ -58,35 +51,55 @@
 - `missing required attribute file_sector_offset (qdl v2.9.1 rejects it)`
 
 ### 原因与处理
-1. **绝对红线**：LUN0 的 `sda1..sda15`（`LBA 6..5,972,391`，4096B 扇区）在 12+256 与 16+512 机型上完全一致，**严禁写入**。
-2. **256GB 机型适配**：仓库默认模板面向 512GB（`macos_esp` 在 `86835200` 附近，256GB 会越界）。请先 9008 只读备份本机 LUN0 GPT，按实测 `lastUsable`（12+256 实测为 `61,390,842`）同时更新 **`config/elden_config.toml`（`[partitions.allowed_targets.*]`）** 和 **`templates/qdl/*.xml`**。
-   - 纯 macOS（不留安卓，1 GiB `userdata` 占位 + 兼容 `elden-ota` 的 `LBA ≥ 6,000,000` 围栏）12+256 参考布局：
-     - `sda16` (`userdata` 占位, 1 GiB): `5972392..6234535` (`262144` 扇区)
-     - `sda17` (`macos_esp`, 1 GiB, EFI GUID): `6234536..6496679` (`262144` 扇区)
-     - `sda18` (`macos_nvram`, 8 MiB): `6496680..6498727` (`2048` 扇区)
-     - `sda19` (`macos`, ~209.40 GiB): `6498728..61390842` (`54892115` 扇区)
-3. **`file_sector_offset` 缺失**：`qdl v2.9.1+` 要求每条 `<program>` 均带有 `file_sector_offset="0"`。
+1. **绝对红线**：LUN0 的 `sda1..sda15`（`LBA 6..5,972,391`，4096B 扇区）在 12+256 与 16+512 机型上完全一致，**严禁写入**；也**严禁在未切分 `sda17..sda19` 的原厂分区表上直接跑 `scripts/flash_esp.sh`**。
+2. **一键安全生成 512GB / 256GB GPT 与 QDL XML**：直接运行 `scripts/elden_gpt_carve.py`：
+   ```bash
+   python3 scripts/elden_gpt_carve.py \
+     --gpt-main <原厂gpt_main0.bin> \
+     --userdata-gib 1 \
+     --out-dir /tmp/elden-stage2b \
+     --update-config <你的elden_config.toml副本>
+   ```
+   - 512GB（`lastUsable = 123,871,226`）自动生成 `sda19 macos = 6498728+117372499`（**447.74 GiB**）；
+   - 256GB（`lastUsable = 61,390,842`）自动生成 `sda19 macos = 6498728+54892115`（**209.40 GiB**）；
+   - 输出的主 GPT 严格只有 24,576 B（`LBA 0..5`），配套 XML 自动带齐 `file_sector_offset="0"`。
 
 ---
 
-## 4. 禁装模块与硬件保护报错 {#banned-modules}
+## 4. 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3） {#sleep-powerkey-bt}
 
-- `ErhaiPump`（一加 SC8547A 电荷泵）、`ErhaiPenCharger`（一加磁吸笔充）、`ErhaiKeyboard`（一加触点键盘）及一加 6 功放 `AW88261` 会操作 TB322FC 上不存在或异构的 PMIC/I2C 器件，属于**永久硬禁红线**，任何 profile 都不得链接。
-- 音频仅允许编译并链接适配 TB322FC 双 `AW88461`（`@0x34/@0x37`）+ 联想 `aw882xx_acf.bin` 的驱动。
+1. **执行 `sudo pmset -a disablesleep 1`（或接扩展坞）后按电源键无法息屏**：
+   - Apple Silicon 上 `IODisplayWrangler` 的 `IORequestIdle` 在禁用系统睡眠时是空操作（Pitfall #19），必须运行配套守护进程 **`elden-powerkey-sleep`** 监听 `Sm8750Policy` 事件触发息屏与瞬时锁屏：
+     ```bash
+     sudo bash tools/EldenPowerKeySleep/install_powerkey_sleep.sh
+     ```
+2. **锁屏/空闲进入系统睡眠约 5 秒后闪烁硬重启（无 panic 记录）**：
+   - **检查 1（全新 `./tools/build` 板级透传，Pitfall #63）**：旧版上游 `tools/build` 在 `docker run` 时未透传 `ERHAI_BOARD=elden`，会误把 `Sm8750Dpu` 编译为一加 `Tianma NT36532`（GPIO 111/14），亮屏靠 UEFI GOP 能进桌面，但一进 `s2idle`（`sm8750-dpu-cold=3`）就会重置面板硬重启。更新最新补丁并跑 `python3 scripts/verify_release.py --boot-bin BOOT.BIN --profile gpu_touch_wifi_usb_s4b6b_dpuflip`（会自动拦截 `Tianma NT36532` / `ktz8866` 泄露）；机内也可临时执行 `sudo sysctl -w machdep.sm8750_dpu_cold=0` 做 10 秒 A/B 验证。
+   - **检查 2（接有 USB 键鼠/U 盘/DP 扩展坞时的自动睡眠，Pitfall #64）**：`AppleUSBXHCI` 不支持 SM8750 DWC3 `s2idle` 挂起。最新 `Sm8750Policy` 已在检测到 USB Host 或 DP AltMode 时自动持有 `IOPMrootDomain` CPU 睡眠断言（`ioreg -r -c Sm8750Policy | grep usb-sleep-hold` 为 `Yes`），自动阻止 `powerd` 锁屏睡死触发 32 秒看门狗复位。
+   - **检查 3（连接蓝牙键盘等 BLE 外设时的睡眠隔离，Pitfall #64）**：最新 `Sm8750Bluetooth` 已修复 WCN7861 IBS 跨睡眠唤醒帧同步，并提供免重刷运行时开关——若需测试或规避特定蓝牙键盘在 `kParkUart` 下的休眠兼容性，直接在终端执行：
+     ```bash
+     sudo sysctl -w machdep.sm8750_bt_park=0
+     ```
+     即可切换为睡眠期间彻底断电 `BT_EN`（唤醒后自动重传固件重连），无需禁用整机 `s2idle` 深睡（如需持久化可在 `boot-args` 加 `sm8750-bt-park=0`）。
 
 ---
 
-## 5. `boot-args` 拼写与显示/触控旋转校验 {#boot-args}
+## 5. 禁装模块与 `boot-args` 拼写门禁 {#banned-modules} {#boot-args}
 
-- `UNKNOWN BOOT-ARG`：门禁会自动拦截拼写错误的内核参数（例如把 `sm8750-sleep-max=20` 误写成 `sm8750-sleep-max-s=20`），请对照 `config/elden_config.toml` 中的稳定 profile 核对。
-- `native-gop-display-rotate` 与 `erhai-touch-fixed-rotate` 必须成对一致（同为 `0` 或同为 `90`），否则会出现画面与触控坐标错位。
+- **永久硬禁模块**：`ErhaiPump`、`ErhaiPenCharger`、`ErhaiKeyboard` 与一加 `AW88261` 功放严禁链接。
+- **`boot-args` 白名单**：`verify_release.py` 会自动拦截拼写错误的内核参数（如 `sm8750-sleep-max-s`），并强制 `native-gop-display-rotate` 与 `erhai-touch-fixed-rotate` 成对一致（同为 `0` 或 `90`）。
 
 ---
 
 ## 6. 进 9008 与无损还原原厂安卓 {#recovery}
 
-- **进 9008**：长按「电源 + 音量减」约 10 秒彻底关机，随后**只按住音量加键**插入**长边 USB-C 口**（建议直连电脑原生 C 口，刷前电量 ≥ 50%）。
-- **无损回原厂**：
-  ```bash
-  scripts/restore_android_boot.sh --boot-img <原厂boot_a.img> [--restore-gpt <原厂gpt_main0.bin>]
-  ```
+```bash
+# ZUXOS 1.5.10.096 原厂备份（rb=0, AOSP testkey）：
+scripts/restore_android_boot.sh --boot-img <原厂boot_a.img> [--restore-gpt <原厂gpt_main0.bin>]
+
+# ZUXOS 1.1.11.073 原厂备份（rb=1738713600, AOSP testkey）：
+scripts/restore_android_boot.sh --boot-img <073原厂boot_a.img> --expected-rollback-index 1738713600 [--restore-gpt <原厂gpt_main0.bin>]
+
+# ZUXOS 1.5.10.259 / .358 原厂 OEM 签名备份（需平板当前 vbmeta_a/super 匹配或已解锁 BL）：
+scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-oem --expected-rollback-index 1738713600 [--restore-gpt <原厂gpt_main0.bin>]
+```

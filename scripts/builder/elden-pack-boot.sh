@@ -39,7 +39,11 @@ REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v0.15.0}"
 OUT="${ELDEN_OUT:-/data/elden-macos/out-v0.15.0}"
 INP="${ELDEN_INP:-/data/elden-macos/inputs}"
 REL="${ELDEN_REL:-/data/elden-macos/elden-v0.15.0-release}"
-ROOT_UUID="${ELDEN_ROOT_UUID:-A1F403C5-3F35-493E-9265-223E2549ECF9}"
+ROOT_UUID="${ELDEN_ROOT_UUID:-}"
+if [[ -z "$ROOT_UUID" && -f "$OUT/desktop/volumes/disk.json" ]]; then
+  ROOT_UUID="$(python3 -c 'import json, sys; d = json.loads(open(sys.argv[1]).read()); print(next(v["uuid"] for v in d["main"]["volumes"] if v["role"] == 1))' "$OUT/desktop/volumes/disk.json")"
+fi
+ROOT_UUID="${ROOT_UUID:-A1F403C5-3F35-493E-9265-223E2549ECF9}"
 
 if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
   # shellcheck disable=SC1090
@@ -136,6 +140,7 @@ ELDEN_MODULES="$ELDEN_MODULES_CSV" \
 PYTHONDONTWRITEBYTECODE=1 \
 python3 tools/build-support/collection.py "$OUT" --persistent-data
 
+mkdir -p "$OUT/elden-release"
 cp "$OUT/kernelcollection-persistent.bin" "$OUT/elden-release/kernelcollection-elden.bin"
 cp "$OUT/kernelcollection-persistent.natives.json" "$OUT/elden-release/kernelcollection-elden.natives.json"
 
@@ -176,14 +181,21 @@ fi
 
 echo "[4/5] Packing BOOT.BIN..."
 mkdir -p "$REL"
+FD_IMG="$OUT/elden-release/elden-esp-v0.14.0.fd"
+[[ -f "$FD_IMG" ]] || FD_IMG="$OUT/erhai-esp.fd"
+SHIM_BIN="$OUT/elden-release/esp-shim.bin"
+[[ -f "$SHIM_BIN" ]] || SHIM_BIN="$OUT/boot-inputs/esp-shim.bin"
+BOARD_DTB="$OUT/elden-release/erhai-hw.dtb"
+[[ -f "$BOARD_DTB" ]] || BOARD_DTB="$OUT/boot-inputs/erhai-hw.dtb"
+RAW_ESP_BOOT="$REL/boot-elden-esp-raw.img"
 ERHAI_BOARD=elden PYTHONDONTWRITEBYTECODE=1 python3 tools/boot-build-kc.py \
   --kc "$OUT/elden-release/kernelcollection-elden.bin" \
-  --fd "$OUT/elden-release/elden-esp-v0.14.0.fd" \
+  --fd "$FD_IMG" \
   --dtb "$OUT/boot-inputs/erhai-abl.dtb" \
   --abl-splash-region \
   --board-config boards/elden/board.toml \
-  --shim "$OUT/elden-release/esp-shim.bin" \
-  --board-dtb "$OUT/elden-release/erhai-hw.dtb" \
+  --shim "$SHIM_BIN" \
+  --board-dtb "$BOARD_DTB" \
   --root-image "$OUT/desktop/volumes/disk.img" \
   --trust-inventory "$OUT/desktop/volumes/inventory.json" \
   --root-volume-uuid "$ROOT_UUID" \
@@ -191,7 +203,7 @@ ERHAI_BOARD=elden PYTHONDONTWRITEBYTECODE=1 python3 tools/boot-build-kc.py \
   --trust-cache "$OUT/desktop/volumes/graphics.trustcache" \
   --project-image "$OUT/desktop/volumes/scratch-project.img" \
   --boot-args "$BOOT_ARGS" \
-  --output "$OUT/elden-release/boot-elden-esp-v2-unused.img" \
+  --output "$RAW_ESP_BOOT" \
   --esp-bundle "$REL/BOOT.BIN"
 
 echo "[5/5] Verifying BOOT.BIN and writing BOOT.BIN.manifest.json..."

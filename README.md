@@ -8,7 +8,7 @@
 
 **免解 Bootloader · 保留原厂绿锁 · 随时一键无损回原厂安卓**
 
-[English](README.en.md) · [核心亮点](#为什么装它) · [功能一览](#现在都能用什么) · [快速上手](#怎么上手) · [常见疑问](#常见疑问) · [配套工具 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错指南](docs/TROUBLESHOOTING.md) · [开发者文档](docs/DEVELOPERS.zh.md)
+[English](README.en.md) · [核心亮点](#为什么装它) · [功能一览](#现在都能用什么) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [配套工具 (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错指南](docs/TROUBLESHOOTING.md) · [开发者文档](docs/DEVELOPERS.zh.md)
 
 <table>
   <tr>
@@ -69,6 +69,7 @@
 - **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心——一键切刷新率、80% 护电池 / 旁路供电、四档手电筒、旋转锁，实时查看双口功率与温度。
 - **EldenKeyboard `v3.4`**（[tools/EldenKeyboard](tools/EldenKeyboard)）：专为 8.8 寸小屏设计的 6 行液态玻璃软键盘，打字跟手，不弹辅助功能权限窗。
 - **EldenOta**（[tools/EldenOta](tools/EldenOta)）：机内一键安全更新 `BOOT.BIN` 与回滚工具，日常升级不用再进 9008。
+- **EldenPowerKeySleep**（[tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)）：电源键瞬时遮罩锁屏、`s2idle` 深睡握手与接扩展坞/禁用睡眠态下的单关屏守护进程。
 - **EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）& **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）：大按钮触控 PIN 锁屏解锁与双线性马达震动反馈工具。
 
 ---
@@ -78,8 +79,8 @@
 - 一台 **联想拯救者 Y700 四代（`TB322FC`）** 与一根支持数据传输的 USB-C 线；
 - 一台电脑（macOS / Windows / Linux 均可；如需从源码本地编译内核，可用 Linux 主机或 Docker 容器）；
 - **关于容量与系统版本**：作者目前在 **16+512 · ZUXOS `1.5.10.096`** 上完成了全栈实测。
-  - **12+256 机型**：前 15 个系统保护分区与 512GB 版完全一致，只需按本机分区表调整 macOS 分区扇区即可（参考参数见 [排错指南](docs/TROUBLESHOOTING.md#qdl-xml-lba)）。
-  - **更新的 ZUXOS 版本**（如 Android 16 `.259` / `.358`）：TB322FC 无防回滚降级拦截，既可以通过官方完整 9008 包无损降级到 `1.5.10.096`，也可以在核验本机公钥后按 [排错指南](docs/TROUBLESHOOTING.md#avb-rollback-index) 直接在当前版本适配，都不是硬阻碍。
+  - **12+256 / 16+512 分区自动适配**：前 15 个系统保护分区完全一致，首次安装用 `scripts/elden_gpt_carve.py` 即可安全切分 512GB（447.74 GiB）或 256GB（209.40 GiB）macOS 分区（详见 [首次安装指南](docs/FIRST_INSTALL.md)）。
+  - **更新的 ZUXOS 版本**（如 Android 16 `.259` / `.358`，采用联想 OEM 密钥）：TB322FC 无熔丝防降级拦截，先用官方完整 9008 包降级到 AOSP `testkey` 签名的 `1.1.11.073`（或 `1.5.10.096`），即可选择免解 BL 绿锁或解锁 BL 安装（详见 [首次安装指南](docs/FIRST_INSTALL.md) 与 [排错指南](docs/TROUBLESHOOTING.md#avb-rollback-index)）。
 - 动手前备份一下本机原厂 `boot_a`、`vbmeta_a` 和分区表，刷写时保持电量 ≥ 50%；脚本在写盘前会自动拦截危险操作，保护原厂分区不被误碰。
 
 ---
@@ -92,12 +93,16 @@
 
 ```text
 请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）准备或更新原生 macOS（v0.15.0 / 1dad30f0）。
-先阅读 docs/TROUBLESHOOTING.md、SECURITY.md、docs/DEVELOPERS.zh.md 和 config/elden_config.toml，先对我的设备做只读体检（用 scripts/elden-sign-boot.py inspect 与 scripts/check_firmware_pins.py），确认容量与系统版本后，严格遵守保护分区禁写红线，一步步带我完成构建、验证与更新。
+先阅读 docs/FIRST_INSTALL.md、docs/TROUBLESHOOTING.md、SECURITY.md、docs/DEVELOPERS.zh.md 和 config/elden_config.toml，先对我的设备做只读体检：
+- python3 scripts/elden-sign-boot.py inspect <boot_a.img>
+- python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
+- python3 scripts/check_firmware_pins.py --fw-root <fw-dir> --require-video --require-audio
+确认容量与系统版本后，严格遵守保护分区禁写红线，一步步带我完成构建、验证与刷写。
 ```
 
 ### 方式二：自己动手（源码构建与命令行）
 
-如果只想安装或更新桌面配套工具，直接到 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) 下载即可；如果你想亲手从源码完整构建并刷写，展开下方步骤：
+> **首次从原厂安卓装机必读**：原厂 LUN0 只有 `sda1..sda16`，**切勿在未切分分区前直接跑 `scripts/flash_esp.sh`**（会写进安卓 `userdata`）！首次从零构建、切分 LUN0 GPT（`scripts/elden_gpt_carve.py`）与打包 Stage 2B（`scripts/prepare_stage2b.py`）请完整按 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** 操作；下方第 3 步适用于已完成首次分区后的更新。
 
 <details>
 <summary><b>展开手动构建、刷写与一键还原原厂安卓命令</b></summary>
@@ -121,7 +126,7 @@
    scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
    ```
    > 进 9008 方法：长按「电源 + 音量减」彻底关机后，**只按住音量加键**，插上长边 USB-C 数据线 3～5 秒。
-4. **随时一键无损还原原厂安卓**：
+4. **随时一键无损还原原厂安卓**（`.073` 加 `--expected-rollback-index 1738713600`；`.259`/`.358` OEM 备份加 `--allow-stock-oem`）：
    ```bash
    scripts/restore_android_boot.sh --boot-img <原厂boot_a.img> [--restore-gpt <原厂gpt_main0.bin>]
    ```
@@ -145,6 +150,6 @@
 
 ## 开发者资料与致谢
 
-- 深入开发、板级硬件参数与自动化门禁请看：[开发者文档](docs/DEVELOPERS.zh.md) · [安全红线](SECURITY.md) · [排错指南](docs/TROUBLESHOOTING.md) · [USB 调试手册](docs/USB_HOST_DEBUG_SPEC.md)
+- 深入开发、板级硬件参数与自动化门禁请看：[首次安装指南](docs/FIRST_INSTALL.md) · [开发者文档](docs/DEVELOPERS.zh.md) · [安全红线](SECURITY.md) · [排错指南](docs/TROUBLESHOOTING.md) · [USB 调试手册](docs/USB_HOST_DEBUG_SPEC.md)
 - 特别感谢上游项目 **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** 以及 UniXNU / Snapdragon SM8750 开源社区的贡献。
 - 本仓库原创代码、脚本、工具与补丁采用 **BSD-2-Clause-Patent** 协议开源，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

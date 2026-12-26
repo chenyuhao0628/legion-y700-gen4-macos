@@ -793,3 +793,45 @@ guards = [
   "check_docs_and_pitfalls.py::run_checks",
   "test_verify_release.py::test_camera_cmio_auto_rotate_90_270_parity_guard",
 ]
+
+[[pitfalls]]
+id = 63
+workspace_ids = [65]
+severity = "P0"
+subsystem = "tools_build_erhai_board_docker_forwarding"
+summary = "Upstream tools/build invoked docker run without forwarding ERHAI_BOARD (and boards/elden/elden.dts was absent), causing fresh './tools/build' source builds to silently compile Sm8750Dpu (Tianma NT36532 GPIO 111/14 instead of CSOT PP8807HB1-1 GPIO 72/73), ErhaiBacklight (KTZ8866 instead of AW99706), ErhaiPower, Sm8750Bluetooth, esp-shim.bin, and erhai-hw.dtb for OnePlus erhai (ramoops 0xafff00000 vs 0xc2000000), which boots on UEFI GOP fallback but flashes/hard-resets on s2idle sleep entry (sm8750-dpu-cold=3). Always keep boards/elden/elden.dts committed, forward _board_env_args() (-e ERHAI_BOARD=...) across all tools/build docker run builders with board-isolated product_cache keys, and block leaked OnePlus 'Tianma NT36532' / 'ktz8866' markers in verify_release.py::check_boot_bin."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "verify_release.py::check_build_board_forwarding_patch",
+  "check_docs_and_pitfalls.py::run_checks",
+  "test_verify_release.py::test_tools_build_board_forwarding_and_dpu_leak_guard",
+]
+
+[[pitfalls]]
+id = 64
+workspace_ids = [66]
+severity = "P0"
+subsystem = "auto_sleep_usb_hold_bt_park_and_powerkey_daemon"
+summary = "Three s2idle & power-key sleep traps (Issue #3): (1) Sm8750Policy's Pitfall #50 usbHostOrDpDockActive() check only intercepted manual power-key kIOPMSleepNow, leaving powerd idle/lockscreen Software Sleep unprotected to hang AppleUSBXHCI::setPowerState(0) into a 32 s WDT hard reset (no panic record); Sm8750Policy must hold an IOPMrootDomain CPU PM assertion (syncUsbSleepHold) on Sm8750UsbHost/Sm8750Dp property-change notifications, cancel forced sleep in setPowerState(kOff), and increment sm8750-policy-display-sleep-seq on kIOPMSleepNow downgrade. (2) WCN7861 IBS enters UART sleep while SE6 is unclocked in s2idle; BtBringup.h::uartSuspend must set chipSleeping=true (preserving RTS/CTS-paused rawH4* counters) and Sm8750Bluetooth must expose boot-arg sm8750-bt-park / runtime sysctl machdep.sm8750_bt_park (0=kQuiesce, 1=kParkUart). (3) Always bundle and run elden-powerkey-sleep (tools/EldenPowerKeySleep) because IODisplayWrangler IORequestIdle alone is a no-op on Apple Silicon when sleep is disabled (#19)."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_arg_keys",
+  "verify_release.py::check_usb_sleep_hold_and_bt_park_patch",
+  "tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh::token:elden-powerkey-sleep",
+  "test_verify_release.py::test_usb_auto_sleep_hold_bt_park_sysctl_and_powerkey_tool_guards",
+]
+
+[[pitfalls]]
+id = 65
+workspace_ids = [67]
+severity = "P0"
+subsystem = "first_install_lun0_gpt_carve_and_oem_boot_restore"
+summary = "First-time TB322FC installation & stock Android restore safety (Issue #4): (1) Never run flash_esp.sh on an unpartitioned stock sda1..sda16 LUN0 GPT (overwrites Android userdata); carve sda17..sda19 via scripts/elden_gpt_carve.py, which outputs a strict 24,576 B (LBA 0..5 ONLY) primary GPT + 20,480 B backup GPT preserving sda1..sda15 (LBA 6..5,972,391) verbatim and placing macos_esp at LBA >= 6,000,000. (2) Retail Android 16 ZUXOS 1.5.10.259/.358 uses Lenovo OEM AVB key (8fcb864f..., rb=1738713600), whereas ZUXOS 1.1.11.073 uses AOSP testkey (2597c218..., boot rb=1738713600) and 1.5.10.096 uses AOSP testkey (rb=0); restore_android_boot.sh must support --expected-rollback-index and --allow-stock-oem while still enforcing cryptographic RSA-4096 signature + SHA-256 payload digest validation."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden_gpt_carve.py::carve_lun0_gpt",
+  "scripts/prepare_stage2b.py::write_android_sparse_pair",
+  "scripts/restore_android_boot.sh::token:--allow-stock-oem",
+  "test_first_install_tools.py::test_gpt_carve_512g_and_256g_preserves_protected_sda1_to_sda15",
+]

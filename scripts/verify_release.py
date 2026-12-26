@@ -135,6 +135,7 @@ KNOWN_BOARD_BOOT_ARG_KEYS = frozenset({
     "native-ufs-suspend-cancel",
     "native-ufs-wb",
     "sm8750-bt",
+    "sm8750-bt-park",
     "sm8750-cpuidle",
     "sm8750-cpuidle-pc",
     "sm8750-cpuidle-pd",
@@ -983,6 +984,17 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
         return blob
 
     has_sm8750_cam = "org.erhai.driver.Sm8750Camera" in info["drivers"]
+    kc_blob_board = _kernel_payload_slice(data)
+    if "org.erhai.driver.Sm8750Dpu" in drivers_set and b"Tianma NT36532" in kc_blob_board:
+        errors.append(
+            f"DISPLAY BOARD-LEAK REDLINE: BANNED OnePlus panel 'Tianma NT36532' leaked into {path.name} "
+            f"(rebuild Sm8750Dpu with ERHAI_BOARD=elden; Pitfall #63)"
+        )
+    if "org.erhai.driver.Backlight" in drivers_set and b"ktz8866" in kc_blob_board.lower():
+        errors.append(
+            f"BACKLIGHT BOARD-LEAK REDLINE: BANNED OnePlus backlight 'ktz8866' leaked into {path.name} "
+            f"(rebuild ErhaiBacklight with ERHAI_BOARD=elden; Pitfall #63)"
+        )
     if has_sm8750_cam:
         kc_blob = _kernel_payload_slice(data)
         if b"EldenCameraGC08A8:" not in kc_blob:
@@ -2118,6 +2130,78 @@ def check_camera_auto_rotate_patch(patch_text: str) -> list[str]:
             errors.append(
                 f"CAMERA AUTO-ROTATE GUARD: ErhaiCameraExtension.m missing '{tok}' (Pitfall #62)"
             )
+    return errors
+
+
+def check_build_board_forwarding_patch(patch_text: str) -> list[str]:
+    """Ensure boards/elden/elden.dts is committed and tools/build forwards ERHAI_BOARD into Docker with board-isolated cache keys (Pitfall #63)."""
+    errors: list[str] = []
+    dts = _extract_patch_section(patch_text, "boards/elden/elden.dts")
+    if not dts:
+        errors.append("BUILD BOARD-LEAK GUARD: missing boards/elden/elden.dts in elden patch (Pitfall #63)")
+    else:
+        for tok in ("/* XNU_RAM_REG */", "ramoops@c2000000", "0xc2000000", "0x400000", "0xfc800000"):
+            if tok not in dts:
+                errors.append(f"BUILD BOARD-LEAK GUARD: boards/elden/elden.dts missing '{tok}' (Pitfall #63)")
+    tb = _extract_patch_section(patch_text, "tools/build")
+    if not tb:
+        errors.append("BUILD BOARD-LEAK GUARD: missing tools/build in elden patch (Pitfall #63)")
+    else:
+        for tok in ("def _board_env_args():", "*_board_env_args()", "ERHAI_BOARD", "ELDEN_MODULES"):
+            if tok not in tb:
+                errors.append(f"BUILD BOARD-LEAK GUARD: tools/build missing '{tok}' (Pitfall #63)")
+        if tb.count("*_board_env_args()") < 5:
+            errors.append(
+                f"BUILD BOARD-LEAK GUARD: tools/build must pass *_board_env_args() to all 5 docker run builders (found {tb.count('*_board_env_args()')})"
+            )
+    aud = _extract_patch_section(patch_text, "tools/build-support/audio.py")
+    if not aud or "meta['erhai_board'] = board_name" not in aud:
+        errors.append("BUILD BOARD-LEAK GUARD: tools/build-support/audio.py missing board-isolated compiler_inputs cache key (Pitfall #63)")
+    return errors
+
+
+def check_usb_sleep_hold_and_bt_park_patch(patch_text: str) -> list[str]:
+    """Ensure Sm8750Policy inhibits powerd auto-sleep while USB host/DP dock is active and Sm8750Bluetooth handles WCN7861 IBS park + runtime kill-switch (Pitfall #64)."""
+    errors: list[str] = []
+    pol = _extract_patch_section(patch_text, "drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp")
+    if not pol:
+        errors.append("USB SLEEP HOLD GUARD: missing Sm8750Policy.cpp in elden patch (Pitfall #64)")
+    else:
+        pol_added = _active_diff_code(pol, added_only=True)
+        for tok in (
+            "syncUsbSleepHold",
+            "createPMAssertion",
+            "org.elden.policy.usbhost-dock",
+            "cancelSystemSleep",
+            "sm8750-policy-usb-sleep-hold",
+            "sm8750-policy-display-sleep-seq",
+            "Sm8750UsbHost",
+            "Sm8750Dp",
+        ):
+            if tok not in pol_added:
+                errors.append(f"USB SLEEP HOLD GUARD: Sm8750Policy.cpp missing '{tok}' (Pitfall #64)")
+    usb = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
+    if not usb or "messageClients(kIOMessageServicePropertyChange" not in _active_diff_code(usb, added_only=True):
+        errors.append("USB SLEEP HOLD GUARD: Sm8750UsbHost.cpp missing messageClients notification on role change (Pitfall #64)")
+    dp = _extract_patch_section(patch_text, "drivers/soc/dp/Sm8750Dp.cpp")
+    if not dp or "messageClients(kIOMessageServicePropertyChange" not in _active_diff_code(dp, added_only=True):
+        errors.append("USB SLEEP HOLD GUARD: Sm8750Dp.cpp missing messageClients notification on AltMode/HPD change (Pitfall #64)")
+    bth = _extract_patch_section(patch_text, "drivers/soc/bluetooth/BtBringup.h")
+    if not bth:
+        errors.append("BT PARK GUARD: missing BtBringup.h in elden patch (Pitfall #64)")
+    else:
+        bth_added = _active_diff_code(bth, added_only=True)
+        for tok in ("bool parkAllowed = true", "p.chipSleeping = true;"):
+            if tok not in bth_added:
+                errors.append(f"BT PARK GUARD: BtBringup.h missing '{tok}' (Pitfall #64)")
+    btc = _extract_patch_section(patch_text, "drivers/soc/bluetooth/Sm8750Bluetooth.cpp")
+    if not btc:
+        errors.append("BT PARK GUARD: missing Sm8750Bluetooth.cpp in elden patch (Pitfall #64)")
+    else:
+        btc_added = _active_diff_code(btc, added_only=True)
+        for tok in ('"sm8750-bt-park"', '"sm8750_bt_park"', "sysctlBtPark"):
+            if tok not in btc_added:
+                errors.append(f"BT PARK GUARD: Sm8750Bluetooth.cpp missing '{tok}' (Pitfall #64)")
     return errors
 
 

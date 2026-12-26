@@ -485,6 +485,42 @@ index 0000000..45b704e
 +reboot_reason_offset = 0x48
 +reboot_reason_shift = 1
 +reboot_mode_bootloader = 0x02
+diff --git a/boards/elden/elden.dts b/boards/elden/elden.dts
+new file mode 100644
+index 0000000..2f88ea1
+--- /dev/null
++++ b/boards/elden/elden.dts
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Board device-tree reservations for Lenovo Legion Y700 Gen 4 (TB322FC / elden / SM8750P).
++// Derived from verified TB322FC vendor_dtb_06.dts, dtbo_51.dts, and live ABL reserved-memory FDT.
++/dts-v1/;
++/include/ "sm8750.dtsi"
++/ {
++    model = "Lenovo Legion Y700 Gen 4";
++    compatible = "lenovo,elden", "qcom,sm8750p", "qcom,sm8750";
++    memory@0 {
++        device_type = "memory";
++        // Placeholder: DarwinLoader takes the RAM from ABL's live device tree at boot.
++        /* XNU_RAM_REG */
++    };
++    reserved-memory {
++        #address-cells = <2>;
++        #size-cells = <2>;
++        ranges;
++        ramoops@c2000000 { compatible = "ramoops"; reg = <0 0xc2000000 0 0x400000>; no-map; };
++        framebuffer@fc800000 { reg = <0 0xfc800000 0 0x2b00000>; no-map; };
++        gunyah-hyp@80000000 { reg = <0 0x80000000 0 0x1200000>; no-map; };
++    };
++};
++&cpu0 { unixnu,cluster-type = "E"; };
++&cpu1 { unixnu,cluster-type = "E"; };
++&cpu2 { unixnu,cluster-type = "E"; };
++&cpu3 { unixnu,cluster-type = "E"; };
++&cpu4 { unixnu,cluster-type = "E"; };
++&cpu5 { unixnu,cluster-type = "E"; };
++&cpu6 { unixnu,cluster-type = "P"; };
++&cpu7 { unixnu,cluster-type = "P"; };
 diff --git a/boards/elden/gop.toml b/boards/elden/gop.toml
 new file mode 100644
 index 0000000..53cf8f4

@@ -527,6 +527,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     for rel_build in (
         "tools/EldenOta/build_elden_ota.sh",
         "tools/EldenHaptics/build_elden_haptic.sh",
+        "tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh",
     ):
         if not (repo_root / rel_build).is_file():
             errors.append(f"Missing required companion tool build script: {rel_build}")
@@ -582,7 +583,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             if phrase in txt:
                 errors.append(f"{rel}: stale status marker '{phrase}'")
 
-    for extra_md in ("SECURITY.md", "CONTRIBUTING.md", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md"):
+    for extra_md in ("SECURITY.md", "CONTRIBUTING.md", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", "docs/FIRST_INSTALL.md", "docs/TROUBLESHOOTING.md"):
         ep = repo_root / extra_md
         if ep.is_file():
             errors.extend(check_markdown_links(ep, repo_root))
@@ -646,6 +647,8 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             errors.extend(_vr.check_aw88461_audio_patch(patch_all))
             errors.extend(_vr.check_turnip_metal_texture_usage_patch(patch_all))
             errors.extend(_vr.check_camera_auto_rotate_patch(patch_all))
+            errors.extend(_vr.check_build_board_forwarding_patch(patch_all))
+            errors.extend(_vr.check_usb_sleep_hold_and_bt_park_patch(patch_all))
         launchd_roots = [repo_root / "scripts", repo_root / "tools"]
         if workspace_root is not None:
             launchd_roots.append(workspace_root.resolve() / "elden-9008/scripts")

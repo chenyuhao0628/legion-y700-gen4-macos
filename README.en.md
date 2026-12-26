@@ -8,7 +8,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 **No Bootloader Unlock Needed · Keeps Stock Green Lock · Lossless One-Command Return to Android**
 
-[中文](README.md) · [Highlights](#why-run-it) · [What Works](#whats-working) · [Get Started](#how-to-get-started) · [FAQ](#faq) · [Companion Tools (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Developer Guide](docs/DEVELOPERS.md)
+[中文](README.md) · [Highlights](#why-run-it) · [What Works](#whats-working) · [Get Started](#how-to-get-started) · [First-Time Install](docs/FIRST_INSTALL.md) · [Companion Tools (Releases)](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Developer Guide](docs/DEVELOPERS.md)
 
 <table>
   <tr>
@@ -69,6 +69,7 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 - **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for refresh rate, 80% / bypass charging, 4-level flashlight, rotation lock, live dual-port wattage & temperature.
 - **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens with zero Accessibility popups.
 - **EldenOta** ([tools/EldenOta](tools/EldenOta)): Safe on-device `BOOT.BIN` updater & one-command rollback — no 9008 cable needed for daily updates.
+- **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)): Power-key instant lock curtain, `s2idle` handshake, and display-only sleep daemon when docked or when system sleep is disabled.
 - **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)) & **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)): Touch-friendly PIN lockscreen and dual linear-motor haptics utility.
 
 ---
@@ -78,8 +79,8 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 - A **Lenovo Legion Y700 Gen 4 (`TB322FC`)** and a data-capable USB-C cable;
 - A computer (macOS, Windows, or Linux to stage & flash; Linux or Docker if compiling the kernel locally from source);
 - **Storage & ZUXOS versions**: Full-stack hardware testing was done on **16+512 · ZUXOS `1.5.10.096`**.
-  - **12+256 models**: The 15 protected system partitions match the 512 GB model — just adjust the macOS partition sector offsets for 256 GB (reference table in [Troubleshooting](docs/TROUBLESHOOTING.md#qdl-xml-lba)).
-  - **Newer ZUXOS builds** (e.g. Android 16 `.259` / `.358`): TB322FC has no rollback-index downgrade block, so you can either 9008 full-flash stock ZUXOS `1.5.10.096` or adapt directly on your current build after checking your stock key (see [Troubleshooting](docs/TROUBLESHOOTING.md#avb-rollback-index)).
+  - **12+256 & 16+512 automatic GPT carving**: The 15 protected system partitions are identical on both SKUs — run `scripts/elden_gpt_carve.py` on your backed-up `gpt_main0.bin` to safely carve 512 GB (447.74 GiB) or 256 GB (209.40 GiB) macOS partitions (see [First-Time Install](docs/FIRST_INSTALL.md)).
+  - **Newer ZUXOS builds** (e.g. Android 16 `.259` / `.358`, which use a Lenovo OEM AVB key): TB322FC has no rollback-index downgrade fuse block — 9008 full-flash official AOSP-`testkey` ZUXOS `1.1.11.073` (or `1.5.10.096`), then choose either locked-BL green boot (`--match-reference-rollback`) or BL unlock (see [First-Time Install](docs/FIRST_INSTALL.md) and [Troubleshooting](docs/TROUBLESHOOTING.md#avb-rollback-index)).
 - Back up your factory `boot_a`, `vbmeta_a`, and LUN0 partition table before starting, and keep battery ≥ 50% when flashing (built-in safety gates block accidental writes to protected partitions).
 
 ---
@@ -92,12 +93,16 @@ Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this pro
 
 ```text
 Help me set up or update native macOS (v0.15.0 / 1dad30f0) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
-Read docs/TROUBLESHOOTING.md, SECURITY.md, docs/DEVELOPERS.md, and config/elden_config.toml first, run read-only checks (scripts/elden-sign-boot.py inspect and scripts/check_firmware_pins.py) to confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and walk me through building, verifying, and updating step by step.
+Read docs/FIRST_INSTALL.md, docs/TROUBLESHOOTING.md, SECURITY.md, docs/DEVELOPERS.md, and config/elden_config.toml first, and run read-only checks first:
+- python3 scripts/elden-sign-boot.py inspect <boot_a.img>
+- python3 scripts/elden_gpt_carve.py --gpt-main <gpt_main0.bin> --inspect-only
+- python3 scripts/check_firmware_pins.py --fw-root <fw-dir> --require-video --require-audio
+Confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and walk me through building, verifying, and flashing step by step.
 ```
 
 ### Option 2: DIY Source Build & CLI Commands
 
-Just want the companion apps? Download them from [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases). To build and flash manually from source, expand the commands below:
+> **First-Time Installers Read First**: Stock LUN0 only has `sda1..sda16` — **never run `scripts/flash_esp.sh` before carving `sda17..sda19`** (it would write into Android `userdata`). Follow **[`docs/FIRST_INSTALL.md`](docs/FIRST_INSTALL.md)** (`scripts/elden_gpt_carve.py` + `scripts/prepare_stage2b.py`) for your initial Stage 2B install; Step 3 below is for updates on an already-partitioned tablet.
 
 <details>
 <summary><b>Expand manual build, flash, and lossless Android restore commands</b></summary>
@@ -121,7 +126,7 @@ Just want the companion apps? Download them from [Releases](https://github.com/c
    scripts/flash_esp.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip
    ```
    > Enter 9008 mode: power off completely (hold Power + Vol− ~10 s), then hold **only Vol+** while plugging into the long-edge USB-C port for 3–5 s.
-4. **Restore stock Android losslessly anytime**:
+4. **Restore stock Android losslessly anytime** (pass `--expected-rollback-index 1738713600` for `.073` or `--allow-stock-oem` for `.259`/`.358` OEM backups):
    ```bash
    scripts/restore_android_boot.sh --boot-img <stock-boot_a.img> [--restore-gpt <stock-gpt_main0.bin>]
    ```
@@ -145,6 +150,6 @@ Just want the companion apps? Download them from [Releases](https://github.com/c
 
 ## Developer Docs & Credits
 
-- Hardware contracts, build pipeline, and automated safety gates: [Developer Guide](docs/DEVELOPERS.md) · [Safety Redlines](SECURITY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [USB Debug Spec](docs/USB_HOST_DEBUG_SPEC.md)
+- Hardware contracts, build pipeline, and automated safety gates: [First-Time Install](docs/FIRST_INSTALL.md) · [Developer Guide](docs/DEVELOPERS.md) · [Safety Redlines](SECURITY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [USB Debug Spec](docs/USB_HOST_DEBUG_SPEC.md)
 - Built on the shoulders of **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** and the UniXNU / Snapdragon SM8750 community.
 - Original scripts, companion tools, and patches are licensed under **BSD-2-Clause-Patent** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).

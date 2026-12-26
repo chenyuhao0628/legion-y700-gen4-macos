@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Install to /Library/LaunchDaemons/org.elden.powerkey-sleep.plist (root:wheel, 0644). -->
+<!-- Event-driven Sm8750Policy power-key lock/display-sleep/s2idle daemon (<1 ms wakeup, 0% idle CPU). -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>org.elden.powerkey-sleep</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/elden-powerkey-sleep</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>

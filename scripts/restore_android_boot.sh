@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Safely restore verified stock Android/ZUI boot_a (LUN4: 113318+24576, rb=0) with post-flash readback check.
-# Optionally also restore your original LUN0 GPT backup (to reclaim macos_esp/macos_nvram/macos back into stock userdata).
+# Safely restore verified stock Android/ZUXOS boot_a (LUN4: 113318+24576) with post-flash readback check.
+# Supports default ZUXOS 1.5.10.096 (rb=0, AOSP testkey), ZUXOS 1.1.11.073 (--expected-rollback-index 1738713600),
+# and OEM-signed ZUXOS 1.5.10.259/.358 backups (--allow-stock-oem, when tablet vbmeta_a/super match or BL is unlocked).
+# Optionally also restore your original LUN0 GPT backup (LBA 0..5 + backup GPT only; LBA 6+ untouched).
 #
 # Usage:
 #   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img --dry-run
-#   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img
+#   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img [--expected-rollback-index 1738713600] [--allow-stock-oem]
 #   ./scripts/restore_android_boot.sh --boot-img /path/to/stock_boot_a.img --restore-gpt /path/to/gpt_main0.bin [--gpt-backup /path/to/gpt_backup0.bin]
 set -euo pipefail
 
@@ -13,11 +15,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKDIR="${ELDEN_WORKDIR:-$REPO_ROOT/work}"
 VERIFY="$SCRIPT_DIR/verify_release.py"
+SIGN_TOOL="$SCRIPT_DIR/elden-sign-boot.py"
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 STOCK_BOOT="${ELDEN_STOCK_BOOT:-$WORKDIR/boot.img}"
 EDL_SERIAL="${ELDEN_EDL_SERIAL:-}"
 GPT_MAIN=""
 GPT_BACKUP=""
+EXPECTED_RB=""
+ALLOW_STOCK_OEM=0
 
 DRY_RUN=0
 need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
@@ -28,9 +33,11 @@ while [[ $# -gt 0 ]]; do
     --boot-img) need_arg "$@"; STOCK_BOOT="$2"; shift 2 ;;
     --restore-gpt) need_arg "$@"; GPT_MAIN="$2"; shift 2 ;;
     --gpt-backup) need_arg "$@"; GPT_BACKUP="$2"; shift 2 ;;
+    --expected-rollback-index) need_arg "$@"; EXPECTED_RB="$2"; shift 2 ;;
+    --allow-stock-oem) ALLOW_STOCK_OEM=1; shift ;;
     --serial) need_arg "$@"; EDL_SERIAL="$2"; shift 2 ;;
     -h|--help)
-      sed -n '3,9p' "$0"
+      sed -n '3,11p' "$0"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -39,8 +46,48 @@ done
 
 [[ -f "$STOCK_BOOT" ]] || { echo "ERROR: stock boot.img not found at $STOCK_BOOT" >&2; exit 1; }
 
-echo "[1/3] Verifying stock boot.img AVB Green Lock invariants..."
-python3 "$VERIFY" --config "$CONFIG" --boot-a "$STOCK_BOOT"
+if [[ "$ALLOW_STOCK_OEM" -eq 0 && -z "$EXPECTED_RB" ]]; then
+  echo "[1/3] Verifying stock boot.img AVB Green Lock invariants (rb=0, AOSP testkey)..."
+  if ! python3 "$VERIFY" --config "$CONFIG" --boot-a "$STOCK_BOOT"; then
+    echo "  Hint: If restoring a genuine ZUXOS 1.1.11.073 backup (AOSP testkey, rb=1738713600), pass --expected-rollback-index 1738713600." >&2
+    echo "  Hint: If restoring a genuine OEM-signed ZUXOS 1.5.10.259/.358 backup (when device vbmeta_a matches or BL is unlocked), pass --allow-stock-oem." >&2
+    exit 1
+  fi
+else
+  echo "[1/3] Verifying stock boot.img cryptographic AVB signature & payload digest (allow_oem=${ALLOW_STOCK_OEM}, expected_rb=${EXPECTED_RB:-any})..."
+  python3 - "$SIGN_TOOL" "$STOCK_BOOT" "$ALLOW_STOCK_OEM" "$EXPECTED_RB" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+
+tool_path = Path(sys.argv[1])
+boot_path = Path(sys.argv[2])
+allow_oem = sys.argv[3] == "1"
+exp_rb = int(sys.argv[4], 0) if sys.argv[4] else None
+
+spec = importlib.util.spec_from_file_location("elden_sign_boot", tool_path)
+assert spec and spec.loader
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+info = mod.inspect_avb_boot(boot_path, expected_rollback_index=exp_rb)
+allowed_codes = {"pubkey_mismatch"} if allow_oem else set()
+fatal = [it for it in info["issues"] if it["code"] not in allowed_codes]
+if fatal or not info["signature_valid"] or not info["payload_hash_valid"]:
+    for it in fatal:
+        print(f"  [FAIL] [{it['code']}] {it['message']}", file=sys.stderr)
+    sys.exit("ERROR: stock boot.img failed structural or cryptographic AVB verification")
+print(
+    f"  AVB OK: size={info['size']} rb={info['rollback_index']} flags={info['flags']} "
+    f"loc={info['location']} pubkey_sha1={info['pubkey_sha1']} "
+    f"aosp_testkey={info['pubkey_matches_aosp_testkey']}"
+)
+if allow_oem and not info["pubkey_matches_aosp_testkey"]:
+    print(
+        "  [WARN] OEM-signed stock boot_a detected: ensure your tablet's vbmeta_a/super belong to "
+        "this same ZUXOS build (or Bootloader is unlocked) before booting Android."
+    )
+PY
+fi
 EXPECTED_SHA="$(shasum -a 256 "$STOCK_BOOT" | awk '{print $1}')"
 echo "  Verified stock boot.img SHA-256: $EXPECTED_SHA"
 
@@ -50,6 +97,7 @@ GPT_BACKUP_LBA=""
 GPT_BACKUP_SECTORS=0
 if [[ -n "$GPT_MAIN" ]]; then
   echo "[1b/3] Validating original LUN0 GPT backup ($GPT_MAIN)..."
+  mkdir -p "$WORKDIR"
   GPT_MAIN_SAFE="$WORKDIR/.verified_gpt0_lba0_5.bin"
   GPT_INFO="$(python3 - "$GPT_MAIN" "$GPT_BACKUP" "$GPT_MAIN_SAFE" <<'PY'
 import struct, sys, zlib
@@ -157,5 +205,5 @@ if [[ -n "$GPT_MAIN" ]]; then
   fi
 else
   echo "PASS ✅ Stock boot_a restored and verified byte-for-byte ($RB_SHA)."
-  echo "Note: If you carved macos_esp/macos_nvram/macos in Stage 2B and want to reclaim full 512 GB Android userdata, re-run with --restore-gpt <your_original_gpt_main0.bin>."
+  echo "Note: If you carved macos_esp/macos_nvram/macos in Stage 2B and want to reclaim full Android userdata, re-run with --restore-gpt <your_original_gpt_main0.bin>."
 fi

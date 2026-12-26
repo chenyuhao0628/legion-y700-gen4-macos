@@ -107,6 +107,7 @@ jobs:
           mkdir -p "$OUT"
           bash tools/EldenHaptics/build_elden_haptic.sh --out "$OUT/EldenHaptics"
           bash tools/EldenOta/build_elden_ota.sh --out "$OUT/EldenOta"
+          bash tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh --out "$OUT/EldenPowerKeySleep"
           bash tools/EldenStatus/build_elden_status.sh --out "$OUT/EldenStatus"
           SDK_MAJOR="$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)"
           echo "Detected macOS SDK major version: $SDK_MAJOR"

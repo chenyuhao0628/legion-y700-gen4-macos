@@ -2471,6 +2471,48 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         ext_sec = self._file_section("userland/camera-extension/ErhaiCameraExtension.m")
         self.assertIn("deg == 90u || deg == 180u", ext_sec)
 
+    def test_tools_build_board_forwarding_and_dpu_leak_guard(self) -> None:
+        """Pitfall #63: boards/elden/elden.dts + tools/build ERHAI_BOARD Docker forwarding + OnePlus panel/backlight binary leak guards."""
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_build_board_forwarding_patch(patch_all), [])
+        self.assertTrue(vr.check_build_board_forwarding_patch(""))
+        self.assertTrue((REPO_ROOT / "boards/elden/elden.dts").is_file())
+
+        # Binary BOOT.BIN guard must reject leaked OnePlus panel 'Tianma NT36532' or backlight 'ktz8866'
+        dpu_bl = [b"org.erhai.driver.Sm8750Dpu\x00", b"org.erhai.driver.Backlight\x00"]
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            clean_bin = td_p / "BOOT_OK.BIN"
+            clean_bin.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_safe", extra_blobs=dpu_bl))
+            errs_ok, _, _ = vr.check_boot_bin(clean_bin, self.cfg, "gpu_touch_wifi_usb_safe")
+            self.assertEqual(errs_ok, [])
+
+            bad_dpu = td_p / "BOOT.BIN"
+            bad_dpu.write_bytes(
+                build_synthetic_boot_bin(
+                    self.cfg, "gpu_touch_wifi_usb_safe", extra_blobs=dpu_bl + [b"Tianma NT36532\x00"]
+                )
+            )
+            errs_dpu, _, _ = vr.check_boot_bin(bad_dpu, self.cfg, "gpu_touch_wifi_usb_safe")
+            self.assertTrue(any("DISPLAY BOARD-LEAK REDLINE" in e for e in errs_dpu), errs_dpu)
+
+            bad_bl = td_p / "BOOT_BL.BIN"
+            bad_bl.write_bytes(
+                build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_safe", extra_blobs=dpu_bl + [b"ktz8866\x00"])
+            )
+            errs_bl, _, _ = vr.check_boot_bin(bad_bl, self.cfg, "gpu_touch_wifi_usb_safe")
+            self.assertTrue(any("BACKLIGHT BOARD-LEAK REDLINE" in e for e in errs_bl), errs_bl)
+
+    def test_usb_auto_sleep_hold_bt_park_sysctl_and_powerkey_tool_guards(self) -> None:
+        """Pitfall #64 (Issue #3): Sm8750Policy USB/DP auto-sleep hold, WCN7861 BT park sysctl/boot-arg, and EldenPowerKeySleep tool."""
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_usb_sleep_hold_and_bt_park_patch(patch_all), [])
+        self.assertTrue(vr.check_usb_sleep_hold_and_bt_park_patch(""))
+        self.assertEqual(vr.check_boot_arg_keys(["sm8750-bt-park=0", "sm8750-bt-park=1"]), [])
+        self.assertTrue((REPO_ROOT / "tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh").is_file())
+        self.assertTrue((REPO_ROOT / "tools/EldenPowerKeySleep/org.elden.powerkey-sleep.plist").is_file())
+        self.assertTrue((REPO_ROOT / "tools/EldenPowerKeySleep/install_powerkey_sleep.sh").is_file())
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

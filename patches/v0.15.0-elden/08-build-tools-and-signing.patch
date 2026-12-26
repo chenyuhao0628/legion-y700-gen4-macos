@@ -30,6 +30,172 @@ index a838400..df87924 100644
      watchdog = SimpleNamespace(ramoops_base=config["ramoops_base"], bark=30000, bite=32000,
                                 sequence="bark,bite,control,ping")
      return tools["shim"](work, fd_size, config, watchdog, main=ROOT / "boot/darwin/shim.c", appended_bytes=appended_bytes)
+diff --git a/tools/build b/tools/build
+index 5eca805..452f23a 100755
+--- a/tools/build
++++ b/tools/build
+@@ -122,6 +122,19 @@ def build_jobs(requested=None):
+     return str(requested)
+ 
+ 
++def _active_board_name():
++    return os.environ.get('ERHAI_BOARD', 'erhai')
++
++
++def _board_env_args():
++    extras = []
++    for k in ('ERHAI_BOARD', 'ELDEN_MODULES', 'ELDEN_AUDIO_AW88461', 'ELDEN_HIDPI_PORTRAIT', 'ELDEN_ALLOW_HAZARD'):
++        val = os.environ.get(k)
++        if val is not None:
++            extras.extend(['-e', f'{k}={val}'])
++    return extras
++
++
+ def in_container(output, inputs, image, script, *args):
+     jobs = build_jobs()
+     extra_mounts = []
+@@ -136,7 +149,8 @@ def in_container(output, inputs, image, script, *args):
+         '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs,
+         '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *extra_mounts, *compile_cache_args(inputs),
+         '-w', workdir, '-e', 'HOME=/build', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'SOURCE_DATE_EPOCH=1794009600',
+-        '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', image, 'python3', str(Path('/project/tools/build-support') / script), *args)
++        '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', *_board_env_args(),
++        image, 'python3', str(Path('/project/tools/build-support') / script), *args)
+ 
+ 
+ def display_abi_version():
+@@ -580,6 +594,10 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
+         'desktop_collection': PIN['desktop_collection'],
+         'mac17j_segments': PIN['mac17j_segments'],
+     }
++    if _active_board_name() != 'erhai' or os.environ.get('ELDEN_MODULES'):
++        meta['erhai_board'] = _active_board_name()
++        meta['elden_modules'] = os.environ.get('ELDEN_MODULES', '')
++        meta['elden_audio_aw88461'] = os.environ.get('ELDEN_AUDIO_AW88461', '')
+     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+     files = [
+         REPO / 'tools/build-support/collection.py',
+@@ -940,7 +958,8 @@ def _layout_names():
+ 
+ 
+ def firmware_version(esp, board_config=None):
+-    board_config = board_config or REPO / 'boards/erhai/board.toml'
++    bname = _active_board_name()
++    board_config = board_config or (REPO / f'boards/{bname}/board.toml')
+     board_cfg = tomllib.loads(board_config.read_text())
+     layout = _layout_names()
+     fw_board = {
+@@ -952,8 +971,11 @@ def firmware_version(esp, board_config=None):
+         'esp_name': layout['ESP_NAME'],
+         'linux_rootfs_name': layout.get('LINUX_ROOTFS_NAME') if esp else None,
+     }
++    if bname != 'erhai':
++        fw_board['board_name'] = bname
+     version = hashlib.sha256(json.dumps([esp, PIN['container'], fw_board], sort_keys=True).encode())
+-    files = ['pins/firmware.lock.toml', 'firmware/vendor/erhai/SecParti.cfg', 'boards/erhai/erhai.dts',
++    board_dts_rel = f'boards/{bname}/{bname}.dts' if (REPO / f'boards/{bname}/{bname}.dts').is_file() else 'boards/erhai/erhai.dts'
++    files = ['pins/firmware.lock.toml', 'firmware/vendor/erhai/SecParti.cfg', board_dts_rel,
+              'tools/fw-prepare-diagnostic.py', 'tools/fw-stage-profile.py', 'tools/boot-stage-darwin.py',
+              'tools/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
+              'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'boot/guard/boot_guard.h',
+@@ -977,7 +999,8 @@ def firmware_version(esp, board_config=None):
+     return version.hexdigest()
+ 
+ 
+-def firmware(output, inputs, esp=False, board_config=REPO / 'boards/erhai/board.toml'):
++def firmware(output, inputs, esp=False, board_config=None):
++    board_config = board_config or (REPO / f'boards/{_active_board_name()}/board.toml')
+     src = output / 'firmware-inputs'
+     src.mkdir(parents=True, exist_ok=True)
+     # Both FD variants share the pinned source checkouts.
+@@ -1053,7 +1076,7 @@ def build_firmware(output, inputs, src, esp, board_config):
+     jobs = build_jobs()
+     run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+         '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{build}:/build',
+-        '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
++        '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'JOBS={jobs}', *_board_env_args(), image,
+         'bash', '/project/tools/fw-compile-diagnostic.sh')
+     with tempfile.TemporaryDirectory(dir=output) as publication:
+         for path, built in products:
+@@ -1126,11 +1149,18 @@ def merge_boot_args(args, extra):
+ 
+ def boot_parts_version():
+     """What the ESP loader and the board DTB are compiled from, including the ESP firmware the loader is sized for."""
+-    state = hashlib.sha256(json.dumps([PIN['container']['image'], firmware_version(True)]).encode())
++    bname = _active_board_name()
++    meta = [PIN['container']['image'], firmware_version(True)] + ([bname] if bname != 'erhai' else [])
++    state = hashlib.sha256(json.dumps(meta).encode())
++    board_paths = [REPO / 'boards/erhai/erhai.dts', REPO / 'boards/erhai/PanelReset.h']
++    if bname != 'erhai':
++        for extra in (REPO / f'boards/{bname}/{bname}.dts', REPO / f'boards/{bname}/board.toml', REPO / f'boards/{bname}/gop.toml'):
++            if extra.is_file():
++                board_paths.append(extra)
+     product_cache_tools()['hash_paths'](state, REPO, [
+         REPO / 'tools/boot-build-kc.py', REPO / 'tools/boot-build-diagnostics.py', REPO / 'boot/darwin/shim.c',
+         REPO / 'boot/diagnostic', REPO / 'firmware/diagnostic', REPO / 'pins/firmware.lock.toml',
+-        REPO / 'boards/erhai/erhai.dts', REPO / 'boards/erhai/PanelReset.h', REPO / 'boot/adt/dts'])
++        *board_paths, REPO / 'boot/adt/dts'])
+     return state.hexdigest()
+ 
+ 
+@@ -1149,7 +1179,7 @@ def boot_parts(output, inputs):
+     run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+         '-v', f'{output / "erhai-esp.fd"}:/firmware.fd:ro', '-v', f'{directory}:/parts', '-v', f'{REPO}:/project:ro',
+         '-e', 'HOME=/parts', '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+-        container_image(inputs, directory), 'python3', '-c',
++        *_board_env_args(), container_image(inputs, directory), 'python3', '-c',
+         'import runpy, sys; from pathlib import Path; '
+         'runpy.run_path("/project/tools/boot-build-kc.py")["compile_esp_parts"](Path(sys.argv[1]), Path(sys.argv[2]))',
+         '/firmware.fd', '/parts')
+@@ -1298,7 +1328,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
+                 '--memory', '14g', '--memory-swap', '20g', '--cpus', build_jobs(), '-v', f'{output}:{output}:ro',
+                 '-v', f'{stage}:{stage}', '-v', f'{REPO}:{REPO}:ro', *mounts, '-w', output, '-e', f'HOME={stage}',
+                 '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', '-e', f'PROJECT_REVISION={revision}',
+-                '-e', 'PYTHONDONTWRITEBYTECODE=1', container_image(inputs, directory), 'python3', *command)
++                '-e', 'PYTHONDONTWRITEBYTECODE=1', *_board_env_args(), container_image(inputs, directory), 'python3', *command)
+         published = publish_boot(stage, output, filename, esp)
+     print(published)
+ 
+@@ -1329,7 +1359,7 @@ def graphics_compile(output, inputs, script, image):
+         *compile_cache_args(inputs), '-w', '/build', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
+         '-e', 'MACOS_SDK=/macos-sdk', '-e', f'TOOLCHAIN={image} {PIN["mac_sdk"]["settings_sha256"]}',
+         '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
+-        image, 'python3', str(Path('/project/tools/build-support') / script))
++        *_board_env_args(), image, 'python3', str(Path('/project/tools/build-support') / script))
+ 
+ 
+ def graphics_versions(*, image=''):
+diff --git a/tools/build-support/audio.py b/tools/build-support/audio.py
+index 057cdfe..0ca0301 100644
+--- a/tools/build-support/audio.py
++++ b/tools/build-support/audio.py
+@@ -4,6 +4,7 @@
+ import ast
+ import hashlib
+ import json
++import os
+ import re
+ import runpy
+ import sys
+@@ -108,9 +109,18 @@ def compiler_inputs(group=None):
+     # the macOS/iOS SDK headers, the desktop collection display ABI, and shared driver headers.
+     pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
+     meta = {k: pin[k] for k in KERNEL_BUILD_KEYS}
++    board_name = os.environ.get('ERHAI_BOARD', 'erhai')
++    if board_name != 'erhai':
++        meta['erhai_board'] = board_name
+     digest = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
++    board_extra = []
++    if board_name != 'erhai':
++        for cand in (PROJECT / f'boards/{board_name}/board.toml', PROJECT / f'boards/{board_name}/gop.toml'):
++            if cand.is_file():
++                board_extra.append(cand)
+     paths = [
++        *board_extra,
+         PROJECT / 'pins/kernel.lock.toml',
+         PROJECT / 'tools/build-support/kernel.py',
+         PROJECT / 'tools/build-support/kdk-headers.py',
 diff --git a/tools/build-support/collection.py b/tools/build-support/collection.py
 index cce3f9f..4729411 100644
 --- a/tools/build-support/collection.py
@@ -236,26 +402,46 @@ index a889d62..f3d6b6f 100644
                      work / 'ErhaiSensorsBoard.h'], check=True)
      build['graphics_compile'](output, inputs, 'rotate.py', build['container_image'](inputs, output))
      temp = work / 'install.tar.tmp'
+diff --git a/tools/build-support/utilities.py b/tools/build-support/utilities.py
+index 9db0346..57ec49b 100644
+--- a/tools/build-support/utilities.py
++++ b/tools/build-support/utilities.py
+@@ -88,6 +88,7 @@ def version():
+             'esp_label': board.get('boot', {}).get('menu', {}).get('esp_label') or layout['ESP_NAME'],
+         },
+         'erhaistatus': erhaistatus_pin(),
++        **({'erhai_board': os.environ['ERHAI_BOARD']} if os.environ.get('ERHAI_BOARD', 'erhai') != 'erhai' else {}),
+     }
+     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
 diff --git a/tools/elden-sign-boot.py b/tools/elden-sign-boot.py
 new file mode 100755
-index 0000000..0e88925
+index 0000000..5621626
 --- /dev/null
 +++ b/tools/elden-sign-boot.py
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,539 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
-+"""Route 1 (Locked Bootloader / Verified Green) AVB v1.0 boot_a signer & strict guard for TB322FC (elden).
++"""Route 1 (Locked Bootloader / Verified Green) AVB v1.0 boot_a inspector, verifier & signer for TB322FC (elden).
 +
-+Hard safety invariants enforced on both sign and verify:
++Hard safety invariants enforced on sign (and verify by default):
 +  - Partition size MUST be exactly 100,663,296 bytes (96 MiB = LUN4:113318+24576).
 +  - Algorithm MUST be SHA256_RSA4096 (alg=2) with AOSP testkey SHA-1 2597c218aae470a130f61162feaae70afd97f011.
-+  - rollback_index MUST equal 0 (refuses > 0 to prevent permanently raising RPMB anti-rollback floor!).
-+  - flags MUST equal 0 and rollback_index_location MUST equal 0 (chained by vbmeta parent location 3).
++  - flags MUST equal 0 and footer rollback_index_location MUST equal 0 (chained by vbmeta parent location 3).
++  - Default rollback_index is 0 (ZUXOS 1.5.10.096 baseline). Never sign a rollback_index higher than the device's
++    stock reference boot_a. Use --match-reference-rollback to inherit a non-zero stock rollback_index (e.g. 1738713600
++    on Android 16 ZUXOS 1.5.10.259/.358) only when the stock reference itself is AOSP testkey-signed.
 +  - Hash descriptor digest MUST match payload bytes, and boot properties MUST match reference stock boot.img.
++
++Diagnostic behavior:
++  - `inspect` and `verify` parse and display ALL metadata fields (including pubkey_sha1, signature validity,
++    rollback_index, and boot props) instead of aborting early on the first mismatch, and print actionable hints.
 +"""
++from __future__ import annotations
++
 +import argparse
 +import hashlib
-+import math
++import json
 +from pathlib import Path
 +import struct
 +import sys
@@ -270,6 +456,7 @@ index 0000000..0e88925
 +EXPECTED_LOCATION = 0
 +EXPECTED_ALG = 2  # AVB_ALGORITHM_TYPE_SHA256_RSA4096
 +BLOCK_SIZE = 4096
++TROUBLESHOOTING_REF = "docs/TROUBLESHOOTING.md#avb-rollback-index"
 +
 +
 +def round_up(val: int, align: int) -> int:
@@ -288,28 +475,117 @@ index 0000000..0e88925
 +    return struct.pack(">II", 4096, n0inv) + n_bytes + rr
 +
 +
-+def parse_avb_boot(path: Path) -> dict:
++def _issue(code: str, message: str, hint: str) -> dict:
++    return {"code": code, "message": message, "hint": hint}
++
++
++def inspect_avb_boot(
++    path: Path,
++    expected_rollback_index: int | None = EXPECTED_ROLLBACK_INDEX,
++) -> dict:
++    """Parse an Android boot_a AVB v1.0 image without early-exiting on policy mismatches.
++
++    Always populates as much metadata as structurally readable (especially rollback_index,
++    pubkey_sha1, pubkey_matches_aosp_testkey, signature_valid, payload_hash_valid, and props)
++    and records every violation with an actionable troubleshooting hint in `issues`.
++    """
 +    data = path.read_bytes()
 +    size = len(data)
++    issues: list[dict] = []
++
++    info: dict = {
++        "path": str(path),
++        "size": size,
++        "sha256": hashlib.sha256(data).hexdigest(),
++        "original_image_size": None,
++        "vbmeta_offset": None,
++        "vbmeta_size": None,
++        "algorithm": None,
++        "rollback_index": None,
++        "flags": None,
++        "location": None,
++        "pubkey_sha1": None,
++        "pubkey_matches_aosp_testkey": False,
++        "signature_valid": False,
++        "payload_hash_valid": False,
++        "props": {},
++        "boot_hash": None,
++        "issues": issues,
++        "passed": False,
++    }
++
 +    if size != PARTITION_BYTES:
-+        raise ValueError(f"Unexpected boot image size {size} (expected {PARTITION_BYTES})")
++        issues.append(_issue(
++            "partition_size_mismatch",
++            f"Unexpected boot image size {size} (expected {PARTITION_BYTES})",
++            "TB322FC boot_a is exactly 96 MiB (24576 x 4096B sectors on LUN4). "
++            "Verify you dumped the full raw boot_a partition rather than a truncated or unpacked image.",
++        ))
++
++    if size < 64:
++        issues.append(_issue(
++            "image_too_small",
++            f"Image is too small ({size} bytes) to hold an AVB footer",
++            "Re-dump the full 96 MiB boot_a partition from the tablet via EDL/9008.",
++        ))
++        return info
++
 +    footer = data[-64:]
 +    if footer[:4] != b"AVBf":
-+        raise ValueError("Missing AVBf footer")
++        issues.append(_issue(
++            "missing_avb_footer",
++            "Missing AVBf footer",
++            "This image does not have an Android Verified Boot (AVB) footer at the end of the 96 MiB partition. "
++            "Locked-BL green boot requires a signed AVB boot_a image.",
++        ))
++        return info
++
 +    f_maj, f_min, orig_size, vb_off, vb_len = struct.unpack_from(">IIQQQ", footer, 4)
++    info["original_image_size"] = orig_size
++    info["vbmeta_offset"] = vb_off
++    info["vbmeta_size"] = vb_len
++
 +    if (f_maj, f_min) != (1, 0):
-+        raise ValueError(f"Unsupported footer version {f_maj}.{f_min}")
++        issues.append(_issue(
++            "unsupported_footer_version",
++            f"Unsupported footer version {f_maj}.{f_min}",
++            "TB322FC ABL expects AVB footer v1.0.",
++        ))
++        return info
++
 +    if not (256 <= vb_len <= (1 << 20) and orig_size <= vb_off and vb_off + vb_len <= size - 64):
-+        raise ValueError("Invalid AVB footer bounds")
++        issues.append(_issue(
++            "invalid_footer_bounds",
++            f"Invalid AVB footer bounds (orig={orig_size}, vb_off={vb_off}, vb_len={vb_len}, size={size})",
++            "The AVB footer offsets point outside the image; the dump may be corrupted or truncated.",
++        ))
++        return info
++
 +    blob = data[vb_off : vb_off + vb_len]
 +    if blob[:4] != b"AVB0":
-+        raise ValueError("Missing AVB0 header")
++        issues.append(_issue(
++            "missing_avb0_header",
++            "Missing AVB0 header",
++            "VBMeta block referenced by AVB footer does not start with 'AVB0'.",
++        ))
++        return info
++
 +    auth_sz, aux_sz = struct.unpack_from(">QQ", blob, 12)
 +    alg = struct.unpack_from(">I", blob, 28)[0]
++    info["algorithm"] = alg
 +    if alg != EXPECTED_ALG:
-+        raise ValueError(f"Algorithm {alg} != SHA256_RSA4096 (2)")
++        issues.append(_issue(
++            "unexpected_algorithm",
++            f"Algorithm {alg} != SHA256_RSA4096 (2)",
++            "TB322FC Route 1 green-lock expects SHA256_RSA4096 (alg=2).",
++        ))
 +    if 256 + auth_sz + aux_sz > len(blob):
-+        raise ValueError("AVB auth/aux extends past metadata")
++        issues.append(_issue(
++            "avb_block_overflow",
++            "AVB auth/aux extends past metadata",
++            "Corrupt AVB metadata block; re-dump boot_a and check transfer integrity.",
++        ))
++        return info
 +
 +    auth = blob[256 : 256 + auth_sz]
 +    aux = blob[256 + auth_sz : 256 + auth_sz + aux_sz]
@@ -319,77 +595,170 @@ index 0000000..0e88925
 +    rb = struct.unpack_from(">Q", blob, 112)[0]
 +    flags, loc = struct.unpack_from(">II", blob, 120)
 +
-+    if flags != EXPECTED_FLAGS:
-+        raise ValueError(f"Refusing non-zero AVB flags={flags}")
-+    if loc != EXPECTED_LOCATION:
-+        raise ValueError(f"Refusing non-zero footer rollback_index_location={loc}")
-+    if rb != EXPECTED_ROLLBACK_INDEX:
-+        raise ValueError(f"REFUSING rollback_index={rb} (must be {EXPECTED_ROLLBACK_INDEX} to protect RPMB floor!)")
++    info["rollback_index"] = rb
++    info["flags"] = flags
++    info["location"] = loc
 +
 +    stored_hash = auth[h_off : h_off + h_len]
 +    signature = auth[s_off : s_off + s_len]
 +    pk = aux[pk_off : pk_off + pk_len]
-+    pk_sha1 = hashlib.sha1(pk).hexdigest()
-+    if pk_sha1 != EXPECTED_PUBKEY_SHA1:
-+        raise ValueError(f"Public key SHA-1 {pk_sha1} != expected testkey {EXPECTED_PUBKEY_SHA1}")
++    pk_sha1 = hashlib.sha1(pk).hexdigest() if pk else ""
++    pk_is_testkey = pk_sha1 == EXPECTED_PUBKEY_SHA1
++    info["pubkey_sha1"] = pk_sha1
++    info["pubkey_matches_aosp_testkey"] = pk_is_testkey
++
++    if flags != EXPECTED_FLAGS:
++        issues.append(_issue(
++            "nonzero_avb_flags",
++            f"Refusing non-zero AVB flags={flags}",
++            "Locked-BL green boot requires flags=0 (do not disable verification/hashtree flags).",
++        ))
++    if loc != EXPECTED_LOCATION:
++        issues.append(_issue(
++            "nonzero_rollback_location",
++            f"Refusing non-zero footer rollback_index_location={loc}",
++            "TB322FC boot_a footer must keep rollback_index_location=0 (parent vbmeta chains boot at location 3).",
++        ))
++
++    if not pk_is_testkey:
++        issues.append(_issue(
++            "pubkey_mismatch",
++            f"Public key SHA-1 {pk_sha1} != expected AOSP testkey {EXPECTED_PUBKEY_SHA1}",
++            "This boot_a is NOT signed with the standard AOSP testkey (2597c218...). "
++            "Check your vbmeta_a chain key or 9008 full-flash ZUXOS 1.5.10.096 (verified AOSP testkey green-lock baseline). "
++            f"See {TROUBLESHOOTING_REF}.",
++        ))
++
++    if expected_rollback_index is not None and rb != expected_rollback_index:
++        if pk_is_testkey and expected_rollback_index == 0 and rb > 0:
++            rb_hint = (
++                f"Good news: public key IS standard AOSP testkey ({EXPECTED_PUBKEY_SHA1[:12]}...), so locked-BL green boot is still viable! "
++                f"Your stock ZUXOS (typically Android 16 1.5.10.259/.358+) sets rollback_index={rb}, while this repo's default baseline "
++                f"(ZUXOS 1.5.10.096) uses 0. Two options: "
++                f"(A) Recommended / zero code edits: 9008 full-flash official ZUXOS 1.5.10.096 (TB322FC Gen4 has no rollback-index downgrade block; "
++                f"include matching GPT); OR "
++                f"(B) Stay on your current ZUXOS: pass --expected-rollback-index {rb} to verify and --match-reference-rollback to sign "
++                f"(never exceed your stock boot_a rollback_index), and sync any differing zap/vpu35 hashes. "
++                f"See {TROUBLESHOOTING_REF}."
++            )
++        else:
++            rb_hint = (
++                f"Got rollback_index={rb}, expected {expected_rollback_index}. Never sign a boot_a with a rollback_index "
++                f"higher than your tablet's stock boot_a. Check `inspect` output and see {TROUBLESHOOTING_REF}."
++            )
++        issues.append(_issue(
++            "rollback_index_mismatch",
++            f"REFUSING rollback_index={rb} (expected {expected_rollback_index} to protect rollback floor)",
++            rb_hint,
++        ))
 +
 +    signed_payload = blob[:256] + aux
 +    calc_hash = hashlib.sha256(signed_payload).digest()
 +    if calc_hash != stored_hash:
-+        raise ValueError("AVB header+aux SHA-256 mismatch")
++        issues.append(_issue(
++            "avb_header_hash_mismatch",
++            "AVB header+aux SHA-256 mismatch",
++            "VBMeta auth hash does not match header+aux bytes; the image may be corrupted or modified without re-signing.",
++        ))
 +
-+    n_bits = struct.unpack_from(">I", pk, 0)[0]
-+    if n_bits != 4096 or len(pk) != 1032:
-+        raise ValueError("Invalid RSA-4096 public key blob")
-+    pub = rsa.RSAPublicNumbers(65537, int.from_bytes(pk[8:520], "big")).public_key()
-+    pub.verify(signature, signed_payload, padding.PKCS1v15(), hashes.SHA256())
++    if len(pk) == 1032 and struct.unpack_from(">I", pk, 0)[0] == 4096:
++        try:
++            pub = rsa.RSAPublicNumbers(65537, int.from_bytes(pk[8:520], "big")).public_key()
++            pub.verify(signature, signed_payload, padding.PKCS1v15(), hashes.SHA256())
++            info["signature_valid"] = True
++        except Exception as exc:
++            issues.append(_issue(
++                "rsa_signature_invalid",
++                f"AVB RSA-4096 signature verification failed: {exc}",
++                "Embedded signature does not validate against the embedded public key.",
++            ))
++    else:
++        issues.append(_issue(
++            "invalid_pubkey_blob",
++            f"Invalid RSA-4096 public key blob (len={len(pk)})",
++            "Expected a 1032-byte AVB RSA-4096 public key structure.",
++        ))
 +
 +    desc = aux[desc_off : desc_off + desc_len]
 +    cur = 0
-+    props = {}
-+    hashes_map = {}
-+    while cur < len(desc):
++    props: dict[str, str] = {}
++    hashes_map: dict[str, dict] = {}
++    while cur + 16 <= len(desc):
 +        tag, flen = struct.unpack_from(">QQ", desc, cur)
++        if flen % 8 != 0 or cur + 16 + flen > len(desc):
++            issues.append(_issue(
++                "corrupt_descriptor",
++                f"Corrupt AVB descriptor at offset {cur} (tag={tag}, len={flen})",
++                "Re-dump boot_a and verify file integrity.",
++            ))
++            break
 +        d = desc[cur : cur + 16 + flen]
-+        if tag == 0:
++        if tag == 0 and len(d) >= 32:
 +            kl, vl = struct.unpack_from(">QQ", d, 16)
-+            k = d[32 : 32 + kl].decode("ascii")
-+            v = d[32 + kl + 1 : 32 + kl + 1 + vl].decode("ascii")
++            k = d[32 : 32 + kl].decode("ascii", "replace")
++            v = d[32 + kl + 1 : 32 + kl + 1 + vl].decode("ascii", "replace")
 +            props[k] = v
-+        elif tag == 2:
++        elif tag == 2 and len(d) >= 132:
 +            img_sz = struct.unpack_from(">Q", d, 16)[0]
-+            alg_name = d[24:56].rstrip(b"\0").decode("ascii")
-+            nl, sl, dl, hflags = struct.unpack_from(">IIII", d, 56)
-+            pname = d[132 : 132 + nl].decode("ascii")
++            alg_name = d[24:56].rstrip(b"\0").decode("ascii", "replace")
++            nl, sl, dl, _hflags = struct.unpack_from(">IIII", d, 56)
++            pname = d[132 : 132 + nl].decode("ascii", "replace")
 +            salt = d[132 + nl : 132 + nl + sl]
 +            digest = d[132 + nl + sl : 132 + nl + sl + dl]
 +            if alg_name != "sha256" or dl != 32:
-+                raise ValueError(f"Unsupported hash descriptor alg={alg_name}")
-+            actual = hashlib.sha256(salt + data[:img_sz]).digest()
-+            if actual != digest:
-+                raise ValueError(f"Payload hash mismatch for partition {pname}")
-+            hashes_map[pname] = {"size": img_sz, "salt": salt.hex(), "digest": digest.hex()}
++                issues.append(_issue(
++                    "unsupported_hash_alg",
++                    f"Unsupported hash descriptor alg={alg_name} (digest_len={dl})",
++                    "Expected SHA-256 (32-byte) boot hash descriptor.",
++                ))
++            else:
++                actual = hashlib.sha256(salt + data[:img_sz]).digest()
++                valid = actual == digest
++                if not valid:
++                    issues.append(_issue(
++                        "payload_hash_mismatch",
++                        f"Payload hash mismatch for partition {pname}",
++                        "boot payload bytes were modified without re-computing the AVB hash descriptor.",
++                    ))
++                hashes_map[pname] = {
++                    "size": img_sz,
++                    "salt": salt.hex(),
++                    "digest": digest.hex(),
++                    "valid": valid,
++                }
 +        cur += 16 + flen
 +
++    info["props"] = props
 +    if "boot" not in hashes_map:
-+        raise ValueError("Missing boot hash descriptor")
-+    if hashes_map["boot"]["size"] != orig_size:
-+        raise ValueError("Footer original_image_size != hash descriptor image_size")
++        issues.append(_issue(
++            "missing_boot_hash_descriptor",
++            "Missing boot hash descriptor",
++            "AVB aux descriptors do not contain a 'boot' hash descriptor.",
++        ))
++    else:
++        info["boot_hash"] = {
++            "size": hashes_map["boot"]["size"],
++            "salt": hashes_map["boot"]["salt"],
++            "digest": hashes_map["boot"]["digest"],
++        }
++        info["payload_hash_valid"] = bool(hashes_map["boot"]["valid"])
++        if hashes_map["boot"]["size"] != orig_size:
++            issues.append(_issue(
++                "orig_size_mismatch",
++                f"Footer original_image_size ({orig_size}) != hash descriptor image_size ({hashes_map['boot']['size']})",
++                "AVB footer and hash descriptor disagree on payload length.",
++            ))
 +
-+    return {
-+        "path": str(path),
-+        "size": size,
-+        "sha256": hashlib.sha256(data).hexdigest(),
-+        "original_image_size": orig_size,
-+        "vbmeta_offset": vb_off,
-+        "vbmeta_size": vb_len,
-+        "rollback_index": rb,
-+        "flags": flags,
-+        "location": loc,
-+        "pubkey_sha1": pk_sha1,
-+        "props": props,
-+        "boot_hash": hashes_map["boot"],
-+    }
++    info["passed"] = len(issues) == 0
++    return info
++
++
++def parse_avb_boot(path: Path, expected_rollback_index: int = EXPECTED_ROLLBACK_INDEX) -> dict:
++    info = inspect_avb_boot(path, expected_rollback_index=expected_rollback_index)
++    if not info["passed"]:
++        summary = "; ".join(it["message"] for it in info["issues"])
++        raise ValueError(summary)
++    return info
 +
 +
 +def make_prop_desc(key: str, val: str) -> bytes:
@@ -413,8 +782,23 @@ index 0000000..0e88925
 +    return struct.pack(">QQ", 2, len(body)) + body
 +
 +
-+def sign_boot(raw_path: Path, out_path: Path, key_path: Path, ref_path: Path) -> dict:
-+    ref = parse_avb_boot(ref_path)
++def sign_boot(
++    raw_path: Path,
++    out_path: Path,
++    key_path: Path,
++    ref_path: Path,
++    match_reference_rollback: bool = False,
++) -> dict:
++    if match_reference_rollback:
++        ref = inspect_avb_boot(ref_path, expected_rollback_index=None)
++        if not ref["passed"]:
++            summary = "; ".join(it["message"] for it in ref["issues"])
++            raise ValueError(f"Reference stock boot_a failed AVB validation: {summary}")
++        target_rb = int(ref["rollback_index"])
++    else:
++        ref = parse_avb_boot(ref_path, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
++        target_rb = EXPECTED_ROLLBACK_INDEX
++
 +    priv = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
 +    pk_blob = encode_avb_pubkey(priv.public_key())
 +    if hashlib.sha1(pk_blob).hexdigest() != EXPECTED_PUBKEY_SHA1:
@@ -447,7 +831,7 @@ index 0000000..0e88925
 +        h_off, h_len, s_off, s_len,
 +        pk_off, pk_len, 0, 0,
 +        desc_off, desc_len,
-+        EXPECTED_ROLLBACK_INDEX, EXPECTED_FLAGS, EXPECTED_LOCATION,
++        target_rb, EXPECTED_FLAGS, EXPECTED_LOCATION,
 +        release, b"\0" * 80,
 +    )
 +    assert len(header) == 256
@@ -473,44 +857,108 @@ index 0000000..0e88925
 +    out[-64:] = footer
 +    out_path.write_bytes(out)
 +
-+    # Mandatory self-verification
-+    verified = parse_avb_boot(out_path)
++    # Mandatory self-verification (rollback_index MUST match reference exactly)
++    verified = parse_avb_boot(out_path, expected_rollback_index=target_rb)
 +    if verified["props"] != ref["props"]:
 +        raise ValueError("Signed image props mismatch reference stock boot.img")
 +    return verified
 +
 +
-+def main():
-+    import json
++def _print_diagnostics(info: dict) -> None:
++    for it in info.get("issues", []):
++        print(f"FAIL [{it['code']}]: {it['message']}", file=sys.stderr)
++        if it.get("hint"):
++            print(f"  Hint: {it['hint']}", file=sys.stderr)
++
++
++def main() -> int:
 +    ap = argparse.ArgumentParser(description=__doc__)
 +    sub = ap.add_subparsers(dest="cmd", required=True)
-+    v = sub.add_parser("verify", help="Strictly verify a 96 MiB signed boot_a image")
++
++    i = sub.add_parser("inspect", help="Read-only full AVB inspection (never aborts early on rollback/key mismatch)")
++    i.add_argument("image", type=Path)
++
++    v = sub.add_parser("verify", help="Verify a 96 MiB signed boot_a image and show full diagnostics + hints")
 +    v.add_argument("image", type=Path)
 +    v.add_argument("--reference", type=Path, help="Optional stock boot.img to enforce identical props")
-+    s = sub.add_parser("sign", help="Sign a raw Android boot image for Route 1 locked BL (rb=0)")
++    v.add_argument(
++        "--expected-rollback-index",
++        type=int,
++        default=EXPECTED_ROLLBACK_INDEX,
++        help="Expected AVB rollback_index (default: 0 for ZUXOS 1.5.10.096; pass stock value e.g. 1738713600 on Android 16)",
++    )
++    v.add_argument(
++        "--match-reference-rollback",
++        action="store_true",
++        help="When --reference is supplied, expect rollback_index to match --reference instead of 0",
++    )
++
++    s = sub.add_parser("sign", help="Sign a raw Android boot image for Route 1 locked BL")
 +    s.add_argument("--input", type=Path, required=True)
 +    s.add_argument("--output", type=Path, required=True)
 +    s.add_argument("--key", type=Path, required=True)
 +    s.add_argument("--reference", type=Path, required=True)
++    s.add_argument(
++        "--match-reference-rollback",
++        action="store_true",
++        help="Inherit stock rollback_index from --reference (e.g. 1738713600 on Android 16) instead of requiring 0",
++    )
++
 +    args = ap.parse_args()
 +    try:
++        if args.cmd == "inspect":
++            info = inspect_avb_boot(args.image, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
++            print(json.dumps(info, indent=2))
++            if info["issues"]:
++                _print_diagnostics(info)
++            return 0
++
 +        if args.cmd == "verify":
-+            info = parse_avb_boot(args.image)
++            exp_rb = args.expected_rollback_index
++            ref_info = None
 +            if args.reference:
-+                ref = parse_avb_boot(args.reference)
-+                if info["props"] != ref["props"]:
-+                    raise ValueError("boot props differ from reference stock boot.img")
++                ref_info = inspect_avb_boot(
++                    args.reference,
++                    expected_rollback_index=None if args.match_reference_rollback else exp_rb,
++                )
++                if not ref_info["passed"]:
++                    print(json.dumps(ref_info, indent=2))
++                    _print_diagnostics(ref_info)
++                    return 1
++                if args.match_reference_rollback:
++                    exp_rb = int(ref_info["rollback_index"])
++
++            info = inspect_avb_boot(args.image, expected_rollback_index=exp_rb)
++            if ref_info and info["props"] != ref_info["props"]:
++                info["issues"].append(_issue(
++                    "props_mismatch",
++                    "boot props differ from reference stock boot.img",
++                    "Re-sign using the exact stock boot_a.img from this tablet as --reference.",
++                ))
++                info["passed"] = False
++
 +            print(json.dumps(info, indent=2))
-+        else:
-+            info = sign_boot(args.input, args.output, args.key, args.reference)
-+            print(json.dumps(info, indent=2))
++            if not info["passed"]:
++                _print_diagnostics(info)
++                return 1
++            return 0
++
++        info = sign_boot(
++            args.input,
++            args.output,
++            args.key,
++            args.reference,
++            match_reference_rollback=args.match_reference_rollback,
++        )
++        print(json.dumps(info, indent=2))
++        return 0
 +    except Exception as exc:
 +        print(f"FAIL: {exc}", file=sys.stderr)
-+        sys.exit(1)
++        return 1
 +
 +
 +if __name__ == "__main__":
-+    main()
++    raise SystemExit(main())
 diff --git a/tools/erhai-memory.py b/tools/erhai-memory.py
 index 1d69a58..12c939c 100644
 --- a/tools/erhai-memory.py
