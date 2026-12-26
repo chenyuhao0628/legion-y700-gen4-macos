@@ -70,6 +70,7 @@ for sc in \
   elden_identity.py \
   elden_powerkey_sleep.c \
   prepare_stage2b.py \
+  patch_invariants.py \
   verify_release.py \
   split_elden_patch.py \
   tablet_selfcheck.py \

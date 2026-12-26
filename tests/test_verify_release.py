@@ -344,14 +344,16 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         )
 
     def test_gop_shot_dimensions_match_elden_panel(self) -> None:
-        """Pitfall: Hardcoded OnePlus 3392x2400 dimensions in GopShot.h cause ENXIO ('no readable scanout')."""
+        """Pitfall #10: Hardcoded OnePlus 3392x2400 dimensions in GopShot.h / gop.toml cause ENXIO ('no readable scanout')."""
         w = self.cfg["device"]["display_width"]
         h = self.cfg["device"]["display_height"]
+        gop_toml = tomllib.loads((REPO_ROOT / "boards/elden/gop.toml").read_text())
+        u32 = gop_toml["arm-io"]["gop-display"]["u32"]
+        self.assertEqual((u32["framebuffer-width"], u32["framebuffer-height"]), (w, h))
         sec = self._file_section("userland/gop-shot/GopShot.h")
         self.assertIn(f"+#define GOP_SHOT_WIDTH {w}u", sec)
         self.assertIn(f"+#define GOP_SHOT_HEIGHT {h}u", sec)
-        ng = self._file_section("drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
-        self.assertIn("+    if (result != kIOReturnSuccess)", ng)
+        self._assert_host_suites_wired("gop_shot_host")
 
     def test_erhai_power_readonly_guards_present(self) -> None:
         """Pitfall: Unmodified ErhaiPower writes OPLUS charger/pump properties and crashes/risks elden PMIC."""
@@ -361,13 +363,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("ELDEN_POWER_READONLY", bat)
 
     def test_policy_screen_off_wakes_with_sleep_disabled(self) -> None:
-        """Pitfall: Checking !in.sleepOn before in.screen == Screen::off disables power-key display wake."""
-        pol = self._file_section("drivers/common/policy/Sm8750Policy/Policy.h")
-        idx_off = pol.find("if (in.screen == Screen::off)")
-        idx_sleep_added = pol.find("+    if (!in.sleepOn)")
-        self.assertNotEqual(idx_off, -1, "Policy.h hunk missing Screen::off branch")
-        self.assertNotEqual(idx_sleep_added, -1, "Policy.h must move !in.sleepOn below Screen::off")
-        self.assertLess(idx_off, idx_sleep_added, "Screen::off must precede !in.sleepOn")
+        """Pitfall #11: Policy.h Screen::off wake vs !in.sleepOn matrix is behaviorally enforced by policy_host."""
+        self._assert_host_suites_wired("policy_host")
 
     def test_board_toml_adsp_size_and_swapped_buttons(self) -> None:
         """Pitfall: OnePlus ADSP 0x05080000 overflows elden adspslpi_region (0x03a80000); Vol+/Vol- are swapped."""
@@ -668,37 +665,11 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertEqual(vr.check_compose_band_strict_zero_alloc(good_src), [])
 
     def test_aw99706_apply_clear_on_read_enforces_reread_and_persistent_fault_abort(self) -> None:
-        """Stage 4 N1 negative test: require single clear-on-read re-read AND persistent -5 abort before write."""
-        old_no_reread = (
-            "inline bool applyAw99706(Io &io, unsigned code, bool on, Aw99706State &s) {\n"
-            "    if (!io.read(0x12u, open) || !io.read(0x13u, shorted) || !io.read(0x10u, flags)) return false;\n"
-            "    if (open || shorted || flags) { s.lastError = -5; return false; }\n"
-            "    io.write(0x04u, wantHi);\n"
-            "}\n"
-        )
-        errs_old = vr.check_aw99706_apply_clear_on_read(old_no_reread)
-        self.assertTrue(any("re-read 0x12/0x13/0x10 once" in e for e in errs_old), f"Must reject missing re-read: {errs_old}")
-
-        unsafe_swallow = (
-            "inline bool applyAw99706(Io &io, unsigned code, bool on, Aw99706State &s) {\n"
-            "    io.read(0x12u, open); io.read(0x12u, open);\n"
-            "    io.write(0x04u, wantHi);\n"
-            "}\n"
-        )
-        errs_swallow = vr.check_aw99706_apply_clear_on_read(unsafe_swallow)
-        self.assertTrue(any("lastError = -5" in e for e in errs_swallow), f"Must reject swallowing persistent faults: {errs_swallow}")
-
-        good_apply = (
-            "inline bool applyAw99706(Io &io, unsigned code, bool on, Aw99706State &s) {\n"
-            "    if (!io.read(0x12u, open) || !io.read(0x13u, shorted) || !io.read(0x10u, flags)) return false;\n"
-            "    if (open || shorted || flags) {\n"
-            "        if (!io.read(0x12u, open) || !io.read(0x13u, shorted) || !io.read(0x10u, flags)) return false;\n"
-            "        if (open || shorted || flags) { s.failed = true; s.lastError = -5; return false; }\n"
-            "    }\n"
-            "    io.write(0x04u, wantHi);\n"
-            "}\n"
-        )
-        self.assertEqual(vr.check_aw99706_apply_clear_on_read(good_apply), [])
+        """Pitfall #17 behavioral guard: AW99706 clear-on-read wake latch & persistent -5 zero-write abort in backlight C++ suite."""
+        self._assert_host_suites_wired("backlight")
+        bl_test = self._file_section("drivers/board/erhai/backlight/tests/backlight.cpp")
+        self.assertIn("testAw99706WakeLatchClearOnRead", bl_test)
+        self.assertIn("lastError == -5 && st.observedShort", bl_test)
 
     def test_patch_contains_no_binary_diff_placeholders(self) -> None:
         """Catch: Binary diff placeholder stanzas ('Binary files ... differ') break plain `git apply`."""
@@ -867,7 +838,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertTrue(any("sm8750-sleep-state=3" in e for e in errs), f"Expected ss3 block without Sm8750Dpu bundle, got: {errs}")
 
     def test_dpu_cold_path_and_touch_cold_wake_reload_invariants(self) -> None:
-        """Pitfall #27 (Batch 4B-4): enforce portrait DPU 64 MiB slot_bytes, DpuCold retry, elden panel GPIOs, and ErhaiTouch cold-wake FW auto-reload."""
+        """Pitfall #27: elden panel board contract + C++ behavioral suites for DPU cold path/link & touch cold-wake reload."""
         board_toml = (REPO_ROOT / "boards/elden/board.toml").read_text()
         self.assertIn('model = "CSOT PP8807HB1-1"', board_toml)
         self.assertIn('vddio = "ldob12"', board_toml)
@@ -875,32 +846,13 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("vsn_gpio = 73", board_toml)
         self.assertIn("reset_gpio = 98", board_toml)
 
-        bh_sec = self._file_section("drivers/soc/display/dpu/board-header.py")
-        self.assertIn("needed_bytes = max_render_w * max_render_h * 4", bh_sec)
-        self.assertIn("if ph > pw:", bh_sec)
-
-        cold_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuCold.h")
-        self.assertIn("attempt", cold_sec)
-
-        touch_sec = self._file_section("drivers/board/erhai/touch/Nt36536.cpp")
-        self.assertIn("dpuColdEnabled", touch_sec)
-        self.assertIn("coldWakeReloadPending", touch_sec)
-        self.assertIn("kIOMessageSystemHasPoweredOn", touch_sec)
+        self._assert_host_suites_wired("display_cold_path", "display_cold_link", "touch_wake")
+        runner = (REPO_ROOT / "scripts/run_upstream_host_tests.sh").read_text()
+        self.assertIn("drivers/soc/display/dpu/board-header.py boards/elden/board.toml", runner)
 
     def test_night_shift_and_165hz_mode_switch_invariants(self) -> None:
-        """Batch 5A/5B: enforce 165 Hz same-pclk mode switch + rollback invariants (4-DSPP Night Shift merged in upstream v0.14.1)."""
-        sl_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuSlices.cpp")
-        self.assertIn("startDisplayFollow()", sl_sec)
-        self.assertIn("sm8750-dpu-mode", sl_sec)
-        self.assertIn("coldSwitchMode", sl_sec)
-
-        cold_sec = self._file_section("drivers/soc/display/Sm8750Dpu/DpuCold.h")
-        self.assertIn("samePixelClock", cold_sec)
-        self.assertIn("applyModeTiming", cold_sec)
-        self.assertIn("restoreModeTiming", cold_sec)
-
-        gop_sec = self._file_section("drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp")
-        self.assertIn("sm8750-dpu-mode", gop_sec)
+        """Batch 5A/5B: 165 Hz mode switch & 4-DSPP Night Shift enforced by C++ behavioral DPU host suites."""
+        self._assert_host_suites_wired("dpu_pcc_host", "dpu_refresh_host", "dpu_panel_host")
 
     def test_batch5g_elden_localization_and_power_readonly_invariants(self) -> None:
         """Pitfall #30 (Batch 5G): enforce 16:10 HiDPI, dual USB-C thermistors, ELDEN_POWER_READONLY in compile.py, and Lenovo identity."""
@@ -1896,15 +1848,9 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertNotIn(bad, locked_body, f"irqLiveLocked() must NEVER call {bad} while interrupts are disabled")
 
     def test_ufs_write_booster_runtime_only_and_resume_invariants(self) -> None:
-        """Pitfall #52 guard: NativeUfs WriteBooster must enforce runtime-only flags (0x0e/0x0f/0x10),
-        forbid WRITE DESCRIPTOR (0x02), run Hibern8 resume re-check without sticking gPolledOutstanding,
-        and gate native-ufs-wb in verify_release.py."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
-        self.assertEqual(vr.check_ufs_write_booster_patch(patch_text), [])
-        # Counterexample: injecting WRITE DESCRIPTOR opcode 0x02 must be blocked.
-        bad_patch = patch_text.replace("ucd[12] = 0x01;", "ucd[12] = 0x02;", 1)
-        errs = vr.check_ufs_write_booster_patch(bad_patch)
-        self.assertTrue(any("WRITE DESCRIPTOR" in e for e in errs), f"Expected WRITE DESCRIPTOR block, got: {errs}")
+        """Pitfall #52 guard: NativeUfs WriteBooster behavioral C++ suite (runtime flags 0x0e/0x0f/0x10,
+        Hibern8 resume restore, EOL refusal) + BOOT.BIN binary gate checks."""
+        self._assert_host_suites_wired("ufs_write_booster")
         # Binary gate checks for native-ufs-wb=1/2/3.
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "BOOT.BIN"
@@ -1931,15 +1877,12 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertTrue(any("unsupported native-ufs-wb=3" in e for e in berrs3), f"Bad wb mode not blocked: {berrs3}")
 
     def test_elden_camera_gt9764_af_and_ro_eeprom_invariants(self) -> None:
-        """Pitfall #53 guard: Rear GT9764 VCM AF + RO EEPROM + NEON CDAF patch & binary gate checks."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
-        self.assertEqual(vr.check_cam_af_patch(patch_text), [])
-        # Counterexample: injecting i2c.write() into EldenEeprom.h must be blocked.
-        ee_sec = vr._extract_patch_section(patch_text, "drivers/soc/camera/EldenEeprom.h") or ""
-        self.assertTrue(ee_sec, "Missing EldenEeprom.h section")
-        bad_ee = patch_text.replace(ee_sec, ee_sec + "\n+  i2c.write(0x50);\n", 1)
-        errs = vr.check_cam_af_patch(bad_ee)
-        self.assertTrue(any("read-only" in e for e in errs), f"Expected RO EEPROM block, got: {errs}")
+        """Pitfall #53 guard: Rear GT9764 VCM AF + compile-time RO EEPROM + Chromatix/Cal behavioral C++ suites & BOOT.BIN gate."""
+        self._assert_host_suites_wired(
+            "elden_camera_af_host",
+            "elden_camera_eeprom_cal_host",
+            "elden_camera_chromatix_host",
+        )
         # Binary gate checks for elden-cam-af=1 / 2.
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "BOOT.BIN"
@@ -2627,7 +2570,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             )
 
     def test_pitfall67_cursor_superseded_retire_and_show_dirty_guards(self) -> None:
-        """Pitfall #67 (Issue #5): superseded cursor-only swap retirement + IOFence pre-release + ShowDirty DPU op."""
+        """Pitfall #67 (Issue #5): kernel-only IOFence/surface drop guard + behavioral gop_host/dpu_flip_host suites."""
+        self._assert_host_suites_wired("gop_host", "dpu_flip_host")
         patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
         self.assertEqual(vr.check_cursor_superseded_retire_and_show_dirty_patch(patch_all), [])
         self.assertTrue(vr.check_cursor_superseded_retire_and_show_dirty_patch(""))
@@ -2649,21 +2593,10 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertTrue(vr.check_cursor_superseded_retire_and_show_dirty_patch(bad_queue))
 
     def test_pitfall68_dpu_2lm_qseed4_scaling_guards(self) -> None:
-        """Pitfall #68 (Issue #6): 2-LM VIG0+VIG1 QSEED4 hardware scaling guard + host regression test."""
-        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
-        self.assertEqual(vr.check_dpu_2lm_qseed4_scaling_patch(patch_all), [])
-        self.assertTrue(vr.check_dpu_2lm_qseed4_scaling_patch(""))
-
-        # Counterexample 1: reverting scaleReady back to upstream 4-pipe-only
-        bad_scale = patch_all.replace(
-            "scaleReady = path.count == 2 || path.count == 4;",
-            "scaleReady = path.count == 4;",
-        )
-        self.assertTrue(vr.check_dpu_2lm_qseed4_scaling_patch(bad_scale))
-
-        # Counterexample 2: dropping 2-pipe QSEED host test
-        bad_test = patch_all.replace("testTwoPipeQseed", "testRemoved")
-        self.assertTrue(vr.check_dpu_2lm_qseed4_scaling_patch(bad_test))
+        """Pitfall #68 (Issue #6): 2-LM VIG0+VIG1 QSEED4 hardware scaling enforced behaviorally by dpu_flip_host."""
+        self._assert_host_suites_wired("dpu_flip_host")
+        dpu_test = self._file_section("drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp")
+        self.assertIn("testTwoPipeQseed", dpu_test)
 
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""

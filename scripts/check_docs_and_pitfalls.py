@@ -649,6 +649,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
 
     # 4c. Static patch license, hardware redline, XNU macro collision, boot-arg allowlist, and launchd BTM guards (Pitfalls #56, #58-#59)
     vr_path = repo_root / "scripts/verify_release.py"
+    pi_path = repo_root / "scripts/patch_invariants.py"
     if vr_path.is_file():
         import importlib.util
         _vr_spec = importlib.util.spec_from_file_location("check_verify_release", vr_path)
@@ -662,21 +663,27 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
 
         pub_patch_dir_static = repo_root / "patches/v0.15.0-elden"
         if pub_patch_dir_static.is_dir():
-            patch_all = _vr.load_elden_patch_text(pub_patch_dir_static)
+            if pi_path.is_file():
+                _pi_spec = importlib.util.spec_from_file_location("check_patch_invariants", pi_path)
+                assert _pi_spec and _pi_spec.loader
+                _pi = importlib.util.module_from_spec(_pi_spec)
+                _pi_spec.loader.exec_module(_pi)
+            else:
+                _pi = _vr
+            patch_all = _pi.load_elden_patch_text(pub_patch_dir_static)
             notice_txt = (repo_root / "NOTICE").read_text(errors="replace") if (repo_root / "NOTICE").is_file() else None
-            errors.extend(_vr.check_patch_license_and_redlines(patch_all, tools_dir=repo_root / "tools", notice_text=notice_txt))
-            errors.extend(_vr.check_xnu_macro_collisions_patch(patch_all))
-            errors.extend(_vr.check_elden_charge_limit_patch(patch_all))
-            errors.extend(_vr.check_touch_se4_dma_patch(patch_all))
-            errors.extend(_vr.check_aw88461_audio_patch(patch_all))
-            errors.extend(_vr.check_turnip_metal_texture_usage_patch(patch_all))
-            errors.extend(_vr.check_camera_auto_rotate_patch(patch_all))
-            errors.extend(_vr.check_build_board_forwarding_patch(patch_all))
-            errors.extend(_vr.check_usb_sleep_hold_and_bt_park_patch(patch_all))
-            errors.extend(_vr.check_video_pre_pas_powerdown_and_project_mount_patch(patch_all))
-            errors.extend(_vr.check_cursor_superseded_retire_and_show_dirty_patch(patch_all))
-            errors.extend(_vr.check_dpu_2lm_qseed4_scaling_patch(patch_all))
-            errors.extend(_vr.check_usb_power_only_pd_charger_patch(patch_all))
+            errors.extend(_pi.check_patch_license_and_redlines(patch_all, tools_dir=repo_root / "tools", notice_text=notice_txt))
+            errors.extend(_pi.check_xnu_macro_collisions_patch(patch_all))
+            errors.extend(_pi.check_elden_charge_limit_patch(patch_all))
+            errors.extend(_pi.check_touch_se4_dma_patch(patch_all))
+            errors.extend(_pi.check_aw88461_audio_patch(patch_all))
+            errors.extend(_pi.check_turnip_metal_texture_usage_patch(patch_all))
+            errors.extend(_pi.check_camera_auto_rotate_patch(patch_all))
+            errors.extend(_pi.check_build_board_forwarding_patch(patch_all))
+            errors.extend(_pi.check_usb_sleep_hold_and_bt_park_patch(patch_all))
+            errors.extend(_pi.check_video_pre_pas_powerdown_and_project_mount_patch(patch_all))
+            errors.extend(_pi.check_cursor_superseded_retire_and_show_dirty_patch(patch_all))
+            errors.extend(_pi.check_usb_power_only_pd_charger_patch(patch_all))
         launchd_roots = [repo_root / "scripts", repo_root / "tools"]
         if workspace_root is not None:
             launchd_roots.append(workspace_root.resolve() / "elden-9008/scripts")
@@ -764,6 +771,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             errors.append("DRIFT: missing public subsystem patch directory patches/v0.15.0-elden/")
 
         for rel_ws, rel_pub in (
+            ("elden-9008/scripts/patch_invariants.py", "scripts/patch_invariants.py"),
             ("elden-9008/scripts/verify_release.py", "scripts/verify_release.py"),
             ("elden-9008/scripts/elden_identity.py", "scripts/elden_identity.py"),
             ("elden-9008/watch_qdl.py", "scripts/watch_qdl.py"),

@@ -31,7 +31,7 @@ enforcement = "script_and_live"
 guards = [
   "tablet_selfcheck.py::chunk:DISP_PWR",
   "tablet_selfcheck.py::chunk:CAFF",
-  "verify_release.py::check_policy_sleep_transition_guard",
+  "patch_invariants.py::check_policy_sleep_transition_guard",
 ]
 
 [[pitfalls]]
@@ -136,7 +136,8 @@ subsystem = "policy_wake"
 summary = "Policy.h must check Screen::off wake before !in.sleepOn and cancel in-flight sleep transitions"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_policy_sleep_transition_guard",
+  "patch_invariants.py::check_policy_sleep_transition_guard",
+  "run_upstream_host_tests.sh::suite:policy_host",
   "test_verify_release.py::test_policy_screen_off_wakes_with_sleep_disabled",
 ]
 
@@ -160,7 +161,7 @@ subsystem = "thermal"
 summary = "8.8-inch elden must lower ErhaiThermalBoard.h passive limits from 118C to 85C"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_thermal_board_source",
+  "patch_invariants.py::check_thermal_board_source",
   "test_verify_release.py::test_thermal_guard_blocks_erhai_118c_and_accepts_elden_85c",
   "tablet_selfcheck.py::chunk:THERM",
 ]
@@ -173,8 +174,8 @@ subsystem = "display_alloc"
 summary = "NativeGopDisplay::composeBand() must do zero per-frame IOMalloc (194KB/24KB/12KB)"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_compose_band_zero_alloc",
-  "verify_release.py::check_compose_band_strict_zero_alloc",
+  "patch_invariants.py::check_compose_band_zero_alloc",
+  "patch_invariants.py::check_compose_band_strict_zero_alloc",
   "test_verify_release.py::test_compose_band_zero_alloc_guard_blocks_per_frame_194kb_iomalloc",
   "test_verify_release.py::test_strict_compose_band_zero_alloc_catches_scratch_and_overlay_iomalloc",
 ]
@@ -187,7 +188,7 @@ subsystem = "landscape_osk"
 summary = "native-gop-display-rotate=90 and erhai-touch-fixed-rotate=90 must stay paired; VirtualKbdHid provides zero-TCC OSK"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_virtual_kbd_hid_patch",
+  "patch_invariants.py::check_virtual_kbd_hid_patch",
   "test_verify_release.py::test_blocks_unpaired_native_display_or_touch_fixed_rotate",
   "test_verify_release.py::test_blocks_unsupported_rotate_boot_arg_values",
   "test_verify_release.py::test_virtual_kbd_hid_and_wls_rx_whitelist_in_patch",
@@ -211,8 +212,8 @@ subsystem = "backlight"
 summary = "AW99706 requires writable whitelist, awake floor clamp code=35, and single clear-on-read re-read"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_aw99706_patch",
-  "verify_release.py::check_aw99706_apply_clear_on_read",
+  "patch_invariants.py::check_aw99706_patch",
+  "run_upstream_host_tests.sh::suite:backlight",
   "test_verify_release.py::test_aw99706_backlight_guard_enforces_whitelist_clamp_and_inspect",
   "test_verify_release.py::test_aw99706_apply_clear_on_read_enforces_reread_and_persistent_fault_abort",
   "tablet_selfcheck.py::chunk:BL",
@@ -226,7 +227,7 @@ subsystem = "bluetooth"
 summary = "WCN7861 Brahma v2 needs live capturePeri=true IBS acks and >=2B replies for all 6 _BCM_ByteStreamEventParser VSCs"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_bt_vsc_and_ibs_patch",
+  "patch_invariants.py::check_bt_vsc_and_ibs_patch",
   "test_verify_release.py::test_bt_vsc_and_ibs_guard_enforces_all_6_vscs_and_capture_peri",
   "tablet_selfcheck.py::chunk:BT",
 ]
@@ -240,7 +241,7 @@ summary = "Apple Silicon display sleep requires userland pmset displaysleepnow v
 enforcement = "script_and_live"
 guards = [
   "scripts/elden_powerkey_sleep.c::token:displaysleepnow",
-  "verify_release.py::check_policy_sleep_transition_guard",
+  "patch_invariants.py::check_policy_sleep_transition_guard",
 ]
 
 [[pitfalls]]
@@ -262,7 +263,7 @@ subsystem = "wifi_dp"
 summary = "WCN7861 paged link-descriptor cookies (>= 0x400) must decode via decodeLinkCookie() to prevent +64MiB OOB panic"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_wifi_link_cookie_patch",
+  "patch_invariants.py::check_wifi_link_cookie_patch",
   "test_verify_release.py::test_wifi_link_cookie_guard_blocks_raw_cookie_pointer_math",
   "tablet_selfcheck.py::chunk:RESET",
 ]
@@ -299,7 +300,7 @@ subsystem = "usb_host_power"
 summary = "Dual-port UCSI DrainOther + WLS 0x34 RX whitelist + kStepRepeater guard + ELDEN_POWER_READONLY"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_wls_rx_whitelist_patch",
+  "patch_invariants.py::check_wls_rx_whitelist_patch",
   "test_verify_release.py::test_batch3a_and_3b_patch_invariants_present",
   "test_verify_release.py::test_virtual_kbd_hid_and_wls_rx_whitelist_in_patch",
   "test_verify_release.py::test_blocks_dpu_flip_combined_with_rotate90_and_wcd9390_port_events",
@@ -342,6 +343,9 @@ summary = "Portrait DPU board-header must size slot_bytes before widening max_re
 enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_dpu_cold_path_and_touch_cold_wake_reload_invariants",
+  "run_upstream_host_tests.sh::suite:display_cold_path",
+  "run_upstream_host_tests.sh::suite:display_cold_link",
+  "run_upstream_host_tests.sh::suite:touch_wake",
 ]
 
 [[pitfalls]]
@@ -385,7 +389,7 @@ subsystem = "audio_aw88461"
 summary = "Dual AW88461 speaker bring-up must compile Aw88461.o only (never OnePlus Aw88261.o whose GPIO 72/73 I2C collides with elden LCD bias VSP/VSN), route Secondary MI2S SD1 (0x0700100A / 0x08001019), pin Lenovo aw882xx_acf.bin (9f2a14b4), and clamp hardware attenuation >= 107"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_aw88461_audio_patch",
+  "patch_invariants.py::check_aw88461_audio_patch",
   "test_verify_release.py::test_aw88461_audio_binary_safety_gates",
   "tablet_selfcheck.py::chunk:AUDIO",
 ]
@@ -450,7 +454,7 @@ subsystem = "charge_limit_parse_and_thermal"
 summary = "EldenChargeLimit must restrict writes to standard BATTMGR 0x31 prop=10 ({0, 13000000} uA) plus explicit one-shot 0x31 prop=24 = 0 (BATT_CHG_CTRL_EN disable only; value!=0 and Lenovo 0x61 SET strictly refused; never auto-written on boot), enforce 45C/42C host thermal hold hysteresis and 13 A forced restore on stop/poweroff/restart/GLINK reset, and verify an active PE_parse_boot_argn(\"elden-charge-ctrl\", ...) call with C/C++ comments stripped (preventing comment-only mentions from silently skipping boot-arg parsing)"
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_elden_charge_limit_patch",
+  "patch_invariants.py::check_elden_charge_limit_patch",
   "test_verify_release.py::test_elden_charge_limit_gate",
   "test_verify_release.py::test_charge_limit_comment_only_boot_arg_is_blocked",
   "tablet_selfcheck.py::chunk:CHG_CTRL",
@@ -652,7 +656,7 @@ summary = "NativeUfs WriteBooster (native-ufs-wb=1/2) must restrict writes stric
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_boot_bin",
-  "verify_release.py::check_ufs_write_booster_patch",
+  "run_upstream_host_tests.sh::suite:ufs_write_booster",
   "test_verify_release.py::test_ufs_write_booster_runtime_only_and_resume_invariants",
   "tablet_selfcheck.py::chunk:UFS_WB",
 ]
@@ -666,7 +670,9 @@ summary = "TB322FC rear GT9764 VCM autofocus (CCI0 master 0 @0x0c, AAC 0x40/0x7c
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_boot_bin",
-  "verify_release.py::check_cam_af_patch",
+  "run_upstream_host_tests.sh::suite:elden_camera_af_host",
+  "run_upstream_host_tests.sh::suite:elden_camera_eeprom_cal_host",
+  "run_upstream_host_tests.sh::suite:elden_camera_chromatix_host",
   "test_verify_release.py::test_elden_camera_gt9764_af_and_ro_eeprom_invariants",
 ]
 
@@ -679,7 +685,7 @@ summary = "ErhaiTouch QUPv3_1 GENI SE4 SE-DMA (SID 0x00a3, elden-touch-dma=1) mu
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_boot_bin",
-  "verify_release.py::check_touch_se4_dma_patch",
+  "patch_invariants.py::check_touch_se4_dma_patch",
   "test_verify_release.py::test_touch_se4_dma_smmu_safety_and_fallback_invariants",
   "tablet_selfcheck.py::chunk:TOUCH_DMA",
 ]
@@ -734,8 +740,8 @@ subsystem = "license_redlines_and_xnu_macro_collisions"
 summary = "Statically reject (a) GPL-2.0/GPLv2/GPL-3.0/MPL-2.0/AGPL/LGPL contamination in added lines of patches/v0.15.0-elden/ (outside the exact 3 NOTICE-disclosed GPL-2.0-only camera register headers EldenCamssC2.h/Gc08a8Regs.h/S5kjnsRegs.h) and tools/, (b) forbidden BATTMGR OEM 0x61 writes or boot-time auto 0x31 prop=24=0 clears across drivers/soc/power/, (c) hardcoded apps-smmu 0x0300006e or CB0/slot-7 bypass hacks in touch SE-DMA code, (d) Aw88261.o or ErhaiPump re-introduction in compile.py/collection.py, and (e) XNU osfmk/arm/machine_routines.h macro collisions (typename CacheClean/CacheInval/CacheCleanInv/CacheConfig/CacheControl/CacheShutdown) in C++ patches."
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_patch_license_and_redlines",
-  "verify_release.py::check_xnu_macro_collisions_patch",
+  "patch_invariants.py::check_patch_license_and_redlines",
+  "patch_invariants.py::check_xnu_macro_collisions_patch",
   "check_docs_and_pitfalls.py::run_checks",
   "test_verify_release.py::test_static_patch_license_redlines_and_xnu_macro_collision_guards",
 ]
@@ -782,7 +788,7 @@ subsystem = "turnip_metal_texture_usage_unknown"
 summary = "TurnipMetal AdrenoTexture -(MTLTextureUsage)usage returned raw _shape.usage (0x0 = MTLTextureUsageUnknown) for textures created with descriptor.usage == 0 (including QuartzCore CAMetalLayer drawables when framebufferOnly=NO). Apple AGX Metal resolves MTLTextureUsageUnknown to 0x17 (ShaderRead|ShaderWrite|RenderTarget|PixelFormatView); returning 0 caused Core Image -[CIRenderDestination initWithMTLTexture:commandBuffer:] to reject every Photo Booth preview frame ('texture usage must include MTLTextureUsageShaderWrite' -> black window while ControlCenter AVSampleBufferDisplayLayer preview still worked). Resolve MTLTextureUsageUnknown -> 0x17 ONLY in -(MTLTextureUsage)usage while keeping internal _shape.usage untouched so UBWC anyView and coded YCbCr/XR read-only surfaces stay intact."
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_turnip_metal_texture_usage_patch",
+  "patch_invariants.py::check_turnip_metal_texture_usage_patch",
   "check_docs_and_pitfalls.py::run_checks",
   "test_verify_release.py::test_turnip_metal_texture_usage_unknown_resolution_guard",
 ]
@@ -795,7 +801,7 @@ subsystem = "camera_cmio_auto_rotate_90_270"
 summary = "On TB322FC (Front GC08A8 mount=270, Rear S5KJNS mount=90), both sensors read out upright with rotate180=0 at 270-deg landscape and rotate180=1 at 90-deg landscape. Static per-sensor rotate180 inverted cameras whenever the user rotated between 90-deg and 270-deg landscape, and XORing the legacy mixed base (front=1, rear=0) fixed front while flipping rear upside-down. ErhaiCameraExtension.m must poll built-in display (4E474F50-4449-5350-0000-000000008750) Rotation from cfprefsd (com.apple.windowserver.displays DisplayAnyUserSets/DisplaySets, external DP aware via Sm8750Dp EldenDpStage), apply unified TB322FC parity (rotate180 = (deg==90||deg==180)?1:0) through erhaiIspRenderCoreChromatix (keeping 17x13 LSC & Bayer phase synced), and reset erhaiIspDenoiseReset on mid-stream flips; never add horizontal mirroring in driver (Photo Booth mirrors live preview itself)."
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_camera_auto_rotate_patch",
+  "patch_invariants.py::check_camera_auto_rotate_patch",
   "check_docs_and_pitfalls.py::run_checks",
   "test_verify_release.py::test_camera_cmio_auto_rotate_90_270_parity_guard",
 ]
@@ -809,7 +815,7 @@ summary = "Upstream tools/build invoked docker run without forwarding ERHAI_BOAR
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_boot_bin",
-  "verify_release.py::check_build_board_forwarding_patch",
+  "patch_invariants.py::check_build_board_forwarding_patch",
   "check_docs_and_pitfalls.py::run_checks",
   "test_verify_release.py::test_tools_build_board_forwarding_and_dpu_leak_guard",
 ]
@@ -823,7 +829,7 @@ summary = "Three s2idle & power-key sleep traps (Issue #3): (1) Sm8750Policy's P
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_boot_arg_keys",
-  "verify_release.py::check_usb_sleep_hold_and_bt_park_patch",
+  "patch_invariants.py::check_usb_sleep_hold_and_bt_park_patch",
   "tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh::token:elden-powerkey-sleep",
   "test_verify_release.py::test_usb_auto_sleep_hold_bt_park_sysctl_and_powerkey_tool_guards",
 ]
@@ -851,7 +857,7 @@ summary = "When scratch-project.img omitted Library/Firmware/Sm8750Video-elden (
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_project_image_blob",
-  "verify_release.py::check_video_pre_pas_powerdown_and_project_mount_patch",
+  "patch_invariants.py::check_video_pre_pas_powerdown_and_project_mount_patch",
   "scripts/builder/elden-pack-boot.sh::token:Sm8750Video-elden",
   "test_verify_release.py::test_pitfall66_video_project_image_and_pre_pas_teardown_guards",
 ]
@@ -864,7 +870,9 @@ subsystem = "native_gop_display_hw_cursor_pool_and_iomfb_drop_unmap"
 summary = "Hardware cursor remnants / double cursors under VRR/refreshd rate mismatch (Issue #5) & IOMFB drop-path _wireCount underflow: (1) QuartzCore CA::WindowServer::IOMFBDisplay::set_cursor_surface holds a 3-entry cursor pool + 1 active slot (4 CA Cursor IOSurfaces); when WindowServer submits at 165 Hz while elden-refreshd drops DPU to 90/60 Hz, merging unstarted cursor-only swaps in NativeGopDisplay::fSlot without retiring the superseded IOMFBSwapIORequest from fInFlight leaves >=4 cursor IOSurfaces pinned InUse, forcing set_cursor_surface to evict cur_slot[1] via Surface::unref and pop that exact uncleared IOSurface back 5 us later via allocate_surface with prev_dirty_rect={0,0,0,0} (0 pixel bzero -> cursor ghosting baked into IOSurface CPU memory). Fix: pop unstarted cursor-only swaps (serial > fTakenSerial) via InFlight::takeSupersededCursor when Offer::Merged touches Layer 1, drain completeInFlight() on swap_begin_gated(), and propagate job.overlayChanged via kSm8750DpuCursorShowDirty=3 (accepted in BOTH checkCursor() and prepareCursor() + curNewProgram). (2) Because NativeGopDisplay overrides swap_layer_map/surface_layer_unmap to no-ops (no surface_map/IODMACommand), IOMobileFramebufferLegacy::surface_complete(IOMFBSwapIORequest*, uint, bool) called by swap_complete_gated(false) makes a hardcoded non-virtual call to surface_unmap(), executing unpaired IOSurface::complete() + mem->complete(0) (IOGeneralMemoryDescriptor::_wireCount underflow panic on 2nd drop) + deviceUnlockSurface(1). Always call releaseSwapSurfacesForDrop(oldSwap) (IOFence::complete(0) + fence->release() + surface->release() + null swap->surfaces[layer]) BEFORE iomfbSwapCompleteGated(this, false)."
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_cursor_superseded_retire_and_show_dirty_patch",
+  "patch_invariants.py::check_cursor_superseded_retire_and_show_dirty_patch",
+  "run_upstream_host_tests.sh::suite:gop_host",
+  "run_upstream_host_tests.sh::suite:dpu_flip_host",
   "test_verify_release.py::test_pitfall67_cursor_superseded_retire_and_show_dirty_guards",
 ]
 
@@ -876,7 +884,7 @@ subsystem = "sm8750_dpu_2lm_qseed4_scaling"
 summary = "Upstream Sm8750Dpu/DpuFlip.h hardcoded scaleReady = path.count == 4 (OnePlus Pad 2 Pro 4-LM VIG0..3 topology), causing TB322FC 2-LM VIG0+VIG1 (path.count == 2) to report scaleReady=false and refuse every non-native HiDPI resolution (250%/225%/175%/150%) with kSm8750DpuFlipSize. NativeGopDisplay then fell back to 4-band single-buffered CPU bilinear compose() into boot framebuffer fScanout, causing fixed-position tearing/splitting during fast scrolling (Issue #6, diagnosed & verified with @znc15). Fix: enable scaleReady = path.count == 2 || path.count == 4 in DpuFlip.h (keeping kPipes[ps.pipe].vig && !multirect && !offset[0] && scale::capture checks intact so DMA0 multirect / address-offset topologies still stay disabled) and cover 2-LM VIG0+VIG1 QSEED4 (plain + UBWC + singlePair DMA4 cursor + invalidateCleanEpochs + toBoot) in dpu_flip_host.cpp. Note: QSEED4 COEF_LUT (+0xb00..+0xb80) is a double-buffered shadow bank (reads return the inactive bank), so cold sleep/wake reloads LUT cleanly on first post-wake flip via sleepScanoutPostResume -> flipPanelEnd -> invalidateCleanEpochs() (programmedValid=false) rather than copying +0xb00 in DpuCold::capture()."
 enforcement = "automated_guard"
 guards = [
-  "verify_release.py::check_dpu_2lm_qseed4_scaling_patch",
+  "run_upstream_host_tests.sh::suite:dpu_flip_host",
   "test_verify_release.py::test_pitfall68_dpu_2lm_qseed4_scaling_guards",
 ]
 
@@ -889,6 +897,8 @@ summary = "Pure USB-C PD wall chargers on TB322FC UCSI 1.1 report connected=1, p
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_boot_bin",
-  "verify_release.py::check_usb_power_only_pd_charger_patch",
+  "patch_invariants.py::check_usb_power_only_pd_charger_patch",
+  "run_upstream_host_tests.sh::suite:usb_host_mux",
+  "run_upstream_host_tests.sh::suite:usb_host_ucsi",
   "test_prebuilt_and_macos_assembly.py::test_pitfall69_power_only_pd_charger_guards",
 ]
