@@ -98,7 +98,33 @@ python3 scripts/elden_gpt_carve.py \
 
 ---
 
-## 4. 在 x86_64 Linux 主机上从零初始化 `$OUT` 并打包 `BOOT.BIN`
+## 4. 组装 `disk.img` 与 `BOOT.BIN`（路线 A：macOS 原生免 Linux，或路线 B：x86_64 Linux 从源码构建）
+
+### 路线 A（推荐 Mac 用户，免 Linux / Docker / KVM / Xcode / KDK，保留 `.096`/`.073` 绿锁）
+
+如果你使用 **Apple Silicon 或 Intel Mac**，配合 GitHub Release 发布的合规预构建包（`elden-prebuilt-{boot,kernel,userland}.tar.zst` + `PREBUILT-SHA256SUMS`，约 13 MB，零苹果文件、零联想固件）以及第 2 步从自己平板提取的 10 个本地固件，可直接用 [`scripts/elden-assemble-macos.py`](../scripts/elden-assemble-macos.py) 在 macOS 本机原生组装（需安装 `zstd` 与 Xcode Command Line Tools 的 `clang`；无需 `dtc`、Docker 或 KVM）：
+
+```bash
+# 1. 拉取上游 v0.15.0 源码并打入 elden 补丁（无需编译）
+git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
+cd onepluspad-2pro-macos
+git checkout c5dee36fa8637bc6b558168fc0609f5ae8750547
+git apply <legion-y700-gen4-macos>/patches/v0.15.0-elden/*.patch
+cp -r <legion-y700-gen4-macos>/boards/elden boards/
+
+# 2. 在 macOS 本机原生组装 disk.img、project.img 与 BOOT.BIN（完整建盘需 sudo 保留 APFS 属主；
+#    若复用已有 disk.img 仅更新 BOOT.BIN，加 --existing-disk 且无需 sudo）：
+sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
+  --prebuilt <下载的elden-prebuilt目录> \
+  --upstream <打完补丁的onepluspad-2pro-macos目录> \
+  --fw-dir <你提取的10个TB322FC本地固件目录> \
+  --work /tmp/elden-mac-work \
+  --disk-size-mib <第3步打印的disk-size-mib>
+```
+
+> 详细架构、合规红线与后续机内安装器（`installer.img`）规划见 [`docs/PREBUILT_AND_INSTALLER_SPEC.md`](PREBUILT_AND_INSTALLER_SPEC.md)。
+
+### 路线 B：在 x86_64 Linux 主机上从零编译 `$OUT` 并打包 `BOOT.BIN`
 
 > 构建环境要求与上游 **[yzddmr6/onepluspad-2pro-macos `v0.15.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/c5dee36fa8637bc6b558168fc0609f5ae8750547)** 完全一致（Ubuntu/Debian `x86_64` + Docker + KVM + 本地 `$INPUTS` 目录准备好上游 `pins/apple.lock.toml` / `pins/kernel-build.lock.toml` 所需的 macOS 27.3 IPSW、KDK 与 Xcode SDK）。
 

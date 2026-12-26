@@ -625,10 +625,10 @@ index 0000000..9869470
 +}
 diff --git a/drivers/common/ramblock/EldenSdhc.h b/drivers/common/ramblock/EldenSdhc.h
 new file mode 100644
-index 0000000..52b4ac3
+index 0000000..856f774
 --- /dev/null
 +++ b/drivers/common/ramblock/EldenSdhc.h
-@@ -0,0 +1,950 @@
+@@ -0,0 +1,1056 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Lenovo Legion Y700 Gen 4 (TB322FC / elden) SM8750 SDCC2 / SDHCI-MSM v5 microSD controller.
 +// Hardware specs verified from sm8750-lenovo-elden.dts (&sdhc_2: sdhci@8804000, cd-gpios GPIO 55
@@ -916,6 +916,108 @@ index 0000000..52b4ac3
 +  }
 +}
 +
++// Pure C++ hotplug / eject / sleep state machine (shared by kernel EldenSdhcDisk and host UBSan/ASan tests).
++// Eject & wake re-recognition flow adapted from miaoyu114514-coder/Y700-macOS (BSD-2-Clause-Patent),
++// combined with Elden probeLatched zero-idle-power guard and unconditional wake hwQuiesced reset.
++enum class PollAction : uint8_t {
++  kNone = 0,
++  kNotifyRemoved = 1,
++  kProbeInsert = 2,
++};
++
++struct HotplugState {
++  bool cardPresent = false;
++  bool userEjected = false;
++  bool probeLatched = false;
++  bool suspended = false;
++  bool hwQuiesced = false;
++  bool wasPresentBeforeSleep = false;
++
++  PollAction evaluatePoll(bool cdPresent) {
++    if (suspended) return PollAction::kNone;
++    if (!cdPresent) {
++      userEjected = false;
++      probeLatched = false;
++      if (cardPresent) {
++        cardPresent = false;
++        return PollAction::kNotifyRemoved;
++      }
++      return PollAction::kNone;
++    }
++    if (!cardPresent && !userEjected && !probeLatched) {
++      return PollAction::kProbeInsert;
++    }
++    return PollAction::kNone;
++  }
++
++  void onProbeResult(bool ok) {
++    cardPresent = ok;
++    probeLatched = !ok;
++    if (ok) hwQuiesced = false;
++  }
++
++  void onUserEject() {
++    userEjected = true;
++    cardPresent = false;
++    probeLatched = false;
++  }
++
++  bool onMidTransferRemoved() {
++    const bool wasPresent = cardPresent;
++    cardPresent = false;
++    userEjected = false;
++    probeLatched = false;
++    hwQuiesced = false;
++    return wasPresent;
++  }
++
++  void onSuspend() {
++    if (!suspended) {
++      suspended = true;
++      wasPresentBeforeSleep = cardPresent;
++      hwQuiesced = true;
++    }
++  }
++
++  bool onResumeBegin(bool cdPresent, bool &notifyOfflineOut) {
++    notifyOfflineOut = false;
++    if (!suspended) return false;
++    hwQuiesced = false;
++    if (!wasPresentBeforeSleep) {
++      if (!cdPresent) {
++        userEjected = false;
++        probeLatched = false;
++      }
++      suspended = false;
++      return false;
++    }
++    wasPresentBeforeSleep = false;
++    if (!cdPresent) {
++      cardPresent = false;
++      userEjected = false;
++      probeLatched = false;
++      suspended = false;
++      notifyOfflineOut = true;
++      return false;
++    }
++    return true;
++  }
++
++  bool onResumeFinish(bool reinitOk) {
++    bool notifyOffline = false;
++    if (reinitOk) {
++      cardPresent = true;
++      hwQuiesced = false;
++    } else {
++      cardPresent = false;
++      probeLatched = true;
++      notifyOffline = true;
++    }
++    suspended = false;
++    return notifyOffline;
++  }
++};
++
 +#ifdef KERNEL
 +
 +struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
@@ -929,9 +1031,9 @@ index 0000000..52b4ac3
 +  uint8_t *ioBuf = nullptr;
 +  uint32_t vddAddr = 0, vddIoAddr = 0;
 +
-+  bool hwMapped = false, clocksOn = false, hwQuiesced = false;
-+  bool cardPresent = false, ejected = false, sdhc = false, highSpeed = false;
-+  bool suspended = false, wasPresentBeforeSleep = false;
++  HotplugState hp;
++  bool hwMapped = false, clocksOn = false;
++  bool sdhc = false, highSpeed = false;
 +  volatile uint32_t suspending = 0;
 +  uint32_t rca = 0, busClockHz = 0, busBits = 1;
 +  uint64_t totalSectors = 0, ioReads = 0, ioWrites = 0, ioErrors = 0;
@@ -1058,15 +1160,18 @@ index 0000000..52b4ac3
 +    }
 +    wr32(gccBase, kGccSdcc2CfgRcgr, cfg.cfg);
 +    wr32(gccBase, kGccSdcc2CmdRcgr, cmd | kRcgCmdRootEn | kRcgCmdUpdate);
++    bool ok = false;
 +    for (int i = 0; i < 1000; ++i) {
 +      if ((rd32(gccBase, kGccSdcc2CmdRcgr) & kRcgCmdUpdate) == 0) {
 +        busClockHz = cfg.hz;
-+        return true;
++        ok = true;
++        break;
 +      }
 +      IODelay(10);
 +    }
-+    IOLog("EldenSdhc: GCC RCG update timeout (%u Hz)\n", cfg.hz);
-+    return false;
++    wr32(gccBase, kGccSdcc2CmdRcgr, rd32(gccBase, kGccSdcc2CmdRcgr) & ~kRcgCmdRootEn);
++    if (!ok) IOLog("EldenSdhc: GCC RCG update timeout (%u Hz)\n", cfg.hz);
++    return ok;
 +  }
 +
 +  bool gccWaitCbcr(uint32_t off, const char *label) {
@@ -1389,7 +1494,7 @@ index 0000000..52b4ac3
 +  }
 +
 +  bool initCardLocked() {
-+    cardPresent = false; sdhc = false; highSpeed = false; rca = 0; totalSectors = 0;
++    hp.cardPresent = false; hp.hwQuiesced = false; sdhc = false; highSpeed = false; rca = 0; totalSectors = 0;
 +    lastStep = "rails"; lastErr = 0;
 +    powerRailsOff();
 +    powerRailsOn();
@@ -1488,7 +1593,8 @@ index 0000000..52b4ac3
 +    mbrSig = static_cast<uint16_t>(ioBuf[510]) | (static_cast<uint16_t>(ioBuf[511]) << 8);
 +    busBits = fourBit ? 4u : 1u;
 +    highSpeed = hsOk;
-+    cardPresent = true;
++    hp.cardPresent = true;
++    hp.hwQuiesced = false;
 +    lastStep = "ok";
 +    lastErr = 0;
 +    snprintf(productStr, sizeof(productStr), "Legion Y700 TF %.5s", cidPnm);
@@ -1508,8 +1614,8 @@ index 0000000..52b4ac3
 +      gccDisableClocks();
 +      powerRailsOff();
 +    }
-+    hwQuiesced = false;
-+    cardPresent = false;
++    hp.hwQuiesced = false;
++    hp.cardPresent = false;
 +    highSpeed = false;
 +    rca = 0;
 +    totalSectors = 0;
@@ -1517,7 +1623,7 @@ index 0000000..52b4ac3
 +  }
 +
 +  void quiesceForSleepLocked() {
-+    if (!hwMapped || hwQuiesced) return;
++    if (!hwMapped || hp.hwQuiesced) return;
 +    if (clocksOn) {
 +      wr16(sdhciBase, kRegClockControl, 0);
 +      wr8(sdhciBase, kRegPowerControl, 0);
@@ -1525,7 +1631,7 @@ index 0000000..52b4ac3
 +    }
 +    gccDisableClocks();
 +    powerRailsOff();
-+    hwQuiesced = true;
++    hp.hwQuiesced = true;
 +  }
 +
 +  bool initHw(uint32_t runMode) {
@@ -1580,7 +1686,7 @@ index 0000000..52b4ac3
 +
 +#endif  // ELDEN_SDHC_H
 diff --git a/drivers/common/ramblock/NativeRamBlock.cpp b/drivers/common/ramblock/NativeRamBlock.cpp
-index af76303..ab80602 100644
+index af76303..7e54c3d 100644
 --- a/drivers/common/ramblock/NativeRamBlock.cpp
 +++ b/drivers/common/ramblock/NativeRamBlock.cpp
 @@ -36,6 +36,7 @@
@@ -1604,7 +1710,7 @@ index af76303..ab80602 100644
  unsigned native_ufs_store_gpt_check(void);
  // Unmap of the direct disk's freed pages (DirectUnmap.h): the UFS side's probe and command (NativeUfs, RootUnmap.h).
  int native_ufs_store_unmap_open(uint64_t, uint32_t *, const char **);
-@@ -898,7 +905,389 @@ public:
+@@ -898,7 +905,427 @@ public:
  };
  OSDefineMetaClassAndStructors(NativeProjectDisk, IOBlockStorageDevice)
  
@@ -1737,16 +1843,14 @@ index af76303..ab80602 100644
 +  OSDeclareDefaultStructors(EldenSdhcDisk)
 +  elden_sdhc::Controller ctrl;
 +  bool threadStarted = false;
-+  bool lastCdRaw = false;
-+  bool probeLatched = false;
 +
 +  void publishTelemetryLocked() {
 +    char buf[128];
-+    if (ctrl.cardPresent) {
++    if (ctrl.hp.cardPresent) {
 +      snprintf(buf, sizeof(buf), "READY mode=%s mid=0x%02x pnm=%s sec=%llu %ubit %uMHz mbr=0x%04x",
 +               elden_sdhc::allowWriteForMode(ctrl.mode) ? "rw" : "ro",
 +               ctrl.cidMid, ctrl.cidPnm, ctrl.totalSectors, ctrl.busBits, ctrl.busClockHz / 1000000u, ctrl.mbrSig);
-+    } else if (ctrl.ejected) {
++    } else if (ctrl.hp.userEjected) {
 +      snprintf(buf, sizeof(buf), "EJECTED mode=%s cd=%u", elden_sdhc::allowWriteForMode(ctrl.mode) ? "rw" : "ro", ctrl.cdIoLast & 1u);
 +    } else {
 +      snprintf(buf, sizeof(buf), "NO_CARD mode=%s step=%s err=0x%x cd=%u",
@@ -1754,7 +1858,7 @@ index af76303..ab80602 100644
 +    }
 +    setProperty("EldenSdhcStatus", buf);
 +    setProperty("EldenSdhcMode", elden_sdhc::allowWriteForMode(ctrl.mode) ? "rw" : "ro");
-+    setProperty("EldenSdhcCardPresent", ctrl.cardPresent ? kOSBooleanTrue : kOSBooleanFalse);
++    setProperty("EldenSdhcCardPresent", ctrl.hp.cardPresent ? kOSBooleanTrue : kOSBooleanFalse);
 +    setProperty("EldenSdhcSectors", ctrl.totalSectors, 64);
 +    setProperty("EldenSdhcErrors", ctrl.ioErrors, 64);
 +  }
@@ -1767,46 +1871,59 @@ index af76303..ab80602 100644
 +  void pollLoop() {
 +    while (true) {
 +      IOSleep(500);
-+      if (__atomic_load_n(&ctrl.suspending, __ATOMIC_ACQUIRE) || ctrl.suspended) continue;
-+      bool notify = false;
-+      bool online = false;
-+      IOLockLock(ctrl.lock);
-+      if (!ctrl.suspended && ctrl.hwMapped) {
-+        const bool cd = ctrl.readCardDetectRaw();
-+        if (cd != lastCdRaw) {
-+          IOSleep(150);
-+          const bool cdStable = ctrl.readCardDetectRaw();
-+          if (cdStable != lastCdRaw) {
-+            lastCdRaw = cdStable;
-+            probeLatched = false;
-+            ctrl.ejected = false;
-+            if (ctrl.cardPresent) {
-+              IOLog("EldenSdhc: card removed (cd=%d)\n", cdStable ? 1 : 0);
-+              ctrl.powerDownCardLocked();
-+              publishTelemetryLocked();
-+              notify = true;
-+              online = false;
-+            } else {
-+              bool ok = ctrl.initCardLocked();
-+              if (!ok) { IOSleep(40); ok = ctrl.initCardLocked(); }
-+              if (ok) {
-+                publishTelemetryLocked();
-+                notify = true;
-+                online = true;
-+              } else {
-+                IOLog("EldenSdhc: hotplug probe idle (cd=%d step=%s err=0x%x)\n", cdStable ? 1 : 0, ctrl.lastStep, ctrl.lastErr);
-+                ctrl.powerDownCardLocked();
-+                probeLatched = true;
-+                publishTelemetryLocked();
-+              }
-+            }
-+          }
++      if (__atomic_load_n(&ctrl.suspending, __ATOMIC_ACQUIRE) || !ctrl.hwMapped) continue;
++
++      const bool cd = ctrl.readCardDetectRaw();
++      if (!cd) {
++        bool notifyOffline = false;
++        IOLockLock(ctrl.lock);
++        const bool wasEjected = ctrl.hp.userEjected;
++        const bool wasLatched = ctrl.hp.probeLatched;
++        const auto act = ctrl.hp.evaluatePoll(false);
++        if (act == elden_sdhc::PollAction::kNotifyRemoved) {
++          IOLog("EldenSdhc: card physically removed\n");
++          ctrl.powerDownCardLocked();
++          publishTelemetryLocked();
++          notifyOffline = true;
++        } else if (wasEjected || wasLatched) {
++          publishTelemetryLocked();
 +        }
++        IOLockUnlock(ctrl.lock);
++        if (notifyOffline) {
++          messageClients(kIOMessageMediaStateHasChanged, reinterpret_cast<void *>(static_cast<uintptr_t>(0u)));
++        }
++        continue;
++      }
++
++      // Card detect is high: check if an unlatched, non-ejected insertion needs probing.
++      bool wantProbe = false;
++      IOLockLock(ctrl.lock);
++      wantProbe = !ctrl.hp.suspended && !ctrl.hp.cardPresent && !ctrl.hp.userEjected && !ctrl.hp.probeLatched;
++      IOLockUnlock(ctrl.lock);
++      if (!wantProbe) continue;
++
++      // Debounce insertion OUTSIDE ctrl.lock so sleep entry is never stalled.
++      IOSleep(150);
++      if (__atomic_load_n(&ctrl.suspending, __ATOMIC_ACQUIRE) || !ctrl.readCardDetectRaw()) continue;
++
++      bool notifyOnline = false;
++      IOLockLock(ctrl.lock);
++      if (ctrl.hp.evaluatePoll(true) == elden_sdhc::PollAction::kProbeInsert) {
++        IOLog("EldenSdhc: card inserted, initializing...\n");
++        bool ok = ctrl.initCardLocked();
++        if (!ok) { IOSleep(40); ok = ctrl.initCardLocked(); }
++        ctrl.hp.onProbeResult(ok);
++        if (ok) {
++          notifyOnline = true;
++        } else {
++          IOLog("EldenSdhc: hotplug probe latched idle (step=%s err=0x%x)\n", ctrl.lastStep, ctrl.lastErr);
++          ctrl.powerDownCardLocked();
++        }
++        publishTelemetryLocked();
 +      }
 +      IOLockUnlock(ctrl.lock);
-+      if (notify) {
-+        messageClients(kIOMessageMediaStateHasChanged,
-+                       reinterpret_cast<void *>(static_cast<uintptr_t>(online ? 1u : 0u)));
++      if (notifyOnline) {
++        messageClients(kIOMessageMediaStateHasChanged, reinterpret_cast<void *>(static_cast<uintptr_t>(1u)));
 +      }
 +    }
 +  }
@@ -1815,8 +1932,8 @@ index af76303..ab80602 100644
 +  bool configure(uint32_t mode) {
 +    if (!ctrl.initHw(mode)) return false;
 +    IOLockLock(ctrl.lock);
-+    lastCdRaw = (ctrl.cdIoLast & 1u) != 0u;
-+    probeLatched = !ctrl.cardPresent;
++    const bool cd = (ctrl.cdIoLast & 1u) != 0u;
++    ctrl.hp.probeLatched = cd && !ctrl.hp.cardPresent;
 +    publishTelemetryLocked();
 +    IOLockUnlock(ctrl.lock);
 +    return true;
@@ -1836,35 +1953,35 @@ index af76303..ab80602 100644
 +    if (!wake) {
 +      __atomic_store_n(&ctrl.suspending, 1u, __ATOMIC_RELEASE);
 +      IOLockLock(ctrl.lock);
-+      if (!ctrl.suspended) {
-+        ctrl.suspended = true;
-+        ctrl.wasPresentBeforeSleep = ctrl.cardPresent;
++      if (!ctrl.hp.suspended) {
 +        ctrl.quiesceForSleepLocked();
-+        IOLog("EldenSdhc: suspend (wasPresent=%d)\n", ctrl.wasPresentBeforeSleep ? 1 : 0);
++        ctrl.hp.onSuspend();
++        IOLog("EldenSdhc: suspend (wasPresent=%d)\n", ctrl.hp.wasPresentBeforeSleep ? 1 : 0);
 +      }
 +      IOLockUnlock(ctrl.lock);
 +      return;
 +    }
 +    bool notifyOffline = false;
 +    IOLockLock(ctrl.lock);
-+    if (ctrl.suspended) {
++    if (ctrl.hp.suspended) {
 +      ctrl.wr32(ctrl.tlmmCdBase, elden_sdhc::kTlmmGpioCfg, elden_sdhc::kTlmmCdCfgInputPu);
 +      IODelay(200);
-+      if (ctrl.wasPresentBeforeSleep) {
-+        if (ctrl.readCardDetectRaw()) {
-+          ctrl.hwQuiesced = false;
-+          bool ok = ctrl.initCardLocked();
-+          if (!ok) { IOSleep(30); ok = ctrl.initCardLocked(); }
-+          if (!ok) { ctrl.powerDownCardLocked(); notifyOffline = true; }
-+        } else {
++      const bool cd = ctrl.readCardDetectRaw();
++      const bool needReinit = ctrl.hp.onResumeBegin(cd, notifyOffline);
++      if (notifyOffline) {
++        IOLog("EldenSdhc: card removed during sleep\n");
++        ctrl.powerDownCardLocked();
++      } else if (needReinit) {
++        bool ok = ctrl.initCardLocked();
++        if (!ok) { IOSleep(30); ok = ctrl.initCardLocked(); }
++        notifyOffline = ctrl.hp.onResumeFinish(ok);
++        if (!ok) {
++          IOLog("EldenSdhc: resume re-init failed (step=%s err=0x%x)\n", ctrl.lastStep, ctrl.lastErr);
 +          ctrl.powerDownCardLocked();
-+          notifyOffline = true;
 +        }
 +      }
-+      ctrl.suspended = false;
-+      ctrl.wasPresentBeforeSleep = false;
 +      publishTelemetryLocked();
-+      IOLog("EldenSdhc: resume (present=%d)\n", ctrl.cardPresent ? 1 : 0);
++      IOLog("EldenSdhc: resume (present=%d cd=%d)\n", ctrl.hp.cardPresent ? 1 : 0, cd ? 1 : 0);
 +    }
 +    IOLockUnlock(ctrl.lock);
 +    __atomic_store_n(&ctrl.suspending, 0u, __ATOMIC_RELEASE);
@@ -1880,11 +1997,11 @@ index af76303..ab80602 100644
 +  IOReturn doEjectMedia() override {
 +    if (!ctrl.lock) return kIOReturnNotReady;
 +    IOLockLock(ctrl.lock);
-+    ctrl.ejected = true;
++    ctrl.hp.onUserEject();
 +    ctrl.powerDownCardLocked();
 +    publishTelemetryLocked();
 +    IOLockUnlock(ctrl.lock);
-+    messageClients(kIOMessageMediaStateHasChanged, reinterpret_cast<void *>(static_cast<uintptr_t>(0u)));
++    IOLog("EldenSdhc: doEjectMedia\n");
 +    return kIOReturnSuccess;
 +  }
 +  IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
@@ -1899,7 +2016,7 @@ index af76303..ab80602 100644
 +  IOReturn reportEjectability(bool *value) override { *value = true; return kIOReturnSuccess; }
 +  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = ctrl.totalSectors ? ctrl.totalSectors - 1 : 0; return kIOReturnSuccess; }
 +  IOReturn reportMediaState(bool *present, bool *changed) override {
-+    if (present) *present = ctrl.cardPresent;
++    if (present) *present = ctrl.hp.cardPresent;
 +    if (changed) *changed = false;
 +    return kIOReturnSuccess;
 +  }
@@ -1923,42 +2040,69 @@ index af76303..ab80602 100644
 +      IOStorage::complete(completion, kIOReturnNotWritable, 0);
 +      return kIOReturnSuccess;
 +    }
-+    if (!ctrl.lock || !ctrl.ioBuf || __atomic_load_n(&ctrl.suspending, __ATOMIC_ACQUIRE)) {
++    if (!ctrl.lock || !ctrl.ioBuf) {
 +      IOStorage::complete(completion, kIOReturnNotReady, 0);
 +      return kIOReturnSuccess;
 +    }
 +    uint64_t done = 0;
 +    IOReturn rc = kIOReturnSuccess;
++    bool notifyOffline = false;
 +    IOLockLock(ctrl.lock);
-+    if (!ctrl.cardPresent || ctrl.suspended || block >= ctrl.totalSectors || count > ctrl.totalSectors - block ||
-+        buffer->getLength() < count * elden_sdhc::kBlockSize) {
-+      rc = ctrl.cardPresent ? kIOReturnBadArgument : kIOReturnNoMedia;
++    // Wait up to 5 s across s2idle suspend/resume transitions so wake-time filesystem I/O does not spuriously fail.
++    for (int wait = 0;
++         (__atomic_load_n(&ctrl.suspending, __ATOMIC_ACQUIRE) || ctrl.hp.suspended || ctrl.hp.hwQuiesced) && wait < 500;
++         ++wait) {
++      IOLockUnlock(ctrl.lock);
++      IOSleep(10);
++      IOLockLock(ctrl.lock);
++    }
++    if (__atomic_load_n(&ctrl.suspending, __ATOMIC_ACQUIRE) || ctrl.hp.suspended || ctrl.hp.hwQuiesced || !ctrl.clocksOn) {
++      rc = ctrl.hp.cardPresent ? kIOReturnIOError : kIOReturnNoMedia;
++    } else if (!ctrl.hp.cardPresent || ctrl.totalSectors == 0) {
++      rc = kIOReturnNoMedia;
++    } else if (block >= ctrl.totalSectors || count > ctrl.totalSectors - block ||
++               buffer->getLength() < count * elden_sdhc::kBlockSize) {
++      rc = kIOReturnBadArgument;
 +    } else {
 +      while (done < count) {
 +        const uint32_t take = (count - done > elden_sdhc::kMaxChunkBlocks) ? elden_sdhc::kMaxChunkBlocks : uint32_t(count - done);
 +        const uint32_t bytes = take * elden_sdhc::kBlockSize;
++        bool ioOk = true;
 +        if (isWrite) {
 +          if (buffer->readBytes(done * elden_sdhc::kBlockSize, ctrl.ioBuf, bytes) != bytes ||
 +              !ctrl.transferBlocksLocked(block + done, take, false, ctrl.ioBuf)) {
-+            ++ctrl.ioErrors;
-+            rc = kIOReturnIOError;
-+            break;
++            ioOk = false;
++          } else {
++            ctrl.ioWrites += take;
 +          }
-+          ctrl.ioWrites += take;
 +        } else {
 +          if (!ctrl.transferBlocksLocked(block + done, take, true, ctrl.ioBuf) ||
 +              buffer->writeBytes(done * elden_sdhc::kBlockSize, ctrl.ioBuf, bytes) != bytes) {
-+            ++ctrl.ioErrors;
-+            rc = kIOReturnIOError;
-+            break;
++            ioOk = false;
++          } else {
++            ctrl.ioReads += take;
 +          }
-+          ctrl.ioReads += take;
++        }
++        if (!ioOk) {
++          ++ctrl.ioErrors;
++          if (!ctrl.readCardDetectRaw()) {
++            ctrl.powerDownCardLocked();
++            notifyOffline = ctrl.hp.onMidTransferRemoved();
++            publishTelemetryLocked();
++            rc = kIOReturnNoMedia;
++          } else {
++            rc = kIOReturnIOError;
++          }
++          break;
 +        }
 +        done += take;
 +      }
 +    }
 +    IOLockUnlock(ctrl.lock);
 +    IOStorage::complete(completion, rc, done * elden_sdhc::kBlockSize);
++    if (notifyOffline) {
++      messageClients(kIOMessageMediaStateHasChanged, reinterpret_cast<void *>(static_cast<uintptr_t>(0u)));
++    }
 +    return kIOReturnSuccess;
 +  }
 +};
@@ -1994,7 +2138,7 @@ index af76303..ab80602 100644
  static IOService *prepareProjectDisk(IOService *provider, const uint8_t *image, uint64_t bytes)
  {
    NativeProjectDisk *disk = OSTypeAlloc(NativeProjectDisk);
-@@ -939,6 +1328,8 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
+@@ -939,6 +1366,8 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
      if (native_ufs_store_result(&why) < 0) ram->storeUnavailable(why ? why : "native-ufs-root=0");
    }
    ram->attachStore();
@@ -2003,7 +2147,7 @@ index af76303..ab80602 100644
    ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
    ram->registerService();
    ram->release();
-@@ -1528,6 +1919,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
+@@ -1528,6 +1957,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
    } else if (state == sm8750power::kOff) {
      const bool wasHeld = power.held;
      const uint64_t t0 = mach_absolute_time();
@@ -2011,7 +2155,7 @@ index af76303..ab80602 100644
      const bool held = power.off(store, overlay.active && !overlay.readOnly);
      uint64_t ns = 0;
      absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-@@ -1538,6 +1930,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
+@@ -1538,6 +1968,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
        IOLog("NativeRamBlock: suspend: the store's cache sync FAILED (%llu us): the Data disk keeps running and NativeUfs leaves the "
              "link up for this sleep\n", ns / 1000);
    } else if (power.on()) {
@@ -2069,18 +2213,135 @@ index 8a4cc7c..79e91a1 100644
  }
 diff --git a/drivers/common/ramblock/tests/elden_sdhc_host.cpp b/drivers/common/ramblock/tests/elden_sdhc_host.cpp
 new file mode 100644
-index 0000000..6b94e7d
+index 0000000..3b1f560
 --- /dev/null
 +++ b/drivers/common/ramblock/tests/elden_sdhc_host.cpp
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,182 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include "../EldenSdhc.h"
 +#include <cassert>
 +#include <cstdio>
 +#include <cstring>
 +
++static void testHotplugAndSleepStateMachine() {
++  using namespace elden_sdhc;
++
++  // 1. Empty slot at boot: never probes
++  {
++    HotplugState hp;
++    assert(hp.evaluatePoll(false) == PollAction::kNone);
++    assert(!hp.cardPresent && !hp.userEjected && !hp.probeLatched);
++  }
++
++  // 2. Hot-insert good card -> steady -> physical pull -> empty stays idle
++  {
++    HotplugState hp;
++    assert(hp.evaluatePoll(true) == PollAction::kProbeInsert);
++    hp.onProbeResult(true);
++    assert(hp.cardPresent && !hp.probeLatched && !hp.hwQuiesced);
++    assert(hp.evaluatePoll(true) == PollAction::kNone);
++    assert(hp.evaluatePoll(false) == PollAction::kNotifyRemoved);
++    assert(!hp.cardPresent);
++    assert(hp.evaluatePoll(false) == PollAction::kNone);
++  }
++
++  // 3. Unreadable/dead card: fails once and latches zero-idle-power until removed
++  {
++    HotplugState hp;
++    assert(hp.evaluatePoll(true) == PollAction::kProbeInsert);
++    hp.onProbeResult(false);
++    assert(!hp.cardPresent && hp.probeLatched);
++    assert(hp.evaluatePoll(true) == PollAction::kNone);
++    assert(hp.evaluatePoll(false) == PollAction::kNone);
++    assert(!hp.probeLatched);
++    assert(hp.evaluatePoll(true) == PollAction::kProbeInsert);
++  }
++
++  // 4. Finder Eject -> stays offline while still inserted -> physical pull MUST NOT probe empty slot -> re-insert mounts
++  {
++    HotplugState hp;
++    hp.onProbeResult(true);
++    hp.onUserEject();
++    assert(!hp.cardPresent && hp.userEjected);
++    assert(hp.evaluatePoll(true) == PollAction::kNone);
++    assert(hp.evaluatePoll(false) == PollAction::kNone);  // regression guard: never kProbeInsert on pull!
++    assert(!hp.userEjected && !hp.probeLatched);
++    assert(hp.evaluatePoll(true) == PollAction::kProbeInsert);
++    hp.onProbeResult(true);
++    assert(hp.cardPresent);
++  }
++
++  // 5. Empty-slot sleep -> wake -> hot-insert -> second sleep MUST see hwQuiesced==false before onSuspend (power-leak guard)
++  {
++    HotplugState hp;
++    hp.onSuspend();
++    assert(hp.suspended && hp.hwQuiesced && !hp.wasPresentBeforeSleep);
++    bool notifyOffline = false;
++    assert(!hp.onResumeBegin(false, notifyOffline));
++    assert(!notifyOffline && !hp.suspended && !hp.hwQuiesced);
++    assert(hp.evaluatePoll(true) == PollAction::kProbeInsert);
++    hp.onProbeResult(true);
++    assert(hp.cardPresent && !hp.hwQuiesced);
++    hp.onSuspend();
++    assert(hp.suspended && hp.hwQuiesced && hp.wasPresentBeforeSleep);
++  }
++
++  // 6. Mounted sleep -> card removed during sleep -> wake notifies offline, subsequent empty poll does NOT probe
++  {
++    HotplugState hp;
++    hp.onProbeResult(true);
++    hp.onSuspend();
++    bool notifyOffline = false;
++    assert(!hp.onResumeBegin(false, notifyOffline));
++    assert(notifyOffline && !hp.cardPresent && !hp.suspended && !hp.hwQuiesced);
++    assert(hp.evaluatePoll(false) == PollAction::kNone);
++  }
++
++  // 7. Mounted sleep -> card stays -> wake re-inits cleanly; failed re-init latches and notifies offline
++  {
++    HotplugState hp;
++    hp.onProbeResult(true);
++    hp.onSuspend();
++    bool notifyOffline = false;
++    assert(hp.onResumeBegin(true, notifyOffline));
++    assert(!notifyOffline);
++    assert(!hp.onResumeFinish(true));
++    assert(hp.cardPresent && !hp.suspended && !hp.hwQuiesced);
++
++    hp.onSuspend();
++    assert(hp.onResumeBegin(true, notifyOffline));
++    assert(hp.onResumeFinish(false));
++    assert(!hp.cardPresent && hp.probeLatched && !hp.suspended);
++    assert(hp.evaluatePoll(true) == PollAction::kNone);
++  }
++
++  // 8. Ejected card pulled during sleep -> wake clears userEjected so next insertion works
++  {
++    HotplugState hp;
++    hp.onProbeResult(true);
++    hp.onUserEject();
++    hp.onSuspend();
++    bool notifyOffline = false;
++    assert(!hp.onResumeBegin(false, notifyOffline));
++    assert(!notifyOffline && !hp.userEjected && !hp.suspended);
++    assert(hp.evaluatePoll(true) == PollAction::kProbeInsert);
++  }
++
++  // 9. Mid-transfer card pull notifies offline once and does not double-notify on next poll
++  {
++    HotplugState hp;
++    hp.onProbeResult(true);
++    assert(hp.onMidTransferRemoved());
++    assert(!hp.cardPresent && !hp.userEjected && !hp.probeLatched);
++    assert(hp.evaluatePoll(false) == PollAction::kNone);
++    assert(hp.evaluatePoll(true) == PollAction::kProbeInsert);
++  }
++}
++
 +int main() {
 +  using namespace elden_sdhc;
++
++  static_assert(kVddMv == 2960u && kVddIoMv == 2960u, "TB322FC SDCC2 must stay 3.3V-only (no-1-8-v)");
 +
 +  // 1. Read-only first policy
 +  assert(!allowWriteForMode(kModeDisabled));
@@ -2131,6 +2392,9 @@ index 0000000..6b94e7d
 +  decodeCidProduct(cid, &mid, pnm);
 +  assert(mid == 0x03u);
 +  assert(std::strcmp(pnm, "SC128") == 0);
++
++  // 7. Hotplug, eject, s2idle suspend/resume & mid-transfer pull state machine
++  testHotplugAndSleepStateMachine();
 +
 +  std::puts("elden_sdhc_host: ALL PASS");
 +  return 0;

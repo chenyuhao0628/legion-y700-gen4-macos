@@ -105,10 +105,10 @@ index 3542f76..7e0510e 100644
 +    [stage, repo / 'drivers/soc/audio', source, drivers['INCLUDE']], defines, descriptor=local / 'ErhaiAudioOutput.json')
 diff --git a/drivers/soc/audio/Aw88461.cpp b/drivers/soc/audio/Aw88461.cpp
 new file mode 100644
-index 0000000..d18049d
+index 0000000..478ab47
 --- /dev/null
 +++ b/drivers/soc/audio/Aw88461.cpp
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,426 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Dual Awinic AW88461 (PID 0x2308) SmartPA driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 +// SE9 I2C on GPIO 4/5 (0x34, 0x37) + Secondary MI2S SD1 on GPIO 121..124.
@@ -117,7 +117,12 @@ index 0000000..d18049d
 +#include "Aw88461Logic.h"
 +#include "AwProfile.h"
 +#include "Sm8750BitI2c.h"
++#include <libkern/crypto/sha2.h>
 +#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <sys/vnode.h>
++
++extern "C" proc_t kernproc;
 +
 +// Retain exact Lenovo TB322FC aw882xx_acf.bin SHA-256 digest in binary for verify_release.py gate.
 +extern "C" __attribute__((used)) const unsigned char elden_aw88461_acf_digest_pin[32] = {
@@ -232,6 +237,88 @@ index 0000000..d18049d
 +uint16_t gExpectedI2s[2] = {};
 +uint16_t gProfileTxen[2] = {};
 +uint16_t gActiveAtten = kDefaultHardwareAtten;
++RegPair gAcfProfile[2][kProfileRegCount] = {};
++bool gAcfLoaded = false;
++
++bool loadRuntimeAcf() {
++    if (gAcfLoaded) return true;
++    vfs_context_t ctx = vfs_context_kernel();
++    vnode_t vp = nullptr;
++    int err = ENOENT;
++    for (unsigned waited = 0; waited <= 5u; ++waited) {
++        err = vnode_lookup(elden_aw88461_acf_path, 0, &vp, ctx);
++        if (!err || (err != ENOENT && err != ENOTDIR) || waited == 5u) break;
++        IOSleep(1000u);
++    }
++    if (err || !vp) {
++        IOLog("EldenAw88461: runtime ACF lookup failed path=%s err=%d\n", elden_aw88461_acf_path, err);
++        return false;
++    }
++    if (!vnode_isreg(vp)) {
++        vnode_put(vp);
++        IOLog("EldenAw88461: runtime ACF path=%s is not a regular file\n", elden_aw88461_acf_path);
++        return false;
++    }
++    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(elden_aw88461_acf_bytes));
++    if (!buf) {
++        vnode_put(vp);
++        IOLog("EldenAw88461: runtime ACF alloc failed (%u B)\n", elden_aw88461_acf_bytes);
++        return false;
++    }
++    unsigned off = 0u;
++    while (off < elden_aw88461_acf_bytes) {
++        const int want = int(elden_aw88461_acf_bytes - off);
++        int resid = want;
++        err = vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(buf + off), want, off_t(off),
++                      UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, kernproc);
++        if (err) break;
++        const int got = want - resid;
++        if (got <= 0) { err = EFBIG; break; }
++        off += unsigned(got);
++    }
++    if (!err) {
++        uint8_t extra = 0u;
++        int extraResid = 1;
++        err = vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(&extra), 1, off_t(elden_aw88461_acf_bytes),
++                      UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &extraResid, kernproc);
++        if (!err && extraResid == 0) err = EFBIG;
++    }
++    vnode_put(vp);
++    if (err) {
++        IOFreeData(buf, elden_aw88461_acf_bytes);
++        IOLog("EldenAw88461: runtime ACF read/size failed path=%s err=%d read=%u/%u\n",
++              elden_aw88461_acf_path, err, off, elden_aw88461_acf_bytes);
++        return false;
++    }
++    uint8_t digest[32] = {};
++    SHA256_CTX sha;
++    SHA256_Init(&sha);
++    SHA256_Update(&sha, buf, elden_aw88461_acf_bytes);
++    SHA256_Final(digest, &sha);
++    if (!sameSha256(digest, elden_aw88461_acf_digest_pin)) {
++        IOFreeData(buf, elden_aw88461_acf_bytes);
++        IOLog("EldenAw88461: runtime ACF SHA-256 mismatch got=%02x%02x%02x%02x expected=%02x%02x%02x%02x\n",
++              digest[0], digest[1], digest[2], digest[3],
++              elden_aw88461_acf_digest_pin[0], elden_aw88461_acf_digest_pin[1],
++              elden_aw88461_acf_digest_pin[2], elden_aw88461_acf_digest_pin[3]);
++        return false;
++    }
++    RegPair parsed[2][kProfileRegCount] = {};
++    const bool parsedOk = parseAcfProfile(buf, elden_aw88461_acf_bytes, parsed);
++    IOFreeData(buf, elden_aw88461_acf_bytes);
++    if (!parsedOk) {
++        IOLog("EldenAw88461: runtime ACF parse rejected path=%s\n", elden_aw88461_acf_path);
++        return false;
++    }
++    for (unsigned ch = 0; ch < 2u; ++ch) {
++        for (unsigned k = 0; k < kProfileRegCount; ++k) gAcfProfile[ch][k] = parsed[ch][k];
++    }
++    gAcfLoaded = true;
++    IOLog("EldenAw88461: runtime ACF loaded path=%s (%u B, sha256=%02x%02x%02x%02x)\n",
++          elden_aw88461_acf_path, elden_aw88461_acf_bytes,
++          digest[0], digest[1], digest[2], digest[3]);
++    return true;
++}
 +
 +struct KernelOps {
 +    bool read(unsigned ch, uint8_t reg, uint16_t &val) {
@@ -272,8 +359,9 @@ index 0000000..d18049d
 +}
 +
 +bool configureAll(KernelOps &ops) {
++    if (!gAcfLoaded) return false;
 +    for (unsigned ch = 0; ch < 2u; ++ch) {
-+        if (!configureAmp(ops, ch, elden_aw88461_profile[ch], 74u, &gExpectedI2s[ch], &gProfileTxen[ch])) {
++        if (!configureAmp(ops, ch, gAcfProfile[ch], kProfileRegCount, &gExpectedI2s[ch], &gProfileTxen[ch])) {
 +            IOLog("EldenAw88461: configure failed ch=%u addr=%#x\n", ch, erhai_smartpa_addrs[ch]);
 +            return false;
 +        }
@@ -360,6 +448,7 @@ index 0000000..d18049d
 +        gPrepared = ok;
 +        return ok;
 +    }
++    if (!loadRuntimeAcf()) return false;
 +    if (!verifyIdentity(ops)) return false;
 +    gPrepared = configureAll(ops);
 +    if (!gPrepared) {
@@ -448,16 +537,17 @@ index 0000000..d18049d
 +}  // namespace erhai
 diff --git a/drivers/soc/audio/Aw88461Logic.h b/drivers/soc/audio/Aw88461Logic.h
 new file mode 100644
-index 0000000..20325d5
+index 0000000..94ac5c8
 --- /dev/null
 +++ b/drivers/soc/audio/Aw88461Logic.h
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,289 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Pure, host-testable register and power-sequencing logic for dual Awinic AW88461 (PID 0x2308)
 +// SmartPAs on Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 +// Register map and PWDN -> PLL lock -> AMPPD -> TXEN + fault recovery + pop-free fade follow
 +// Linux aw88461.c; Secondary MI2S SD1 attenuation floor concept acknowledges miaoyu Y700-macOS.
 +#pragma once
++#include <stddef.h>
 +#include <stdint.h>
 +
 +namespace elden::aw88461 {
@@ -502,6 +592,26 @@ index 0000000..20325d5
 +constexpr uint16_t kMinHardwareAtten     = 107u;
 +constexpr uint16_t kDefaultHardwareAtten = 171u;
 +constexpr uint16_t kFadeStep             = 64u;
++
++constexpr uint32_t kAcfMagic        = 0x0a15f908u;
++constexpr uint32_t kAcfVersion      = 1u;
++constexpr unsigned kProfileRegCount = 74u;
++constexpr uint16_t kSentinelReg     = 0x00ffu;
++constexpr uint16_t kExpectedSysctrl = 0xf240u;
++
++constexpr uint16_t rd16le(const uint8_t *p) {
++    return uint16_t(unsigned(p[0]) | (unsigned(p[1]) << 8));
++}
++
++constexpr uint32_t rd32le(const uint8_t *p) {
++    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++}
++
++inline bool sameSha256(const uint8_t a[32], const uint8_t b[32]) {
++    unsigned diff = 0u;
++    for (unsigned i = 0; i < 32u; ++i) diff |= unsigned(a[i] ^ b[i]);
++    return diff == 0u;
++}
 +
 +constexpr bool isAllowedProfileReg(uint16_t reg) {
 +    return reg >= 0x03u && reg <= 0x6du;
@@ -659,6 +769,64 @@ index 0000000..20325d5
 +    if (!ops.read(ch, kRegSysctrl, ctl) || !ops.read(ch, kRegSysctrl2, vol)) return false;
 +    if ((ctl & kParkedMask) != 0u || (vol & kVolMask) != target) return false;
 +    return true;
++}
++
++
++// Parse stock Awinic ACF v1 directory into 2 x 74 stereo AW88461 Music profiles at runtime.
++// Enforces identical invariants to aw-profile.py: magic, version=1, chip="aw88461\0",
++// exact 74 registers + (0xff, 0) sentinel, allowed reg range 0x03..0x6d, SYSCTRL=0xf240, SYSCTRL2=11.
++inline bool parseAcfProfile(const uint8_t *data, size_t len, RegPair outProfiles[2][kProfileRegCount]) {
++    if (!data || !outProfiles || len < 68u) return false;
++    if (rd32le(data) != kAcfMagic) return false;
++    const uint32_t dirSize = rd32le(data + 52u);
++    const uint32_t count   = rd32le(data + 56u);
++    const uint32_t start   = rd32le(data + 60u);
++    const uint32_t version = rd32le(data + 64u);
++    if (version != kAcfVersion || count == 0u || count > 256u) return false;
++    if (dirSize != count * 64u) return false;
++    if (start > len || dirSize > len - start) return false;
++
++    static constexpr char kChipName[8] = "aw88461";
++    bool seen[2] = {false, false};
++
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint8_t *entry = data + start + i * 64u;
++        const uint16_t channel  = rd16le(entry + 20u);
++        const uint16_t profMode = rd16le(entry + 26u);
++        const uint32_t kind     = rd32le(entry + 28u);
++        const uint32_t length   = rd32le(entry + 32u);
++        const uint32_t offset   = rd32le(entry + 36u);
++        if (kind != 4u || profMode != 0u) continue;
++        if (channel >= 2u || seen[channel]) return false;
++        for (unsigned k = 0; k < 8u; ++k) {
++            if (entry[4u + k] != static_cast<uint8_t>(kChipName[k])) return false;
++        }
++        if (length < 68u || offset > len || length > len - offset) return false;
++        const uint32_t n = rd32le(data + offset + 60u);
++        if (n != kProfileRegCount + 1u) return false;
++        if (64u + 4u * n != length) return false;
++
++        const uint8_t *regsRaw = data + offset + 64u;
++        const uint16_t sentReg = rd16le(regsRaw + 4u * kProfileRegCount);
++        const uint16_t sentVal = rd16le(regsRaw + 4u * kProfileRegCount + 2u);
++        if (sentReg != kSentinelReg || sentVal != 0u) return false;
++
++        bool sawSysctrl = false, sawSysctrl2 = false;
++        uint16_t sysctrl = 0u, sysctrl2 = 0u;
++        for (unsigned k = 0; k < kProfileRegCount; ++k) {
++            const uint16_t r = rd16le(regsRaw + 4u * k);
++            const uint16_t v = rd16le(regsRaw + 4u * k + 2u);
++            if (!isAllowedProfileReg(r)) return false;
++            if (r == kRegSysctrl)  { sysctrl = v;  sawSysctrl = true; }
++            if (r == kRegSysctrl2) { sysctrl2 = v; sawSysctrl2 = true; }
++            outProfiles[channel][k] = {r, v};
++        }
++        if (!sawSysctrl || sysctrl != kExpectedSysctrl || !sawSysctrl2 || sysctrl2 != kProfileDefaultAtten) {
++            return false;
++        }
++        seen[channel] = true;
++    }
++    return seen[0] && seen[1];
 +}
 +
 +}  // namespace elden::aw88461
@@ -3234,10 +3402,10 @@ index e8218ff..3485cd4 100644
      testCapturePump();
      testCaptureValidation();
 diff --git a/drivers/soc/audio/aw-profile.py b/drivers/soc/audio/aw-profile.py
-index df5e8ec..8bcff36 100644
+index df5e8ec..8686841 100644
 --- a/drivers/soc/audio/aw-profile.py
 +++ b/drivers/soc/audio/aw-profile.py
-@@ -2,35 +2,89 @@
+@@ -2,35 +2,64 @@
  # SPDX-License-Identifier: BSD-2-Clause-Patent
  """Decode model profiles from the stock Awinic ACF v1 directory."""
  import hashlib
@@ -3258,46 +3426,21 @@ index df5e8ec..8bcff36 100644
 +pins = tomllib.loads((repo / 'pins/audio.lock.toml').read_text())['file']
 +
 +if board == 'elden':
++    # Zero vendor firmware bytes at compile time: Aw88461.cpp loads and SHA-256-verifies
++    # /Library/Firmware/EldenAudio/aw882xx_acf.bin from the mounted project image at runtime.
 +    pin = next(p for p in pins if p.get('board') == 'elden' and p['name'] == 'aw882xx_acf.bin')
-+    data = (repo / 'firmware/vendor/elden/audio' / pin['name']).read_bytes()
-+    digest_hex = hashlib.sha256(data).hexdigest()
-+    if digest_hex != pin['sha256']:
-+        raise ValueError(f'unexpected elden ACF digest: {digest_hex} != {pin["sha256"]}')
-+    size, count, start, version = struct.unpack_from('<4I', data, 52)
-+    if int.from_bytes(data[:4], 'little') != 0x0a15f908 or version != 1 or size != count * 64 or start + size > len(data):
-+        raise ValueError('unsupported elden ACF directory')
-+    profiles = {}
-+    for i in range(count):
-+        entry = start + i * 64
-+        channel, _, _, prof_mode, kind, length, offset, _ = struct.unpack_from('<4H4I', data, entry + 20)
-+        if kind != 4 or prof_mode != 0:
-+            continue
-+        if data[entry + 4:entry + 12] != b'aw88461\x00':
-+            raise ValueError('unexpected elden ACF chip identity')
-+        n, = struct.unpack_from('<I', data, offset + 60)
-+        if 64 + 4 * n != length or offset + length > len(data) or channel in profiles:
-+            raise ValueError('invalid elden register payload')
-+        regs = list(struct.iter_unpack('<2H', data[offset + 64:offset + length]))
-+        if not regs or regs.pop() != (0xff, 0):
-+            raise ValueError('missing AW88461 sentinel (0xff, 0)')
-+        if len(regs) != 74 or any(reg < 3 or reg > 0x6d for reg, _ in regs):
-+            raise ValueError('elden preset register range violation')
-+        reg_map = dict(regs)
-+        if reg_map.get(4) != 0xf240 or reg_map.get(5) != 11:
-+            raise ValueError(f'unexpected elden SYSCTRL/SYSCTRL2: {reg_map.get(4):#x}/{reg_map.get(5)}')
-+        profiles[channel] = regs
-+    if set(profiles) != {0, 1}:
-+        raise ValueError('incomplete elden stereo Music profiles')
++    digest_hex = pin['sha256']
++    acf_bytes = int(pin['size'])
++    if len(bytes.fromhex(digest_hex)) != 32 or acf_bytes < 68 or acf_bytes > 65536:
++        raise ValueError(f'invalid elden ACF pin metadata: size={acf_bytes} sha256={digest_hex}')
 +    sha_bytes = ', '.join(f'0x{b:02x}u' for b in bytes.fromhex(digest_hex))
-+    rows = [', '.join(f'{{0x{r:02x}u, 0x{v:04x}u}}' for r, v in profiles[ch]) for ch in (0, 1)]
 +    out_path.write_text(
-+        '// SPDX-License-Identifier: LicenseRef-Lenovo-TB322FC-Stock\n'
++        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
 +        '#pragma once\n'
 +        '#include "Aw88461Logic.h"\n'
++        f'static constexpr char elden_aw88461_acf_path[] = "/Library/Firmware/EldenAudio/{pin["name"]}";\n'
++        f'static constexpr unsigned elden_aw88461_acf_bytes = {acf_bytes}u;\n'
 +        'static constexpr unsigned char elden_aw88461_acf_sha256[32] = {' + sha_bytes + '};\n'
-+        'static constexpr elden::aw88461::RegPair elden_aw88461_profile[2][74] = {\n'
-+        + ''.join('    {' + r + '},\n' for r in rows)
-+        + '};\n'
 +    )
 +    sys.exit(0)
 +
@@ -3426,16 +3569,17 @@ index c2a03ff..53cd948 100644
 +                              includes, defines, descriptor=local/'audio/ErhaiAudio.json')
 diff --git a/drivers/soc/audio/tests/aw88461_host.cpp b/drivers/soc/audio/tests/aw88461_host.cpp
 new file mode 100644
-index 0000000..10899b5
+index 0000000..d239780
 --- /dev/null
 +++ b/drivers/soc/audio/tests/aw88461_host.cpp
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,216 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for Aw88461Logic.h: attenuation ceiling, register sanitization,
 +// Noise-Gate SYSST mask, sticky fault abort, soft-reset configure, and pop-free fade stop.
 +#include "../Aw88461Logic.h"
 +#include <cassert>
 +#include <cstdio>
++#include <cstdlib>
 +#include <cstring>
 +#include <vector>
 +
@@ -3553,6 +3697,94 @@ index 0000000..10899b5
 +    fake.sysstLen[0] = 1;
 +    assert(!startAmp(fake, 0, 171u, txen, &st, &faulted));
 +    assert(faulted);
++
++
++    // 7. Runtime ACF v1 parser tests (synthetic 1792-byte stereo AW88461 ACF + negative rejection)
++    auto buildSyntheticAcf = []() {
++        // Header (68B) + 2 dir entries (128B at offset 68) + 2 payloads (2 * (64 + 4*75) = 728B)
++        std::vector<uint8_t> buf(1792u, 0u);
++        auto put16 = [&](size_t off, uint16_t v) { buf[off] = uint8_t(v & 0xffu); buf[off + 1] = uint8_t(v >> 8); };
++        auto put32 = [&](size_t off, uint32_t v) {
++            buf[off] = uint8_t(v & 0xffu); buf[off + 1] = uint8_t((v >> 8) & 0xffu);
++            buf[off + 2] = uint8_t((v >> 16) & 0xffu); buf[off + 3] = uint8_t((v >> 24) & 0xffu);
++        };
++        put32(0, kAcfMagic);
++        put32(52, 2u * 64u); // dir size
++        put32(56, 2u);       // count
++        put32(60, 68u);      // start
++        put32(64, kAcfVersion);
++        for (uint16_t ch = 0; ch < 2u; ++ch) {
++            const size_t ent = 68u + ch * 64u;
++            std::memcpy(&buf[ent + 4u], "aw88461", 8u);
++            put16(ent + 20u, ch);
++            put16(ent + 26u, 0u);  // Music profMode=0 (<4H4I)
++            put32(ent + 28u, 4u);  // kind=4 (reg data)
++            const uint32_t payloadLen = 64u + 4u * (kProfileRegCount + 1u);
++            const uint32_t payloadOff = 256u + ch * 512u;
++            put32(ent + 32u, payloadLen);
++            put32(ent + 36u, payloadOff);
++            put32(payloadOff + 60u, kProfileRegCount + 1u);
++            for (unsigned k = 0; k < kProfileRegCount; ++k) {
++                uint16_t r = uint16_t(0x03u + (k % 0x6au));
++                uint16_t v = uint16_t(0x1000u + ch * 0x100u + k);
++                if (k == 0u) { r = kRegSysintm; v = 0xffffu; }
++                else if (k == 1u) { r = kRegSysctrl; v = kExpectedSysctrl; }
++                else if (k == 2u) { r = kRegSysctrl2; v = kProfileDefaultAtten; }
++                else if (k == 3u) { r = kRegI2sctrl1; v = 0x24e8u; }
++                else if (r == kRegSysctrl || r == kRegSysctrl2) { r = 0x10u; }
++                put16(payloadOff + 64u + 4u * k, r);
++                put16(payloadOff + 64u + 4u * k + 2u, v);
++            }
++            put16(payloadOff + 64u + 4u * kProfileRegCount, kSentinelReg);
++            put16(payloadOff + 64u + 4u * kProfileRegCount + 2u, 0u);
++        }
++        return buf;
++    };
++    {
++        auto valid = buildSyntheticAcf();
++        RegPair parsed[2][kProfileRegCount] = {};
++        assert(parseAcfProfile(valid.data(), valid.size(), parsed));
++        assert(parsed[0][1].reg == kRegSysctrl && parsed[0][1].value == kExpectedSysctrl);
++        assert(parsed[1][2].reg == kRegSysctrl2 && parsed[1][2].value == kProfileDefaultAtten);
++
++        // Corrupt magic
++        auto bad = valid; bad[0] ^= 1u;
++        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
++        // Wrong chip name (aw88261)
++        bad = valid; bad[68u + 4u + 4u] = uint8_t(0x32u); // '2'
++        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
++        // Missing sentinel
++        bad = valid; bad[256u + 64u + 4u * kProfileRegCount] = 0xfe;
++        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
++        // Out-of-range eFuse register (0x74)
++        bad = valid; bad[256u + 64u + 4u * 5u] = 0x74;
++        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
++        // Bad SYSCTRL2 attenuation (0 instead of 11)
++        bad = valid; bad[256u + 64u + 4u * 2u + 2u] = 0u;
++        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
++        // Truncated buffer
++        assert(!parseAcfProfile(valid.data(), 64u, parsed));
++        // Optional live stock ACF verification when ELDEN_ACF_PATH is set
++        if (const char *p = std::getenv("ELDEN_ACF_PATH")) {
++            FILE *fp = std::fopen(p, "rb");
++            assert(fp != nullptr);
++            std::vector<uint8_t> real(1792u, 0u);
++            assert(std::fread(real.data(), 1, real.size(), fp) == 1792u);
++            assert(std::fgetc(fp) == EOF);
++            std::fclose(fp);
++            RegPair realParsed[2][kProfileRegCount] = {};
++            assert(parseAcfProfile(real.data(), real.size(), realParsed));
++            assert(realParsed[0][0].reg >= 0x03u && realParsed[1][0].reg >= 0x03u);
++        }
++    }
++    // Constant-time SHA-256 helper check
++    {
++        uint8_t a[32] = {}, b[32] = {};
++        for (unsigned i = 0; i < 32u; ++i) a[i] = b[i] = uint8_t(i * 7u);
++        assert(sameSha256(a, b));
++        b[31] ^= 1u;
++        assert(!sameSha256(a, b));
++    }
 +
 +    std::puts("PASS aw88461_host: all attenuation, fault, soft-reset, and fade-stop invariants verified");
 +    return 0;

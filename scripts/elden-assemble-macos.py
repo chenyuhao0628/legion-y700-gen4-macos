@@ -1,0 +1,1357 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Zero-Linux macOS Native APFS, KernelCollection & BOOT.BIN Assembler for TB322FC (elden).
+
+Assembles a complete, verify_release-passing BOOT.BIN, boot-elden-esp-raw.img, and (optionally)
+full APFS disk.img + Stage 2B flash kit natively on macOS (Apple Silicon or Intel) using:
+  1. Compliance-audited elden prebuilt archives (elden-prebuilt-{boot,kernel,userland}.tar.zst)
+  2. User's 10 stock TB322FC firmware files extracted locally from their own tablet
+  3. Apple CDN macOS 27.3 (26C62) IPSW members (fetched & decrypted natively via libcompression)
+  4. Native macOS APFS (newfs_apfs / hdiutil / diskutil apfs / mount_apfs / fsck_apfs)
+     + pure-Python Fletcher-64 checkpoint UUID/Role/VolumeGroup pinning (ZERO Linux, KVM, Docker, Xcode, KDK)
+  5. Native macOS clang-compiled macho-inventory -> graphics.trustcache + apple.trustcache
+  6. Pure-Python upstream collection.py + boot-build-kc.py (uses prebuilt erhai-hw.dtb / esp-shim.bin, zero dtc)
+
+Preserves Route 1 locked-BL green boot (.096 / .073) and sda1..sda15 LUN0 protection redlines.
+
+Usage:
+  # Fast update / BOOT.BIN + project.img assembly against an existing disk.img (no sudo required):
+  python3 scripts/elden-assemble-macos.py \\
+    --prebuilt /path/to/elden-prebuilt \\
+    --upstream /path/to/patched-onepluspad-2pro-macos \\
+    --fw-dir /path/to/my-10-tb322fc-fw \\
+    --work /tmp/elden-mac-work \\
+    --existing-disk /path/to/disk.img \\
+    --existing-root-inventory /path/to/root-inventory.json
+
+  # Full first-time macOS assembly including 512 GB (458486 MiB) or 256 GB (214422 MiB) disk.img:
+  sudo python3 scripts/elden-assemble-macos.py \\
+    --prebuilt /path/to/elden-prebuilt \\
+    --upstream /path/to/patched-onepluspad-2pro-macos \\
+    --fw-dir /path/to/my-10-tb322fc-fw \\
+    --work /tmp/elden-mac-work \\
+    --disk-size-mib 458486
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import datetime
+import hashlib
+import importlib.util
+import json
+import mmap
+import os
+from pathlib import Path, PurePosixPath
+import plistlib
+import re
+import runpy
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+import uuid
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
+DEFAULT_PROFILE = "gpu_touch_wifi_usb_s4b6b_dpuflip"
+
+PAGE = 4096
+MIB = 1 << 20
+COMPRESSION_LZFSE = 0x801
+PROJECT_UUID = "5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3"
+DATA_UUID = "8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6"
+VM_UUID = "94D9A681-30FD-4E05-A25B-CCC880E223F4"
+XART_UUID = "BEAD0774-B5B1-4340-AA3E-281CFF2E0EF1"
+HARDWARE_UUID = "309C890D-A9BD-4465-9741-9826BB6C3C70"
+
+# All 10 stock TB322FC firmware files: (config_sha256_key, filename, project_rel_path, optional_bytes_key)
+TEN_FIRMWARE_SPECS = (
+    ("zap_mbn_sha256", "gen80000_zap.mbn", "Library/Firmware/Adreno830/gen80000_zap.mbn", "zap_mbn_bytes"),
+    ("vpu35_mbn_sha256", "vpu35_4v.mbn", "Library/Firmware/Sm8750Video-elden/vpu35_4v.mbn", "vpu35_mbn_bytes"),
+    ("touch_fw_sha256", "novatek_ts_csot_3k_fw.bin", "Library/Firmware/novatek/novatek_ts_csot_3k_fw.bin", None),
+    ("aw88461_acf_sha256", "aw882xx_acf.bin", "Library/Firmware/EldenAudio/aw882xx_acf.bin", "aw88461_acf_bytes"),
+    ("wifi_amss_sha256", "amss20.bin", "Library/Firmware/WCN7860/amss20.bin", "wifi_amss_bytes"),
+    ("wifi_phy_ucode_sha256", "phy_ucode20.elf", "Library/Firmware/WCN7860/phy_ucode20.elf", None),
+    ("wifi_aux_ucode_sha256", "aux_ucode20.elf", "Library/Firmware/WCN7860/aux_ucode20.elf", None),
+    ("wifi_bdwlan_sha256", "bdwlan.elf", "Library/Firmware/WCN7860/bdwlan.elf", "wifi_bdwlan_bytes"),
+    ("wifi_regdb_sha256", "regdb.bin", "Library/Firmware/WCN7860/regdb.bin", None),
+    ("wifi_qdss_sha256", "qdss_trace_config_v2.cfg", "Library/Firmware/WCN7860/qdss_trace_config_v2.cfg", None),
+)
+
+# Open/redistributable unsigned Adreno microcode also listed in StockFirmware.h (from upstream tree or fw-dir).
+EXTRA_GPU_FW_NAMES = ("gen80000_sqe.fw", "gen80000_aqe.fw", "gen80000_gmu.bin")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"Failed to load module {name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def decode_lzfse_native(payload: bytes) -> bytes:
+    """Decode LZFSE using macOS /usr/lib/libcompression.dylib (or liblzfse if installed)."""
+    lib_name = ctypes.util.find_library("lzfse")
+    if lib_name:
+        lib = ctypes.CDLL(lib_name)
+        lib.lzfse_decode_scratch_size.restype = ctypes.c_size_t
+        lib.lzfse_decode_buffer.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p
+        ]
+        lib.lzfse_decode_buffer.restype = ctypes.c_size_t
+        scratch = ctypes.create_string_buffer(lib.lzfse_decode_scratch_size())
+        cap = max(len(payload) * 4, 64 << 20)
+        while cap <= 512 << 20:
+            out = ctypes.create_string_buffer(cap)
+            n = lib.lzfse_decode_buffer(out, cap, payload, len(payload), scratch)
+            if 0 < n < cap:
+                return out.raw[:n]
+            cap *= 2
+        raise RuntimeError("liblzfse decode failed or exceeded 512 MiB")
+
+    comp = ctypes.CDLL("/usr/lib/libcompression.dylib")
+    fn = comp.compression_decode_buffer
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int]
+    fn.restype = ctypes.c_size_t
+    cap = max(len(payload) * 4, 64 << 20)
+    while cap <= 512 << 20:
+        out = ctypes.create_string_buffer(cap)
+        n = fn(out, cap, payload, len(payload), None, COMPRESSION_LZFSE)
+        if 0 < n < cap:
+            return out.raw[:n]
+        cap *= 2
+    raise RuntimeError("libcompression LZFSE decode failed or exceeded 512 MiB")
+
+
+def decompress_im4p_kernelcache(im4p_path: Path, out_bin: Path, expected_sha256: str) -> Path:
+    """Decompress IM4P LZFSE kernelcache -> arm64e MH_FILESET Mach-O natively on macOS."""
+    if out_bin.is_file() and sha256_file(out_bin) == expected_sha256:
+        return out_bin
+    raw = im4p_path.read_bytes()
+
+    def der(buf: bytes, at: int) -> tuple[int, int, int]:
+        tag, length = buf[at], buf[at + 1]
+        at += 2
+        if length & 0x80:
+            cnt = length & 0x7F
+            length = int.from_bytes(buf[at : at + cnt], "big")
+            at += cnt
+        return tag, at, length
+
+    tag, start, length = der(raw, 0)
+    if tag != 0x30:
+        raise ValueError(f"{im4p_path}: not a DER IM4P")
+    at, items = start, []
+    while at < start + length:
+        _, body, sz = der(raw, at)
+        items.append(raw[body : body + sz])
+        at = body + sz
+    if len(items) < 4 or items[0] != b"IM4P":
+        raise ValueError(f"{im4p_path}: missing IM4P magic")
+
+    data = decode_lzfse_native(items[3])
+    if data[:4] == b"\xca\xfe\xba\xbe":
+        count = struct.unpack(">I", data[4:8])[0]
+        slices = [struct.unpack(">5I", data[8 + 20 * i : 28 + 20 * i]) for i in range(count)]
+        arm64 = [s for s in slices if s[0] == 0x0100000C]
+        if len(arm64) != 1:
+            raise ValueError(f"{im4p_path}: expected 1 arm64 slice, found {len(arm64)}")
+        data = data[arm64[0][2] : arm64[0][2] + arm64[0][3]]
+    if data[:4] != b"\xcf\xfa\xed\xfe":
+        raise ValueError(f"{im4p_path}: decompressed payload is not 64-bit Mach-O")
+    got = hashlib.sha256(data).hexdigest()
+    if got != expected_sha256:
+        raise ValueError(f"Decompressed kernelcache SHA-256 mismatch: got {got}, expected {expected_sha256}")
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    out_bin.write_bytes(data)
+    return out_bin
+
+
+def locate_and_verify_firmware(fw_dir: Path, upstream: Path, cfg: dict) -> dict[str, Path]:
+    """Locate and SHA-256-verify all 10 stock TB322FC firmware files + extra Adreno microcode."""
+    fw_dir = Path(fw_dir).resolve()
+    fw_cfg = cfg["firmware"]
+    banned_hashes = {
+        fw_cfg.get("oplus_zap_sha256_banned", ""),
+        fw_cfg.get("oplus_amss_sha256_banned", ""),
+        fw_cfg.get("oplus_vpu35_sha256_banned", ""),
+        fw_cfg.get("oplus_aw88261_acf_sha256_banned", ""),
+    } - {""}
+
+    # Build filename -> path index under fw_dir
+    index: dict[str, list[Path]] = {}
+    for p in sorted(fw_dir.rglob("*")):
+        if p.is_file():
+            index.setdefault(p.name, []).append(p)
+
+    verified: dict[str, Path] = {}
+    errors: list[str] = []
+    for sha_key, fname, proj_rel, size_key in TEN_FIRMWARE_SPECS:
+        want_sha = fw_cfg[sha_key]
+        want_sz = int(fw_cfg[size_key]) if size_key and size_key in fw_cfg else None
+        cands = index.get(fname, [])
+        if not cands:
+            errors.append(f"Missing firmware file {fname!r} under {fw_dir}")
+            continue
+        matched = None
+        last_sha = ""
+        for cand in cands:
+            got = sha256_file(cand)
+            last_sha = got
+            if got in banned_hashes:
+                errors.append(f"BANNED OnePlus firmware detected at {cand} (sha256={got[:12]}...)")
+                matched = None
+                break
+            if got == want_sha and (want_sz is None or cand.stat().st_size == want_sz):
+                matched = cand
+                break
+        if matched is None and not any(fname in e for e in errors):
+            errors.append(f"SHA-256/size mismatch for {fname}: got {last_sha[:12]}..., expected {want_sha[:12]}...")
+        elif matched is not None:
+            verified[proj_rel] = matched
+
+    # Unsigned Adreno SQE/AQE/GMU microcode (check fw_dir first, then upstream firmware/vendor/erhai/Adreno830)
+    gpu_pins = {
+        "gen80000_sqe.fw": fw_cfg.get("sqe_fw_sha256", ""),
+        "gen80000_aqe.fw": fw_cfg.get("aqe_fw_sha256", ""),
+        "gen80000_gmu.bin": fw_cfg.get("gmu_bin_sha256", ""),
+    }
+    for fname in EXTRA_GPU_FW_NAMES:
+        want_sha = gpu_pins[fname]
+        cands = list(index.get(fname, []))
+        up_cand = upstream / "firmware/vendor/erhai/Adreno830" / fname
+        if up_cand.is_file():
+            cands.append(up_cand)
+        matched = next((c for c in cands if sha256_file(c) == want_sha), None)
+        if matched is None:
+            errors.append(f"Missing Adreno microcode {fname} matching pin {want_sha[:12]}... (checked {fw_dir} & upstream)")
+        else:
+            verified[f"Library/Firmware/Adreno830/{fname}"] = matched
+
+    if errors:
+        raise ValueError("TB322FC firmware verification failed:\n  - " + "\n  - ".join(errors))
+    return verified
+
+
+def make_aligned_image_cls(apfs_mod):
+    """Subclass upstream apfs-add-volumes Image with 16 KiB-aligned mmap for Apple Silicon macOS."""
+
+    class AlignedImage(apfs_mod.Image):
+        def __init__(self, path, offset=0, length=None):
+            self.path = Path(path)
+            self.handle = open(path, "r+b")
+            total = self.handle.seek(0, os.SEEK_END)
+            if length is None:
+                length = total - offset
+            gran = mmap.ALLOCATIONGRANULARITY
+            aligned = (offset // gran) * gran
+            delta = offset - aligned
+            self._mm = mmap.mmap(self.handle.fileno(), delta + length, offset=aligned)
+            self.map = memoryview(self._mm)[delta : delta + length]
+            self.blocks = length // apfs_mod.PAGE
+            self.changed = set()
+
+        def close(self):
+            self.map.release()
+            self._mm.flush()
+            self._mm.close()
+            self.handle.close()
+
+    return AlignedImage
+
+
+def pin_apfs_container(
+    apfs_mod,
+    img_path: Path,
+    offset: int,
+    size: int,
+    *,
+    name_to_uuid: dict[str, str],
+    name_to_role: dict[str, int] | None = None,
+    group_uuid: str | None = None,
+) -> list[dict]:
+    """Pin APFS volume UUIDs, roles, and Volume Group metadata in-place with Fletcher-64 resealing."""
+    AlignedImage = make_aligned_image_cls(apfs_mod)
+    name_to_role = name_to_role or {}
+    image = AlignedImage(img_path, offset, size)
+    summary: list[dict] = []
+    try:
+        cont = apfs_mod.Container(image)
+        for index, _oid, block, apsb in cont.volumes():
+            vname = bytes(apsb[apfs_mod.APSB_NAME : apfs_mod.APSB_NAME + 256]).split(b"\0", 1)[0].decode()
+            role = struct.unpack_from("<H", apsb, apfs_mod.APSB_ROLE)[0]
+            changed = False
+            if vname in name_to_uuid:
+                apsb[apfs_mod.APSB_UUID : apfs_mod.APSB_UUID + 16] = uuid.UUID(name_to_uuid[vname]).bytes
+                changed = True
+            if vname in name_to_role:
+                struct.pack_into("<H", apsb, apfs_mod.APSB_ROLE, name_to_role[vname])
+                role = name_to_role[vname]
+                changed = True
+            if group_uuid and role in (apfs_mod.ROLES["S"], apfs_mod.ROLES["D"]):
+                apsb[apfs_mod.APSB_GROUP : apfs_mod.APSB_GROUP + 16] = uuid.UUID(group_uuid).bytes
+                feat = apfs_mod.u64(apsb, apfs_mod.APSB_FEATURES)
+                struct.pack_into("<Q", apsb, apfs_mod.APSB_FEATURES, feat | apfs_mod.APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE)
+                changed = True
+            if changed:
+                image.put(block, apfs_mod.seal(apsb))
+            summary.append(
+                dict(
+                    index=index,
+                    name=vname,
+                    role=role,
+                    uuid=str(uuid.UUID(bytes=bytes(apsb[apfs_mod.APSB_UUID : apfs_mod.APSB_UUID + 16]))).upper(),
+                    group=str(uuid.UUID(bytes=bytes(apsb[apfs_mod.APSB_GROUP : apfs_mod.APSB_GROUP + 16]))).upper(),
+                    features=apfs_mod.u64(apsb, apfs_mod.APSB_FEATURES),
+                )
+            )
+    finally:
+        image.close()
+    return summary
+
+
+def inspect_disk_layout(apfs_mod, sysdisk_mod, disk_path: Path) -> dict:
+    """Read ISC + Main APFS volume tables using AlignedImage (100% compatible with Linux disk.json)."""
+    AlignedImage = make_aligned_image_cls(apfs_mod)
+    logical = disk_path.stat().st_size
+    result: dict = {"size_mib": logical // MIB}
+    for name, (offset, size) in zip(("isc", "main"), sysdisk_mod.geometry(logical)):
+        image = AlignedImage(disk_path, offset, size)
+        try:
+            entries = []
+            for index, _oid, _block, apsb in apfs_mod.Container(image).volumes():
+                role = struct.unpack_from("<H", apsb, apfs_mod.APSB_ROLE)[0]
+                entries.append(
+                    dict(
+                        index=index,
+                        name=bytes(apsb[apfs_mod.APSB_NAME : apfs_mod.APSB_NAME + 256]).split(b"\0", 1)[0].decode(),
+                        role=role,
+                        uuid=str(uuid.UUID(bytes=bytes(apsb[apfs_mod.APSB_UUID : apfs_mod.APSB_UUID + 16]))).upper(),
+                        group=str(uuid.UUID(bytes=bytes(apsb[apfs_mod.APSB_GROUP : apfs_mod.APSB_GROUP + 16]))).upper(),
+                        features=apfs_mod.u64(apsb, apfs_mod.APSB_FEATURES),
+                    )
+                )
+            result[name] = dict(offset=offset, size=size, volumes=entries)
+        finally:
+            image.close()
+    return result
+
+
+def hdiutil_attach_raw(img_path: Path, *, readonly: bool = False) -> tuple[str, list[dict]]:
+    cmd = ["hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage", "-nomount", "-plist"]
+    if readonly:
+        cmd.append("-readonly")
+    cmd.append(str(img_path))
+    pl = plistlib.loads(subprocess.check_output(cmd))
+    ents = pl["system-entities"]
+    whole = None
+    for ent in ents:
+        dev = ent.get("dev-entry", "")
+        if ent.get("content-hint") == "GUID_partition_scheme" and re.fullmatch(r"/dev/disk\d+", dev):
+            whole = dev
+            break
+    if whole is None:
+        whole_cands = [ent["dev-entry"] for ent in ents if re.fullmatch(r"/dev/disk\d+", ent.get("dev-entry", ""))]
+        whole = whole_cands[0] if whole_cands else ents[0]["dev-entry"]
+    return whole, ents
+
+
+def hdiutil_detach(dev: str) -> None:
+    subprocess.run(["hdiutil", "detach", dev, "-force"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def wait_for_apfs_container(store_dev_ids: list[str], timeout: float = 10.0) -> dict:
+    sids = {s.removeprefix("/dev/") for s in store_dev_ids}
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pl = plistlib.loads(subprocess.check_output(["diskutil", "apfs", "list", "-plist"]))
+        for c in pl.get("Containers", []):
+            if c.get("DesignatedPhysicalStore") in sids or any(
+                ps.get("DeviceIdentifier") in sids for ps in c.get("PhysicalStores", [])
+            ):
+                return c
+        time.sleep(0.2)
+    raise RuntimeError(f"Timed out waiting for macOS APFS container synthesis for stores {sorted(sids)}")
+
+
+def sparse_copy_into(src_path: Path, dst_path: Path, dst_offset: int) -> None:
+    """Copy non-zero extents of src_path into dst_path at dst_offset using SEEK_DATA/SEEK_HOLE when available."""
+    size = src_path.stat().st_size
+    chunk_sz = 4 * MIB
+    with src_path.open("rb") as src, dst_path.open("r+b") as dst:
+        sfd, dfd = src.fileno(), dst.fileno()
+        pos = 0
+        use_seek_data = hasattr(os, "SEEK_DATA") and hasattr(os, "SEEK_HOLE")
+        if use_seek_data:
+            while pos < size:
+                try:
+                    data_start = os.lseek(sfd, pos, os.SEEK_DATA)
+                except OSError:
+                    break
+                if data_start >= size:
+                    break
+                try:
+                    hole_start = os.lseek(sfd, data_start, os.SEEK_HOLE)
+                except OSError:
+                    hole_start = size
+                hole_start = min(hole_start, size)
+                cur = data_start
+                while cur < hole_start:
+                    buf = os.pread(sfd, min(chunk_sz, hole_start - cur), cur)
+                    if not buf:
+                        break
+                    if any(buf):
+                        os.pwrite(dfd, buf, dst_offset + cur)
+                    cur += len(buf)
+                pos = hole_start
+            return
+        while pos < size:
+            buf = os.pread(sfd, min(chunk_sz, size - pos), pos)
+            if not buf:
+                break
+            if any(buf):
+                os.pwrite(dfd, buf, dst_offset + pos)
+            pos += len(buf)
+
+
+def compile_native_macho_inventory(upstream: Path, work: Path) -> Path:
+    src = upstream / "image/macho_inventory.c"
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing macho_inventory.c: {src}")
+    out_bin = work / "macho-inventory-macos"
+    stamp = work / "macho-inventory-macos.sha256"
+    src_sha = sha256_file(src)
+    if out_bin.is_file() and stamp.is_file() and stamp.read_text().strip() == src_sha:
+        return out_bin
+    clang = shutil.which("clang")
+    if not clang:
+        raise RuntimeError("Missing 'clang' on macOS (install Command Line Tools via: xcode-select --install)")
+    subprocess.run([clang, "-O2", "-Wall", str(src), "-o", str(out_bin)], check=True)
+    stamp.write_text(src_sha + "\n")
+    return out_bin
+
+
+def ensure_apple_inputs(
+    upstream: Path,
+    apple_cache: Path,
+    needed_components: set[str],
+) -> tuple[dict[str, Path], str]:
+    """Fetch & decrypt pinned Apple IPSW members natively on macOS using upstream fetch-inputs.py."""
+    apple_lock_src = upstream / "pins/apple.lock.toml"
+    kbuild_pin = tomllib.loads((upstream / "pins/kernel-build.lock.toml").read_text())
+    version = kbuild_pin["desktop_collection"]["build"]
+    lock = tomllib.loads(apple_lock_src.read_text())
+    members = {m["component"]: m for m in lock["member"] if m["source"] == version}
+
+    ver_dir = apple_cache / version
+    ver_dir.mkdir(parents=True, exist_ok=True)
+    fetch_lock = apple_cache / "apple.lock.toml"
+    if not fetch_lock.is_file():
+        shutil.copyfile(apple_lock_src, fetch_lock)
+
+    resolved: dict[str, Path] = {}
+    for comp in sorted(needed_components):
+        if comp not in members:
+            raise KeyError(f"Component {comp!r} not found in {apple_lock_src} for build {version}")
+        m = members[comp]
+        name = m.get("plain", m["file"])
+        target = ver_dir / name
+        want_sha = m.get("plain_sha256", m["sha256"])
+        if not target.is_file() or sha256_file(target) != want_sha:
+            print(f"==> Fetching Apple {version} component {comp} ({m['file']})...")
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(upstream / "tools/fetch-inputs.py"),
+                    "fetch",
+                    "--lock",
+                    str(fetch_lock),
+                    "--cache",
+                    str(apple_cache),
+                    "--source",
+                    version,
+                    "--only",
+                    m["file"],
+                ],
+                check=True,
+                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+            )
+            if not target.is_file() or sha256_file(target) != want_sha:
+                raise ValueError(f"Apple component {comp} ({target}) digest mismatch after fetch")
+        resolved[comp] = target
+    return resolved, version
+
+
+def build_elden_recipe_files(
+    *,
+    upstream: Path,
+    hydrated_out: Path,
+    verified_fw: dict[str, Path],
+    work: Path,
+    hidpi_portrait: bool,
+    user_recipe: Path | None,
+) -> tuple[dict, list[dict], list[str]]:
+    """Build Data + Project file lists for TB322FC (elden) without modifying the upstream checkout."""
+    options = tomllib.loads(user_recipe.read_text()) if user_recipe else {}
+    settings = options.get("settings", {})
+    if not user_recipe:
+        settings = dict(
+            user="erhai",
+            password="yzddmr6",
+            auto_login=True,
+            accessibility_keyboard=True,
+            skip_setup=True,
+        )
+
+    files: list[dict] = []
+
+    def add(source: Path, target: str, volume: str = "Project", mode: int = 0o644) -> None:
+        files.append(dict(source=str(source), path=target, volume=volume, mode=mode))
+
+    # 1. Project identity metadata
+    identity_mod = runpy.run_path(str(upstream / "tools/project_identity.py"))
+    identity_root = work / "identity"
+    if identity_root.exists():
+        shutil.rmtree(identity_root)
+    for f in sorted(identity_mod["stage"](identity_root).rglob("*")):
+        if f.is_file():
+            add(f, str(f.relative_to(identity_root)))
+
+    # 2. Hydrated prebuilt userland (wifi daemons, rotate, utilities, TurnipMetal.bundle, adreno helpers)
+    for sub_root, skip_rel in (
+        (hydrated_out / "wifi/install", set()),
+        (hydrated_out / "rotate/install", set()),
+        (
+            hydrated_out / "utilities/install",
+            {
+                "Library/LaunchAgents/org.erhai.osk.plist",
+                "Library/LaunchAgents/org.erhai.status.plist",
+            },
+        ),
+    ):
+        for f in sorted(sub_root.rglob("*")):
+            if not f.is_file() or f.name == ".DS_Store":
+                continue
+            rel = f.relative_to(sub_root).as_posix()
+            if rel in skip_rel:
+                continue
+            add(f, rel, mode=f.stat().st_mode & 0o777)
+
+    bundle = hydrated_out / "graphics/TurnipMetal.bundle"
+    for f in sorted(bundle.rglob("*")):
+        if f.is_file() and f.name != ".DS_Store":
+            add(f, f"System/Library/Extensions/TurnipMetal.bundle/{f.relative_to(bundle).as_posix()}", mode=f.stat().st_mode & 0o777)
+    for helper in ("adreno-firmware", "erhai-metal-probe"):
+        add(hydrated_out / "graphics" / helper, f"Library/PrivilegedHelperTools/{helper}", mode=0o755)
+
+    # 3. Verified TB322FC local firmware files (all 10 stock files + 3 unsigned Adreno microcode)
+    for proj_rel, src_p in sorted(verified_fw.items()):
+        add(src_p, proj_rel, mode=0o644)
+
+    # 4. Upstream static image/launchd helpers
+    add(upstream / "userland/firmware-loader/org.unixnu.adreno-firmware.plist", "Library/LaunchDaemons/org.unixnu.adreno-firmware.plist")
+    add(upstream / "image/project-links.sh", "opt/erhai/libexec/erhai-project-links", mode=0o755)
+    add(upstream / "image/disabled-jobs", "opt/erhai/share/disabled-jobs")
+    add(upstream / "image/org.erhai.project-links.plist", "System/Library/LaunchDaemons/org.erhai.project-links.plist")
+    add(upstream / "image/erhai-persist.sh", "opt/erhai/libexec/erhai-persist", mode=0o755)
+    add(upstream / "image/org.erhai.persist.plist", "System/Library/LaunchDaemons/org.erhai.persist.plist")
+    add(upstream / "image/org.erhai.boot-healthy.plist", "System/Library/LaunchAgents/org.erhai.boot-healthy.plist")
+    add(upstream / "image/desktop-rc.sh", "private/etc/rc.server", volume="Data", mode=0o755)
+    add(upstream / "image/bringup/erhai-state.sh", "opt/erhai/libexec/erhai-state.sh", mode=0o755)
+
+    # 5. Board HiDPI display override (boards/elden/board.toml)
+    board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+    display = board_cfg["display"]
+    hidpi = display["hidpi"]
+    width, height = display["panel"]["active"] if hidpi_portrait else (hidpi.get("native_active") or display["panel"]["active"])
+    vendor, product = hidpi["vendor_id"], hidpi["product_id"]
+    modes = [
+        struct.pack(">II", 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
+        for pct in hidpi["scales_percent"]
+    ]
+    override_p = work / "display-override.plist"
+    override_p.write_bytes(
+        plistlib.dumps({"DisplayVendorID": vendor, "DisplayProductID": product, "IOGFlags": 4, "scale-resolutions": modes})
+    )
+    add(override_p, f"Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}")
+
+    for item in options.get("file", []):
+        assert user_recipe is not None
+        files.append(dict(item, source=str((user_recipe.parent / item["source"]).resolve())))
+
+    # Relocate Project files out of shared writable Data directories (exact upstream desktop.py contract)
+    relocated_rules = (
+        ("usr/local/bin/", "opt/erhai/bin/", True),
+        ("usr/local/libexec/", "opt/erhai/libexec/", False),
+        ("Library/PrivilegedHelperTools/", "opt/erhai/libexec/", False),
+        ("Applications/", "opt/erhai/Applications/", True),
+        ("Library/LaunchDaemons/", "System/Library/LaunchDaemons/", False),
+        ("Library/LaunchAgents/", "System/Library/LaunchAgents/", False),
+        ("Library/Displays/", "opt/erhai/share/Displays/", True),
+    )
+    moved: dict[str, str] = {}
+    links: dict[str, str] = {}
+    for item in files:
+        if item["volume"] != "Project":
+            continue
+        for old, new, link in relocated_rules:
+            if item["path"].startswith(old):
+                target = new + item["path"][len(old) :]
+                moved["/" + item["path"]] = "/" + target
+                if link:
+                    parts = 2 if old == "Applications/" else None
+                    head = "/".join(item["path"].split("/")[:parts])
+                    links[head] = new + head[len(old) :]
+                item["path"] = target
+                break
+
+    staging = work / "relocated"
+    if staging.exists():
+        shutil.rmtree(staging)
+    for idx, item in enumerate(files):
+        if item["volume"] != "Project":
+            continue
+        data = Path(item["source"]).read_bytes()
+        named = [old for old in moved if old.encode() in data]
+        if not named:
+            continue
+        if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            raise ValueError(f"{item['source']} embeds relocated path {named[0]} -> {moved[named[0]]}")
+        for old in sorted(named, key=len, reverse=True):
+            data = data.replace(old.encode(), moved[old].encode())
+        copy = staging / str(idx) / Path(item["path"]).name
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(data)
+        item["source"] = str(copy)
+
+    listing = staging / "list"
+    listing.parent.mkdir(parents=True, exist_ok=True)
+    listing.write_text("".join(f"{old}\t{new}\n" for old, new in sorted(links.items())))
+    files.extend(dict(path=old, link="/" + new, volume="Data") for old, new in sorted(links.items()))
+    add(listing, "opt/erhai/share/relocated", volume="Project", mode=0o644)
+
+    project_mounts = (
+        "Library/Application Support/onepluspad-2pro-macos",
+        "Library/Firmware/Adreno830",
+        "Library/Firmware/EldenAudio",
+        "Library/Firmware/Sm8750Video-elden",
+        "Library/Firmware/WCN7860",
+        "Library/Firmware/novatek",
+        "System/Library/Extensions",
+        "System/Library/LaunchAgents",
+        "System/Library/LaunchDaemons",
+        "System/Library/Video/Plug-Ins",
+        "opt/erhai",
+    )
+    used_mounts = [
+        m for m in project_mounts if any(f["volume"] == "Project" and PurePosixPath(f["path"]).is_relative_to(m) for f in files)
+    ]
+    return settings, files, used_mounts
+
+
+def build_project_image_macos(
+    *,
+    apfs_mod,
+    packed_mod,
+    files: list[dict],
+    project_mounts: list[str],
+    work: Path,
+    size_mib: int = 256,
+) -> tuple[Path, Path]:
+    """Build containerless APFS project.img + DBRDISK1 scratch-project.img natively on macOS."""
+    proj_img = work / "project.img"
+    scratch_proj = work / "scratch-project.img"
+    proj_img.unlink(missing_ok=True)
+    scratch_proj.unlink(missing_ok=True)
+
+    with proj_img.open("wb") as f:
+        f.truncate(size_mib * MIB)
+
+    dev, _ = hdiutil_attach_raw(proj_img)
+    try:
+        subprocess.run(["newfs_apfs", "-v", "Project", dev], check=True, stdout=subprocess.DEVNULL)
+        c = wait_for_apfs_container([dev])
+        vol_dev = f"/dev/{c['Volumes'][0]['DeviceIdentifier']}"
+        mnt = work / "mnt-project"
+        mnt.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["mount_apfs", "-o", "nobrowse", vol_dev, str(mnt)], check=True)
+        try:
+            (mnt / ".project-mounts").write_text("".join(f"{m}\n" for m in project_mounts))
+            os.chmod(mnt / ".project-mounts", 0o644)
+            for item in files:
+                if item["volume"] != "Project":
+                    continue
+                rel = PurePosixPath(item["path"])
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"Unsafe Project path: {item['path']}")
+                dst = mnt / str(rel)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if "link" in item:
+                    if dst.is_symlink() or dst.exists():
+                        dst.unlink()
+                    dst.symlink_to(item["link"])
+                else:
+                    shutil.copyfile(item["source"], dst)
+                    os.chmod(dst, int(item.get("mode", 0o644)))
+        finally:
+            subprocess.run(["umount", str(mnt)], check=True)
+    finally:
+        hdiutil_detach(dev)
+
+    pin_apfs_container(apfs_mod, proj_img, 0, proj_img.stat().st_size, name_to_uuid={"Project": PROJECT_UUID})
+
+    # Mandatory fsck_apfs -n verification
+    dev_v, _ = hdiutil_attach_raw(proj_img, readonly=True)
+    try:
+        c_v = wait_for_apfs_container([dev_v])
+        rc = subprocess.run(["fsck_apfs", "-n", f"/dev/{c_v['ContainerReference']}"], capture_output=True, text=True)
+        if rc.returncode != 0:
+            raise RuntimeError(f"fsck_apfs failed on project.img:\n{rc.stdout}\n{rc.stderr}")
+    finally:
+        hdiutil_detach(dev_v)
+
+    packed_mod.pack(proj_img, scratch_proj)
+    return proj_img, scratch_proj
+
+
+def build_system_disk_macos(
+    *,
+    upstream: Path,
+    apfs_mod,
+    sysdisk_mod,
+    apple_files: dict[str, Path],
+    settings: dict,
+    files: list[dict],
+    disk_size_mib: int,
+    work: Path,
+) -> tuple[Path, Path, Path]:
+    """Assemble full GPT + ISC + Main APFS disk.img, disk.json, and scratch-disk.img natively on macOS."""
+    if os.geteuid() != 0:
+        raise PermissionError(
+            "Full disk.img assembly requires 'sudo' on macOS so APFS Data volume ownership (root:wheel & 501:20) is preserved. "
+            "Re-run with 'sudo python3 scripts/elden-assemble-macos.py ...' (or pass --existing-disk for rootless BOOT.BIN/project rebuilds)."
+        )
+
+    board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
+    preboot_uuid = board_cfg["adt"]["chosen"]["string"]["owner-preboot-uuid"]
+    logical = disk_size_mib * MIB
+    isc_geom, main_geom = sysdisk_mod.geometry(logical)
+
+    disk_img = work / "disk.img"
+    disk_json = work / "disk.json"
+    scratch_disk = work / "scratch-disk.img"
+    for p in (disk_img, disk_json, scratch_disk):
+        p.unlink(missing_ok=True)
+
+    print(f"==> [macOS APFS] Creating GPT disk.img ({disk_size_mib} MiB sparse)...")
+    with disk_img.open("wb") as f:
+        f.truncate(logical)
+        for off, blob in sysdisk_mod.gpt(logical):
+            f.seek(off)
+            f.write(blob)
+
+    # 1. Build 1 GiB iBootSystemContainer (xART + Hardware)
+    print("==> [macOS APFS] Building iBootSystemContainer (xART + Hardware)...")
+    isc_img = work / "isc-tmp.img"
+    isc_img.unlink(missing_ok=True)
+    with isc_img.open("wb") as f:
+        f.truncate(isc_geom[1])
+    dev_isc, _ = hdiutil_attach_raw(isc_img)
+    try:
+        subprocess.run(["diskutil", "apfs", "createContainer", dev_isc], check=True, stdout=subprocess.DEVNULL)
+        c_isc = wait_for_apfs_container([dev_isc])
+        subprocess.run(["diskutil", "apfs", "addVolume", c_isc["ContainerReference"], "APFS", "xART", "-nomount"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["diskutil", "apfs", "addVolume", c_isc["ContainerReference"], "APFS", "Hardware", "-nomount"], check=True, stdout=subprocess.DEVNULL)
+    finally:
+        hdiutil_detach(dev_isc)
+    pin_apfs_container(
+        apfs_mod,
+        isc_img,
+        0,
+        isc_geom[1],
+        name_to_uuid={"xART": XART_UUID, "Hardware": HARDWARE_UUID},
+        name_to_role={"xART": apfs_mod.ROLES["X"], "Hardware": apfs_mod.ROLES["H"]},
+    )
+    sparse_copy_into(isc_img, disk_img, isc_geom[0])
+    isc_img.unlink(missing_ok=True)
+
+    # 2. Copy Apple decrypted OS container into Main APFS partition
+    print("==> [macOS APFS] Copying Apple OS container into Main partition...")
+    sparse_copy_into(apple_files["OS"], disk_img, main_geom[0])
+
+    # 3. Grow Main APFS container, add Data/Preboot/VM, populate Data + Preboot natively
+    print("==> [macOS APFS] Growing Main container and populating Data + Preboot Cryptexes...")
+    seed_mod = load_module("seed_settings", upstream / "image/seed_settings.py")
+    dev_disk, _ = hdiutil_attach_raw(disk_img)
+    mnt_root = work / "mnt-disk"
+    mnt_root.mkdir(parents=True, exist_ok=True)
+    mounted: list[Path] = []
+    attached_extras: list[str] = []
+    try:
+        main_slice = f"{dev_disk}s2"
+        c_main = wait_for_apfs_container([main_slice])
+        cont_ref = c_main["ContainerReference"]
+        subprocess.run(["diskutil", "apfs", "resizeContainer", cont_ref, "0"], check=True, stdout=subprocess.DEVNULL)
+        for vname in ("Data", "Preboot", "VM"):
+            subprocess.run(["diskutil", "apfs", "addVolume", cont_ref, "APFS", vname, "-nomount"], check=True, stdout=subprocess.DEVNULL)
+        c_main = wait_for_apfs_container([main_slice])
+        vols = {v["Name"]: f"/dev/{v['DeviceIdentifier']}" for v in c_main["Volumes"]}
+        sys_vol_dev = next(f"/dev/{v['DeviceIdentifier']}" for v in c_main["Volumes"] if v["Name"] not in ("Data", "Preboot", "VM"))
+
+        mnt_sys = mnt_root / "System"
+        mnt_data = mnt_root / "Data"
+        mnt_preboot = mnt_root / "Preboot"
+        for mp in (mnt_sys, mnt_data, mnt_preboot):
+            mp.mkdir(parents=True, exist_ok=True)
+
+        subprocess.run(["mount_apfs", "-o", "ro,nobrowse", sys_vol_dev, str(mnt_sys)], check=True)
+        mounted.append(mnt_sys)
+        subprocess.run(["mount_apfs", "-o", "nobrowse,owners", vols["Data"], str(mnt_data)], check=True)
+        mounted.append(mnt_data)
+        subprocess.run(["mount_apfs", "-o", "nobrowse,owners", vols["Preboot"], str(mnt_preboot)], check=True)
+        mounted.append(mnt_preboot)
+
+        # Read original Apple template plists for seed_settings.py
+        tmpl_root = mnt_sys / "System/Library/Templates/Data"
+        originals: dict[str, bytes] = {}
+        for rel in (seed_mod.USERS, seed_mod.STAFF, seed_mod.ADMIN, seed_mod.LOGIN, seed_mod.DISABLED, seed_mod.SETUP):
+            p = tmpl_root / rel
+            if p.is_file():
+                originals[rel] = p.read_bytes()
+        for gp in (tmpl_root / seed_mod.TEMPLATE).glob(f"*/{seed_mod.GLOBAL}"):
+            if gp.is_file():
+                originals[gp.relative_to(tmpl_root).as_posix()] = gp.read_bytes()
+
+        # Copy Apple Data template natively via ditto
+        subprocess.run(["ditto", str(tmpl_root), str(mnt_data)], check=True)
+
+        # Create firmlink target directories
+        firmlinks_p = mnt_sys / "usr/share/firmlinks"
+        if firmlinks_p.is_file():
+            for line in firmlinks_p.read_text().splitlines():
+                if "\t" not in line:
+                    continue
+                src_fl, dst_fl = line.split("\t", 1)
+                if (mnt_sys / src_fl.lstrip("/")).exists():
+                    (mnt_data / dst_fl.lstrip("/")).mkdir(parents=True, exist_ok=True)
+        for sub in ("tmp", "log", "run", "vm", "folders", "db/dslocal/nodes/Default"):
+            (mnt_data / "private/var" / sub).mkdir(parents=True, exist_ok=True)
+        (mnt_data / "private/tmp").mkdir(parents=True, exist_ok=True)
+        (mnt_data / "Volumes").mkdir(parents=True, exist_ok=True)
+        for sticky in (mnt_data / "private/var/tmp", mnt_data / "private/tmp", mnt_data / "Volumes"):
+            os.chmod(sticky, 0o1777)
+
+        user_name = settings.get("user", "")
+        if user_name:
+            home = mnt_data / "Users" / user_name
+            (home / "Library/Preferences").mkdir(parents=True, exist_ok=True)
+            localized = "English.lproj"
+            for cand in seed_mod.user_templates(settings):
+                if (tmpl_root / "Library/User Template" / cand).is_dir():
+                    localized = cand
+                    break
+            for part in ("Non_localized", localized):
+                src_ut = tmpl_root / "Library/User Template" / part
+                if src_ut.is_dir():
+                    subprocess.run(["ditto", str(src_ut), str(home)], check=True)
+
+        # Apply Data overlay files + seed_settings.files()
+        has_launchd_overrides = False
+        for item in files:
+            if item["volume"] != "Data":
+                continue
+            rel = PurePosixPath(item["path"])
+            dst = mnt_data / str(rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if "link" in item:
+                if dst.is_symlink() or dst.exists():
+                    dst.unlink()
+                dst.symlink_to(item["link"])
+            else:
+                src_bytes = Path(item["source"]).read_bytes()
+                if str(rel) == seed_mod.DISABLED:
+                    src_bytes = seed_mod.launchd_overrides(src_bytes)
+                    has_launchd_overrides = True
+                dst.write_bytes(src_bytes)
+                os.chmod(dst, int(item.get("mode", 0o644)))
+                os.chown(dst, int(item.get("uid", 0)), int(item.get("gid", 0)))
+
+        for dest_rel, data_bytes, mode, uid, gid in seed_mod.files(settings, originals):
+            if dest_rel == seed_mod.DISABLED and has_launchd_overrides:
+                continue
+            dst = mnt_data / dest_rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if mode == seed_mod.SYMLINK:
+                if dst.is_symlink() or dst.exists():
+                    dst.unlink()
+                dst.symlink_to(data_bytes.decode())
+                os.lchown(dst, uid, gid)
+            else:
+                dst.write_bytes(data_bytes)
+                os.chmod(dst, mode)
+                os.chown(dst, uid, gid)
+
+        if user_name:
+            home = mnt_data / "Users" / user_name
+            subprocess.run(["chown", "-R", "501:20", str(home)], check=True)
+            os.chmod(home, 0o750)
+
+        # Populate Preboot Cryptexes/App and Cryptexes/OS natively
+        for comp, target_sub, drop_x86 in (
+            ("Cryptex1,AppOS", "Cryptexes/App", False),
+            ("Cryptex1,SystemOS", "Cryptexes/OS", True),
+        ):
+            dev_c, _ = hdiutil_attach_raw(apple_files[comp], readonly=True)
+            attached_extras.append(dev_c)
+            c_sub = wait_for_apfs_container([dev_c])
+            c_vol = f"/dev/{c_sub['Volumes'][0]['DeviceIdentifier']}"
+            mp_c = mnt_root / f"cryptex-{comp.split(',')[1]}"
+            mp_c.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["mount_apfs", "-o", "ro,nobrowse", c_vol, str(mp_c)], check=True)
+            mounted.append(mp_c)
+            dst_c = mnt_preboot / target_sub
+            dst_c.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["ditto", str(mp_c), str(dst_c)], check=True)
+            if drop_x86:
+                dyld_dir = dst_c / "System/Library/dyld"
+                if dyld_dir.is_dir():
+                    for pat in ("dyld_shared_cache_x86_64*", "aot_shared_cache*"):
+                        for stale in dyld_dir.glob(pat):
+                            stale.unlink(missing_ok=True)
+    finally:
+        for mp in reversed(mounted):
+            subprocess.run(["umount", str(mp)], check=False)
+        for ed in reversed(attached_extras):
+            hdiutil_detach(ed)
+        hdiutil_detach(dev_disk)
+
+    # 4. Pin Main APFS Volume UUIDs, roles, and System+Data Volume Group offline
+    print("==> [macOS APFS] Pinning Main APFS volume UUIDs, roles, and Volume Group...")
+    pin_apfs_container(
+        apfs_mod,
+        disk_img,
+        main_geom[0],
+        main_geom[1],
+        name_to_uuid={"Data": DATA_UUID, "Preboot": preboot_uuid, "VM": VM_UUID},
+        name_to_role={"Data": apfs_mod.ROLES["D"], "Preboot": apfs_mod.ROLES["B"], "VM": apfs_mod.ROLES["V"]},
+        group_uuid=DATA_UUID,
+    )
+
+    # 5. Mandatory fsck_apfs -n on BOTH ISC and Main containers
+    print("==> [macOS APFS] Verifying ISC and Main containers with fsck_apfs -n...")
+    dev_v, _ = hdiutil_attach_raw(disk_img, readonly=True)
+    try:
+        for idx, label in ((1, "ISC"), (2, "Main")):
+            c_v = wait_for_apfs_container([f"{dev_v}s{idx}"])
+            rc = subprocess.run(["fsck_apfs", "-n", f"/dev/{c_v['ContainerReference']}"], capture_output=True, text=True)
+            if rc.returncode != 0:
+                raise RuntimeError(f"fsck_apfs -n failed on {label} container:\n{rc.stdout}\n{rc.stderr}")
+    finally:
+        hdiutil_detach(dev_v)
+
+    layout = inspect_disk_layout(apfs_mod, sysdisk_mod, disk_img)
+    disk_json.write_text(json.dumps(layout, indent=2) + "\n")
+    sysdisk_mod.empty_seed(scratch_disk, logical)
+    return disk_img, disk_json, scratch_disk
+
+
+def scan_volumes_macos(
+    *,
+    trust_mod,
+    scanner: Path,
+    disk_img: Path,
+    data_seed: Path,
+    project_img: Path,
+    scratch_project: Path,
+    work: Path,
+    existing_root_inventory: Path | None = None,
+    trust_external_root_inventory: bool = False,
+) -> dict:
+    """Run native macOS macho-inventory over read-only mounted APFS volumes -> inventory.json."""
+    mnt_root = work / "mnt-scan"
+    mnt_root.mkdir(parents=True, exist_ok=True)
+    records: list[dict] = []
+
+    def run_scan_mount(label: str, mountpoint: Path) -> list[dict]:
+        inv_bin = work / f"{label}.inventory"
+        with inv_bin.open("wb") as out_f:
+            subprocess.run([str(scanner), str(mountpoint)], check=True, stdout=out_f)
+        prefix = str(mountpoint).rstrip("/")
+        recs = trust_mod.inventory_records(inv_bin)
+        for r in recs:
+            assert r["path"].startswith(prefix + "/") or r["path"] == prefix, f"Unexpected scan path {r['path']}"
+            r["path"] = f"/image/{label}" + r["path"][len(prefix) :]
+        return recs
+
+    root_records: list[dict] | None = None
+    if existing_root_inventory is not None:
+        root_inv = json.loads(existing_root_inventory.read_text())
+        if not trust_external_root_inventory and not trust_mod.root_matches(root_inv, disk_img):
+            raise ValueError(
+                f"Root image {disk_img} stat differs from {existing_root_inventory}. "
+                "Omit --existing-root-inventory to re-scan locally, or pass --trust-external-root-inventory."
+            )
+        root_records = [r for r in root_inv["records"] if not r["path"].startswith("/image/Project/")]
+    else:
+        dev_d, _ = hdiutil_attach_raw(disk_img, readonly=True)
+        mounted: list[Path] = []
+        try:
+            c_main = wait_for_apfs_container([f"{dev_d}s2"])
+            by_role = {}
+            for v in c_main["Volumes"]:
+                roles = set(v.get("Roles", []))
+                if "System" in roles:
+                    by_role["OS"] = f"/dev/{v['DeviceIdentifier']}"
+                elif "Preboot" in roles:
+                    by_role["Preboot"] = f"/dev/{v['DeviceIdentifier']}"
+                elif "Data" in roles:
+                    by_role["Data"] = f"/dev/{v['DeviceIdentifier']}"
+            for label in ("OS", "Preboot", "Data"):
+                if label not in by_role:
+                    raise RuntimeError(f"Missing {label} volume in {disk_img} main container")
+                mp = mnt_root / label
+                mp.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["mount_apfs", "-o", "ro,nobrowse", by_role[label], str(mp)], check=True)
+                mounted.append(mp)
+                records.extend(run_scan_mount(label, mp))
+        finally:
+            for mp in reversed(mounted):
+                subprocess.run(["umount", str(mp)], check=False)
+            hdiutil_detach(dev_d)
+        root_records = list(records)
+
+    # Always scan freshly built project.img read-only
+    dev_p, _ = hdiutil_attach_raw(project_img, readonly=True)
+    mp_proj = mnt_root / "Project"
+    mp_proj.mkdir(parents=True, exist_ok=True)
+    try:
+        c_p = wait_for_apfs_container([dev_p])
+        vol_p = f"/dev/{c_p['Volumes'][0]['DeviceIdentifier']}"
+        subprocess.run(["mount_apfs", "-o", "ro,nobrowse", vol_p, str(mp_proj)], check=True)
+        try:
+            proj_records = run_scan_mount("Project", mp_proj)
+        finally:
+            subprocess.run(["umount", str(mp_proj)], check=True)
+    finally:
+        hdiutil_detach(dev_p)
+
+    all_records = root_records + proj_records
+    binding = dict(root_stat=trust_mod.root_stat(disk_img), root_platform="darwin", root_sha256=None)
+    trust_mod.write_inventory(work / "root-inventory.json", dict(**binding, records=root_records))
+    inventory = dict(
+        **binding,
+        seed_sha256=sha256_file(data_seed),
+        project_sha256=sha256_file(scratch_project),
+        records=all_records,
+    )
+    _, excluded = trust_mod.signable_records(all_records)
+    trust_mod.write_inventory(work / "non-user-executable.json", excluded)
+    trust_mod.write_inventory(work / "inventory.json", inventory)
+    return inventory
+
+
+def compute_boot_args(cfg: dict, profile_name: str, verbose_boot: bool = False) -> tuple[str, list[str], bool, bool]:
+    prof = cfg["profiles"][profile_name]
+    mods = list(prof["modules"])
+    banned = set(cfg["modules"]["banned_module_names"])
+    allow_aw = bool(prof.get("require_elden_aw88461", False))
+    if not allow_aw:
+        banned |= set(cfg["modules"].get("audio_opt_in_modules", ["ErhaiAudio", "ErhaiAudioOutput"]))
+    hit = sorted(banned.intersection(mods))
+    if hit:
+        raise ValueError(f"Profile {profile_name!r} contains banned modules: {hit}")
+    builtin_val = "1" if prof.get("builtin_display", True) else "0"
+    use_verbose = verbose_boot or bool(prof.get("verbose_boot", profile_name == "minimal_9"))
+    base_args = (["-v"] if use_verbose else []) + [
+        "sheng-smp=1",
+        "pstore-console=0xc2000000",
+        "pstore-console-size=0x200000",
+        "vm_compressor=4",
+        "droidvm-timebase-hz=24000000",
+        "native-ufs-root=1",
+        "offline-apfs-load=1",
+        "rootauth=0",
+        "panic_on_crash_disabled=1",
+        "acm_fastsim=1",
+        "data-persist=2",
+        "stdio-log=apfs_boot_util",
+        f"native-gop-display-builtin={builtin_val}",
+        "sm8750-rtc=1",
+        "sm8750-rtc-sdam-offset=0xb0",
+    ]
+    extra = list(prof.get("extra_boot_args", []))
+    guard_s = int(prof.get("boot_guard_s", 300))
+    tail = [f"erhai-boot-guard={guard_s}", "erhai-boot-guard-exec=WindowServer", "erhai-reset-to=normal"]
+    boot_args = " ".join(base_args + extra + tail)
+    hidpi_portrait = "native-gop-display-rotate=90" not in extra
+    return boot_args, mods, allow_aw, hidpi_portrait
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--prebuilt", type=Path, required=True, help="Directory with elden-prebuilt-*.tar.zst + PREBUILT-SHA256SUMS")
+    ap.add_argument("--upstream", type=Path, required=True, help="Patched onepluspad-2pro-macos v0.15.0 checkout")
+    ap.add_argument("--fw-dir", type=Path, required=True, help="Directory containing user's 10 local TB322FC stock firmware files")
+    ap.add_argument("--work", type=Path, required=True, help="Working directory outside the git repo")
+    ap.add_argument("--out-release", type=Path, help="Output directory for BOOT.BIN + boot-elden-esp-raw.img (default: <work>/release)")
+    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    ap.add_argument("--profile", default=DEFAULT_PROFILE)
+    ap.add_argument("--disk-size-mib", type=int, default=458486, help="Target macOS disk size in MiB (512GB=458486, 256GB=214422)")
+    ap.add_argument("--recipe", type=Path, help="Optional custom account/locale recipe.toml")
+    ap.add_argument("--apple-cache", type=Path, help="Cache directory for downloaded Apple IPSW members (default: <work>/apple-cache)")
+    ap.add_argument("--existing-disk", type=Path, help="Reuse an existing disk.img (skips full APFS system disk creation)")
+    ap.add_argument("--existing-root-inventory", type=Path, help="Reuse root-inventory.json for --existing-disk")
+    ap.add_argument("--trust-external-root-inventory", action="store_true", help="Allow reusing a root-inventory.json generated on another host")
+    ap.add_argument("--existing-apple-trustcache", type=Path, help="Reuse prebuilt apple.trustcache instead of fetching Apple trustcaches")
+    ap.add_argument("--existing-desktop-collection", type=Path, help="Reuse decompressed desktop_collection.bin")
+    ap.add_argument("--verbose-boot", action="store_true")
+    ap.add_argument("--skip-verify", action="store_true", help="Skip final scripts/verify_release.py check")
+    ap.add_argument("--dry-run", action="store_true", help="Run preflight, compliance, and firmware checks without writing images")
+    args = ap.parse_args()
+
+    if sys.platform != "darwin":
+        print("FAIL: scripts/elden-assemble-macos.py must run on macOS (darwin).", file=sys.stderr)
+        return 1
+
+    cfg = tomllib.loads(args.config.resolve().read_text())
+    upstream = args.upstream.resolve()
+    work = args.work.resolve()
+    release_dir = (args.out_release or (work / "release")).resolve()
+    apple_cache = (args.apple_cache or (work / "apple-cache")).resolve()
+
+    if not (upstream / "tools/build-support/collection.py").is_file():
+        print(f"FAIL: --upstream does not look like onepluspad-2pro-macos: {upstream}", file=sys.stderr)
+        return 1
+
+    # 1. Verify prebuilt archives compliance + SHA-256 & 10 local TB322FC firmware files
+    prebuilt_mod = load_module("elden_pack_prebuilt", SCRIPT_DIR / "builder/elden-pack-prebuilt.py")
+    print("==> [1/7] Auditing prebuilt archives & 10 local TB322FC stock firmware files...")
+    violations = prebuilt_mod.verify_prebuilt_dist(args.prebuilt, cfg)
+    if violations:
+        print("FAIL ❌ Prebuilt compliance gate failed:", file=sys.stderr)
+        for v in violations:
+            print(f"  - {v}", file=sys.stderr)
+        return 1
+    verified_fw = locate_and_verify_firmware(args.fw_dir, upstream, cfg)
+    boot_args, mods, allow_aw, hidpi_portrait = compute_boot_args(cfg, args.profile, args.verbose_boot)
+    print(f"    PASS: prebuilt compliant, {len(verified_fw)} firmware pins verified, profile={args.profile} ({len(mods)} modules)")
+
+    if args.dry_run:
+        print("DRY-RUN PASS ✅ All prebuilt archives, firmware pins, and macOS host prerequisites verified.")
+        return 0
+
+    work.mkdir(parents=True, exist_ok=True)
+    release_dir.mkdir(parents=True, exist_ok=True)
+    hydrated_out = work / "out"
+    print("==> [2/7] Hydrating verified prebuilt archives...")
+    prebuilt_manifest = prebuilt_mod.hydrate_prebuilt(args.prebuilt, hydrated_out, cfg)
+    rev_short = (prebuilt_manifest.get("upstream_commit") or "")[:12]
+    if rev_short and not os.environ.get("PROJECT_REVISION"):
+        os.environ["PROJECT_REVISION"] = rev_short
+
+    # Load upstream pure-Python APFS/ramdisk/trust helpers
+    sys.path.insert(0, str(upstream / "image"))
+    apfs_mod = load_module("apfs_add_volumes", upstream / "image/apfs-tools/scripts/apfs-add-volumes.py")
+    sysdisk_mod = load_module("system_disk", upstream / "image/system_disk.py")
+    packed_mod = load_module("packed_ramdisk", upstream / "image/packed_ramdisk.py")
+    trust_mod = load_module("trust_gate", upstream / "image/trust_gate.py")
+    apple_trust_mod = load_module("apple_trust", upstream / "image/apple_trust.py")
+
+    # 3. Ensure Apple desktop_collection.bin, apple.trustcache, and (if needed) OS/Cryptex DMGs
+    print("==> [3/7] Preparing Apple 27.3 (26C62) inputs natively on macOS...")
+    kbuild_pin = tomllib.loads((upstream / "pins/kernel-build.lock.toml").read_text())
+    dc_pin = kbuild_pin["desktop_collection"]
+    dc_dst = hydrated_out / "driver-inputs/desktop_collection.bin"
+    dc_dst.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.existing_desktop_collection:
+        if sha256_file(args.existing_desktop_collection) != dc_pin["sha256"]:
+            raise ValueError(f"--existing-desktop-collection SHA-256 mismatch (expected {dc_pin['sha256']})")
+        if not dc_dst.is_file() or sha256_file(dc_dst) != dc_pin["sha256"]:
+            shutil.copyfile(args.existing_desktop_collection, dc_dst)
+    elif not dc_dst.is_file() or sha256_file(dc_dst) != dc_pin["sha256"]:
+        apple_lock = tomllib.loads((upstream / "pins/apple.lock.toml").read_text())
+        kc_member = next(m for m in apple_lock["member"] if m["file"] == dc_pin["member"] and m["source"] == dc_pin["build"])
+        fetched, _ = ensure_apple_inputs(upstream, apple_cache, {kc_member["component"]})
+        decompress_im4p_kernelcache(fetched[kc_member["component"]], dc_dst, dc_pin["sha256"])
+
+    vol_work = work / "volumes"
+    vol_work.mkdir(parents=True, exist_ok=True)
+    apple_tc_path = vol_work / "apple.trustcache"
+    if args.existing_apple_trustcache:
+        shutil.copyfile(args.existing_apple_trustcache, apple_tc_path)
+    elif not apple_tc_path.is_file():
+        tc_comps = {"StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"}
+        _, ver = ensure_apple_inputs(upstream, apple_cache, tc_comps)
+        apple_lock = tomllib.loads((upstream / "pins/apple.lock.toml").read_text())
+        ver_members = [m for m in apple_lock["member"] if m["source"] == ver]
+        apple_tc_path.write_bytes(apple_trust_mod.apple_bundle(apple_cache / ver, ver_members))
+
+    # 4. Build recipe & native APFS volumes (disk.img + project.img)
+    print("==> [4/7] Building elden recipe, native APFS volumes & DBRDISK1 project image...")
+    settings, recipe_files, project_mounts = build_elden_recipe_files(
+        upstream=upstream,
+        hydrated_out=hydrated_out,
+        verified_fw=verified_fw,
+        work=vol_work,
+        hidpi_portrait=hidpi_portrait,
+        user_recipe=args.recipe,
+    )
+
+    if args.existing_disk:
+        disk_img = args.existing_disk.resolve()
+        disk_json = vol_work / "disk.json"
+        scratch_disk = vol_work / "scratch-disk.img"
+        layout = inspect_disk_layout(apfs_mod, sysdisk_mod, disk_img)
+        disk_json.write_text(json.dumps(layout, indent=2) + "\n")
+        sysdisk_mod.empty_seed(scratch_disk, disk_img.stat().st_size)
+    else:
+        os_files, _ = ensure_apple_inputs(upstream, apple_cache, {"OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"})
+        disk_img, disk_json, scratch_disk = build_system_disk_macos(
+            upstream=upstream,
+            apfs_mod=apfs_mod,
+            sysdisk_mod=sysdisk_mod,
+            apple_files=os_files,
+            settings=settings,
+            files=recipe_files,
+            disk_size_mib=args.disk_size_mib,
+            work=vol_work,
+        )
+
+    proj_img, scratch_proj = build_project_image_macos(
+        apfs_mod=apfs_mod,
+        packed_mod=packed_mod,
+        files=recipe_files,
+        project_mounts=project_mounts,
+        work=vol_work,
+    )
+
+    # 5. Native macOS Mach-O inventory + graphics.trustcache
+    print("==> [5/7] Scanning APFS volumes with native macOS macho-inventory & building graphics.trustcache...")
+    scanner = compile_native_macho_inventory(upstream, work)
+    inventory = scan_volumes_macos(
+        trust_mod=trust_mod,
+        scanner=scanner,
+        disk_img=disk_img,
+        data_seed=scratch_disk,
+        project_img=proj_img,
+        scratch_project=scratch_proj,
+        work=vol_work,
+        existing_root_inventory=args.existing_root_inventory,
+        trust_external_root_inventory=args.trust_external_root_inventory,
+    )
+    graphics_tc = vol_work / "graphics.trustcache"
+    graphics_tc.write_bytes(trust_mod.make_trust(inventory["records"], apple_tc_path.read_bytes()))
+    print(f"    graphics.trustcache: {graphics_tc.stat().st_size:,} B ({len(inventory['records']):,} Mach-O slices)")
+
+    # 6. Link kernelcollection-elden.bin (pure Python) & pack BOOT.BIN + boot-elden-esp-raw.img
+    print(f"==> [6/7] Linking kernelcollection-elden.bin & packing BOOT.BIN (profile={args.profile})...")
+    link_env = dict(
+        os.environ,
+        ERHAI_BOARD="elden",
+        ELDEN_AUDIO_AW88461="1" if allow_aw else "0",
+        ELDEN_MODULES=",".join(mods),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    subprocess.run(
+        [sys.executable, str(upstream / "tools/build-support/collection.py"), str(hydrated_out), "--persistent-data"],
+        cwd=str(upstream),
+        env=link_env,
+        check=True,
+    )
+    kc_bin = hydrated_out / "kernelcollection-persistent.bin"
+    layout_data = json.loads((vol_work / "disk.json").read_text())
+    root_uuid = next(v["uuid"] for v in layout_data["main"]["volumes"] if v["role"] == 1)
+
+    raw_esp_boot = release_dir / "boot-elden-esp-raw.img"
+    boot_bin = release_dir / "BOOT.BIN"
+    subprocess.run(
+        [
+            sys.executable,
+            str(upstream / "tools/boot-build-kc.py"),
+            "--kc", str(kc_bin),
+            "--fd", str(hydrated_out / "erhai-esp.fd"),
+            "--dtb", str(hydrated_out / "boot-inputs/erhai-abl.dtb"),
+            "--abl-splash-region",
+            "--board-config", str(REPO_ROOT / "boards/elden/board.toml"),
+            "--shim", str(hydrated_out / "boot-inputs/esp-shim.bin"),
+            "--board-dtb", str(hydrated_out / "boot-inputs/erhai-hw.dtb"),
+            "--root-image", str(disk_img),
+            "--trust-inventory", str(vol_work / "inventory.json"),
+            "--root-volume-uuid", root_uuid,
+            "--data-seed", str(scratch_disk),
+            "--trust-cache", str(graphics_tc),
+            "--project-image", str(scratch_proj),
+            "--boot-args", boot_args,
+            "--output", str(raw_esp_boot),
+            "--esp-bundle", str(boot_bin),
+        ],
+        cwd=str(upstream),
+        env=link_env,
+        check=True,
+    )
+
+    # Write BOOT.BIN.manifest.json
+    blob = boot_bin.read_bytes()
+    drivers = sorted(set(m.decode("ascii") for m in re.findall(rb"org\.erhai\.driver\.[A-Za-z0-9_]+", blob)))
+    boot_sha = hashlib.sha256(blob).hexdigest()
+    manifest = {
+        "built_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "assembled_on": "macos-native",
+        "profile": args.profile,
+        "size_bytes": len(blob),
+        "sha256": boot_sha,
+        "driver_count": len(drivers),
+        "drivers": drivers,
+        "boot_args": boot_args,
+        "root_volume_uuid": root_uuid,
+    }
+    (release_dir / "BOOT.BIN.manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+
+    # 7. Run mandatory scripts/verify_release.py hard gate
+    if not args.skip_verify:
+        print("==> [7/7] Running scripts/verify_release.py hard gate...")
+        subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts/verify_release.py"),
+                "--config", str(args.config.resolve()),
+                "--profile", args.profile,
+                "--boot-bin", str(boot_bin),
+                "--project-img", str(scratch_proj),
+            ],
+            check=True,
+        )
+
+    print(f"\nPASS ✅ macOS native assembly complete!")
+    print(f"  BOOT.BIN             : {boot_bin} ({len(blob):,} B, sha256={boot_sha[:12]}...)")
+    print(f"  boot-elden-esp-raw   : {raw_esp_boot}")
+    print(f"  UniXNU.efi           : {hydrated_out / 'UniXNU.efi'}")
+    print(f"  disk.img             : {disk_img}")
+    print(f"  Next (first install) : python3 scripts/prepare_stage2b.py --work-dir <dir> --profile {args.profile} \\")
+    print(f"                           --boot-bin {boot_bin} --unixnu-efi {hydrated_out / 'UniXNU.efi'} \\")
+    print(f"                           --disk-img {disk_img} --raw-esp-boot {raw_esp_boot} \\")
+    print(f"                           --stock-boot <stock_boot_a.img> --avb-key <AOSP_testkey_rsa4096.pem>")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

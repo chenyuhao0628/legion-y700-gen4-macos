@@ -14,6 +14,10 @@ from pathlib import Path
 
 DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
 
+# Top-level board files live directly in boards/elden/ (Single Source of Truth)
+# rather than being duplicated inside patches/v0.15.0-elden/01-board-and-pins.patch.
+EXCLUDED_BOARD_PREFIX = "boards/elden/"
+
 SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("01-board-and-pins.patch", ("boards/", "pins/", "image/", "kernel/config/")),
     (
@@ -134,10 +138,40 @@ def load_series_diffs(patch_dir: Path) -> tuple[list[str], dict[str, str]]:
     return series, combined
 
 
-def split_patch(mono_patch: Path, out_dir: Path) -> None:
+def _reconstruct_added_file(diff_block: str) -> str:
+    """Reconstruct a newly added file's contents from a unified git diff block."""
+    out: list[str] = []
+    in_hunk = False
+    no_newline = False
+    for line in diff_block.splitlines(keepends=True):
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("+"):
+            out.append(line[1:])
+        elif line.startswith("\\ No newline at end of file"):
+            no_newline = True
+    text = "".join(out)
+    if no_newline and text.endswith("\n"):
+        text = text[:-1]
+    return text
+
+
+def _default_board_dir(patch_dir: Path) -> Path | None:
+    cand = patch_dir.resolve().parent.parent / "boards/elden"
+    return cand if cand.is_dir() else None
+
+
+def split_patch(mono_patch: Path, out_dir: Path, *, board_dir: Path | None = None) -> None:
     sections = parse_file_diffs(mono_patch.read_text(encoding="utf-8"))
     grouped: dict[str, list[tuple[str, str]]] = {name: [] for name, _ in SUBSYSTEM_RULES}
+    skipped_board = 0
     for rel_path, block in sections.items():
+        if rel_path.startswith(EXCLUDED_BOARD_PREFIX):
+            skipped_board += 1
+            continue
         bucket = classify_path(rel_path)
         grouped[bucket].append((rel_path, block))
 
@@ -156,24 +190,52 @@ def split_patch(mono_patch: Path, out_dir: Path) -> None:
         print(f"  {patch_name:34s} {len(items):3d} files  {len(content.encode('utf-8')):7d} B")
 
     (out_dir / "series").write_text("\n".join(series) + "\n", encoding="utf-8")
-    check_parity(mono_patch, out_dir)
+    if skipped_board:
+        print(f"  (excluded {skipped_board} top-level {EXCLUDED_BOARD_PREFIX}* files; Single Source of Truth in boards/elden/)")
+    check_parity(mono_patch, out_dir, board_dir=board_dir)
 
 
-def check_parity(mono_patch: Path, patch_dir: Path) -> None:
+def check_parity(mono_patch: Path, patch_dir: Path, *, board_dir: Path | None = None) -> None:
     mono_sections = parse_file_diffs(mono_patch.read_text(encoding="utf-8"))
     series, split_sections = load_series_diffs(patch_dir)
-    mono_keys = set(mono_sections.keys())
+    dup_board = sorted(k for k in split_sections if k.startswith(EXCLUDED_BOARD_PREFIX))
+    if dup_board:
+        raise AssertionError(
+            f"Duplicate {EXCLUDED_BOARD_PREFIX}* entries must not exist in {patch_dir}: {dup_board}"
+        )
+
+    board_sections = {k: v for k, v in mono_sections.items() if k.startswith(EXCLUDED_BOARD_PREFIX)}
+    mono_non_board = {k: v for k, v in mono_sections.items() if not k.startswith(EXCLUDED_BOARD_PREFIX)}
+
+    mono_keys = set(mono_non_board.keys())
     split_keys = set(split_sections.keys())
     if mono_keys != split_keys:
         missing = sorted(mono_keys - split_keys)
         extra = sorted(split_keys - mono_keys)
         raise AssertionError(f"File set mismatch: missing={missing}, extra={extra}")
     for rel_path in sorted(mono_keys):
-        if mono_sections[rel_path] != split_sections[rel_path]:
+        if mono_non_board[rel_path] != split_sections[rel_path]:
             raise AssertionError(f"Byte diff mismatch for {rel_path}")
+
+    resolved_board_dir = board_dir if board_dir is not None else _default_board_dir(patch_dir)
+    if board_sections and resolved_board_dir is not None:
+        disk_files = {f"{EXCLUDED_BOARD_PREFIX}{p.name}": p for p in resolved_board_dir.iterdir() if p.is_file()}
+        if set(board_sections.keys()) != set(disk_files.keys()):
+            raise AssertionError(
+                f"boards/elden/ file set mismatch: patch={sorted(board_sections)} vs disk={sorted(disk_files)}"
+            )
+        for rel_path, block in sorted(board_sections.items()):
+            expected = _reconstruct_added_file(block)
+            actual = disk_files[rel_path].read_text(encoding="utf-8")
+            if expected != actual:
+                raise AssertionError(
+                    f"DRIFT in {rel_path}: z2 patch copy ({len(expected)} B) != top-level {disk_files[rel_path]} ({len(actual)} B)"
+                )
+
     print(
         f"PASS: {len(series)} subsystem patches in {patch_dir} match "
-        f"{mono_patch} ({len(mono_keys)} files, 100% byte-identical per file)"
+        f"{mono_patch} ({len(mono_keys)} files, 100% byte-identical per file; "
+        f"{len(board_sections)} boards/elden/ files verified against top-level)"
     )
 
 

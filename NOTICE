@@ -32,7 +32,7 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    drivers (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750UsbHost,
    Sm8750XhciHost, Sm8750Wifi, Sm8750Dpu, Sm8750Camera, NativeUfs, etc.),
    Sm8750DisplayFollow.h / TouchDisplaySync.h / ControllerLoan.h, and build pipeline.
-   The subsystem patch series in patches/v0.15.0-elden/ (8 patches, 233 files)
+   The subsystem patch series in patches/v0.15.0-elden/ (8 patches, 232 files)
    applies cleanly on top of v0.15.0 (c5dee36) and preserves all upstream SPDX
    headers and attribution.
 
@@ -61,11 +61,14 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    Role: Reference for (a) Lenovo Legion Y700 Gen 4 Secondary MI2S SD1 speaker
    AudioReach routing (I2S Sink 0x0700100A / PARAM_I2S_INTF 0x08001019) and
    AW88461 hardware volume attenuation protection concept; (b) SM8750 SDCC2 /
-   SDHCI-MSM v5 register & PIO sequence (y700_sdhc), re-architected cleanly at
-   source level as EldenSdhc.h + EldenSdhcDisk (RO-first, dual-edge latched,
-   v0.14.1 sm8750_rpmh_write_batch); and (c) local-console-user torch privilege
-   concept (torch_priv.cpp), implemented cleanly in Sm8750Torch.cpp alongside
-   TB322FC 2-channel 0x09 / 500 mA board adaptation.
+   SDHCI-MSM v5 register, PIO, eject, and sleep/wake re-recognition sequence
+   (y700_sdhc/sdhc.cpp), re-architected cleanly at source level as EldenSdhc.h
+   + EldenSdhcDisk (RO-first, level/latched hotplug state machine, v0.14.1
+   sm8750_rpmh_write_batch); (c) local-console-user torch privilege concept
+   (torch_priv.cpp), implemented cleanly in Sm8750Torch.cpp alongside TB322FC
+   2-channel 0x09 / 500 mA board adaptation; and (d) empty-password device
+   keybag unlock verification against ShadowHashData (y700_sdhc/aks_unlock.cpp),
+   integrated cleanly at source level in KeyStoreStandIn.cpp::unlockDevice().
 
 6. UniXNU/ShengUfs (https://github.com/UniXNU/ShengUfs, Copyright (c) 2026
    blu-sharky)

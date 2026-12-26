@@ -501,6 +501,8 @@ summary = "ErhaiTouch 6x cold-wake BulkTxSpiOps fast TX must auto-fallback to sa
 enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_touch_fasttx_crc_fallback_and_pen_haptics_invariants",
+  "run_upstream_host_tests.sh::suite:elden_pen_host",
+  "run_upstream_host_tests.sh::suite:elden_haptics_host",
   "tablet_selfcheck.py::chunk:HAPTICS",
   "tablet_selfcheck.py::chunk:PEN",
 ]
@@ -552,6 +554,8 @@ summary = "SM8750 QUPv3_1 SE4 (0x00a90000) has TZ-enforced GENI_IF_DISABLE_RO=1 
 enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_touch_geni_se4_ifdis_fastskip_and_fast_spi_fallback_invariants",
+  "run_upstream_host_tests.sh::suite:geni_spi_host",
+  "run_upstream_host_tests.sh::suite:touch_dma_host",
 ]
 
 [[pitfalls]]
@@ -563,6 +567,8 @@ summary = "Sm8750Wifi adaptive WBM/RX polling (WifiPollAdapt.h) must retain 250.
 enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_perf_wifi_adapt_isp_neon_and_sdhc_no_1v8_invariants",
+  "run_upstream_host_tests.sh::suite:wifi_poll_adapt_host",
+  "run_upstream_host_tests.sh::suite:elden_sdhc_host",
 ]
 
 [[pitfalls]]
@@ -872,4 +878,17 @@ enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_dpu_2lm_qseed4_scaling_patch",
   "test_verify_release.py::test_pitfall68_dpu_2lm_qseed4_scaling_guards",
+]
+
+[[pitfalls]]
+id = 69
+workspace_ids = [71]
+severity = "P0"
+subsystem = "usbc_power_only_pd_charger_sleep_hold"
+summary = "Pure USB-C PD wall chargers on TB322FC UCSI 1.1 report connected=1, provider=0 (sink), powerMode=PD (3), partnerType=UFP (2), and partnerFlags=0 (neither kPartnerFlagUsb nor kPartnerFlagAltMode). Because PortRole.h::portView() treated any kUcsiUfp as Role::host and EldenUsbMux.h::decideMuxTarget() fell through to 'long-edge UFP (fallback)' when short-edge was idle (and did not exclude isPowerOnlyPdCharger in LongOnly/ShortPrefer or on port 2), plugging a plain PD wall charger falsely started AppleUSBXHCI with 0 USB devices and published sm8750-usbhost-role='host', causing Sm8750Policy to assert org.elden.policy.usbhost-dock (sm8750-policy-usb-sleep-hold=Yes) and block s2idle state=3 deep sleep while charging. Fix: reject power-only PD wall chargers in BOTH PortRole.h::portView() (ucsiIsPowerOnlyPdCharger) and EldenUsbMux.h::decideMuxTarget() (hasHostDataPartner across all 3 policies & both ports), track partnerFlags/powerMode in UcsiLogState so real PD docks transitioning 0 -> kPartnerFlagUsb/AltMode immediately enter Host, and guard effectiveRole with muxSuppressedHost in Sm8750UsbHost.cpp."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_boot_bin",
+  "verify_release.py::check_usb_power_only_pd_charger_patch",
+  "test_prebuilt_and_macos_assembly.py::test_pitfall69_power_only_pd_charger_guards",
 ]

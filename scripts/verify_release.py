@@ -645,6 +645,24 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                 "(DPU scanout lacks verified 90-deg inline rotation; would display garbled unrotated frames)"
             )
 
+        # Hard invariant (Pitfall #69): when sm8750-usbhost is enabled, Sm8750UsbHost must
+        # keep pure power-only PD wall chargers (provider=0, PD, partnerFlags=0) in Device mode
+        # so they never wake xHCI or assert Sm8750Policy sm8750-policy-usb-sleep-hold.
+        usbhost_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("sm8750-usbhost=")]
+        if usbhost_toks and usbhost_toks[0] != "0":
+            if b"long-edge UFP (fallback)" in data:
+                errors.append(
+                    f"PITFALL #69 USB PD CHARGER GUARD: {path.name} contains buggy 'long-edge UFP (fallback)' "
+                    f"mux branch (causes pure PD wall chargers to wake xHCI and block s2idle; rebuild Sm8750UsbHost)"
+                )
+            if b"sm8750-usbhost-mux-why" in data:
+                for marker in (b"UCSI: power-only PD charger", b"long-edge device (power-only PD charger)"):
+                    if marker not in data:
+                        errors.append(
+                            f"PITFALL #69 USB PD CHARGER GUARD: sm8750-usbhost={usbhost_toks[0]} requires "
+                            f"'{marker.decode('ascii')}' marker in {path.name} (rebuild Sm8750UsbHost)"
+                        )
+
         # Hard invariant (Stage 4 N5): elden has no WCD9390-USBSS; block erhai-port-events != 0
         # UNLESS DP-0 read-only FSA4480 observer (elden-dp=1 + EldenDpFsa4480: marker) is active.
         pe_toks = [t.split("=", 1)[1] for t in tokens if t.startswith("erhai-port-events=")]
@@ -869,6 +887,7 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
                         cfg,
                         f"{path.name}[fields[2]:project-image]",
                         expect_second_dbrdisk=True,
+                        require_elden_audio_acf=(b"/Library/Firmware/EldenAudio/aw882xx_acf.bin" in data),
                     )
                     if proj_errs:
                         if info["sha256"].startswith(_PRE_PITFALL66_LEGACY_BOOT_SHA8):
@@ -1656,9 +1675,25 @@ def check_aw88461_audio_patch(patch_text: str) -> list[str]:
             "kSysstFaults     = 0x080au",
             "kMinHardwareAtten     = 107u",
             "clampAttenuation(",
+            "parseAcfProfile(",
+            "sameSha256(",
         ):
             if tok not in logic:
                 errors.append(f"AUDIO PATCH REDLINE: Aw88461Logic.h missing {tok}")
+    aw_cpp = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461.cpp")
+    if aw_cpp:
+        for tok in ("loadRuntimeAcf(", "vnode_lookup("):
+            if tok not in aw_cpp:
+                errors.append(f"AUDIO PATCH REDLINE: Aw88461.cpp missing runtime VFS ACF loader {tok}")
+    aw_py = _extract_patch_section(patch_text, "drivers/soc/audio/aw-profile.py")
+    if aw_py:
+        if "elden_aw88461_acf_path" not in aw_py:
+            errors.append("AUDIO PATCH REDLINE: aw-profile.py missing runtime elden_aw88461_acf_path pin emitter")
+        for forbidden in ("elden_aw88461_profile", "LicenseRef-Lenovo-TB322FC-Stock"):
+            for ln in aw_py.splitlines():
+                if ln.startswith("+") and not ln.startswith("+++") and forbidden in ln:
+                    errors.append(f"AUDIO PATCH REDLINE: aw-profile.py must NOT embed compile-time {forbidden} (breaks zero-firmware prebuilt)")
+                    break
     ar_h = _extract_patch_section(patch_text, "drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h")
     if not ar_h or "0x0700100Au" not in ar_h or "0x102u" not in ar_h:
         errors.append("AUDIO PATCH REDLINE: Sm8750AudioReach.h missing I2S Sink 0x0700100A or PRM clock 0x102")
@@ -2154,12 +2189,23 @@ def check_camera_auto_rotate_patch(patch_text: str) -> list[str]:
     return errors
 
 
-def check_build_board_forwarding_patch(patch_text: str) -> list[str]:
-    """Ensure boards/elden/elden.dts is committed and tools/build forwards ERHAI_BOARD into Docker with board-isolated cache keys (Pitfall #63)."""
+def check_build_board_forwarding_patch(patch_text: str, *, repo_root: Path | None = None) -> list[str]:
+    """Ensure boards/elden/elden.dts is present and tools/build forwards ERHAI_BOARD into Docker with board-isolated cache keys (Pitfall #63)."""
     errors: list[str] = []
     dts = _extract_patch_section(patch_text, "boards/elden/elden.dts")
     if not dts:
-        errors.append("BUILD BOARD-LEAK GUARD: missing boards/elden/elden.dts in elden patch (Pitfall #63)")
+        candidates: list[Path] = []
+        if repo_root is not None:
+            candidates.append(repo_root / "boards/elden/elden.dts")
+        here_root = Path(__file__).resolve().parent.parent
+        candidates.append(here_root / "boards/elden/elden.dts")
+        candidates.append(here_root.parent / "legion-y700-gen4-macos/boards/elden/elden.dts")
+        for cand in candidates:
+            if cand.is_file():
+                dts = cand.read_text(encoding="utf-8", errors="replace")
+                break
+    if not dts:
+        errors.append("BUILD BOARD-LEAK GUARD: missing boards/elden/elden.dts (Pitfall #63)")
     else:
         for tok in (
             "/* XNU_RAM_REG */",
@@ -2251,6 +2297,7 @@ def check_project_image_blob(
     label: str,
     *,
     expect_second_dbrdisk: bool = False,
+    require_elden_audio_acf: bool = False,
 ) -> list[str]:
     """Verify packed DBRDISK1 scratch-project.img (or raw 4 KiB-aligned project.img) carries Sm8750Video-elden
     and zero OnePlus Sm8750Video/vpu35_4v.mbn 4 KiB header blocks (Pitfall #66)."""
@@ -2310,6 +2357,13 @@ def check_project_image_blob(
             f"(Pitfall #66: rebuild scratch-project.img with ERHAI_BOARD=elden so Sm8750Video does not fail at stage 30 "
             f"and leave power-held=1 across s2idle!)"
         )
+    if require_elden_audio_acf:
+        acf_name = fw.get("aw88461_acf_name", "aw882xx_acf.bin").encode("ascii")
+        if b"EldenAudio" not in proj_raw or acf_name not in proj_raw:
+            errors.append(
+                f"PROJECT IMAGE REDLINE ({label}): runtime-ACF Aw88461 requires 'EldenAudio/{acf_name.decode()}' "
+                f"in Project image (stage firmware/vendor/elden/audio/aw882xx_acf.bin and rebuild project.img!)"
+            )
     for off in range(0, len(proj_pages), page_sz):
         page = proj_pages[off : off + page_sz]
         if page != _ZERO_4K and hashlib.sha256(page).hexdigest() == banned_head4k:
@@ -2463,6 +2517,48 @@ def check_dpu_2lm_qseed4_scaling_patch(patch_text: str) -> list[str]:
         for tok in ("variant == 4", "testTwoPipeQseed"):
             if tok not in dfh_added:
                 errors.append(f"DPU 2-LM QSEED4 GUARD: dpu_flip_host.cpp missing '{tok}' regression test (Pitfall #68)")
+    return errors
+
+
+def check_usb_power_only_pd_charger_patch(patch_text: str) -> list[str]:
+    """Ensure Sm8750UsbHost keeps pure power-only PD wall chargers (provider=0, PD, partnerFlags=0)
+    in Device mode so they neither wake xHCI nor assert Sm8750Policy sm8750-policy-usb-sleep-hold
+    (Pitfall #69)."""
+    errors: list[str] = []
+    pr = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/PortRole.h")
+    if not pr:
+        errors.append("USB PD CHARGER GUARD: missing Sm8750UsbHost/PortRole.h in elden patch (Pitfall #69)")
+    else:
+        pr_added = _active_diff_code(pr, added_only=True)
+        for tok in ("ucsiIsPowerOnlyPdCharger", "partnerFlags", "powerMode", "UCSI: power-only PD charger"):
+            if tok not in pr_added:
+                errors.append(f"USB PD CHARGER GUARD: PortRole.h missing '{tok}' (Pitfall #69)")
+
+    mux = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h")
+    if not mux:
+        errors.append("USB PD CHARGER GUARD: missing Sm8750UsbHost/EldenUsbMux.h in elden patch (Pitfall #69)")
+    else:
+        mux_added = _active_diff_code(mux, added_only=True)
+        for tok in ("hasHostDataPartner", "long-edge device (power-only PD charger)"):
+            if tok not in mux_added:
+                errors.append(f"USB PD CHARGER GUARD: EldenUsbMux.h missing '{tok}' (Pitfall #69)")
+        if "long-edge UFP (fallback)" in mux_added:
+            errors.append(
+                "USB PD CHARGER GUARD: EldenUsbMux.h still contains buggy 'long-edge UFP (fallback)' "
+                "host branch for power-only PD wall chargers (Pitfall #69)"
+            )
+
+    cpp = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
+    if not cpp or "muxSuppressedHost" not in _active_diff_code(cpp, added_only=True):
+        errors.append("USB PD CHARGER GUARD: Sm8750UsbHost.cpp missing muxSuppressedHost guard (Pitfall #69)")
+
+    ut = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp")
+    if not ut or "testPowerOnlyPdCharger" not in _active_diff_code(ut, added_only=True):
+        errors.append("USB PD CHARGER GUARD: ucsi_host.cpp missing testPowerOnlyPdCharger test (Pitfall #69)")
+
+    mt = _extract_patch_section(patch_text, "drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp")
+    if not mt or "decideMuxTarget(MuxPolicy::Auto, true, pdChargerUfpNoUsb, empty)" not in _active_diff_code(mt, added_only=True):
+        errors.append("USB PD CHARGER GUARD: mux_host.cpp missing pure PD charger alone regression test (Pitfall #69)")
     return errors
 
 

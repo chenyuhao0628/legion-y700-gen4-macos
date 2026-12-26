@@ -308,6 +308,25 @@ for h in IOKit/IOService.h IOKit/IOPlatformExpert.h IOKit/pwr_mgt/RootDomain.h l
   echo '#include "Sm8750HostFixture.h"' > "$OUT/shim-display/$h"
 done
 
+# Empty kernel-header shims for KeyStoreStandIn.cpp host suite (KeyStoreHostFixture.h supplies mocks)
+for h in IOKit/IODeviceTreeSupport.h IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMemoryDescriptor.h \
+         IOKit/IOService.h IOKit/IOUserClient.h kern/clock.h kern/thread_call.h \
+         libkern/c++/OSBoolean.h libkern/c++/OSData.h libkern/copyio.h libkern/crypto/sha2.h \
+         mach/mach_time.h sys/codesign.h sys/dirent.h sys/fcntl.h sys/kauth.h \
+         sys/mount.h sys/random.h sys/uio.h sys/vnode.h; do
+  mkdir -p "$OUT/shim-keystore/$(dirname "$h")"
+  : > "$OUT/shim-keystore/$h"
+done
+KEYSTORE_CRYPTO_CFLAGS=""
+KEYSTORE_CRYPTO_LIBS=""
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libcrypto 2>/dev/null; then
+  KEYSTORE_CRYPTO_CFLAGS="$(pkg-config --cflags libcrypto)"
+  KEYSTORE_CRYPTO_LIBS="$(pkg-config --libs libcrypto)"
+elif printf '#include <openssl/evp.h>\nint main(){return EVP_sha256()==0;}\n' | "$CC" -x c - -lcrypto -o "$OUT/obj/probe_crypto" >/dev/null 2>&1; then
+  KEYSTORE_CRYPTO_LIBS="-lcrypto"
+  rm -f "$OUT/obj/probe_crypto"
+fi
+
 # Stub for RootCommands.h OTA lease hook (compiled into NativeUfs.cpp in kernel builds)
 printf '#include <stdbool.h>\nbool native_ufs_esp_rw_active(void) { return false; }\n' > "$OUT/obj/ufs_esp_stub.c"
 # shellcheck disable=SC2086
@@ -537,6 +556,12 @@ run_cxx tlmm_timed_i2c -Idrivers/common/tlmm drivers/common/tlmm/tests/timed-i2c
 run_cxx common_log_line -Idrivers/common/log drivers/common/log/tests/log_line.cpp
 run_cxx boot_mailbox_inventory drivers/common/boot-mailbox/tests/inventory.cpp
 run_cxx caller_privilege -Idrivers/common/privilege/tests/host drivers/common/privilege/tests/caller.cpp
+if [ -n "$KEYSTORE_CRYPTO_LIBS" ]; then
+  # shellcheck disable=SC2086
+  run_cxx platform_keystore -O2 -pthread -I"$OUT/shim-keystore" -Idrivers/common/platform/tests \
+    -include drivers/common/platform/tests/KeyStoreHostFixture.h $KEYSTORE_CRYPTO_CFLAGS \
+    drivers/common/platform/tests/keystore.cpp $KEYSTORE_CRYPTO_LIBS
+fi
 run_cxx gpu_idle -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp
 run_cxx gpu_ceiling -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_ceiling.cpp
 run_cxx gpu_llcc_island -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp

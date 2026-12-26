@@ -4775,10 +4775,10 @@ index 934751c..35ff443 100644
    int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
 new file mode 100644
-index 0000000..194791e
+index 0000000..6395279
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,187 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Dual USB-C High-Speed D+/D- mux (TLMM GPIO 29) control & arbitration for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 +// Hardware contract (verified in elden-linux dwc3-v18 host-role tests + DP-0 FSA4480 @0x42 live probe):
@@ -4904,23 +4904,38 @@ index 0000000..194791e
 +  const char *why = "";
 +};
 +
++// A port warrants xHCI Host only when it has an eligible UFP/hub/dock partner AND is not a pure
++// power-only PD wall charger (Pitfall #69: power-only PD wall chargers must never trigger xHCI Host
++// or sm8750-policy-usb-sleep-hold).
++inline bool hasHostDataPartner(const MuxPortSnapshot &p)
++{
++  return p.hostEligible && !isPowerOnlyPdCharger(p);
++}
++
 +inline MuxDecision decideMuxTarget(MuxPolicy policy, bool muxSupported,
 +                                   const MuxPortSnapshot &p1, const MuxPortSnapshot &p2)
 +{
++  const bool p1Host = hasHostDataPartner(p1);
++  const bool p2Host = hasHostDataPartner(p2);
 +  if (!muxSupported || policy == MuxPolicy::LongOnly) {
-+    if (p1.hostEligible) return {1, true, "long-edge UFP (long-only)"};
++    if (p1Host) return {1, true, "long-edge UFP (long-only)"};
++    if (isPowerOnlyPdCharger(p1)) return {1, false, "long-edge device (power-only PD charger)"};
 +    return {1, false, "long-edge device (long-only)"};
 +  }
 +  if (policy == MuxPolicy::ShortPrefer) {
-+    if (p2.hostEligible) return {2, true, "short-edge UFP (short-prefer)"};
-+    if (p1.hostEligible) return {1, true, "long-edge UFP (short-edge idle)"};
++    if (p2Host) return {2, true, "short-edge UFP (short-prefer)"};
++    if (p1Host) return {1, true, "long-edge UFP (short-edge idle)"};
++    if (isPowerOnlyPdCharger(p1) || isPowerOnlyPdCharger(p2))
++      return {1, false, "long-edge device (power-only PD charger)"};
 +    return {1, false, "long-edge device (no host partner)"};
 +  }
-+  // MuxPolicy::Auto: long-edge USB data/hub/dock wins; a pure power-only PD wall charger yields to short-edge UFP.
-+  if (p1.hostEligible && !isPowerOnlyPdCharger(p1)) return {1, true, "long-edge UFP (long priority)"};
-+  if (!longEdgeHasDataClaim(p1) && p2.hostEligible)
++  // MuxPolicy::Auto: long-edge USB data/hub/dock wins; a pure power-only PD wall charger never
++  // claims xHCI Host (neither blocks s2idle deep sleep nor starves a short-edge USB 2.0 peripheral).
++  if (p1Host) return {1, true, "long-edge UFP (long priority)"};
++  if (!longEdgeHasDataClaim(p1) && p2Host)
 +    return {2, true, p1.connected ? "short-edge UFP (long-edge power-only PD)" : "short-edge UFP (long-edge idle)"};
-+  if (p1.hostEligible) return {1, true, "long-edge UFP (fallback)"};
++  if (isPowerOnlyPdCharger(p1) || isPowerOnlyPdCharger(p2))
++    return {1, false, "long-edge device (power-only PD charger)"};
 +  return {1, false, longEdgeHasDataClaim(p1) ? "long-edge device (long data partner)" : "long-edge device (both idle)"};
 +}
 +
@@ -4952,10 +4967,10 @@ index 0000000..194791e
 +
 +}  // namespace sm8750usbhost
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h b/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
-index 0a19978..8e35c80 100644
+index 0a19978..218c03f 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
-@@ -43,6 +43,93 @@ inline bool observePort(PortWitnesses &w, const Sm8750UsbcObservation &s, uint64
+@@ -43,6 +43,101 @@ inline bool observePort(PortWitnesses &w, const Sm8750UsbcObservation &s, uint64
    return w.ucsiReady;
  }
  
@@ -4982,6 +4997,8 @@ index 0a19978..8e35c80 100644
 +  bool connected = false;
 +  bool provider = false;
 +  uint8_t partnerType = 0;
++  uint8_t partnerFlags = 0;
++  uint8_t powerMode = 0;
 +  bool hadFreshInGen = false;
 +  bool needsRepublish = false;
 +};
@@ -5013,6 +5030,8 @@ index 0a19978..8e35c80 100644
 +  const bool conn = fresh && ucsi.connected;
 +  const bool prov = fresh && ucsi.provider;
 +  const uint8_t partner = fresh ? ucsi.partnerType : 0;
++  const uint8_t flags = fresh && ucsi.connected ? ucsi.partnerFlags : 0;
++  const uint8_t mode = fresh && ucsi.connected ? ucsi.powerMode : 0;
 +  const bool semanticChanged = !st.valid ||
 +                               st.fresh != fresh ||
 +                               st.owned != (obs.owned != 0) ||
@@ -5021,7 +5040,9 @@ index 0a19978..8e35c80 100644
 +                               st.connector != obs.connector ||
 +                               st.connected != conn ||
 +                               st.provider != prov ||
-+                               st.partnerType != partner;
++                               st.partnerType != partner ||
++                               st.partnerFlags != flags ||
++                               st.powerMode != mode;
 +  if (fresh) st.hadFreshInGen = true;
 +  if (!semanticChanged) {
 +    if (fresh && st.needsRepublish) {
@@ -5040,6 +5061,8 @@ index 0a19978..8e35c80 100644
 +  st.connected = conn;
 +  st.provider = prov;
 +  st.partnerType = partner;
++  st.partnerFlags = flags;
++  st.powerMode = mode;
 +  st.needsRepublish = false;
 +  d.viewDirty = true;
 +  d.logShared = true;
@@ -5049,8 +5072,36 @@ index 0a19978..8e35c80 100644
  struct PortView {
    RoleDecision role;
    bool known = false;                // some witness says whether a cable is in
+@@ -55,6 +150,17 @@ struct PortView {
+ 
+ inline unsigned witness(int o) { return o == 0 ? 1 : o == 1 ? 2 : 0; }
+ 
++// Silicon-verified on TB322FC UCSI 1.1: a pure PD wall charger (no USB data, no Alt Mode) reports
++// connected=1, provider=0 (sink), powerMode=PD (3), partnerFlags=0 (neither kPartnerFlagUsb nor
++// kPartnerFlagAltMode), and partnerType=UFP (2) or None (0). Treating it as a USB host partner
++// wastes xHCI power, steals DWC3, and causes Sm8750Policy to assert sm8750-policy-usb-sleep-hold
++// (blocking s2idle state=3 deep sleep while charging).
++inline bool ucsiIsPowerOnlyPdCharger(const sm8750ucsi::ConnectorStatus &ucsi)
++{
++  return ucsi.valid && ucsi.connected && !ucsi.provider && ucsi.powerMode == sm8750ucsi::kModePd &&
++         (ucsi.partnerFlags & (sm8750ucsi::kPartnerFlagUsb | sm8750ucsi::kPartnerFlagAltMode)) == 0;
++}
++
+ inline PortView portView(const PortWitnesses &w)
+ {
+   PortView v;
+@@ -65,6 +171,9 @@ inline PortView portView(const PortWitnesses &w)
+   in.typecValid = w.typecValid;
+   in.typec = w.typec;
+   v.role = decideRole(in);
++  if (in.ucsiValid && v.role.role == Role::host && ucsiIsPowerOnlyPdCharger(w.ucsi)) {
++    v.role = {Role::device, "UCSI: power-only PD charger (no USB/AltMode flags; device mode stays armed)"};
++  }
+   if (in.ucsiValid) {
+     v.known = true;
+     v.connected = w.ucsi.connected;
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-index b8ee3ba..2868a80 100644
+index b8ee3ba..9ef07c6 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 @@ -75,6 +75,8 @@
@@ -5146,7 +5197,7 @@ index b8ee3ba..2868a80 100644
                   const RoleSwitch &rs, char *line, size_t size)
  {
    using namespace sm8750ucsi;
-@@ -1871,34 +1917,50 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
+@@ -1871,34 +1917,54 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
    else snprintf(ucsi, sizeof ucsi, "ErhaiPower: %s", w.ucsiReady ? "fresh" : "waiting/stale");
    self->setProperty("sm8750-usbhost-ucsi", ucsi);
    char port[220];
@@ -5166,8 +5217,12 @@ index b8ee3ba..2868a80 100644
    self->setProperty("sm8750-usbhost-orientation", orient);
 -  self->setProperty("sm8750-usbhost-role", roleName(v.role.role));
 -  self->setProperty("sm8750-usbhost-role-why", v.role.why);
-+  const Role effectiveRole = (rs.current == Role::host || mux.wantHost) ? Role::host : v.role.role;
-+  const char *effectiveWhy = (erhaiusb::hsMuxGpio >= 0 && (mux.port == 2 || gActiveHostPort == 2)) ? mux.why : v.role.why;
++  const bool muxSuppressedHost = (rs.current != Role::host && !mux.wantHost && v.role.role == Role::host);
++  const Role effectiveRole = (rs.current == Role::host || mux.wantHost)
++                                 ? Role::host
++                                 : (muxSuppressedHost ? Role::device : v.role.role);
++  const char *effectiveWhy =
++      (erhaiusb::hsMuxGpio >= 0 && (mux.port == 2 || gActiveHostPort == 2 || muxSuppressedHost)) ? mux.why : v.role.why;
 +  self->setProperty("sm8750-usbhost-role", roleName(effectiveRole));
 +  self->setProperty("sm8750-usbhost-role-why", effectiveWhy);
 +  {
@@ -5211,7 +5266,7 @@ index b8ee3ba..2868a80 100644
    self->setProperty("sm8750-usbhost-summary", line);
  }
  
-@@ -1918,13 +1980,26 @@ void portManager(IOService *self)
+@@ -1918,13 +1984,26 @@ void portManager(IOService *self)
    RoleSwitch rs;
    rs.enabled = gArgs.handoff != 0;
    rs.debounceMs = gArgs.debounce;
@@ -5242,7 +5297,7 @@ index b8ee3ba..2868a80 100644
    if (gArgs.handoff == 6) {
      // Resolve the real library closure while CDC still runs. A missing class
      // must never consume a controller loan or erase its own failure evidence.
-@@ -1932,7 +2007,8 @@ void portManager(IOService *self)
+@@ -1932,7 +2011,8 @@ void portManager(IOService *self)
    }
    if (ucsiOn) sm8750_usbc_wake_attach(usbcWake, nullptr);
    if (gArgs.handoff && bootArg("sm8750-usbhost-test-loan", 0)) registerLoanSysctl();
@@ -5252,7 +5307,7 @@ index b8ee3ba..2868a80 100644
    if (gArgs.uor) note("ucsi: SET_UOR disabled: Sm8750Power owns the mailbox");
    stage(41, "port manager: running (event-driven)");
    bool first = true;   // the properties from the start ("waiting for Sm8750Power's DSP channel")
-@@ -1941,6 +2017,12 @@ void portManager(IOService *self)
+@@ -1941,6 +2021,12 @@ void portManager(IOService *self)
      const uint64_t now = nowMs();
      bool viewDirty = first;
      first = false;
@@ -5265,7 +5320,7 @@ index b8ee3ba..2868a80 100644
      // Messages from the relay.
      RelayMessage msg;
      while (rxPop(msg)) {
-@@ -1959,6 +2041,7 @@ void portManager(IOService *self)
+@@ -1959,6 +2045,7 @@ void portManager(IOService *self)
          lastPan[2] = uint8_t(p.svid);
        }
      }
@@ -5273,7 +5328,7 @@ index b8ee3ba..2868a80 100644
      if (ucsiOn) {
        Sm8750UsbcObservation observed = {};
        sm8750_usbc_observation(&observed);
-@@ -1966,59 +2049,120 @@ void portManager(IOService *self)
+@@ -1966,59 +2053,120 @@ void portManager(IOService *self)
        if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
          if (observed.generation != previous.generation) w.panSeen = false;
          ready = fresh;
@@ -5285,9 +5340,9 @@ index b8ee3ba..2868a80 100644
 +        if (dec.viewDirty) viewDirty = true;
 +        if (dec.suppressPortLine) suppressPortLine = true;
 +        if (dec.logShared) {
-+          note("usb-a2c UCSI shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u [Sm8750UsbUcsiSharedA2c]",
++          note("usb-a2c UCSI shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u flags %#x mode %u [Sm8750UsbUcsiSharedA2c]",
 +               fresh, observed.owned, observed.ready, observed.generation, observed.seq, observed.connector,
-+               w.ucsi.connected, w.ucsi.provider, w.ucsi.partnerType);
++               w.ucsi.connected, w.ucsi.provider, w.ucsi.partnerType, w.ucsi.partnerFlags, w.ucsi.powerMode);
 +        }
        }
        previous = observed;
@@ -5300,9 +5355,9 @@ index b8ee3ba..2868a80 100644
 +          const UcsiUpdateDecision dec2 = judgeUcsiObservation(ucsiLog2, fresh2, observed2, w2.ucsi);
 +          if (dec2.viewDirty) viewDirty = true;
 +          if (dec2.logShared) {
-+            note("usb-a2c UCSI port2 fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u",
++            note("usb-a2c UCSI port2 fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u flags %#x mode %u",
 +                 fresh2, observed2.owned, observed2.ready, observed2.generation, observed2.seq, observed2.connector,
-+                 w2.ucsi.connected, w2.ucsi.provider, w2.ucsi.partnerType);
++                 w2.ucsi.connected, w2.ucsi.provider, w2.ucsi.partnerType, w2.ucsi.partnerFlags, w2.ucsi.powerMode);
 +          }
 +        }
 +        previous2 = observed2;
@@ -5415,7 +5470,7 @@ index b8ee3ba..2868a80 100644
          traceStep(trace::kRelease);
          uint32_t st = dwc3Ask(sm8750usb::kAskRelease, 2000);
          // Not done in time: cancelled. A release the USB thread already took is waited out, and a released controller is lent
-@@ -2029,8 +2173,29 @@ void portManager(IOService *self)
+@@ -2029,8 +2177,29 @@ void portManager(IOService *self)
          gLoanFailure = "none";
          if (!free) loanFailure("gadget-release");
          else traceStep(trace::kReleased);
@@ -5447,7 +5502,7 @@ index b8ee3ba..2868a80 100644
            gLoan.returning();
            bool reclaimed = st == sm8750usb::kHoDevice;
            if ((free && gReturnSafe) || st == sm8750usb::kHoUnsafe)
-@@ -2039,13 +2204,20 @@ void portManager(IOService *self)
+@@ -2039,13 +2208,20 @@ void portManager(IOService *self)
            if (gLoan.phase == LoanPhase::device) gTrace.end();
            note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
            publishLoan(self, gLoan.phase == LoanPhase::device ? "device after a failed start" : "held for the boot guard");
@@ -5469,7 +5524,7 @@ index b8ee3ba..2868a80 100644
        const bool reclaimed = stopped && dwc3Ask(sm8750usb::kAskReclaim, 5000) == sm8750usb::kHoDevice;
        gLoan.returned(stopped, stopped, reclaimed);
        if (reclaimed) gTrace.end();
-@@ -2053,8 +2225,9 @@ void portManager(IOService *self)
+@@ -2053,8 +2229,9 @@ void portManager(IOService *self)
        if (loanEndBars(ended) || !reclaimed) rs.failedThisConnection = true; // not again until the partner goes away
        note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
        publishLoan(self, reclaimed ? "device" : "held for the boot guard");
@@ -5480,7 +5535,7 @@ index b8ee3ba..2868a80 100644
      if (gLive.active && nowMs() >= gLive.nextPoll) {
        livePoll(gLive);
        gLive.nextPoll = nowMs() + gArgs.period;
-@@ -2086,12 +2259,36 @@ class Sm8750UsbHost : public IOService {
+@@ -2086,12 +2263,36 @@ class Sm8750UsbHost : public IOService {
   public:
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
@@ -5519,10 +5574,10 @@ index b8ee3ba..2868a80 100644
  // macOS runs the halt/restart actions at the shutdown's paging-off stage and again at the restart (IOPMrootDomain.cpp,
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
 new file mode 100644
-index 0000000..964dd49
+index 0000000..65ccca6
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,153 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for EldenUsbMux.h (TLMM GPIO 29 glitch-free select + dual-port UCSI arbitration + latch).
 +#include "EldenUsbMux.h"
@@ -5591,6 +5646,7 @@ index 0000000..964dd49
 +  const MuxPortSnapshot empty{};
 +  const MuxPortSnapshot ufp{true, true, true, kUcsiUfp, sm8750ucsi::kPartnerFlagUsb, sm8750ucsi::kModeDefault};
 +  const MuxPortSnapshot pdDockUsb{true, true, false, kUcsiUfp, sm8750ucsi::kPartnerFlagUsb, sm8750ucsi::kModePd};
++  const MuxPortSnapshot pdDockAlt{true, true, false, kUcsiUfp, sm8750ucsi::kPartnerFlagAltMode, sm8750ucsi::kModePd};
 +  const MuxPortSnapshot macDfp{true, false, false, kUcsiDfp, sm8750ucsi::kPartnerFlagUsb, sm8750ucsi::kModeDefault};
 +  const MuxPortSnapshot pdChargerNone{true, false, false, kUcsiNone, 0, sm8750ucsi::kModePd};
 +  const MuxPortSnapshot pdChargerUfpNoUsb{true, true, false, kUcsiUfp, 0, sm8750ucsi::kModePd};
@@ -5613,6 +5669,18 @@ index 0000000..964dd49
 +  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, pdDockUsb, ufp); assert(d.port == 2 && d.wantHost); }
 +  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, macDfp, empty); assert(d.port == 1 && !d.wantHost); }
 +  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, ufp, empty); assert(d.port == 1 && d.wantHost); }
++  // Pitfall #69: pure power-only PD wall charger alone on either port MUST NOT enter xHCI Host
++  // (nor assert sm8750-policy-usb-sleep-hold) under Auto, LongOnly, ShortPrefer, or single-port!
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerUfpNoUsb, empty); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, empty, pdChargerUfpNoUsb); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerUfpNoUsb, pdChargerUfpNoUsb); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::LongOnly, true, pdChargerUfpNoUsb, empty); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, false, pdChargerUfpNoUsb, empty); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, pdChargerUfpNoUsb, empty); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, empty, pdChargerUfpNoUsb); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, pdDockUsb, pdChargerUfpNoUsb); assert(d.port == 1 && d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdDockAlt, empty); assert(d.port == 1 && d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, empty, pdDockUsb); assert(d.port == 2 && d.wantHost); }
 +}
 +
 +void testLatchAndPolicyParse()
@@ -5664,10 +5732,10 @@ index 0000000..964dd49
 +  return 0;
 +}
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp b/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
-index cadbd2f..8bf6428 100644
+index cadbd2f..00734c4 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/tests/ucsi_host.cpp
-@@ -726,9 +726,78 @@ static void sharedConnector() {
+@@ -726,9 +726,133 @@ static void sharedConnector() {
      CHECK(!v.known && v.role.role!=Role::host && !w.ucsi.valid);
    }
  }
@@ -5739,10 +5807,65 @@ index cadbd2f..8bf6428 100644
 +  CHECK(d.viewDirty && d.logShared && !d.suppressPortLine);
 +}
 +
++static void testPowerOnlyPdCharger() {
++  using namespace sm8750usbhost;
++  UcsiLogState st;
++  Sm8750UsbcObservation obs = {};
++  obs.version = SM8750_USBC_OBSERVATION_VERSION;
++  obs.owned = 1; obs.ready = 1; obs.valid = 1;
++  obs.connector = 1; obs.generation = 1; obs.seq = 1;
++  obs.ucsi_version = 0x110; obs.status_bytes = 9;
++
++  // Pitfall #69: pure PD wall charger (UFP, sink, PD, partnerFlags=0) MUST stay Role::device,
++  // while partnerFlags transition (0 -> kPartnerFlagUsb / kPartnerFlagAltMode) dirties view and enters Host.
++  sm8750ucsi::ConnectorStatus pdCharger{};
++  pdCharger.valid = true; pdCharger.connected = true; pdCharger.provider = false;
++  pdCharger.powerMode = sm8750ucsi::kModePd; pdCharger.partnerType = kUcsiUfp; pdCharger.partnerFlags = 0;
++  auto d = judgeUcsiObservation(st, true, obs, pdCharger);
++  CHECK(d.viewDirty && d.logShared && !d.suppressPortLine);
++  {
++    PortWitnesses pw;
++    pw.ucsiReady = true; pw.ucsiVersion = 0x110; pw.ucsi = pdCharger;
++    const PortView pv = portView(pw);
++    CHECK(pv.connected && pv.vbus == 0 && pv.role.role == Role::device && !hostGate(true, pv));
++  }
++  // Steady-state refresh stays quiet.
++  obs.seq = 2;
++  d = judgeUcsiObservation(st, true, obs, pdCharger);
++  CHECK(!d.viewDirty && !d.logShared && !d.suppressPortLine);
++
++  // Real PD dock sets kPartnerFlagUsb -> immediate semantic change + Role::host.
++  sm8750ucsi::ConnectorStatus pdDock = pdCharger;
++  pdDock.partnerFlags = sm8750ucsi::kPartnerFlagUsb;
++  obs.seq = 3;
++  d = judgeUcsiObservation(st, true, obs, pdDock);
++  CHECK(d.viewDirty && d.logShared && !d.suppressPortLine);
++  {
++    PortWitnesses pw;
++    pw.ucsiReady = true; pw.ucsiVersion = 0x110; pw.ucsi = pdDock;
++    const PortView pv = portView(pw);
++    CHECK(pv.connected && pv.vbus == 0 && pv.role.role == Role::host && hostGate(true, pv));
++  }
++
++  // Real PD AltMode dock sets kPartnerFlagAltMode -> immediate semantic change + Role::host.
++  sm8750ucsi::ConnectorStatus pdAltDock = pdCharger;
++  pdAltDock.partnerFlags = sm8750ucsi::kPartnerFlagAltMode;
++  obs.seq = 4;
++  d = judgeUcsiObservation(st, true, obs, pdAltDock);
++  CHECK(d.viewDirty && d.logShared && !d.suppressPortLine);
++  {
++    PortWitnesses pw;
++    pw.ucsiReady = true; pw.ucsiVersion = 0x110; pw.ucsi = pdAltDock;
++    const PortView pv = portView(pw);
++    CHECK(pv.connected && pv.vbus == 0 && pv.role.role == Role::host && hostGate(true, pv));
++  }
++}
++
  int main()
  {
    sharedConnector();
 +  testUcsiLogFilter();
++  testPowerOnlyPdCharger();
    testCodec();
    testInit();
    testChanges();

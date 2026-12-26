@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v0.15.0-elden-toolkit4.4"
+VERSION="v0.15.0-elden-toolkit4.5"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 
@@ -64,6 +64,7 @@ cp "$REPO_ROOT/tools/EldenPowerKeySleep/install_powerkey_sleep.sh" "$STAGE/tools
 
 for sc in \
   check_firmware_pins.py \
+  elden-assemble-macos.py \
   elden-sign-boot.py \
   elden_gpt_carve.py \
   elden_identity.py \
@@ -78,6 +79,7 @@ do
 done
 cp "$REPO_ROOT/scripts/builder/elden-compile-driver.sh" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/builder/elden-pack-boot.sh" "$STAGE/scripts/builder/"
+cp "$REPO_ROOT/scripts/builder/elden-pack-prebuilt.py" "$STAGE/scripts/builder/"
 
 cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
 cp "$REPO_ROOT/boards/elden/board.toml" "$STAGE/boards/elden/"
@@ -85,6 +87,7 @@ cp "$REPO_ROOT/boards/elden/elden.dts" "$STAGE/boards/elden/"
 cp "$REPO_ROOT/boards/elden/gop.toml" "$STAGE/boards/elden/"
 cp -R "$REPO_ROOT/patches/v0.15.0-elden" "$STAGE/patches/"
 cp "$REPO_ROOT/docs/FIRST_INSTALL.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/PREBUILT_AND_INSTALLER_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/TROUBLESHOOTING.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/USB_HOST_DEBUG_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/SECURITY.md" "$STAGE/"
@@ -207,11 +210,17 @@ PATCH_FILE_COUNT="$(grep -c '^diff --git ' "$STAGE"/patches/v0.15.0-elden/*.patc
 cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ## 联想拯救者 Y700 四代 (\`TB322FC\` / \`elden\`) 工具包发布 — \`${VERSION}\`
 
-基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–19 + Issue #5 硬件光标修复 + Issue #6 2-LM 硬件缩放）** 构建，实机验收基线 **\`174b7796\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
+基于上游 \`onepluspad-2pro-macos\` **\`v0.15.0\`（\`c5dee36\` · TurnipMetal + Waves 1–19 + Issue #5/#6 + 方案 A 零 Linux 预编译与 macOS 原生组装 + Pitfall #69 纯 PD 充电器深睡修复）** 构建，实机验收基线 **\`f600f13c\`**（\`gpu_touch_wifi_usb_s4b6b_dpuflip\`，实机自检 \`33/33\` PASS，内核 SIP \`0x86f\` / \`csrutil disabled\`，零专有二进制）。
 
-> **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置和纯文本补丁，**不含**任何苹果 macOS 镜像或联想/高通专有固件。
+> **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置、纯文本补丁以及零专有固件的自研开源预编译三件套（\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`，约 13.1 MB），**不含**任何苹果 macOS 镜像或联想/高通专有固件。
 
-### 相比 \`v0.15.0-elden-toolkit4.3\` 的增量更新
+### 相比 \`v0.15.0-elden-toolkit4.4\` 的增量更新
+- **零 Linux 预编译与 macOS 原生组装（方案 A，\`docs/PREBUILT_AND_INSTALLER_SPEC.md\`）+ 纯 PD 充电器深睡阻断修复（Pitfall #69，新基线 \`f600f13c\`）**：
+  - 将 \`AW88461\` 的 \`aw882xx_acf.bin\` 从编译期内联解耦为运行时 VFS 加载（\`/Library/Firmware/EldenAudio/aw882xx_acf.bin\`），新增 \`scripts/builder/elden-pack-prebuilt.py\`（13.1 MB 合规预编译三件套：\`boot\` 318 KB + \`kernel\` 9.11 MB + \`userland\` 3.69 MB，零苹果/零厂商固件）与 \`scripts/elden-assemble-macos.py\`（macOS 原生 28 秒组装 \`disk.img\` / \`project.img\` / \`BOOT.BIN\`，免 Linux / Docker / KVM / Xcode / KDK，同时完整保留免解 BL 绿锁）；
+  - 修复 \`Sm8750UsbHost\` 将纯 PD 充电器（\`provider=0, PD, partnerFlags=0\`）误判为 \`Host\` 进而拉起 \`AppleUSBXHCI\` 与 \`sm8750-policy-usb-sleep-hold=Yes\` 拦截 \`s2idle\` 深睡的问题（Pitfall #69）；插电源实机验证 42.82 秒 \`s2idle state=3\` 深睡（\`cxsd 39.89 s\` / \`ddr 39.94 s\`，\`aborted=0\`）与唤醒后运行时 ACF 扬声器重放全部通过；
+  - 补丁集同步包含 \`KeyStoreStandIn\` 空密码 ShadowHash 解锁校验与 \`EldenSdhc\` 弹出/休眠重识别状态机硬化，并清理历史冗余配置档位（232 文件分包与顶层 \`boards/elden/\` 100% 字节一致）。
+
+### 此前 \`v0.15.0-elden-toolkit4.4\` 包含的重点更新
 - **非默认 HiDPI 缩放分辨率高速滑动分裂根治 — 2-LM QSEED4 硬件缩放（Issue #6，Pitfall #68，新基线 \`174b7796\`）**：
   - 修复 \`Sm8750Dpu\`（\`DpuFlip.h\`）沿用上游 4 管线硬编码（\`scaleReady = path.count == 4\`）导致 TB322FC 2-LM（\`VIG0+VIG1\`）在非 200% 缩放档位下被拒并退回 CPU 单缓冲软缩放撕裂的问题，放开 2 管线 QSEED4（\`path.count == 2 || path.count == 4\`，保留 VIG/非 multirect/零偏移校验），感谢 @znc15 提供复现与实测补丁；
   - 实机全矩阵验证覆盖全部 5 档 HiDPI 缩放（\`250%/225%/200%/175%/150%\`）× \`60/90/120/144/165 Hz\`（含 \`150% @ 165 Hz\` 12 秒全屏不可压缩随机噪点压测），全程 \`0 underrun / 0 decode-error / 0 copied / 0 refused\`；
@@ -244,11 +253,17 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 
 ## Legion Y700 Gen 4 (\`TB322FC\` / \`elden\`) Toolkit Release — \`${VERSION}\`
 
-Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–19 + Issue #5 HW cursor fix + Issue #6 2-LM QSEED4 scaling)** and verified against hardware baseline **\`174b7796\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
+Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-2pro-macos\` **\`v0.15.0\` (\`c5dee36\`, TurnipMetal + Waves 1–19 + Issue #5/#6 + Plan A zero-Linux prebuilt & macOS native assembly + Pitfall #69 PD charger \`s2idle\` fix)** and verified against hardware baseline **\`f600f13c\`** (**\`gpu_touch_wifi_usb_s4b6b_dpuflip\`, \`33/33\` live selfcheck PASS, kernel SIP \`0x86f\` / \`csrutil disabled\`, zero proprietary binaries**).
 
-> **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, and pure-text subsystem patches. It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
+> **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, pure-text subsystem patches, and zero-proprietary-firmware open-source prebuilt archives (\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`, ~13.1 MB). It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
-### What's New Since \`v0.15.0-elden-toolkit4.3\`
+### What's New Since \`v0.15.0-elden-toolkit4.4\`
+- **Zero-Linux Compliant Prebuilt & Native macOS Assembly (Plan A, \`docs/PREBUILT_AND_INSTALLER_SPEC.md\`) + Pure PD Wall Charger \`s2idle\` Fix (Pitfall #69, baseline \`f600f13c\`)**:
+  - Decoupled \`AW88461\` \`aw882xx_acf.bin\` to runtime VFS load (\`/Library/Firmware/EldenAudio/aw882xx_acf.bin\`), added \`scripts/builder/elden-pack-prebuilt.py\` (13.1 MB compliant prebuilt bundle: \`boot\` 318 KB + \`kernel\` 9.11 MB + \`userland\` 3.69 MB, 0 Apple / 0 vendor firmware) and \`scripts/elden-assemble-macos.py\` (28 s native macOS assembly with zero Linux/Docker/KVM/Xcode/KDK while keeping Route 1 locked-BL green boot intact);
+  - Fixed \`Sm8750UsbHost\` treating pure USB-C PD wall chargers (\`provider=0, PD, partnerFlags=0\`) as \`Host\` and triggering \`Sm8750Policy\` \`sm8750-policy-usb-sleep-hold=Yes\` (Pitfall #69); verified live 42.82 s \`s2idle state=3\` deep sleep while charging (\`cxsd 39.89 s\`, \`ddr 39.94 s\`, \`aborted=0\`) plus post-wake runtime-ACF stereo replay;
+  - Synced \`KeyStoreStandIn\` empty-password ShadowHash verification and \`EldenSdhc\` eject/sleep state-machine hardening across the 232-file subsystem patch series.
+
+### Previous Highlights from \`v0.15.0-elden-toolkit4.4\`
 - **2-LM QSEED4 Hardware Scaling Across All HiDPI Resolutions & 60–165 Hz (Issue #6, Pitfall #68, baseline \`174b7796\`)**:
   - Fixed \`Sm8750Dpu\` (\`DpuFlip.h\`) where upstream's 4-pipe-only \`scaleReady = path.count == 4\` disabled QSEED4 hardware scaling on TB322FC's 2-LM \`VIG0+VIG1\` display path, forcing non-200% HiDPI resolutions onto single-buffered CPU bilinear \`compose()\` with visible scrolling splits (thanks to @znc15 for the report, root cause, and initial patch);
   - Enabled \`scaleReady = path.count == 2 || path.count == 4\` (retaining VIG / non-multirect / zero-offset / QSEED4 capture guards) and verified all 5 HiDPI scales (\`250%/225%/200%/175%/150%\`) × \`60/90/120/144/165 Hz\` on live TB322FC hardware (including 12 s worst-case incompressible RGB noise at \`150% @ 165 Hz\`) with \`0 underruns / 0 decode-errors / 0 copied / 0 steady-state refusals\`;

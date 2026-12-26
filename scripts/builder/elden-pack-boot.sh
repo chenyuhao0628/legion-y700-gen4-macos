@@ -201,6 +201,12 @@ if need_video:
             f"ABORT (Pitfall #66): {sp} lacks '{vpu_dir.decode()}' mount/directory! "
             f"Stage firmware/vendor/elden/Sm8750Video-elden/vpu35_4v.mbn and re-run with --rebuild-project."
         )
+    if bool(prof.get("require_elden_aw88461", False)):
+        if b"EldenAudio" not in blob or b"aw882xx_acf.bin" not in blob:
+            sys.exit(
+                f"ABORT (Plan A1 runtime ACF): {sp} lacks 'EldenAudio/aw882xx_acf.bin'! "
+                f"Stage firmware/vendor/elden/audio/aw882xx_acf.bin and re-run with --rebuild-project."
+            )
     banned_head4k = "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15"
     if blob.startswith(b"DBRDISK1") and len(blob) >= 32:
         _m, ver, page_sz, _log_sz, n_ext = struct.unpack_from("<8sIIQQ", blob, 0)

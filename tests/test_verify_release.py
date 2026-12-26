@@ -79,6 +79,21 @@ def build_synthetic_boot_bin(
         parts.append(b"EldenPen: Lenovo AP501U SPI HID\x00")
     if "elden-cam-probe=1" in args_str.split():
         parts.append(b"EldenCameraC0: WL2868C @0x2f\x00")
+    tokens = set(args_str.split())
+    if "elden-cam=1" in tokens or "org.erhai.driver.Sm8750Camera" in prof["required_bundle_ids"]:
+        parts.append(b"EldenCameraGC08A8: front GC08A8\x00")
+    if "elden-cam-c2=1" in tokens:
+        parts.append(b"EldenCamC2: DMA\x00")
+    if "elden-cam-af=1" in tokens:
+        parts.append(b"EldenCameraGT9764: VCM AF\x00")
+    if "sm8750-torch=2" in tokens or "org.erhai.driver.Sm8750Torch" in prof["required_bundle_ids"]:
+        parts.append(b"EldenTorch: TB322FC 2ch 0x09 500mA\x00")
+    if "elden-sdhc=1" in tokens or "elden-sdhc=2" in tokens:
+        parts.append(b"EldenSdhc: SDCC2\x00")
+    if "native-ufs-wb=1" in tokens:
+        parts.append(b"NativeUfs: wb enabled\x00UfsWbResumeChecks\x00")
+    if "elden-touch-dma=1" in tokens:
+        parts.append(b"geni-se4-dma\x00TouchDmaSurvey\x00")
 
     for b in extra_blobs or []:
         parts.append(b)
@@ -202,17 +217,17 @@ class TestEldenSafetyGates(unittest.TestCase):
             )
 
     def test_p3_safe_profile_passes_gate(self) -> None:
-        blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_p3_safe")
+        blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "BOOT.BIN"
             p.write_bytes(blob)
-            errs, _, info = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_p3_safe")
+            errs, _, info = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
             self.assertEqual(errs, [], f"Unexpected P3 errors: {errs}")
             self.assertIn("org.erhai.driver.ErhaiPower", info["drivers"])
             self.assertIn("org.erhai.driver.ErhaiButtons", info["drivers"])
 
     def test_pa_safe_and_pa_land_safe_profiles_pass_gate(self) -> None:
-        for pname in ("gpu_touch_wifi_usb_pa_safe", "gpu_touch_wifi_usb_pa_land_safe"):
+        for pname in ("gpu_touch_wifi_usb_s4b6b_dpuflip", "gpu_touch_wifi_usb_s4b6b_audio"):
             blob = build_synthetic_boot_bin(self.cfg, pname)
             with tempfile.TemporaryDirectory() as td:
                 p = Path(td) / "BOOT.BIN"
@@ -227,19 +242,19 @@ class TestEldenSafetyGates(unittest.TestCase):
         base_args = (
             ["-v"]
             + list(self.cfg["modules"]["required_boot_args"])
-            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_pa_safe"]["extra_boot_args"])
+            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_safe"]["extra_boot_args"])
             + ["erhai-boot-guard=300"]
         )
         for lone_arg in ("native-gop-display-rotate=90", "erhai-touch-fixed-rotate=90"):
             blob = build_synthetic_boot_bin(
                 self.cfg,
-                "gpu_touch_wifi_usb_pa_safe",
+                "gpu_touch_wifi_usb_safe",
                 boot_args_override=" ".join(base_args + [lone_arg]),
             )
             with tempfile.TemporaryDirectory() as td:
                 p = Path(td) / "BOOT.BIN"
                 p.write_bytes(blob)
-                errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_pa_safe")
+                errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_safe")
                 self.assertTrue(
                     any("paired in lockstep" in e for e in errs),
                     f"Expected lockstep error for unpaired {lone_arg}, got: {errs}",
@@ -249,24 +264,24 @@ class TestEldenSafetyGates(unittest.TestCase):
         base_args = (
             ["-v"]
             + list(self.cfg["modules"]["required_boot_args"])
-            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_pa_safe"]["extra_boot_args"])
+            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_safe"]["extra_boot_args"])
             + ["erhai-boot-guard=300", "native-gop-display-rotate=180", "erhai-touch-fixed-rotate=180"]
         )
         blob = build_synthetic_boot_bin(
             self.cfg,
-            "gpu_touch_wifi_usb_pa_safe",
+            "gpu_touch_wifi_usb_safe",
             boot_args_override=" ".join(base_args),
         )
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "BOOT.BIN"
             p.write_bytes(blob)
-            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_pa_safe")
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_safe")
             self.assertTrue(any("unsupported native-gop-display-rotate=180" in e for e in errs))
             self.assertTrue(any("unsupported erhai-touch-fixed-rotate=180" in e for e in errs))
 
     def test_adt_split_boot_args_merging(self) -> None:
         # Simulate boot-build-kc.py splitting boot-args > 896 B into CommandLine + ADT /chosen/erhai-boot-args
-        prof = self.cfg["profiles"]["gpu_touch_wifi_usb_p3_safe"]
+        prof = self.cfg["profiles"]["gpu_touch_wifi_usb_safe"]
         all_args = (
             ["-v"]
             + list(self.cfg["modules"]["required_boot_args"])
@@ -283,14 +298,14 @@ class TestEldenSafetyGates(unittest.TestCase):
         )
         blob = build_synthetic_boot_bin(
             self.cfg,
-            "gpu_touch_wifi_usb_p3_safe",
+            "gpu_touch_wifi_usb_safe",
             boot_args_override=head_str,
             extra_blobs=[adt_prop],
         )
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "BOOT.BIN"
             p.write_bytes(blob)
-            errs, _, info = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_p3_safe")
+            errs, _, info = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_safe")
             self.assertEqual(errs, [], f"ADT split boot-args failed: {errs}")
             self.assertIn("erhai-boot-guard=300", info["boot_args"])
 
@@ -581,37 +596,37 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_blocks_dpu_flip_combined_with_rotate90_and_wcd9390_port_events(self) -> None:
         """Stage 4 N3 & N5 negative tests: block flip+rotate90 garbled scanout and WCD9390 port-events."""
-        req = " ".join(["-v"] + list(self.cfg["modules"]["required_boot_args"]) + list(self.cfg["profiles"]["gpu_touch_safe"]["extra_boot_args"]) + ["erhai-boot-guard=300"])
+        req = " ".join(["-v"] + list(self.cfg["modules"]["required_boot_args"]) + list(self.cfg["profiles"]["gpu_touch_wifi_usb_safe"]["extra_boot_args"]) + ["erhai-boot-guard=300"])
         # N3: flip=1 + rotate=90 MUST be rejected
         args_bad_flip = req + " native-gop-display-rotate=90 erhai-touch-fixed-rotate=90 native-gop-display-flip=1"
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "bad_flip.bin"
-            p.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_safe", boot_args_override=args_bad_flip))
-            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_safe")
+            p.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_safe", boot_args_override=args_bad_flip))
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_safe")
             self.assertTrue(any("native-gop-display-flip=1" in e for e in errs), f"Must block flip+rotate90: {errs}")
 
             # N5: erhai-port-events=1 MUST be rejected (no WCD9390 on elden)
             args_bad_pe = req + " erhai-port-events=1"
             p2 = Path(td) / "bad_pe.bin"
-            p2.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_safe", boot_args_override=args_bad_pe))
-            errs2, _, _ = vr.check_boot_bin(p2, self.cfg, "gpu_touch_safe")
+            p2.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_safe", boot_args_override=args_bad_pe))
+            errs2, _, _ = vr.check_boot_bin(p2, self.cfg, "gpu_touch_wifi_usb_safe")
             self.assertTrue(any("erhai-port-events=1" in e for e in errs2), f"Must block erhai-port-events=1: {errs2}")
 
     def test_blocks_sm8750_video_firmware_load_without_lenovo_vpu35_pin(self) -> None:
         """Stage 4 N4 negative test: allow read-only sm8750-video=1, block sm8750-video>=3 without vpu35 pin."""
-        base = " ".join(["-v"] + list(self.cfg["modules"]["required_boot_args"]) + list(self.cfg["profiles"]["gpu_touch_safe"]["extra_boot_args"]) + ["erhai-boot-guard=300"])
+        base = " ".join(["-v"] + list(self.cfg["modules"]["required_boot_args"]) + list(self.cfg["profiles"]["gpu_touch_wifi_usb_safe"]["extra_boot_args"]) + ["erhai-boot-guard=300"])
         with tempfile.TemporaryDirectory() as td:
             p_ro = Path(td) / "video_ro.bin"
-            p_ro.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_safe", boot_args_override=base + " sm8750-video=1 sm8750-dpu=1"))
-            errs_ro, _, _ = vr.check_boot_bin(p_ro, self.cfg, "gpu_touch_safe")
+            p_ro.write_bytes(build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_safe", boot_args_override=base + " sm8750-video=1 sm8750-dpu=1"))
+            errs_ro, _, _ = vr.check_boot_bin(p_ro, self.cfg, "gpu_touch_wifi_usb_safe")
             self.assertEqual(errs_ro, [], f"Read-only sm8750-video=1 sm8750-dpu=1 must pass: {errs_ro}")
 
             # Missing pin in config must block sm8750-video>=3
             cfg_no_pin = copy.deepcopy(self.cfg)
             cfg_no_pin["firmware"].pop("vpu35_mbn_sha256", None)
             p_fw = Path(td) / "video_fw.bin"
-            p_fw.write_bytes(build_synthetic_boot_bin(cfg_no_pin, "gpu_touch_safe", boot_args_override=base + " sm8750-video=3"))
-            errs_fw, _, _ = vr.check_boot_bin(p_fw, cfg_no_pin, "gpu_touch_safe")
+            p_fw.write_bytes(build_synthetic_boot_bin(cfg_no_pin, "gpu_touch_wifi_usb_safe", boot_args_override=base + " sm8750-video=3"))
+            errs_fw, _, _ = vr.check_boot_bin(p_fw, cfg_no_pin, "gpu_touch_wifi_usb_safe")
             self.assertTrue(any("vpu35_mbn_sha256" in e for e in errs_fw), f"Must block sm8750-video=3 without pin: {errs_fw}")
 
             # With Lenovo pin configured: leaked OnePlus vpu35 digest must be blocked; Lenovo digest+path passes
@@ -621,16 +636,16 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             cfg_pin["firmware"]["vpu35_mbn_sha256"] = lenovo_vpu
             cfg_pin["firmware"]["vpu35_mbn_name"] = "Sm8750Video-elden/vpu35_4v.mbn"
             cfg_pin["firmware"]["oplus_vpu35_sha256_banned"] = oplus_vpu
-            raw_v6 = build_synthetic_boot_bin(cfg_pin, "gpu_touch_safe", boot_args_override=base + " sm8750-video=6 sm8750-video-vt=1")
+            raw_v6 = build_synthetic_boot_bin(cfg_pin, "gpu_touch_wifi_usb_safe", boot_args_override=base + " sm8750-video=6 sm8750-video-vt=1")
 
             p_oplus = Path(td) / "video_oplus.bin"
             p_oplus.write_bytes(raw_v6 + bytes.fromhex(oplus_vpu))
-            errs_oplus, _, _ = vr.check_boot_bin(p_oplus, cfg_pin, "gpu_touch_safe")
+            errs_oplus, _, _ = vr.check_boot_bin(p_oplus, cfg_pin, "gpu_touch_wifi_usb_safe")
             self.assertTrue(any("BANNED OnePlus vpu35_4v.mbn" in e for e in errs_oplus), f"Must block OnePlus vpu35: {errs_oplus}")
 
             p_lenovo = Path(td) / "video_lenovo.bin"
             p_lenovo.write_bytes(raw_v6 + bytes.fromhex(lenovo_vpu) + b"\x00Sm8750Video-elden/vpu35_4v.mbn\x00")
-            errs_lenovo, _, _ = vr.check_boot_bin(p_lenovo, cfg_pin, "gpu_touch_safe")
+            errs_lenovo, _, _ = vr.check_boot_bin(p_lenovo, cfg_pin, "gpu_touch_wifi_usb_safe")
             self.assertEqual(errs_lenovo, [], f"Valid Lenovo vpu35 pin+path must pass: {errs_lenovo}")
 
     def test_strict_compose_band_zero_alloc_catches_scratch_and_overlay_iomalloc(self) -> None:
@@ -712,17 +727,17 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         quiet_args = (
             " ".join(self.cfg["modules"]["required_boot_args"])
             + " "
-            + " ".join(self.cfg["profiles"]["gpu_touch_wifi_usb_s4b3b_safe"]["extra_boot_args"])
+            + " ".join(self.cfg["profiles"]["gpu_touch_wifi_usb_safe"]["extra_boot_args"])
             + " erhai-boot-guard=300"
         )
         self.assertNotIn("-v", quiet_args.split())
         blob = build_synthetic_boot_bin(
-            self.cfg, "gpu_touch_wifi_usb_s4b3b_safe", boot_args_override=quiet_args
+            self.cfg, "gpu_touch_wifi_usb_safe", boot_args_override=quiet_args
         )
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "BOOT.BIN"
             p.write_bytes(blob)
-            errs, _, info = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b3b_safe")
+            errs, _, info = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_safe")
             self.assertEqual(errs, [], f"Quiet boot-args must pass verify_release: {errs}")
             self.assertNotIn("-v", info["boot_args_tokens"])
 
@@ -759,75 +774,83 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_blocks_s2idle_ss3_or_zero_gpu_rails_without_dpu_panel(self) -> None:
         """Pitfall #26 (Batch 4B): block ss3 CXSD/DDR collapse & rails=0 without Sm8750Dpu cold=3, allow with verified cold=3, and block hall/kbd wake bits."""
-        base_prefix = " ".join(self.cfg["modules"]["required_boot_args"]) + " "
-        good_blob = build_synthetic_boot_bin(self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+        cfg_ss = copy.deepcopy(self.cfg)
+        base_prof = copy.deepcopy(cfg_ss["profiles"]["gpu_touch_wifi_usb_safe"])
+        base_prof["extra_boot_args"] = list(base_prof["extra_boot_args"]) + [
+            "sm8750-sleep=1",
+            "sm8750-sleep-state=2",
+            "sm8750-sleep-wake=0x1",
+            "sm8750-policy-lid=0",
+            "sm8750-gpu-suspend=1",
+            "sm8750-gpu-suspend-rails=0x140",
+            "sm8750-dpu=1",
+        ]
+        cfg_ss["profiles"]["_s2idle_no_dpu"] = base_prof
+        base_prefix = " ".join(cfg_ss["modules"]["required_boot_args"]) + " "
+        good_blob = build_synthetic_boot_bin(cfg_ss, "_s2idle_no_dpu")
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "BOOT.BIN"
             p.write_bytes(good_blob)
-            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
-            self.assertEqual(errs, [], f"Valid s4b4b3_safe must pass: {errs}")
+            errs, _, _ = vr.check_boot_bin(p, cfg_ss, "_s2idle_no_dpu")
+            self.assertEqual(errs, [], f"Valid _s2idle_no_dpu must pass: {errs}")
 
             # 2. state=3 (ss3) without Sm8750Dpu cold depth=3 MUST fail
             bad_ss3 = build_synthetic_boot_bin(
-                self.cfg,
-                "gpu_touch_wifi_usb_s4b4b3_safe",
+                cfg_ss,
+                "_s2idle_no_dpu",
                 boot_args_override=base_prefix
-                + " ".join(
-                    self.cfg["profiles"]["gpu_touch_wifi_usb_s4b4b3_safe"]["extra_boot_args"]
-                ).replace("sm8750-sleep-state=2", "sm8750-sleep-state=3")
+                + " ".join(base_prof["extra_boot_args"]).replace("sm8750-sleep-state=2", "sm8750-sleep-state=3")
                 + " erhai-boot-guard=300",
             )
             p.write_bytes(bad_ss3)
-            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            errs, _, _ = vr.check_boot_bin(p, cfg_ss, "_s2idle_no_dpu")
             self.assertTrue(any("sm8750-sleep-state=3" in e for e in errs), f"Expected ss3 block, got: {errs}")
 
             # 3. sm8750-gpu-suspend=1 with missing/zero gpu-suspend-rails without cold depth=3 MUST fail
             bad_rails = build_synthetic_boot_bin(
-                self.cfg,
-                "gpu_touch_wifi_usb_s4b4b3_safe",
+                cfg_ss,
+                "_s2idle_no_dpu",
                 boot_args_override=base_prefix
                 + " ".join(
                     t
-                    for t in self.cfg["profiles"]["gpu_touch_wifi_usb_s4b4b3_safe"]["extra_boot_args"]
+                    for t in base_prof["extra_boot_args"]
                     if not t.startswith("sm8750-gpu-suspend-rails=")
                 )
                 + " erhai-boot-guard=300",
             )
             p.write_bytes(bad_rails)
-            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            errs, _, _ = vr.check_boot_bin(p, cfg_ss, "_s2idle_no_dpu")
             self.assertTrue(any("sm8750-gpu-suspend-rails=0" in e for e in errs), f"Expected rails=0 block, got: {errs}")
 
             # 4. Hall lid wake bit 0x2 with sm8750-policy-lid=0 MUST fail
             bad_wake = build_synthetic_boot_bin(
-                self.cfg,
-                "gpu_touch_wifi_usb_s4b4b3_safe",
+                cfg_ss,
+                "_s2idle_no_dpu",
                 boot_args_override=base_prefix
-                + " ".join(
-                    self.cfg["profiles"]["gpu_touch_wifi_usb_s4b4b3_safe"]["extra_boot_args"]
-                ).replace("sm8750-sleep-wake=0x1", "sm8750-sleep-wake=0x3")
+                + " ".join(base_prof["extra_boot_args"]).replace("sm8750-sleep-wake=0x1", "sm8750-sleep-wake=0x3")
                 + " erhai-boot-guard=300",
             )
             p.write_bytes(bad_wake)
-            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            errs, _, _ = vr.check_boot_bin(p, cfg_ss, "_s2idle_no_dpu")
             self.assertTrue(any("lid wake" in e for e in errs), f"Expected lid wake block, got: {errs}")
 
             # 5. state=3 + rails=0 WITH Sm8750Dpu bundle + sm8750-dpu=2 + sm8750-dpu-cold=3 MUST be allowed by the ss3 guard
             ss3_args = (
                 base_prefix
-                + " ".join(self.cfg["profiles"]["gpu_touch_wifi_usb_s4b4b3_safe"]["extra_boot_args"])
+                + " ".join(base_prof["extra_boot_args"])
                 .replace("sm8750-sleep-state=2", "sm8750-sleep-state=3")
                 .replace("sm8750-gpu-suspend-rails=0x140", "sm8750-gpu-suspend-rails=0")
                 .replace("sm8750-dpu=1", "sm8750-dpu=2 sm8750-dpu-cold=3")
                 + " erhai-boot-guard=300"
             )
             ok_ss3 = build_synthetic_boot_bin(
-                self.cfg,
-                "gpu_touch_wifi_usb_s4b4b3_safe",
+                cfg_ss,
+                "_s2idle_no_dpu",
                 extra_blobs=[b"org.erhai.driver.Sm8750Dpu\x00"],
                 boot_args_override=ss3_args,
             )
             p.write_bytes(ok_ss3)
-            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            errs, _, _ = vr.check_boot_bin(p, cfg_ss, "_s2idle_no_dpu")
             self.assertFalse(
                 any("FORBIDDEN:" in e for e in errs),
                 f"Expected ss3 + rails=0 allowed with Sm8750Dpu + dpu=2 + dpu-cold=3, got: {errs}",
@@ -835,12 +858,12 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
             # 6. Same args WITHOUT org.erhai.driver.Sm8750Dpu bundle MUST still fail
             no_dpu_ss3 = build_synthetic_boot_bin(
-                self.cfg,
-                "gpu_touch_wifi_usb_s4b4b3_safe",
+                cfg_ss,
+                "_s2idle_no_dpu",
                 boot_args_override=ss3_args,
             )
             p.write_bytes(no_dpu_ss3)
-            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b4b3_safe")
+            errs, _, _ = vr.check_boot_bin(p, cfg_ss, "_s2idle_no_dpu")
             self.assertTrue(any("sm8750-sleep-state=3" in e for e in errs), f"Expected ss3 block without Sm8750Dpu bundle, got: {errs}")
 
     def test_dpu_cold_path_and_touch_cold_wake_reload_invariants(self) -> None:
@@ -909,7 +932,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         cc_sec = self._file_section("drivers/soc/power/ChargeCell.h")
         self.assertIn("capacityMah = 7600", cc_sec)
 
-        prof = self.cfg["profiles"]["gpu_touch_wifi_usb_s4b5g_elden_clean"]
+        prof = self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]
         self.assertNotIn("Sm8750Camera", prof["modules"])
         self.assertNotIn("Sm8750Torch", prof["modules"])
 
@@ -1001,12 +1024,12 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
         # 1. Non-AW88461 profile still strictly bans ErhaiAudio
         leaked_audio = build_synthetic_boot_bin(
-            self.cfg, "gpu_touch_wifi_usb_s4b5g_elden_clean", extra_blobs=[b"org.erhai.driver.ErhaiAudio\x00"]
+            self.cfg, "gpu_touch_wifi_usb_safe", extra_blobs=[b"org.erhai.driver.ErhaiAudio\x00"]
         )
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "BOOT.BIN"
             p.write_bytes(leaked_audio)
-            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b5g_elden_clean")
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_safe")
             self.assertTrue(any("BANNED module" in e for e in errs))
 
         # 2. Clean Stage-2 AW88461 profile passes
@@ -1538,61 +1561,56 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 self.assertNotIn("native-gop-display-rotate=90", extra, f"Profile '{pname}' mixes flip=1 with rotate=90")
                 self.assertNotIn("sm8750-sensors-axes=a+x-y-z", extra, f"Profile '{pname}' uses inverted portrait axes a+x-y-z")
 
+    def _assert_host_suites_wired(self, *suites: str) -> None:
+        runner = (REPO_ROOT / "scripts/run_upstream_host_tests.sh").read_text()
+        for suite in suites:
+            self.assertRegex(
+                runner,
+                rf"(?m)^\s*run_(?:cxx|cxx_noleak|c)\s+{re.escape(suite)}\b",
+                f"Expected C/C++ ASan+UBSan behavioral suite '{suite}' wired in scripts/run_upstream_host_tests.sh",
+            )
+
     def test_touch_fasttx_crc_fallback_and_pen_haptics_invariants(self) -> None:
-        """Pitfall #40 guard: ErhaiTouch BulkTxSpiOps CRC-32 fallback, EldenPen range/no-0x7f, and AW86937 7.0V/gain caps."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
-        nt_sec = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp") or ""
-        for tok in (
-            "struct BulkTxSpiOps",
-            "pollTrimReady(",
-            "uploadAndVerifyCrc(true,",
-            "uploadAndVerifyCrc(false,",
-            "TouchLastReloadFastTx",
-        ):
-            self.assertIn(tok, nt_sec, f"Nt36536.cpp missing fast-TX CRC fallback invariant: {tok}")
-
-        pen_sec = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/EldenPen.h") or ""
-        for tok in (
-            "kSensorW = 19040",
-            "kSensorH = 30400",
-            "kPressureMax = 4095",
-            "kTiltMax = 60",
-            "kFrameReadBytes = 80",
-        ):
-            self.assertIn(tok, pen_sec, f"EldenPen.h missing AP501U invariant: {tok}")
-
-        hap_sec = vr._extract_patch_section(patch_text, "drivers/board/erhai/input/ErhaiButtons/EldenHaptics.h") or ""
-        for tok in (
-            "kAddrLeft = 0x5au",
-            "kAddrRight = 0x5bu",
-            "kExpectedChipId = 0x9370u",
-            "kBoost7000mV = 0x09u",
-            "kMaxGain = 0x60u",
-            "bool standby(uint8_t addr)",
-        ):
-            self.assertIn(tok, hap_sec, f"EldenHaptics.h missing dual AW86937 safety invariant: {tok}")
+        """Pitfall #40 guard: behavioral C++ host suites + binary BOOT.BIN gates for Touch CRC fallback, AP501U pen, and AW86937 haptics."""
+        self._assert_host_suites_wired("elden_pen_host", "elden_haptics_host", "touch_wake", "touch_spi_timing")
+        base_args = " ".join(self.cfg["modules"]["required_boot_args"] + ["erhai-boot-guard=300"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            raw_missing = build_synthetic_boot_bin(self.cfg, "minimal_9", boot_args_override=base_args + " elden-pen=1 elden-haptics=1")
+            p.write_bytes(raw_missing.replace(b"EldenPen: Lenovo AP501U SPI HID", b"NoPen").replace(b"EldenHaptics: dual AW86937", b"NoHap"))
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertTrue(any("EldenPen:" in e for e in errs), f"Missing EldenPen marker not blocked: {errs}")
+            self.assertTrue(any("EldenHaptics:" in e for e in errs), f"Missing EldenHaptics marker not blocked: {errs}")
 
     def test_elden_torch_and_sdhc_invariants(self) -> None:
-        """Verify TB322FC 2-ch 0x09 500mA rear torch & RO-first edge-latched SDCC2 microSD invariants."""
+        """Verify TB322FC 2-ch 0x09 500mA rear torch & RO-first SDCC2 microSD via board contract, C++ behavioral suites, and BOOT.BIN binary gates."""
         bt = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
         torch_cfg = bt["adt"]["chosen"]["erhai-torch"]["u64"]
         self.assertEqual(torch_cfg["channel-mask"], 0x09, "TB322FC rear_flash must use led-sources <1 4> mask 0x09")
         self.assertEqual(torch_cfg["max-milliamps"], 500, "TB322FC torch hard cap must stay at 500 mA (250 mA/ch)")
 
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
-        fh = vr._extract_patch_section(patch_text, "drivers/soc/torch/FlashHw.h") or ""
-        for tok in ("ERHAI_BOARD_ELDEN", "kSm8750ChannelMask = 0x09", "kSm8750Channels = 2", "kFactoryTorchMaxMa = 500"):
-            self.assertIn(tok, fh, f"FlashHw.h missing TB322FC torch invariant: {tok}")
-        tc = vr._extract_patch_section(patch_text, "drivers/soc/torch/Sm8750Torch.cpp") or ""
-        self.assertIn("kSm8750Channels", tc)
-        self.assertIn("EldenTorch:", tc)
+        self._assert_host_suites_wired("torch_core", "elden_sdhc_host")
 
-        sdhc = vr._extract_patch_section(patch_text, "drivers/common/ramblock/EldenSdhc.h") or ""
-        for tok in ("allowWriteForMode", "kModeReadOnly", "sm8750_rpmh_write_batch", "ldob9", "ldob8", "EldenSdhc:"):
-            self.assertIn(tok, sdhc, f"EldenSdhc.h missing SDCC2 safety invariant: {tok}")
-        nrb = vr._extract_patch_section(patch_text, "drivers/common/ramblock/NativeRamBlock.cpp") or ""
-        for tok in ("class EldenSdhcDisk", "probeLatched", "elden-sdhc", "kIOReturnNotWritable"):
-            self.assertIn(tok, nrb, f"NativeRamBlock.cpp missing EldenSdhcDisk invariant: {tok}")
+        # Binary BOOT.BIN gate: enforce EldenTorch: and EldenSdhc: markers when boot-args/kexts are active
+        base_args = " ".join(self.cfg["modules"]["required_boot_args"] + ["erhai-boot-guard=300", "sm8750-torch=2", "elden-sdhc=1"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            ok_blob = build_synthetic_boot_bin(
+                self.cfg, "minimal_9", boot_args_override=base_args, extra_blobs=[b"org.erhai.driver.Sm8750Torch\x00"]
+            )
+            p.write_bytes(ok_blob)
+            self.assertEqual(vr.check_boot_bin(p, self.cfg, "minimal_9")[0], [])
+
+            p.write_bytes(ok_blob.replace(b"EldenTorch:", b"NoTorch:").replace(b"EldenSdhc:", b"NoSdhc:"))
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertTrue(any("EldenTorch:" in e for e in errs), f"Missing EldenTorch marker not blocked: {errs}")
+            self.assertTrue(any("EldenSdhc:" in e for e in errs), f"Missing EldenSdhc marker not blocked: {errs}")
+
+    def test_keystore_empty_password_host_suite_wired(self) -> None:
+        """Verify platform_keystore C++ ASan+UBSan suite (incl. empty-password ShadowHash unlock) is wired in run_upstream_host_tests.sh."""
+        self._assert_host_suites_wired("platform_keystore")
+        ks_test = self._file_section("drivers/common/platform/tests/keystore.cpp")
+        self.assertIn('sample("Empty")', ks_test, "keystore.cpp missing Empty password behavioral regression case")
 
     def test_elden_camera_c2_invariants(self) -> None:
         """Verify GC08A8 Phase C2 CAMSS/SMMU/zero-SmartSens invariants in modular patches."""
@@ -1653,16 +1671,17 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertNotIn(bad, s5k_regs)
 
     def test_board_asmb_sip_parity_with_csrutil_disabled(self) -> None:
-        """Pitfall #41 guard: boards/elden/board.toml & 01-board-and-pins.patch must set lp-sip1/2/3 + lp-smb1 for csrutil parity."""
+        """Pitfall #41 guard: top-level boards/elden/board.toml must set lp-sip1/2/3 + lp-smb1 for csrutil parity (and not be duplicated in patch)."""
         bt = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
         asmb = bt["adt"]["chosen"]["asmb"]
         self.assertEqual(asmb["u64"]["lp-sip0"], 0x6F)
         for key in ("lp-sip1", "lp-sip2", "lp-sip3", "lp-smb1"):
             self.assertEqual(asmb["u32"].get(key), 1, f"boards/elden/board.toml [adt.chosen.asmb.u32] missing {key} = 1")
         patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
-        b_sec = vr._extract_patch_section(patch_text, "boards/elden/board.toml") or ""
-        for tok in ("lp-sip0 = 0x6f", "lp-sip1 = 1", "lp-sip2 = 1", "lp-sip3 = 1", "lp-smb1 = 1"):
-            self.assertIn(tok, b_sec, f"01-board-and-pins.patch missing asmb SIP parity token: {tok}")
+        self.assertIsNone(
+            vr._extract_patch_section(patch_text, "boards/elden/board.toml"),
+            "boards/elden/board.toml must live only at repo top level (Single Source of Truth), not duplicated in patch",
+        )
 
     def test_refreshd_dynamic_lockscreen_display_config_sync_invariants(self) -> None:
         """Pitfall #42 guard: elden-refreshd dynamically mirrors DisplayAnyUserSets to DisplaySets & root ByHost with periodic cfprefsd convergence and zero hardcoded resolutions."""
@@ -1701,6 +1720,30 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "sm8750-gpu-llcc=1 sm8750-power=2"
         )
         cfg = tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text())
+        cfg["profiles"]["_llcc_gpu_touch"] = {
+            "builtin_display": True,
+            "modules": [
+                "ARMPlatformStandIn",
+                "NativeUfs",
+                "NativeRamBlock",
+                "NativeGopDisplay",
+                "Sm8750Gpu",
+                "Sm8750Thermal",
+                "ErhaiTouch",
+            ],
+            "required_bundle_ids": [
+                "org.erhai.driver.ARMPlatformStandIn",
+                "org.erhai.driver.NativeUfs",
+                "org.erhai.driver.NativeRamBlock",
+                "org.erhai.driver.NativeGopDisplay",
+                "org.erhai.driver.Sm8750Gpu",
+                "org.erhai.driver.Sm8750Thermal",
+                "org.erhai.driver.ErhaiTouch",
+            ],
+            "require_lenovo_zap": True,
+            "require_touch_fw": True,
+            "extra_boot_args": [],
+        }
         fw = cfg["firmware"]
         req_blobs = (
             b"org.erhai.driver.ARMPlatformStandIn\x00"
@@ -1719,7 +1762,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             good_p = Path(td) / "good.bin"
             good_args = base_args + " sm8750-llcc-island-live=1 sm8750-gpu-cohtest=1 sm8750-power-delay=20"
             good_p.write_bytes(good_args.encode("ascii") + b"\x00" + req_blobs)
-            errs, _, _ = vr.check_boot_bin(good_p, cfg, "gpu_touch_safe")
+            errs, _, _ = vr.check_boot_bin(good_p, cfg, "_llcc_gpu_touch")
             self.assertEqual(errs, [], f"Valid GPU LLCC config should pass, got: {errs}")
 
             for label, bad_tail, expect_substr in (
@@ -1730,50 +1773,31 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             ):
                 bad_p = Path(td) / f"{label}.bin"
                 bad_p.write_bytes((base_args + bad_tail).encode("ascii") + b"\x00" + req_blobs)
-                errs, _, _ = vr.check_boot_bin(bad_p, cfg, "gpu_touch_safe")
+                errs, _, _ = vr.check_boot_bin(bad_p, cfg, "_llcc_gpu_touch")
                 self.assertTrue(
                     any(expect_substr in e for e in errs),
                     f"Case {label} expected error containing '{expect_substr}', got: {errs}",
                 )
 
     def test_touch_geni_se4_ifdis_fastskip_and_fast_spi_fallback_invariants(self) -> None:
-        """Pitfall #44 guard: GENI SE4 must 0ms fast-skip on TZ ifdis=1 and FastSpiOps must preserve dsb nshst + badChecksums fallback."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
-        gs = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/GeniSpi.h") or ""
-        nt = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/Nt36536.cpp") or ""
-        gt = vr._extract_patch_section(patch_text, "drivers/board/erhai/touch/tests/geni_spi_host.cpp") or ""
-        self.assertIn("kIfDisable = 0x064u", gs, "GeniSpi.h missing kIfDisable register offset")
-        self.assertIn("kFifoIfDisable", gs, "GeniSpi.h missing kFifoIfDisable bitmask")
-        self.assertTrue(gt, "Patch missing geni_spi_host.cpp ASan/UBSan host unit test")
-        for tok in (
-            "if (proto != kProtoSpi || (ifDis & kFifoIfDisable) || depth < 8u || width != 32u)",
-            "if (high) highStart = readCntvct();",
-            "self->badChecksums == 0 && highStart && (now - highStart >= self->halfCycleTicks)",
-            '__asm__ volatile("dsb nshst" ::: "memory");',
-            "geniFallback = true;",
-        ):
-            self.assertIn(tok, nt, f"Nt36536.cpp missing Pitfall #44 GENI/FastSpiOps safety invariant: {tok}")
+        """Pitfall #44 guard: GENI SE4 ifdis=1 fast-skip and SE-DMA/FastSpiOps fallback covered by C++ behavioral host suites + BOOT.BIN gate."""
+        self._assert_host_suites_wired("geni_spi_host", "touch_dma_host", "touch_spi_timing")
+        base_args = " ".join(self.cfg["modules"]["required_boot_args"] + ["erhai-boot-guard=300", "elden-touch-dma=1"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "BOOT.BIN"
+            ok_blob = build_synthetic_boot_bin(
+                self.cfg, "minimal_9", boot_args_override=base_args, extra_blobs=[b"org.erhai.driver.ErhaiTouch\x00"]
+            )
+            p.write_bytes(ok_blob)
+            self.assertEqual(vr.check_boot_bin(p, self.cfg, "minimal_9")[0], [])
+            p.write_bytes(ok_blob.replace(b"geni-se4-dma", b"no-se4-dma"))
+            errs, _, _ = vr.check_boot_bin(p, self.cfg, "minimal_9")
+            self.assertTrue(any("geni-se4-dma" in e for e in errs), f"Missing GENI SE4 DMA marker not blocked: {errs}")
 
     def test_perf_wifi_adapt_isp_neon_and_sdhc_no_1v8_invariants(self) -> None:
-        """Pitfall #45 guard: WifiPollAdapt bounds/sysctl, ErhaiCameraIsp NEON highlight recovery (P-NEG-6), and EldenSdhc 3.3V-only (no-1-8-v)."""
-        patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
-        wp = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/WifiPollAdapt.h") or ""
-        wc = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp") or ""
-        wt = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp") or ""
-        isp = vr._extract_patch_section(patch_text, "drivers/soc/camera/ErhaiCameraIsp.h") or ""
-        sdhc = vr._extract_patch_section(patch_text, "drivers/common/ramblock/EldenSdhc.h") or ""
-        for tok in (
-            "kWifiPollBurstUs = 250",
-            "kWifiPollIdleUs = 6000",
-            "wifiAdaptivePollUs(",
-            "if (!enabled) return kWifiPollLegacyUs;",
-            "if (blocked) return kWifiPollBurstUs;",
-        ):
-            self.assertIn(tok, wp, f"WifiPollAdapt.h missing adaptive poll invariant: {tok}")
-        self.assertIn('gOidPollAdapt.oid_name = "sm8750_wifi_poll_adapt";', wc)
-        self.assertTrue(wt, "Patch missing poll_adapt_host.cpp ASan/UBSan host unit test")
-        for tok in ("#include <arm_neon.h>", "erhaiIspShadePixelCcmFull", "ARM NEON 13-tap 5x5 diamond"):
-            self.assertIn(tok, isp, f"ErhaiCameraIsp.h missing NEON/highlight-recovery invariant: {tok}")
+        """Pitfall #45 guard: WifiPollAdapt, ErhaiCameraIsp NEON, and EldenSdhc 3.3V-only verified via C++ behavioral host suites + 1.8V redline."""
+        self._assert_host_suites_wired("wifi_poll_adapt_host", "camera_extension_isp", "elden_sdhc_host")
+        sdhc = vr._extract_patch_section(self.patch_text, "drivers/common/ramblock/EldenSdhc.h") or ""
         for forbidden_1v8 in ("SIGNAL_VOLTAGE_180", "UHS_SDR104", "kHostCtrl2_1v8"):
             self.assertNotIn(forbidden_1v8, sdhc, f"EldenSdhc.h must not switch TB322FC SDCC2 to 1.8V ({forbidden_1v8})")
 
@@ -1808,9 +1832,10 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertIn(tok, pack_sh, f"elden-pack-boot.sh missing Pitfall #46/#47 guard token: {tok}")
 
         patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
-        gop_sec = vr._extract_patch_section(patch_text, "boards/elden/gop.toml") or ""
-        self.assertIn("framebuffer-width = 1904", gop_sec)
-        self.assertIn("framebuffer-height = 3040", gop_sec)
+        self.assertIsNone(
+            vr._extract_patch_section(patch_text, "boards/elden/gop.toml"),
+            "boards/elden/gop.toml must live only at repo top level, not duplicated in patch",
+        )
         wf_sec = vr._extract_patch_section(patch_text, "drivers/soc/wifi/Sm8750Wifi/WifiDp.h") or ""
         for tok in ("kDpBlockIdle", "kDpBlockTcl", "decodeLinkCookie"):
             self.assertIn(tok, wf_sec, f"v0.15.0 WifiDp.h missing WCN7851 invariant: {tok}")

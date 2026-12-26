@@ -155,6 +155,11 @@ def check_guard_ref(ref: str, repo_root: Path, sym_cache: dict[Path, tuple[set[s
         if tok not in fpath.read_text(errors="replace"):
             return f"guard ref '{ref}' token '{tok}' not found in {fpath.relative_to(repo_root)}"
         return None
+    if target.startswith("suite:"):
+        suite = target[len("suite:") :]
+        if not re.search(rf"^\s*run_(?:cxx|cxx_noleak|c)\s+{re.escape(suite)}\b", fpath.read_text(errors="replace"), re.M):
+            return f"guard ref '{ref}' C/C++ host suite '{suite}' not registered in {fpath.relative_to(repo_root)}"
+        return None
     if fpath not in sym_cache:
         sym_cache[fpath] = parse_ast_symbols(fpath)
     names, chunks = sym_cache[fpath]
@@ -486,13 +491,15 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                 f"config/roadmap.toml baseline_profile='{rm_meta.get('baseline_profile')}' != pitfall_registry.toml '{meta.get('active_profile', '')}'"
             )
         tracks = rm.get("tracks", [])
-        if not tracks:
-            errors.append("config/roadmap.toml: empty [[tracks]] list")
+        completed = rm.get("completed", [])
+        if not tracks and not completed:
+            errors.append("config/roadmap.toml: empty [[tracks]]/[[completed]] lists")
         valid_tiers = {"T1_near", "T2_mid", "T3_long"}
         valid_priorities = {"P0", "P1", "P2", "P3"}
         valid_statuses = {"planned", "in_progress", "blocked", "done", "deferred"}
         valid_risks = {"low", "medium", "high"}
         roadmap_ids = set()
+        active_roadmap_ids = set()
         for idx, tr in enumerate(tracks, 1):
             tid = tr.get("id", "")
             if not tid or not re.fullmatch(r"[a-z0-9_]+", str(tid)):
@@ -501,6 +508,8 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                 errors.append(f"config/roadmap.toml: duplicate track id '{tid}'")
             else:
                 roadmap_ids.add(tid)
+                if tr.get("status") != "done":
+                    active_roadmap_ids.add(tid)
             if tr.get("tier") not in valid_tiers:
                 errors.append(f"config/roadmap.toml track '{tid}': invalid tier '{tr.get('tier')}'")
             if tr.get("priority") not in valid_priorities:
@@ -512,7 +521,22 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             for req_field in ("title", "summary", "references", "safety_gates", "acceptance"):
                 if not tr.get(req_field):
                     errors.append(f"config/roadmap.toml track '{tid}': missing/empty '{req_field}'")
-        stats["roadmap_tracks"] = len(tracks)
+        for idx, cp in enumerate(completed, 1):
+            tid = cp.get("id", "")
+            if not tid or not re.fullmatch(r"[a-z0-9_]+", str(tid)):
+                errors.append(f"config/roadmap.toml completed #{idx}: invalid id '{tid}'")
+            elif tid in roadmap_ids:
+                errors.append(f"config/roadmap.toml: duplicate track id '{tid}'")
+            else:
+                roadmap_ids.add(tid)
+            if cp.get("tier") not in valid_tiers:
+                errors.append(f"config/roadmap.toml completed '{tid}': invalid tier '{cp.get('tier')}'")
+            if cp.get("priority") not in valid_priorities:
+                errors.append(f"config/roadmap.toml completed '{tid}': invalid priority '{cp.get('priority')}'")
+            for req_field in ("title", "summary"):
+                if not cp.get(req_field):
+                    errors.append(f"config/roadmap.toml completed '{tid}': missing/empty '{req_field}'")
+        stats["roadmap_tracks"] = len(tracks) + len(completed)
 
     # 3. Single Source of Truth for EldenKeyboard version, active profile & board.toml SIP
     kb_ver = meta.get("keyboard_version", "")
@@ -583,7 +607,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             if phrase in txt:
                 errors.append(f"{rel}: stale status marker '{phrase}'")
 
-    for extra_md in ("SECURITY.md", "CONTRIBUTING.md", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", "docs/FIRST_INSTALL.md", "docs/TROUBLESHOOTING.md"):
+    for extra_md in ("SECURITY.md", "CONTRIBUTING.md", "docs/PERFORMANCE_OPTIMIZATION_SPEC.md", "docs/PREBUILT_AND_INSTALLER_SPEC.md", "docs/FIRST_INSTALL.md", "docs/TROUBLESHOOTING.md"):
         ep = repo_root / extra_md
         if ep.is_file():
             errors.extend(check_markdown_links(ep, repo_root))
@@ -652,6 +676,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             errors.extend(_vr.check_video_pre_pas_powerdown_and_project_mount_patch(patch_all))
             errors.extend(_vr.check_cursor_superseded_retire_and_show_dirty_patch(patch_all))
             errors.extend(_vr.check_dpu_2lm_qseed4_scaling_patch(patch_all))
+            errors.extend(_vr.check_usb_power_only_pd_charger_patch(patch_all))
         launchd_roots = [repo_root / "scripts", repo_root / "tools"]
         if workspace_root is not None:
             launchd_roots.append(workspace_root.resolve() / "elden-9008/scripts")
@@ -702,10 +727,10 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                     for r in st.get("roadmap", [])
                     if r.get("tier") != "workspace_only"
                 }
-                missing_in_ws = sorted(roadmap_ids - ws_rm_ids)
+                missing_in_ws = sorted(active_roadmap_ids - ws_rm_ids)
                 extra_in_ws = sorted(ws_rm_ids - roadmap_ids)
                 if missing_in_ws:
-                    errors.append(f"elden_state.toml missing roadmap track(s): {missing_in_ws}")
+                    errors.append(f"elden_state.toml missing active roadmap track(s): {missing_in_ws}")
                 if extra_in_ws:
                     errors.append(f"elden_state.toml has unknown roadmap track(s) not in config/roadmap.toml: {extra_in_ws}")
 
