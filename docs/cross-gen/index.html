@@ -809,7 +809,7 @@
           <span class="dot dot-muted" aria-hidden="true"></span>三代
         </button>
         <button type="button" class="page-tab" role="tab" id="ptab-gen2" aria-selected="false" tabindex="-1" data-view="gen2">
-          <span class="dot dot-muted" aria-hidden="true"></span>二代
+          <span class="dot dot-warn" aria-hidden="true"></span>二代
         </button>
         <span class="nav-sep" aria-hidden="true"></span>
         <button type="button" class="page-tab" role="tab" id="ptab-compare" aria-selected="false" tabindex="-1" data-view="compare">机型对比</button>
@@ -824,7 +824,7 @@
   <main class="wrap" id="view-root" role="tabpanel" aria-labelledby="ptab-wuji"></main>
 
   <footer class="wrap">
-    <span>2026-12-26</span>
+    <span>2026-12-27</span>
     <span><a href="README.md">归档</a> · <a href="../FIRST_INSTALL.md">四代安装</a> · <a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7" target="_blank" rel="noopener">GitHub #7</a></span>
   </footer>
 
@@ -896,7 +896,7 @@
         },
         engExtraHtml: `
           <ul class="eng-list">
-            <li><strong>实机基线</strong>：<code>174b7796</code>（<code>gpu_touch_wifi_usb_s4b6b_dpuflip</code>），支持免 Linux 本地组装。</li>
+            <li><strong>实机基线</strong>：<code>f600f13c</code>（<code>gpu_touch_wifi_usb_s4b6b_dpuflip</code>），支持免 Linux 本地组装。</li>
             <li><strong>文档</strong>：<a href="../FIRST_INSTALL.md">FIRST_INSTALL.md</a> · <a href="../TROUBLESHOOTING.md">TROUBLESHOOTING.md</a> · <a href="../PREBUILT_AND_INSTALLER_SPEC.md">PREBUILT_AND_INSTALLER_SPEC.md</a></li>
           </ul>`
       },
@@ -1099,51 +1099,77 @@ dtc -I dtb -O dts -o wuji_zuxos25_dtbo.dts extracted_dtbo_35.dtbo</code></pre>
         id: "gen2",
         name: "Y700 二代",
         sku: "TB320FC",
-        dot: "dot-muted",
-        status: "征集实机体检",
-        specs: ["8.8\" 144Hz LCD", "骁龙 8+ Gen 1", "12+256 / 16+512", "待建档"],
+        dot: "dot-warn",
+        status: "有条件可推进 · M0 阶段",
+        specs: ["8.8\" 144Hz LCD", "骁龙 8+ Gen 1", "16+512 样本", "已解 BL + Root"],
         images: [
           { label: "官方图", src: "assets/tb320fc-gen2.webp" }
         ],
         compareImg: "assets/tb320fc-gen2.webp",
-        cta: { type: "copy", text: "复制体检 Prompt", target: "prompt-general" },
+        cta: { type: "link", text: "二代 M0 档案", href: "TB320FC-gen2.md" },
         meters: [
-          ["独立开机", 0.10, "待实机确认", "var(--sig-muted)"],
-          ["屏幕高刷", 0.15, "待采集档案", "var(--sig-muted)"],
-          ["图形流畅", 0.20, "待核驱动支持", "var(--sig-muted)"],
-          ["无线蓝牙", 0.15, "待采集档案", "var(--sig-muted)"],
-          ["声音影音", 0.10, "待核功放参数", "var(--sig-muted)"],
-          ["深度休眠", 0.10, "待评估", "var(--sig-muted)"]
+          ["独立开机", 0.25, "解 BL，待建 asphaltPkg", "var(--sig-warn)"],
+          ["屏幕高刷", 0.50, "主线 Linux 144Hz 已清", "var(--sig-warn)"],
+          ["图形流畅", 0.65, "同 SoC A730 Metal 已通", "var(--sig-warn)"],
+          ["无线蓝牙", 0.55, "同 SoC WCN6855 已通", "var(--sig-warn)"],
+          ["声音影音", 0.30, "CS35L45 依赖 persist", "var(--sig-warn)"],
+          ["深度休眠", 0.25, "Linux 已通，Darwin 待移", "var(--sig-warn)"]
         ],
         highlights: [
-          ["复制提示词", "发给 AI 助手只读采集"],
-          ["100% 只读", "不解锁、不刷机、自动脱敏"],
-          ["回帖 Issue #7", "实测数据同步更新本页"]
+          ["同 SoC 已跑通桌面", "SM8475 已有 16K macOS 27.3 + Metal 先例"],
+          ["补实机 M0 锚点", "Root 备份 dtbo/vendor_boot/gpt/persist"],
+          ["严守三项红线", "禁写 persist、禁套四代、三镜像引导"]
         ],
         compareFields: {
           soc: "SM8475 / Adreno 730",
           screen: "8.8\" 2560×1600 144Hz LCD",
-          ram: "12GB / 16GB",
-          boot: "待实机核验 AVB 与解锁条件",
-          sleep: "待实机评估",
-          gap: "缺页表与本机只读体检报告"
+          ram: "16GB / 12GB（支持 16K 混合页表）",
+          boot: "标准解 BL（无免解绿锁）；Header v4 三镜像",
+          sleep: "Linux 1.3%/h 深睡，Darwin 待移植",
+          gap: "缺 TB320FC 板级包（asphaltPkg）与实机 DTB/GPT 锚点"
         },
         engFields: {
-          pages: "待实机核验 TGran16",
-          bootStack: "待核实 AVB 公钥与 9008",
-          storage: "UFS 3.1 + TF，待解析 LUN0 GPT",
-          display: "8.8\" 2560×1600 144Hz，待核面板 DTB",
-          gpu: "Adreno 730（待核 Metal 支持度）",
-          touch: "待采集实机触控节点",
-          wifiBt: "待采集无线芯片信息",
-          audio: "待核功放型号",
-          vpuDp: "待评估",
-          sleep: "待评估"
+          pages: "16 KiB CPU + 4 KiB GPU 混合页表（TGran16=0b0001，同 SoC 已实机）",
+          bootStack: "Header v4 三镜像（boot + vendor_boot + dtbo，Gunyah HypOverlay）；待建 asphaltPkg",
+          storage: "UFS 3.1 + MicroSD；persist 存扬声器阻抗校准（最高优先级禁写）",
+          display: "panel-novatek-nt36523 2560×1600 144Hz + ktz8866 背光",
+          gpu: "Adreno 730 (900 MHz) · 同 SoC xiaomi-pad6max-macos NativeMetal V2 已实机",
+          touch: "novatek-nt36523n-spi（TDDI，支持 4096 压感主动笔）",
+          wifiBt: "WCN6855 (ath11k_pci Wi-Fi 6E) + hci_qca BT 5.3（同 SoC 已通）",
+          audio: "双 CS35L45A SmartPA（强依赖 persist 校准）+ WCD938x + 双 AW86927",
+          vpuDp: "VPU20 (vpu20_4v.mbn) + 长边 USB3/DP + 短边 GPIO 88 / SC2150",
+          sleep: "主线 Linux 7.3.11 已实现 1.3%/h 深睡；Darwin 侧待建"
         },
         engExtraHtml: `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+            <strong>二代 TB320FC 阶段 M0 实机只读补齐清单（@kapbale）</strong>
+            <span id="m0-progress" style="color:var(--text-muted);">已完成 0 / 5</span>
+          </div>
+          <ul class="checklist" id="m0-checklist">
+            <li><input type="checkbox" id="g2-m0-1" data-m0="props"><label for="g2-m0-1"><strong>1. 本机 ADB 只读身份与电源节点</strong><span>采集 ZUI 版本、ro.product.device、slot_suffix、/proc/cpuinfo 与 power_supply 节点。</span></label></li>
+            <li><input type="checkbox" id="g2-m0-2" data-m0="backup"><label for="g2-m0-2"><strong>2. 只读备份关键镜像与 persist</strong><span>备份 boot_a / vbmeta_a / vendor_boot_a / dtbo_a / gpt_main0.bin / persist（persist 仅备份禁写）。</span></label></li>
+            <li><input type="checkbox" id="g2-m0-3" data-m0="avb"><label for="g2-m0-3"><strong>3. AVB 与 LUN0 4K LBA 精确表</strong><span>解析 boot_a / vbmeta_a 字段与 LUN0 分区 LBA，锁定 persist 与禁写边界。</span></label></li>
+            <li><input type="checkbox" id="g2-m0-4" data-m0="dtb"><label for="g2-m0-4"><strong>4. 反编译 vendor_boot_a / dtbo_a</strong><span>锁定 reserved-memory（含 gunyah-hyp / cont-splash / ramoops）与 ktz8866 / cs35l45 引脚。</span></label></li>
+            <li><input type="checkbox" id="g2-m0-5" data-m0="fw"><label for="g2-m0-5"><strong>5. 专有固件哈希与官方 9008 救砖底线</strong><span>仅记录 Adreno 730 ZAP / vpu20_4v.mbn / WCN6855 固件 SHA-256，并备妥官方 9008 完整包。</span></label></li>
+          </ul>
+          <div class="code-box">
+            <div class="code-bar">
+              <span>二代 M0 实机只读采集命令（ADB / Root）</span>
+              <span style="display:inline-flex;align-items:center;gap:0.45rem;">
+                <button type="button" class="copy-mini" command="--copy" commandfor="cmd-gen2-m0">复制</button>
+                <span class="copy-tip" role="status"></span>
+              </span>
+            </div>
+            <pre tabindex="0"><code id="cmd-gen2-m0">adb shell getprop ro.product.model ro.product.device ro.board.platform ro.build.display.id ro.boot.verifiedbootstate ro.boot.flash.locked ro.boot.slot_suffix
+adb shell "su -c 'sgdisk --print /dev/block/sda'"
+avbtool info_image --image boot_a.img
+avbtool info_image --image vbmeta_a.img
+dtc -I dtb -O dts -o tb320fc_vendor_dtb.dts extracted_vendor_dtb.dtb</code></pre>
+          </div>
           <ul class="eng-list">
-            <li><strong>同平台参考</strong>：<code>UniXNU-pong</code> / <code>mondrian</code> / <code>gts8wifi</code>。</li>
-            <li><strong>提报入口</strong>：<a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7" target="_blank" rel="noopener">GitHub Issue #7</a></li>
+            <li><strong>上游实查</strong>：<a href="https://github.com/a414339491-source/xiaomi-pad6max-macos" target="_blank" rel="noopener">xiaomi-pad6max-macos</a>（SM8475 16K 桌面 macOS 27.3 标杆） · <a href="https://github.com/Lik-Msj/y700-2023-mainline-linux" target="_blank" rel="noopener">y700-2023-mainline-linux</a>（TB320FC 硬件契约） · <a href="https://github.com/Chengdong-Yu/UniXNU-pong" target="_blank" rel="noopener">UniXNU-pong</a>（SM8475 macOS 27.3）</li>
+            <li><strong>原始报告与档案</strong>：<a href="TB320FC-gen2.md">TB320FC-gen2.md</a> · <a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7#issuecomment-8094880146" target="_blank" rel="noopener">Issue #7 @kapbale 评论</a></li>
+            <li><strong>红线</strong>：严禁套用四代 TB322FC 96 MiB boot_a / 绿锁 / AW88461 / AW99706；<code>persist</code> 永久禁写；Header v4 三镜像（boot + vendor_boot + dtbo）不可单刷 boot。</li>
           </ul>`
       }
     };
@@ -1275,11 +1301,11 @@ dtc -I dtb -O dts -o wuji_zuxos25_dtbo.dts extracted_dtbo_35.dtbo</code></pre>
         });
       });
 
-      // Bind M0 checklist persistence if present (Wuji page)
+      // Bind M0 checklist persistence if present (Wuji / Gen 2 pages)
       const boxes = Array.from(viewRoot.querySelectorAll('#m0-checklist input[type="checkbox"]'));
       const prog = document.getElementById("m0-progress");
       if (boxes.length && prog) {
-        const KEY = "y700-tb324zc-m0-checks";
+        const KEY = id === "wuji" ? "y700-tb324zc-m0-checks" : `y700-${m.sku.toLowerCase()}-m0-checks`;
         const sync = () => { prog.textContent = `已完成 ${boxes.filter((b) => b.checked).length} / ${boxes.length}`; };
         try {
           const saved = JSON.parse(localStorage.getItem(KEY) || "{}");

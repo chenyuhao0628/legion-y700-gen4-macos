@@ -141,10 +141,10 @@
 
 | 机型代数 | 常见型号（以实机为准） | SoC / GPU | 支持状态 |
 | --- | --- | --- | :---: |
-| **Y700 二代（2023）** | `TB320FC` | 骁龙 8+ Gen 1（`SM8475`） / Adreno 730 | 🔍 征集实机体检与评估（[Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
+| **Y700 二代（2023）** | `TB320FC` | 骁龙 8+ Gen 1（`SM8475`） / Adreno 730 | 🟡 有条件可推进（M0 建档：[TB320FC 档案](docs/cross-gen/TB320FC-gen2.md) · [Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
 | **Y700 三代（2024/2025）** | `TB321FU` | 骁龙 8 Gen 3（`SM8650`） / Adreno 750 | 🔍 征集实机体检与评估（[Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
 | **Y700 四代（2025）** | `TB322FC`（`elden`） | 骁龙 8 至尊版（`SM8750P`） / Adreno 830 | ✅ **已完整支持（本仓库主分支）** |
-| **Y700 五代（2026）** | `TB323FU`（含衍生版） | 第五代骁龙 8 至尊版（`SM8850`） / Adreno 840 | 🔍 征集实机体检与评估（[Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)） |
+| **Y700 五代 / 无极（2026）** | `TB323FU` / `TB324ZC` | 第五代骁龙 8 至尊版（`SM8850P`） / Adreno 840(v2) | 🟡 跨代建档与对比（[跨代总览](docs/cross-gen/README.md) · [交互页](https://chenyuhao0628.github.io/legion-y700-gen4-macos/cross-gen/)） |
 
 作者手头目前没有二 / 三 / 五代实机。如果你手头有上述机型并愿意协助推进移植，欢迎前往置顶贴 **[Issue #7：Y700 二 / 三 / 五代跨代适配征集与 AI 只读体检指南](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)**，直接复制里面的 **100% 只读 AI 体检 Prompt** 跑一份脱敏硬件评估报告贴在评论区，方便社区统一汇总硬件参数与上游支持现状。
 

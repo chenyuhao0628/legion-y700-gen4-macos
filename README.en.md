@@ -141,10 +141,10 @@ Confirm my storage layout and ZUXOS version, strictly protect sda1..sda15, and w
 
 | Generation | Typical Model (verify on-device) | SoC / GPU | Status |
 | --- | --- | --- | :---: |
-| **Y700 Gen 2 (2023)** | `TB320FC` | Snapdragon 8+ Gen 1 (`SM8475`) / Adreno 730 | 🔍 Seeking read-only hardware audit ([Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
+| **Y700 Gen 2 (2023)** | `TB320FC` | Snapdragon 8+ Gen 1 (`SM8475`) / Adreno 730 | 🟡 Conditional Go — M0 dossier ([TB320FC](docs/cross-gen/TB320FC-gen2.md) · [Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
 | **Y700 Gen 3 (2024/2025)** | `TB321FU` | Snapdragon 8 Gen 3 (`SM8650`) / Adreno 750 | 🔍 Seeking read-only hardware audit ([Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
 | **Y700 Gen 4 (2025)** | `TB322FC` (`elden`) | Snapdragon 8 Elite (`SM8750P`) / Adreno 830 | ✅ **Fully supported (`main`)** |
-| **Y700 Gen 5 (2026)** | `TB323FU` (incl. variants) | Snapdragon 8 Elite Gen 5 (`SM8850`) / Adreno 840 | 🔍 Seeking read-only hardware audit ([Issue #7](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)) |
+| **Y700 Gen 5 / Wuji (2026)** | `TB323FU` / `TB324ZC` | Snapdragon 8 Elite Gen 5 (`SM8850P`) / Adreno 840(v2) | 🟡 Cross-gen dossiers ([Overview](docs/cross-gen/README.md) · [Interactive](https://chenyuhao0628.github.io/legion-y700-gen4-macos/cross-gen/)) |
 
 The author does not currently own Gen 2 / Gen 3 / Gen 5 hardware. If you have one of these tablets and want to help evaluate porting feasibility, see pinned **[Issue #7: Multi-Generation Read-Only Hardware Audit & AI Prompt](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/7)** — copy the 100% read-only AI prompt there to generate a privacy-redacted hardware dossier and share it in the thread.
 

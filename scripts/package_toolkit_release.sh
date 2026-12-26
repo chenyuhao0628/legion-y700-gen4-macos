@@ -66,9 +66,11 @@ for sc in \
   check_firmware_pins.py \
   elden-assemble-macos.py \
   elden-sign-boot.py \
+  elden_avb_downgrade_diag.py \
   elden_gpt_carve.py \
   elden_identity.py \
   elden_powerkey_sleep.c \
+  elden_resign_testkey_chain.py \
   prepare_stage2b.py \
   patch_invariants.py \
   verify_release.py \
@@ -111,8 +113,8 @@ cat > "$STAGE/README-TOOLKIT.md" <<EOF
 - \`tools/EldenHaptics/elden-haptic\`：免 sudo 双线性马达震动反馈命令行工具
 - \`tools/EldenUnlock/\`：触控 PIN/图案锁屏插件 + 1 秒还原脚本 \`restore_authdb.sh\`
 - \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`：电源键息屏/瞬时锁屏守护进程（解决 \`disablesleep 1\` 或外接 USB 扩展坞抑制深睡时的电源键息屏问题）
-- \`docs/FIRST_INSTALL.md\`：从零构建与 9008 首次安装完整手册（含 \`elden_gpt_carve.py\` 分区雕刻与 \`prepare_stage2b.py\` 刷机产物打包）
-- \`docs/TROUBLESHOOTING.md\`：刷前诊断、锁屏睡眠排障、AVB \`rollback_index\`（Android 15/16）、固件指纹与分区 QDL 报错速查排障手册
+- \`docs/FIRST_INSTALL.md\`：从零构建与 9008 首次安装完整手册（含 GKI v4 签包、\`.259/.358\` 免降级 LUN4 重签 \`elden_resign_testkey_chain.py\`、\`elden_gpt_carve.py\` 分区雕刻与 \`prepare_stage2b.py\` 刷机产物打包）
+- \`docs/TROUBLESHOOTING.md\`：刷前诊断（含 \`elden_avb_downgrade_diag.py\` AVB/ABL/MBN 离线体检）、锁屏睡眠排障、AVB \`rollback_index\`（Android 15/16）、固件指纹与分区 QDL 报错速查排障手册
 - \`docs/USB_HOST_DEBUG_SPEC.md\`：平板 USB-C 主机/设备调试手册（Android \`adb/fastboot/9008\`、iPhone \`usbmuxd\`、串口开发板与 \`en1\` CDC-NCM 互连）
 
 ### 2. 刷机前只读体检（12+256 / 16+512 通用）
@@ -142,8 +144,8 @@ cp -r <本工具包目录>/boards/elden boards/
 - \`tools/EldenHaptics/elden-haptic\`: Zero-sudo dual AW86937 linear haptics CLI
 - \`tools/EldenUnlock/\`: PIN/pattern touch lockscreen AuthorizationPlugin + 1-second \`restore_authdb.sh\` recovery
 - \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`: Power-key display-sleep & instant-lock daemon (restores physical power-key screen-off when \`disablesleep 1\` or USB Host/DP dock sleep hold is active)
-- \`docs/FIRST_INSTALL.md\`: End-to-end first-time EDL 9008 install & reproducible stage2b packaging guide (\`elden_gpt_carve.py\` + \`prepare_stage2b.py\`)
-- \`docs/TROUBLESHOOTING.md\`: Troubleshooting guide for sleep/lockscreen debugging, AVB \`rollback_index\` (Android 15/16), firmware pins, and QDL/partition errors
+- \`docs/FIRST_INSTALL.md\`: End-to-end first-time EDL 9008 install & reproducible stage2b packaging guide (including GKI v4 boot signing, \`.259/.358\` LUN4 zero-downgrade \`elden_resign_testkey_chain.py\`, \`elden_gpt_carve.py\`, and \`prepare_stage2b.py\`)
+- \`docs/TROUBLESHOOTING.md\`: Troubleshooting guide for sleep/lockscreen debugging, offline AVB/ABL/MBN diagnostics (\`elden_avb_downgrade_diag.py\`), AVB \`rollback_index\` (Android 15/16), firmware pins, and QDL/partition errors
 - \`docs/USB_HOST_DEBUG_SPEC.md\`: Tablet-as-USB-Debugger guide (Android \`adb/fastboot/9008\`, iPhone \`usbmuxd\`, USB-UART boards, and \`en1\` CDC-NCM PC debugging)
 
 ### 2. Read-Only Pre-Flight Check (12+256 / 16+512 TB322FC)
@@ -216,6 +218,10 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 > **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置、纯文本补丁以及零专有固件的自研开源预编译三件套（\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`，约 13.1 MB），**不含**任何苹果 macOS 镜像或联想/高通专有固件。
 
 ### 相比 \`v0.15.0-elden-toolkit4.4\` 的增量更新
+- **2026-12-27 资产刷新 — 首次安装 GKI v4 强制封包（Pitfall #70）、\`elden\` 引导防污染门禁（Pitfall #71）与 \`.259/.358\` 免降级 LUN4 重签工具（Issue #4 / #8）**：
+  - 修复 \`elden-prebuilt-boot.tar.zst\` 中 \`esp-shim.bin\` / \`UniXNU.efi\` / \`erhai-hw.dtb\` 混入上游 OnePlus \`erhai\`（\`0xAFFFA0000\`）导致无 UEFI 文本循环重启的问题（Pitfall #71），并同步刷新本工具包压缩包与预编译校验和；
+  - \`elden-sign-boot.py\`、\`elden-assemble-macos.py\`、\`elden-pack-boot.sh\` 与 \`verify_release.py\` 强制剥离 v2 头与异板 DTB 并转封为 **GKI v4**（\`header_version=4, header_size=1584\`，Pitfall #70），同时硬拦截任何 \`erhai\` 引导污染；
+  - 工具包同步收录 \`.259/.358\` 免降级 LUN4 三分区重签工具 **\`scripts/elden_resign_testkey_chain.py\`**、离线只读 AVB/ABL/MBN 诊断工具 **\`scripts/elden_avb_downgrade_diag.py\`** 与 **\`scripts/patch_invariants.py\`**。
 - **零 Linux 预编译与 macOS 原生组装（方案 A，\`docs/PREBUILT_AND_INSTALLER_SPEC.md\`）+ 纯 PD 充电器深睡阻断修复（Pitfall #69，新基线 \`f600f13c\`）**：
   - 将 \`AW88461\` 的 \`aw882xx_acf.bin\` 从编译期内联解耦为运行时 VFS 加载（\`/Library/Firmware/EldenAudio/aw882xx_acf.bin\`），新增 \`scripts/builder/elden-pack-prebuilt.py\`（13.1 MB 合规预编译三件套：\`boot\` 318 KB + \`kernel\` 9.11 MB + \`userland\` 3.69 MB，零苹果/零厂商固件）与 \`scripts/elden-assemble-macos.py\`（macOS 原生 28 秒组装 \`disk.img\` / \`project.img\` / \`BOOT.BIN\`，免 Linux / Docker / KVM / Xcode / KDK，同时完整保留免解 BL 绿锁）；
   - 修复 \`Sm8750UsbHost\` 将纯 PD 充电器（\`provider=0, PD, partnerFlags=0\`）误判为 \`Host\` 进而拉起 \`AppleUSBXHCI\` 与 \`sm8750-policy-usb-sleep-hold=Yes\` 拦截 \`s2idle\` 深睡的问题（Pitfall #69）；插电源实机验证 42.82 秒 \`s2idle state=3\` 深睡（\`cxsd 39.89 s\` / \`ddr 39.94 s\`，\`aborted=0\`）与唤醒后运行时 ACF 扬声器重放全部通过；
@@ -248,7 +254,7 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 ### 压缩包内容
 - **6 套预编译 macOS arm64 配套工具**：\`EldenStatus.app\` + \`elden-refreshd\`、\`EldenKeyboard.app\` v3.4、\`elden-ota\`、\`elden-haptic\`、\`EldenUnlock\`、\`elden-powerkey-sleep\`
 - **\`v0.15.0-elden\` 8 模块纯文本补丁集**（${PATCH_FILE_COUNT} 个文件，含 \`boards/elden/elden.dts\`，零二进制占位）+ **\`docs/FIRST_INSTALL.md\`** + **\`docs/TROUBLESHOOTING.md\`** + \`docs/USB_HOST_DEBUG_SPEC.md\` + 双语 \`README-TOOLKIT.md\`
-- **升级版首次安装、刷前只读体检与无损还原脚本**：\`elden_gpt_carve.py\`、\`prepare_stage2b.py\`、\`elden-sign-boot.py\`、\`check_firmware_pins.py\`、\`verify_release.py\`、\`restore_android_boot.sh\`
+- **升级版首次安装、刷前只读体检与无损还原脚本**：\`elden_gpt_carve.py\`、\`prepare_stage2b.py\`、\`elden-sign-boot.py\`、\`elden_resign_testkey_chain.py\`、\`elden_avb_downgrade_diag.py\`、\`check_firmware_pins.py\`、\`patch_invariants.py\`、\`verify_release.py\`、\`restore_android_boot.sh\`
 
 ---
 
@@ -259,6 +265,10 @@ Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, pure-text subsystem patches, and zero-proprietary-firmware open-source prebuilt archives (\`elden-prebuilt-{boot,kernel,userland}.tar.zst\`, ~13.1 MB). It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
 ### What's New Since \`v0.15.0-elden-toolkit4.4\`
+- **2026-12-27 Asset Refresh — GKI v4 \`boot_a\` Enforcement (Pitfall #70), \`elden\` Boot Anti-Contamination Guard (Pitfall #71), & \`.259/.358\` LUN4 Zero-Downgrade Tooling (Issues #4 & #8)**:
+  - Rebuilt \`elden-prebuilt-boot.tar.zst\` with genuine \`ERHAI_BOARD=elden\` \`esp-shim.bin\` (\`0xC2000000\`), \`UniXNU.efi\`, and \`erhai-hw.dtb\` (\`lenovo,elden\`), resolving the blank-screen bootloop caused by OnePlus \`erhai\` (\`0xAFFFA0000\`) contamination (Pitfall #71), and refreshed this toolkit archive so bundled scripts match \`main\`;
+  - Enforced automatic v2→GKI v4 (\`header_version=4, header_size=1584\`, Pitfall #70) repacking and Pitfall #71 hard guards across \`elden-sign-boot.py\`, \`elden-assemble-macos.py\`, \`elden-pack-boot.sh\`, \`elden-pack-prebuilt.py\`, and \`verify_release.py\`;
+  - Bundled **\`scripts/elden_resign_testkey_chain.py\`** (LUN4-only \`.259/.358\` zero-downgrade testkey re-signer), **\`scripts/elden_avb_downgrade_diag.py\`** (read-only AVB/ABL/MBN diagnostic), and **\`scripts/patch_invariants.py\`** directly inside the toolkit archive.
 - **Zero-Linux Compliant Prebuilt & Native macOS Assembly (Plan A, \`docs/PREBUILT_AND_INSTALLER_SPEC.md\`) + Pure PD Wall Charger \`s2idle\` Fix (Pitfall #69, baseline \`f600f13c\`)**:
   - Decoupled \`AW88461\` \`aw882xx_acf.bin\` to runtime VFS load (\`/Library/Firmware/EldenAudio/aw882xx_acf.bin\`), added \`scripts/builder/elden-pack-prebuilt.py\` (13.1 MB compliant prebuilt bundle: \`boot\` 318 KB + \`kernel\` 9.11 MB + \`userland\` 3.69 MB, 0 Apple / 0 vendor firmware) and \`scripts/elden-assemble-macos.py\` (28 s native macOS assembly with zero Linux/Docker/KVM/Xcode/KDK while keeping Route 1 locked-BL green boot intact);
   - Fixed \`Sm8750UsbHost\` treating pure USB-C PD wall chargers (\`provider=0, PD, partnerFlags=0\`) as \`Host\` and triggering \`Sm8750Policy\` \`sm8750-policy-usb-sleep-hold=Yes\` (Pitfall #69); verified live 42.82 s \`s2idle state=3\` deep sleep while charging (\`cxsd 39.89 s\`, \`ddr 39.94 s\`, \`aborted=0\`) plus post-wake runtime-ACF stereo replay;
@@ -291,7 +301,7 @@ Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-
 ### What's Included
 - **6 Pre-built macOS arm64 Companion Utilities** (ad-hoc signed): \`EldenStatus.app\` + \`elden-refreshd\`, \`EldenKeyboard.app\` v3.4, \`elden-ota\`, \`elden-haptic\`, \`EldenUnlock\`, and \`elden-powerkey-sleep\`
 - **Subsystem-Split \`v0.15.0\` Patch Series** (\`patches/v0.15.0-elden/01..08\`, ${PATCH_FILE_COUNT} files + \`boards/elden/elden.dts\`, pure text) + **\`docs/FIRST_INSTALL.md\`** + **\`docs/TROUBLESHOOTING.md\`** + \`docs/USB_HOST_DEBUG_SPEC.md\` + bilingual \`README-TOOLKIT.md\`
-- **Upgraded First-Install, Pre-Flight & Restore Suite**: \`elden_gpt_carve.py\`, \`prepare_stage2b.py\`, \`elden-sign-boot.py\`, \`check_firmware_pins.py\`, \`verify_release.py\`, \`restore_android_boot.sh\`
+- **Upgraded First-Install, Pre-Flight & Restore Suite**: \`elden_gpt_carve.py\`, \`prepare_stage2b.py\`, \`elden-sign-boot.py\`, \`elden_resign_testkey_chain.py\`, \`elden_avb_downgrade_diag.py\`, \`check_firmware_pins.py\`, \`patch_invariants.py\`, \`verify_release.py\`, \`restore_android_boot.sh\`
 
 ### Call for \`TB322FC 12+256\` Data / 征集 12+256 分区体检数据 ([Issue #1](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/1))
 If you own a **TB322FC 12GB+256GB** (or another ZUXOS revision) and want to help add verified 256 GB partition templates without unlocking Bootloader, run the read-only checks in \`README-TOOLKIT.md\` and share the sanitized output on [Issue #1](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/1).
