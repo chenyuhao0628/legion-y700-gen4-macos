@@ -81,6 +81,7 @@
      sudo sysctl -w machdep.sm8750_bt_park=0
      ```
      即可切换为睡眠期间彻底断电 `BT_EN`（唤醒后自动重传固件重连），无需禁用整机 `s2idle` 深睡（如需持久化可在 `boot-args` 加 `sm8750-bt-park=0`）。
+   - **检查 4（`project.img` 未挂载 `Sm8750Video-elden` 导致 `V9c quarantine (power-held 1)` 锁屏硬重启，Pitfall #66）**：若 `dmesg` 出现 `Sm8750Video: V3 version error -12 stage 30` 与 `V9c quarantine (power-held 1, dma-held 1)`，说明 `scratch-project.img` 漏挂 `/Library/Firmware/Sm8750Video-elden`（壁纸 HEVC 硬解打开 VPU 电源域/GDSC/SMMU 后因 `ENOENT` 进入隔离但未下电，与 `s2idle` 撤回 `BCM MM1` 冲突触发 32 秒看门狗硬重启）。最新 `desktop.py`、`VideoBringup.h`（阶段 30..33 预加载失败先完整下电再回退软解）及 `verify_release.py`（直接解包校验 `BOOT.BIN` 内嵌 `DBRDISK1` 流与 `--project-img`）已双重闭环；确保放置联想 `vpu35_4v.mbn`（`.096`/`.073` 或 `.259` 底包均可，需与 `pins/vendor-firmware.lock.toml` 对应）并带 `--rebuild-project` 重打 `BOOT.BIN`。
 
 ---
 

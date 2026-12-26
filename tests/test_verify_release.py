@@ -2513,6 +2513,94 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertTrue((REPO_ROOT / "tools/EldenPowerKeySleep/org.elden.powerkey-sleep.plist").is_file())
         self.assertTrue((REPO_ROOT / "tools/EldenPowerKeySleep/install_powerkey_sleep.sh").is_file())
 
+    def test_pitfall66_video_project_image_and_pre_pas_teardown_guards(self) -> None:
+        """Pitfall #66 (Issue #3): strict Sm8750Video-elden DBRDISK1 Project mount, OnePlus VPU 4K ban, and pre-PAS V9c teardown."""
+        import hashlib
+        import struct
+
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.15.0-elden")
+        self.assertEqual(vr.check_video_pre_pas_powerdown_and_project_mount_patch(patch_all), [])
+        self.assertTrue(vr.check_video_pre_pas_powerdown_and_project_mount_patch(""))
+        self.assertEqual(
+            vr.OPLUS_VPU35_HEAD4K_SHA256,
+            "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15",
+        )
+
+        # Counterexample 1: silent fallback to boards/erhai/board.toml reintroduced in desktop.py
+        bad_fallback = patch_all.replace(
+            "f'boards/{board_name}/board.toml'",
+            "'boards/erhai/board.toml'",
+        )
+        self.assertTrue(vr.check_video_pre_pas_powerdown_and_project_mount_patch(bad_fallback))
+
+        # Counterexample 2: prePasFwFail stripped from VideoBringup.h
+        bad_vb = patch_all.replace("prePasFwFail", "brokenLatchBeforeTeardown")
+        self.assertTrue(vr.check_video_pre_pas_powerdown_and_project_mount_patch(bad_vb))
+
+        def make_dbrdisk(pages: list[bytes]) -> bytes:
+            if not pages:
+                return struct.pack("<8sIIQQ", b"DBRDISK1", 1, 4096, 67108864, 0)
+            payload = b"".join(p.ljust(4096, b"\x00")[:4096] for p in pages)
+            return (
+                struct.pack("<8sIIQQ", b"DBRDISK1", 1, 4096, 67108864, 1)
+                + struct.pack("<QQ", 0, len(payload))
+                + payload
+            )
+
+        def wrap_esp_bundle(kc_blob: bytes, seed_proj: bytes) -> bytes:
+            adt = b"ADT0" * 16
+            trust = b"TRST" * 8
+            hdr = struct.pack("<4I1024s", len(kc_blob), len(adt), len(seed_proj), len(trust), b"")
+            return hdr + kc_blob + adt + seed_proj + trust
+
+        dpu_bl_cam = [
+            b"org.erhai.driver.Sm8750Dpu\x00",
+            b"org.erhai.driver.Backlight\x00",
+        ]
+        audio_args = (
+            ["-v"]
+            + list(self.cfg["modules"]["required_boot_args"])
+            + list(self.cfg["profiles"]["gpu_touch_wifi_usb_s4b6b_audio"]["extra_boot_args"])
+            + ["project-image=1", "erhai-boot-guard=300"]
+        )
+        kc_clean = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_s4b6b_audio",
+            boot_args_override=" ".join(audio_args),
+            extra_blobs=dpu_bl_cam,
+        )
+        empty_seed = make_dbrdisk([])
+        good_proj = make_dbrdisk([b"APFS drec Library/Firmware/Sm8750Video-elden\x00", b"\x7fELFlenovo-vpu35"])
+        stale_proj_no_mount = make_dbrdisk([b"APFS drec Library/Firmware/Sm8750Video\x00", b"\x7fELFstale"])
+        fake_oplus_page = b"\x7fELFOPLUS_BANNED_VPU35_TEST_PAGE".ljust(4096, b"\xa5")
+        cfg_with_test_pin = copy.deepcopy(self.cfg)
+        cfg_with_test_pin["firmware"]["oplus_vpu35_head4k_sha256_banned"] = hashlib.sha256(fake_oplus_page).hexdigest()
+        leaked_oplus_proj = make_dbrdisk([b"Library/Firmware/Sm8750Video-elden\x00", fake_oplus_page])
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ok_boot = td_p / "BOOT_GOOD.BIN"
+            ok_boot.write_bytes(wrap_esp_bundle(kc_clean, empty_seed + good_proj))
+            errs_ok, warns_ok, _ = vr.check_boot_bin(ok_boot, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertEqual(errs_ok, [])
+            self.assertFalse(any("PROJECT IMAGE" in w for w in warns_ok), warns_ok)
+
+            bad_missing = td_p / "BOOT_MISSING_MOUNT.BIN"
+            bad_missing.write_bytes(wrap_esp_bundle(kc_clean, empty_seed + stale_proj_no_mount))
+            errs_miss, _, _ = vr.check_boot_bin(bad_missing, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(
+                any("PROJECT IMAGE REDLINE" in e and "Sm8750Video-elden" in e for e in errs_miss),
+                f"Stale scratch-project.img without Sm8750Video-elden must be blocked: {errs_miss}",
+            )
+
+            bad_oplus = td_p / "BOOT_OPLUS_VPU.BIN"
+            bad_oplus.write_bytes(wrap_esp_bundle(kc_clean, empty_seed + leaked_oplus_proj))
+            errs_op, _, _ = vr.check_boot_bin(bad_oplus, cfg_with_test_pin, "gpu_touch_wifi_usb_s4b6b_audio")
+            self.assertTrue(
+                any("BANNED OnePlus Sm8750Video/vpu35_4v.mbn 4 KiB header payload" in e for e in errs_op),
+                f"Leaked OnePlus VPU 4 KiB block inside scratch-project.img must be blocked: {errs_op}",
+            )
+
     def test_docs_and_pitfall_registry_gate_passes(self) -> None:
         """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
         checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"

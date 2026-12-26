@@ -179,6 +179,38 @@ if [[ "$DISK_BEFORE" != "$DISK_AFTER" ]]; then
   exit 1
 fi
 
+# Pitfall #66 guard: never pack a stale or OnePlus-contaminated scratch-project.img missing Sm8750Video-elden
+python3 - "$CONFIG" "$PROFILE" "$OUT/desktop/volumes/scratch-project.img" <<'PY'
+import hashlib, struct, sys, tomllib
+from pathlib import Path
+
+cfg = tomllib.loads(Path(sys.argv[1]).read_text())
+prof = cfg["profiles"][sys.argv[2]]
+sp = Path(sys.argv[3])
+need_video = bool(prof.get("require_lenovo_video", False)) or any(
+    t.startswith("sm8750-video=") and int(t.split("=", 1)[1], 0) >= 3
+    for t in prof.get("extra_boot_args", [])
+)
+if need_video:
+    if not sp.is_file():
+        sys.exit(f"ABORT (Pitfall #66): missing {sp}; pass --rebuild-project with ERHAI_BOARD=elden!")
+    blob = sp.read_bytes()
+    vpu_dir = (Path(cfg["firmware"].get("vpu35_mbn_name", "Sm8750Video-elden/vpu35_4v.mbn")).parent.name).encode("ascii")
+    if vpu_dir not in blob:
+        sys.exit(
+            f"ABORT (Pitfall #66): {sp} lacks '{vpu_dir.decode()}' mount/directory! "
+            f"Stage firmware/vendor/elden/Sm8750Video-elden/vpu35_4v.mbn and re-run with --rebuild-project."
+        )
+    banned_head4k = "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15"
+    if blob.startswith(b"DBRDISK1") and len(blob) >= 32:
+        _m, ver, page_sz, _log_sz, n_ext = struct.unpack_from("<8sIIQQ", blob, 0)
+        tbl_end = 32 + n_ext * 16
+        if ver == 1 and page_sz == 4096 and tbl_end <= len(blob):
+            for off in range(tbl_end, len(blob), 4096):
+                if hashlib.sha256(blob[off : off + 4096]).hexdigest() == banned_head4k:
+                    sys.exit(f"ABORT (Pitfall #66): BANNED OnePlus vpu35_4v.mbn leaked into {sp}; re-run with --rebuild-project!")
+PY
+
 echo "[4/5] Packing BOOT.BIN..."
 mkdir -p "$REL"
 FD_IMG="$OUT/elden-release/elden-esp-v0.14.0.fd"

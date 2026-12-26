@@ -857,6 +857,27 @@ def check_boot_bin(path: Path, cfg: dict, profile_name: str, strict_caution: boo
         banned_vpu_hex = fw.get("oplus_vpu35_sha256_banned", "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65")
         if bytes.fromhex(banned_vpu_hex) in data:
             errors.append(f"BANNED OnePlus vpu35_4v.mbn SHA-256 ({banned_vpu_hex[:12]}...) still present in {path.name}!")
+        # Pitfall #66: inspect embedded fields[2] (data_seed + scratch-project.img DBRDISK1 streams) inside BOOT.BIN
+        if len(data) > 1040:
+            kc_len, adt_len, seed_proj_len, trust_len = struct.unpack_from("<4I", data, 0)
+            if kc_len > 0 and adt_len > 0 and 1040 + kc_len + adt_len + seed_proj_len + trust_len == len(data):
+                if "project-image=1" in (info.get("boot_args_tokens") or []):
+                    seed_off = 1040 + kc_len + adt_len
+                    seed_proj = data[seed_off : seed_off + seed_proj_len]
+                    proj_errs = check_project_image_blob(
+                        seed_proj,
+                        cfg,
+                        f"{path.name}[fields[2]:project-image]",
+                        expect_second_dbrdisk=True,
+                    )
+                    if proj_errs:
+                        if info["sha256"].startswith(_PRE_PITFALL66_LEGACY_BOOT_SHA8):
+                            for pe in proj_errs:
+                                warnings.append(
+                                    f"Pre-Pitfall-#66 historical baseline ({_PRE_PITFALL66_LEGACY_BOOT_SHA8}): {pe}"
+                                )
+                        else:
+                            errors.extend(proj_errs)
 
     # Stage 4 Batch 6 binary safety gate: dual AW88461 audio must carry Lenovo ACF pin & zero AW88261
     if prof.get("require_elden_aw88461", False):
@@ -2166,7 +2187,7 @@ def check_build_board_forwarding_patch(patch_text: str) -> list[str]:
     if not aud or "meta['erhai_board'] = board_name" not in aud:
         errors.append("BUILD BOARD-LEAK GUARD: tools/build-support/audio.py missing board-isolated compiler_inputs cache key (Pitfall #63)")
     desk = _extract_patch_section(patch_text, "tools/build-support/desktop.py")
-    if not desk or "Library/Firmware/Sm8750Video-elden" not in desk or "board_member" not in desk:
+    if not desk or "Library/Firmware/Sm8750Video-elden" not in desk or "f'boards/{board_name}/board.toml'" not in desk:
         errors.append("BUILD BOARD-LEAK GUARD: tools/build-support/desktop.py missing Sm8750Video-elden Project staging (Pitfall #63)")
     vs = _extract_patch_section(patch_text, "userland/video-service/build.py")
     if not vs or "ERHAI_BOARD" not in vs:
@@ -2216,6 +2237,136 @@ def check_usb_sleep_hold_and_bt_park_patch(patch_text: str) -> list[str]:
         for tok in ('"sm8750-bt-park"', '"sm8750_bt_park"', "sysctlBtPark"):
             if tok not in btc_added:
                 errors.append(f"BT PARK GUARD: Sm8750Bluetooth.cpp missing '{tok}' (Pitfall #64)")
+    return errors
+
+
+OPLUS_VPU35_HEAD4K_SHA256 = "9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15"
+_PRE_PITFALL66_LEGACY_BOOT_SHA8 = "1dad30f0"
+_ZERO_4K = b"\x00" * 4096
+
+
+def check_project_image_blob(
+    blob: bytes,
+    cfg: dict,
+    label: str,
+    *,
+    expect_second_dbrdisk: bool = False,
+) -> list[str]:
+    """Verify packed DBRDISK1 scratch-project.img (or raw 4 KiB-aligned project.img) carries Sm8750Video-elden
+    and zero OnePlus Sm8750Video/vpu35_4v.mbn 4 KiB header blocks (Pitfall #66)."""
+    errors: list[str] = []
+    fw = cfg.get("firmware", {})
+    vpu_rel = fw.get("vpu35_mbn_name", "Sm8750Video-elden/vpu35_4v.mbn")
+    vpu_dir_marker = (Path(vpu_rel).parent.name or "Sm8750Video-elden").encode("ascii")
+    banned_head4k = fw.get("oplus_vpu35_head4k_sha256_banned", OPLUS_VPU35_HEAD4K_SHA256).lower()
+
+    if blob.startswith(b"DBRDISK1"):
+        pos = 0
+        streams: list[tuple[bytes, bytes, int]] = []
+        while pos < len(blob):
+            if pos + 32 > len(blob):
+                return [f"PROJECT IMAGE REDLINE ({label}): truncated DBRDISK1 header at offset {pos}"]
+            magic, ver, page_sz, _logical_sz, n_ext = struct.unpack_from("<8sIIQQ", blob, pos)
+            if magic != b"DBRDISK1" or ver != 1 or page_sz != 4096 or n_ext > 65536:
+                return [
+                    f"PROJECT IMAGE REDLINE ({label}): invalid DBRDISK1 header at offset {pos} "
+                    f"(magic={magic!r}, ver={ver}, page={page_sz}, extents={n_ext})"
+                ]
+            tbl_end = pos + 32 + n_ext * 16
+            if tbl_end > len(blob):
+                return [f"PROJECT IMAGE REDLINE ({label}): truncated DBRDISK1 extent table at offset {pos}"]
+            payload_len = 0
+            for idx in range(n_ext):
+                _ext_off, ext_len = struct.unpack_from("<QQ", blob, pos + 32 + idx * 16)
+                if ext_len == 0 or ext_len % page_sz != 0:
+                    return [
+                        f"PROJECT IMAGE REDLINE ({label}): unaligned DBRDISK1 extent length {ext_len} at index {idx}"
+                    ]
+                payload_len += ext_len
+            stream_end = tbl_end + payload_len
+            if stream_end > len(blob):
+                return [
+                    f"PROJECT IMAGE REDLINE ({label}): truncated DBRDISK1 extent payload (need {stream_end}, have {len(blob)})"
+                ]
+            streams.append((blob[pos:stream_end], blob[tbl_end:stream_end], page_sz))
+            pos = stream_end
+        if expect_second_dbrdisk and len(streams) < 2:
+            return [
+                f"PROJECT IMAGE REDLINE ({label}): project-image=1 requires second DBRDISK1 stream after data-seed "
+                f"(found {len(streams)})"
+            ]
+        proj_raw, proj_pages, page_sz = streams[1 if expect_second_dbrdisk else -1]
+    else:
+        if len(blob) == 0 or len(blob) % 4096 != 0:
+            return [
+                f"PROJECT IMAGE REDLINE ({label}): unrecognized Project image format "
+                f"(expected DBRDISK1 packed ramdisk or 4 KiB-aligned raw APFS image)"
+            ]
+        proj_raw, proj_pages, page_sz = blob, blob, 4096
+
+    if vpu_dir_marker not in proj_raw:
+        errors.append(
+            f"PROJECT IMAGE REDLINE ({label}): missing '{vpu_dir_marker.decode()}' mount/directory in Project image "
+            f"(Pitfall #66: rebuild scratch-project.img with ERHAI_BOARD=elden so Sm8750Video does not fail at stage 30 "
+            f"and leave power-held=1 across s2idle!)"
+        )
+    for off in range(0, len(proj_pages), page_sz):
+        page = proj_pages[off : off + page_sz]
+        if page != _ZERO_4K and hashlib.sha256(page).hexdigest() == banned_head4k:
+            errors.append(
+                f"PROJECT IMAGE REDLINE ({label}): BANNED OnePlus Sm8750Video/vpu35_4v.mbn 4 KiB header payload "
+                f"({banned_head4k[:12]}...) leaked into Project image (Pitfall #66)!"
+            )
+            break
+    return errors
+
+
+def check_video_pre_pas_powerdown_and_project_mount_patch(patch_text: str) -> list[str]:
+    """Ensure desktop.py strictly stages Sm8750Video-elden without erhai fallback, and VideoBringup.h
+    tears down VPU power/clocks/SMMU/DMA before latching quarantineReason on pre-PAS firmware errors (Pitfall #66)."""
+    errors: list[str] = []
+    desk = _extract_patch_section(patch_text, "tools/build-support/desktop.py")
+    if not desk:
+        errors.append("VIDEO PROJECT-MOUNT GUARD: missing tools/build-support/desktop.py in elden patch (Pitfall #66)")
+    else:
+        desk_added = _active_diff_code(desk, added_only=True)
+        for tok in (
+            "('Library/Firmware/Sm8750Video-elden' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Library/Firmware/Sm8750Video')",
+            "f'boards/{board_name}/board.toml'",
+        ):
+            if tok not in desk_added:
+                errors.append(f"VIDEO PROJECT-MOUNT GUARD: desktop.py missing '{tok}' (Pitfall #66)")
+        if "boards/erhai/board.toml" in desk_added:
+            errors.append(
+                "VIDEO PROJECT-MOUNT GUARD: desktop.py must not silently fall back to boards/erhai/board.toml (Pitfall #66)"
+            )
+    vb = _extract_patch_section(patch_text, "drivers/soc/video/VideoBringup.h")
+    if not vb:
+        errors.append("VIDEO PRE-PAS TEARDOWN GUARD: missing drivers/soc/video/VideoBringup.h in elden patch (Pitfall #66)")
+    else:
+        vb_added = _active_diff_code(vb, added_only=True)
+        for tok in (
+            "prePasFwFail",
+            "stepNo >= kStepFwFile && stepNo <= kStepFwMeta",
+            "!fst.initDone && !fst.loaded && !watchdogSeen && !rep.fsr",
+            "if (opt.level == 6 && !prePasFwFail) quarantineReason = rc;",
+            "if (opt.level == 6 && prePasFwFail) quarantineReason = teardownRc ? teardownRc : rc;",
+        ):
+            if tok not in vb_added:
+                errors.append(f"VIDEO PRE-PAS TEARDOWN GUARD: VideoBringup.h missing '{tok}' (Pitfall #66)")
+    vbt = _extract_patch_section(patch_text, "drivers/soc/video/tests/bringup_host.cpp")
+    if not vbt:
+        errors.append(
+            "VIDEO PRE-PAS TEARDOWN GUARD: missing drivers/soc/video/tests/bringup_host.cpp regression test in elden patch (Pitfall #66)"
+        )
+    else:
+        vbt_added = _active_diff_code(vbt, added_only=True)
+        for tok in (
+            "level-6 pre-PAS firmware failure powers down cleanly",
+            "x.m->allOff() && !x.b->pst.on && !x.b->dmaHeld",
+        ):
+            if tok not in vbt_added:
+                errors.append(f"VIDEO PRE-PAS TEARDOWN GUARD: bringup_host.cpp missing '{tok}' (Pitfall #66)")
     return errors
 
 
@@ -2307,6 +2458,13 @@ def format_error_hints(errors: list[str]) -> list[str]:
                 "Boot-arg typo guard: Check the exact boot-arg spelling against config/elden_config.toml "
                 "(docs/TROUBLESHOOTING.md#boot-args)."
             )
+        if "PROJECT IMAGE REDLINE" in e:
+            add(
+                "Project image VPU staging (Pitfall #66): Stage Lenovo vpu35_4v.mbn under "
+                "firmware/vendor/elden/Sm8750Video-elden/vpu35_4v.mbn and rebuild with "
+                "`ERHAI_BOARD=elden scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_s4b6b_dpuflip --rebuild-project` "
+                "(docs/TROUBLESHOOTING.md#sleep-powerkey-bt)."
+            )
     return hints
 
 
@@ -2314,6 +2472,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Hard pre-flash safety gate for Lenovo Legion Y700 Gen 4 (elden) macOS 27.3")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
     ap.add_argument("--boot-bin", type=Path, help="Path to BOOT.BIN (or kernelcollection) to verify")
+    ap.add_argument("--project-img", type=Path, help="Optional scratch-project.img or project.img to verify Sm8750Video-elden Project staging")
     ap.add_argument("--profile", default="gpu_touch_wifi_usb_s4b6b_dpuflip", help="Profile name in elden_config.toml")
     ap.add_argument("--diff-against", type=Path, help="Optional baseline BOOT.BIN for module/boot-arg diff")
     ap.add_argument("--boot-a", type=Path, help="Optional boot_a image to verify AVB Green Lock invariants")
@@ -2324,8 +2483,8 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary")
     args = ap.parse_args()
 
-    if not any((args.boot_bin, args.boot_a, args.xml)):
-        ap.error("Provide at least one of --boot-bin, --boot-a, or --xml")
+    if not any((args.boot_bin, args.project_img, args.boot_a, args.xml)):
+        ap.error("Provide at least one of --boot-bin, --project-img, --boot-a, or --xml")
 
     with args.config.open("rb") as f:
         cfg = tomllib.load(f)
@@ -2350,6 +2509,19 @@ def main() -> int:
             report["checks"]["esp_fat"] = ef_meta
     elif args.esp_fat:
         all_errors.append("--esp-fat requires --boot-bin to compare SHA-256 against")
+
+    if args.project_img:
+        if not args.project_img.is_file():
+            all_errors.append(f"Project image not found: {args.project_img}")
+        else:
+            p_blob = args.project_img.read_bytes()
+            p_errs = check_project_image_blob(p_blob, cfg, args.project_img.name, expect_second_dbrdisk=False)
+            all_errors.extend(p_errs)
+            report["checks"]["project_img"] = {
+                "path": str(args.project_img),
+                "size": len(p_blob),
+                "passed": len(p_errs) == 0,
+            }
 
     if args.boot_a:
         errs, meta = check_boot_a_avb(args.boot_a, cfg)

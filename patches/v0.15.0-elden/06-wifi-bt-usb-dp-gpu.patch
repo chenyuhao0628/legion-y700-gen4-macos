@@ -5825,6 +5825,23 @@ index 3aba9b0..7f49b39 100644
      if (gFailures) return 1;
      std::printf("usb-host-lpm-ucsi: ok\n");
      return 0;
+diff --git a/drivers/soc/video/VideoBringup.h b/drivers/soc/video/VideoBringup.h
+index f9acd23..e94faa6 100644
+--- a/drivers/soc/video/VideoBringup.h
++++ b/drivers/soc/video/VideoBringup.h
+@@ -586,8 +586,11 @@ class Bringup {
+     hw.note("V3 evidence: first-HFI %s version %u teardown pending; error %d step %d", firstHfi ? "passed" : "not passed",
+             unsigned(rep.version), rc, stepNo);
+     hw.note("V3 version error %d stage %d received %u (see CTRL/RX/SFR evidence)", rc, stepNo, unsigned(rep.version));
+-    if (opt.level == 6) quarantineReason = rc;
++    const bool prePasFwFail = (stepNo >= kStepFwFile && stepNo <= kStepFwMeta &&
++                               !fst.initDone && !fst.loaded && !watchdogSeen && !rep.fsr);
++    if (opt.level == 6 && !prePasFwFail) quarantineReason = rc;
+     teardown(smmuLockHeld);
++    if (opt.level == 6 && prePasFwFail) quarantineReason = teardownRc ? teardownRc : rc;
+     hw.note("V3 outcome first-HFI %s first-error %d stage %d teardown %d dma-held %u", firstHfi ? "PASS" : "FAIL", rc, stepNo,
+             teardownRc, unsigned(dmaHeld));
+     if (opt.level == 5)
 diff --git a/drivers/soc/video/VideoSession.h b/drivers/soc/video/VideoSession.h
 index 9ff8a8e..61e8805 100644
 --- a/drivers/soc/video/VideoSession.h
@@ -5875,6 +5892,35 @@ index 9ff8a8e..61e8805 100644
            fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
          }
          if (rec->flags & stream::kFlagNoShow) {
+diff --git a/drivers/soc/video/tests/bringup_host.cpp b/drivers/soc/video/tests/bringup_host.cpp
+index 282f81e..76465c7 100644
+--- a/drivers/soc/video/tests/bringup_host.cpp
++++ b/drivers/soc/video/tests/bringup_host.cpp
+@@ -1827,6 +1827,24 @@ static void testNativeQuarantine()
+     CHECK(x.m->logged("no-cleanup-MMIO 1 reboot-required 1"));
+     quiet(*x.m,"native failure quarantine");
+   }
++  // Pre-PAS firmware file/pin failures (stages 30..33, before PAS init_image) have never started
++  // the remote processor or issued DMA: level 6 must detach SMMU, power down GDSCs/MM1/rails, and
++  // free DMA before latching quarantineReason so s2idle CXSD/DDR collapse is never blocked.
++  for (unsigned kind = 0; kind < 2; ++kind) {
++    Run x(6);
++    if (kind == 0) {
++      x.m->f.noFile = true;
++    } else {
++      x.m->image[0x1100] ^= 1;
++    }
++    const int want = kind == 0 ? kErrFwFile : kErrFwPin;
++    const int wantStep = kind == 0 ? kStepFwFile : kStepFwPin;
++    CHECK(x.go() == want && x.b->rep.failedStep == wantStep);
++    CHECK(x.m->calls.empty() && !x.b->fst.initDone && !x.b->fst.loaded);
++    CHECK(x.m->allOff() && !x.b->pst.on && !x.b->dmaHeld && x.m->dmaFrees == 1);
++    CHECK(x.b->quarantineReason == want && x.b->teardownRc == kOk);
++    quiet(*x.m, "level-6 pre-PAS firmware failure powers down cleanly");
++  }
+ }
+ 
+ static void testZeroCopyLifecycle()
 diff --git a/drivers/soc/video/tests/stream_host.cpp b/drivers/soc/video/tests/stream_host.cpp
 index d1c410f..a51c2a2 100644
 --- a/drivers/soc/video/tests/stream_host.cpp

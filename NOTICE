@@ -32,7 +32,7 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    drivers (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750UsbHost,
    Sm8750XhciHost, Sm8750Wifi, Sm8750Dpu, Sm8750Camera, NativeUfs, etc.),
    Sm8750DisplayFollow.h / TouchDisplaySync.h / ControllerLoan.h, and build pipeline.
-   The subsystem patch series in patches/v0.15.0-elden/ (8 patches, 230 files)
+   The subsystem patch series in patches/v0.15.0-elden/ (8 patches, 232 files)
    applies cleanly on top of v0.15.0 (c5dee36) and preserves all upstream SPDX
    headers and attribution.
 

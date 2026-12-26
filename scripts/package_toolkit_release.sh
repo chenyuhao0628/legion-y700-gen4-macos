@@ -212,7 +212,8 @@ cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
 > **合规声明**：本 Release 仅包含 \`BSD-2-Clause-Patent\` 开源配套工具、只读安全校验脚本、板级配置和纯文本补丁，**不含**任何苹果 macOS 镜像或联想/高通专有固件。
 
 ### 相比 \`v0.15.0-elden-toolkit4.1\` 的增量更新
-- **锁屏睡眠稳定性修复与 \`EldenPowerKeySleep\` 守护进程（Issue #3，Pitfalls #63–#64）**：
+- **锁屏睡眠稳定性修复与 \`EldenPowerKeySleep\` 守护进程（Issue #3，Pitfalls #63–#64, #66）**：
+  - 修复 \`tools/build-support/desktop.py\` 在 \`ERHAI_BOARD=elden\` 下 \`PROJECT_MOUNTS\` 与 \`video_firmware()\` 对 \`Library/Firmware/Sm8750Video-elden\` 的严格挂载（消除回退一加固件的隐患），并在 \`Sm8750Video\`（\`VideoBringup.h\`）中对 PAS 启动前的固件读取/校验失败（阶段 30..33）先完整下电 GDSC/时钟/SMMU/DMA 再置软解回退标志，彻底根除 \`V9c quarantine (power-held 1)\` 在 \`s2idle\` 撤回 \`BCM MM1\` 时引发的 32 秒看门狗硬重启（感谢 @BLACKXUAN233 精准定位），同时在 \`verify_release.py\` 与 \`elden-pack-boot.sh\` 新增 \`BOOT.BIN\` 内嵌 \`DBRDISK1\`（\`scratch-project.img\`）二进制直检；
   - 修复上游 \`tools/build\` 跨 Docker 容器丢失 \`ERHAI_BOARD=elden\` 环境变量并补齐纯净开源 **\`boards/elden/elden.dts\`**（防止从零构建时误编入一加 \`Tianma NT36532\` 面板驱动与错误 \`ramoops\` 地址导致锁屏 \`s2idle\` 闪屏看门狗硬重启，并在 \`verify_release.py\` 新增 \`BOOT.BIN\` 跨板符号拦截）；
   - \`Sm8750Policy\` 新增 USB Host / DP 扩展坞连接期间的 \`IOPMrootDomain\` CPU 睡眠抑制断言（\`syncUsbSleepHold\`）与 \`setPowerState(kOff)\` 兜底拦截，防止 \`powerd\` 锁屏 5 秒自动发起 \`Software Sleep\` 触发 32 秒看门狗复位；
   - \`Sm8750Bluetooth\` 补齐 WCN7861 IBS 跨 \`s2idle\` 唤醒状态同步（保留硬件流控暂停的半包 H4 计数），并新增免重刷运行时开关 \`sysctl machdep.sm8750_bt_park={0,1}\`（及启动参数 \`sm8750-bt-park\`）；
@@ -236,7 +237,8 @@ Zero-proprietary-firmware toolkit release built on top of upstream \`onepluspad-
 > **Compliance Notice**: This release contains **only** \`BSD-2-Clause-Patent\` open-source utilities, read-only safety/verification scripts, board metadata, and pure-text subsystem patches. It contains **zero** Apple macOS binaries and **zero** Lenovo/Qualcomm proprietary firmware.
 
 ### What's New Since \`v0.15.0-elden-toolkit4.1\`
-- **Lockscreen / \`s2idle\` Sleep Stability Fixes & \`EldenPowerKeySleep\` Companion Daemon (Issue #3, Pitfalls #63–#64)**:
+- **Lockscreen / \`s2idle\` Sleep Stability Fixes & \`EldenPowerKeySleep\` Companion Daemon (Issue #3, Pitfalls #63–#64, #66)**:
+  - Enforced strict \`Library/Firmware/Sm8750Video-elden\` \`PROJECT_MOUNTS\` + zero-fallback \`video_firmware()\` in \`tools/build-support/desktop.py\`, updated \`Sm8750Video\` (\`VideoBringup.h\`) to cleanly tear down VPU GDSCs/clocks/SMMU/DMA before latching software-decode fallback on pre-PAS firmware errors (stages 30..33, preventing \`V9c quarantine (power-held 1)\` from deadlocking \`s2idle\` \`BCM MM1\` withdrawal — root cause identified by @BLACKXUAN233), and added embedded \`DBRDISK1\` \`scratch-project.img\` binary inspection in \`verify_release.py\` and \`elden-pack-boot.sh\`;
   - Fixed \`tools/build\` board environment forwarding (\`ERHAI_BOARD=elden\`) across all Docker build stages, added clean-room **\`boards/elden/elden.dts\`**, and enforced \`BOOT.BIN\` board-leak guards in \`verify_release.py\` (blocking accidental \`Tianma NT36532\` / \`ktz8866\` builds that hard-reset on \`s2idle\` panel suspend);
   - Added \`IOPMrootDomain\` CPU sleep-hold assertions (\`syncUsbSleepHold\`) plus \`setPowerState(kOff)\` cancellation in \`Sm8750Policy\` whenever USB Host or a DP dock is active, blocking \`powerd\` auto-sleep 32 s watchdog resets;
   - Hardened WCN7861 Bluetooth IBS wake state synchronization across \`s2idle\` (preserving RTS/CTS-paused H4 frame counters) and added runtime \`sysctl machdep.sm8750_bt_park={0,1}\` + boot-arg \`sm8750-bt-park\`;

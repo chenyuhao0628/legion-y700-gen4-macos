@@ -835,3 +835,17 @@ guards = [
   "scripts/restore_android_boot.sh::token:--allow-stock-oem",
   "test_first_install_tools.py::test_gpt_carve_512g_and_256g_preserves_protected_sda1_to_sda15",
 ]
+
+[[pitfalls]]
+id = 66
+workspace_ids = [68]
+severity = "P0"
+subsystem = "sm8750video_project_mount_and_pre_pas_quarantine_s2idle"
+summary = "When scratch-project.img omitted Library/Firmware/Sm8750Video-elden (or fell back to OnePlus Sm8750Video), WallpaperAerialsExtension opening HEVC decode caused Sm8750Video (level 6) to power up MXC/MMCX/BCM MM1/VIDEO_CC/mvs0c+mvs0 GDSC/SMMU bank 79 and fail at kStepFwFile=30 (ENOENT rc=-12). VideoBringup.h::v3fail latched quarantineReason=-12 before teardown(), returning early with power-held=1, dma-held=1 and skipping suspendResident() in setPowerState(kOff); when XNU entered s2idle state=3 and arm64-withdraw-non-keepalive-BCMs-on-sleep withdrew BCM MM1 while VPU GDSCs/clocks/SMMU stayed active, the multimedia power domain deadlocked into a 32 s WDT hard reset (Issue #3 root cause found by @BLACKXUAN233). Enforce strict Sm8750Video-elden PROJECT_MOUNTS + zero-fallback video_firmware() in desktop.py, inspect BOOT.BIN fields[2] DBRDISK1 streams in verify_release.py & elden-pack-boot.sh, and power down cleanly before latching quarantineReason on pre-PAS firmware failures (stages 30..33)."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::check_project_image_blob",
+  "verify_release.py::check_video_pre_pas_powerdown_and_project_mount_patch",
+  "scripts/builder/elden-pack-boot.sh::token:Sm8750Video-elden",
+  "test_verify_release.py::test_pitfall66_video_project_image_and_pre_pas_teardown_guards",
+]
