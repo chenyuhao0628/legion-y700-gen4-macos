@@ -163,6 +163,74 @@ class TestEldenSignBootDiagnostics(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     esb.sign_boot(raw, out, key, bad_ref, match_reference_rollback=True)
 
+    def test_pitfall70_repack_v2_to_gki_v4_and_reject_v2_boot_a(self) -> None:
+        # Build a synthetic Android Boot Header v2 image (with appended dummy DTB)
+        kernel = b"\x10\x00\x00\x14" + (b"\x00" * 52) + b"ARMd" + (b"\xAB" * 5000)
+        dtb = b"\xd0\x0d\xfe\xed" + (b"\xCD" * 1020)
+        v2_hdr = bytearray(4096)
+        struct.pack_into("<8s10I", v2_hdr, 0, b"ANDROID!", len(kernel), 0x8000, 0, 0, 0, 0, 0x100, 4096, 2, 0)
+        struct.pack_into("<IIQ", v2_hdr, 1644, 1660, len(dtb), 0x1F00000)
+        v2_raw = (
+            bytes(v2_hdr)
+            + kernel
+            + b"\x00" * ((-len(kernel)) % 4096)
+            + dtb
+            + b"\x00" * ((-len(dtb)) % 4096)
+        )
+
+        # 1. repack_v2_to_gki_v4 strips DTB and emits GKI v4 (hv=4, hdr_sz=1584, exact kernel)
+        v4_raw, changed = esb.repack_v2_to_gki_v4(v2_raw)
+        self.assertTrue(changed)
+        self.assertEqual(v4_raw[:8], b"ANDROID!")
+        self.assertEqual(struct.unpack_from("<I", v4_raw, 8)[0], len(kernel))
+        self.assertEqual(struct.unpack_from("<I", v4_raw, 20)[0], 1584)
+        self.assertEqual(struct.unpack_from("<I", v4_raw, 40)[0], 4)
+        self.assertEqual(v4_raw[4096 : 4096 + len(kernel)], kernel)
+        self.assertNotIn(b"\xd0\x0d\xfe\xed", v4_raw)
+
+        # 2. sign_boot auto-converts v2 input into GKI v4 output
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ref = td_p / "ref_boot.img"
+            raw = td_p / "raw_v2.img"
+            out = td_p / "signed_v4.img"
+            key = td_p / "testkey.pem"
+            ref.write_bytes(self.img_a16_testkey)
+            raw.write_bytes(v2_raw)
+            key.write_bytes(self.test_pem)
+
+            with mock.patch.object(esb, "PARTITION_BYTES", self.part_bytes), mock.patch.object(
+                esb, "EXPECTED_PUBKEY_SHA1", self.test_pk_sha1
+            ):
+                verified = esb.sign_boot(raw, out, key, ref, match_reference_rollback=True)
+                self.assertTrue(verified["passed"])
+                self.assertEqual(verified["boot_header_version"], 4)
+
+                # 3. inspect_avb_boot & verify_release.check_boot_a_avb hard-reject v2 signed boot_a
+                bad_v2_signed = td_p / "signed_v2_bad.img"
+                bad_v2_signed.write_bytes(
+                    _build_avb_image(
+                        self.test_priv,
+                        self.part_bytes,
+                        rollback_index=1738713600,
+                        props=self.props_a16,
+                        payload=v2_raw,
+                    )
+                )
+
+                insp = esb.inspect_avb_boot(bad_v2_signed, expected_rollback_index=1738713600)
+                self.assertFalse(insp["passed"])
+                self.assertTrue(insp["signature_valid"])
+                self.assertTrue(insp["payload_hash_valid"])
+                self.assertIn("boot_header_v2_unsupported", {it["code"] for it in insp["issues"]})
+
+                cfg = tomllib.loads(CONFIG_PATH.read_text())
+                cfg["avb_redlines"]["boot_partition_bytes"] = self.part_bytes
+                cfg["avb_redlines"]["required_rollback_index"] = 1738713600
+                cfg["avb_redlines"]["required_pubkey_sha1"] = self.test_pk_sha1
+                vr_errs, _ = vr.check_boot_a_avb(bad_v2_signed, cfg)
+                self.assertTrue(any("Pitfall #70" in e for e in vr_errs))
+
 
 class TestFirmwarePinDiagnostics(unittest.TestCase):
     def test_missing_wifi_and_signed_mbn_mismatch_emit_actionable_hints(self) -> None:

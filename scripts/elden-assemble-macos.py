@@ -1308,6 +1308,18 @@ def main() -> int:
         env=link_env,
         check=True,
     )
+    # Pitfall #70 (Issue #8): convert upstream boot-build-kc.py v2 output into TB322FC GKI v4
+    # (header_version=4, header_size=1584, zero embedded DTB).
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/elden-sign-boot.py"),
+            "repack-v4",
+            "--input", str(raw_esp_boot),
+            "--output", str(raw_esp_boot),
+        ],
+        check=True,
+    )
 
     # Write BOOT.BIN.manifest.json
     blob = boot_bin.read_bytes()

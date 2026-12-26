@@ -902,3 +902,17 @@ guards = [
   "run_upstream_host_tests.sh::suite:usb_host_ucsi",
   "test_prebuilt_and_macos_assembly.py::test_pitfall69_power_only_pd_charger_guards",
 ]
+
+[[pitfalls]]
+id = 70
+workspace_ids = [72]
+severity = "P0"
+subsystem = "boot_a_gki_v4_header_and_stage2a_esp_split"
+summary = "Upstream boot-build-kc.py packs boot-elden-esp-raw.img via write_v2() (Android Boot Header v2 + appended erhai-abl.dtb), whereas TB322FC locked-BL ABL requires GKI v4 (header_version=4, header_size=1584, ramdisk_size=0, zero embedded DTB — matching stock boot.img and the known-good Day-1 boot-elden-esp-v0.14.0-signed.img). Flashing a v2 boot_a on TB322FC causes ABL to immediately bounce back to Fastboot (Issue #8). Furthermore, in --esp split builds erhai-esp.fd does not embed UniXNU.efi, so Stage 2A boot_a-only without macos_esp displays the UEFI GOP text 'No macos_esp partition with the EFI system type' and waits ~30 s before cold-resetting rather than entering the UniXNU menu. Fix: auto-convert v2 -> GKI v4 in elden-sign-boot.py (repack_v2_to_gki_v4 / repack-v4), elden-pack-boot.sh, elden-assemble-macos.py, and elden_resign_testkey_chain.py, and hard-reject header_version=2 in inspect_avb_boot() and verify_release.py::check_boot_a_avb()."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden-sign-boot.py::repack_v2_to_gki_v4",
+  "verify_release.py::check_boot_a_avb",
+  "scripts/builder/elden-pack-boot.sh::token:repack-v4",
+  "test_diagnostics.py::test_pitfall70_repack_v2_to_gki_v4_and_reject_v2_boot_a",
+]

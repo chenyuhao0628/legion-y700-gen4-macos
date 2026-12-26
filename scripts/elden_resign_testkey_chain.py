@@ -474,7 +474,7 @@ def build_testkey_chain_bundle(
     out_boot = out_dir / "boot_a_testkey.img"
     mode = "macos-esp" if raw_esp_boot is not None else "android-smoke"
     if raw_esp_boot is not None:
-        payload_bytes = raw_esp_boot.read_bytes()
+        payload_bytes, _ = sign_mod.repack_v2_to_gki_v4(raw_esp_boot.read_bytes())
     else:
         orig_sz = int(stock_boot_info["original_image_size"])
         payload_bytes = stock_boot.read_bytes()[:orig_sz]

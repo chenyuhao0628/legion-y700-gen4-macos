@@ -34,11 +34,46 @@ EXPECTED_FLAGS = 0
 EXPECTED_LOCATION = 0
 EXPECTED_ALG = 2  # AVB_ALGORITHM_TYPE_SHA256_RSA4096
 BLOCK_SIZE = 4096
+V4_HEADER_BYTES = 1584
 TROUBLESHOOTING_REF = "docs/TROUBLESHOOTING.md#avb-rollback-index"
 
 
 def round_up(val: int, align: int) -> int:
     return ((val + align - 1) // align) * align
+
+
+def repack_v2_to_gki_v4(payload: bytes) -> tuple[bytes, bool]:
+    """Convert an Android Boot Header v2 image (from upstream boot-build-kc.py) into TB322FC GKI v4.
+
+    TB322FC locked-BL ABL requires GKI v4 (`header_version=4`, `header_size=1584`, `ramdisk_size=0`,
+    zero embedded DTB — matching stock boot.img and verified boot-elden-esp-v0.14.0-signed.img).
+    Returns `(normalized_payload, was_repacked)`.
+    """
+    if len(payload) < BLOCK_SIZE or payload[:8] != b"ANDROID!":
+        return payload, False
+    hv = struct.unpack_from("<I", payload, 40)[0]
+    page_sz = struct.unpack_from("<I", payload, 36)[0]
+    if hv != 2 or page_sz != BLOCK_SIZE:
+        return payload, False
+    k_sz = struct.unpack_from("<I", payload, 8)[0]
+    if k_sz == 0 or BLOCK_SIZE + k_sz > len(payload):
+        raise ValueError(f"Invalid Android v2 boot image kernel_size={k_sz} (total={len(payload)})")
+    kernel = payload[BLOCK_SIZE : BLOCK_SIZE + k_sz]
+    hdr = bytearray(BLOCK_SIZE)
+    struct.pack_into(
+        "<8sIIII16sI",
+        hdr,
+        0,
+        b"ANDROID!",
+        len(kernel),
+        0,  # ramdisk_size
+        0,  # os_version
+        V4_HEADER_BYTES,
+        b"\x00" * 16,
+        4,  # header_version
+    )
+    pad = (-len(kernel)) % BLOCK_SIZE
+    return bytes(hdr) + kernel + (b"\x00" * pad), True
 
 
 def encode_avb_pubkey(pub: rsa.RSAPublicKey) -> bytes:
@@ -75,6 +110,7 @@ def inspect_avb_boot(
         "path": str(path),
         "size": size,
         "sha256": hashlib.sha256(data).hexdigest(),
+        "boot_header_version": None,
         "original_image_size": None,
         "vbmeta_offset": None,
         "vbmeta_size": None,
@@ -91,6 +127,17 @@ def inspect_avb_boot(
         "issues": issues,
         "passed": False,
     }
+
+    if size >= 44 and data[:8] == b"ANDROID!":
+        boot_hv = struct.unpack_from("<I", data, 40)[0]
+        info["boot_header_version"] = boot_hv
+        if boot_hv == 2:
+            issues.append(_issue(
+                "boot_header_v2_unsupported",
+                "Android Boot Header v2 detected (TB322FC GKI v4 ABL requires header_version=4, header_size=1584, zero embedded DTB)",
+                "Re-pack with `python3 scripts/elden-sign-boot.py sign` (now auto-converts v2 -> GKI v4) "
+                "or `repack-v4` before flashing boot_a (Issue #8 / Pitfall #70).",
+            ))
 
     if size != PARTITION_BYTES:
         issues.append(_issue(
@@ -383,6 +430,7 @@ def sign_boot(
         raise ValueError("Provided private key does NOT match expected AOSP testkey!")
 
     payload = raw_path.read_bytes()
+    payload, repacked_v4 = repack_v2_to_gki_v4(payload)
     orig_size = len(payload)
     vb_off = round_up(orig_size, BLOCK_SIZE)
 
@@ -471,7 +519,7 @@ def main() -> int:
         help="When --reference is supplied, expect rollback_index to match --reference instead of 0",
     )
 
-    s = sub.add_parser("sign", help="Sign a raw Android boot image for Route 1 locked BL")
+    s = sub.add_parser("sign", help="Sign a raw Android boot image for Route 1 locked BL (auto-converts v2 -> GKI v4)")
     s.add_argument("--input", type=Path, required=True)
     s.add_argument("--output", type=Path, required=True)
     s.add_argument("--key", type=Path, required=True)
@@ -482,8 +530,28 @@ def main() -> int:
         help="Inherit stock rollback_index from --reference (e.g. 1738713600 on Android 16) instead of requiring 0",
     )
 
+    rv4 = sub.add_parser("repack-v4", help="Convert an Android Boot Header v2 raw boot image to TB322FC GKI v4 (no embedded DTB)")
+    rv4.add_argument("--input", type=Path, required=True)
+    rv4.add_argument("--output", type=Path, required=True)
+
     args = ap.parse_args()
     try:
+        if args.cmd == "repack-v4":
+            raw_bytes = args.input.read_bytes()
+            v4_bytes, changed = repack_v2_to_gki_v4(raw_bytes)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_bytes(v4_bytes)
+            hv = struct.unpack_from("<I", v4_bytes, 40)[0] if len(v4_bytes) >= 44 and v4_bytes[:8] == b"ANDROID!" else None
+            print(json.dumps({
+                "input": str(args.input),
+                "output": str(args.output),
+                "repacked_from_v2": changed,
+                "boot_header_version": hv,
+                "size": len(v4_bytes),
+                "sha256": hashlib.sha256(v4_bytes).hexdigest(),
+            }, indent=2))
+            return 0
+
         if args.cmd == "inspect":
             info = inspect_avb_boot(args.image, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
             print(json.dumps(info, indent=2))

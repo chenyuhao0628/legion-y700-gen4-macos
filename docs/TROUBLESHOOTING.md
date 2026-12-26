@@ -10,6 +10,7 @@
 - `FAIL [rollback_index_mismatch]: REFUSING rollback_index=1738713600 (expected 0 ...)`
 - `GREEN LOCK REDLINE VIOLATION: rollback_index=1738713600 (MUST be 0)`
 - `FAIL [pubkey_mismatch]: Public key SHA-1 8fcb864f... != expected AOSP testkey 2597c218...`
+- `FAIL [boot_header_v2_unsupported]` / Stage 2A 只刷 `boot_a` 后选 `START` 立刻反复退回 Fastboot（Issue #8 / Pitfall #70）：TB322FC 锁 BL 原厂 ABL 要求 **GKI v4**（`header_version=4, header_size=1584`，无内置 DTB）；旧版脚本直接透传了上游 `boot-build-kc.py` 的 v2 输出。拉取最新代码后直接重跑 `python3 scripts/elden-sign-boot.py sign ...`（或 `repack-v4`）即可自动剥离 v2 头与异板 DTB 并封装为 GKI v4。
 
 ### 实测版本与密钥真相
 1. **ZUXOS `1.5.10.096`（Android 15，仓库默认基线）**：`boot_a` 与 `vbmeta_a` 均采用标准 **AOSP `testkey`**（`2597c218aae470a130f61162feaae70afd97f011`），且 `rollback_index = 0`。

@@ -1163,6 +1163,15 @@ def check_boot_a_avb(path: Path, cfg: dict) -> tuple[list[str], dict]:
     if size < 1024:
         return errors + ["boot_a image too small to contain AVB footer"], {}
 
+    boot_hv = None
+    if data[:8] == b"ANDROID!":
+        boot_hv = struct.unpack_from("<I", data, 40)[0]
+        if boot_hv == 2:
+            errors.append(
+                "TB322FC GKI v4 REDLINE VIOLATION (Pitfall #70): boot_a uses Android Boot Header v2 "
+                "(MUST be header_version=4, header_size=1584, zero embedded DTB; repack with elden-sign-boot.py)."
+            )
+
     footer = data[-64:]
     magic = footer[:4]
     if magic != b"AVBf":

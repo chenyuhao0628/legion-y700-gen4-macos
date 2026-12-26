@@ -244,6 +244,13 @@ ERHAI_BOARD=elden PYTHONDONTWRITEBYTECODE=1 python3 tools/boot-build-kc.py \
   --output "$RAW_ESP_BOOT" \
   --esp-bundle "$REL/BOOT.BIN"
 
+# Pitfall #70 (Issue #8): upstream boot-build-kc.py writes Android Boot Header v2 (+ erhai-abl.dtb),
+# whereas TB322FC locked-BL ABL requires GKI v4 (header_version=4, header_size=1584, zero embedded DTB).
+SIGN_BOOT_SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/elden-sign-boot.py"
+if [[ -f "$SIGN_BOOT_SCRIPT" ]]; then
+  python3 "$SIGN_BOOT_SCRIPT" repack-v4 --input "$RAW_ESP_BOOT" --output "$RAW_ESP_BOOT"
+fi
+
 echo "[5/5] Verifying BOOT.BIN and writing BOOT.BIN.manifest.json..."
 python3 - "$REL/BOOT.BIN" "$REL/BOOT.BIN.manifest.json" "$PROFILE" "$BOOT_ARGS" "$BANNED_BUNDLES_CSV" <<'PY'
 import datetime, hashlib, json, re, sys

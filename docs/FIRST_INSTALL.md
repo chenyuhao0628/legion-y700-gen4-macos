@@ -228,7 +228,9 @@ python3 scripts/verify_release.py \
    qdl -n -s ufs <你的prog_firehose_ddr.elf> flash_gpt0_macos.xml
    qdl -n -s ufs <你的prog_firehose_ddr.elf> flash_stage2b_full.xml
    ```
-2. **（推荐）Stage 2A 无损探路**：先**只写 `boot_a`**（不改 LUN0），开机确认平板绿锁/解锁状态能正常进入 UEFI 引导界面（因尚未建 `macos_esp` 会停在 UniXNU 菜单，证明 AVB 签名 100% 通过！），随后关机重进 9008。
+2. **（推荐）Stage 2A 无损探路**：先**只写 `boot_a`**（不改 LUN0，务必确认 `boot-elden-esp-signed.img` 经最新版 `elden-sign-boot.py` 封装为 **GKI v4 `header_version=4`、无内置 DTB**，Pitfall #70）：
+   - 因为 `--esp` 分包结构下 `erhai-esp.fd` 不内嵌 `UniXNU.efi`（`UniXNU.efi` 位于 `macos_esp`），**无 `macos_esp` 时不会进入 UniXNU 图形菜单**；
+   - **Stage 2A 正确成功判据**：开机过绿锁后屏幕进入 UEFI 文本提示 **`No macos_esp partition with the EFI system type`** 并停留约 **30 秒**后冷重启（而不是在 Fastboot 里选 `START` 后立刻秒退回 Fastboot）。看到该 UEFI 文本即证明 `ABL → AVB → shim → UEFI FD` 链路 100% 打通，随后关机重进 9008。
 3. **Stage 2B 正式写入 LUN0 GPT（仅 `LBA 0..5` + 备 GPT）与 macOS 四件套**：
    ```bash
    cd /tmp/elden-stage2b
