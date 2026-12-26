@@ -319,6 +319,54 @@ def _verify_wcn7860_firmware_helper(data: bytes, cfg: dict, violations: list[str
         )
 
 
+ERHAI_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xAFFF00000)
+ERHAI_RAMOOPS_CONSOLE_U64 = struct.pack("<Q", 0xAFFFA0000)
+ELDEN_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xC2000000)
+ELDEN_CONSOLE_SIZE_U32 = struct.pack("<I", 0x200000)
+
+
+def _verify_elden_esp_shim(data: bytes, violations: list[str]) -> None:
+    """Reject OnePlus erhai esp-shim.bin (CONSOLE_BASE=0xAFFFA0000 -> SEC system_reset boot loop, Pitfall #71)."""
+    if ERHAI_RAMOOPS_CONSOLE_U64 in data or ERHAI_RAMOOPS_BASE_U64 in data:
+        violations.append(
+            "boot-inputs/esp-shim.bin (Pitfall #71): embeds OnePlus erhai ramoops 0xAFFFA0000/0xAFFF00000; "
+            "rebuild compile_esp_parts with ERHAI_BOARD=elden (CONSOLE_BASE=0xC2000000, CONSOLE_SIZE=0x200000)"
+        )
+    elif ELDEN_RAMOOPS_BASE_U64 not in data or ELDEN_CONSOLE_SIZE_U32 not in data:
+        violations.append(
+            "boot-inputs/esp-shim.bin (Pitfall #71): missing TB322FC elden ramoops 0xC2000000 / 0x200000; "
+            "rebuild compile_esp_parts with ERHAI_BOARD=elden"
+        )
+
+
+def _verify_elden_unixnu_efi(data: bytes, violations: list[str]) -> None:
+    """Reject OnePlus erhai UniXNU.efi embedding 0xAFFF00000 instead of TB322FC 0xC2000000 (Pitfall #71)."""
+    if ERHAI_RAMOOPS_BASE_U64 in data or ERHAI_RAMOOPS_CONSOLE_U64 in data:
+        violations.append(
+            "UniXNU.efi (Pitfall #71): embeds OnePlus erhai ramoops 0xAFFF00000; "
+            "use ERHAI_BOARD=elden UniXNU.efi (0xC2000000)"
+        )
+    elif ELDEN_RAMOOPS_BASE_U64 not in data:
+        violations.append(
+            "UniXNU.efi (Pitfall #71): missing TB322FC elden ramoops 0xC2000000; "
+            "use ERHAI_BOARD=elden UniXNU.efi"
+        )
+
+
+def _verify_elden_hw_dtb(data: bytes, violations: list[str]) -> None:
+    """Reject OnePlus erhai-hw.dtb instead of Lenovo TB322FC elden.dts DTB (Pitfall #71)."""
+    if b"oneplus,erhai" in data or b"OnePlus Pad 2 Pro" in data:
+        violations.append(
+            "boot-inputs/erhai-hw.dtb (Pitfall #71): embeds OnePlus Pad 2 Pro / oneplus,erhai; "
+            "rebuild compile_esp_parts with ERHAI_BOARD=elden (boards/elden/elden.dts)"
+        )
+    elif b"lenovo,elden" not in data:
+        violations.append(
+            "boot-inputs/erhai-hw.dtb (Pitfall #71): missing 'lenovo,elden' compatible string; "
+            "rebuild compile_esp_parts with ERHAI_BOARD=elden"
+        )
+
+
 def pack_prebuilt(
     *,
     repo: Path,
@@ -355,7 +403,9 @@ def pack_prebuilt(
     if not shim_src.is_file():
         shim_src = out / "boot-inputs/esp-shim.bin"
     abl_dtb_src = out / "boot-inputs/erhai-abl.dtb"
-    unixnu_src = out / "UniXNU.efi"
+    unixnu_src = out / "elden-release/UniXNU.efi"
+    if not unixnu_src.is_file():
+        unixnu_src = out / "UniXNU.efi"
 
     required_boot = [
         ("erhai-esp.fd", fd_src, 0o644),
@@ -610,17 +660,29 @@ def verify_prebuilt_dist(dist: Path, cfg: dict) -> list[str]:
                         _verify_wcn7860_firmware_helper(wdata, cfg, violations)
                         if HOST_PATH_RE.search(wdata):
                             violations.append(f"{filename}:{member.name}: embeds build-host personal path")
+                    elif member.name == "boot-inputs/esp-shim.bin":
+                        saw_shim = True
+                        sdata = fobj.read()
+                        _verify_elden_esp_shim(sdata, violations)
+                        if HOST_PATH_RE.search(sdata):
+                            violations.append(f"{filename}:{member.name}: embeds build-host personal path")
+                    elif member.name == "UniXNU.efi":
+                        saw_unixnu = True
+                        udata = fobj.read()
+                        _verify_elden_unixnu_efi(udata, violations)
+                        if HOST_PATH_RE.search(udata):
+                            violations.append(f"{filename}:{member.name}: embeds build-host personal path")
+                    elif member.name == "boot-inputs/erhai-hw.dtb":
+                        saw_hw_dtb = True
+                        ddata = fobj.read()
+                        _verify_elden_hw_dtb(ddata, violations)
+                        if HOST_PATH_RE.search(ddata):
+                            violations.append(f"{filename}:{member.name}: embeds build-host personal path")
                     else:
                         if member.name == "rotate/install/usr/local/libexec/sm8750-rotated":
                             saw_rotated = True
                         elif member.name == "erhai-esp.fd":
                             saw_fd = True
-                        elif member.name == "boot-inputs/erhai-hw.dtb":
-                            saw_hw_dtb = True
-                        elif member.name == "boot-inputs/esp-shim.bin":
-                            saw_shim = True
-                        elif member.name == "UniXNU.efi":
-                            saw_unixnu = True
                         elif member.name == "graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal":
                             saw_turnip = True
                         _scan_stream_for_host_paths(filename, member.name, fobj, violations)

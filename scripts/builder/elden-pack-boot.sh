@@ -225,6 +225,23 @@ SHIM_BIN="$OUT/elden-release/esp-shim.bin"
 [[ -f "$SHIM_BIN" ]] || SHIM_BIN="$OUT/boot-inputs/esp-shim.bin"
 BOARD_DTB="$OUT/elden-release/erhai-hw.dtb"
 [[ -f "$BOARD_DTB" ]] || BOARD_DTB="$OUT/boot-inputs/erhai-hw.dtb"
+# Pitfall #71 guard: block OnePlus erhai esp-shim.bin (0xAFFFA0000 -> SEC boot loop) or erhai-hw.dtb before packing
+python3 - "$SHIM_BIN" "$BOARD_DTB" <<'PY'
+import struct, sys
+from pathlib import Path
+shim = Path(sys.argv[1]).read_bytes()
+dtb = Path(sys.argv[2]).read_bytes()
+if struct.pack("<Q", 0xAFFFA0000) in shim or struct.pack("<Q", 0xAFFF00000) in shim or struct.pack("<Q", 0xC2000000) not in shim:
+    sys.exit(
+        f"ABORT (Pitfall #71): {sys.argv[1]} is contaminated with OnePlus erhai ramoops 0xAFFFA0000 (or missing 0xC2000000); "
+        f"rebuild compile_esp_parts with ERHAI_BOARD=elden!"
+    )
+if b"oneplus,erhai" in dtb or b"lenovo,elden" not in dtb:
+    sys.exit(
+        f"ABORT (Pitfall #71): {sys.argv[2]} is OnePlus erhai DTB (missing 'lenovo,elden'); "
+        f"rebuild compile_esp_parts with ERHAI_BOARD=elden!"
+    )
+PY
 RAW_ESP_BOOT="$REL/boot-elden-esp-raw.img"
 ERHAI_BOARD=elden PYTHONDONTWRITEBYTECODE=1 python3 tools/boot-build-kc.py \
   --kc "$OUT/elden-release/kernelcollection-elden.bin" \

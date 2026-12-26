@@ -10,7 +10,7 @@
 | --- | --- |
 | [`boards/elden/board.toml`](../boards/elden/board.toml) + [`gop.toml`](../boards/elden/gop.toml) | TB322FC 实机硬件定义：CSOT 3K 屏（`1904×3040` / 16:10 HiDPI、`v0.15.0` `gop.toml`）、双 USB-C 热敏电阻（`0x747`/`0x147`）、传感器轴向（`a-x+y-z`）、RTC（`0xb0`）、SIP（`0x86f`）、WCD9395 双麦、前后双摄（`WL2868C`/`GC08A8`/`S5KJNS`） |
 | [`config/elden_config.toml`](../config/elden_config.toml) | 分区 LBA（`sda1..sda15` 禁写红线、`sda17..sda19` macOS 布局）、AVB 绿锁校验参数、联想固件 SHA-256 指纹、禁用模块黑名单及构建 Profile |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 70 条实机踩坑记录的机器可校验索引，1:1 映射到 `verify_release.py`、`tablet_selfcheck.py`、`elden-pack-boot.sh` 与 `tests/` 中的自动化守卫 |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 71 条实机踩坑记录的机器可校验索引，1:1 映射到 `verify_release.py`、`tablet_selfcheck.py`、`elden-pack-boot.sh` 与 `tests/` 中的自动化守卫 |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | 结构化实机试验台账（`#1..#N`、Profile、8 位 SHA-256、状态与实测结果） |
 | [`config/roadmap.toml`](../config/roadmap.toml) | 项目路线图规范（`T1_near` / `T2_mid` / `T3_long`）：已完成与待推进轨道、上游参考、安全门禁与验收标准 |
 | [`patches/v0.15.0-elden/`](../patches/v0.15.0-elden/series) | 按子系统拆分的纯文本补丁集（8 份补丁、232 个文件、0-fuzz、零二进制占位；`boards/elden/` 直接以顶层目录作为唯一真源），基于上游 `v0.15.0`（`c5dee36`，TurnipMetal） |

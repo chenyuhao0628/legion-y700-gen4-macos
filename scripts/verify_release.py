@@ -1171,6 +1171,23 @@ def check_boot_a_avb(path: Path, cfg: dict) -> tuple[list[str], dict]:
                 "TB322FC GKI v4 REDLINE VIOLATION (Pitfall #70): boot_a uses Android Boot Header v2 "
                 "(MUST be header_version=4, header_size=1584, zero embedded DTB; repack with elden-sign-boot.py)."
             )
+        k_sz = struct.unpack_from("<I", data, 8)[0]
+        if k_sz > 0 and 4096 + k_sz <= size:
+            kernel = data[4096 : 4096 + k_sz]
+            fvh_pos = kernel.find(b"_FVH")
+            if b"UEFI SHIM armed" in kernel or fvh_pos >= 0:
+                shim = kernel[: max(0, fvh_pos - 40)] if fvh_pos >= 40 else kernel[: min(len(kernel), 32768)]
+                if struct.pack("<Q", 0xAFFFA0000) in shim or struct.pack("<Q", 0xAFFF00000) in shim:
+                    errors.append(
+                        "TB322FC SHIM RAMOOPS REDLINE VIOLATION (Pitfall #71): boot_a esp-shim.bin embeds OnePlus erhai "
+                        "ramoops 0xAFFFA0000/0xAFFF00000 (triggers PlatformSec system_reset boot loop with no UEFI text); "
+                        "rebuild esp-shim.bin with ERHAI_BOARD=elden (CONSOLE_BASE=0xC2000000)."
+                    )
+                elif struct.pack("<Q", 0xC2000000) not in shim:
+                    errors.append(
+                        "TB322FC SHIM RAMOOPS REDLINE VIOLATION (Pitfall #71): boot_a esp-shim.bin missing TB322FC elden "
+                        "ramoops 0xC2000000; rebuild esp-shim.bin with ERHAI_BOARD=elden."
+                    )
 
     footer = data[-64:]
     magic = footer[:4]

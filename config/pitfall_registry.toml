@@ -916,3 +916,20 @@ guards = [
   "scripts/builder/elden-pack-boot.sh::token:repack-v4",
   "test_diagnostics.py::test_pitfall70_repack_v2_to_gki_v4_and_reject_v2_boot_a",
 ]
+
+[[pitfalls]]
+id = 71
+workspace_ids = [73]
+severity = "P0"
+subsystem = "prebuilt_boot_erhai_shim_unixnu_dtb_contamination"
+summary = "Silent fallback in elden-pack-prebuilt.py and elden-pack-boot.sh copied un-rebuilt upstream OnePlus erhai v0.15.0 boot-inputs/esp-shim.bin (CONSOLE_BASE=0xAFFFA0000, CONSOLE_SIZE=0x40000), UniXNU.efi (0xAFFF00000), and boot-inputs/erhai-hw.dtb (oneplus,erhai) into elden-prebuilt-boot.tar.zst while elden-esp-v0.14.0.fd used TB322FC ramoops 0xC2000000. On real TB322FC hardware (Issue #8 follow-up), after GKI v4 boot_a passes ABL and jumps into esp-shim.bin, either writing to 0xAFFFA0000 faults or erhai-esp.fd PlatformSec.c::BuildDynamicMemoryMap() -> MapDiagnosticMailbox(0xAFFFA0000, 0x40000) returns FALSE (address falls in non-Reserv XNU_RAM) and invokes PSCI system_reset() before DXE/GOP initializes — producing an endless boot loop with zero UEFI text. Fix: rebuild esp-shim.bin and erhai-hw.dtb via compile_esp_parts with ERHAI_BOARD=elden, ship ERHAI_BOARD=elden UniXNU.efi (0xC2000000), prefer elden-release/UniXNU.efi in elden-pack-prebuilt.py, and hard-reject 0xAFFFA0000/0xAFFF00000/oneplus,erhai across elden-pack-prebuilt.py, elden-sign-boot.py, elden-pack-boot.sh, and verify_release.py."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-pack-prebuilt.py::_verify_elden_esp_shim",
+  "scripts/builder/elden-pack-prebuilt.py::_verify_elden_unixnu_efi",
+  "scripts/builder/elden-pack-prebuilt.py::_verify_elden_hw_dtb",
+  "scripts/elden-sign-boot.py::check_elden_boot_shim_payload",
+  "verify_release.py::check_boot_a_avb",
+  "test_prebuilt_and_macos_assembly.py::test_pitfall71_rejects_oneplus_erhai_shim_unixnu_and_hw_dtb",
+  "test_diagnostics.py::test_pitfall71_rejects_erhai_shim_ramoops_in_boot_a",
+]

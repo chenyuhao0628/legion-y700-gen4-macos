@@ -47,12 +47,14 @@ def _make_clean_synthetic_out(root: Path, cfg: dict, profile_name: str) -> tuple
     (out / "elden-release").mkdir(parents=True)
     (out / "boot-inputs").mkdir(parents=True)
     (out / "elden-release/elden-esp-v0.14.0.fd").write_bytes(b"FD" * 64)
-    (out / "UniXNU.efi").write_bytes(b"MZ" + b"\x00" * 62)
+    (out / "UniXNU.efi").write_bytes(b"MZ" + struct.pack("<Q", 0xC2000000) + b"\x00" * 54)
     (out / "Ext4Dxe.efi").write_bytes(b"MZ" + b"\x00" * 62)
     (out / "stage0.bin").write_bytes(b"S0" * 32)
     (out / "boot-inputs/erhai-abl.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 60)
-    (out / "boot-inputs/erhai-hw.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 60)
-    (out / "boot-inputs/esp-shim.bin").write_bytes(b"SHIM" * 16)
+    (out / "boot-inputs/erhai-hw.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"lenovo,elden\x00" + b"\x00" * 48)
+    (out / "boot-inputs/esp-shim.bin").write_bytes(
+        b"UEFI SHIM armed\x00" + struct.pack("<QI", 0xC2000000, 0x200000) + b"\x00" * 36
+    )
 
     # Kernel + active profile unlinked modules
     (out / "builder/out/k27").mkdir(parents=True)
@@ -186,6 +188,38 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
             (out / "utilities/install/usr/local/bin/gen80000_zap.mbn").write_bytes(b"LEAKED_ZAP")
             with self.assertRaisesRegex(ValueError, "forbidden"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+    def test_pitfall71_rejects_oneplus_erhai_shim_unixnu_and_hw_dtb(self) -> None:
+        # 1. OnePlus erhai esp-shim.bin (CONSOLE_BASE=0xAFFFA0000) must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (out / "boot-inputs/esp-shim.bin").write_bytes(
+                b"UEFI SHIM armed\x00" + struct.pack("<QI", 0xAFFFA0000, 0x40000) + b"\x00" * 36
+            )
+            with self.assertRaisesRegex(ValueError, "Pitfall #71"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+        # 2. OnePlus erhai UniXNU.efi (0xAFFF00000) must be blocked; elden-release/UniXNU.efi takes priority
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (out / "UniXNU.efi").write_bytes(b"MZ" + struct.pack("<Q", 0xAFFF00000) + b"\x00" * 54)
+            with self.assertRaisesRegex(ValueError, "Pitfall #71"):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+            # Placing clean elden-release/UniXNU.efi overrides stale $OUT/UniXNU.efi cleanly
+            (out / "elden-release/UniXNU.efi").write_bytes(b"MZ" + struct.pack("<Q", 0xC2000000) + b"\x00" * 54)
+            dist = root / "dist_ok"
+            PREBUILT.pack_prebuilt(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg), [])
+
+        # 3. OnePlus erhai-hw.dtb must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (out / "boot-inputs/erhai-hw.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"oneplus,erhai\x00" + b"\x00" * 48)
+            with self.assertRaisesRegex(ValueError, "Pitfall #71"):
                 PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
 
 

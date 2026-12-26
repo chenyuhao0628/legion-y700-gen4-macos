@@ -231,6 +231,72 @@ class TestEldenSignBootDiagnostics(unittest.TestCase):
                 vr_errs, _ = vr.check_boot_a_avb(bad_v2_signed, cfg)
                 self.assertTrue(any("Pitfall #70" in e for e in vr_errs))
 
+    def test_pitfall71_rejects_erhai_shim_ramoops_in_boot_a(self) -> None:
+        def _make_v4_with_shim(console_base: int, console_size: int) -> bytes:
+            shim = (
+                b"\x10\x00\x00\x14"
+                + (b"\x00" * 52)
+                + b"ARMd"
+                + b"UEFI SHIM armed\x00"
+                + struct.pack("<QI", console_base, console_size)
+                + (b"\x00" * 100)
+            )
+            fd = (b"\x00" * 40) + b"_FVH" + (b"\x00" * 200)
+            kernel = shim + fd
+            hdr = bytearray(4096)
+            struct.pack_into("<8sIIII16sI", hdr, 0, b"ANDROID!", len(kernel), 0, 0, 1584, b"\x00" * 16, 4)
+            return bytes(hdr) + kernel + b"\x00" * ((-len(kernel)) % 4096)
+
+        bad_erhai_raw = _make_v4_with_shim(0xAFFFA0000, 0x40000)
+        good_elden_raw = _make_v4_with_shim(0xC2000000, 0x200000)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ref = td_p / "ref_boot.img"
+            bad_raw = td_p / "bad_raw.img"
+            good_raw = td_p / "good_raw.img"
+            out = td_p / "signed.img"
+            key = td_p / "testkey.pem"
+            ref.write_bytes(self.img_a16_testkey)
+            bad_raw.write_bytes(bad_erhai_raw)
+            good_raw.write_bytes(good_elden_raw)
+            key.write_bytes(self.test_pem)
+
+            with mock.patch.object(esb, "PARTITION_BYTES", self.part_bytes), mock.patch.object(
+                esb, "EXPECTED_PUBKEY_SHA1", self.test_pk_sha1
+            ):
+                # sign_boot refuses OnePlus erhai shim (0xAFFFA0000)
+                with self.assertRaisesRegex(ValueError, "Pitfall #71"):
+                    esb.sign_boot(bad_raw, out, key, ref, match_reference_rollback=True)
+
+                # sign_boot accepts clean TB322FC elden shim (0xC2000000)
+                ok = esb.sign_boot(good_raw, out, key, ref, match_reference_rollback=True)
+                self.assertTrue(ok["passed"])
+
+                # inspect_avb_boot & verify_release.check_boot_a_avb reject already-signed erhai shim boot_a
+                bad_signed = td_p / "bad_signed.img"
+                bad_signed.write_bytes(
+                    _build_avb_image(
+                        self.test_priv,
+                        self.part_bytes,
+                        rollback_index=1738713600,
+                        props=self.props_a16,
+                        payload=bad_erhai_raw,
+                    )
+                )
+                bad_info = esb.inspect_avb_boot(bad_signed, expected_rollback_index=1738713600)
+                self.assertFalse(bad_info["passed"])
+                self.assertIn("erhai_shim_ramoops_contamination", {i["code"] for i in bad_info["issues"]})
+
+                cfg = tomllib.loads(CONFIG_PATH.read_text())
+                cfg["avb_redlines"]["boot_partition_bytes"] = self.part_bytes
+                cfg["avb_redlines"]["required_pubkey_sha1"] = self.test_pk_sha1
+                cfg["avb_redlines"]["required_rollback_index"] = 1738713600
+                errs, _meta = vr.check_boot_a_avb(bad_signed, cfg)
+                self.assertTrue(any("Pitfall #71" in e for e in errs), errs)
+                ok_errs, _meta2 = vr.check_boot_a_avb(out, cfg)
+                self.assertEqual(ok_errs, [])
+
 
 class TestFirmwarePinDiagnostics(unittest.TestCase):
     def test_missing_wifi_and_signed_mbn_mismatch_emit_actionable_hints(self) -> None:

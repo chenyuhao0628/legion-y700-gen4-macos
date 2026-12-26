@@ -36,10 +36,51 @@ EXPECTED_ALG = 2  # AVB_ALGORITHM_TYPE_SHA256_RSA4096
 BLOCK_SIZE = 4096
 V4_HEADER_BYTES = 1584
 TROUBLESHOOTING_REF = "docs/TROUBLESHOOTING.md#avb-rollback-index"
+ERHAI_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xAFFF00000)
+ERHAI_RAMOOPS_CONSOLE_U64 = struct.pack("<Q", 0xAFFFA0000)
+ELDEN_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xC2000000)
+UEFI_SHIM_MARKER = b"UEFI SHIM armed"
 
 
 def round_up(val: int, align: int) -> int:
     return ((val + align - 1) // align) * align
+
+
+def check_elden_boot_shim_payload(payload: bytes) -> list[dict]:
+    """Detect OnePlus erhai ramoops (0xAFFFA0000/0xAFFF00000) inside a UEFI shim boot image (Pitfall #71).
+
+    Only inspects images carrying the UEFI shim (`UEFI SHIM armed` or `_FVH` in kernel payload),
+    leaving stock Android kernels untouched.
+    """
+    if len(payload) < BLOCK_SIZE + 64 or payload[:8] != b"ANDROID!":
+        return []
+    k_sz = struct.unpack_from("<I", payload, 8)[0]
+    if k_sz == 0 or BLOCK_SIZE + k_sz > len(payload):
+        return []
+    kernel = payload[BLOCK_SIZE : BLOCK_SIZE + k_sz]
+    fvh_pos = kernel.find(b"_FVH")
+    if UEFI_SHIM_MARKER not in kernel and fvh_pos < 0:
+        return []
+    shim = kernel[: max(0, fvh_pos - 40)] if fvh_pos >= 40 else kernel[: min(len(kernel), 32768)]
+    if ERHAI_RAMOOPS_CONSOLE_U64 in shim or ERHAI_RAMOOPS_BASE_U64 in shim:
+        return [
+            _issue(
+                "erhai_shim_ramoops_contamination",
+                "UEFI esp-shim.bin embeds OnePlus erhai ramoops 0xAFFFA0000/0xAFFF00000 instead of TB322FC elden 0xC2000000 "
+                "(causes PlatformSec BuildDynamicMemoryMap/MapDiagnosticMailbox system_reset boot loop with no UEFI text; Pitfall #71)",
+                "Re-download the fixed elden-prebuilt-boot.tar.zst (or rebuild compile_esp_parts with ERHAI_BOARD=elden) "
+                "so esp-shim.bin uses CONSOLE_BASE=0xC2000000 / CONSOLE_SIZE=0x200000, then re-pack and re-sign boot_a.",
+            )
+        ]
+    if ELDEN_RAMOOPS_BASE_U64 not in shim:
+        return [
+            _issue(
+                "elden_shim_ramoops_missing",
+                "UEFI esp-shim.bin is missing TB322FC elden ramoops 0xC2000000 (Pitfall #71)",
+                "Rebuild esp-shim.bin with ERHAI_BOARD=elden (CONSOLE_BASE=0xC2000000) or use the updated elden-prebuilt-boot.tar.zst.",
+            )
+        ]
+    return []
 
 
 def repack_v2_to_gki_v4(payload: bytes) -> tuple[bytes, bool]:
@@ -73,7 +114,11 @@ def repack_v2_to_gki_v4(payload: bytes) -> tuple[bytes, bool]:
         4,  # header_version
     )
     pad = (-len(kernel)) % BLOCK_SIZE
-    return bytes(hdr) + kernel + (b"\x00" * pad), True
+    out_v4 = bytes(hdr) + kernel + (b"\x00" * pad)
+    shim_issues = check_elden_boot_shim_payload(out_v4)
+    if shim_issues:
+        raise ValueError(shim_issues[0]["message"])
+    return out_v4, True
 
 
 def encode_avb_pubkey(pub: rsa.RSAPublicKey) -> bytes:
@@ -138,6 +183,7 @@ def inspect_avb_boot(
                 "Re-pack with `python3 scripts/elden-sign-boot.py sign` (now auto-converts v2 -> GKI v4) "
                 "or `repack-v4` before flashing boot_a (Issue #8 / Pitfall #70).",
             ))
+        issues.extend(check_elden_boot_shim_payload(data))
 
     if size != PARTITION_BYTES:
         issues.append(_issue(
@@ -431,6 +477,9 @@ def sign_boot(
 
     payload = raw_path.read_bytes()
     payload, repacked_v4 = repack_v2_to_gki_v4(payload)
+    shim_issues = check_elden_boot_shim_payload(payload)
+    if shim_issues:
+        raise ValueError(shim_issues[0]["message"])
     orig_size = len(payload)
     vb_off = round_up(orig_size, BLOCK_SIZE)
 
