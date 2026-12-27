@@ -9,6 +9,7 @@
 
 #include "EldenAudioSpinGuard.h"
 #include "EldenUnlockCore.h"
+#include "EldenUnlockSettings.h"
 
 using namespace elden_unlock;
 
@@ -166,7 +167,31 @@ static void testAudioSpinGuard() {
     assert(d3.action == AudioSpinAction::ResumeTarget && d3.actionPid == 420 && !g.isPausedByGuard());
 }
 
+static void testSettings() {
+    VaultEnvelope env;
+    uint8_t salt[kSaltLen] = {}, iv[kIvLen] = {};
+    auto set = [&](bool pin, bool face, const char *user, const char *secret) {
+        ++salt[0]; ++iv[0];
+        return replaceLoginSlot(env, pin, face, user, "unit", "sample", secret, salt, iv);
+    };
+    assert(!set(true, false, "unit", "012"));
+    assert(!set(false, false, "unit", "0-1-2"));
+    assert(set(false, false, "unit", "0-1-2-5"));
+    const auto pattern = env.patternSlot.ciphertext;
+    assert(env.defaultMode == "pattern");
+    assert(set(true, true, "unit", "012345"));
+    assert(env.pinSlot.pinLength == 6 && pattern == env.patternSlot.ciphertext);
+    const auto before = serializeVaultJson(env);
+    assert(!set(true, true, "other", "5432"));
+    assert(!set(false, true, "unit", "0-1-4-7"));
+    assert(serializeVaultJson(env) == before);
+    const auto pin = env.pinSlot.ciphertext;
+    assert(set(false, false, "unit", "0-1-4-7"));
+    assert(pin == env.pinSlot.ciphertext && env.defaultMode == "pattern");
+}
+
 int main() {
+    testSettings();
     testCryptoAndVault();
     testPinAndPatternNormalization();
     testLockoutAndClockRollback();
