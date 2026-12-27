@@ -31,6 +31,7 @@
 #include "EldenAudioSpinGuard.h"
 #include "EldenUnlockCore.h"
 #include "EldenUnlockSettings.h"
+#include "Authorization/SudoPolicy.h"
 #include "EldenUnlockSystem.h"
 
 using namespace elden_unlock;
@@ -570,6 +571,75 @@ std::string errJson(const std::string &code, const std::string &detail = "") {
     return r;
 }
 
+// One foreground sudo conversation, scoped to the kernel-reported peer PID,
+// its own child process, the console account and the lifetime of the socket.
+// Only a successful slot check can complete this one pending request.
+struct SudoRequest {
+    pid_t pid=-1;
+    uid_t uid=0;
+    int fd=-1;
+    std::string tty;
+    double until=0;
+    bool active() const {
+        if(pid<=1 || NSProcessInfo.processInfo.systemUptime>=until ||
+           !faceVisible(uid) || elden_sudo::state()!=elden_sudo::State::enabled)return false;
+        char byte;
+        return recv(fd,&byte,1,MSG_DONTWAIT|MSG_PEEK)<0 && errno==EAGAIN;
+    }
+    bool owns(const PeerInfo &peer) const {
+        if(peer.uid!=uid || !active())return false;
+        struct proc_bsdinfo info{};
+        return proc_pidinfo(peer.pid,PROC_PIDTBSDINFO,0,&info,sizeof info)==sizeof info &&
+               info.pbi_ppid==static_cast<uint32_t>(pid);
+    }
+};
+static SudoRequest pendingSudo;
+
+static std::string awaitSudo(const PeerInfo &peer,const std::string &req) {
+    uint64_t uid=0;
+    std::string tty;
+    if(peer.path!="/usr/bin/sudo" || !json_detail::findJsonU64(req,"uid",uid) ||
+       uid<501 || uid>=UINT32_MAX || (peer.uid!=0 && peer.uid!=uid) ||
+       !json_detail::findJsonString(req,"terminal",tty) || tty.size()<5 || tty.size()>12 ||
+       tty.compare(0,4,"ttys") || tty.find_first_not_of("0123456789",4)!=std::string::npos)
+        return errJson("unauthorized");
+    std::unique_lock<std::mutex> guard(gStateMutex);
+    VaultEnvelope env;
+    struct passwd pw{},*found=nullptr;
+    char buf[16384];
+    auto dec=evaluateLockout(loadLockout(),std::time(nullptr));
+    if(pendingSudo.pid!=-1 || !dec.allowed || dec.forceNativePassword ||
+       getpwuid_r(uid,&pw,buf,sizeof buf,&found) || !found || !loadVault(env) ||
+       env.username!=pw.pw_name || (!env.pinSlot.enabled && !env.patternSlot.enabled))
+        return errJson("use_password");
+    pendingSudo={peer.pid,static_cast<uid_t>(uid),peer.socketFd,tty,
+                 NSProcessInfo.processInfo.systemUptime+48};
+    if(pendingSudo.active() && write(peer.socketFd,"?",1)==1) {
+        while(pendingSudo.pid==peer.pid && pendingSudo.active()) {
+            guard.unlock();
+            usleep(150000);
+            guard.lock();
+        }
+    }
+    if(pendingSudo.pid==peer.pid)pendingSudo={};
+    return "";
+}
+
+static bool desktopPassword(const std::string &req,const std::string &user) {
+    @autoreleasepool {
+        NSData *data=[NSData dataWithBytesNoCopy:const_cast<char *>(req.data()) length:req.size() freeWhenDone:NO];
+        id obj=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if(![obj isKindOfClass:NSDictionary.class])return false;
+        NSString *pw=obj[@"password"];
+        if(![pw isKindOfClass:NSString.class] || !pw.length || pw.length>1024 ||
+           strlen(pw.UTF8String)!=[pw lengthOfBytesUsingEncoding:NSUTF8StringEncoding])return false;
+        std::string pass=pw.UTF8String;
+        bool ok=verifyMacOSPassword(user,pass);
+        secureZeroString(pass);
+        return ok;
+    }
+}
+
 static std::string configureLogin(const std::string &req, const PeerInfo &peer,
                                   const std::string &user, bool pin) {
     @autoreleasepool {
@@ -615,7 +685,11 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
     const bool login=peer.isSecurityAgentHelper && peer.path==kHelper;
     const bool setup = cmd=="setup_pin" || cmd=="setup_pattern";
-    const bool management = setup || cmd=="settings_status" || cmd=="settings_cancel" ||
+    if(cmd=="sudo_begin")return awaitSudo(peer,req);
+    const bool sudoAuth=cmd=="sudo_pin" || cmd=="sudo_pattern";
+    const bool sudoUI=sudoAuth || cmd=="sudo_status" || cmd=="sudo_cancel";
+    const bool sudoToggle=cmd=="sudo_enable" || cmd=="sudo_disable";
+    const bool management = setup || sudoUI || sudoToggle || cmd=="settings_status" || cmd=="settings_cancel" ||
                             cmd=="settings_enroll" || cmd=="settings_remove";
     const std::string user = management ? settingsUser(peer) : std::string();
     if (management && user.empty()) return errJson("unauthorized");
@@ -644,7 +718,30 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (setup) return configureLogin(req,peer,user,cmd=="setup_pin");
         VaultEnvelope current;
         if (loadVault(current) && current.username!=user) return errJson("wrong_user");
-        if (cmd=="settings_status") return buildStatusJson();
+        if (cmd=="settings_status") {
+            auto result=buildStatusJson();
+            result.pop_back();
+            auto state=elden_sudo::state();
+            return result+",\"sudoEnabled\":"+jsonBool(state==elden_sudo::State::enabled)+
+                    ",\"sudoAvailable\":"+jsonBool(elden_sudo::available())+
+                    ",\"sudoConflict\":"+jsonBool(state==elden_sudo::State::foreign)+"}";
+        }
+        if (sudoToggle) {
+            const bool enable=cmd=="sudo_enable";
+            if (!desktopPassword(req,user) || settingsUser(peer)!=user) return errJson("wrong_password");
+            if (enable && !(current.patternSlot.enabled || current.pinSlot.enabled)) return errJson("vault_missing");
+            if (!elden_sudo::configure(enable)) return errJson("sudo_config");
+            if (!enable) pendingSudo={};
+            return R"({"ok":true})";
+        }
+        if(sudoUI) {
+            if(!pendingSudo.owns(peer))return errJson("expired");
+            if(cmd=="sudo_cancel"){pendingSudo={};return R"({"ok":true})";}
+            if(cmd=="sudo_status") {
+                return "{\"ok\":true,\"terminal\":\""+pendingSudo.tty+"\",\"pinEnabled\":"+
+                    jsonBool(current.pinSlot.enabled)+",\"patternEnabled\":"+jsonBool(current.patternSlot.enabled)+"}";
+            }
+        }
     }
     if (cmd == "status") return buildStatusJson();
     if (cmd == "get_display_state") return buildDisplayStateJson();
@@ -734,7 +831,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         secureZeroString(pass);
         return reply;
     }
-    if (cmd == "verify_pin" || cmd == "verify_pattern" || enroll || remove) {
+    if (cmd == "verify_pin" || cmd == "verify_pattern" || sudoAuth || enroll || remove) {
         std::string rawSecret;
         if (!json_detail::findJsonString(req, "secret", rawSecret)) return errJson("bad_request", "missing secret");
         LockoutState lst = loadLockout();
@@ -762,7 +859,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         std::string canonical;
         const VaultSlot *slot = nullptr;
         const char *slotName = nullptr;
-        if (cmd == "verify_pin") {
+        if (cmd == "verify_pin" || cmd=="sudo_pin") {
             if (!normalizePin(rawSecret, canonical)) {
                 secureZeroString(rawSecret);
                 return errJson("invalid_pin_format");
@@ -803,6 +900,16 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             secureZeroString(canonical);
             secureZeroString(plainPass);
             return errJson("unauthorized");
+        }
+        if(sudoAuth) {
+            secureZeroString(canonical);
+            secureZeroString(plainPass);
+            if(!pendingSudo.owns(peer))return errJson("expired");
+            recordSuccessfulAuth(lst,now);
+            saveLockout(lst);
+            bool sent=write(pendingSudo.fd,"Y",1)==1;
+            pendingSudo={};
+            return sent ? R"({"ok":true})" : errJson("expired");
         }
         if((login || management) && slot==&env.patternSlot){
             int rc=0;

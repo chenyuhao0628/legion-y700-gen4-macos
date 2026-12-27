@@ -307,11 +307,12 @@ install_tool() {
 
     unlock)
       echo "==> [unlock] 安装 EldenUnlock（强系统级锁屏插件，默认不改写 AuthorizationDB）..."
-      local settings_src bundle_src d_src ctl_src prev_src plist_src restore_src
+      local pam_src settings_src bundle_src d_src ctl_src prev_src plist_src restore_src
       bundle_src="$(find_artifact "EldenUnlock/EldenUnlockPlugin.bundle" "EldenUnlock/build/EldenUnlockPlugin.bundle")" || {
         echo "ERROR: 找不到预编译的 EldenUnlockPlugin.bundle" >&2
         return 1
       }
+      pam_src="$(find_artifact "EldenUnlock/pam_elden.so" "EldenUnlock/build/pam_elden.so")" || return 1
       settings_src="$(find_artifact "EldenUnlock/EldenUnlock.app" "EldenUnlock/build/EldenUnlock.app")" || {
         echo "ERROR: 缺少 EldenUnlock.app，请重新构建解锁工具" >&2
         return 1
@@ -325,6 +326,8 @@ install_tool() {
       run_root mkdir -p "/Library/Application Support/org.elden.EldenUnlock" /usr/local/bin /Library/Security/SecurityAgentPlugins
       run_root chmod 0700 "/Library/Application Support/org.elden.EldenUnlock"
       run_root chown root:wheel "/Library/Application Support/org.elden.EldenUnlock"
+      run_root install -d -m 0755 -o root -g wheel /Library/Security/EldenUnlock
+      run_root install -o root -g wheel -m 0755 "$pam_src" /Library/Security/EldenUnlock/pam_elden.so
       run_root rsync -a --delete "$settings_src/" /Applications/EldenUnlock.app/
       run_root chown -R root:wheel /Applications/EldenUnlock.app
       run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
@@ -378,6 +381,10 @@ uninstall_tool() {
       run_root rm -f /usr/local/bin/elden-haptic
       ;;
     unlock)
+      if [ -f /etc/pam.d/sudo_local ] && grep -q 'pam_elden' /etc/pam.d/sudo_local; then
+        echo "请先在 EldenUnlock 中关闭终端 sudo，保留现有 PAM 模块。" >&2
+        return 1
+      fi
       echo "==> [unlock] 还原 AuthorizationDB 并卸载 EldenUnlock..."
       if [ -x "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh" ]; then
         run_root bash "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh"
@@ -385,6 +392,7 @@ uninstall_tool() {
         run_root bash "$SCRIPT_DIR/EldenUnlock/restore_authdb.sh"
       fi
       disable_system_daemon "org.elden.unlockd"
+      run_root rm -f /Library/Security/EldenUnlock/pam_elden.so
       run_root rm -rf /Applications/EldenUnlock.app
       run_root rm -rf /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root rm -f /usr/local/bin/elden-unlock-ctl /usr/local/bin/elden-unlock-preview
