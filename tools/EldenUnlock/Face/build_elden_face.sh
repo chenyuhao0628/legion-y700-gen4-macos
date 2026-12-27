@@ -29,7 +29,7 @@ fetch yunet.LICENSE c83b8120c50ccbd4c4f96edf53141bdd566ebb8f8e9227e415326aa1b1ab
 fetch sface.LICENSE cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 https://cdn.jsdelivr.net/gh/opencv/opencv_zoo@main/models/face_recognition_sface/LICENSE
 cp "$ort/LICENSE" onnxruntime.LICENSE
 cp "$ort/capi/libonnxruntime.1.24.4.dylib" .
-cp "$here/EldenFace.mm" .
+cp "$here/EldenFace.mm" "$here/FaceCapture.h" .
 clang++ -std=c++17 -I"$here/.." "$here/test_template.cpp" -o test-template
 ./test-template
 camera="$upstream/userland/camera"

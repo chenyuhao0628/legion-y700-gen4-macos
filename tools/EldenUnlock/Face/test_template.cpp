@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "EldenUnlockCore.h"
 #include <cassert>
+#include "FaceCapture.h"
+static_assert(!captureComplete(false, 3, 0.2));
+static_assert(captureComplete(false, 4, 0.0));
+static_assert(!captureComplete(true, 12, 0.0));
+static_assert(!captureComplete(true, 5, 0.15));
+static_assert(captureComplete(true, 6, 0.09));
 using namespace elden_unlock;
 int main(){
     uint8_t salt[kSaltLen]={},iv[kIvLen]={};

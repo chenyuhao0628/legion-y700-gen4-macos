@@ -3,6 +3,7 @@
 // stdin: 128-float reference for matching. stdout: 128-float reference on enrollment only.
 #import "CameraClient.h"
 #include "onnxruntime_c_api.h"
+#include "FaceCapture.h"
 #include <array>
 #include <vector>
 #include <cmath>
@@ -171,14 +172,14 @@ static int runCamera(Network &detector, Network &recognizer,bool enroll,Feature 
             for(int i=0;i<128;i++)sum[i]+=vec[i];
             seen++;lo=std::min(lo,yaw);hi=std::max(hi,yaw);
             // Motion cue only. A 2D camera cannot establish depth or resist video replay.
-            if(seen>=(enroll?6:4) && hi-lo>=0.09){
+            if(captureComplete(enroll,seen,hi-lo)){
                 if(!normalize(sum))return 24;
                 if(enroll && fwrite(sum.data(),sizeof(sum),1,stdout)!=1)return 20;
                 return 0;
             }
             usleep(80000);
         }
-        return seen?25:22;
+        return enroll && seen ? 25 : 22;
     } @finally { [cam close]; }
 }
 int main(int argc,char**argv) { @autoreleasepool {
