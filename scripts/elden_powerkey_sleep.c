@@ -7,10 +7,10 @@
 //        defers kIOPMSleepNow on short power-key presses while the screen is awake (with a 5 s kernel
 //        watchdog fallback so the power key can never stop working if userspace hangs).
 //      - When sm8750-policy-power-sleep-seq increments:
-//          * If lock-on-sleep is OFF or EldenUnlock AuthDB is OFF:
+//          * If EldenUnlock AuthDB is OFF:
 //            immediately acks machdep.sm8750_policy_sleep_ack = seq (<2 ms, zero extra latency).
 //          * On a locked console, reuse the last confirmed quick-wake preference.
-//          * Otherwise (desktop UID >= 500 + lock-on-sleep ON + AuthDB ON):
+//          * Otherwise (desktop UID >= 500 + AuthDB ON):
 //            writes seq to /Users/Shared/elden-powerkey-req and posts "org.elden.powerkey.prelock" so
 //            EldenStatus raises its instant black curtain (<20 ms), writes "PRELOCK <seq>", and invokes
 //            SACSwitchToLoginWindow() in the Aqua session (falling back to elden-unlock-ctl lock once
@@ -53,7 +53,6 @@ extern char **environ;
 
 #define kDeferWatchdogMs       5000
 #define kUnlockSockPath        "/var/run/org.elden.unlock.sock"
-#define kLockOnSleepFlagPath   "/Users/Shared/elden-lock-on-sleep"
 #define kPowerKeyReqPath       "/Users/Shared/elden-powerkey-req"
 #define kPowerKeyAckPath       "/Users/Shared/elden-powerkey-ack"
 #define kNotifyPrelock         "org.elden.powerkey.prelock"
@@ -141,12 +140,6 @@ static bool read_u64_prop(io_service_t svc, CFStringRef key, uint64_t *out) {
   }
   CFRelease(ref);
   return ok;
-}
-
-static bool lock_on_sleep_enabled(void) {
-  char buf[16];
-  if (!read_shared_file(kLockOnSleepFlagPath, buf, sizeof(buf))) return false;
-  return buf[0] == '1';
 }
 
 static bool is_console_at_loginwindow(uid_t *outDesktopUid) {
@@ -278,10 +271,10 @@ static void *power_sleep_worker(void *arg) {
   }
   uid_t desktopUid = 0;
   const bool alreadyLocked = is_console_at_loginwindow(&desktopUid);
-  const bool wantLock = !alreadyLocked && lock_on_sleep_enabled() && is_elden_unlock_authdb_enabled();
+  const bool wantLock = !alreadyLocked && is_elden_unlock_authdb_enabled();
 
   if (!wantLock) {
-    if (alreadyLocked && __atomic_load_n(&gLoginQuick, __ATOMIC_ACQUIRE) && lock_on_sleep_enabled()) {
+    if (alreadyLocked && __atomic_load_n(&gLoginQuick, __ATOMIC_ACQUIRE)) {
       quick_wake_window(svc, mySeq, t0);
     }
     if (is_seq_still_pending(svc, mySeq)) {
@@ -375,7 +368,7 @@ static void *power_sleep_worker(void *arg) {
 
 static void sleep_display_now_legacy(void) {
   uid_t desktopUid = 0;
-  if (lock_on_sleep_enabled() && !is_console_at_loginwindow(&desktopUid) && is_elden_unlock_authdb_enabled()) {
+  if (!is_console_at_loginwindow(&desktopUid) && is_elden_unlock_authdb_enabled()) {
     spawn_fallback_unlock_ctl_lock(desktopUid);
     usleep(120000);
   }

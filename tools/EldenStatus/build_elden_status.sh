@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build EldenStatus.app v3.2.0 + elden-refreshd (arm64 macOS 27.3) for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+# Build EldenStatus.app v3.2.1 + elden-refreshd (arm64 macOS 27.3) for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 #
 # Usage:
 #   bash tools/EldenStatus/build_elden_status.sh [--out <dir>]
@@ -50,8 +50,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>EldenStatus</string>
   <key>CFBundleDisplayName</key><string>Legion Y700 状态中心</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>3.2.0</string>
-  <key>CFBundleVersion</key><string>320</string>
+  <key>CFBundleShortVersionString</key><string>3.2.1</string>
+  <key>CFBundleVersion</key><string>321</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>

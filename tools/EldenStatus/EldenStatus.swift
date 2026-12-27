@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v3.2 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
+// EldenStatus.app v3.2.1 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
@@ -679,7 +679,6 @@ final class StatusPopoverController: NSViewController {
                                            action: #selector(torchLevelChanged(_:)))
     private lazy var controls = PanelSection(rows: [chargeRow, fwUnlockRow, usbMuxRow, torchRow])
 
-    private let lockOnSleepTile = ShortcutButton("熄屏锁定", symbol: "moon.fill", toggle: true)
     private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
     private let caffeinateTile = ShortcutButton("保持常亮", symbol: "sun.max", toggle: true)
     private var caffeinateProc: Process?
@@ -822,9 +821,8 @@ final class StatusPopoverController: NSViewController {
         keyboard.action = #selector(toggleKeyboard)
         rotLockTile.action = #selector(toggleRotationLock)
         caffeinateTile.action = #selector(toggleCaffeinate)
-        lockOnSleepTile.action = #selector(toggleLockOnSleep)
         lock.action = #selector(lockScreenNow)
-        let buttons = [keyboard, rotLockTile, caffeinateTile, lockOnSleepTile, lock]
+        let buttons = [keyboard, rotLockTile, caffeinateTile, lock]
         for button in buttons { button.target = self }
         let row = Theme.row(buttons, spacing: 7)
         row.alignment = .top
@@ -999,7 +997,6 @@ final class StatusPopoverController: NSViewController {
             let tIdx: Int = (!s.torchLit || s.torchMa <= 0) ? 0 : (s.torchMa <= 140 ? 1 : (s.torchMa <= 320 ? 2 : 3))
             torchSeg.selectedSegment = tIdx
         }
-        lockOnSleepTile.isToggled = EldenLockManager.shared.isLockOnSleepEnabled()
         rotLockTile.isToggled = isRotationLocked()
         caffeinateTile.isToggled = (caffeinateProc?.isRunning == true)
         resizePanel()
@@ -1053,13 +1050,6 @@ final class StatusPopoverController: NSViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
         }
-    }
-
-    @objc private func toggleLockOnSleep() {
-        let next = !EldenLockManager.shared.isLockOnSleepEnabled()
-        EldenLockManager.shared.setLockOnSleepEnabled(next)
-        EldenLockManager.shared.primeCacheAsync()
-        update(with: EldenSnapshot.collect())
     }
 
     @objc private func lockScreenNow() {
@@ -1155,14 +1145,14 @@ final class StatusPopoverController: NSViewController {
 //    SACSwitchToLoginWindow() while awake so macOS smoothly transitions to the Liquid Glass
 //    EldenUnlock lockscreen, then write "OFFCONSOLE <seq>" inside sessionDidResignActiveNotification
 //    (exact FUSServer sessionWentOffConsole completion) so kernel proceeds cleanly into s2idle state=3.
-// 3. Fallback (non-power-key idle sleep): tracks both screensDidSleep & willSleep and NEVER lets
+// 3. Lock on sleep is permanent. The legacy shared flag is ignored.
+// 4. Fallback (non-power-key idle sleep): tracks both screensDidSleep & willSleep and NEVER lets
 //    macOS's com.apple.screenIsUnlocked preheat teardown wipe pendingLockAfterSleep.
 
 @MainActor
 final class EldenLockManager: NSObject {
     static let shared = EldenLockManager()
 
-    private static let flagPath = "/Users/Shared/elden-lock-on-sleep"
     private static let reqPath = "/Users/Shared/elden-powerkey-req"
     private static let ackPath = "/Users/Shared/elden-powerkey-ack"
     private nonisolated static let sockPath = "/var/run/org.elden.unlock.sock"
@@ -1309,24 +1299,6 @@ final class EldenLockManager: NSObject {
         if let mon = lockKeyMonitor {
             NSEvent.removeMonitor(mon)
             lockKeyMonitor = nil
-        }
-    }
-
-    func isLockOnSleepEnabled() -> Bool {
-        guard let str = try? String(contentsOfFile: Self.flagPath, encoding: .utf8) else {
-            return false
-        }
-        return str.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
-    }
-
-    func setLockOnSleepEnabled(_ on: Bool) {
-        let payload = on ? "1\n" : "0\n"
-        // Non-atomic POSIX write avoids root-owned sticky /Users/Shared rename EPERM (Pitfall #29)
-        let fd = open(Self.flagPath, O_WRONLY | O_CREAT | O_TRUNC, 0o666)
-        if fd >= 0 {
-            _ = payload.withCString { ptr in write(fd, ptr, strlen(ptr)) }
-            close(fd)
-            chmod(Self.flagPath, 0o666)
         }
     }
 
@@ -1587,7 +1559,7 @@ final class EldenLockManager: NSObject {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
         let seq = UInt64(seqStr) ?? 0
 
-        guard isLockOnSleepEnabled(), Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
+        guard Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
         guard resolveAuthDBEnabled() else { return }
 
         // Acknowledge immediately so elden-powerkey-sleep does NOT spawn a duplicate elden-unlock-ctl.
@@ -1612,7 +1584,7 @@ final class EldenLockManager: NSObject {
     private func handleSleepBegan() {
         isDisplaySleeping = true
         // Only arm wake-fallback for non-power-key sleeps (e.g. idle display sleep) when still on desktop.
-        guard isLockOnSleepEnabled(), Self.isSessionOnConsole(), !switchedForCurrentLock, !prelockInFlight else { return }
+        guard Self.isSessionOnConsole(), !switchedForCurrentLock, !prelockInFlight else { return }
         pendingLockAfterSleep = true
         primeCacheAsync()
     }
@@ -1623,7 +1595,7 @@ final class EldenLockManager: NSObject {
         prelockInFlight = false
         guard pendingLockAfterSleep else { return }
         pendingLockAfterSleep = false
-        guard isLockOnSleepEnabled(), Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
+        guard Self.isSessionOnConsole(), !switchedForCurrentLock else { return }
         // Brief 150 ms settle guarantees WindowServer has removed its layer=2147483646 sleep shield.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, !self.isDisplaySleeping else { return }
