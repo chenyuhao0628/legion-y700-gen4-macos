@@ -575,6 +575,13 @@ private final class RefreshSelector: NSSegmentedControl {
     required init?(coder: NSCoder) { fatalError() }
 
     override func scrollWheel(with event: NSEvent) {
+        if let panel = enclosingScrollView, let document = panel.documentView,
+           document.frame.height > panel.contentSize.height,
+           abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) {
+            scroll = 0
+            panel.scrollWheel(with: event)
+            return
+        }
         let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
             ? event.scrollingDeltaX : event.scrollingDeltaY
         if event.phase == .began { scroll = 0 }
@@ -655,7 +662,12 @@ private final class ShortcutButton: NSButton {
 final class StatusPopoverController: NSViewController {
     var dismiss: (() -> Void)?
     var openPreferences: (() -> Void)?
-    private let stack = NSStackView()
+    private final class PanelStack: NSStackView {
+        override var isFlipped: Bool { true }
+    }
+    private let stack = PanelStack()
+    private let scroll = NSScrollView()
+    private weak var anchorButton: NSStatusBarButton?
     private let uptime = Theme.label("", size: 12, color: .secondaryLabelColor)
     private let percent = Theme.number(30, weight: .semibold)
     private let powerState = Theme.label("", weight: .semibold)
@@ -728,17 +740,17 @@ final class StatusPopoverController: NSViewController {
         stack.alignment = .leading
         stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            stack.widthAnchor.constraint(equalToConstant: 390),
-        ])
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.autoresizingMask = [.width, .height]
+        root.addSubview(scroll)
+        stack.widthAnchor.constraint(equalToConstant: 390).isActive = true
+        scroll.documentView = stack
         for section in [makeHeader(), overview, makeRefreshSection(), controls, makeShortcuts()] {
             stack.addArrangedSubview(section)
-            section.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -28).isActive = true
+            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
         }
         view = root
         resizePanel()
@@ -877,9 +889,20 @@ final class StatusPopoverController: NSViewController {
         return row
     }
 
+    func prepareToShow(from button: NSStatusBarButton) {
+        anchorButton = button
+        update(with: EldenSnapshot.collect())
+        stack.scroll(.zero)
+    }
+
     private func resizePanel() {
-        stack.layoutSubtreeIfNeeded()
-        let size = stack.fittingSize
+        let content = stack.fittingSize
+        if stack.frame.size != content { stack.setFrameSize(content) }
+        var size = content
+        if let screen = anchorButton?.window?.screen ?? view.window?.screen ?? NSScreen.main {
+            // Leave room for the popover arrow and margins below the menu bar.
+            size.height = min(content.height, max(1, screen.visibleFrame.height - 40))
+        }
         if preferredContentSize != size {
             preferredContentSize = size
             if view.window == nil { view.setFrameSize(size) }
@@ -2529,7 +2552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // A transient popover may have closed already while routing this same press.
         if sender is NSStatusBarButton, NSApp.currentEvent?.timestamp == closingEventTime { return }
         if popover.isShown { closePanel(); return }
-        panelVC.update(with: EldenSnapshot.collect())
+        panelVC.prepareToShow(from: btn)
         NSApp.activate()
         popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
         guard popover.isShown else { return }
