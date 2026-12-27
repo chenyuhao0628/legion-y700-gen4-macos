@@ -545,7 +545,7 @@ def render_qdl_xmls(layout: dict, signed_boot_filename: str = "boot-elden-esp-si
         "<!-- LUN0 GPT metadata update ONLY (LBA 0..5 primary + 5-sector backup GPT).\n"
         "     Contains ZERO writes to protected Lenovo partitions sda1..sda15 (LBA 6..5,972,391).\n"
         "     Pitfall #78: Flash in ONE qdl session with flash_stage2b_full.xml\n"
-        "     (`qdl -s ufs <prog> flash_gpt0_macos.xml flash_stage2b_full.xml`), or pass `-R` (--skip-reset)\n"
+        "     (`qdl -s ufs <prog> flash_gpt0_macos.xml flash_stage2b_full.xml`), or pass `-R` (skip-reset)\n"
         "     when flashing GPT alone so qdl does not reset the tablet out of 9008 mid-install! -->\n"
         "<data>\n"
         f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" filename="gpt0_macos_primary.bin" label="PrimaryGPT" num_partition_sectors="6" physical_partition_number="0" start_sector="0"/>\n'

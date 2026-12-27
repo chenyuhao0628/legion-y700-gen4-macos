@@ -609,6 +609,67 @@ class TestFirstInstallTools(unittest.TestCase):
             self.assertNotEqual(r_bad.returncode, 0)
             self.assertIn("Invalid --sensors-pack", r_bad.stderr)
 
+    def test_rendered_qdl_xmls_are_strict_xml10_parseable(self) -> None:
+        """Regression: every generated qdl XML (incl. flash_gpt0_macos.xml) must parse cleanly under XML 1.0 / libxml2."""
+        import re
+        import xml.etree.ElementTree as ET
+
+        stock_512 = _make_synthetic_stock_lun0_gpt(123_871_226)
+        res_512 = gpt_mod.carve_lun0_gpt(stock_512, board_toml=BOARD_TOML, userdata_gib=1)
+        xmls = gpt_mod.render_qdl_xmls(res_512["layout"])
+        self.assertTrue({"flash_gpt0_macos.xml", "flash_stage2b_full.xml", "flash_esp.xml"}.issubset(xmls))
+        for name, body in xmls.items():
+            if not name.endswith(".xml"):
+                continue
+            # XML 1.0 §2.5 forbids '--' anywhere inside <!-- ... --> comments (rejected by libxml2/qdl).
+            for comment_body in re.findall(r"<!--(.*?)-->", body, flags=re.S):
+                self.assertNotIn("--", comment_body, f"{name} has illegal '--' inside XML comment")
+            root = ET.fromstring(body)
+            self.assertEqual(root.tag, "data", name)
+            self.assertGreater(len(root.findall("program")), 0, name)
+
+    def test_format_fat32_image_prefers_mformat_and_uses_valid_4k_cluster_size(self) -> None:
+        """Regression: 1024 MiB 4K-sector FAT32 needs >=65,525 clusters (-c/-s 1), and macOS must prefer mformat."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            esp = Path(td) / "esp.fat"
+
+            # 1. Linux mkfs.fat present -> uses -s 1 (not -s 8)
+            def _which_linux(cmd: str) -> str | None:
+                return "/sbin/mkfs.fat" if cmd == "mkfs.fat" else None
+
+            with mock.patch.object(s2b_mod.shutil, "which", side_effect=_which_linux), \
+                 mock.patch.object(s2b_mod.subprocess, "run") as m_run:
+                s2b_mod._format_fat32_image(esp, 1024)
+                argv = m_run.call_args[0][0]
+                self.assertEqual(argv[0], "/sbin/mkfs.fat")
+                self.assertEqual(argv[argv.index("-s") + 1], "1")
+
+            # 2. macOS with both /sbin/newfs_msdos and Homebrew mformat -> prefers mformat with -c 1
+            def _which_macos_mtools(cmd: str) -> str | None:
+                return {"newfs_msdos": "/sbin/newfs_msdos", "mformat": "/opt/homebrew/bin/mformat"}.get(cmd)
+
+            with mock.patch.object(s2b_mod.shutil, "which", side_effect=_which_macos_mtools), \
+                 mock.patch.object(s2b_mod.subprocess, "run") as m_run:
+                s2b_mod._format_fat32_image(esp, 1024)
+                argv = m_run.call_args[0][0]
+                self.assertEqual(argv[0], "/opt/homebrew/bin/mformat")
+                self.assertEqual(argv[argv.index("-c") + 1], "1")
+                self.assertEqual(argv[argv.index("-T") + 1], str(1024 * 256))
+
+            # 3. Fallback when only newfs_msdos is available -> uses -c 1 and explicit -s total sectors
+            def _which_newfs_only(cmd: str) -> str | None:
+                return "/sbin/newfs_msdos" if cmd == "newfs_msdos" else None
+
+            with mock.patch.object(s2b_mod.shutil, "which", side_effect=_which_newfs_only), \
+                 mock.patch.object(s2b_mod.subprocess, "run") as m_run:
+                s2b_mod._format_fat32_image(esp, 1024)
+                argv = m_run.call_args[0][0]
+                self.assertEqual(argv[0], "/sbin/newfs_msdos")
+                self.assertEqual(argv[argv.index("-c") + 1], "1")
+                self.assertEqual(argv[argv.index("-s") + 1], str(1024 * 256))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -586,6 +586,45 @@ class TestMacOSAssemblerAndRuntimeAcfGuards(unittest.TestCase):
             errs_good, _ = VERIFY.check_boot_a_avb(good_p, self.cfg, unlocked_bl=True)
             self.assertFalse(any("Pitfall #77" in e for e in errs_good), errs_good)
 
+    def test_collect_seed_originals_matches_upstream_seed_settings(self) -> None:
+        """Regression: collect_seed_originals must not reference nonexistent seed_mod.SETUP and must walk USERS/."""
+        from types import SimpleNamespace
+
+        fake_seed = SimpleNamespace(
+            USERS="private/var/db/dslocal/nodes/Default/users",
+            STAFF="private/var/db/dslocal/nodes/Default/groups/staff.plist",
+            ADMIN="private/var/db/dslocal/nodes/Default/groups/admin.plist",
+            LOGIN="Library/Preferences/com.apple.loginwindow.plist",
+            DISABLED="private/var/db/com.apple.xpc.launchd/disabled.plist",
+            GLOBAL="Library/Preferences/.GlobalPreferences.plist",
+            TEMPLATE="Library/User Template",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tmpl_root = Path(td)
+            files = {
+                f"{fake_seed.USERS}/root.plist": b"root-plist",
+                f"{fake_seed.USERS}/_windowserver.plist": b"ws-plist",
+                fake_seed.STAFF: b"staff-plist",
+                fake_seed.ADMIN: b"admin-plist",
+                fake_seed.LOGIN: b"login-plist",
+                fake_seed.DISABLED: b"disabled-plist",
+                fake_seed.GLOBAL: b"global-plist",
+                f"{fake_seed.TEMPLATE}/English.lproj/{fake_seed.GLOBAL}": b"en-global",
+                f"{fake_seed.TEMPLATE}/zh_CN.lproj/{fake_seed.GLOBAL}": b"zh-global",
+            }
+            for rel, blob in files.items():
+                p = tmpl_root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(blob)
+
+            got = ASSEMBLER.collect_seed_originals(tmpl_root, fake_seed)
+            self.assertEqual(got, files)
+
+            fake_seed.SETUP = "Library/Preferences/com.apple.SetupAssistant.plist"
+            files[fake_seed.SETUP] = b"setup-plist"
+            (tmpl_root / fake_seed.SETUP).write_bytes(files[fake_seed.SETUP])
+            self.assertEqual(ASSEMBLER.collect_seed_originals(tmpl_root, fake_seed), files)
+
 
 if __name__ == "__main__":
     unittest.main()

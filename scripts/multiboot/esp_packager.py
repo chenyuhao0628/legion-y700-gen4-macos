@@ -292,18 +292,19 @@ def build_fat32_image_4k(esp_root: Path, out_fat: Path, *, size_mib: int = 1024)
     with out_fat.open("wb") as f:
         f.truncate(size_bytes)
 
+    tot_4k = size_bytes // 4096
     if mkfs_fat:
         subprocess.run([mkfs_fat, "-F", "32", "-S", "4096", "-s", "1", "-n", "MACOS_ESP", str(out_fat)], check=True)
     elif mformat:
-        tot_4k = size_bytes // 4096
         subprocess.run(
             [mformat, "-i", str(out_fat), "-F", "-M", "4096", "-c", "1", "-T", str(tot_4k), "-v", "MACOS_ESP", "::"],
             check=True,
         )
     elif newfs_msdos:
         # 1 GiB / 4096 B = 262,144 sectors; FAT32 requires >= 65,525 clusters -> 1 sector/cluster (-c 1)
+        # Regular files on macOS lack DKIOCGETBLOCKCOUNT, so pass explicit total sectors (-s).
         subprocess.run(
-            [newfs_msdos, "-F", "32", "-S", "4096", "-c", "1", "-v", "MACOS_ESP", str(out_fat)],
+            [newfs_msdos, "-F", "32", "-S", "4096", "-c", "1", "-s", str(tot_4k), "-v", "MACOS_ESP", str(out_fat)],
             check=True,
             stdout=subprocess.DEVNULL,
         )
