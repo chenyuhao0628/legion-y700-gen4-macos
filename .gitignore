@@ -64,3 +64,37 @@ local_config.toml
 *.local.sh
 *.bak
 *.pre-guard.bak
+
+# Local tablet workspace, generated disk data and recovery material
+/elden-work/
+/deps/
+/backups/
+/apple-cache/
+/mac-work/
+/stageA/
+/stageB/
+*.sparse.*
+*.dmg.aea
+*.melf
+*.pack
+*.p8
+*.pfx
+*.mobileprovision
+**/face-v1.json
+**/vault.json
+**/lockout.json
+**/elden_my_config.toml
+
+# Native builds, signing products and local inference dependencies
+*.app/
+*.bundle/
+*.dSYM/
+*.o
+*.dylib
+*.onnx
+*.xcuserstate
+xcuserdata/
+DerivedData/
+tools/EldenUnlock/Face/elden-face
+tools/EldenUnlock/Face/test-template
+tools/EldenUnlock/Face/onnxruntime*_api.h
