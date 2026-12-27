@@ -144,6 +144,11 @@ struct Models {
     Network recognizer{"sface.onnx",112};
 };
 
+struct CameraFrame {
+    NSBitmapImageRep *image;
+    kern_return_t error;
+};
+
 static int runCamera(bool enroll,Feature reference){
     // The worker already has a validated request. Hide model initialization
     // behind camera startup without keeping the camera or models resident.
@@ -154,6 +159,13 @@ static int runCamera(bool enroll,Feature reference){
     if(![cam open])return 21;
     [cam loadCalibrationForSensor:kSm8750CameraFront];
     if(![cam start:kSm8750CameraFront]){[cam close];return 21;}
+    auto readFrame=[cam]() -> CameraFrame {
+        @autoreleasepool {
+            NSBitmapImageRep *image=[cam frame];
+            return {image,cam.lastError};
+        }
+    };
+    std::future<CameraFrame> next;
     @try {
         std::unique_ptr<Models> models;
         int turn=-1,seen=0,frames=0,misses=0;
@@ -161,11 +173,14 @@ static int runCamera(bool enroll,Feature reference){
         Feature anchor{},sum{};
         const double end=NSProcessInfo.processInfo.systemUptime+8.0;
         while(NSProcessInfo.processInfo.systemUptime<end)@autoreleasepool {
-            NSBitmapImageRep *frame=[cam frame];
-            if(!frame){if(cam.lastError==kIOReturnTimeout)continue;return 21;}
+            auto frame=next.valid()?next.get():readFrame();
+            if(!frame.image){if(frame.error==kIOReturnTimeout)continue;return 21;}
             if(++frames<=3)continue;
-            CGImageRef cg=frame.CGImage;
+            CGImageRef cg=frame.image.CGImage;
             if(!cg)continue;
+            // CameraClient returns an independent image copy. Keep at most one
+            // read in flight and never queue a read beyond the final match.
+            if(!enroll && seen<3)next=std::async(std::launch::async,readFrame);
             if(!models)models=loading.get();
             int angle=turn<0?(frames-4)%4:turn;
             Vec input;
@@ -206,7 +221,10 @@ static int runCamera(bool enroll,Feature reference){
             if(enroll)usleep(80000);
         }
         return enroll && seen ? 25 : 22;
-    } @finally { [cam close]; }
+    } @finally {
+        if(next.valid())next.wait();
+        [cam close];
+    }
 }
 int main(int argc,char**argv) { @autoreleasepool {
     struct rlimit core={0,0};setrlimit(RLIMIT_CORE,&core);
