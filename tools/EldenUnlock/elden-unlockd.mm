@@ -7,6 +7,10 @@
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <os/log.h>
 #include <libproc.h>
+#include <atomic>
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <mach/mach_time.h>
 #include <pwd.h>
 #include <signal.h>
@@ -328,6 +332,153 @@ PeerInfo inspectPeer(int fd) {
 
 std::string jsonBool(bool b) { return b ? "true" : "false"; }
 
+// No second persistent login credential. Only the enrolled template is stored,
+// encrypted with the existing vault format and bound to this pattern slot.
+static constexpr char kFacePath[]="/Library/Application Support/org.elden.EldenUnlock/face-v1.json";
+static constexpr char kWorker[]="/Library/Application Support/org.elden.EldenUnlock/Face/elden-face";
+static constexpr char kHelper[]="/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/XPCServices/SecurityAgentHelper-arm64.xpc/Contents/MacOS/SecurityAgentHelper-arm64";
+static std::atomic<unsigned> faceCancel{0};
+static bool faceVisible() {
+    struct stat st{};
+    if(stat("/dev/console",&st)!=0 || st.st_uid!=0)return false;
+    auto number=[](const char *service,CFStringRef key)->int {
+        auto s=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching(service));
+        if(!s)return -1;
+        id value=CFBridgingRelease(IORegistryEntryCreateCFProperty(s,key,nullptr,0));
+        IOObjectRelease(s);
+        return [value isKindOfClass:[NSNumber class]]?[value intValue]:-1;
+    };
+    return number("NativeGopDisplay",CFSTR("sm8750-display-power"))==1 &&
+           number("Sm8750Policy",CFSTR("sm8750-policy-power-sleep-pending"))==0;
+}
+
+static std::string bindingFor(const VaultEnvelope &env) {
+    return env.username+"|"+toHex(env.patternSlot.salt,kSaltLen);
+}
+
+struct FaceSession {
+    bool armed=false;
+    unsigned misses=0;
+    double expiry=0;
+    std::string binding;
+    uint8_t key[kKeyLen]{};
+    uint8_t reference[512]{};
+    bool locked=false;
+    void clear(){
+        armed=false;misses=0;expiry=0;binding.clear();
+        secureZero(key,sizeof key);secureZero(reference,sizeof reference);
+    }
+    bool valid(const VaultEnvelope &env) {
+        if(!armed || !env.patternSlot.enabled || binding!=bindingFor(env) ||
+           expiry<=NSDate.date.timeIntervalSince1970 || access(kFacePath,R_OK)!=0)clear();
+        return armed;
+    }
+    bool arm(const VaultEnvelope& env,const std::string &pattern,const std::string &pass) {
+        clear();
+        if(!locked) locked=mlock(this,sizeof(*this))==0;
+        if(!locked || pattern.empty())return false;
+        std::string record,vector;
+        VaultSlot sealed;
+        if(!readTextFile(kFacePath,record) || !json_detail::parseSlot(record,sealed) ||
+           !decryptSlot(sealed,pass,bindingFor(env),getHardwareUuid(),env.version,"face-template",vector) ||
+           vector.size()!=sizeof reference) {secureZeroString(vector);return false;}
+        memcpy(reference,vector.data(),sizeof reference);
+        secureZeroString(vector);
+        const auto &slot=env.patternSlot;
+        pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(pattern.data()),pattern.size(),
+                         slot.salt,kSaltLen,slot.iterations,key,kKeyLen);
+        binding=bindingFor(env);
+        expiry=NSDate.date.timeIntervalSince1970+43200;
+        armed=true;
+        auto deadline=expiry;
+        dispatch_after(dispatch_walltime(nullptr,43200LL*NSEC_PER_SEC),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+            std::lock_guard<std::mutex> guard(gStateMutex);
+            if(armed && expiry==deadline)clear();
+        });
+        return true;
+    }
+    bool unseal(const VaultEnvelope &env,std::string &pass) {
+        if(!valid(env))return false;
+        const auto &s=env.patternSlot;
+        auto aad=makeVaultAad(env.username,getHardwareUuid(),env.version,"pattern");
+        std::vector<uint8_t> bytes;
+        bool ok=aes256GcmDecrypt(key,s.iv,reinterpret_cast<const uint8_t*>(aad.data()),aad.size(),
+                                 s.ciphertext.data(),s.ciphertext.size(),s.tag,bytes);
+        if(ok && !bytes.empty())pass.assign(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+        if(!bytes.empty())secureZero(bytes.data(),bytes.size());
+        return ok && !pass.empty();
+    }
+};
+static FaceSession faceSession;
+
+// Run the two CPU models in a separate process, with no socket descriptors,
+// bounded lifetime, and no login material. Cancel immediately on manual input.
+static int faceWork(bool enroll,std::string &feature,unsigned token) {
+    if(!faceVisible() || token!=faceCancel.load())return 26;
+    int channel[2];
+    if(socketpair(AF_UNIX,SOCK_STREAM,0,channel)!=0)return 20;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions,channel[1],STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions,channel[1],STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions,STDERR_FILENO,"/dev/null",O_WRONLY,0);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr,POSIX_SPAWN_CLOEXEC_DEFAULT);
+    char *args[]={const_cast<char*>(kWorker),const_cast<char*>(enroll?"--enroll":"--match"),nullptr};
+    char *envp[]={nullptr};
+    pid_t pid=-1;
+    int err=posix_spawn(&pid,kWorker,&actions,&attr,args,envp);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    close(channel[1]);
+    if(err){close(channel[0]);return 20;}
+    if(!enroll && write(channel[0],faceSession.reference,512)!=512){kill(pid,SIGKILL);waitpid(pid,nullptr,0);close(channel[0]);return 20;}
+    shutdown(channel[0],SHUT_WR);
+    int status=0,rc=20;
+    for(int i=0;;++i){
+        auto w=waitpid(pid,&status,WNOHANG);
+        if(w<0 && errno==EINTR)continue;
+        if(w<0)break;
+        if(w>0){if(WIFEXITED(status))rc=WEXITSTATUS(status);break;}
+        if(i>=115 || faceCancel.load()!=token || !faceVisible()){
+            kill(pid,SIGKILL);while(waitpid(pid,nullptr,0)<0&&errno==EINTR){}
+            rc=i>=115?22:26;break;
+        }
+        usleep(100000);
+    }
+    if(rc==0 && enroll){
+        feature.resize(512);
+        if(recv(channel[0],feature.data(),512,MSG_WAITALL)!=512)rc=20;
+    }
+    close(channel[0]);
+    if(token!=faceCancel.load() || !faceVisible())return 26;
+    return rc;
+}
+static std::string faceError(int rc){
+    switch(rc){
+        case 21:return "face_camera";
+        case 22:return "face_missing";
+        case 23:return "face_multiple";
+        case 24:return "face_different";
+        case 25:return "face_move";
+        case 26:return "face_cancel";
+        default:return "face_unavailable";
+    }
+}
+static int addFace(const VaultEnvelope& env,const std::string &pass,unsigned token) {
+    if(access(kFacePath,F_OK)==0)return 20;
+    std::string feature;
+    int rc=faceWork(true,feature,token);
+    uint8_t salt[kSaltLen],iv[kIvLen];
+    VaultSlot sealed;
+    if(!rc && !(randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv) &&
+        encryptSlot(pass,feature,bindingFor(env),getHardwareUuid(),"face-template",salt,iv,kDefaultPbkdf2Iters,sealed) &&
+        token==faceCancel.load() && faceVisible() && writeTextFileAtomic(kFacePath,json_detail::serializeSlot(sealed),0600)))rc=20;
+    secureZeroString(feature);
+    return rc;
+}
+
 std::string buildStatusJson() {
     VaultEnvelope env;
     bool vaultExists = (access(kVaultPath, F_OK) == 0);
@@ -353,6 +504,10 @@ std::string buildStatusJson() {
     resp += ",\"username\":\"" + json_detail::escape(vaultOk ? env.username : fallbackUser) + "\"";
     resp += ",\"pinEnabled\":" + jsonBool(vaultOk && env.pinSlot.enabled);
     resp += ",\"pinLength\":" + std::to_string(vaultOk && env.pinSlot.enabled ? env.pinSlot.pinLength : 4u);
+    resp += ",\"faceAvailable\":" + jsonBool(access(kWorker,X_OK)==0);
+    resp += ",\"faceEnrolled\":" + jsonBool(access(kFacePath,R_OK)==0);
+    resp += ",\"faceVisible\":" + jsonBool(faceVisible());
+    resp += ",\"faceReady\":" + jsonBool(vaultOk && faceSession.valid(env));
     resp += ",\"patternEnabled\":" + jsonBool(vaultOk && env.patternSlot.enabled);
     resp += ",\"defaultMode\":\"" + json_detail::escape(vaultOk ? env.defaultMode : "pin") + "\"";
     resp += ",\"handedness\":\"" + json_detail::escape(vaultOk ? env.handedness : "center") + "\"";
@@ -397,6 +552,19 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return errJson("bad_request", "missing cmd");
     }
 
+    const bool login=peer.isSecurityAgentHelper && peer.path==kHelper;
+    if(cmd=="face_cancel"){
+        if(!login)return errJson("unauthorized");
+        ++faceCancel;
+        return "{\"ok\":true}";
+    }
+    const bool enroll=cmd=="face_enroll", remove=cmd=="face_remove";
+    if(enroll || remove || cmd=="verify_face"){
+        if(!login)return errJson("unauthorized");
+        if(!faceVisible())return errJson("face_cancel");
+    }
+    if(login && (cmd=="verify_pattern"||cmd=="verify_pin"||cmd=="verify_native"||cmd=="touch_release"))++faceCancel;
+    const unsigned token=faceCancel.load();
     std::lock_guard<std::mutex> lock(gStateMutex);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
@@ -463,7 +631,32 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return "{\"ok\":true,\"restoredMode\":" + std::to_string(restored) + "}";
     }
 
-    if (cmd == "verify_pin" || cmd == "verify_pattern") {
+    if(cmd=="verify_face"){
+        VaultEnvelope env;
+        auto lst=loadLockout();
+        auto dec=evaluateLockout(lst,now);
+        if(!dec.allowed || dec.forceNativePassword || !loadVault(env) || !faceSession.valid(env))return errJson("face_manual");
+        std::string unused;
+        int rc=faceWork(false,unused,token);
+        if(rc){
+            if(rc==24 && ++faceSession.misses>=3){faceSession.clear();return errJson("face_manual");}
+            return errJson(faceError(rc));
+        }
+        std::string pass;
+        if(!faceSession.unseal(env,pass) || !verifyMacOSPassword(env.username,pass) ||
+           token!=faceCancel.load() || !faceVisible()){
+            secureZeroString(pass);
+            faceSession.clear();
+            return errJson("face_manual");
+        }
+        faceSession.misses=0;
+        recordSuccessfulAuth(lst,now);
+        saveLockout(lst);
+        std::string reply="{\"ok\":true,\"username\":\""+json_detail::escape(env.username)+"\",\"password\":\""+json_detail::escape(pass)+"\"}";
+        secureZeroString(pass);
+        return reply;
+    }
+    if (cmd == "verify_pin" || cmd == "verify_pattern" || enroll || remove) {
         std::string rawSecret;
         if (!json_detail::findJsonString(req, "secret", rawSecret)) return errJson("bad_request", "missing secret");
         LockoutState lst = loadLockout();
@@ -512,8 +705,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
         std::string plainPass;
         bool decOk = decryptSlot(*slot, canonical, env.username, hwUuid, env.version, slotName, plainPass);
-        secureZeroString(canonical);
         if (!decOk) {
+            secureZeroString(canonical);
             LockoutDecision after = recordFailedAttempt(lst, now);
             saveLockout(lst);
             std::string r = "{\"ok\":false,\"error\":\"wrong_secret\"";
@@ -524,9 +717,26 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return r;
         }
         if (!verifyMacOSPassword(env.username, plainPass)) {
+            secureZeroString(canonical);
             secureZeroString(plainPass);
             return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true}";
         }
+        if(login && slot==&env.patternSlot){
+            int rc=0;
+            if(remove) {
+                faceSession.clear();
+                if(unlink(kFacePath)!=0 && errno!=ENOENT)rc=20;
+            } else {
+                if(enroll)rc=addFace(env,plainPass,token);
+                if(rc==0 && access(kFacePath,R_OK)==0 && !faceSession.arm(env,canonical,plainPass) && enroll)rc=20;
+            }
+            if(rc){
+                secureZeroString(canonical);
+                secureZeroString(plainPass);
+                return errJson(faceError(rc));
+            }
+        }
+        secureZeroString(canonical);
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
 
