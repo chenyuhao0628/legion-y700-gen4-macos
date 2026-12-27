@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenKeyboard.app v3.7 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
+// EldenKeyboard.app v3.7.1 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
 // Design rules:
@@ -9,7 +9,7 @@
 //   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
 //   - Full 6-row macOS layout with native Brightness / Mission Control / Spotlight / Media / Volume row.
 
-private let kEldenKeyboardVersion = "3.7"
+private let kEldenKeyboardVersion = "3.7.1"
 
 import AppKit
 import ApplicationServices
@@ -709,7 +709,6 @@ private final class CalloutBubbleView: NSView {
 private final class KeyCalloutPopup {
     private let panel: FloatingKeyboardPanel
     private let bubble = CalloutBubbleView(frame: NSRect(x: 0, y: 0, width: 54, height: 54))
-    private var hideTimer: Timer?
 
     init() {
         let p = FloatingKeyboardPanel(
@@ -730,8 +729,6 @@ private final class KeyCalloutPopup {
     }
 
     func show(text: String, symbol: String?, aboveScreenRect keyScreenRect: NSRect) {
-        hideTimer?.invalidate()
-        hideTimer = nil
         bubble.text = text
         bubble.symbolName = symbol
         let w: CGFloat = symbol != nil ? 54 : max(52, min(96, CGFloat(text.count) * 16 + 26))
@@ -742,16 +739,7 @@ private final class KeyCalloutPopup {
         panel.orderFrontRegardless()
     }
 
-    func hideSoon(_ delay: TimeInterval = 0.08) {
-        hideTimer?.invalidate()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.panel.orderOut(nil) }
-        }
-    }
-
     func hideNow() {
-        hideTimer?.invalidate()
-        hideTimer = nil
         panel.orderOut(nil)
     }
 }
@@ -816,7 +804,6 @@ private final class ActiveTouchSlot {
     var didAutoRepeat: Bool = false
     var holdTimer: Timer?
     var holdReady = false
-    var repeatStartTimer: Timer?
     var repeatTickTimer: Timer?
 
     init(token: Int, key: KeyDef?, rect: CGRect) {
@@ -833,7 +820,6 @@ private final class ActiveTouchSlot {
 
     func stopRepeat() {
         cancelHold()
-        repeatStartTimer?.invalidate(); repeatStartTimer = nil
         repeatTickTimer?.invalidate(); repeatTickTimer = nil
     }
 }
@@ -887,6 +873,7 @@ private final class FullKeyboardCanvasView: NSView {
         gr.onTouchesBegan = { [weak self] ts, v in
             guard let self else { return }
             self.lastDirectTouchTime = CACurrentMediaTime()
+            if self.activeSlots[-1] != nil { self.pointerUp(token: -1,point: .zero,cancelled: true) }
             for t in ts {
                 let tok = ObjectIdentifier(t.identity as AnyObject).hashValue
                 self.pointerDown(token: tok, point: t.location(in: v))
@@ -1024,12 +1011,19 @@ private final class FullKeyboardCanvasView: NSView {
         callout.show(text: text ?? displayText(for: key), symbol: key.sfSymbol, aboveScreenRect: screenRect)
     }
 
-    private func flashKeyBriefly(_ keyId: String) {
-        releaseFlashKeyIds.insert(keyId)
-        needsDisplay = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) { [weak self] in
-            self?.releaseFlashKeyIds.remove(keyId)
-            self?.needsDisplay = true
+    private func invalidateKey(_ key: KeyDef?, _ rect: CGRect) {
+        if let key, case .modifier = key.action {
+            needsDisplay = true
+        } else {
+            setNeedsDisplay(rect.insetBy(dx: -1, dy: -1))
+        }
+    }
+
+    private func flashKeyBriefly(_ key: KeyDef, _ rect: CGRect) {
+        guard releaseFlashKeyIds.insert(key.id).inserted else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self] in
+            self?.releaseFlashKeyIds.remove(key.id)
+            self?.invalidateKey(key, rect)
         }
     }
 
@@ -1092,7 +1086,7 @@ private final class FullKeyboardCanvasView: NSView {
                       self.effectiveFlags().isEmpty else { return }
                 slot.holdReady = true
                 self.showCallout(for: key, rect: slot.rect, alternate: true)
-                self.needsDisplay = true
+                self.invalidateKey(key, slot.rect)
             }
         }
         slot.holdTimer = timer
@@ -1104,70 +1098,76 @@ private final class FullKeyboardCanvasView: NSView {
         slot.stopRepeat()
         guard let key = slot.key else { return }
         if case .modifier = key.action {
-            for other in activeSlots.values { other.cancelHold() }
+            for other in activeSlots.values {
+                if other.holdReady { callout.hideNow() }
+                other.cancelHold()
+            }
         }
         if !key.repeatable {
             armHold(slot, key: key)
             return
         }
-        let keyId = key.id
-        slot.repeatStartTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, let cur = self.activeSlots[token], cur.key?.id == keyId else { return }
-                cur.didAutoRepeat = true
-                self.haptics.pulse()
-                self.sound.playClick()
-                self.emitKeyAction(key)
-                cur.repeatTickTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, let cur2 = self.activeSlots[token], cur2.key?.id == keyId else { return }
-                        self.sound.playClick()
-                        self.emitKeyAction(key)
-                    }
+        // A default-mode timer stalls for the entire touch tracking loop.
+        // One common-mode timer covers both the delay and the repeat cadence.
+        let deleting = key.id == "bs" || key.id == "del"
+        let timer = Timer(fire: Date(timeIntervalSinceNow: deleting ? 0.32 : 0.42),
+                          interval: deleting ? 0.072 : 0.065, repeats: true) { [weak self, weak slot] timer in
+            MainActor.assumeIsolated {
+                guard let self, let slot, self.activeSlots[token] === slot,
+                      slot.repeatTickTimer === timer, slot.key?.id == key.id else {
+                    timer.invalidate()
+                    return
                 }
+                self.emitKeyAction(key)
+                if !slot.didAutoRepeat { self.haptics.pulse() }
+                slot.didAutoRepeat = true
+                self.sound.playClick()
             }
         }
+        slot.repeatTickTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func pointerDown(token: Int, point: CGPoint) {
-        if let prev = activeSlots.removeValue(forKey: token) { prev.stopRepeat() }
+        if let prev = activeSlots.removeValue(forKey: token) {
+            prev.stopRepeat()
+            invalidateKey(prev.key,prev.rect)
+        }
         guard let (key, rect) = hitKeyAndRect(at: point) else { return }
         activeSlots[token] = ActiveTouchSlot(token: token, key: key, rect: rect)
-        showCallout(for: key, rect: rect)
-        needsDisplay = true
+        invalidateKey(key,rect)
         startPress(token: token)
     }
 
     private func pointerMoved(token: Int, point: CGPoint) {
         guard let slot = activeSlots[token] else { return }
-        if let cur = slot.key, case .modifier = cur.action { return }
-        if let (newKey, newRect) = hitKeyAndRect(at: point) {
-            if slot.key?.id != newKey.id {
-                slot.stopRepeat()
-                slot.key = newKey
-                slot.rect = newRect
-                slot.didAutoRepeat = false
-                showCallout(for: newKey, rect: newRect)
-                startPress(token: token)
-                needsDisplay = true
-            }
-        } else {
-            slot.stopRepeat()
-            slot.key = nil
-            callout.hideNow()
-            needsDisplay = true
+        if let cur = slot.key {
+            if case .modifier = cur.action { return }
+            if slot.rect.insetBy(dx: -2,dy: -2).contains(point) { return }
+        }
+        let hit = hitKeyAndRect(at: point)
+        guard hit?.0.id != slot.key?.id else { return }
+        if slot.holdReady { callout.hideNow() }
+        invalidateKey(slot.key,slot.rect)
+        slot.stopRepeat()
+        slot.key = hit?.0
+        if let (newKey,newRect) = hit {
+            slot.rect = newRect
+            slot.didAutoRepeat = false
+            invalidateKey(newKey,newRect)
+            startPress(token: token)
         }
     }
 
     private func pointerUp(token: Int, point: CGPoint, cancelled: Bool) {
         guard let slot = activeSlots.removeValue(forKey: token) else { return }
         let held = slot.holdReady && effectiveFlags().isEmpty
+        if slot.holdReady { callout.hideNow() }
         slot.stopRepeat()
-        callout.hideSoon(0.08)
+        invalidateKey(slot.key, slot.rect)
 
         guard !cancelled, let key = slot.key,
               !held || slot.rect.insetBy(dx: -2, dy: -2).contains(point) else {
-            needsDisplay = true
             return
         }
 
@@ -1192,31 +1192,30 @@ private final class FullKeyboardCanvasView: NSView {
 
         default:
             if !slot.didAutoRepeat {
-                haptics.pulse()
-                sound.playClick()
-                flashKeyBriefly(key.id)
                 if held, let alternate = key.hold {
                     injector.tapKey(alternate.code, flags: alternate.flags)
                 } else {
                     emitKeyAction(key)
                 }
+                flashKeyBriefly(key,slot.rect)
+                haptics.pulse()
+                sound.playClick()
             }
-            needsDisplay = true
         }
     }
 
     override func mouseDown(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
+        if activeSlots.keys.contains(where: { $0 != -1 }) || (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
         pointerDown(token: -1, point: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseDragged(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
+        if activeSlots.keys.contains(where: { $0 != -1 }) || (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
         pointerMoved(token: -1, point: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseUp(with event: NSEvent) {
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
+        if activeSlots.keys.contains(where: { $0 != -1 }) || (CACurrentMediaTime() - lastDirectTouchTime) < 0.15 { return }
         pointerUp(token: -1, point: convert(event.locationInWindow, from: nil), cancelled: false)
     }
 
@@ -1233,7 +1232,7 @@ private final class FullKeyboardCanvasView: NSView {
             if let id = slot.key?.id { pressedIds.insert(id) }
         }
 
-        for (key, rect) in keyRects {
+        for (key, rect) in keyRects where rect.intersects(dirtyRect) {
             let pressed = pressedIds.contains(key.id)
             var modHeld = false
             var sticky: StickyState = .off
