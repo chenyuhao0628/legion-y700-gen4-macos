@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v3.1 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
+// EldenStatus.app v3.2 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
@@ -253,11 +253,12 @@ struct EldenSnapshot {
     }
 
     @MainActor
-    static func collectMenuBar() -> EldenSnapshot {
+    static func collectMenuBar(thermal: Bool = false) -> EldenSnapshot {
         var s = EldenSnapshot()
 
         if let sb = IOKitReader.properties(ofClass: "AppleSmartBattery") {
             s.percent = Int(IOKitReader.int64(sb, "CurrentCapacity") ?? 0)
+            s.batteryTempC = Double(IOKitReader.int64(sb, "Temperature") ?? 0) / 100.0
             s.isCharging = IOKitReader.bool(sb, "IsCharging") ?? false
             s.externalConnected = IOKitReader.bool(sb, "ExternalConnected") ?? false
             s.packVoltageV = Double(IOKitReader.int64(sb, "Voltage") ?? 0) / 1000.0
@@ -297,6 +298,10 @@ struct EldenSnapshot {
         if let hzNum = IOKitReader.property(ofClass: "Sm8750Dpu", key: "sm8750-dpu-mode-hz") as? NSNumber,
            hzNum.int64Value > 0 {
             s.refreshHz = Int(hzNum.int64Value)
+        }
+        if thermal, let th = IOKitReader.properties(ofClass:"Sm8750Thermal") {
+            s.cpuTempC = Double(IOKitReader.int64(th,"hottest-cpu-deci-c") ?? 0) / 10
+            s.skinTempC = Double(IOKitReader.int64(th,"skin-mC") ?? 0) / 1000
         }
         readRefreshStateCached(into: &s)
         return s
@@ -636,6 +641,7 @@ private final class ShortcutButton: NSButton {
 @MainActor
 final class StatusPopoverController: NSViewController {
     var dismiss: (() -> Void)?
+    var openPreferences: (() -> Void)?
     private let stack = NSStackView()
     private let uptime = Theme.label("", size: 12, color: .secondaryLabelColor)
     private let percent = Theme.number(30, weight: .semibold)
@@ -706,6 +712,13 @@ final class StatusPopoverController: NSViewController {
     private func makeHeader() -> NSStackView {
         let title = Theme.label("Legion Y700", size: 16, weight: .semibold)
         let time = Theme.row([Theme.label("已运行", size: 12, color: .secondaryLabelColor), uptime], spacing: 4)
+        let gear = NSButton(title:"",target:self,action:#selector(preferences))
+        gear.image = Theme.symbol("gearshape",size:17)
+        gear.isBordered = false
+        gear.setAccessibilityLabel("EldenStatus 设置")
+        gear.toolTip = "菜单栏显示"
+        gear.widthAnchor.constraint(equalToConstant:32).isActive = true
+        gear.heightAnchor.constraint(equalToConstant:32).isActive = true
         let more = NSButton(title: "", target: self, action: #selector(showMenu(_:)))
         more.image = Theme.symbol("ellipsis.circle", size: 18)
         more.isBordered = false
@@ -713,13 +726,16 @@ final class StatusPopoverController: NSViewController {
         more.toolTip = "图案解锁、系统设置与退出"
         more.widthAnchor.constraint(equalToConstant: 32).isActive = true
         more.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, more], spacing: 9)
+        let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, gear, more], spacing: 9)
         row.edgeInsets = NSEdgeInsets(top: 0, left: 5, bottom: 0, right: 0)
         return row
     }
 
+    @objc private func preferences() { openPreferences?() }
+
     @objc private func showMenu(_ sender: NSButton) {
         let menu = NSMenu()
+        menu.addItem(withTitle: "EldenStatus 设置…", action: #selector(preferences), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "图案解锁…", action: #selector(patternHelp), keyEquivalent: "").target = self
         menu.addItem(withTitle: "系统设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
@@ -1210,7 +1226,7 @@ final class EldenLockManager: NSObject {
                 Task { @MainActor in
                     guard let self else { return }
                     // Desktop has cleanly moved off-console to UID 0 lockscreen (FUSServer sessionWentOffConsole):
-                    // immediately signal elden-powerkey-sleep to proceed with kIOPMSleepNow, and dismiss the
+                    // signal the power bridge and dismiss the
                     // full-screen blur overlay 250 ms later in the background so UID 501 never flickers sharp
                     // on the final compositing frame yet is 100% crisp upon next unlock.
                     if self.activePrelockSeq != 0 {
@@ -1396,9 +1412,7 @@ final class EldenLockManager: NSObject {
     }
 
     private func resolveAuthDBEnabled() -> Bool {
-        if let cached = cachedAuthDBEnabled {
-            return cached
-        }
+        if cachedAuthDBEnabled == true { return true }
         let probed = Self.queryAuthDBEnabledSync() ?? false
         cachedAuthDBEnabled = probed
         return probed
@@ -1632,6 +1646,182 @@ final class EldenLockManager: NSObject {
     }
 }
 
+// MARK: - Menu bar preferences
+private enum BarField: String, CaseIterable {
+    case icon, charge, power, hz, cpu, battery, skin
+    var label: String {
+        switch self {
+        case .icon: return "电源图标"
+        case .charge: return "电池百分比"
+        case .power: return "实时功率"
+        case .hz: return "屏幕刷新率"
+        case .cpu: return "CPU 温度"
+        case .battery: return "电池温度"
+        case .skin: return "机身温度"
+        }
+    }
+    func value(_ s: EldenSnapshot) -> String {
+        func degrees(_ name: String, _ v: Double) -> String {
+            name + (v > 0 ? String(format: " %.0f°C", v) : " —")
+        }
+        switch self {
+        case .icon: return s.powerState
+        case .charge: return "\(s.percent)%"
+        case .power: return String(format: "%@%.1fW", s.isCharging ? "+" : "", s.activeDisplayPowerW)
+        case .hz: return "\(s.refreshHz)Hz"
+        case .cpu: return degrees("CPU",s.cpuTempC)
+        case .battery: return degrees("电池",s.batteryTempC)
+        case .skin: return degrees("机身",s.skinTempC)
+        }
+    }
+}
+
+private struct MenuLayout {
+    var order = BarField.allCases
+    var enabled: Set<BarField> = [.icon,.charge,.power,.hz]
+    var visible: [BarField] { order.filter(enabled.contains) }
+    static let key = "StatusBarLayout"
+    static func load(_ defaults: UserDefaults = .standard) -> Self {
+        guard let dict = defaults.dictionary(forKey:key),
+              let order = dict["order"] as? [String], let active = dict["enabled"] as? [String] else { return Self() }
+        var result = Self()
+        var seen = Set<BarField>()
+        result.order = (order.compactMap(BarField.init(rawValue:)) + BarField.allCases).filter { seen.insert($0).inserted }
+        result.enabled = Set(active.compactMap(BarField.init(rawValue:)))
+        if result.enabled.isEmpty { result.enabled.insert(.icon) }
+        return result
+    }
+    func save(_ defaults: UserDefaults = .standard) {
+        defaults.set(["order":order.map(\.rawValue), "enabled":visible.map(\.rawValue)], forKey:Self.key)
+    }
+    mutating func move(_ i: Int, _ delta: Int) {
+        guard order.indices.contains(i), order.indices.contains(i+delta) else { return }
+        order.swapAt(i, i+delta)
+    }
+    @MainActor func title(_ s: EldenSnapshot) -> NSAttributedString {
+        let font = NSFont.monospacedDigitSystemFont(ofSize:12,weight:.medium)
+        let result = NSMutableAttributedString()
+        let parts = visible
+        for (i,part) in parts.enumerated() {
+            if i != 0 {
+                let sep = part == .icon || parts[i-1] == .icon ? " " : " · "
+                result.append(NSAttributedString(string:sep,attributes:[.font:font]))
+            }
+            if part == .icon {
+                let level = min(4,max(0,Int((Double(s.percent)/25).rounded()))) * 25
+                let name = s.usbHostRole == "host" ? "cable.connector.horizontal" :
+                    (s.isCharging ? "bolt.fill" : "battery.\(level)percent")
+                if let image = Theme.symbol(name,size:12) ?? Theme.symbol("bolt.fill") {
+                    let attachment = NSTextAttachment()
+                    attachment.image = image
+                    attachment.bounds = NSRect(x:0,y:round((font.capHeight-image.size.height)/2),
+                                               width:image.size.width,height:image.size.height)
+                    result.append(NSAttributedString(attachment:attachment))
+                    continue
+                }
+            }
+            result.append(NSAttributedString(string:part.value(s),attributes:[.font:font]))
+        }
+        return result
+    }
+}
+
+@MainActor
+private final class StatusPreferences: NSObject {
+    private(set) var layout = MenuLayout.load()
+    var changed: (() -> Void)?
+    private var window: NSWindow?
+    private let preview = Theme.label("")
+    private var labels = [NSTextField]()
+    private var values = [NSTextField]()
+    private var toggles = [NSSwitch]()
+    private var snapshot = EldenSnapshot()
+
+    var isVisible: Bool { window?.isVisible == true }
+    func show() {
+        if window == nil { build() }
+        update(EldenSnapshot.collect())
+        NSApp.activate()
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func update(_ s: EldenSnapshot) {
+        guard window != nil else { return }
+        snapshot = s
+        preview.attributedStringValue = layout.title(s)
+        for (i,kind) in layout.order.enumerated() {
+            labels[i].stringValue = kind.label
+            values[i].stringValue = kind.value(s)
+            toggles[i].state = layout.enabled.contains(kind) ? .on : .off
+            toggles[i].isEnabled = layout.enabled.count > 1 || !layout.enabled.contains(kind)
+            toggles[i].setAccessibilityLabel(kind.label)
+        }
+    }
+
+    private func build() {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top:15,left:20,bottom:20,right:20)
+        let width: CGFloat = 394
+        func add(_ row: NSView) {
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalToConstant:width).isActive = true
+        }
+        let reset = NSButton(title:"恢复默认排列",target:self,action:#selector(restore))
+        reset.controlSize = .regular
+        add(Theme.row([Theme.label("菜单栏",size:16,weight:.semibold),Theme.spacer(),reset]))
+        preview.alignment = .center
+        preview.lineBreakMode = .byTruncatingMiddle
+        preview.setContentCompressionResistancePriority(.defaultLow, for:.horizontal)
+        preview.heightAnchor.constraint(equalToConstant:21).isActive = true
+        add(PanelSection(rows:[preview]))
+        var rows = [NSView]()
+        for i in layout.order.indices {
+            let name = Theme.label("")
+            let value = Theme.label("",size:12,color:.secondaryLabelColor)
+            let toggle = NSSwitch()
+            toggle.tag = i
+            toggle.target = self
+            toggle.action = #selector(toggleBarField(_:))
+            labels.append(name); values.append(value); toggles.append(toggle)
+            func arrow(_ up: Bool) -> NSButton {
+                let b = NSButton(title:"",target:self,action: up ? #selector(moveUp(_:)) : #selector(moveDown(_:)))
+                b.image = Theme.symbol(up ? "chevron.up" : "chevron.down")
+                b.isBordered = false
+                b.tag = i
+                b.isEnabled = up ? i > 0 : i+1 < layout.order.count
+                b.widthAnchor.constraint(equalToConstant:34).isActive = true
+                b.heightAnchor.constraint(equalToConstant:34).isActive = true
+                b.setAccessibilityLabel(up ? "向左移动" : "向右移动")
+                return b
+            }
+            rows.append(Theme.row([name,Theme.spacer(),value,arrow(true),arrow(false),toggle],spacing:8))
+        }
+        add(PanelSection(rows:rows,spacing:5))
+        add(Theme.label("用上下箭头调整顺序，列表顶部的项目显示在最左侧。",size:12,color:.secondaryLabelColor))
+        let w = NSWindow(contentRect:NSRect(origin:.zero,size:stack.fittingSize),
+                         styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        w.title = "EldenStatus 设置"
+        w.isReleasedWhenClosed = false
+        w.contentView = stack
+        w.center()
+        window = w
+    }
+    private func commit() { layout.save(); update(snapshot); changed?() }
+    @objc private func restore() { layout = MenuLayout(); commit() }
+    @objc private func toggleBarField(_ b: NSSwitch) {
+        let item = layout.order[b.tag]
+        if b.state == .on { layout.enabled.insert(item) }
+        else if layout.enabled.count > 1 { layout.enabled.remove(item) }
+        commit()
+    }
+    @objc private func moveUp(_ b: NSButton) { layout.move(b.tag,-1); commit() }
+    @objc private func moveDown(_ b: NSButton) { layout.move(b.tag,1); commit() }
+
+}
+
 // MARK: - Application Delegate
 
 @MainActor
@@ -1646,8 +1836,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var closingEventTime: TimeInterval = -1
     private var displaySleeping = false
     private var sessionActive = true
-    private var lastMenuTitle = ""
-    private var lastMenuSymbol = ""
+    private let preferences = StatusPreferences()
+    private var barWidth: CGFloat = 0
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1658,10 +1848,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let btn = statusItem.button {
             btn.imagePosition = .imageLeading
             btn.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            // The popover follows the status button, so size it once for the widest reading.
-            btn.image = Theme.symbol("battery.100percent", size: 12, weight: .medium)
-            btn.title = " 100% · +100.0W · 165Hz"
-            statusItem.length = ceil(btn.intrinsicContentSize.width)
+            preferences.changed = { [weak self] in
+                self?.barWidth = 0
+                self?.refresh()
+            }
+            panelVC.openPreferences = { [weak self] in
+                self?.closePanel()
+                DispatchQueue.main.async { self?.preferences.show() }
+            }
             btn.target = self
             btn.sendAction(on: [.leftMouseDown, .rightMouseDown])
             btn.action = #selector(togglePopover(_:))
@@ -1765,34 +1959,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func refresh() {
-        let s = popover.isShown ? EldenSnapshot.collect() : EldenSnapshot.collectMenuBar()
-
+        let fields = preferences.layout.visible
+        let s = popover.isShown ? EldenSnapshot.collect() : EldenSnapshot.collectMenuBar(
+            thermal: fields.contains(.cpu) || fields.contains(.skin))
         if let btn = statusItem.button {
-            let symName: String
-            if s.usbHostRole == "host" {
-                symName = "cable.connector.horizontal"
-            } else if s.isCharging {
-                symName = "bolt.fill"
-            } else {
-                symName = "battery.\(min(4, max(0, Int((Double(s.percent) / 25).rounded()))) * 25)percent"
+            let title = preferences.layout.title(s)
+            if !btn.attributedTitle.isEqual(to:title) { btn.attributedTitle = title }
+            // Grow to fit the widest reading observed until the selection changes.
+            let width = max(26,ceil(title.size().width)+16)
+            if width > barWidth {
+                barWidth = width
+                statusItem.length = width
             }
-            if symName != lastMenuSymbol {
-                btn.image = Theme.symbol(symName, size: symName == "bolt.fill" ? 11 : 12, weight: .medium)
-                lastMenuSymbol = symName
-            }
-            let wStr = String(format: "%@%.1fW", s.isCharging ? "+" : "", s.activeDisplayPowerW)
-            // A figure space occupies one monospaced digit, keeping the Hz suffix in place.
-            let hz = s.refreshHz < 100 ? "\u{2007}\(s.refreshHz)" : "\(s.refreshHz)"
-            let title = " \(s.percent)% · \(wStr) · \(hz)Hz"
-            if title != lastMenuTitle {
-                btn.title = title
-                lastMenuTitle = title
-            }
-            btn.setAccessibilityLabel("Y700 状态中心，" + title)
-            if btn.toolTip == nil {
-                btn.toolTip = "Legion Y700 状态控制"
-            }
+            let description = fields.map { $0.value(s) }.joined(separator:"，")
+            btn.setAccessibilityLabel("Y700 状态中心，" + description)
+            btn.toolTip = description
         }
+        if preferences.isVisible { preferences.update(popover.isShown ? s : EldenSnapshot.collect()) }
         if popover.isShown {
             panelVC.update(with: s)
         }
