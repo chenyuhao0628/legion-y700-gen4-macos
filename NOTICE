@@ -89,3 +89,10 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    EldenCamssC2.h carry SPDX-License-Identifier: GPL-2.0-only per their Linux
    kernel sensor/CAMSS origins. All other board/ISP/AF/EEPROM/Chromatix/charge
    headers carry SPDX-License-Identifier: BSD-2-Clause-Patent.
+
+9. The optional EldenFace worker uses Microsoft ONNX Runtime (MIT) and
+   OpenCV Zoo models YuNet (MIT) and SFace (Apache-2.0). The runtime and
+   model files are obtained at build time. Their licenses accompany the
+   optional worker build in onnxruntime.LICENSE, yunet.LICENSE and sface.LICENSE.
+   https://github.com/microsoft/onnxruntime
+   https://github.com/opencv/opencv_zoo
