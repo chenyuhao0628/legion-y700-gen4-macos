@@ -58,7 +58,7 @@ struct SessionUnlock: View {
         VStack(spacing:16) {
             Image(systemName:"lock.open").font(.largeTitle)
             Text("解锁设置").font(.title2.bold())
-            Text("验证一次即可连续更改设置。关闭窗口、熄屏、切换用户或 5 分钟未更改设置后自动锁定。")
+            Text("验证一次即可连续更改设置。关闭窗口、熄屏、切换用户或 5 分钟未更改设置后自动锁定。若服务更新，验证时会一并恢复之前已开启的人脸授权。")
                 .fixedSize(horizontal:false,vertical:true).foregroundStyle(.secondary)
             SecureField("当前账户的 macOS 登录密码",text:$password)
             if !error.isEmpty {Text(error).foregroundStyle(.red)}

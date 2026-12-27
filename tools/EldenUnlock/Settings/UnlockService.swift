@@ -9,6 +9,7 @@ struct Reply: Decodable, Sendable {
     var authdbEnabled, vaultCorrupt: Bool?
     var sudoFaceEnabled, sudoEnabled, sudoAvailable, sudoConflict: Bool?
     var terminal: String?
+    var renewSudo, renewAdmin: Bool?
     var settingsKey: String?
     var adminGroups: [String:Int]?
     var adminAvailable, adminFace: Bool?
@@ -27,7 +28,7 @@ struct Reply: Decodable, Sendable {
         case "wrong_user": return "请切换到已设置解锁的账户。"
         case "face_manual": return "请改用手势或数字密码，验证通过后可再次使用人脸。"
         case "expired": return "请求已过期，请重新验证。"
-        case "face_setup": return "无法读取人脸授权，请在设置中重新开启。"
+        case "face_setup": return "请打开 EldenUnlock 并解锁设置，以更新人脸授权。"
         case "face_move": return "没有检测到转头动作，请慢慢向左右转头。"
         case "face_missing": return "未检测到清晰的人脸，请调整光线后重试。"
         case "face_multiple": return "画面中只能有一个人。"

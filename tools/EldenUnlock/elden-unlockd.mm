@@ -608,7 +608,11 @@ static bool enableFaceGrant(const VaultEnvelope &env,const std::string &pass,
     const std::string hw=getHardwareUuid();
     uint8_t salt[kSaltLen],iv[kIvLen];
     bool ok=!hw.empty() && decryptSlot(original,pass,bindingFor(env),hw,env.version,"face-template",vector)
-        && vector.size()==512 && key.read(true) && randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv);
+        && vector.size()==512 && randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv);
+    // A new ad-hoc build cannot necessarily read the old keychain item.
+    // Only provision a replacement after verifying the account password and
+    // opening the enrolled template. Never overwrite a disabled opt-in.
+    if(ok && !key.read(true))ok=key.erase() && key.read(true);
     if(ok) {
         std::string secret(reinterpret_cast<char *>(key.bytes),sizeof key.bytes);
         ok=encryptSlot(secret,vector,id,hw,purpose,salt,iv,kDefaultPbkdf2Iters,wrapped);
@@ -769,6 +773,21 @@ static bool adminEnabled() {
     for(NSString *group in elden_admin::groups())if(elden_admin::active(group))return true;
     return false;
 }
+static bool needsRenewal(const VaultEnvelope &env,bool admin) {
+    const char *path=admin?kAdminFace:kSudoFace;
+    const char *purpose=admin?kAdminPurpose:"sudo-face-v1";
+    if(!faceGrant(env,nullptr,path,purpose))return false;
+    std::string feature;
+    bool valid=faceGrant(env,&feature,path,purpose);
+    secureZeroString(feature);
+    return !valid;
+}
+static void renewFaceGrants(const VaultEnvelope &env,const std::string &verified) {
+    if(elden_sudo::state()==elden_sudo::State::enabled && needsRenewal(env,false))
+        enableFaceGrant(env,verified);
+    if(adminEnabled() && needsRenewal(env,true))
+        enableFaceGrant(env,verified,kAdminFace,kAdminPurpose);
+}
 static std::string adminState(const VaultEnvelope &env) {
     std::string status=",\"adminAvailable\":"+jsonBool(elden_admin::installed())+
         ",\"adminFace\":"+jsonBool(faceGrant(env,nullptr,kAdminFace,kAdminPurpose))+
@@ -780,7 +799,8 @@ static std::string adminState(const VaultEnvelope &env) {
         status+=std::string("\"")+group.UTF8String+"\":"+
            (elden_admin::active(group) ? "1" : elden_admin::pending(group) ? "-1" : "0");
     }
-    return status+"}";
+    return status+"},\"renewSudo\":"+jsonBool(needsRenewal(env,false))+
+             ",\"renewAdmin\":"+jsonBool(needsRenewal(env,true));
 }
 static std::string adminConfigure(const std::string &cmd,const std::string &req,
                                   const PeerInfo &peer,const VaultEnvelope &env,const std::string &user) {
@@ -971,6 +991,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 return errJson("wrong_password");
             }
             bool ok=settingsSession.open(peer,user,password,key);
+            if(ok)renewFaceGrants(current,password);
             secureZeroString(password);
             if(!ok)return errJson("save_failed");
             auto result="{\"ok\":true,\"settingsKey\":\""+key+"\"}";

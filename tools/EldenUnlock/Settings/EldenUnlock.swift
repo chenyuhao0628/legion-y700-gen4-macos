@@ -75,6 +75,16 @@ private struct UnlockHome: View {
                     let pattern = s.patternEnabled == true
                     let pin = s.pinEnabled == true
                     let available = s.faceAvailable == true
+                    if s.renewAdmin == true || s.renewSudo == true {
+                        Section {
+                            let use = s.renewAdmin == true && s.renewSudo == true ? "sudo 和管理员" :
+                                (s.renewAdmin == true ? "管理员" : "sudo")
+                            Label("更新"+use+"人脸授权",systemImage:"key.fill").font(.headline)
+                            Text("服务更新后，请验证一次账户密码以恢复已开启的人脸授权。无需重新录入。")
+                                .fixedSize(horizontal:false,vertical:true).foregroundStyle(.secondary)
+                            Button("验证并恢复…"){session.lock(); unlock=true}
+                        }
+                    }
                     Section {
                         row(.pin, "数字密码", "number", .blue, pin ? "已设置" : "使用 4 至 8 位数字", pin ? "更改…" : "设置…")
                         row(.pattern, "手势密码", "circle.grid.3x3.fill", .indigo,
