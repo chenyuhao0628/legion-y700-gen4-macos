@@ -710,7 +710,7 @@ final class StatusPopoverController: NSViewController {
         more.image = Theme.symbol("ellipsis.circle", size: 18)
         more.isBordered = false
         more.setAccessibilityLabel("更多")
-        more.toolTip = "系统设置与退出"
+        more.toolTip = "图案解锁、系统设置与退出"
         more.widthAnchor.constraint(equalToConstant: 32).isActive = true
         more.heightAnchor.constraint(equalToConstant: 32).isActive = true
         let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, more], spacing: 9)
@@ -720,6 +720,7 @@ final class StatusPopoverController: NSViewController {
 
     @objc private func showMenu(_ sender: NSButton) {
         let menu = NSMenu()
+        menu.addItem(withTitle: "图案解锁…", action: #selector(patternHelp), keyEquivalent: "").target = self
         menu.addItem(withTitle: "系统设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 EldenStatus", action: #selector(quitApp), keyEquivalent: "").target = self
@@ -1090,6 +1091,29 @@ final class StatusPopoverController: NSViewController {
             caffeinateProc = p
         }
         update(with: EldenSnapshot.collect())
+    }
+
+    @objc private func patternHelp() {
+        dismiss?()
+        DispatchQueue.main.async {
+            NSApp.activate()
+            let a = NSAlert()
+            a.messageText = "设置图案解锁"
+            a.icon = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: "解锁")
+            a.informativeText = """
+            用于 EldenUnlock 登录窗口。终端 sudo 和管理员授权仍需账户密码。
+
+            在平板终端按顺序输入九宫格编号，至少经过四个不同的点。图案需确认两次。请先设置非空登录密码，并准备好可用于登录的键盘。
+
+            工具会用图案加密保存登录密码。录入后还需单独确认启用，启用将关闭自动登录。选择取消不会更改设置。
+            """
+            a.addButton(withTitle: "在终端中设置…")
+            a.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+            if a.runModal() == .alertFirstButtonReturn,
+               let url = Bundle.main.url(forResource: "Pattern", withExtension: "command") {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 
     @objc private func openSettings() {
