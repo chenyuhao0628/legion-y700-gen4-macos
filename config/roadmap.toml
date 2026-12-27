@@ -23,7 +23,7 @@ status = "in_progress"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "8.8-Inch Direct-Touch <-> Virtual Trackpad Instant Switch"
-summary = "EldenStatus 3.5.0 embeds EldenPad for a panel-only toggle. Motion, tap, scrolling and switching back verified in landscape. Remaining gestures and orientations need device checks."
+summary = "EldenStatus embeds EldenPad for a panel-only toggle. Motion, tap, scrolling and switching back verified in landscape. Remaining gestures and orientations need device checks."
 references = [
   "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDTouchControl",
   "repo:tools/EldenStatus/EldenStatus.swift",
