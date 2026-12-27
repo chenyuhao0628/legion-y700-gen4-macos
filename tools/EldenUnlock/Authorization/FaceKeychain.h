@@ -11,9 +11,10 @@ namespace elden_sudo {
 struct SystemKey {
     SecKeychainRef chain=nullptr;
     uint8_t bytes[32]{};
-    static constexpr char service[]="org.elden.EldenUnlock.sudo-face.v1";
+    const char *service;
     static constexpr char account[]="local-device";
-    SystemKey() {
+    explicit SystemKey(bool admin=false):service(admin?"org.elden.EldenUnlock.admin-face.v1":
+        "org.elden.EldenUnlock.sudo-face.v1") {
         if(geteuid()!=0 || SecKeychainSetUserInteractionAllowed(false)!=errSecSuccess)return;
         if(SecKeychainOpen("/Library/Keychains/System.keychain",&chain)!=errSecSuccess) chain=nullptr;
     }
@@ -25,7 +26,7 @@ struct SystemKey {
     SystemKey &operator=(const SystemKey&)=delete;
     OSStatus find(UInt32 *len,void **data,SecKeychainItemRef *item) {
         if(!chain)return errSecNotAvailable;
-        return SecKeychainFindGenericPassword(chain,sizeof(service)-1,service,
+        return SecKeychainFindGenericPassword(chain,static_cast<UInt32>(strlen(service)),service,
             sizeof(account)-1,account,len,data,item);
     }
     bool read(bool create=false) {
@@ -34,7 +35,7 @@ struct SystemKey {
         auto rc=find(&len,&data,nullptr);
         if(rc==errSecItemNotFound && create) {
             if(!elden_unlock_sys::randomBytes(bytes,sizeof bytes))return false;
-            return SecKeychainAddGenericPassword(chain,sizeof(service)-1,service,
+            return SecKeychainAddGenericPassword(chain,static_cast<UInt32>(strlen(service)),service,
                 sizeof(account)-1,account,sizeof bytes,bytes,nullptr)==errSecSuccess;
         }
         bool ok=rc==errSecSuccess && data && len==sizeof bytes;

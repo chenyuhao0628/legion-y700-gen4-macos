@@ -9,10 +9,14 @@ struct Reply: Decodable, Sendable {
     var authdbEnabled, vaultCorrupt: Bool?
     var sudoFaceEnabled, sudoEnabled, sudoAvailable, sudoConflict: Bool?
     var terminal: String?
+    var adminGroups: [String:Int]?
+    var adminAvailable, adminFace: Bool?
+    var verifiedUID: UInt32?
     var cooldownRemaining: Int?
 
     var message: String {
         switch error {
+        case "admin_config": return "授权配置与预期不一致。请刷新状态，若显示需要恢复，请先关闭对应项目。"
         case "sudo_config": return "无法安全更新 sudo 配置，已保留原文件。"
         case "wrong_password": return "账户密码不正确，请重试。"
         case "wrong_secret": return "图案不匹配，请重新绘制。"
@@ -40,7 +44,7 @@ struct Reply: Decodable, Sendable {
 
 enum UnlockService {
     // Use the existing system daemon. Never pass credentials to a shell or argv.
-    static func send(_ command: String, secret: String = "", password: String = "") -> Reply {
+    static func send(_ command: String, secret: String = "", password: String = "", scope: String = "", session: String = "") -> Reply {
         let failed = Reply(ok: false)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return failed }
@@ -64,6 +68,8 @@ enum UnlockService {
         var uid = uid_t.max, gid = gid_t.max
         guard result == 0, getpeereid(fd, &uid, &gid) == 0, uid == 0 else { return failed }
         var body = ["cmd":command]
+        if !scope.isEmpty { body["scope"] = scope }
+        if !session.isEmpty { body["session"] = session }
         if !secret.isEmpty { body["secret"] = secret }
         if !password.isEmpty { body["password"] = password }
         guard var data = try? JSONEncoder().encode(body) else { return failed }

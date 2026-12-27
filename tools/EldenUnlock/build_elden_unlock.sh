@@ -51,6 +51,11 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     "$SCRIPT_DIR/tests/test_elden_unlock_core.cpp" \
     -o "$OUT_DIR/test_elden_unlock_core"
   "$OUT_DIR/test_elden_unlock_core"
+  clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$SCRIPT_DIR" "$SCRIPT_DIR/tests/test_admin_policy.mm" -lpam \
+    -framework Foundation -framework Security -framework OpenDirectory -framework IOKit \
+    -o "$OUT_DIR/test_admin_policy"
+  "$OUT_DIR/test_admin_policy"
 fi
 
 rm -rf "$BUNDLE"
@@ -68,7 +73,7 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -I"$SCRIPT_DIR" \
   "$SCRIPT_DIR/elden-unlockd.mm" \
-  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit -framework SystemConfiguration \
+  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit -framework SystemConfiguration -lpam \
   -o "$OUT_DIR/elden-unlockd"
 
 echo "==> [2/5] Compiling EldenUnlockPlugin (ObjC++ mechanism + Liquid Glass SwiftUI)..."
