@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenKeyboard.app v3.7.1 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
+// EldenKeyboard.app v3.4 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
 // Design rules:
@@ -9,7 +9,7 @@
 //   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
 //   - Full 6-row macOS layout with native Brightness / Mission Control / Spotlight / Media / Volume row.
 
-private let kEldenKeyboardVersion = "3.7.1"
+private let kEldenKeyboardVersion = "3.4"
 
 import AppKit
 import ApplicationServices
