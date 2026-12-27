@@ -86,6 +86,7 @@ private struct UnlockHome: View {
                         Text("人脸默认只用于登录窗口。授权其他用途需单独开启。")
                     }
                     AuthorizationSettings(state:s,refresh:refresh)
+                    AdminSettings(state:s,refresh:refresh)
                     if s.authdbEnabled != true {
                         Text("登录窗口插件尚未启用。保存设置不会自动启用或替换系统登录窗口。")
                             .foregroundStyle(.orange)
