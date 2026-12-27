@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenKeyboard.app v3.5 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
+// EldenKeyboard.app v3.6 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
 // Design rules:
@@ -9,7 +9,7 @@
 //   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
 //   - Full 6-row macOS layout with native Brightness / Mission Control / Spotlight / Media / Volume row.
 
-private let kEldenKeyboardVersion = "3.5"
+private let kEldenKeyboardVersion = "3.6"
 
 import AppKit
 import ApplicationServices
@@ -1395,20 +1395,11 @@ private final class HeaderBarView: NSView {
     }
 
     func refreshTrustState() {
-        if KernelHidBridge.shared.isConnected {
-            trustBtn.isHidden = true
-            trustBtn.title = "内核 HID"
-            trustBtn.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Kernel HID")
-            trustBtn.contentTintColor = .systemGreen
-            trustBtn.isEnabled = false
-            trustBtn.toolTip = "硬件级内核虚拟键盘已就绪（免辅助功能授权 · 支持密码框）"
-        } else {
-            trustBtn.isEnabled = true
-            trustBtn.title = "授权辅助功能"
-            trustBtn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Accessibility")
-            trustBtn.contentTintColor = nil
-            trustBtn.isHidden = AXIsProcessTrusted()
-        }
+        let auto = UserDefaults.standard.object(forKey: "AutoShowOnFocus") as? Bool ?? true
+        let hid = KernelHidBridge.shared.isConnected
+        trustBtn.isHidden = AXIsProcessTrusted() || (hid && !auto)
+        trustBtn.title = hid ? "授权自动显示" : "授权辅助功能"
+        trustBtn.toolTip = "在隐私与安全性中允许 EldenKeyboard 识别输入框"
     }
 
     func setSizeTitle(_ label: String) {
@@ -1521,6 +1512,70 @@ private final class LockTriggerPillView: NSView {
     }
 }
 
+// Query focus metadata only. No text, selection, keyboard events or clipboard.
+private enum InputFocus {
+    case unavailable, outside, editor(AXUIElement)
+
+    static func sample(_ pid: pid_t) -> InputFocus {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.10)
+        var ref: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &ref)
+        if result == .cannotComplete { return .unavailable }
+        guard result == .success, let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return .outside }
+        let item = ref as! AXUIElement
+        AXUIElementSetMessagingTimeout(item, 0.08)
+        func attribute(_ key: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(item, key as CFString, &value) == .success else { return nil }
+            return value
+        }
+        guard let role = attribute(kAXRoleAttribute) as? String else { return .unavailable }
+        let editable = attribute("AXEditable") as? Bool
+        guard editable != false else { return .outside }
+        switch role {
+        case "AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField", "AXComboBox":
+            break
+        default:
+            guard editable == true else { return .outside }
+        }
+        guard attribute(kAXEnabledAttribute) as? Bool != false else { return .outside }
+        return .editor(item)
+    }
+}
+
+// Auto-opened windows follow focus. A manually opened keyboard stays pinned,
+// and a dismissed one stays down until focus moves to a different control.
+private struct FocusPolicy<Element: Equatable> {
+    enum Action { case show, hide, none }
+    private var current: Element?
+    private var dismissed: Element?
+    private var automatic = false
+    private var missed = 0
+
+    mutating func manualHide() {
+        dismissed = current
+        automatic = false
+    }
+    mutating func reset() -> Action {
+        let close = automatic
+        self = Self()
+        return close ? .hide : .none
+    }
+    mutating func update(_ field: Element?, visible: Bool) -> Action {
+        guard let field else {
+            missed += 1
+            return missed >= 2 ? reset() : .none
+        }
+        missed = 0
+        if current != field { dismissed = nil }
+        current = field
+        guard !visible, dismissed != field else { return .none }
+        automatic = true
+        return .show
+    }
+}
+
 @main
 @MainActor
 final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
@@ -1534,6 +1589,103 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private var trustPollTimer: Timer?
     private var screenLocked: Bool = false
     private var openedForLock: Bool = false
+
+    private var autoEnabled: Bool {
+        UserDefaults.standard.object(forKey: "AutoShowOnFocus") as? Bool ?? true
+    }
+    private var focus = FocusPolicy<AXUIElement>()
+    private var focusTimer: Timer?
+    private var checking = false
+    private var epoch = 0
+    private var timeouts = 0
+    private var trusted = false
+    private var sleeping = false
+
+    private func resetFocus() {
+        epoch &+= 1
+        timeouts = 0
+        if focus.reset() == .hide { hidePanel() }
+    }
+
+    @objc private func pauseFocus() {
+        sleeping = true
+        resetFocus()
+    }
+
+    @objc private func resumeFocus() {
+        sleeping = false
+        if !Self.isLoginWindowOrLockedSession() { onScreenUnlocked() }
+    }
+
+    private func startFocusChecks() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            center.addObserver(self, selector: #selector(pauseFocus), name: name, object: nil)
+        }
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.addObserver(self, selector: #selector(resumeFocus), name: name, object: nil)
+        }
+        let timer = Timer(timeInterval: 0.25, target: self, selector: #selector(checkFocus), userInfo: nil, repeats: true)
+        timer.tolerance = 0.04
+        RunLoop.main.add(timer, forMode: .default)
+        focusTimer = timer
+        if autoEnabled && CommandLine.arguments.contains("--request-accessibility") && !AXIsProcessTrusted() {
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        }
+    }
+
+    @objc private func checkFocus() {
+        guard !checking, !sleeping, !screenLocked, autoEnabled else { return }
+        let allowed = AXIsProcessTrusted()
+        if trusted != allowed {
+            trusted = allowed
+            headerBar.refreshTrustState()
+            if !allowed { resetFocus() }
+            NSLog("[EldenKeyboard] AutoShow AX=%d", allowed ? 1 : 0)
+        }
+        guard allowed, !Self.isLoginWindowOrLockedSession(),
+              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid != getpid() else { return }
+        let ticket = epoch
+        checking = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = InputFocus.sample(pid)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.checking = false
+                guard self.epoch == ticket, !self.sleeping, !self.screenLocked,
+                      self.autoEnabled, !Self.isLoginWindowOrLockedSession(),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                var editor: AXUIElement?
+                switch result {
+                case .unavailable:
+                    self.timeouts += 1
+                    if self.timeouts < 3 { return }
+                case .outside: self.timeouts = 0
+                case .editor(let item): self.timeouts = 0; editor = item
+                }
+                switch self.focus.update(editor, visible: self.panel.isVisible) {
+                case .show: self.showPanel()
+                case .hide: self.hidePanel()
+                case .none: break
+                }
+            }
+        }
+    }
+
+    private func dismissManually() {
+        if !screenLocked { focus.manualHide() }
+        hidePanel()
+    }
+
+    @objc private func menuAuto() {
+        let enabled = !autoEnabled
+        UserDefaults.standard.set(enabled, forKey: "AutoShowOnFocus")
+        resetFocus()
+        headerBar.refreshTrustState()
+        if enabled && !AXIsProcessTrusted() { openAccessibilitySettings() }
+    }
 
     static func main() {
         let app = NSApplication.shared
@@ -1555,6 +1707,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         buildPanel()
         buildLockPill()
         buildStatusItem()
+        startFocusChecks()
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(
             self, selector: #selector(menuToggle),
@@ -1619,6 +1772,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func onScreenLocked() {
+        resetFocus()
         screenLocked = true
         showLockPill()
         // Automatically bring up keyboard on lock screen so user can type password immediately
@@ -1638,6 +1792,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        focusTimer?.invalidate()
         canvas.cleanup()
     }
 
@@ -1685,7 +1840,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         let hb = HeaderBarView(frame: NSRect(x: 0, y: sz.height - headerH, width: sz.width, height: headerH))
         hb.autoresizingMask = [.width, .minYMargin]
         hb.setSizeTitle(sizePreset.title)
-        hb.onClose = { [weak self] in self?.hidePanel() }
+        hb.onClose = { [weak self] in self?.dismissManually() }
         hb.onCycleSize = { [weak self] in self?.cycleSize() }
         hb.onShortcut = { [weak self] vk, flags in self?.shortcutInjector.tapKey(vk, flags: flags) }
         hb.onOpenAccessibility = { [weak self] in self?.openAccessibilitySettings() }
@@ -1786,7 +1941,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func togglePanel() {
-        if panel.isVisible { hidePanel() } else { showPanel() }
+        if panel.isVisible { dismissManually() } else { showPanel() }
     }
 
     private func cycleSize() {
@@ -1821,7 +1976,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             let s = NSMenuItem(title: "切换尺寸（\(sizePreset.title)）", action: #selector(menuSize), keyEquivalent: "")
             s.target = self; menu.addItem(s)
 
-            if !KernelHidBridge.shared.isConnected {
+            let auto = NSMenuItem(title: "输入时自动显示", action: #selector(menuAuto), keyEquivalent: "")
+            auto.target = self
+            auto.state = autoEnabled ? .on : .off
+            menu.addItem(auto)
+            if autoEnabled || !KernelHidBridge.shared.isConnected {
                 let ax = NSMenuItem(title: AXIsProcessTrusted() ? "辅助功能已授权" : "打开辅助功能授权页…", action: #selector(menuAX), keyEquivalent: "")
                 ax.target = self; ax.isEnabled = !AXIsProcessTrusted(); menu.addItem(ax)
             }
