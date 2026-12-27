@@ -385,7 +385,16 @@ uninstall_tool() {
       run_root rm -f /usr/local/bin/elden-haptic
       ;;
     unlock)
-      if run_root sh -c 'cd "/Library/Application Support/org.elden.EldenUnlock" && ls admin-*.plist >/dev/null 2>&1'; then
+      # A simulated run prints the guard and succeeds without reading the device.
+      if ! run_root /bin/sh -c '
+        base="/Library/Application Support/org.elden.EldenUnlock"
+        if [ -d "$base" ]; then
+          cd "$base" || exit 1
+          for item in admin-*.plist admin-face.enabled; do
+            if [ -e "$item" ]; then exit 1; fi
+          done
+        fi
+        exit 0'; then
         echo "请先在 EldenUnlock 中关闭管理员快捷验证，恢复系统授权规则。" >&2
         return 1
       fi
