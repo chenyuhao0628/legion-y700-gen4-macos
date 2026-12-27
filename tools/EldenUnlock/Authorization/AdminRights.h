@@ -2,10 +2,13 @@
 #pragma once
 #import <Foundation/Foundation.h>
 namespace elden_admin {
-// Explicit names only. The generic privilege right, scripted Finder and
+// Explicit names only. Scripted Finder and
 // password-only or entitlement-based settings are out of scope.
 inline NSDictionary<NSString*,NSArray<NSString*>*> *groups() {
     return @{@"install":@[@"system.install.software", @"com.apple.XType.fontmover.install", @"com.apple.docset.install"],
+             @"extras":@[@"com.apple.backgroundtaskmanagement.manage-daemons",
+                 @"com.apple.ServiceManagement.blesshelper", @"com.apple.XType.fontmover.remove"],
+             @"systemApps":@[@"system.admin", @"com.apple.auth.admin", @"system.privilege.admin"],
              @"finder":@[@"com.apple.desktopservices"],
              @"preferences":@[@"system.preferences", @"system.preferences.network",
                  @"system.preferences.datetime", @"system.preferences.energysaver",
@@ -13,6 +16,15 @@ inline NSDictionary<NSString*,NSArray<NSString*>*> *groups() {
                  @"system.preferences.parental-controls", @"system.preferences.security",
                  @"system.preferences.sharing", @"system.preferences.softwareupdate",
                  @"system.preferences.startupdisk", @"system.preferences.printing", @"system.preferences.timemachine"]};
+}
+// Generic requests must come directly from one of these Apple system apps.
+// An Apple signature alone (e.g. a command line utility) is insufficient.
+inline bool eligibleOrigin(NSString *group, NSString *source) {
+    if(!group || !source.length)return false;
+    if(![group isEqual:@"systemApps"])return true;
+    return [@[@"/System/Library/CoreServices/Installer.app/Contents/MacOS/Installer",
+              @"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+              @"/System/Applications/System Settings.app/Contents/MacOS/System Settings"] containsObject:source];
 }
 inline NSString *testRight() {return @"org.elden.EldenUnlock.check";}
 inline NSString *category(NSString *right) {

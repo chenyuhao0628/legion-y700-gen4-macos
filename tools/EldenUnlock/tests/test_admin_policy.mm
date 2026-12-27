@@ -18,7 +18,13 @@ int main() { @autoreleasepool {
     bad=[original mutableCopy];
     bad[@"authenticate-user"]=@NO;
     assert(!compatible(bad));
-    for (NSString *name in @[@"system.privilege.admin",@"com.apple.desktopservices.scripted",
+    NSString *generic=category(@"system.privilege.admin");
+    assert([generic isEqual:@"systemApps"]);
+    assert(!eligibleOrigin(generic,@"/usr/bin/security"));
+    assert(!eligibleOrigin(generic,@"/Applications/Finder.app/Contents/MacOS/Finder"));
+    assert(!eligibleOrigin(generic,@""));
+    assert(eligibleOrigin(generic,@"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"));
+    for (NSString *name in @[@"com.apple.desktopservices.scripted",
             @"system.login.console",@"authenticate",@"system.preferences.continuity",
             @"system.preferences.security.remotepair",@"system.install.software.mdm-provided"])
         assert(!category(name));

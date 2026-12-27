@@ -2,13 +2,15 @@
 import SwiftUI
 
 private enum Scope: String, Identifiable, CaseIterable {
-    case install, preferences, finder, face
+    case install, preferences, finder, extras, systemApps, face
     var id: String {rawValue}
     var title: String {
         switch self {
         case .install: "安装软件"
         case .preferences: "系统设置"
         case .finder: "访达文件操作"
+        case .extras: "扩展操作"
+        case .systemApps: "系统应用通用授权"
         case .face: "允许管理员授权使用人脸"
         }
     }
@@ -17,6 +19,8 @@ private enum Scope: String, Identifiable, CaseIterable {
         case .install: "shippingbox"
         case .preferences: "gearshape"
         case .finder: "folder.badge.gearshape"
+        case .extras: "puzzlepiece.extension"
+        case .systemApps: "lock.shield"
         case .face: "faceid"
         }
     }
@@ -25,6 +29,8 @@ private enum Scope: String, Identifiable, CaseIterable {
         case .install: "软件包、字体与开发文档安装"
         case .preferences: "包括用户与群组、安全性、网络和启动磁盘等"
         case .finder: "在访达中手动更改受保护的文件"
+        case .extras: "后台项目管理、辅助工具安装与字体移除"
+        case .systemApps: "仅限安装器、系统设置和访达直接发起的请求"
         case .face: "仅用于上方已开启的项目，与 sudo 分开设置"
         }
     }
@@ -74,6 +80,7 @@ struct AdminSettings: View {
                 Text((disable ? "关闭" : "启用") + "「" + scope.title + "」").font(.title2.bold())
                 Text(disable ? (scope == .face ? "删除管理员授权专用的人脸模板。锁屏和 sudo 不受影响。" : "恢复本项的系统授权规则，保留原有解锁方式。") :
                     scope == .face ? "普通前摄可能被照片或视频骗过。设备会单独加密保存授权用的人脸模板。点「使用人脸」后匹配成功即批准本次操作。" :
+                    scope == .systemApps ? "此项会为三条通用管理员规则增加可选验证。仅安装器、系统设置和访达直接发起时可用。其他来源仍走系统验证。请仅批准刚刚亲自发起的请求。" :
                     "知道本机数字或手势密码的人也能批准这类管理员请求。请核对来源，仅批准你本人发起的操作。可随时关闭并恢复原规则。")
                     .fixedSize(horizontal:false,vertical:true).foregroundStyle(.secondary)
                 if !session.unlocked { SecureField("当前管理员的 macOS 登录密码",text:$password) }

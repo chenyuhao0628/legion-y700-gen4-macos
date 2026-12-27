@@ -66,7 +66,16 @@ using namespace elden_admin;
         title=@"验证测试 · 不执行操作";
     } else {
         NSString *group=category(right);
-        if([group isEqual:@"install"])title=@"批准软件安装";
+        if(!eligibleOrigin(group,source))return NO;
+        if([group isEqual:@"systemApps"]){
+            auto client=[self hint:"client-pid" immutable:NO];
+            if(!client || client->length!=sizeof creator || memcmp(client->data,&creator,sizeof creator))return NO;
+            title=@"批准本次管理员请求";
+        }
+        else if([right isEqual:@"com.apple.backgroundtaskmanagement.manage-daemons"])title=@"批准后台项目更改";
+        else if([right isEqual:@"com.apple.ServiceManagement.blesshelper"])title=@"批准安装特权辅助工具";
+        else if([right isEqual:@"com.apple.XType.fontmover.remove"])title=@"批准移除字体";
+        else if([group isEqual:@"install"])title=@"批准软件安装";
         else if([group isEqual:@"preferences"])title=@"批准系统设置更改";
         else if([group isEqual:@"finder"])title=@"批准受保护文件操作";
         else return NO;
