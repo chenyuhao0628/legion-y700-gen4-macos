@@ -15,6 +15,7 @@
 #import <Security/Security.h>
 
 #include <fcntl.h>
+#include <functional>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -102,7 +103,8 @@ inline bool readTextFile(const char *path, std::string &out) {
     return n == 0;
 }
 
-inline bool writeTextFileAtomic(const char *path, const std::string &content, mode_t mode) {
+inline bool writeTextFileAtomic(const char *path, const std::string &content, mode_t mode,
+                                const std::function<bool(const char *)> &beforeCommit = {}) {
     if (!ensureBaseDir()) return false;
     std::string tmpPath = std::string(path) + ".tmp." + std::to_string(getpid());
     int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
@@ -115,9 +117,9 @@ inline bool writeTextFileAtomic(const char *path, const std::string &content, mo
         if (w <= 0) { close(fd); unlink(tmpPath.c_str()); return false; }
         off += static_cast<size_t>(w);
     }
-    fsync(fd);
-    close(fd);
-    if (rename(tmpPath.c_str(), path) != 0) {
+    bool synced = fsync(fd) == 0;
+    if (close(fd) != 0 || !synced || (beforeCommit && !beforeCommit(tmpPath.c_str())) ||
+        rename(tmpPath.c_str(), path) != 0) {
         unlink(tmpPath.c_str());
         return false;
     }

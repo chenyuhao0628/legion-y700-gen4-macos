@@ -1299,9 +1299,12 @@ private final class FullKeyboardCanvasView: NSView {
             if !slot.didAutoRepeat {
                 if held, let alternate = key.hold {
                     if model.mode != .pinyin || !CGPreflightPostEventAccess() { injector.tapKey(alternate.code, flags: alternate.flags) }
-                    else if model.raw.isEmpty { _ = commit(holdLegend(key) ?? alternate.legend) }
-                    else if let n = Int(alternate.legend), (1...model.pageSize).contains(n) { choose(model.page*model.pageSize+n-1) }
-                    else { _ = intercept(key,flags:[]) }
+                    else if !model.raw.isEmpty, let n = Int(alternate.legend), (1...model.pageSize).contains(n),
+                            model.choices.indices.contains(model.page*model.pageSize+n-1) {
+                        choose(model.page*model.pageSize+n-1)
+                    } else if resolveComposition() {
+                        _ = commit(holdLegend(key) ?? alternate.legend)
+                    }
                 } else {
                     emitKeyAction(key)
                 }
@@ -1669,6 +1672,14 @@ private extension FullKeyboardCanvasView {
             model.raw.isEmpty
             ? [] : lexicon?.lookup(model.raw, rules: model.prefs.fuzzy, traditional: model.prefs.traditional) ?? []
     }
+    func resolveComposition() -> Bool {
+        while !model.raw.isEmpty {
+            let count = model.raw.count
+            if model.choices.isEmpty { performTool("原文") } else { choose(model.page * model.pageSize) }
+            if model.raw.count >= count { return false }
+        }
+        return true
+    }
     func intercept(_ key: KeyDef, flags: CGEventFlags) -> Bool {
         guard model.mode != .system, model.panel.isEmpty else { return false }
         // Leave ordinary layout keystrokes and unsupported input sources to macOS.
@@ -1704,11 +1715,7 @@ private extension FullKeyboardCanvasView {
             if model.raw.count < 30 { model.raw += label; refreshChoices() }
             return true
         }
-        while !model.raw.isEmpty {
-            let count = model.raw.count
-            if model.choices.isEmpty { performTool("原文") } else { choose(model.page * model.pageSize) }
-            if model.raw.count >= count { return true }
-        }
+        guard resolveComposition() else { return true }
         if model.mode == .english { return false }
         if label.count == 1 {
             let marks = [

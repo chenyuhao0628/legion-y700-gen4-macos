@@ -398,8 +398,24 @@ uninstall_tool() {
         echo "请先在 EldenUnlock 中关闭管理员快捷验证，恢复系统授权规则。" >&2
         return 1
       fi
-      if [ -f /etc/pam.d/sudo_local ] && grep -q 'pam_elden' /etc/pam.d/sudo_local; then
-        echo "请先在 EldenUnlock 中关闭终端 sudo，保留现有 PAM 模块。" >&2
+      if ! run_root /bin/sh -c '
+        cd /etc/pam.d || exit 1
+        if [ ! -e sudo_local ] && [ ! -L sudo_local ]; then
+          # Confirm absence even if the metadata lookup failed.
+          files=$(/bin/ls -A1) || exit 1
+          printf "%s\n" "$files" | /usr/bin/grep -Fx sudo_local >/dev/null
+          [ "$?" -eq 1 ]
+          exit
+        fi
+        [ -f sudo_local ] || exit 1
+        /usr/bin/grep -F pam_elden sudo_local >/dev/null
+        case $? in
+          1) exit 0 ;;
+          0) echo "请先在 EldenUnlock 中关闭终端 sudo。" >&2 ;;
+          *) echo "无法读取 sudo_local。" >&2 ;;
+        esac
+        exit 1'; then
+        echo "已停止卸载，保留现有 PAM 模块。" >&2
         return 1
       fi
       echo "==> [unlock] 还原 AuthorizationDB 并卸载 EldenUnlock..."

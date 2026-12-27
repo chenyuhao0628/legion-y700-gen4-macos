@@ -36,9 +36,11 @@ inline NSDictionary *parse(const std::string &xml) {
     id value=[NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
     return [value isKindOfClass:NSDictionary.class] ? value : nil;
 }
-inline NSDictionary *readRight(NSString *name) {
+inline NSDictionary *readRight(NSString *name,OSStatus *status=nullptr) {
     CFDictionaryRef raw=nullptr;
-    if (AuthorizationRightGet(name.UTF8String,&raw)!=errAuthorizationSuccess)return nil;
+    OSStatus rc=AuthorizationRightGet(name.UTF8String,&raw);
+    if(status)*status=rc;
+    if(rc!=errAuthorizationSuccess)return nil;
     return CFBridgingRelease(raw);
 }
 inline bool same(NSDictionary *a,NSDictionary *b) {
@@ -48,12 +50,22 @@ inline NSData *encode(NSDictionary *v) {
     return [NSPropertyListSerialization dataWithPropertyList:v format:NSPropertyListXMLFormat_v1_0
         options:0 error:nil];
 }
+inline bool matches(NSString *right,NSDictionary *expected) {
+    OSStatus status;
+    NSDictionary *live=readRight(right,&status);
+    return expected ? same(live,expected) : status==errAuthorizationDenied;
+}
 inline bool change(NSString *right, NSDictionary *from, NSDictionary *to) {
-    NSDictionary *live=readRight(right);
-    if(from ? !same(live,from) : live!=nil)return false;
-    if(!runTask(@"/usr/bin/security",@[@"authorizationdb",to?@"write":@"remove",right],
-        to?encode(to):nil,nullptr))return false;
-    return to ? same(readRight(right),to) : readRight(right)==nil;
+    AuthorizationRef auth=nullptr;
+    if(AuthorizationCreate(nullptr,nullptr,kAuthorizationFlagDefaults,&auth)!=errAuthorizationSuccess)return false;
+    // Check immediately before the native call. AuthorizationDB has no conditional
+    // write, so other policy owners must serialize edits to the same rights.
+    bool ok=matches(right,from) &&
+        (to ? AuthorizationRightSet(auth,right.UTF8String,(__bridge CFDictionaryRef)to,nullptr,nullptr,nullptr)
+            : AuthorizationRightRemove(auth,right.UTF8String))==errAuthorizationSuccess &&
+        matches(right,to);
+    AuthorizationFree(auth,kAuthorizationFlagDefaults);
+    return ok;
 }
 inline NSDictionary *saved(NSString *right) {
     std::string xml;
@@ -68,7 +80,7 @@ inline bool managed(NSString *right) {
            same(readRight(branch(right,@"touch")),interactive(original));
 }
 // Restore the requested right before removing any delegates. A stale backup
-// can be recovered after a power loss. Never overwrite unrelated changes.
+// can be recovered after a power loss. Stop on a detected policy conflict.
 inline bool restore(NSString *right) {
     NSDictionary *original=saved(right);
     if(!original)return false;
@@ -76,7 +88,7 @@ inline bool restore(NSString *right) {
     for(NSString *kind in @[@"touch",@"native"]) {
         NSString *name=branch(right,kind);
         NSDictionary *expected=[kind isEqual:@"native"] ? original : interactive(original);
-        if(readRight(name) && !change(name,expected,nil))return false;
+        if(!matches(name,nil) && !change(name,expected,nil))return false;
     }
     return unlink(backup(right).c_str())==0;
 }
@@ -111,8 +123,14 @@ inline bool pending(NSString *group) {
     for(NSString *name in groups()[group])if(access(backup(name).c_str(),F_OK)==0)return true;
     return false;
 }
-inline bool active(NSString *group) {
-    for(NSString *name in groups()[group])if(!managed(name))return false;
-    return groups()[group].count>0;
+inline bool active(NSString *group,bool (*check)(NSString *)=managed) {
+    NSArray *names=groups()[group];
+    for(NSString *name in names)if(!check(name))return false;
+    return names.count>0;
+}
+inline bool eligibleRight(NSString *right,bool (*check)(NSString *)=managed) {
+    if([right isEqual:testRight()])return check(right);
+    NSString *group=category(right);
+    return group && active(group,check);
 }
 }

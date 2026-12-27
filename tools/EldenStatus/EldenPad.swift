@@ -27,6 +27,12 @@ struct PadGesture {
         }
     }
 
+    mutating func displayChanged() {
+        let suppress = canceled || ids != 0
+        self = Self()
+        canceled = suppress
+    }
+
     mutating func frame(_ p: CGPoint, ids mask:Int, now:Double, cancel:Bool=false) -> [Output] {
         let count = mask.nonzeroBitCount
         var out:[Output] = []
@@ -85,6 +91,18 @@ struct PadGesture {
     }
 }
 
+// Project into the closest actual display, including layouts with gaps.
+func pointerLocation(_ point:CGPoint, displays:[CGRect]) -> CGPoint {
+    var closest=point, distance=CGFloat.infinity
+    for screen in displays {
+        let x=min(screen.maxX-1,max(screen.minX,point.x))
+        let y=min(screen.maxY-1,max(screen.minY,point.y))
+        let d=hypot(x-point.x,y-point.y)
+        if d < distance { closest=CGPoint(x:x,y:y); distance=d }
+    }
+    return closest
+}
+
 final class PadDriver: NSObject, NSApplicationDelegate {
     private var device: IOHIDDevice?
     private var manager: IOHIDManager?
@@ -95,6 +113,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     private var down=false
     private var rotation=0
     private var bounds=CGRect.zero
+    private var displays=[CGRect]()
     private let source=CGEventSource(stateID:.hidSystemState)
     private var pos:CGPoint { CGEvent(source:nil)?.location ?? CGPoint(x:bounds.midX,y:bounds.midY) }
 
@@ -164,9 +183,18 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     @objc func stop() { releaseDevice(); NSApp.terminate(nil) }
     @objc func rotate() {
         if down {click(.leftMouseUp,.left,1); down=false}
-        gesture=PadGesture()
+        gesture.displayChanged()
         let d=CGMainDisplayID()
         bounds=CGDisplayBounds(d)
+        var count:UInt32=0
+        displays=[bounds]
+        if CGGetActiveDisplayList(0,nil,&count) == .success, count>0 {
+            var ids=[CGDirectDisplayID](repeating:0,count:Int(count))
+            let capacity=count
+            if CGGetActiveDisplayList(capacity,&ids,&count) == .success, count>0 {
+                displays=ids.prefix(Int(count)).map(CGDisplayBounds)
+            }
+        }
         rotation=(Int(CGDisplayRotation(d).rounded())+360)%360
     }
     private func click(_ type:CGEventType,_ button:CGMouseButton,_ count:Int) {
@@ -175,7 +203,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         e?.post(tap:.cghidEventTap)
     }
     private func move(_ point:CGPoint) {
-        let location=CGPoint(x:min(bounds.maxX-1,max(bounds.minX,point.x)),y:min(bounds.maxY-1,max(bounds.minY,point.y)))
+        let location=pointerLocation(point,displays:displays)
         let old=pos
         let e=CGEvent(mouseEventSource:source,mouseType:down ? .leftMouseDragged : .mouseMoved,mouseCursorPosition:location,mouseButton:.left)
         e?.setDoubleValueField(.mouseEventDeltaX,value:location.x-old.x)

@@ -5,7 +5,9 @@ import Combine
 @MainActor
 final class SettingsSession: ObservableObject {
     @Published private(set) var unlocked=false
+    @Published private(set) var renewalMessage=""
     private var token=""
+    private var pendingClose: Task<Void,Never>?
     private var expiration: Task<Void,Never>?
     private var epoch=0
 
@@ -14,8 +16,9 @@ final class SettingsSession: ObservableObject {
         expiration?.cancel()
         let notify=unlocked
         token=""
+        renewalMessage=""
         unlocked=false
-        if notify { Task.detached { _ = UnlockService.send("settings_close") } }
+        if notify { pendingClose=Task.detached { _ = UnlockService.send("settings_close") } }
     }
     private func renew() {
         expiration?.cancel()
@@ -29,12 +32,21 @@ final class SettingsSession: ObservableObject {
         let expired=Reply(ok:false,error:"session_expired")
         if !unlocked {
             guard !password.isEmpty else {return expired}
-            let reply=await Task.detached {UnlockService.send("settings_open",password:password)}.value
+            await pendingClose?.value
+            guard generation==epoch else {return expired}
+            pendingClose=nil
+            var reply=await Task.detached {UnlockService.send("settings_open",password:password)}.value
             guard generation==epoch else {return expired}
             guard reply.ok, let key=reply.settingsKey, key.count==64 else {return reply}
             token=key
+            reply.settingsKey=nil
+            var outcomes=[String]()
+            if let ok=reply.renewedSudo {outcomes.append(ok ? "sudo 人脸授权已恢复。" : "sudo 人脸授权恢复失败，请重新验证。")}
+            if let ok=reply.renewedAdmin {outcomes.append(ok ? "管理员人脸授权已恢复。" : "管理员人脸授权恢复失败，请重新验证。")}
+            renewalMessage=outcomes.joined(separator:"\n")
             unlocked=true
             renew()
+            if command=="settings_open" {return reply}
         }
         if command=="settings_open" {return Reply(ok:true)}
         let key=token

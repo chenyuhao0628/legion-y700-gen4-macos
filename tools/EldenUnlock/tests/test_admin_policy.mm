@@ -20,6 +20,10 @@ int main() { @autoreleasepool {
     assert(!compatible(bad));
     NSString *generic=category(@"system.privilege.admin");
     assert([generic isEqual:@"systemApps"]);
+    auto partial=[](NSString *name){return ![name isEqual:@"system.admin"];};
+    assert(!eligibleRight(@"system.privilege.admin",partial));
+    assert(eligibleRight(@"com.apple.desktopservices",partial));
+    assert(!eligibleRight(@"unlisted",partial));
     assert(!eligibleOrigin(generic,@"/usr/bin/security"));
     assert(!eligibleOrigin(generic,@"/Applications/Finder.app/Contents/MacOS/Finder"));
     assert(!eligibleOrigin(generic,@""));

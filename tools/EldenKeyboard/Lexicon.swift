@@ -27,6 +27,9 @@ struct Lexicon: Sendable {
             }
             index[code, default: []].append(Entry(word: String(parts[1]), frequency: freq))
         }
+        for code in index.keys {
+            index[code]?.sort { $0.frequency > $1.frequency }
+        }
         // The system word list stays on the Mac. Prefer everyday words when paths tie.
         let common =
             "hello world how are you thank thanks good morning night sorry yes please okay apple mac keyboard love welcome great nice today tomorrow home work time happy birthday friend about test help have what where when would could should this that there from input phone computer text message swipe quick brown fox jump over lazy dog code swift"

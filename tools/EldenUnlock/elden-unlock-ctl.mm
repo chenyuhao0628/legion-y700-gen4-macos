@@ -186,10 +186,10 @@ int main(int argc, char **argv) {
         if (interactive) {
             if (argc != 4 || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 2;
             if (isAuthDbEnabled() || access(kVaultPath, F_OK) == 0) {
-                fprintf(stderr, "已存在解锁配置。首次录入向导不会覆盖它。\\n");
+                fprintf(stderr, "已存在解锁配置。首次录入向导不会覆盖它。\n");
                 return 1;
             }
-            fprintf(stderr, "按划过顺序输入 4–9 个不同的编号，跨过的中点会自动加入。输入不会显示。\\n\\n  0   1   2\\n  3   4   5\\n  6   7   8\\n\\n");
+            fprintf(stderr, "按划过顺序输入 4–9 个不同的编号，跨过的中点会自动加入。输入不会显示。\n\n  0   1   2\n  3   4   5\n  6   7   8\n\n");
             auto capture = [](const char *prompt, std::string &out) {
                 char buf[64] = {};
                 bool ok = readpassphrase(prompt, buf, sizeof(buf), RPP_REQUIRE_TTY) != nullptr;
@@ -210,7 +210,7 @@ int main(int argc, char **argv) {
                 !capture("再次输入图案：", confirm) || confirm != rawSecret) {
                 secureZeroString(rawSecret);
                 secureZeroString(confirm);
-                fprintf(stderr, "格式不正确或两次图案不同。未保存。\\n");
+                fprintf(stderr, "格式不正确或两次图案不同。未保存。\n");
                 return 2;
             }
             secureZeroString(confirm);
