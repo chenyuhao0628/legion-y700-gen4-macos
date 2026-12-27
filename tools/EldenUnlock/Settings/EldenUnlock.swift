@@ -11,8 +11,9 @@ struct UnlockApp: App {
         }
     }
     var body: some Scene {
-        Window("解锁设置", id: "unlock") {
-            UnlockHome()
+        Window(CommandLine.arguments.contains("--sudo") ? "EldenUnlock · sudo" : "解锁设置", id: "unlock") {
+            if CommandLine.arguments.contains("--sudo") { TerminalPrompt() }
+            else { UnlockHome() }
         }.windowResizability(.contentSize)
     }
 }
@@ -82,8 +83,9 @@ private struct UnlockHome: View {
                             !pattern ? "请先设置手势密码" : !available ? "未安装人脸识别组件" : "录入后，唤醒时看向前摄即可",
                             face ? "移除…" : "录入…", disabled: !pattern || (!face && !available))
                     } header: { Text("解锁方式") } footer: {
-                        Text("这些方式仅适用于 EldenUnlock 登录窗口。系统授权和终端仍需账户密码。")
+                        Text("人脸仅用于登录窗口。敏感操作需要你主动验证。")
                     }
+                    AuthorizationSettings(state:s,refresh:refresh)
                     if s.authdbEnabled != true {
                         Text("登录窗口插件尚未启用。保存设置不会自动启用或替换系统登录窗口。")
                             .foregroundStyle(.orange)
@@ -96,7 +98,7 @@ private struct UnlockHome: View {
             } else { ProgressView("正在读取解锁设置…") }
         }
         .formStyle(.grouped)
-        .frame(width: 492, height: 356)
+        .frame(width: 492, height: 480)
         .toolbar {
             Button("刷新", systemImage:"arrow.clockwise") { refresh() }.help("刷新解锁状态")
         }
@@ -167,35 +169,6 @@ private struct SetupSheet: View {
         }
     }
 
-    private var keypad: some View {
-        VStack(spacing: 10) {
-            Text(String(repeating:"●", count:digits.count)).font(.title2).tracking(7).frame(height:26)
-                .accessibilityLabel("已输入 \(digits.count) 位")
-            Grid(horizontalSpacing:10, verticalSpacing:8) {
-                ForEach(0..<4) { r in
-                    GridRow {
-                        ForEach(0..<3) { c in
-                            let n = r * 3 + c + 1
-                            Button {
-                                if n == 10 { if !digits.isEmpty { digits.removeLast() } }
-                                else if n == 12 { accept(digits) }
-                                else if digits.count < 8 { digits += String(n == 11 ? 0 : n) }
-                            } label: {
-                                Group {
-                                    if n == 10 { Image(systemName:"delete.left").accessibilityLabel("退格") }
-                                    else if n == 12 { Image(systemName:"arrow.right").accessibilityLabel("继续") }
-                                    else { Text(String(n == 11 ? 0 : n)) }
-                                }.font(.title2).frame(width:64,height:39)
-                            }
-                            .buttonStyle(.glass)
-                            .disabled(n == 12 ? digits.count < 4 : n == 10 ? digits.isEmpty : digits.count >= 8)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     var body: some View {
         VStack(spacing:10) {
             Text(op.title).font(.title2.bold())
@@ -218,7 +191,7 @@ private struct SetupSheet: View {
                 Button("验证并保存") { submit(first) }.disabled(password.isEmpty)
                     .buttonStyle(.borderedProminent).controlSize(.large)
             } else if op == .pin {
-                keypad
+                UnlockDigits(digits:$digits,accept:accept)
             } else {
                 if op == .enroll {
                     Text("录入时需轻转头。日常解锁无需转头，照片或视频可能骗过前摄。")

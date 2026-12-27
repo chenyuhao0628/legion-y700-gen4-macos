@@ -7,10 +7,13 @@ struct Reply: Decodable, Sendable {
     var error: String?
     var pinEnabled, patternEnabled, faceAvailable, faceEnrolled, faceReady: Bool?
     var authdbEnabled, vaultCorrupt: Bool?
+    var sudoEnabled, sudoAvailable, sudoConflict: Bool?
+    var terminal: String?
     var cooldownRemaining: Int?
 
     var message: String {
         switch error {
+        case "sudo_config": return "无法安全更新 sudo 配置，已保留原文件。"
         case "wrong_password": return "账户密码不正确，请重试。"
         case "wrong_secret": return "图案不匹配，请重新绘制。"
         case "locked_out": return "请稍后再试，或先用系统密码登录。"
