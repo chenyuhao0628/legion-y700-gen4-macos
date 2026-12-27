@@ -1017,7 +1017,10 @@ def build_system_disk_macos(
         # Read original Apple template plists for seed_settings.py
         tmpl_root = mnt_sys / "System/Library/Templates/Data"
         originals: dict[str, bytes] = {}
-        for rel in (seed_mod.USERS, seed_mod.STAFF, seed_mod.ADMIN, seed_mod.LOGIN, seed_mod.DISABLED, seed_mod.SETUP):
+        # upstream 972bd2b8 (part of v0.17.0) dropped seed.SETUP; only read it where the module still defines it
+        for rel in (seed_mod.USERS, seed_mod.STAFF, seed_mod.ADMIN, seed_mod.LOGIN, seed_mod.DISABLED) + (
+            (seed_mod.SETUP,) if hasattr(seed_mod, "SETUP") else ()
+        ):
             p = tmpl_root / rel
             if p.is_file():
                 originals[rel] = p.read_bytes()
