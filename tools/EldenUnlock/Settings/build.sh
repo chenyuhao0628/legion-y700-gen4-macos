@@ -7,7 +7,7 @@ icons=$(mktemp -d)
 trap 'rm -rf "$icons"' EXIT
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons/AppIcon.iconset"
 swiftc -O -parse-as-library -target arm64-apple-macos26.0 \
-    "$here/Authorization.swift" "$here/EldenUnlock.swift" "$here/UnlockService.swift" "$here/../Plugin/EldenPatternGridView.swift" \
+    "$here/Authorization.swift" "$here/EldenUnlock.swift" "$here/UnlockService.swift" "$here/../Plugin/EldenFaceIndicator.swift" "$here/../Plugin/EldenPatternGridView.swift" \
     -o "$app/Contents/MacOS/EldenUnlock"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

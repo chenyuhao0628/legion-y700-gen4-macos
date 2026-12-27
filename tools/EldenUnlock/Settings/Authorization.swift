@@ -69,19 +69,33 @@ struct TerminalPrompt: View {
     @State private var busy = false
     @State private var error = ""
     @State private var scanning = false
+    @State private var faceResult: Date?
+    @State private var matched = false
+    @State private var leaving = false
+    @Environment(\.accessibilityReduceMotion) private var reduced
     private let parent = getppid()
     private func face() {
         guard !busy else { return }
+        faceResult=nil; matched=false; leaving=false
         busy=true; scanning=true; digits=""; error=""
         Task {
             let reply=await Task.detached { UnlockService.send("sudo_face_scan") }.value
             guard scanning, parent==getppid(), NSApp.isActive else { cancel() }
+            matched=reply.ok
+            faceResult=Date()
             if reply.ok {
+                try? await Task.sleep(for:.milliseconds(reduced ? 220 : 430))
+                if !reduced {
+                    withAnimation(.easeOut(duration:0.14)) { leaving=true }
+                    try? await Task.sleep(for:.milliseconds(145))
+                }
+                guard scanning, parent==getppid(), NSApp.isActive, !Task.isCancelled else { cancel() }
                 // Complete only the still-live, foreground request the user tapped.
                 let approval=await Task.detached { UnlockService.send("sudo_face_confirm") }.value
                 if approval.ok { exit(0) }
                 cancel()
             }
+            try? await Task.sleep(for:.milliseconds(reduced ? 240 : 810))
             busy=false; scanning=false; error=reply.message
         }
     }
@@ -107,8 +121,9 @@ struct TerminalPrompt: View {
                 Label("sudo 请求管理员权限",systemImage:"terminal").font(.title2.bold())
                 Text("本机终端  ·  " + (s.terminal ?? "")).foregroundStyle(.secondary)
                 if scanning {
-                    Image(systemName:"faceid").font(.system(size:52)).foregroundStyle(.teal)
-                    Text("正在识别人脸，通过后将批准本次 sudo…")
+                    EldenFaceIndicator(side:98, inset:20, resultAt:faceResult, matched:matched)
+                        .frame(width:160, height:138).clipped()
+                    Text(faceResult == nil ? "识别通过后将批准本次 sudo" : matched ? "验证通过" : "识别未通过")
                 } else {
                     Text("仅在刚刚发起命令时验证，输入完成即批准。").font(.callout)
                     if s.pinEnabled == true && s.patternEnabled == true {
@@ -137,6 +152,7 @@ struct TerminalPrompt: View {
             } else { ProgressView() }
         }
         .padding(22).frame(width:398,height:524)
+        .opacity(leaving ? 0 : 1)
         .disabled(busy && !scanning)
         .task {
             let value=await Task.detached { UnlockService.send("sudo_status") }.value
