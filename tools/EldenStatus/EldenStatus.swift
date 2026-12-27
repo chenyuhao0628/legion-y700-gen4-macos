@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v3.2.1 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
+// EldenStatus.app v3.3.1 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
@@ -8,6 +8,8 @@ import AppKit
 import Darwin
 import Foundation
 import IOKit
+import IOKit.hid
+import CoreServices
 import QuartzCore
 import SystemConfiguration
 import notify
@@ -1806,6 +1808,368 @@ private final class StatusPreferences: NSObject {
     }
 }
 
+// MARK: - Erhai power key
+// Sm8750Policy handles short taps itself. HID Power goes down after 1500 ms.
+// Keep the two actions mutually exclusive, even if the main queue is busy.
+private struct PowerGesture {
+    static let menuDelay = 1.25
+    enum Action: Equatable { case none, cue, siri, menu }
+    private(set) var start: TimeInterval?
+    private var assistant = false
+    private var shown = false
+
+    mutating func down(at time: TimeInterval, siri: Bool) -> Action {
+        guard start == nil else { return .none }
+        start = time
+        assistant = siri
+        return siri ? .cue : .none
+    }
+
+    mutating func deadline() -> Action {
+        guard start != nil, !shown else { return .none }
+        shown = true
+        return .menu
+    }
+
+    mutating func up(at time: TimeInterval, siri: Bool) -> Action {
+        defer { self = Self() }
+        guard let start, time >= start, !shown else { return .none }
+        if time - start >= Self.menuDelay { return .menu }
+        // Ignore the instantaneous down/up fallback when the policy declines a tap.
+        return assistant && siri && time - start >= 0.025 ? .siri : .none
+    }
+}
+
+// hidutil operates on the event service, after the raw input callback. Suppress
+// loginwindow's default sleep action only on this consumer-control device.
+private enum PowerMapping {
+    private static let match = #"{"VendorID":6900,"ProductID":20546,"Transport":"SPMI","PrimaryUsagePage":12,"PrimaryUsage":1}"#
+    private static let rules = #"{"UserKeyMapping":[{"HIDKeyboardModifierMappingSrc":0xC00000030,"HIDKeyboardModifierMappingDst":0x700000000}]}"#
+    enum State { case empty, ours, other }
+    static func state(_ output: String?) -> State {
+        guard let compact = output?.filter({ !$0.isWhitespace }),
+              compact.hasPrefix("RegistryIDKeyValue"),
+              let index = compact.range(of:"UserKeyMapping"),
+              UInt64(compact["RegistryIDKeyValue".endIndex..<index.lowerBound], radix:16) != nil else { return .other }
+        switch compact[index.upperBound...] {
+        case "(null)", "()": return .empty
+        case "({HIDKeyboardModifierMappingDst=30064771072;HIDKeyboardModifierMappingSrc=51539607600;})",
+             "({HIDKeyboardModifierMappingSrc=51539607600;HIDKeyboardModifierMappingDst=30064771072;})": return .ours
+        default: return .other
+        }
+    }
+
+    private static func property(_ operation: String, _ value: String) -> String? {
+        let p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath:"/usr/bin/hidutil")
+        p.arguments = ["property","--matching",match,operation,value]
+        p.standardOutput = pipe
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return p.terminationStatus == 0 ? String(data:data, encoding:.utf8) : nil
+    }
+
+    static func install() -> Bool {
+        switch state(property("--get","UserKeyMapping")) {
+        case .ours: return true
+        case .empty: return state(property("--set",rules)) == .ours
+        case .other: return false // Never replace another mapping.
+        }
+    }
+
+    static func restore() {
+        if state(property("--get","UserKeyMapping")) == .ours {
+            _ = property("--set",#"{"UserKeyMapping":[]}"#)
+        }
+    }
+}
+
+@MainActor
+private final class PowerButton: NSButton {
+    private let glyph = NSImageView()
+    private let caption = Theme.label("", size:18, weight:.medium, color:.white)
+
+    init(_ name: String, symbol: String, tag: Int, target: AnyObject, action: Selector) {
+        super.init(frame:.zero)
+        self.tag = tag
+        self.target = target
+        self.action = action
+        title = ""
+        isBordered = false
+        focusRingType = .none
+        setAccessibilityLabel(name)
+        glyph.image = Theme.symbol(symbol,size:tag == 0 ? 22 : 43,weight:.medium)
+        glyph.imageScaling = .scaleProportionallyUpOrDown
+        glyph.contentTintColor = tag == 2 ? .systemRed : .white
+        caption.stringValue = name
+        caption.alignment = .center
+        addSubview(glyph)
+        addSubview(caption)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    private var disk: NSRect {
+        let size = bounds.height - (tag == 0 ? 30 : 42)
+        return NSRect(x:(bounds.width-size)/2,y:bounds.height-size,width:size,height:size)
+    }
+    override func layout() {
+        super.layout()
+        let pad = disk.width * 0.28
+        glyph.frame = disk.insetBy(dx:pad,dy:pad)
+        caption.font = .systemFont(ofSize:tag == 0 ? 15 : 18, weight:.medium)
+        caption.frame = NSRect(x:0,y:0,width:bounds.width,height:tag == 0 ? 22 : 26)
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let circle = NSBezierPath(ovalIn:disk.insetBy(dx:1,dy:1))
+        NSColor.white.withAlphaComponent(isHighlighted ? 0.32 : 0.13).setFill()
+        circle.fill()
+        NSColor.white.withAlphaComponent(0.22).setStroke()
+        circle.lineWidth = 1
+        circle.stroke()
+    }
+}
+
+@MainActor
+private final class PowerSurface: NSVisualEffectView {
+    private let shade = NSView()
+    private var choices: [PowerButton] = []
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { window?.orderOut(nil) }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return hit === shade ? self : hit
+    }
+    func configure(_ buttons: [PowerButton]) {
+        material = .fullScreenUI
+        blendingMode = .behindWindow
+        state = .active
+        appearance = NSAppearance(named:.darkAqua)
+        shade.wantsLayer = true
+        shade.layer?.backgroundColor = NSColor(white:0.025,alpha:0.52).cgColor
+        addSubview(shade)
+        choices = buttons
+        buttons.forEach { addSubview($0) }
+        needsLayout = true
+    }
+    override func layout() {
+        super.layout()
+        shade.frame = bounds
+        guard choices.count == 3 else { return }
+        let d = min(124, bounds.width * 0.26, bounds.height * 0.23)
+        let w = max(102, d+8)
+        let gap = min(112, max(16, bounds.width * 0.12))
+        let middle = bounds.midY + min(30, bounds.height * 0.06)
+        let cancel = min(64, bounds.height * 0.13)
+        for (i,b) in choices.enumerated() {
+            let frame: NSRect
+            if i == 2 {
+                frame = NSRect(x:bounds.midX-54,y:min(86, bounds.height * 0.095),width:108,height:cancel+30)
+            } else {
+                let x = bounds.midX + (i == 0 ? -gap/2-w : gap/2)
+                frame = NSRect(x:x,y:middle-(d+42)/2,width:w,height:d+42)
+            }
+            if b.frame != frame.integral { b.frame = frame.integral }
+        }
+    }
+}
+
+@MainActor
+private final class PowerPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { orderOut(nil) }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+@MainActor
+private final class PowerHold: NSObject {
+    private let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+    private var monitoring = false
+    private var mapped = false
+    private var gesture = PowerGesture()
+    private var timer: Timer?
+    private var menu: PowerPanel?
+    var desktop: () -> Bool = { false }
+    var closePopover: () -> Void = {}
+    private let assistant = UserDefaults(suiteName:"com.apple.assistant.support")
+    private var siriEnabled: Bool {
+        assistant?.bool(forKey:"Assistant Enabled") == true &&
+        FileManager.default.fileExists(atPath:"/System/Applications/Siri.app")
+    }
+    private var available: Bool {
+        guard desktop(), let d = CGSessionCopyCurrentDictionary() as? [String:Any] else { return false }
+        return d[kCGSessionOnConsoleKey as String] as? Bool == true &&
+               d[kCGSessionLoginDoneKey as String] as? Bool == true &&
+               d["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
+    func start() {
+        let policy = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Policy"))
+        guard policy != IO_OBJECT_NULL else { return }
+        IOObjectRelease(policy)
+        let match: [String:Any] = [kIOHIDVendorIDKey:0x1af4, kIOHIDProductIDKey:0x5042,
+            kIOHIDTransportKey:"SPMI", kIOHIDPrimaryUsagePageKey:12, kIOHIDPrimaryUsageKey:1]
+        IOHIDManagerSetDeviceMatching(manager, match as CFDictionary)
+        IOHIDManagerSetInputValueMatching(manager,
+            [kIOHIDElementUsagePageKey:12,kIOHIDElementUsageKey:48] as CFDictionary)
+        IOHIDManagerRegisterInputValueCallback(manager, { context,result,_,value in
+            guard result == kIOReturnSuccess, let context else { return }
+            let el = IOHIDValueGetElement(value)
+            guard IOHIDElementGetUsagePage(el) == 12, IOHIDElementGetUsage(el) == 48 else { return }
+            let pressed = IOHIDValueGetIntegerValue(value) != 0
+            MainActor.assumeIsolated {
+                Unmanaged<PowerHold>.fromOpaque(context).takeUnretainedValue().receive(pressed)
+            }
+        }, Unmanaged.passUnretained(self).toOpaque())
+        IOHIDManagerScheduleWithRunLoop(manager,CFRunLoopGetMain(),CFRunLoopMode.commonModes.rawValue)
+        monitoring = true
+        guard IOHIDManagerOpen(manager,0) == kIOReturnSuccess,
+              let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>, devices.count == 1 else {
+            stop()
+            return
+        }
+        NotificationCenter.default.addObserver(self,selector:#selector(displayChanged(_:)),
+            name:NSApplication.didChangeScreenParametersNotification,object:nil)
+        mapped = PowerMapping.install()
+        if !mapped { NSLog("EldenStatus: Erhai power key mapping unavailable, leaving macOS in control") }
+    }
+
+    func stop() {
+        reset()
+        guard monitoring else { return }
+        IOHIDManagerRegisterInputValueCallback(manager,nil,nil)
+        IOHIDManagerUnscheduleFromRunLoop(manager,CFRunLoopGetMain(),CFRunLoopMode.commonModes.rawValue)
+        IOHIDManagerClose(manager,0)
+        NotificationCenter.default.removeObserver(self)
+        monitoring = false
+        if mapped { PowerMapping.restore(); mapped = false }
+    }
+
+    func reset() {
+        timer?.invalidate()
+        timer = nil
+        gesture = PowerGesture()
+        menu?.orderOut(nil)
+    }
+
+    private func receive(_ pressed: Bool) {
+        guard mapped, available else { reset(); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if pressed {
+            guard gesture.start == nil else { return }
+            let action = gesture.down(at:now, siri:siriEnabled)
+            let t = Timer(fire:Date(timeIntervalSinceNow:PowerGesture.menuDelay),interval:0,repeats:false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.gesture.start == now else { return }
+                    guard self.available else { self.reset(); return }
+                    self.performGesture(self.gesture.deadline())
+                }
+            }
+            timer = t
+            RunLoop.main.add(t,forMode:.common)
+            performGesture(action)
+        } else {
+            timer?.invalidate()
+            timer = nil
+            performGesture(gesture.up(at:now, siri:siriEnabled))
+        }
+    }
+
+    private func performGesture(_ action: PowerGesture.Action) {
+        switch action {
+        case .none: break
+        case .cue: pulse(2)
+        case .siri:
+            menu?.orderOut(nil)
+            closePopover()
+            NSWorkspace.shared.open(URL(fileURLWithPath:"/System/Applications/Siri.app"))
+        case .menu:
+            closePopover()
+            pulse(3)
+            let panel = menu ?? makeMenu()
+            menu = panel
+            guard let screen = NSScreen.main else { return }
+            panel.setFrame(screen.frame,display:true)
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.35) { [weak panel] in
+                guard let panel, panel.isVisible else { return }
+                NSLog("EldenStatus power menu visible %d x %d, on screen %d",
+                      Int(panel.frame.width),Int(panel.frame.height),panel.occlusionState.contains(.visible) ? 1 : 0)
+            }
+        }
+    }
+
+    private func pulse(_ preset: Int) {
+        DispatchQueue.global(qos:.userInitiated).async {
+            let service = IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("ErhaiButtons"))
+            guard service != IO_OBJECT_NULL else { return }
+            defer { IOObjectRelease(service) }
+            _ = IORegistryEntrySetCFProperties(service,["elden-haptic-pulse":NSNumber(value:preset)] as NSDictionary)
+        }
+    }
+
+    func makeMenu() -> PowerPanel {
+        let bounds = NSScreen.main?.frame ?? NSRect(x:0,y:0,width:800,height:600)
+        let panel = PowerPanel(contentRect:bounds, styleMask:[.borderless,.nonactivatingPanel], backing:.buffered, defer:false)
+        panel.title = "电源"
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.isReleasedWhenClosed = false
+        panel.hasShadow = false
+        // Keep the overlay visible when Siri or a foreground app reclaims focus.
+        // Only explicit dismissal or a session/display transition should close it.
+        panel.hidesOnDeactivate = false
+        panel.canBecomeVisibleWithoutLogin = false
+        panel.level = NSWindow.Level(rawValue:Int(CGWindowLevelForKey(.assistiveTechHighWindow))+3)
+        panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle]
+        let surface = PowerSurface(frame:NSRect(origin:.zero,size:bounds.size))
+        let restart = PowerButton("重新启动",symbol:"arrow.clockwise",tag:1,target:self,action:#selector(requestDialog(_:)))
+        let shutdown = PowerButton("关机",symbol:"power",tag:2,target:self,action:#selector(requestDialog(_:)))
+        let cancel = PowerButton("取消",symbol:"xmark",tag:0,target:panel,action:#selector(NSResponder.cancelOperation(_:)))
+        cancel.keyEquivalent = "\u{1b}"
+        surface.configure([restart,shutdown,cancel])
+        panel.contentView = surface
+        return panel
+    }
+
+    @objc private func displayChanged(_ notification: Notification) {
+        guard let menu, menu.isVisible else { return }
+        guard available, let screen = NSScreen.main else { reset(); return }
+        menu.setFrame(screen.frame,display:true)
+    }
+
+    @objc private func requestDialog(_ sender: NSButton) {
+        guard let menu, sender.window === menu, menu.isVisible, available, gesture.start == nil,
+              sender.tag == 1 || sender.tag == 2 else { return }
+        menu.orderOut(nil)
+        let eventID = sender.tag == 1 ? kAEShowRestartDialog : kAEShowShutdownDialog
+        do {
+            try Self.dialog(eventID).sendEvent(options:[.noReply],timeout:2)
+        } catch {
+            let alert = NSAlert(error:error)
+            alert.messageText = "无法打开系统确认窗口"
+            alert.informativeText = "请通过苹果菜单选择“重新启动”或“关机”。"
+            alert.runModal()
+        }
+    }
+
+    // Request only the normal loginwindow confirmation. Never send an immediate
+    // shutdown/restart or a timed power-off, even if the button is held forever.
+    static func dialog(_ eventID: OSType) -> NSAppleEventDescriptor {
+        var psn = ProcessSerialNumber(highLongOfPSN:0,lowLongOfPSN:UInt32(kSystemProcess))
+        let target = NSAppleEventDescriptor(descriptorType:DescType(typeProcessSerialNumber),
+            bytes:&psn,length:MemoryLayout<ProcessSerialNumber>.size)
+        return NSAppleEventDescriptor(eventClass:AEEventClass(kCoreEventClass),eventID:AEEventID(eventID),
+            targetDescriptor:target,returnID:AEReturnID(kAutoGenerateReturnID),transactionID:AETransactionID(kAnyTransactionID))
+    }
+}
+
 // MARK: - Application Delegate
 
 @MainActor
@@ -1820,6 +2184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var closingEventTime: TimeInterval = -1
     private var displaySleeping = false
     private var sessionActive = true
+    private let powerHold = PowerHold()
     private let preferences = StatusPreferences()
     private var barWidth: CGFloat = 0
     private var lifecycleObservers: [NSObjectProtocol] = []
@@ -1827,6 +2192,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         EldenLockManager.shared.start()
+        powerHold.desktop = { [weak self] in
+            guard let self else { return false }
+            return self.sessionActive && !self.displaySleeping
+        }
+        powerHold.closePopover = { [weak self] in self?.closePanel() }
+        powerHold.start()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
@@ -1913,18 +2284,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for obs in lifecycleObservers { wsnc.removeObserver(obs) }
         lifecycleObservers.removeAll()
         removePanelMonitors()
+        powerHold.stop()
         EldenLockManager.shared.stop()
     }
 
     private func setPollingSuspended(displaySleep: Bool) {
-        if displaySleep { closePanel() }
+        if displaySleep { powerHold.reset(); closePanel() }
         displaySleeping = displaySleep
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
     }
 
     private func setSessionActive(_ active: Bool) {
-        if !active { closePanel() }
+        if !active { powerHold.reset(); closePanel() }
         sessionActive = active
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
