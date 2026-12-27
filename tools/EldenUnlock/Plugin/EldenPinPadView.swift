@@ -458,7 +458,6 @@ struct EldenUnlockRootView: View {
         }
     }
 
-    @State private var faceAction = ""
     @State private var faceResultAt: Date?
     @State private var faceMatched = false
     @State private var faceScanning = false
@@ -493,7 +492,7 @@ struct EldenUnlockRootView: View {
 
     private func tryFace() {
         guard status.faceReady, !faceScanning, !isVerifying, !isUnlocked, cooldownSec == 0,
-              !forceNative, faceAction.isEmpty, mode == .pattern else { return }
+              !forceNative, mode == .pattern else { return }
         faceTried = true
         faceScanning = true
         faceInfo = ""
@@ -563,22 +562,8 @@ struct EldenUnlockRootView: View {
             HStack(spacing:10) {
                 if faceScanning {
                     pillButton(symbol:"xmark",title:"停止识别") { cancelFace() }
-                } else if !faceAction.isEmpty {
-                    pillButton(symbol:"xmark",title:"取消") {
-                        faceAction = ""; faceInfo = ""
-                    }
-                } else {
-                    if status.faceReady {
-                        pillButton(symbol:"faceid",title:"人脸解锁") { tryFace() }
-                    }
-                    pillButton(symbol:status.faceEnrolled ? "trash" : "person.crop.circle.badge.plus",
-                               title:status.faceEnrolled ? "移除人脸" : "录入人脸") {
-                        faceTried = true
-                        bannerMessage = ""
-                        faceResultAt = nil
-                        faceAction = status.faceEnrolled ? "remove" : "enroll"
-                        faceInfo = status.faceEnrolled ? "画图案确认移除人脸" : "画图案后看向前摄并轻转头 · 2D 识别可能被影像骗过"
-                    }
+                } else if status.faceReady {
+                    pillButton(symbol:"faceid",title:"人脸解锁") { tryFace() }
                 }
             }.disabled(isVerifying || cooldownSec>0)
         }
@@ -590,14 +575,10 @@ struct EldenUnlockRootView: View {
         let patStr = nodes.map(String.init).joined(separator: "-")
         isVerifying = true
         cancelFace()
-        let operation = faceAction
-        let value = operation.isEmpty ? patStr : "face:" + operation + ":" + patStr
-        if operation == "enroll" { faceInfo = "正在录入人脸" }
-        onVerifyPattern(value) { ok, errCode, failCnt, cdRem, triesLeft, forceNat in
+        onVerifyPattern(patStr) { ok, errCode, failCnt, cdRem, triesLeft, forceNat in
             if handleTransition(errCode) { return }
             isVerifying = false
             if ok { isUnlocked = true; bannerMessage = ""; return }
-            faceAction = ""
             faceInfo = ""
             if errCode?.hasPrefix("face_") == true { faceFailure(errCode); return }
             handleAuthFailure(errCode: errCode, failCnt: Int(failCnt), cdRem: Int(cdRem),
@@ -686,7 +667,7 @@ struct EldenUnlockRootView: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .overlay(alignment: .top) {
                 if mode == .pattern && !forceNative &&
-                    (faceScanning || faceResultAt != nil || (faceAction == "enroll" && isVerifying)) {
+                    (faceScanning || faceResultAt != nil) {
                     EldenFaceIndicator(side: indicatorSide(geo.size), inset: indicatorInset(geo.size),
                                        resultAt: faceResultAt, matched: faceMatched)
                         .padding(.top, indicatorInset(geo.size))
@@ -702,7 +683,7 @@ struct EldenUnlockRootView: View {
             wakeForFace()
         }
         .onDisappear { watchingFace = false; cancelFace() }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in cancelFace(); faceTried = false; faceAction = ""; faceInfo = "" }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in cancelFace(); faceTried = false; faceInfo = "" }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidWakeNotification)) { _ in wakeForFace() }
         .onReceive(clockTimer) { t in
             now = t
@@ -975,7 +956,7 @@ struct EldenUnlockRootView: View {
                     }
                 } else if mode == .pattern && status.pinEnabled {
                     pillButton(symbol: "circle.grid.3x3.fill", title: "PIN 解锁") {
-                        cancelFace(); faceAction = ""; faceInfo = ""
+                        cancelFace(); faceInfo = ""
                         mode = .pin
                     }
                 }
@@ -1014,7 +995,7 @@ struct EldenUnlockRootView: View {
             } else {
                 pillButton(symbol: "keyboard", title: "使用系统密码") {
                     enteredPin = ""
-                    cancelFace(); faceAction = ""; faceInfo = ""
+                    cancelFace(); faceInfo = ""
                     mode = .nativePassword
                 }
             }

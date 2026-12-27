@@ -10,7 +10,7 @@ The script checks the downloaded model and header digests, runs a synthetic temp
 
 ## Use and limitations
 
-On the pattern screen select 录入人脸 and authenticate with the existing pattern, then look at the front camera and turn slightly. No other person should be in frame. Remove via 停止识别 → 移除人脸 and confirm with the pattern. Use the pattern or system password if the camera fails. Remove enrollment before replacing the pattern or changing the account password, then enroll again.
+Open EldenUnlock in Applications. Set a pattern first if needed, then choose 人脸解锁 → 录入 and draw the existing pattern. Look at the front camera and turn slightly. No other person should be in frame. Remove via EldenUnlock → 人脸解锁 → 移除 and confirm with the pattern. Use the pattern or system password if the camera fails. Remove enrollment before replacing the pattern or changing the account password, then enroll again.
 
 The worker handles front-camera frames in memory. The daemon stores the encrypted 128-float template in root-only face-v1.json bound to the current pattern slot. After pattern authentication it holds a derived key and reference in locked memory for up to 12 hours. A daemon restart or three mismatches ends that session. Removing the worker alone does not delete the template. A successful match authorizes the existing login path. It does not authenticate sudo, Keychain, FileVault or app prompts.
 

@@ -457,8 +457,6 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
 
         auto onVerifyPin = makeVerifyBlock("verify_pin", "pin");
         auto pattern=makeVerifyBlock("verify_pattern","pattern");
-        auto enroll=makeVerifyBlock("face_enroll","pattern_enrollment");
-        auto remove=makeVerifyBlock("face_remove","pattern_removal");
         auto face=makeVerifyBlock("verify_face","face");
         auto onVerifyPattern=^(NSString *value,EldenUnlockVerifyCallback done) {
             if([value isEqualToString:@"face:cancel"]) {
@@ -468,8 +466,6 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
                     daemonRpc(R"({"cmd":"face_cancel"})",reply);
                 });
             } else if([value isEqualToString:@"face:match"]) face(@"",done);
-            else if([value hasPrefix:@"face:enroll:"]) enroll([value substringFromIndex:12],done);
-            else if([value hasPrefix:@"face:remove:"]) remove([value substringFromIndex:12],done);
             else pattern(value,done);
         };
 

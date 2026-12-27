@@ -628,9 +628,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         ++faceCancel;
         return "{\"ok\":true}";
     }
-    const bool enroll=cmd=="face_enroll" || cmd=="settings_enroll";
-    const bool remove=cmd=="face_remove" || cmd=="settings_remove";
-    if(!management && (enroll || remove || cmd=="verify_face")){
+    const bool enroll=cmd=="settings_enroll";
+    const bool remove=cmd=="settings_remove";
+    if(cmd=="verify_face"){
         if(!login)return errJson("unauthorized");
         if(!faceVisible())return errJson("face_cancel");
     }
@@ -810,7 +810,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 faceSession.clear();
                 if(unlink(kFacePath)!=0 && errno!=ENOENT)rc=20;
             } else {
-                if(enroll)rc=addFace(env,plainPass,token,management ? peer.uid : 0,peer.socketFd);
+                if(enroll)rc=addFace(env,plainPass,token,peer.uid,peer.socketFd);
                 if(rc==0 && access(kFacePath,R_OK)==0 && !faceSession.arm(env,canonical,plainPass) && enroll)rc=20;
             }
             if(rc){
