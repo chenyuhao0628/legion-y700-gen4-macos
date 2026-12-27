@@ -2050,38 +2050,6 @@ private enum InputFocus {
     }
 }
 
-// Auto-opened windows follow focus. A manually opened keyboard stays pinned,
-// and a dismissed one stays down until focus moves to a different control.
-private struct FocusPolicy<Element: Equatable> {
-    enum Action { case show, hide, none }
-    private var current: Element?
-    private var dismissed: Element?
-    private var automatic = false
-    private var missed = 0
-
-    mutating func manualHide() {
-        dismissed = current
-        automatic = false
-    }
-    mutating func reset() -> Action {
-        let close = automatic
-        self = Self()
-        return close ? .hide : .none
-    }
-    mutating func update(_ field: Element?, visible: Bool) -> Action {
-        guard let field else {
-            missed += 1
-            return missed >= 2 ? reset() : .none
-        }
-        missed = 0
-        if current != field { dismissed = nil }
-        current = field
-        guard !visible, dismissed != field else { return .none }
-        automatic = true
-        return .show
-    }
-}
-
 @main
 @MainActor
 final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
@@ -2103,7 +2071,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.activates = false
-        if CommandLine.arguments.contains("--input-status") { configuration.arguments = ["--input-status"] }
+        configuration.arguments = CommandLine.arguments.filter { ["--input-status", "--background"].contains($0) }
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] app, error in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -2189,8 +2157,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             center.addObserver(self, selector: #selector(resumeFocus), name: name, object: nil)
         }
-        let timer = Timer(timeInterval: 0.25, target: self, selector: #selector(checkFocus), userInfo: nil, repeats: true)
-        timer.tolerance = 0.04
+        let timer = Timer(timeInterval: 0.15, target: self, selector: #selector(checkFocus), userInfo: nil, repeats: true)
+        timer.tolerance = 0.02
         RunLoop.main.add(timer, forMode: .default)
         focusTimer = timer
         if autoEnabled && CommandLine.arguments.contains("--request-accessibility") && !AXIsProcessTrusted() {
@@ -2256,8 +2224,6 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuAuto() {
         let enabled = !autoEnabled
         model.prefs.auto = enabled
-        resetFocus()
-        headerBar.refreshTrustState()
         if enabled && !AXIsProcessTrusted() { openAccessibilitySettings() }
     }
 
@@ -2301,8 +2267,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             screenLocked = true
             setSecure(true)
             showLockPill()
-        } else if !CommandLine.arguments.contains("--background") {
-            showPanel()
+        } else {
+            if focus.launch(auto: autoEnabled, trusted: AXIsProcessTrusted(), arguments: CommandLine.arguments) == .show {
+                showPanel()
+            }
+            checkFocus()
         }
         NSLog("[EldenKeyboard] v%@ Kernel Virtual HID + LockScreen (level=1500, KernelHID=%d, locked=%d)",
               kEldenKeyboardVersion,
@@ -2474,7 +2443,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
                 cv.hapticEnabled = prefs.haptics
                 if prefs.haptics { cv.previewHaptics() }
             }
-            if prefs.auto != previous.auto { self.resetFocus(); hb?.refreshTrustState() }
+            if prefs.auto != previous.auto {
+                self.resetFocus()
+                if prefs.auto && !self.screenLocked { self.hidePanel() }
+                hb?.refreshTrustState()
+            }
             if prefs.board != previous.board { self.model.panel = "" }
             if prefs.board != previous.board || prefs.numberRow != previous.numberRow
                 || prefs.alternate != previous.alternate || prefs.traditional != previous.traditional
@@ -2491,6 +2464,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
                 cv?.lexicon = lexicon
                 if CommandLine.arguments.contains("--input-status"), let cv {
                     let status: [String: Any] = ["source": cv.model.sourceMode.rawValue, "lexicon": lexicon != nil,
+                        "autoShow": cv.model.prefs.auto, "axTrusted": AXIsProcessTrusted(),
                         "postAccess": CGPreflightPostEventAccess(), "glide": cv.model.prefs.glide,
                         "layout": cv.model.board.rawValue, "secure": cv.model.secure]
                     UserDefaults.standard.set(status, forKey: "LastInputStatus")

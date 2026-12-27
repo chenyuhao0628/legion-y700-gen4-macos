@@ -1130,7 +1130,9 @@ final class StatusPopoverController: NSViewController {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenKeyboard")
         if running.isEmpty {
             let url = URL(fileURLWithPath: "/Applications/EldenKeyboard.app")
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.arguments = ["--show"]
+            NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         } else {
             DistributedNotificationCenter.default().postNotificationName(
                 NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil)
