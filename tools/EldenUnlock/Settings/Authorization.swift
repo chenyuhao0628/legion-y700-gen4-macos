@@ -2,6 +2,7 @@
 import SwiftUI
 
 struct AuthorizationSettings: View {
+    @EnvironmentObject var session: SettingsSession
     let state: Reply
     let refresh: () -> Void
     @State private var change = false
@@ -39,7 +40,7 @@ struct AuthorizationSettings: View {
                 Text((turningOff ? "关闭" : "启用") + (faceChange ? " sudo 人脸验证" : " sudo 快捷验证")).font(.title2.bold())
                 Text(faceChange ? (turningOff ? "关闭后仍可通过图案或数字密码验证。" : "普通前摄可能被照片或视频骗过。启用后，已录入的人脸也能批准管理员命令。本机会单独加密保存授权用的人脸模板。关闭此项或移除人脸时删除。") : turningOff ? "恢复系统原有的终端验证方式。" : "开启后，知道图案或数字密码的人可以在此账户下执行管理员命令。请只批准你刚刚发起的请求。人脸需另行开启。")
                     .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                SecureField("当前账户的 macOS 登录密码",text:$password)
+                if !session.unlocked { SecureField("当前账户的 macOS 登录密码",text:$password) }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
                 HStack {
                     Button("取消") { change = false }.keyboardShortcut(.cancelAction)
@@ -47,11 +48,11 @@ struct AuthorizationSettings: View {
                         let pw=password, cmd=action
                         password=""; busy=true
                         Task {
-                            let reply=await Task.detached { UnlockService.send(cmd,password:pw) }.value
+                            let reply=await session.perform(cmd,password:pw)
                             busy=false
                             if reply.ok { change=false } else { error=reply.message }
                         }
-                    }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(password.isEmpty)
+                    }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!session.unlocked && password.isEmpty)
                 }
             }.padding(24).frame(width:390).controlSize(.large).disabled(busy)
                 .interactiveDismissDisabled(busy)
@@ -170,38 +171,4 @@ struct TerminalPrompt: View {
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in cancel() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.sessionDidResignActiveNotification)) { _ in cancel() }
     }
-}
-
-struct UnlockDigits: View {
-    @Binding var digits: String
-    let accept: (String) -> Void
-    var body: some View {
-        VStack(spacing: 10) {
-            Text(String(repeating:"●", count:digits.count)).font(.title2).tracking(7).frame(height:26)
-                .accessibilityLabel("已输入 \(digits.count) 位")
-            Grid(horizontalSpacing:10, verticalSpacing:8) {
-                ForEach(0..<4) { r in
-                    GridRow {
-                        ForEach(0..<3) { c in
-                            let n = r * 3 + c + 1
-                            Button {
-                                if n == 10 { if !digits.isEmpty { digits.removeLast() } }
-                                else if n == 12 { accept(digits) }
-                                else if digits.count < 8 { digits += String(n == 11 ? 0 : n) }
-                            } label: {
-                                Group {
-                                    if n == 10 { Image(systemName:"delete.left").accessibilityLabel("退格") }
-                                    else if n == 12 { Image(systemName:"arrow.right").accessibilityLabel("继续") }
-                                    else { Text(String(n == 11 ? 0 : n)) }
-                                }.font(.title2).frame(width:64,height:39)
-                            }
-                            .buttonStyle(.glass)
-                            .disabled(n == 12 ? digits.count < 4 : n == 10 ? digits.isEmpty : digits.count >= 8)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
 }

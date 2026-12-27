@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+import SwiftUI
+import Combine
+
+@MainActor
+final class SettingsSession: ObservableObject {
+    @Published private(set) var unlocked=false
+    private var token=""
+    private var expiration: Task<Void,Never>?
+    private var epoch=0
+
+    func lock() {
+        epoch += 1
+        expiration?.cancel()
+        let notify=unlocked
+        token=""
+        unlocked=false
+        if notify { Task.detached { _ = UnlockService.send("settings_close") } }
+    }
+    private func renew() {
+        expiration?.cancel()
+        expiration=Task { [weak self] in
+            try? await Task.sleep(for:.seconds(300))
+            if !Task.isCancelled {self?.lock()}
+        }
+    }
+    func perform(_ command: String,password: String,secret: String="",scope: String="") async -> Reply {
+        let generation=epoch
+        let expired=Reply(ok:false,error:"session_expired")
+        if !unlocked {
+            guard !password.isEmpty else {return expired}
+            let reply=await Task.detached {UnlockService.send("settings_open",password:password)}.value
+            guard generation==epoch else {return expired}
+            guard reply.ok, let key=reply.settingsKey, key.count==64 else {return reply}
+            token=key
+            unlocked=true
+            renew()
+        }
+        if command=="settings_open" {return Reply(ok:true)}
+        let key=token
+        let reply=await Task.detached {
+            UnlockService.send(command,secret:secret,scope:scope,session:key)
+        }.value
+        guard generation==epoch else {return expired}
+        if reply.error=="session_expired" || reply.error=="unauthorized" {lock()}
+        else if reply.ok {renew()}
+        return reply
+    }
+}
+
+struct SessionUnlock: View {
+    @EnvironmentObject var session: SettingsSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var password=""
+    @State private var busy=false
+    @State private var error=""
+    var body: some View {
+        VStack(spacing:16) {
+            Image(systemName:"lock.open").font(.largeTitle)
+            Text("解锁设置").font(.title2.bold())
+            Text("验证一次即可连续更改设置。关闭窗口、熄屏、切换用户或 5 分钟未更改设置后自动锁定。")
+                .fixedSize(horizontal:false,vertical:true).foregroundStyle(.secondary)
+            SecureField("当前账户的 macOS 登录密码",text:$password)
+            if !error.isEmpty {Text(error).foregroundStyle(.red)}
+            HStack {
+                Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
+                Spacer()
+                if busy {ProgressView().controlSize(.small)}
+                Button("解锁") {
+                    let pw=password
+                    password=""; busy=true
+                    Task {
+                        let reply=await session.perform("settings_open",password:pw)
+                        busy=false
+                        if reply.ok {dismiss()} else {error=reply.message}
+                    }
+                }.keyboardShortcut(.defaultAction).disabled(password.isEmpty)
+            }
+        }.controlSize(.large).padding(24).frame(width:388).disabled(busy)
+            .interactiveDismissDisabled(busy)
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in
+                password=""; dismiss()
+            }
+    }
+}

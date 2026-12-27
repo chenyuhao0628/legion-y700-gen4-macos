@@ -34,6 +34,8 @@ private enum Operation: String, Identifiable {
 }
 
 private struct UnlockHome: View {
+    @StateObject private var session=SettingsSession()
+    @State private var unlock=false
     @State private var status: Reply?
     @State private var operation: Operation?
     @State private var result = ""
@@ -101,8 +103,16 @@ private struct UnlockHome: View {
         .formStyle(.grouped)
         .frame(width: 492, height: 480)
         .toolbar {
+            Button(session.unlocked ? "锁定设置" : "解锁设置",systemImage:session.unlocked ? "lock.open" : "lock") {
+                if session.unlocked {session.lock()} else {unlock=true}
+            }.help(session.unlocked ? "立即锁定设置" : "验证一次，连续更改设置")
             Button("刷新", systemImage:"arrow.clockwise") { refresh() }.help("刷新解锁状态")
         }
+        .sheet(isPresented:$unlock,onDismiss:refresh){SessionUnlock()}
+        .onDisappear { session.lock() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in session.lock() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.sessionDidResignActiveNotification)) { _ in session.lock() }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didHideNotification)) { _ in session.lock() }
         .onAppear { refresh() }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
             if operation == nil { refresh() }
@@ -110,10 +120,12 @@ private struct UnlockHome: View {
         .sheet(item:$operation, onDismiss: { refresh() }) { op in
             SetupSheet(op:op) { message in result = message; operation = nil }
         }
+        .environmentObject(session)
     }
 }
 
 private struct SetupSheet: View {
+    @EnvironmentObject var session: SettingsSession
     let op: Operation
     let finish: (String) -> Void
     @State private var first = ""
@@ -127,7 +139,7 @@ private struct SetupSheet: View {
 
     private var heading: String {
         if busy { return op == .enroll ? "看向前摄，慢慢左右转头" : "正在验证…" }
-        if confirmed { return "验证当前账户密码" }
+        if confirmed { return session.unlocked ? "确认保存" : "验证当前账户密码" }
         if op.face { return "绘制当前手势密码以确认" }
         if op == .pin { return first.isEmpty ? "输入 4 至 8 位数字" : "再次输入数字密码" }
         return first.isEmpty ? "连接至少 4 个点" : "再次绘制手势密码"
@@ -156,7 +168,9 @@ private struct SetupSheet: View {
         let cmd = op.rawValue, pass = password
         password = ""; typing = false; busy = true; error = ""
         Task {
-            let reply = await Task.detached { UnlockService.send(cmd,secret:value,password:pass) }.value
+            let reply: Reply
+            if op.face {reply=await Task.detached {UnlockService.send(cmd,secret:value)}.value}
+            else {reply=await session.perform(cmd,password:pass,secret:value)}
             guard !closed else { return }
             busy = false
             if reply.ok {
@@ -183,13 +197,15 @@ private struct SetupSheet: View {
                 } else { ProgressView() }
                 Spacer()
             } else if confirmed {
-                SecureField("macOS 登录密码", text:$password).focused($typing)
+                if !session.unlocked {
+                    SecureField("macOS 登录密码", text:$password).focused($typing)
                     .onSubmit { if !password.isEmpty { submit(first) } }
                     .onAppear { typing = true }
                     .controlSize(.large).frame(width:300)
+                }
                 Text("将用新解锁方式加密保存本机登录密码。请牢记原密码，以便在需要时登录。")
                     .font(.callout).foregroundStyle(.secondary).frame(width:300)
-                Button("验证并保存") { submit(first) }.disabled(password.isEmpty)
+                Button(session.unlocked ? "保存" : "验证并保存") { submit(first) }.disabled(!session.unlocked && password.isEmpty)
                     .buttonStyle(.borderedProminent).controlSize(.large)
             } else if op == .pin {
                 UnlockDigits(digits:$digits,accept:accept)

@@ -10,7 +10,7 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -std=c++17 -fobjc-arc -O2 -Wall -W
 swiftc -parse-as-library -target arm64-apple-macos26.0 -O -module-name EldenAdmin -Xlinker -bundle \
     "$root/Authorization/AdminPrompt.swift" "$root/Settings/UnlockService.swift" \
     "$root/Plugin/EldenPatternGridView.swift" "$root/Plugin/EldenFaceIndicator.swift" \
-    "$root/Settings/Authorization.swift" "$out/AdminMechanism.o" -framework Security -Xlinker -lc++ \
+    "$root/Settings/UnlockDigits.swift" "$out/AdminMechanism.o" -framework Security -Xlinker -lc++ \
     -o "$bundle/Contents/MacOS/EldenAdmin"
 cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

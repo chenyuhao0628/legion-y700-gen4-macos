@@ -702,6 +702,60 @@ static bool desktopPassword(const std::string &req,const std::string &user,std::
     }
 }
 
+// A settings window keeps a random key. Only this daemon has the matching
+// in-memory ciphertext. Neither half alone can change a setting. This session
+// is never accepted by the login, sudo or Authorization Services paths.
+struct SettingsSession {
+    uid_t uid=0;
+    pid_t pid=-1;
+    double until=0;
+    VaultSlot sealed;
+    void clear(){
+        secureZero(sealed.ciphertext.data(),sealed.ciphertext.size());
+        sealed={}; pid=-1; uid=0; until=0;
+    }
+    double now() const {return NSProcessInfo.processInfo.systemUptime;}
+    void touch(){
+        until=now()+300;
+        const double expected=until;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,301LL*NSEC_PER_SEC),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+                std::lock_guard<std::mutex> guard(gStateMutex);
+                if(until==expected)clear();
+            });
+    }
+    bool open(const PeerInfo &peer,const std::string &user,const std::string &password,std::string &key){
+        clear();
+        uint8_t bytes[32],salt[kSaltLen],iv[kIvLen];
+        if(!randomBytes(bytes,sizeof bytes))return false;
+        key=toHex(bytes,sizeof bytes);
+        secureZero(bytes,sizeof bytes);
+        if(!randomBytes(salt,sizeof salt) || !randomBytes(iv,sizeof iv) ||
+           !encryptSlot(key,password,user,getHardwareUuid(),"settings",salt,iv,kMinPbkdf2Iters,sealed)){
+            secureZeroString(key);
+            clear();
+            return false;
+        }
+        pid=peer.pid; uid=peer.uid; touch();
+        return true;
+    }
+    bool verify(const PeerInfo &peer,const std::string &user,const std::string &req,std::string *out=nullptr){
+        std::string key,pw;
+        bool ok=pid==peer.pid && uid==peer.uid && now()<until && settingsUser(peer)==user &&
+            json_detail::findJsonString(req,"session",key) && key.size()==64 &&
+            decryptSlot(sealed,key,user,getHardwareUuid(),kVaultVersion,"settings",pw) &&
+            verifyMacOSPassword(user,pw);
+        secureZeroString(key);
+        if(ok){
+            touch();
+            if(out)*out=pw;
+        }else if(peer.pid==pid)clear();
+        secureZeroString(pw);
+        return ok;
+    }
+};
+static SettingsSession settingsSession;
+
 static constexpr char kAdminFace[]="/Library/Application Support/org.elden.EldenUnlock/admin-face.enabled";
 static constexpr char kAdminPurpose[]="admin-face-v1";
 static unsigned adminMisses=0;
@@ -735,10 +789,10 @@ static std::string adminConfigure(const std::string &cmd,const std::string &req,
     if(!json_detail::findJsonString(req,"scope",group))return errJson("bad_request");
     NSString *name=[NSString stringWithUTF8String:group.c_str()];
     if(!name || (!elden_admin::groups()[name] && group!="face"))return errJson("bad_request");
-    if(!desktopPassword(req,user,enable && group=="face"?&verified:nullptr) ||
+    if(!settingsSession.verify(peer,user,req,enable && group=="face"?&verified:nullptr) ||
        settingsUser(peer)!=user || !elden_admin::account(peer.uid,user)){
         secureZeroString(verified);
-        return errJson("wrong_password");
+        return errJson("session_expired");
     }
     if(group=="face"){
         bool ok=enable ? adminEnabled() && enableFaceGrant(env,verified,kAdminFace,kAdminPurpose)
@@ -789,10 +843,8 @@ static std::string configureLogin(const std::string &req, const PeerInfo &peer,
         NSData *data = [NSData dataWithBytesNoCopy:const_cast<char *>(req.data()) length:req.size() freeWhenDone:NO];
         id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         if (![obj isKindOfClass:NSDictionary.class]) return errJson("bad_request");
-        NSString *pw = obj[@"password"], *value = obj[@"secret"];
-        if (![pw isKindOfClass:NSString.class] || ![value isKindOfClass:NSString.class] ||
-            !pw.length || pw.length > 1024 || !value.length || value.length > 17 ||
-            strlen(pw.UTF8String) != [pw lengthOfBytesUsingEncoding:NSUTF8StringEncoding] ||
+        NSString *value = obj[@"secret"];
+        if (![value isKindOfClass:NSString.class] || !value.length || value.length > 17 ||
             strlen(value.UTF8String) != [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
             return errJson("bad_request");
         VaultEnvelope env;
@@ -803,14 +855,14 @@ static std::string configureLogin(const std::string &req, const PeerInfo &peer,
         if (!env.username.empty() && env.username != user) return errJson("wrong_user");
         const bool hasFace = access(kFacePath,F_OK)==0;
         if (!pin && hasFace) return errJson("remove_face_first");
-        std::string password(pw.UTF8String), secret(value.UTF8String);
+        std::string password, secret(value.UTF8String);
         uint8_t salt[kSaltLen], iv[kIvLen];
-        bool authenticated = verifyMacOSPassword(user,password);
+        bool authenticated = settingsSession.verify(peer,user,req,&password);
         bool ok = authenticated && randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv) &&
             replaceLoginSlot(env,pin,hasFace,user,getHardwareUuid(),password,secret,salt,iv);
         secureZeroString(secret);
         secureZeroString(password);
-        if (!authenticated) return errJson("wrong_password");
+        if (!authenticated) return errJson("session_expired");
         if (!ok || settingsUser(peer)!=user || !saveVault(env)) return errJson("save_failed");
         if (!pin) faceSession.clear();
         auto state = loadLockout();
@@ -839,7 +891,12 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     const bool adminUI=adminAuth || cmd=="admin_status" || cmd=="admin_scan" || cmd=="admin_cancel";
     if(adminUI && !login)return errJson("unauthorized");
     if(cmd=="admin_cancel" && login)++faceCancel;
-    const bool management = adminToggle || setup || sudoUI || sudoToggle || cmd=="settings_status" || cmd=="settings_cancel" ||
+    if(cmd=="settings_close"){
+        std::lock_guard<std::mutex> guard(gStateMutex);
+        if(settingsSession.pid==peer.pid && settingsSession.uid==peer.uid)settingsSession.clear();
+        return R"({"ok":true})";
+    }
+    const bool management = cmd=="settings_open" || adminToggle || setup || sudoUI || sudoToggle || cmd=="settings_status" || cmd=="settings_cancel" ||
                             cmd=="settings_enroll" || cmd=="settings_remove";
     const std::string user = management ? settingsUser(peer) : std::string();
     if (management && user.empty()) return errJson("unauthorized");
@@ -863,6 +920,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     std::lock_guard<std::mutex> lock(gStateMutex);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
+    if(login && !adminUI && (cmd=="touch_acquire" || cmd=="verify_face" || cmd=="verify_pattern" ||
+                             cmd=="verify_pin" || cmd=="verify_native")) settingsSession.clear();
     if(adminUI) {
         std::string scope,id;
         VaultEnvelope env;
@@ -905,6 +964,19 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (setup) return configureLogin(req,peer,user,cmd=="setup_pin");
         VaultEnvelope current;
         if (loadVault(current) && current.username!=user) return errJson("wrong_user");
+        if(cmd=="settings_open"){
+            std::string password,key;
+            if(!desktopPassword(req,user,&password) || settingsUser(peer)!=user){
+                secureZeroString(password);
+                return errJson("wrong_password");
+            }
+            bool ok=settingsSession.open(peer,user,password,key);
+            secureZeroString(password);
+            if(!ok)return errJson("save_failed");
+            auto result="{\"ok\":true,\"settingsKey\":\""+key+"\"}";
+            secureZeroString(key);
+            return result;
+        }
         if(adminToggle)return adminConfigure(cmd,req,peer,current,user);
         if (cmd=="settings_status") {
             auto result=buildStatusJson();
@@ -918,9 +990,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (sudoToggle) {
             const bool enable=cmd=="sudo_enable";
             std::string verified;
-            if (!desktopPassword(req,user,cmd=="sudo_face_enable" ? &verified : nullptr) || settingsUser(peer)!=user) {
+            if (!settingsSession.verify(peer,user,req,cmd=="sudo_face_enable" ? &verified : nullptr) || settingsUser(peer)!=user) {
                 secureZeroString(verified);
-                return errJson("wrong_password");
+                return errJson("session_expired");
             }
             if(sudoFaceToggle) {
                 if(cmd=="sudo_face_disable") {

@@ -9,6 +9,7 @@ struct Reply: Decodable, Sendable {
     var authdbEnabled, vaultCorrupt: Bool?
     var sudoFaceEnabled, sudoEnabled, sudoAvailable, sudoConflict: Bool?
     var terminal: String?
+    var settingsKey: String?
     var adminGroups: [String:Int]?
     var adminAvailable, adminFace: Bool?
     var verifiedUID: UInt32?
@@ -16,6 +17,7 @@ struct Reply: Decodable, Sendable {
 
     var message: String {
         switch error {
+        case "session_expired": return "设置已锁定，请重新验证账户密码。"
         case "admin_config": return "授权配置与预期不一致。请刷新状态，若显示需要恢复，请先关闭对应项目。"
         case "sudo_config": return "无法安全更新 sudo 配置，已保留原文件。"
         case "wrong_password": return "账户密码不正确，请重试。"

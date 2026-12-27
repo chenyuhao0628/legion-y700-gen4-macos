@@ -31,6 +31,7 @@ private enum Scope: String, Identifiable, CaseIterable {
 }
 
 struct AdminSettings: View {
+    @EnvironmentObject var session: SettingsSession
     let state: Reply
     let refresh: () -> Void
     @State private var selection: Scope?
@@ -49,7 +50,7 @@ struct AdminSettings: View {
         let pw=password, action=status(scope)==0 ? "admin_enable":"admin_disable"
         password=""; busy=true
         Task {
-            let reply=await Task.detached {UnlockService.send(action,password:pw,scope:scope.rawValue)}.value
+            let reply=await session.perform(action,password:pw,scope:scope.rawValue)
             busy=false
             if reply.ok {selection=nil} else {error=reply.message}
         }
@@ -75,13 +76,13 @@ struct AdminSettings: View {
                     scope == .face ? "普通前摄可能被照片或视频骗过。设备会单独加密保存授权用的人脸模板。点「使用人脸」后匹配成功即批准本次操作。" :
                     "知道本机数字或手势密码的人也能批准这类管理员请求。请核对来源，仅批准你本人发起的操作。可随时关闭并恢复原规则。")
                     .fixedSize(horizontal:false,vertical:true).foregroundStyle(.secondary)
-                SecureField("当前管理员的 macOS 登录密码",text:$password)
+                if !session.unlocked { SecureField("当前管理员的 macOS 登录密码",text:$password) }
                 if !error.isEmpty {Text(error).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true)}
                 HStack {
                     Button("取消"){ selection=nil }.keyboardShortcut(.cancelAction)
                     Spacer()
                     if busy {ProgressView().controlSize(.small)}
-                    Button(disable ? "关闭" : "启用"){change(scope)}.disabled(password.isEmpty)
+                    Button(disable ? "关闭" : "启用"){change(scope)}.disabled(!session.unlocked && password.isEmpty)
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                 }
             }.controlSize(.large).padding(24).frame(width:400)
