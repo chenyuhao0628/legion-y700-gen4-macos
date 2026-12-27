@@ -37,7 +37,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 ## Why Run It?
 
 - **True Native Performance**: macOS XNU runs directly on all 8 Snapdragon 8 Elite cores with Adreno 830 Metal 4 GPU acceleration — snappy for coding, browsing, and 4K media.
-- **Works Across ZUXOS Versions & Storage SKUs, Keeping Green Lock**: Automatically recognizes genuine Lenovo firmware across ZUXOS updates, supports **12+256 / 16+512**, **Slot A / B**, and both **Locked BL (Green Boot)** and **Unlocked BL** setups — and restores stock Android losslessly anytime.
+- **Works Across ZUXOS Versions & Storage SKUs, Keeping Green Lock**: Automatically recognizes genuine Lenovo firmware across ZUXOS updates, supports **12+256 / 16+512 / 16+1TB**, **Slot A / B**, and both **Locked BL (Green Boot)** and **Unlocked BL** setups — and restores stock Android losslessly anytime.
 - **Handheld on the Go, Dual-Display at Your Desk**: 8.8-inch 3K 165Hz Retina touchscreen with native 5-step refresh switching, tear-free hardware scaling across all display scales, and ghost-free cursors — or plug one USB-C cable into the long-edge port for instant 2K 60Hz dual-display desktop mode.
 - **Great Without Any Peripherals**: Direct multi-touch, a 6-row liquid-glass on-screen keyboard, Bluetooth-free AP501U stylus support, touch PIN lockscreen, autofocus dual cameras, stereo speakers, dual mics, linear haptics, and a rear flashlight.
 - **16-Second Cold Boot & All-Night Deep Sleep**: Press power to sleep and wake instantly (~3% overnight drain, even while plugged into a regular PD charger), charge on either USB-C port at up to 68W, and toggle 80% / bypass charging from the menu bar.
@@ -55,7 +55,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 | :---: | --- | --- |
 | ✅ | **macOS System** | Native macOS 27.3 (26C62), ~16 s cold boot straight to desktop; runs native arm64 & ad-hoc signed apps |
 | ✅ | **CPU & Memory** | All 8 Snapdragon 8 Elite cores active; 12 GB / 16 GB RAM detected dynamically at boot |
-| ✅ | **Internal Storage** | Full-speed UFS 4.1 persistent storage; supports 12+256 / 16+512 and custom partition sizes |
+| ✅ | **Internal Storage** | Full-speed UFS 4.1 persistent storage; supports 12+256 / 16+512 / 16+1TB and custom partition sizes |
 | ✅ | **Multi-OS & A/B Slots** | Coexists with Android and Mainline Linux; supports tablets booted on either Slot A or Slot B |
 | ✅ | **Locked BL & Restore** | Keeps factory green lock (zero-downgrade re-sign for `.259`/`.358`) and also supports Unlocked BL; one-command lossless Android restore |
 | ✅ | **On-Device Updates** | Cable-free updates right inside macOS with automatic rollback to the previous working build on failure |
@@ -119,7 +119,7 @@ Grab prebuilt packages directly from [Releases](https://github.com/chenyuhao0628
 - A **Lenovo Legion Y700 Gen 4 (`TB322FC`)** and a data-capable USB-C cable;
 - A computer (**both Mac and Linux / WSL2(KVM) users can assemble directly from our prebuilt bundle with zero Docker / Xcode / KDK or kernel compilation**; Windows users can also use WSL2(KVM) / a Linux VM or the upcoming on-device installer);
 - **Storage, A/B Slots & ZUXOS Versions (De-Hardcoded)**:
-  - **12+256 / 16+512 & Slot A/B**: The 15 protected system partitions are identical on both SKUs — `scripts/elden_gpt_carve.py` automatically carves 512 GB (447.74 GiB) or 256 GB (209.40 GiB) layouts, and Slot B devices are supported via `--slot b --gpt4 <stock-gpt_main4.bin>`.
+  - **12+256 / 16+512 / 16+1TB & Slot A/B**: The 15 protected system partitions are identical across SKUs — `scripts/elden_gpt_carve.py` automatically carves 1 TB (~924 GiB), 512 GB (447.74 GiB), or 256 GB (209.40 GiB) layouts, and Slot B devices are supported via `--slot b --gpt4 <stock-gpt_main4.bin>`.
   - **Automatic Multi-ZUXOS Recognition**: Genuine Lenovo firmware extracted from your own Y700 Gen 4 is recognized automatically via the Lenovo certificate chain across ZUXOS updates. On newer OEM-signed builds (`.259` / `.358`), **zero-downgrade LUN4 re-signing** is recommended over full ROM downgrades (see [First-Time Install](docs/FIRST_INSTALL.md) and [Troubleshooting](docs/TROUBLESHOOTING.md#avb-rollback-index)), alongside full Unlocked-BL support.
 - Back up your factory `boot_a` (or `boot_b`), `vbmeta_a`, and LUN0 partition table before starting, and keep battery ≥ 50% when flashing.
 
@@ -134,7 +134,7 @@ Using **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**? Paste this pro
 ```text
 Help me install or update native macOS (v0.17.0 / b8cef017) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) using https://github.com/chenyuhao0628/legion-y700-gen4-macos.
 Read docs/FIRST_INSTALL.md, docs/TROUBLESHOOTING.md, docs/PREBUILT_AND_INSTALLER_SPEC.md, docs/MULTI_OS_COEXISTENCE_SPEC.md, SECURITY.md, and config/elden_config.toml first, then confirm with me:
-1. Storage & RAM SKU (12+256 or 16+512), first install vs update, and single-OS vs multi-OS coexistence;
+1. Storage & RAM SKU (12+256 / 16+512 / 16+1TB), first install vs update, and single-OS vs multi-OS coexistence;
 2. Active A/B slot (Slot B needs backed-up gpt_main4.bin) and Bootloader mode (Locked BL green boot / .259-.358 zero-downgrade LUN4 re-sign / Unlocked BL);
 3. Build path: prefer prebuilt assembly without kernel/Xcode/KDK compilation — macOS via scripts/elden-assemble-macos.py or Linux/WSL2(KVM) via scripts/elden-assemble-linux.py; use full Linux source build (scripts/builder/elden-pack-boot.sh) only if modifying kernel/drivers.
 Run read-only pre-flight checks first (unlisted Lenovo ZUXOS batches auto-verify via the Lenovo cert chain):
@@ -161,7 +161,7 @@ Strictly protect LUN0 sda1..sda15, then walk me step by step through carving, as
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 8ba1bacd && git apply <this-repo>/patches/v0.17.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
-     # Use --disk-size-mib 458472 (512GB) or 214415 (256GB), reserving store header+bitmap; 12GB RAM users may add --gpu-ws-reserve-mib 1024
+     # Use --disk-size-mib 946609 (1TB), 458472 (512GB), or 214415 (256GB), reserving store header+bitmap; 12GB RAM users may add --gpu-ws-reserve-mib 1024
      sudo python3 <this-repo>/scripts/elden-assemble-macos.py \
        --prebuilt <prebuilt-dir> --upstream . --fw-dir <local-fw-dir> --work /tmp/elden-work --disk-size-mib 458472
      ```

@@ -37,7 +37,7 @@
 ## 为什么装它？
 
 - **原生运行，真桌面级性能**：macOS 内核直接驱动骁龙 8 至尊版八核处理器与 Adreno 830 Metal 4 图形加速，写代码、跑应用、看 4K 视频都跟手流畅。
-- **不挑系统版本与容量，保留原厂绿锁**：支持 **12+256 / 16+512**、**A/B 槽**与**不同 ZUXOS 版本**自动识别；全程可免解 Bootloader、保留原厂绿锁，随时一键无损还原回原厂安卓。
+- **不挑系统版本与容量，保留原厂绿锁**：支持 **12+256 / 16+512 / 16+1TB**、**A/B 槽**与**不同 ZUXOS 版本**自动识别；全程可免解 Bootloader、保留原厂绿锁，随时一键无损还原回原厂安卓。
 - **出门单手掌持，回家一线变双屏**：8.8 寸 3K 165Hz 视网膜触控屏，系统设置原生切换 5 档刷新率，全缩放比例高速滑动不撕裂、鼠标指针无残影；回家往长边 Type-C 插一根显示器线，即插即用 2K 双屏扩展。
 - **不带键鼠也能顺手用**：直接多点触控、专为 8.8 寸设计的液态玻璃 6 行软键盘、免蓝牙直连 AP501U 压感笔，配触控 PIN 锁屏、前后自动对焦双摄、双扬声器、双麦克风、双线性马达和后置手电筒。
 - **16 秒开机，整夜深睡只掉 ~3% 电**：电源键一按深睡秒醒，原厂 68W 充电器双口直充（插充电器也能深睡省电），菜单栏一键切 80% 护电池 / 旁路供电。
@@ -55,7 +55,7 @@
 | :---: | --- | --- |
 | ✅ | **macOS 系统** | 原生运行 macOS 27.3（26C62），约 16 秒冷开机直接进桌面，支持原生 arm64 与自签名应用 |
 | ✅ | **处理器与内存** | 骁龙 8 至尊版 8 核全开；12 GB / 16 GB 内存开机动态识别、全量可用 |
-| ✅ | **内置高速存储** | UFS 4.1 满速读写，数据持久保存；支持 12+256 / 16+512 及自定义分区大小 |
+| ✅ | **内置高速存储** | UFS 4.1 满速读写，数据持久保存；支持 12+256 / 16+512 / 16+1TB 及自定义分区大小 |
 | ✅ | **多系统与 A/B 槽** | 可与 Android / Mainline Linux 多系统共存切换；全面兼容平板当前激活的 A 槽或 B 槽 |
 | ✅ | **免解 BL 与无损还原** | 支持免解 Bootloader 保留原厂绿锁（`.259`/`.358` 支持免降级重签），也支持已解锁 BL；随时一键无损回原厂安卓 |
 | ✅ | **机内安全更新** | 装好后日常升级直接在平板内完成，免连电脑进 9008，更新失败自动回滚到上一个可用版本 |
@@ -119,7 +119,7 @@
 - 一台 **联想拯救者 Y700 四代（`TB322FC`）** 与一根支持数据传输的 USB-C 线；
 - 一台电脑（**Mac 或 Linux / WSL2(KVM) 均可直接用预编译套装本地组装，免 Docker / Xcode / KDK 与源码编译**；Windows 也可配合 WSL2(KVM) / 云 Linux 或后续机内安装器完成）；
 - **关于容量、槽位与系统版本（已全面去硬编码）**：
-  - **12+256 / 16+512 与 A/B 槽通用**：前 15 个系统保护分区完全一致，首次安装用 `scripts/elden_gpt_carve.py` 即可自动切分 512GB（447.74 GiB）或 256GB（209.40 GiB）空间；若平板当前激活的是 B 槽，传入 `--slot b --gpt4 <原厂gpt_main4.bin>` 即可自动适配。
+  - **12+256 / 16+512 / 16+1TB 与 A/B 槽通用**：前 15 个系统保护分区完全一致，首次安装用 `scripts/elden_gpt_carve.py` 即可自动切分 1TB（~924 GiB）、512GB（447.74 GiB）或 256GB（209.40 GiB）空间；若平板当前激活的是 B 槽，传入 `--slot b --gpt4 <原厂gpt_main4.bin>` 即可自动适配。
   - **不同 ZUXOS 版本自动识别**：无论平板是旧版还是后续新推送的联想官方系统，从本机提取的正版联想固件都会自动通过证书链核验，不再卡版本号；若是 `.259` / `.358` 等联想 OEM 密钥版本，**优先推荐免降级整机的 LUN4 安全重签方案**（详见 [首次安装指南](docs/FIRST_INSTALL.md) 与 [排错指南](docs/TROUBLESHOOTING.md#avb-rollback-index)），同时也支持已解锁 Bootloader 路线。
 - 动手前备份本机原厂 `boot_a`（或 `boot_b`）、`vbmeta_a` 和分区表，刷写时保持电量 ≥ 50%；脚本写盘前会自动拦截危险操作，严防误碰原厂保护分区。
 
@@ -134,7 +134,7 @@
 ```text
 请根据 https://github.com/chenyuhao0628/legion-y700-gen4-macos 帮我的联想拯救者 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v0.17.0 / b8cef017）。
 先阅读 docs/FIRST_INSTALL.md、docs/TROUBLESHOOTING.md、docs/PREBUILT_AND_INSTALLER_SPEC.md、docs/MULTI_OS_COEXISTENCE_SPEC.md、SECURITY.md 和 config/elden_config.toml，再向我逐项确认：
-1. 容量与内存（12+256 或 16+512）、首次安装还是无损升级、单 macOS 还是多系统共存；
+1. 容量与内存（12+256 / 16+512 / 16+1TB）、首次安装还是无损升级、单 macOS 还是多系统共存；
 2. 当前激活槽位（A 槽 / B 槽，B 槽需备份 gpt_main4.bin）与 Bootloader 状态（原厂绿锁 / .259-.358 免降级 LUN4 重签 / 已解锁 BL）；
 3. 构建方式：优先使用预编译套装免源码组装——Mac 用 scripts/elden-assemble-macos.py，Linux / WSL2(KVM) 用 scripts/elden-assemble-linux.py（均免 Docker/Xcode/KDK）；仅二次开发内核/驱动时走 Linux 源码构建（scripts/builder/elden-pack-boot.sh）。
 动手前先对我的备份做只读体检（不同 ZUXOS 版本的联想正版固件会自动按证书链放行）：
@@ -161,7 +161,7 @@
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 8ba1bacd && git apply <本仓库>/patches/v0.17.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
-     # 512GB 用 --disk-size-mib 458472，256GB 用 214415（已预留持久化 store 头与位图；12GB 内存可加 --gpu-ws-reserve-mib 1024）
+     # 1TB 用 --disk-size-mib 946609，512GB 用 458472，256GB 用 214415（以 elden_gpt_carve.py 输出为准；12GB 内存可加 --gpu-ws-reserve-mib 1024）
      sudo python3 <本仓库>/scripts/elden-assemble-macos.py \
        --prebuilt <预编译包目录> --upstream . --fw-dir <本地固件目录> --work /tmp/elden-work --disk-size-mib 458472
      ```
