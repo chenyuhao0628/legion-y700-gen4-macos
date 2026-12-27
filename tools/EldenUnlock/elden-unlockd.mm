@@ -571,6 +571,20 @@ std::string errJson(const std::string &code, const std::string &detail = "") {
     return r;
 }
 
+// Changing the template or pattern invalidates this opt-in. It is independent
+// of automatic login-window matching and never contains biometric data.
+static constexpr char kSudoFace[]="/Library/Application Support/org.elden.EldenUnlock/sudo-face.enabled";
+static std::string faceConsentID(const VaultEnvelope &env) {
+    struct stat st{};
+    if(!env.patternSlot.enabled || stat(kFacePath,&st)!=0)return {};
+    return bindingFor(env)+"|"+std::to_string(st.st_ino)+"|"+
+           std::to_string(st.st_mtimespec.tv_sec)+"|"+std::to_string(st.st_mtimespec.tv_nsec);
+}
+static bool sudoFaceEnabled(const VaultEnvelope &env) {
+    std::string stored;
+    return readTextFile(kSudoFace,stored) && !stored.empty() && stored==faceConsentID(env);
+}
+
 // One foreground sudo conversation, scoped to the kernel-reported peer PID,
 // its own child process, the console account and the lifetime of the socket.
 // Only a successful slot check can complete this one pending request.
@@ -580,6 +594,7 @@ struct SudoRequest {
     int fd=-1;
     std::string tty;
     double until=0;
+    double matchedUntil=0;
     bool active() const {
         if(pid<=1 || NSProcessInfo.processInfo.systemUptime>=until ||
            !faceVisible(uid) || elden_sudo::state()!=elden_sudo::State::enabled)return false;
@@ -687,8 +702,10 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     const bool setup = cmd=="setup_pin" || cmd=="setup_pattern";
     if(cmd=="sudo_begin")return awaitSudo(peer,req);
     const bool sudoAuth=cmd=="sudo_pin" || cmd=="sudo_pattern";
-    const bool sudoUI=sudoAuth || cmd=="sudo_status" || cmd=="sudo_cancel";
-    const bool sudoToggle=cmd=="sudo_enable" || cmd=="sudo_disable";
+    const bool sudoFace=cmd=="sudo_face_scan" || cmd=="sudo_face_confirm";
+    const bool sudoFaceToggle=cmd=="sudo_face_enable" || cmd=="sudo_face_disable";
+    const bool sudoUI=sudoFace || sudoAuth || cmd=="sudo_status" || cmd=="sudo_cancel";
+    const bool sudoToggle=sudoFaceToggle || cmd=="sudo_enable" || cmd=="sudo_disable";
     const bool management = setup || sudoUI || sudoToggle || cmd=="settings_status" || cmd=="settings_cancel" ||
                             cmd=="settings_enroll" || cmd=="settings_remove";
     const std::string user = management ? settingsUser(peer) : std::string();
@@ -722,24 +739,71 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             auto result=buildStatusJson();
             result.pop_back();
             auto state=elden_sudo::state();
-            return result+",\"sudoEnabled\":"+jsonBool(state==elden_sudo::State::enabled)+
+            return result+R"(,"sudoFaceEnabled":)"+jsonBool(sudoFaceEnabled(current))+
+                    ",\"sudoEnabled\":"+jsonBool(state==elden_sudo::State::enabled)+
                     ",\"sudoAvailable\":"+jsonBool(elden_sudo::available())+
                     ",\"sudoConflict\":"+jsonBool(state==elden_sudo::State::foreign)+"}";
         }
         if (sudoToggle) {
             const bool enable=cmd=="sudo_enable";
             if (!desktopPassword(req,user) || settingsUser(peer)!=user) return errJson("wrong_password");
+            if(sudoFaceToggle) {
+                if(cmd=="sudo_face_disable") {
+                    pendingSudo.matchedUntil=0;
+                    if(unlink(kSudoFace)!=0 && errno!=ENOENT)return errJson("save_failed");
+                } else {
+                    auto id=faceConsentID(current);
+                    if(elden_sudo::state()!=elden_sudo::State::enabled || id.empty() ||
+                       !writeTextFileAtomic(kSudoFace,id,0600))return errJson("save_failed");
+                }
+                return R"({"ok":true})";
+            }
             if (enable && !(current.patternSlot.enabled || current.pinSlot.enabled)) return errJson("vault_missing");
             if (!elden_sudo::configure(enable)) return errJson("sudo_config");
-            if (!enable) pendingSudo={};
+            if (!enable) { pendingSudo={}; unlink(kSudoFace); }
             return R"({"ok":true})";
         }
         if(sudoUI) {
             if(!pendingSudo.owns(peer))return errJson("expired");
             if(cmd=="sudo_cancel"){pendingSudo={};return R"({"ok":true})";}
+            if(sudoFace) {
+                auto state=loadLockout();
+                auto dec=evaluateLockout(state,now);
+                if(!dec.allowed || dec.forceNativePassword || !sudoFaceEnabled(current) ||
+                   !faceSession.valid(current))return errJson("face_manual");
+                if(cmd=="sudo_face_scan") {
+                    pendingSudo.matchedUntil=0;
+                    std::string unused;
+                    int rc=faceWork(false,unused,token,peer.uid,peer.socketFd);
+                    if(rc==24 && ++faceSession.misses>=3) {
+                        faceSession.clear();
+                        return errJson("face_manual");
+                    }
+                    if(rc)return errJson(faceError(rc));
+                    if(!pendingSudo.owns(peer) || !faceSession.valid(current))return errJson("expired");
+                    pendingSudo.matchedUntil=NSProcessInfo.processInfo.systemUptime+8;
+                    return R"({"ok":true})";
+                }
+                const double deadline=pendingSudo.matchedUntil;
+                pendingSudo.matchedUntil=0;
+                if(deadline<=NSProcessInfo.processInfo.systemUptime)return errJson("expired");
+                std::string pass;
+                bool valid=faceSession.unseal(current,pass) && verifyMacOSPassword(user,pass);
+                secureZeroString(pass);
+                if(!valid || !pendingSudo.owns(peer) || !faceSession.valid(current) ||
+                   deadline<=NSProcessInfo.processInfo.systemUptime)return errJson("expired");
+                faceSession.misses=0;
+                recordSuccessfulAuth(state,now);
+                saveLockout(state);
+                bool sent=write(pendingSudo.fd,"Y",1)==1;
+                pendingSudo={};
+                return sent ? R"({"ok":true})" : errJson("expired");
+            }
+            if(sudoAuth) pendingSudo.matchedUntil=0;
             if(cmd=="sudo_status") {
                 return "{\"ok\":true,\"terminal\":\""+pendingSudo.tty+"\",\"pinEnabled\":"+
-                    jsonBool(current.pinSlot.enabled)+",\"patternEnabled\":"+jsonBool(current.patternSlot.enabled)+"}";
+                    jsonBool(current.pinSlot.enabled)+R"(,"sudoFaceEnabled":)"+jsonBool(sudoFaceEnabled(current))+
+                    R"(,"faceReady":)"+jsonBool(faceSession.valid(current))+",\"patternEnabled\":"+jsonBool(current.patternSlot.enabled)+"}";
             }
         }
     }

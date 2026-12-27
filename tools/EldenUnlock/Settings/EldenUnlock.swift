@@ -83,7 +83,7 @@ private struct UnlockHome: View {
                             !pattern ? "请先设置手势密码" : !available ? "未安装人脸识别组件" : "录入后，唤醒时看向前摄即可",
                             face ? "移除…" : "录入…", disabled: !pattern || (!face && !available))
                     } header: { Text("解锁方式") } footer: {
-                        Text("人脸仅用于登录窗口。敏感操作需要你主动验证。")
+                        Text("人脸默认只用于登录窗口。授权其他用途需单独开启。")
                     }
                     AuthorizationSettings(state:s,refresh:refresh)
                     if s.authdbEnabled != true {

@@ -7,7 +7,7 @@ struct Reply: Decodable, Sendable {
     var error: String?
     var pinEnabled, patternEnabled, faceAvailable, faceEnrolled, faceReady: Bool?
     var authdbEnabled, vaultCorrupt: Bool?
-    var sudoEnabled, sudoAvailable, sudoConflict: Bool?
+    var sudoFaceEnabled, sudoEnabled, sudoAvailable, sudoConflict: Bool?
     var terminal: String?
     var cooldownRemaining: Int?
 
@@ -19,6 +19,8 @@ struct Reply: Decodable, Sendable {
         case "locked_out": return "请稍后再试，或先用系统密码登录。"
         case "unauthorized": return "请从「应用程序」打开 EldenUnlock，并保持屏幕亮起。"
         case "wrong_user": return "请切换到已设置解锁的账户。"
+        case "face_manual": return "请先在锁屏画一次图案。"
+        case "expired": return "请求已过期，请重新验证。"
         case "face_move": return "没有检测到转头动作，请慢慢向左右转头。"
         case "face_missing": return "未检测到清晰的人脸，请调整光线后重试。"
         case "face_multiple": return "画面中只能有一个人。"
