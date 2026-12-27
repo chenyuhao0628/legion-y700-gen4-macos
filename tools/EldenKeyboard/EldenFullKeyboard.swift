@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenKeyboard.app v3.6 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
+// EldenKeyboard.app v3.7 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
 // Design rules:
@@ -9,7 +9,7 @@
 //   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
 //   - Full 6-row macOS layout with native Brightness / Mission Control / Spotlight / Media / Volume row.
 
-private let kEldenKeyboardVersion = "3.6"
+private let kEldenKeyboardVersion = "3.7"
 
 import AppKit
 import ApplicationServices
@@ -62,11 +62,24 @@ private enum KeyStyle {
     case space
 }
 
+// The legend and its physical key chord travel together. Let the current
+// input source handle punctuation just as it does for the number row.
+private struct HoldKey {
+    let legend: String
+    let code: CGKeyCode
+    let flags: CGEventFlags
+    init(_ legend: String, _ code: Int, _ flags: CGEventFlags = []) {
+        self.legend = legend
+        self.code = CGKeyCode(code)
+        self.flags = flags
+    }
+}
+
 private struct KeyDef {
     let id: String
     let label: String
     let shiftLabel: String?
-    let secondaryTop: String?
+    let hold: HoldKey?
     let subLabel: String?
     let fnVk: CGKeyCode?
     let sfSymbol: String?
@@ -80,7 +93,7 @@ private struct KeyDef {
         _ id: String,
         _ label: String = "",
         shift: String? = nil,
-        top: String? = nil,
+        hold: HoldKey? = nil,
         sub: String? = nil,
         fnVk: CGKeyCode? = nil,
         symbol: String? = nil,
@@ -93,7 +106,13 @@ private struct KeyDef {
         self.id = id
         self.label = label
         self.shiftLabel = shift
-        self.secondaryTop = top
+        if let hold {
+            self.hold = hold
+        } else if let shift, case .vk(let code) = action, label.first?.isLetter == false {
+            self.hold = HoldKey(shift, Int(code), .maskShift)
+        } else {
+            self.hold = nil
+        }
         self.subLabel = sub
         self.fnVk = fnVk
         self.sfSymbol = symbol
@@ -522,67 +541,67 @@ private enum FullMacLayout {
         ],
         // Row 2: Number Row
         [
-            KeyDef("grave", "`", shift: "~", top: "~", action: .vk(CGKeyCode(kVK_ANSI_Grave))),
-            KeyDef("n1",    "1", shift: "!", top: "!", action: .vk(CGKeyCode(kVK_ANSI_1))),
-            KeyDef("n2",    "2", shift: "@", top: "@", action: .vk(CGKeyCode(kVK_ANSI_2))),
-            KeyDef("n3",    "3", shift: "#", top: "#", action: .vk(CGKeyCode(kVK_ANSI_3))),
-            KeyDef("n4",    "4", shift: "$", top: "$", action: .vk(CGKeyCode(kVK_ANSI_4))),
-            KeyDef("n5",    "5", shift: "%", top: "%", action: .vk(CGKeyCode(kVK_ANSI_5))),
-            KeyDef("n6",    "6", shift: "^", top: "^", action: .vk(CGKeyCode(kVK_ANSI_6))),
-            KeyDef("n7",    "7", shift: "&", top: "&", action: .vk(CGKeyCode(kVK_ANSI_7))),
-            KeyDef("n8",    "8", shift: "*", top: "*", action: .vk(CGKeyCode(kVK_ANSI_8))),
-            KeyDef("n9",    "9", shift: "(", top: "(", action: .vk(CGKeyCode(kVK_ANSI_9))),
-            KeyDef("n0",    "0", shift: ")", top: ")", action: .vk(CGKeyCode(kVK_ANSI_0))),
-            KeyDef("minus", "-", shift: "_", top: "_", action: .vk(CGKeyCode(kVK_ANSI_Minus))),
-            KeyDef("equal", "=", shift: "+", top: "+", action: .vk(CGKeyCode(kVK_ANSI_Equal))),
+            KeyDef("grave", "`", shift: "~", action: .vk(CGKeyCode(kVK_ANSI_Grave))),
+            KeyDef("n1",    "1", shift: "!", action: .vk(CGKeyCode(kVK_ANSI_1))),
+            KeyDef("n2",    "2", shift: "@", action: .vk(CGKeyCode(kVK_ANSI_2))),
+            KeyDef("n3",    "3", shift: "#", action: .vk(CGKeyCode(kVK_ANSI_3))),
+            KeyDef("n4",    "4", shift: "$", action: .vk(CGKeyCode(kVK_ANSI_4))),
+            KeyDef("n5",    "5", shift: "%", action: .vk(CGKeyCode(kVK_ANSI_5))),
+            KeyDef("n6",    "6", shift: "^", action: .vk(CGKeyCode(kVK_ANSI_6))),
+            KeyDef("n7",    "7", shift: "&", action: .vk(CGKeyCode(kVK_ANSI_7))),
+            KeyDef("n8",    "8", shift: "*", action: .vk(CGKeyCode(kVK_ANSI_8))),
+            KeyDef("n9",    "9", shift: "(", action: .vk(CGKeyCode(kVK_ANSI_9))),
+            KeyDef("n0",    "0", shift: ")", action: .vk(CGKeyCode(kVK_ANSI_0))),
+            KeyDef("minus", "-", shift: "_", action: .vk(CGKeyCode(kVK_ANSI_Minus))),
+            KeyDef("equal", "=", shift: "+", action: .vk(CGKeyCode(kVK_ANSI_Equal))),
             KeyDef("bs",    symbol: "delete.left", w: 1.7, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true),
         ],
         // Row 3: Tab + QWERTY + Brackets
         [
             KeyDef("tab", symbol: "arrow.right.to.line", w: 1.5, action: .vk(CGKeyCode(kVK_Tab)), style: .function),
-            KeyDef("q", "q", shift: "Q", action: .vk(CGKeyCode(kVK_ANSI_Q))),
-            KeyDef("w", "w", shift: "W", action: .vk(CGKeyCode(kVK_ANSI_W))),
-            KeyDef("e", "e", shift: "E", action: .vk(CGKeyCode(kVK_ANSI_E))),
-            KeyDef("r", "r", shift: "R", action: .vk(CGKeyCode(kVK_ANSI_R))),
-            KeyDef("t", "t", shift: "T", action: .vk(CGKeyCode(kVK_ANSI_T))),
-            KeyDef("y", "y", shift: "Y", action: .vk(CGKeyCode(kVK_ANSI_Y))),
-            KeyDef("u", "u", shift: "U", action: .vk(CGKeyCode(kVK_ANSI_U))),
-            KeyDef("i", "i", shift: "I", action: .vk(CGKeyCode(kVK_ANSI_I))),
-            KeyDef("o", "o", shift: "O", action: .vk(CGKeyCode(kVK_ANSI_O))),
-            KeyDef("p", "p", shift: "P", action: .vk(CGKeyCode(kVK_ANSI_P))),
-            KeyDef("lb", "[", shift: "{", top: "{", action: .vk(CGKeyCode(kVK_ANSI_LeftBracket))),
-            KeyDef("rb", "]", shift: "}", top: "}", action: .vk(CGKeyCode(kVK_ANSI_RightBracket))),
-            KeyDef("bsl", "\\", shift: "|", top: "|", w: 1.2, action: .vk(CGKeyCode(kVK_ANSI_Backslash))),
+            KeyDef("q", "q", shift: "Q", hold: HoldKey("1", kVK_ANSI_1), action: .vk(CGKeyCode(kVK_ANSI_Q))),
+            KeyDef("w", "w", shift: "W", hold: HoldKey("2", kVK_ANSI_2), action: .vk(CGKeyCode(kVK_ANSI_W))),
+            KeyDef("e", "e", shift: "E", hold: HoldKey("3", kVK_ANSI_3), action: .vk(CGKeyCode(kVK_ANSI_E))),
+            KeyDef("r", "r", shift: "R", hold: HoldKey("4", kVK_ANSI_4), action: .vk(CGKeyCode(kVK_ANSI_R))),
+            KeyDef("t", "t", shift: "T", hold: HoldKey("5", kVK_ANSI_5), action: .vk(CGKeyCode(kVK_ANSI_T))),
+            KeyDef("y", "y", shift: "Y", hold: HoldKey("6", kVK_ANSI_6), action: .vk(CGKeyCode(kVK_ANSI_Y))),
+            KeyDef("u", "u", shift: "U", hold: HoldKey("7", kVK_ANSI_7), action: .vk(CGKeyCode(kVK_ANSI_U))),
+            KeyDef("i", "i", shift: "I", hold: HoldKey("8", kVK_ANSI_8), action: .vk(CGKeyCode(kVK_ANSI_I))),
+            KeyDef("o", "o", shift: "O", hold: HoldKey("9", kVK_ANSI_9), action: .vk(CGKeyCode(kVK_ANSI_O))),
+            KeyDef("p", "p", shift: "P", hold: HoldKey("0", kVK_ANSI_0), action: .vk(CGKeyCode(kVK_ANSI_P))),
+            KeyDef("lb", "[", shift: "{", action: .vk(CGKeyCode(kVK_ANSI_LeftBracket))),
+            KeyDef("rb", "]", shift: "}", action: .vk(CGKeyCode(kVK_ANSI_RightBracket))),
+            KeyDef("bsl", "\\", shift: "|", w: 1.2, action: .vk(CGKeyCode(kVK_ANSI_Backslash))),
         ],
         // Row 4: Caps + ASDF + Punctuation + Return
         [
             KeyDef("caps", symbol: "capslock", activeSymbol: "capslock.fill", w: 1.75, action: .capsLock, style: .function),
-            KeyDef("a", "a", shift: "A", action: .vk(CGKeyCode(kVK_ANSI_A))),
-            KeyDef("s", "s", shift: "S", action: .vk(CGKeyCode(kVK_ANSI_S))),
-            KeyDef("d", "d", shift: "D", action: .vk(CGKeyCode(kVK_ANSI_D))),
-            KeyDef("f", "f", shift: "F", action: .vk(CGKeyCode(kVK_ANSI_F))),
-            KeyDef("g", "g", shift: "G", action: .vk(CGKeyCode(kVK_ANSI_G))),
-            KeyDef("h", "h", shift: "H", action: .vk(CGKeyCode(kVK_ANSI_H))),
-            KeyDef("j", "j", shift: "J", action: .vk(CGKeyCode(kVK_ANSI_J))),
-            KeyDef("k", "k", shift: "K", action: .vk(CGKeyCode(kVK_ANSI_K))),
-            KeyDef("l", "l", shift: "L", action: .vk(CGKeyCode(kVK_ANSI_L))),
-            KeyDef("semi", ";", shift: ":", top: ":", action: .vk(CGKeyCode(kVK_ANSI_Semicolon))),
-            KeyDef("quot", "'", shift: "\"", top: "\"", action: .vk(CGKeyCode(kVK_ANSI_Quote))),
+            KeyDef("a", "a", shift: "A", hold: HoldKey("~", kVK_ANSI_Grave, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_A))),
+            KeyDef("s", "s", shift: "S", hold: HoldKey("!", kVK_ANSI_1, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_S))),
+            KeyDef("d", "d", shift: "D", hold: HoldKey("@", kVK_ANSI_2, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_D))),
+            KeyDef("f", "f", shift: "F", hold: HoldKey("#", kVK_ANSI_3, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_F))),
+            KeyDef("g", "g", shift: "G", hold: HoldKey("%", kVK_ANSI_5, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_G))),
+            KeyDef("h", "h", shift: "H", hold: HoldKey("“", kVK_ANSI_LeftBracket, .maskAlternate), action: .vk(CGKeyCode(kVK_ANSI_H))),
+            KeyDef("j", "j", shift: "J", hold: HoldKey("”", kVK_ANSI_LeftBracket, [.maskAlternate, .maskShift]), action: .vk(CGKeyCode(kVK_ANSI_J))),
+            KeyDef("k", "k", shift: "K", hold: HoldKey("*", kVK_ANSI_8, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_K))),
+            KeyDef("l", "l", shift: "L", hold: HoldKey("?", kVK_ANSI_Slash, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_L))),
+            KeyDef("semi", ";", shift: ":", action: .vk(CGKeyCode(kVK_ANSI_Semicolon))),
+            KeyDef("quot", "'", shift: "\"", action: .vk(CGKeyCode(kVK_ANSI_Quote))),
             KeyDef("ret", symbol: "return", w: 1.95, action: .vk(CGKeyCode(kVK_Return)), style: .accent),
         ],
         // Row 5: Shift + ZXCV + Shift
         [
             KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 2.25, action: .modifier(.shift), style: .function),
-            KeyDef("z", "z", shift: "Z", action: .vk(CGKeyCode(kVK_ANSI_Z))),
-            KeyDef("x", "x", shift: "X", action: .vk(CGKeyCode(kVK_ANSI_X))),
-            KeyDef("c", "c", shift: "C", action: .vk(CGKeyCode(kVK_ANSI_C))),
-            KeyDef("v", "v", shift: "V", action: .vk(CGKeyCode(kVK_ANSI_V))),
-            KeyDef("b", "b", shift: "B", action: .vk(CGKeyCode(kVK_ANSI_B))),
-            KeyDef("n", "n", shift: "N", action: .vk(CGKeyCode(kVK_ANSI_N))),
-            KeyDef("m", "m", shift: "M", action: .vk(CGKeyCode(kVK_ANSI_M))),
-            KeyDef("comma", ",", shift: "<", top: "<", action: .vk(CGKeyCode(kVK_ANSI_Comma))),
-            KeyDef("dot",   ".", shift: ">", top: ">", action: .vk(CGKeyCode(kVK_ANSI_Period))),
-            KeyDef("slash", "/", shift: "?", top: "?", action: .vk(CGKeyCode(kVK_ANSI_Slash))),
+            KeyDef("z", "z", shift: "Z", hold: HoldKey("(", kVK_ANSI_9, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_Z))),
+            KeyDef("x", "x", shift: "X", hold: HoldKey(")", kVK_ANSI_0, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_X))),
+            KeyDef("c", "c", shift: "C", hold: HoldKey("-", kVK_ANSI_Minus), action: .vk(CGKeyCode(kVK_ANSI_C))),
+            KeyDef("v", "v", shift: "V", hold: HoldKey("_", kVK_ANSI_Minus, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_V))),
+            KeyDef("b", "b", shift: "B", hold: HoldKey(":", kVK_ANSI_Semicolon, .maskShift), action: .vk(CGKeyCode(kVK_ANSI_B))),
+            KeyDef("n", "n", shift: "N", hold: HoldKey(";", kVK_ANSI_Semicolon), action: .vk(CGKeyCode(kVK_ANSI_N))),
+            KeyDef("m", "m", shift: "M", hold: HoldKey("\\", kVK_ANSI_Backslash), action: .vk(CGKeyCode(kVK_ANSI_M))),
+            KeyDef("comma", ",", shift: "<", action: .vk(CGKeyCode(kVK_ANSI_Comma))),
+            KeyDef("dot",   ".", shift: ">", action: .vk(CGKeyCode(kVK_ANSI_Period))),
+            KeyDef("slash", "/", shift: "?", action: .vk(CGKeyCode(kVK_ANSI_Slash))),
             KeyDef("rshift", symbol: "shift", activeSymbol: "shift.fill", w: 2.45, action: .modifier(.shift), style: .function),
         ],
         // Row 6: Globe + Modifiers + Space + Arrow Cluster
@@ -758,6 +777,8 @@ private final class ActiveTouchSlot {
     var rect: CGRect = .zero
     var chordUsed: Bool = false
     var didAutoRepeat: Bool = false
+    var holdTimer: Timer?
+    var holdReady = false
     var repeatStartTimer: Timer?
     var repeatTickTimer: Timer?
 
@@ -767,7 +788,14 @@ private final class ActiveTouchSlot {
         self.rect = rect
     }
 
+    func cancelHold() {
+        holdTimer?.invalidate()
+        holdTimer = nil
+        holdReady = false
+    }
+
     func stopRepeat() {
+        cancelHold()
         repeatStartTimer?.invalidate(); repeatStartTimer = nil
         repeatTickTimer?.invalidate(); repeatTickTimer = nil
     }
@@ -941,11 +969,12 @@ private final class FullKeyboardCanvasView: NSView {
         return key.label
     }
 
-    private func showCallout(for key: KeyDef, rect: CGRect) {
+    private func showCallout(for key: KeyDef, rect: CGRect, alternate: Bool = false) {
         guard key.style != .space, let w = window else { return }
         let winRect = convert(rect, to: nil)
         let screenRect = w.convertToScreen(winRect)
-        callout.show(text: displayText(for: key), symbol: key.sfSymbol, aboveScreenRect: screenRect)
+        let text = alternate ? holdLegend(key) : nil
+        callout.show(text: text ?? displayText(for: key), symbol: key.sfSymbol, aboveScreenRect: screenRect)
     }
 
     private func flashKeyBriefly(_ keyId: String) {
@@ -1001,10 +1030,39 @@ private final class FullKeyboardCanvasView: NSView {
         }
     }
 
-    private func startRepeatIfApplicable(token: Int) {
+    private func holdLegend(_ key: KeyDef) -> String? {
+        if key.id == "m", globeBadge == "中" { return "、" }
+        return key.hold?.legend
+    }
+
+    // Preview at the threshold. Commit on release so sliding away always cancels.
+    private func armHold(_ slot: ActiveTouchSlot, key: KeyDef) {
+        guard key.hold != nil, effectiveFlags().isEmpty else { return }
+        let timer = Timer(timeInterval: 0.38, repeats: false) { [weak self, weak slot] timer in
+            MainActor.assumeIsolated {
+                guard let self, let slot, self.activeSlots[slot.token] === slot,
+                      slot.holdTimer === timer, slot.key?.id == key.id,
+                      self.effectiveFlags().isEmpty else { return }
+                slot.holdReady = true
+                self.showCallout(for: key, rect: slot.rect, alternate: true)
+                self.needsDisplay = true
+            }
+        }
+        slot.holdTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func startPress(token: Int) {
         guard let slot = activeSlots[token] else { return }
         slot.stopRepeat()
-        guard let key = slot.key, key.repeatable else { return }
+        guard let key = slot.key else { return }
+        if case .modifier = key.action {
+            for other in activeSlots.values { other.cancelHold() }
+        }
+        if !key.repeatable {
+            armHold(slot, key: key)
+            return
+        }
         let keyId = key.id
         slot.repeatStartTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -1029,7 +1087,7 @@ private final class FullKeyboardCanvasView: NSView {
         activeSlots[token] = ActiveTouchSlot(token: token, key: key, rect: rect)
         showCallout(for: key, rect: rect)
         needsDisplay = true
-        startRepeatIfApplicable(token: token)
+        startPress(token: token)
     }
 
     private func pointerMoved(token: Int, point: CGPoint) {
@@ -1042,7 +1100,7 @@ private final class FullKeyboardCanvasView: NSView {
                 slot.rect = newRect
                 slot.didAutoRepeat = false
                 showCallout(for: newKey, rect: newRect)
-                startRepeatIfApplicable(token: token)
+                startPress(token: token)
                 needsDisplay = true
             }
         } else {
@@ -1055,10 +1113,12 @@ private final class FullKeyboardCanvasView: NSView {
 
     private func pointerUp(token: Int, point: CGPoint, cancelled: Bool) {
         guard let slot = activeSlots.removeValue(forKey: token) else { return }
+        let held = slot.holdReady && effectiveFlags().isEmpty
         slot.stopRepeat()
         callout.hideSoon(0.08)
 
-        guard !cancelled, let key = slot.key else {
+        guard !cancelled, let key = slot.key,
+              !held || slot.rect.insetBy(dx: -2, dy: -2).contains(point) else {
             needsDisplay = true
             return
         }
@@ -1085,7 +1145,11 @@ private final class FullKeyboardCanvasView: NSView {
             if !slot.didAutoRepeat {
                 sound.playClick()
                 flashKeyBriefly(key.id)
-                emitKeyAction(key)
+                if held, let alternate = key.hold {
+                    injector.tapKey(alternate.code, flags: alternate.flags)
+                } else {
+                    emitKeyAction(key)
+                }
             }
             needsDisplay = true
         }
@@ -1113,6 +1177,7 @@ private final class FullKeyboardCanvasView: NSView {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let shiftActive = isShiftEffective()
         let heldMods = heldModifiers()
+        let heldIds = Set(activeSlots.values.compactMap { $0.holdReady ? $0.key?.id : nil })
         var pressedIds: Set<String> = releaseFlashKeyIds
         for slot in activeSlots.values {
             if let id = slot.key?.id { pressedIds.insert(id) }
@@ -1217,28 +1282,33 @@ private final class FullKeyboardCanvasView: NSView {
                     renderSymbol(sym, in: drawRect, pointSize: pt, weight: active ? .semibold : .regular, color: fg)
                 }
             } else {
-                let mainText = displayText(for: key)
+                let alternate = heldIds.contains(key.id)
+                let legend = shiftActive ? nil : holdLegend(key)
+                let top = alternate ? nil : legend
+                let mainText = alternate ? (legend ?? displayText(for: key)) : displayText(for: key)
                 if !mainText.isEmpty {
-                    let fontSize: CGFloat = min(16.5, max(11.0, drawRect.height * (key.style == .function ? 0.33 : 0.41)))
+                    let scale: CGFloat = alternate ? 0.55 : (key.style == .function ? 0.33 : 0.41)
+                    let fontSize: CGFloat = min(alternate ? 22 : 17, max(10, drawRect.height * scale))
                     let font = NSFont.systemFont(ofSize: fontSize, weight: active ? .medium : .regular)
                     let attrs: [NSAttributedString.Key: Any] = [
                         .font: font,
                         .foregroundColor: fg,
                     ]
                     let sz = (mainText as NSString).size(withAttributes: attrs)
-                    let yOffset: CGFloat = (key.secondaryTop != nil && !shiftActive) ? 3.5 : 0.0
+                    let yOffset: CGFloat = top != nil ? drawRect.height * 0.135 : 0
                     (mainText as NSString).draw(
                         at: NSPoint(x: drawRect.midX - sz.width / 2, y: drawRect.midY - sz.height / 2 + yOffset),
                         withAttributes: attrs
                     )
                 }
-                if let top = key.secondaryTop, !shiftActive {
+                if let top {
                     let topAttrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.systemFont(ofSize: max(9.0, drawRect.height * 0.22), weight: .regular),
-                        .foregroundColor: fg.withAlphaComponent(0.48),
+                        .font: NSFont.systemFont(ofSize: min(12, max(8, drawRect.height * 0.255)), weight: .medium),
+                        .foregroundColor: fg.withAlphaComponent(active ? 0.86 : 0.61),
                     ]
+                    let size = (top as NSString).size(withAttributes: topAttrs)
                     (top as NSString).draw(
-                        at: NSPoint(x: drawRect.minX + 5, y: drawRect.minY + 3),
+                        at: NSPoint(x: drawRect.midX - size.width / 2, y: drawRect.minY + drawRect.height * 0.20 - size.height / 2),
                         withAttributes: topAttrs
                     )
                 }

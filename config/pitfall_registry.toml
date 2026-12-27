@@ -6,7 +6,7 @@
 
 [meta]
 active_profile = "gpu_touch_wifi_usb_v017_dpuflip"
-keyboard_version = "3.6"
+keyboard_version = "3.7"
 sip_expected_hex = "0x6f"
 
 [[pitfalls]]
