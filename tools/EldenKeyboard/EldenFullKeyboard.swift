@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenKeyboard.app v3.4 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
+// EldenKeyboard.app v3.5 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
 // Design rules:
@@ -9,7 +9,7 @@
 //   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
 //   - Full 6-row macOS layout with native Brightness / Mission Control / Spotlight / Media / Volume row.
 
-private let kEldenKeyboardVersion = "3.4"
+private let kEldenKeyboardVersion = "3.5"
 
 import AppKit
 import ApplicationServices
@@ -1291,22 +1291,15 @@ private final class HeaderBarView: NSView {
 
     required init?(coder: NSCoder) { fatalError("unused") }
 
-    private func makeTextBtn(_ title: String, action: Selector) -> NSButton {
-        let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .recessed
-        b.isBordered = true
-        b.controlSize = .small
-        b.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        return b
-    }
-
     private func makeSymbolBtn(_ symbol: String, tooltip: String, action: Selector) -> NSButton {
         let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
         let b = NSButton(image: img ?? NSImage(), target: self, action: action)
-        b.bezelStyle = .recessed
+        b.bezelStyle = .accessoryBarAction
         b.isBordered = true
-        b.controlSize = .small
+        b.controlSize = .regular
+        b.widthAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
+        b.setAccessibilityLabel(tooltip)
         b.imagePosition = .imageOnly
         b.toolTip = tooltip
         b.translatesAutoresizingMaskIntoConstraints = false
@@ -1322,7 +1315,7 @@ private final class HeaderBarView: NSView {
         addSubview(stack)
 
         let gripIcon = NSImageView()
-        gripIcon.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "Drag")
+        gripIcon.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "拖动键盘")
         gripIcon.contentTintColor = .secondaryLabelColor
         gripIcon.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(gripIcon)
@@ -1332,11 +1325,16 @@ private final class HeaderBarView: NSView {
         titleLbl.textColor = .secondaryLabelColor
         stack.addArrangedSubview(titleLbl)
 
-        stack.addArrangedSubview(makeTextBtn("⌘C", action: #selector(doCopy)))
-        stack.addArrangedSubview(makeTextBtn("⌘V", action: #selector(doPaste)))
-        stack.addArrangedSubview(makeTextBtn("⌘A", action: #selector(doAll)))
-        stack.addArrangedSubview(makeTextBtn("⌘Z", action: #selector(doUndo)))
-        stack.addArrangedSubview(makeTextBtn("⌘W", action: #selector(doCloseTab)))
+        let edits = [
+            ("doc.on.doc", "复制  ⌘C", #selector(doCopy)),
+            ("doc.on.clipboard", "粘贴  ⌘V", #selector(doPaste)),
+            ("selection.pin.in.out", "全选  ⌘A", #selector(doAll)),
+            ("arrow.uturn.backward", "撤销  ⌘Z", #selector(doUndo)),
+            ("xmark.rectangle", "关闭当前窗口或标签页  ⌘W", #selector(doCloseTab))
+        ]
+        for (symbol, label, action) in edits {
+            stack.addArrangedSubview(makeSymbolBtn(symbol, tooltip: label, action: action))
+        }
 
         trustBtn.title = "授权辅助功能"
         trustBtn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Accessibility")
@@ -1363,7 +1361,7 @@ private final class HeaderBarView: NSView {
         fnBtn.action = #selector(doToggleFn)
         stack.addArrangedSubview(fnBtn)
 
-        soundBtn.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: "Sound")
+        soundBtn.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: "按键音")
         soundBtn.imagePosition = .imageOnly
         soundBtn.bezelStyle = .recessed
         soundBtn.controlSize = .small
@@ -1372,6 +1370,7 @@ private final class HeaderBarView: NSView {
         soundBtn.action = #selector(doToggleSound)
         stack.addArrangedSubview(soundBtn)
 
+        sizeBtn.toolTip = "切换键盘尺寸"
         sizeBtn.title = "标准"
         sizeBtn.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: "Resize")
         sizeBtn.imagePosition = .imageLeading
@@ -1382,8 +1381,8 @@ private final class HeaderBarView: NSView {
         sizeBtn.action = #selector(doCycleSize)
         stack.addArrangedSubview(sizeBtn)
 
-        let closeBtn = makeSymbolBtn("xmark", tooltip: "关闭键盘", action: #selector(doClose))
-        closeBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        let closeBtn = makeSymbolBtn("keyboard.chevron.compact.down", tooltip: "收起键盘", action: #selector(doClose))
+        closeBtn.widthAnchor.constraint(equalToConstant: 38).isActive = true
         stack.addArrangedSubview(closeBtn)
 
         NSLayoutConstraint.activate([
@@ -1397,7 +1396,7 @@ private final class HeaderBarView: NSView {
 
     func refreshTrustState() {
         if KernelHidBridge.shared.isConnected {
-            trustBtn.isHidden = false
+            trustBtn.isHidden = true
             trustBtn.title = "内核 HID"
             trustBtn.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Kernel HID")
             trustBtn.contentTintColor = .systemGreen
@@ -1425,8 +1424,10 @@ private final class HeaderBarView: NSView {
     @objc private func doClose()       { onClose?() }
     @objc private func doOpenAX()      { onOpenAccessibility?() }
     @objc private func doToggleSound() {
-        let on = onToggleSound?() ?? true
-        soundBtn.image = NSImage(systemSymbolName: on ? "speaker.wave.2" : "speaker.slash", accessibilityDescription: "Sound")
+        setSound(onToggleSound?() ?? true)
+    }
+    func setSound(_ on: Bool) {
+        soundBtn.image = NSImage(systemSymbolName: on ? "speaker.wave.2" : "speaker.slash", accessibilityDescription: "按键音")
     }
     @objc private func doToggleFn() {
         let on = onToggleFn?() ?? false
@@ -1529,7 +1530,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private var lockPillPanel: FloatingKeyboardPanel?
     private var statusItem: NSStatusItem?
     private let shortcutInjector = KeyInjector()
-    private var sizePreset: PanelSizePreset = .standard
+    private var sizePreset = PanelSizePreset(rawValue: UserDefaults.standard.object(forKey: "PanelSize") as? Int ?? 1) ?? .standard
     private var trustPollTimer: Timer?
     private var screenLocked: Bool = false
     private var openedForLock: Bool = false
@@ -1567,9 +1568,13 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(onScreenUnlocked),
             name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil
         )
+        NotificationCenter.default.addObserver(self, selector: #selector(refit),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         if Self.isLoginWindowOrLockedSession() {
             screenLocked = true
             showLockPill()
+        } else if !CommandLine.arguments.contains("--background") {
+            showPanel()
         }
         NSLog("[EldenKeyboard] v%@ Kernel Virtual HID + LockScreen (level=1500, KernelHID=%d, locked=%d)",
               kEldenKeyboardVersion,
@@ -1676,9 +1681,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             container = vfx
         }
 
-        let headerH: CGFloat = 34
+        let headerH: CGFloat = 40
         let hb = HeaderBarView(frame: NSRect(x: 0, y: sz.height - headerH, width: sz.width, height: headerH))
         hb.autoresizingMask = [.width, .minYMargin]
+        hb.setSizeTitle(sizePreset.title)
         hb.onClose = { [weak self] in self?.hidePanel() }
         hb.onCycleSize = { [weak self] in self?.cycleSize() }
         hb.onShortcut = { [weak self] vk, flags in self?.shortcutInjector.tapKey(vk, flags: flags) }
@@ -1686,9 +1692,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
 
         let cv = FullKeyboardCanvasView(frame: NSRect(x: 0, y: 0, width: sz.width, height: sz.height - headerH))
         cv.autoresizingMask = [.width, .height]
+        cv.soundEnabled = UserDefaults.standard.object(forKey: "KeySounds") as? Bool ?? true
+        hb.setSound(cv.soundEnabled)
         hb.onToggleSound = { [weak cv] in
             guard let cv else { return true }
             cv.soundEnabled.toggle()
+            UserDefaults.standard.set(cv.soundEnabled, forKey: "KeySounds")
             return cv.soundEnabled
         }
         hb.onToggleFn = { [weak cv] in
@@ -1697,8 +1706,15 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             return cv.fnMode
         }
 
-        container.addSubview(hb)
-        container.addSubview(cv)
+        let content = NSView(frame: NSRect(origin: .zero, size: sz))
+        content.autoresizingMask = [.width, .height]
+        content.addSubview(hb)
+        content.addSubview(cv)
+        if #available(macOS 26.0, *), let glass = container as? NSGlassEffectView {
+            glass.contentView = content
+        } else {
+            container.addSubview(content)
+        }
         p.contentView = container
 
         self.panel = p
@@ -1721,12 +1737,29 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateIcon() {
         guard let btn = statusItem?.button else { return }
+        btn.toolTip = panel.isVisible ? "收起键盘" : "显示键盘"
         let name = panel.isVisible ? "keyboard.chevron.compact.down" : "keyboard"
         btn.image = NSImage(systemSymbolName: name, accessibilityDescription: "EldenKeyboard")
         btn.image?.isTemplate = true
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !screenLocked && !panel.isVisible { showPanel() }
+        return false
+    }
+
+    @objc private func refit() {
+        guard let screen = panel.screen ?? NSScreen.main else { return }
+        let f = screen.visibleFrame
+        let size = sizePreset.size(for: screen)
+        let x = max(f.minX+8, min(panel.frame.midX-size.width/2, f.maxX-size.width-8))
+        let y = max(f.minY+8, min(panel.frame.minY, f.maxY-size.height-8))
+        panel.setFrame(NSRect(origin: NSPoint(x:x,y:y),size:size), display:true)
+        if screenLocked { showLockPill() }
+    }
+
     private func showPanel() {
+        refit()
         headerBar.refreshTrustState()
         panel.orderFrontRegardless()
         updateIcon()
@@ -1745,6 +1778,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func hidePanel() {
+        trustPollTimer?.invalidate()
+        trustPollTimer = nil
         canvas.cleanup()
         panel.orderOut(nil)
         updateIcon()
@@ -1757,6 +1792,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private func cycleSize() {
         let all = PanelSizePreset.allCases
         sizePreset = all[(sizePreset.rawValue + 1) % all.count]
+        UserDefaults.standard.set(sizePreset.rawValue, forKey: "PanelSize")
         headerBar.setSizeTitle(sizePreset.title)
         let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first!
         let newSz = sizePreset.size(for: screen)
@@ -1782,14 +1818,16 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             let t = NSMenuItem(title: panel.isVisible ? "隐藏键盘" : "显示键盘", action: #selector(menuToggle), keyEquivalent: "")
             t.target = self; menu.addItem(t)
 
-            let s = NSMenuItem(title: "切换尺寸（当前: \(sizePreset.title)）", action: #selector(menuSize), keyEquivalent: "")
+            let s = NSMenuItem(title: "切换尺寸（\(sizePreset.title)）", action: #selector(menuSize), keyEquivalent: "")
             s.target = self; menu.addItem(s)
 
-            let ax = NSMenuItem(title: AXIsProcessTrusted() ? "辅助功能已授权" : "打开辅助功能授权页…", action: #selector(menuAX), keyEquivalent: "")
-            ax.target = self; ax.isEnabled = !AXIsProcessTrusted(); menu.addItem(ax)
+            if !KernelHidBridge.shared.isConnected {
+                let ax = NSMenuItem(title: AXIsProcessTrusted() ? "辅助功能已授权" : "打开辅助功能授权页…", action: #selector(menuAX), keyEquivalent: "")
+                ax.target = self; ax.isEnabled = !AXIsProcessTrusted(); menu.addItem(ax)
+            }
 
             menu.addItem(.separator())
-            let q = NSMenuItem(title: "退出 EldenKeyboard", action: #selector(menuQuit), keyEquivalent: "q")
+            let q = NSMenuItem(title: "退出触控键盘", action: #selector(menuQuit), keyEquivalent: "q")
             q.target = self; menu.addItem(q)
 
             statusItem?.menu = menu
