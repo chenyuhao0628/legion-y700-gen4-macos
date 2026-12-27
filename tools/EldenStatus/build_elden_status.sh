@@ -64,7 +64,6 @@ swiftc -O -target arm64-apple-macos15.0 \
   -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration \
   "$DIR/../EldenLockBackdrop.swift" "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
 
-install -m 755 "$DIR/Pattern.command" "$APP/Contents/Resources/Pattern.command"
 ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$ICON_DIR"' EXIT
 mkdir "$ICON_DIR/AppIcon.iconset"
