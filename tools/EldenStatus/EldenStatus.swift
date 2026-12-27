@@ -716,7 +716,7 @@ final class StatusPopoverController: NSViewController {
         gear.image = Theme.symbol("gearshape",size:17)
         gear.isBordered = false
         gear.setAccessibilityLabel("EldenStatus 设置")
-        gear.toolTip = "菜单栏显示"
+        gear.toolTip = "菜单栏显示与快速回亮"
         gear.widthAnchor.constraint(equalToConstant:32).isActive = true
         gear.heightAnchor.constraint(equalToConstant:32).isActive = true
         let more = NSButton(title: "", target: self, action: #selector(showMenu(_:)))
@@ -1226,11 +1226,12 @@ final class EldenLockManager: NSObject {
                 Task { @MainActor in
                     guard let self else { return }
                     // Desktop has cleanly moved off-console to UID 0 lockscreen (FUSServer sessionWentOffConsole):
-                    // signal the power bridge and dismiss the
+                    // let the bridge start the optional quick-wake window before system sleep, and dismiss the
                     // full-screen blur overlay 250 ms later in the background so UID 501 never flickers sharp
                     // on the final compositing frame yet is 100% crisp upon next unlock.
                     if self.activePrelockSeq != 0 {
-                        Self.writeSharedState(Self.ackPath, "OFFCONSOLE \(self.activePrelockSeq)\n")
+                        let option = StatusPreferences.quickWake ? " QUICK" : ""
+                        Self.writeSharedState(Self.ackPath, "OFFCONSOLE \(self.activePrelockSeq)\(option)\n")
                         self.activePrelockSeq = 0
                     }
                     self.prelockInFlight = false
@@ -1592,7 +1593,8 @@ final class EldenLockManager: NSObject {
         // Acknowledge immediately so elden-powerkey-sleep does NOT spawn a duplicate elden-unlock-ctl.
         if seq != 0 {
             activePrelockSeq = seq
-            Self.writeSharedState(Self.ackPath, "PRELOCK \(seq)\n")
+            let option = StatusPreferences.quickWake ? " QUICK" : ""
+            Self.writeSharedState(Self.ackPath, "PRELOCK \(seq)\(option)\n")
         }
 
         prelockInFlight = true
@@ -1736,6 +1738,7 @@ private final class StatusPreferences: NSObject {
     private var values = [NSTextField]()
     private var toggles = [NSSwitch]()
     private var snapshot = EldenSnapshot()
+    static var quickWake: Bool { UserDefaults.standard.object(forKey:"QuickWake") as? Bool ?? true }
 
     var isVisible: Bool { window?.isVisible == true }
     func show() {
@@ -1801,6 +1804,13 @@ private final class StatusPreferences: NSObject {
         }
         add(PanelSection(rows:rows,spacing:5))
         add(Theme.label("用上下箭头调整顺序，列表顶部的项目显示在最左侧。",size:12,color:.secondaryLabelColor))
+        let quick = NSSwitch()
+        quick.state = Self.quickWake ? .on : .off
+        quick.target = self
+        quick.action = #selector(changeWake(_:))
+        quick.setAccessibilityLabel("快速回亮")
+        add(PanelSection(rows:[Theme.row([Theme.icon("moon.zzz.fill"),Theme.label("快速回亮"),Theme.spacer(),quick]),
+            Theme.label("锁定后短暂延迟系统睡眠，方便再次按电源键亮屏。",size:12,color:.secondaryLabelColor)],spacing:6))
         let w = NSWindow(contentRect:NSRect(origin:.zero,size:stack.fittingSize),
                          styleMask:[.titled,.closable],backing:.buffered,defer:false)
         w.title = "EldenStatus 设置"
@@ -1819,7 +1829,9 @@ private final class StatusPreferences: NSObject {
     }
     @objc private func moveUp(_ b: NSButton) { layout.move(b.tag,-1); commit() }
     @objc private func moveDown(_ b: NSButton) { layout.move(b.tag,1); commit() }
-
+    @objc private func changeWake(_ b: NSSwitch) {
+        UserDefaults.standard.set(b.state == .on,forKey:"QuickWake")
+    }
 }
 
 // MARK: - Application Delegate
