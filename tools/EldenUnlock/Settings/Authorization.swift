@@ -37,7 +37,7 @@ struct AuthorizationSettings: View {
             VStack(spacing:14) {
                 Image(systemName:"terminal").font(.largeTitle)
                 Text((turningOff ? "关闭" : "启用") + (faceChange ? " sudo 人脸验证" : " sudo 快捷验证")).font(.title2.bold())
-                Text(faceChange ? (turningOff ? "关闭后仍可通过图案或数字密码验证。" : "普通前摄可能被照片或视频骗过。启用后，已录入的人脸也能批准管理员命令。每次都要手动开始识别并确认。") : turningOff ? "恢复系统原有的终端验证方式。" : "开启后，知道图案或数字密码的人可以在此账户下执行管理员命令。请只批准你刚刚发起的请求。人脸需另行开启。")
+                Text(faceChange ? (turningOff ? "关闭后仍可通过图案或数字密码验证。" : "普通前摄可能被照片或视频骗过。启用后，已录入的人脸也能批准管理员命令。本机会单独加密保存授权用的人脸模板。关闭此项或移除人脸时删除。") : turningOff ? "恢复系统原有的终端验证方式。" : "开启后，知道图案或数字密码的人可以在此账户下执行管理员命令。请只批准你刚刚发起的请求。人脸需另行开启。")
                     .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 SecureField("当前账户的 macOS 登录密码",text:$password)
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
@@ -132,7 +132,7 @@ struct TerminalPrompt: View {
                         }.padding(6).background(Color.indigo.gradient,in:RoundedRectangle(cornerRadius:26))
                     }
                     if s.sudoFaceEnabled == true {
-                        Button(s.faceReady == true ? "使用人脸" : "需先在锁屏画图案",action:face)
+                        Button(s.faceReady == true ? "使用人脸" : "请先用数字或手势密码验证",action:face)
                             .controlSize(.large).disabled(s.faceReady != true)
                     }
                 }
