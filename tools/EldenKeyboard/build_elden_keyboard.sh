@@ -34,7 +34,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "[1/2] Compiling EldenKeyboard v3.5 (Full 6-Row Mac Liquid Glass + Kernel Virtual HID)..."
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
-  "$SCRIPT_DIR/EldenFullKeyboard.swift" \
+  "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" \
   -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices -framework AVFoundation -framework IOKit \
   -o "$APP/Contents/MacOS/EldenKeyboard"
 
@@ -69,6 +69,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+cp "$SCRIPT_DIR/Pinyin.txt" "$SCRIPT_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
 
 echo "[2/2] Signing EldenKeyboard.app (ad-hoc)..."
 ICON_DIR="$(mktemp -d)"

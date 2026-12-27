@@ -96,3 +96,6 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    optional worker build in onnxruntime.LICENSE, yunet.LICENSE and sface.LICENSE.
    https://github.com/microsoft/onnxruntime
    https://github.com/opencv/opencv_zoo
+
+EldenKeyboard Pinyin.txt derives from jieba and pypinyin. See
+tools/EldenKeyboard/Lexicon-LICENSE.txt for attribution and MIT terms.
