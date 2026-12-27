@@ -17,7 +17,7 @@ Full machine-readable track specs, safety gates, and acceptance criteria live in
   - Front `GC08A8` + Rear `S5KJNS` dual 30 fps CMIO cameras with Rear GT9764 VCM autofocus (`elden-cam-af=1`, NEON CDAF), runtime per-unit EEPROM LSC/AWB/AF calibration, and 5-CCT NEON Chromatix color pipeline
   - Dual `AW88461` speakers + `WCD9395` dual mics, dual `AW86937` haptics, 2-ch rear torch, ~50 W dual-port PD/PPS charging, firmware 80% charge-limit observer + explicit clear (`0x31 prop=24=0`), zero-spam UCSI/thermal debounce & low-wakeup `EldenStatus`, atomic `elden-ota`, and `s2idle state=3` deep sleep.
 - **Open for contribution / 欢迎参与的方向**:
-  - **Built-in microSD / TF card live mount test (`SDCC2`)**：`EldenSdhcDisk` 只读驱动已上线，欢迎持有实体 TF 卡的玩家补充读盘实测与后续安全写路径评估。
+  - **Built-in microSD / TF card validation (`SDCC2`)**：两个 dpuflip 配置默认读写。请用已备份的测试卡补充不同卡型、重新挂载后的数据校验、热插拔和睡眠唤醒测试。
   - **TB322FC 12GB+256GB / 不同 ZUXOS 版本分区模板**：详见 [Issue #1](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/1)，无需解锁 BL，仅需提交只读分区体检报告。
   - **External Display Mirror Scaling (`VIG2` + QSEED)**：目前外接 DP 扩展模式完美，若需“镜像并优化内建显示器”的硬件缩放可探索切换外接通道至 `VIG2`。
   - **Wi-Fi TSO/LRO / 802.11be (EHT)** 与 **多系统启动切换器**。

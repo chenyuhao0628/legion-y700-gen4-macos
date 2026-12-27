@@ -1315,8 +1315,10 @@ def check_boot_bin(
                 if b"EldenTorch:" not in data:
                     errors.append(f"TORCH REDLINE: sm8750-torch={torch_vals[0]} requires 'EldenTorch:' marker in {path.name}")
 
-        sdhc_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-sdhc=")]
-        if sdhc_vals:
+        sdhc_vals = token_map.get("elden-sdhc", [])
+        if len(sdhc_vals) > 1:
+            errors.append("SDHC REDLINE: duplicate elden-sdhc arguments")
+        elif sdhc_vals:
             if sdhc_vals[0] not in ("0", "1", "2"):
                 errors.append(f"SDHC REDLINE: unsupported elden-sdhc={sdhc_vals[0]} (must be 0, 1=RO, or 2=RW)")
             elif sdhc_vals[0] in ("1", "2") and b"EldenSdhc:" not in data:

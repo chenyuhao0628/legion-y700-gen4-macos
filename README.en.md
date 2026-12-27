@@ -80,7 +80,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 | ✅ | **Wi-Fi 6** | System menu 5 GHz Open / WPA2 / WPA3 connections with automatic reconnect after sleep |
 | ✅ | **Bluetooth 6** | Classic & BLE audio, keyboards, and mice with persistent pairing across reboots |
 | ✅ | **USB-C Hubs & Debugging** | Long-edge supports hubs, drives, Ethernet & host debugging; short-edge supports USB 2.0 peripherals alongside long-edge PD charging (PC USB link uses long-edge) |
-| 🟡 | **Built-in microSD Reader** | Driver and hotplug detection included; ongoing real-card read/write validation |
+| 🟡 | **Built-in microSD Reader** | Both dpuflip profiles enable writes by default (`elden-sdhc=2`). Only small files on one exFAT card have been tested. [Writes may be lost](config/roadmap.toml). Back up your data and eject the card before removal. For read-only access, set `elden-sdhc=1` in your [build profile](config/elden_config.toml), rebuild, install and reboot. |
 
 ### Power & Sleep
 

@@ -547,7 +547,7 @@ extra_boot_args = [
   "elden-cam-c2=1",
   "elden-cam-af=1",
   "sm8750-torch=2",
-  "elden-sdhc=1",
+  "elden-sdhc=2",  # Built-in microSD: 2 = read/write, 1 = read-only, 0 = off
   "sm8750-bt=1",
   "sm8750-dpu=2",
   "sm8750-dpu-ahb-vote=1",
@@ -695,7 +695,7 @@ extra_boot_args = [
   "elden-cam-c2=1",
   "elden-cam-af=1",
   "sm8750-torch=2",
-  "elden-sdhc=1",
+  "elden-sdhc=2",  # Built-in microSD: 2 = read/write, 1 = read-only, 0 = off
   "sm8750-bt=1",
   "sm8750-dpu=2",
   "sm8750-dpu-ahb-vote=1",

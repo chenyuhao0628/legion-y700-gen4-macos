@@ -160,6 +160,31 @@ class TestEldenSafetyGates(unittest.TestCase):
             self.assertEqual(warns, [], f"Unexpected warnings: {warns}")
             self.assertGreater(len(info["drivers"]), 5)
 
+    def test_dpuflip_sdhc_rw_default(self) -> None:
+        for profile in ("gpu_touch_wifi_usb_s4b6b_dpuflip", "gpu_touch_wifi_usb_v017_dpuflip"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as td:
+                blob = build_synthetic_boot_bin(
+                    self.cfg, profile, extra_blobs=[b"EldenDpFsa4480:\x00sm8750-backlight\x00sm8750-touch\x00"]
+                )
+                p = Path(td) / "BOOT.BIN"
+                p.write_bytes(blob)
+                errs, _, info = vr.check_boot_bin(p, self.cfg, profile)
+                self.assertEqual(errs, [])
+                modes = [arg for arg in info["boot_args_tokens"] if arg.startswith("elden-sdhc=")]
+                self.assertEqual(modes, ["elden-sdhc=2"])
+
+                for mode in (b"elden-sdhc=1", b"elden-sdhc=0"):
+                    p.write_bytes(blob.replace(b"elden-sdhc=2", mode))
+                    self.assertEqual(vr.check_boot_bin(p, self.cfg, profile)[0], [])
+                for invalid, reason in (
+                    (blob.replace(b"elden-sdhc=2", b"elden-sdhc=2 elden-sdhc=1"), "duplicate elden-sdhc"),
+                    (blob.replace(b"elden-sdhc=2", b"elden-sdhc=3"), "unsupported elden-sdhc=3"),
+                    (blob.replace(b"EldenSdhc:", b"NoSdhc:"), "elden-sdhc=2 requires 'EldenSdhc:'"),
+                ):
+                    p.write_bytes(invalid)
+                    errs, _, _ = vr.check_boot_bin(p, self.cfg, profile)
+                    self.assertTrue(any(reason in e for e in errs), errs)
+
     def test_blocks_banned_hardware_hazard_module(self) -> None:
         blob = build_synthetic_boot_bin(
             self.cfg, "gpu_touch_wifi_usb_safe", extra_blobs=[b"org.erhai.driver.ErhaiPump\x00"]
@@ -1541,7 +1566,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             self.assertTrue(any("EldenHaptics:" in e for e in errs), f"Missing EldenHaptics marker not blocked: {errs}")
 
     def test_elden_torch_and_sdhc_invariants(self) -> None:
-        """Verify TB322FC 2-ch 0x09 500mA rear torch & RO-first SDCC2 microSD via board contract, C++ behavioral suites, and BOOT.BIN binary gates."""
+        """Verify TB322FC 2-ch 0x09 500mA rear torch & SDCC2 microSD via board contract, C++ behavioral suites, and BOOT.BIN binary gates."""
         bt = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
         torch_cfg = bt["adt"]["chosen"]["erhai-torch"]["u64"]
         self.assertEqual(torch_cfg["channel-mask"], 0x09, "TB322FC rear_flash must use led-sources <1 4> mask 0x09")
@@ -2760,7 +2785,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 .replace(b"elden-audio-atten=110", b"elden-audio-atten=115")
                 .replace(b"sm8750-gpu-mem-ws-reserve-mib=1536", b"sm8750-gpu-mem-ws-reserve-mib=1024")
                 .replace(b"sm8750-dp=1", b"sm8750-dp=2")
-                .replace(b"elden-sdhc=1", b"elden-sdhc=2")
+                .replace(b"elden-sdhc=2", b"elden-sdhc=1")
                 .replace(b"sm8750-dpu-mode=1", b"sm8750-dpu-mode=0")
                 .replace(b"sm8750-dpu-still=0", b"sm8750-dpu-still=1")
             )

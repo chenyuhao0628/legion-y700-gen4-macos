@@ -1,6 +1,6 @@
 diff --git a/drivers/common/ramblock/EldenSdhc.h b/drivers/common/ramblock/EldenSdhc.h
 new file mode 100644
-index 00000000..856f774a
+index 00000000..d3138cce
 --- /dev/null
 +++ b/drivers/common/ramblock/EldenSdhc.h
 @@ -0,0 +1,1056 @@
@@ -41,7 +41,7 @@ index 00000000..856f774a
 +static constexpr uint32_t kBlockSize       = 512u;
 +static constexpr uint32_t kMaxChunkBlocks  = 64u;  // 32 KiB bounce buffer
 +
-+// Boot-arg elden-sdhc modes (read-only first policy)
++// Boot-arg elden-sdhc modes. Only mode 2 allows writes.
 +static constexpr uint32_t kModeDisabled    = 0u;
 +static constexpr uint32_t kModeReadOnly    = 1u;
 +static constexpr uint32_t kModeReadWrite   = 2u;
@@ -1061,7 +1061,7 @@ index 00000000..856f774a
 +
 +#endif  // ELDEN_SDHC_H
 diff --git a/drivers/common/ramblock/NativeRamBlock.cpp b/drivers/common/ramblock/NativeRamBlock.cpp
-index af763038..7e54c3dc 100644
+index af763038..4ba2eeff 100644
 --- a/drivers/common/ramblock/NativeRamBlock.cpp
 +++ b/drivers/common/ramblock/NativeRamBlock.cpp
 @@ -36,6 +36,7 @@
@@ -1210,7 +1210,7 @@ index af763038..7e54c3dc 100644
 +
  // The attached and started disk, not yet registered; nullptr (and a log line) when the bytes are no packed disk.
 +
-+// Source-level TB322FC SM8750 SDCC2 microSD / TF Card block device (read-only by default: elden-sdhc=1; RW opt-in: elden-sdhc=2).
++// TB322FC SM8750 SDCC2 microSD block device. The build profile selects elden-sdhc=1 (RO) or elden-sdhc=2 (RW).
 +class EldenSdhcDisk;
 +static EldenSdhcDisk *gEldenSdhcDisk = nullptr;
 +

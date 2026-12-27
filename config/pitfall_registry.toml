@@ -1147,3 +1147,16 @@ guards = [
   "test_verify_release.py::test_issue17_custom_gpt_metadata_and_stage2b_sparse_header_pair",
   "test_multiboot_toolkit.py::test_full_cli_stage_and_doctor_with_negative_counterexamples",
 ]
+
+[[pitfalls]]
+id = 87
+workspace_ids = []
+severity = "P1"
+subsystem = "sdcc2_microsd_profile_mode"
+summary = "With elden-sdhc=1 the driver reports write protection for the entire microSD card, even on a writable exFAT filesystem. Both dpuflip profiles should select elden-sdhc=2 exactly once. Preserve explicit read-only builds and reject unsupported modes or a missing driver."
+enforcement = "automated_guard"
+guards = [
+  "test_verify_release.py::test_dpuflip_sdhc_rw_default",
+  "test_elden_ota.py::test_valid_adt_split_image_passes_and_redlines_block",
+  "verify_release.py::check_boot_bin",
+]

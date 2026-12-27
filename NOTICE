@@ -62,7 +62,7 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    AW88461 hardware volume attenuation protection concept; (b) SM8750 SDCC2 /
    SDHCI-MSM v5 register, PIO, eject, and sleep/wake re-recognition sequence
    (y700_sdhc/sdhc.cpp), re-architected cleanly at source level as EldenSdhc.h
-   + EldenSdhcDisk (RO-first, level/latched hotplug state machine, v0.14.1
+   + EldenSdhcDisk (RO/RW modes, level/latched hotplug state machine, v0.14.1
    sm8750_rpmh_write_batch); (c) local-console-user torch privilege concept
    (torch_priv.cpp), implemented cleanly in Sm8750Torch.cpp alongside TB322FC
    2-channel 0x09 / 500 mA board adaptation; and (d) empty-password device

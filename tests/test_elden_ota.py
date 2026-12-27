@@ -198,7 +198,7 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             "native-gop-display-builtin=1 native-gop-display-rotate=0 erhai-touch-fixed-rotate=0 "
             "elden-audio=2 elden-audio-atten=110"
         )
-        base_adt = "erhai-port-events=1 elden-dp=1 elden-charge-ctrl=1 elden-haptics=1 elden-pen=1 elden-cam-probe=1"
+        base_adt = "erhai-port-events=1 elden-dp=1 elden-charge-ctrl=1 elden-haptics=1 elden-pen=1 elden-cam-probe=1 elden-sdhc=2"
         base_markers = (
             "org.erhai.driver.ErhaiTouch",
             "org.erhai.driver.ErhaiAudio",
@@ -208,6 +208,7 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             "EldenHaptics:",
             "EldenPen:",
             "EldenCameraC0:",
+            "EldenSdhc:",
         )
 
         with tempfile.TemporaryDirectory(prefix="elden-ota-cases-") as td:
@@ -234,6 +235,8 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             self.assertIn("SHA-256 mismatch", r_sha.stderr)
 
             bad_cases = [
+                ("duplicate_sdhc", base_head + " elden-sdhc=1", base_adt, base_markers, "duplicate elden-sdhc"),
+                ("missing_sdhc", base_head, base_adt, tuple(m for m in base_markers if m != "EldenSdhc:"), "EldenSdhc:"),
                 ("low_atten", base_head.replace("elden-audio-atten=110", "elden-audio-atten=50"), base_adt, base_markers, "elden-audio-atten=50 < 107"),
                 ("usb_bit1", base_head.replace("sm8750-usb-cold-steps=0x15", "sm8750-usb-cold-steps=0x17"), base_adt, base_markers, "kStepRepeater"),
                 ("short_guard", base_head.replace("erhai-boot-guard=360", "erhai-boot-guard=60"), base_adt, base_markers, "too short"),
