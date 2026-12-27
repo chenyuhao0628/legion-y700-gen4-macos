@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 le 了 883634
 liao 了 17672
 shi 是 796991

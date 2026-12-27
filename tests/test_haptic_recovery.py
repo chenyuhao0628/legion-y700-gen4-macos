@@ -23,7 +23,8 @@ class HapticRecovery(unittest.TestCase):
 struct HapticI2cAdapter : MockBus {
   unsigned attempts = 0;
   bool busy = false;
-  bool resetPinsHigh(uint8_t &mask) { ++attempts; mask = 3; return true; }
+  uint8_t resetMask = 3;
+  bool resetPinsHigh(uint8_t &mask) { ++attempts; mask = resetMask; return mask != 0; }
   bool acquire() { return !busy; }
   void release() {}
 };
@@ -86,6 +87,25 @@ int main() {
     assert(healthy.sram[kSramBase] == 42);
   }
   assert(d.fHapticsRetries == 4);
+
+  // Both reset pins low at wake. The left motor comes up one interval earlier.
+  d.standbyHaptics();
+  bus.resetMask = 0;
+  d.initHaptics();
+  assert(d.fHapticsReadyMask == 0);
+  const auto probes = bus.attempts;
+  bus.resetMask = 1;
+  ms += 499;
+  assert(click() == kIOReturnNotReady && bus.attempts == probes);
+  ++ms;
+  assert(click() == kIOReturnSuccess && d.fHapticsReadyMask == 1);
+  bus.left.sram[kSramBase] = 42;
+  bus.resetMask = 3;
+  ms += 499;
+  assert(click() == kIOReturnSuccess && d.fHapticsReadyMask == 1);
+  ++ms;
+  assert(click() == kIOReturnSuccess && d.fHapticsReadyMask == 3);
+  assert(bus.left.sram[kSramBase] == 42 && bus.attempts == probes + 2);
 }
 """
         with tempfile.TemporaryDirectory() as tmp:

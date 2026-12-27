@@ -1094,3 +1094,14 @@ guards = [
   "test_first_install_tools.py::test_pitfall82_elden_sensor_pack_and_stage2b_wiring",
   "test_on_device_installer.py::test_pitfall82_on_device_extract_and_install_sensors_pack",
 ]
+
+[[pitfalls]]
+id = 83
+workspace_ids = []
+severity = "P1"
+subsystem = "aw86937_haptics_wake_recovery"
+summary = "On wake, a busy I2C bus or a low reset pin can leave one or both AW86937 motors unavailable. Returning early on an empty ready mask prevents later pulses from recovering either motor. While awake, retry missing motors on demand at intervals of at least 500 ms, preserve the ready motor and suppress probes during sleep. Covered on a mock bus. Repeated physical sleep/wake cycles still need verification."
+enforcement = "automated_guard"
+guards = [
+  "test_haptic_recovery.py::test_wake",
+]

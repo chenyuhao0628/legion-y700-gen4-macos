@@ -1,3 +1,5 @@
+SPDX-License-Identifier: MIT
+
 Pinyin.txt — derived from jieba 0.42.1 (https://github.com/fxsjy/jieba)
 The MIT License (MIT)
 
