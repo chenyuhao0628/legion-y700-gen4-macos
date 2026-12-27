@@ -9,6 +9,7 @@ struct EldenPatternGridView: View {
     let hideTrail: Bool
     let isDisabled: Bool
     let isError: Bool
+    let onBegin: () -> Void
     let onComplete: ([Int]) -> Void
 
     @State private var selectedNodes: [Int] = []
@@ -113,6 +114,7 @@ struct EldenPatternGridView: View {
             DragGesture(minimumDistance: 0, coordinateSpace: .local)
                 .onChanged { val in
                     guard !isDisabled else { return }
+                    if !isDragging { onBegin() }
                     isDragging = true
                     currentPoint = val.location
                     if let hit = hitTest(val.location) { appendNode(hit) }

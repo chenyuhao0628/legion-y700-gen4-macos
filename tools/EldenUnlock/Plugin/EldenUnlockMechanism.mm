@@ -17,6 +17,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <string>
+#include <atomic>
+#include <memory>
 
 #include "EldenUnlockCore.h"
 #include "EldenUnlockBridge.h"
@@ -44,7 +46,7 @@ bool daemonRpc(const std::string &reqJson, std::string &respJson) {
 
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval tv = { 4, 0 };
+    struct timeval tv = { (reqJson.find("face_")!=std::string::npos || reqJson.find("verify_face")!=std::string::npos) ? 16 : 4, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -185,6 +187,7 @@ struct EldenUnlockMechCtx {
     char mechId[64];
     EldenUnlockWindow * __strong window;
     id __strong screenObserver;
+    std::shared_ptr<std::atomic_uint> epoch=std::make_shared<std::atomic_uint>(0);
     bool completed;
     bool touchAcquired;
     DisplayAlignState targetDisplayState;
@@ -347,8 +350,10 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
                                  NSWindowCollectionBehaviorStationary |
                                  NSWindowCollectionBehaviorFullScreenAuxiliary;
 
+        auto epoch=m->epoch;
         auto makeVerifyBlock = ^(const char *rpcCmd, const char *providerTag) {
             return ^(NSString *secret, EldenUnlockVerifyCallback done) {
+                const unsigned token=++*epoch;
                 std::string secStr = secret ? [secret UTF8String] : "";
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     std::string req = std::string("{\"cmd\":\"") + rpcCmd +
@@ -382,6 +387,7 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
                     if (ok && !pass.empty()) {
                         std::string passMove = std::move(pass);
                         dispatch_async(dispatch_get_main_queue(), ^{
+                            if (token!=epoch->load()) return;
                             if (done) done(YES, nil, 0, 0, 5, NO);
                             std::string pLocal = passMove;
                             completeUnlock(m, user, pLocal, providerTag);
@@ -391,6 +397,7 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
                         secureZeroString(pass);
                         NSString *nsErr = [NSString stringWithUTF8String:errCode.c_str()];
                         dispatch_async(dispatch_get_main_queue(), ^{
+                            if (token!=epoch->load()) return;
                             if (done) {
                                 done(NO, nsErr,
                                      static_cast<uint32_t>(failCnt),
@@ -405,7 +412,22 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
         };
 
         auto onVerifyPin = makeVerifyBlock("verify_pin", "pin");
-        auto onVerifyPattern = makeVerifyBlock("verify_pattern", "pattern");
+        auto pattern=makeVerifyBlock("verify_pattern","pattern");
+        auto enroll=makeVerifyBlock("face_enroll","pattern_enrollment");
+        auto remove=makeVerifyBlock("face_remove","pattern_removal");
+        auto face=makeVerifyBlock("verify_face","face");
+        auto onVerifyPattern=^(NSString *value,EldenUnlockVerifyCallback done) {
+            if([value isEqualToString:@"face:cancel"]) {
+                ++*epoch;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                    std::string reply;
+                    daemonRpc(R"({"cmd":"face_cancel"})",reply);
+                });
+            } else if([value isEqualToString:@"face:match"]) face(@"",done);
+            else if([value hasPrefix:@"face:enroll:"]) enroll([value substringFromIndex:12],done);
+            else if([value hasPrefix:@"face:remove:"]) remove([value substringFromIndex:12],done);
+            else pattern(value,done);
+        };
 
         auto onVerifyNative = ^(NSString *username, NSString *password, EldenUnlockVerifyCallback done) {
             std::string uStr = (username && username.length > 0) ? [username UTF8String] : kDefaultUser;
@@ -500,6 +522,7 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
 static OSStatus eldenMechDeactivate(AuthorizationMechanismRef inMechanism) {
     EldenUnlockMechCtx *m = static_cast<EldenUnlockMechCtx *>(inMechanism);
     dispatch_async(dispatch_get_main_queue(), ^{
+        ++*m->epoch;
         releaseTouchAsync(m);
         teardownUnlockWindow(m);
         m->plugin->callbacks->DidDeactivate(m->engine);
@@ -509,6 +532,7 @@ static OSStatus eldenMechDeactivate(AuthorizationMechanismRef inMechanism) {
 
 static OSStatus eldenMechDestroy(AuthorizationMechanismRef inMechanism) {
     EldenUnlockMechCtx *m = static_cast<EldenUnlockMechCtx *>(inMechanism);
+    ++*m->epoch;
     releaseTouchAsync(m);
     teardownUnlockWindow(m);
     delete m;
