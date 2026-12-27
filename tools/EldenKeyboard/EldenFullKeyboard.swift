@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenKeyboard.app v3.4 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
+// EldenKeyboard.app v3.5 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
 // Design rules:
@@ -9,7 +9,7 @@
 //   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
 //   - Full 6-row macOS layout with native Brightness / Mission Control / Spotlight / Media / Volume row.
 
-private let kEldenKeyboardVersion = "3.4"
+private let kEldenKeyboardVersion = "3.5"
 
 import AppKit
 import ApplicationServices
@@ -198,20 +198,49 @@ private final class KeyClickPlayer {
 
 private final class KeyHaptics {
     var enabled = true
-    private let queue = DispatchQueue(label:"org.elden.keyboard.feedback",qos:.userInitiated)
-    private var lastPulse: TimeInterval = -1
+    private let queue = DispatchQueue(label:"org.elden.keyboard.feedback",qos:.userInteractive)
+    // Bound the queue during a stalled driver without dropping ordinary two-finger taps.
+    private let slots = DispatchSemaphore(value: 10)
+    private var nextPulse: TimeInterval = 0  // feedback queue only
+
+    private func sendPulse() -> kern_return_t {
+        guard let match = IOServiceMatching("ErhaiButtons") else { return kIOReturnNotReady }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, match)
+        guard service != IO_OBJECT_NULL else { return kIOReturnNotReady }
+        defer { IOObjectRelease(service) }
+        let request: NSDictionary = ["elden-haptic-pulse": NSNumber(value:2)]
+        return IORegistryEntrySetCFProperties(service, request)
+    }
+
     func pulse() {
-        let now = CACurrentMediaTime()
-        guard enabled, now - lastPulse >= 0.065 else { return }
-        lastPulse = now
-        queue.async {
-            guard CACurrentMediaTime() - now < 0.10, let match = IOServiceMatching("ErhaiButtons") else { return }
-            let service = IOServiceGetMatchingService(kIOMainPortDefault,match)
-            guard service != IO_OBJECT_NULL else { return }
-            defer { IOObjectRelease(service) }
-            // Driver preset 2: one bounded 12 ms pulse on the two AW86937 motors.
-            let request: NSDictionary = ["elden-haptic-pulse": NSNumber(value:2)]
-            _ = IORegistryEntrySetCFProperties(service,request)
+        guard enabled, slots.wait(timeout: .now()) == .success else { return }
+        let expires = Date().addingTimeInterval(0.40)
+        queue.async { [self] in
+            defer { slots.signal() }
+            let wait = nextPulse - CACurrentMediaTime()
+            if wait > 0 {
+                // Ordinary thread sleeps coalesce by tens of ms on battery.
+                let gate = DispatchSemaphore(value: 0)
+                let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInteractive))
+                timer.setEventHandler { gate.signal() }
+                timer.schedule(deadline: .now() + wait, leeway: .nanoseconds(0))
+                timer.activate()
+                gate.wait()
+                timer.cancel()
+            }
+            guard Date() < expires else { return }
+            var result = sendPulse()
+            // NotReady means neither motor started. Never replay a partial I/O failure.
+            if result == kIOReturnNotReady {
+                Thread.sleep(forTimeInterval: 0.035)
+                guard Date() < expires else { return }
+                result = sendPulse()
+            }
+            // Preset 2 lasts 12 ms. The next GO stops the previous waveform.
+            nextPulse = CACurrentMediaTime() + 0.012
+            if result != KERN_SUCCESS {
+                NSLog("[EldenKeyboard] haptic request failed 0x%08x", result)
+            }
         }
     }
 }
@@ -1119,7 +1148,7 @@ private final class FullKeyboardCanvasView: NSView {
                     return
                 }
                 self.emitKeyAction(key)
-                if !slot.didAutoRepeat { self.haptics.pulse() }
+                self.haptics.pulse()
                 slot.didAutoRepeat = true
                 self.sound.playClick()
             }

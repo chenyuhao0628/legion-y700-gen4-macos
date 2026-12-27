@@ -11927,7 +11927,7 @@ index 00000000..39414452
 +
 +} // namespace eldenhaptics
 diff --git a/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp b/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
-index 88cc39c9..d30a0649 100644
+index 88cc39c..9544ed6 100644
 --- a/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
 +++ b/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
 @@ -31,6 +31,8 @@
@@ -12033,7 +12033,7 @@ index 88cc39c9..d30a0649 100644
  struct Args {
    uint32_t level;   // erhai-buttons
  };
-@@ -210,6 +299,15 @@ class ErhaiButtons : public IOService {
+@@ -210,6 +299,19 @@ class ErhaiButtons : public IOService {
    IOLock *fLock = nullptr;
    bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
    uint32_t fSleeps = 0;
@@ -12044,12 +12044,16 @@ index 88cc39c9..d30a0649 100644
 +  uint8_t fHapticsReadyMask = 0;
 +  uint16_t fHapticsIdL = 0, fHapticsIdR = 0;
 +  uint32_t fHapticsPulses = 0, fHapticsErrors = 0;
++  bool fHapticsSleeping = false;
++  uint64_t fHapticsRetryMs = 0;
++  uint32_t fHapticsRetries = 0;
++  void restoreHapticsLocked();
 +  void initHaptics();
 +  void standbyHaptics();
  
    bool probeKeys();
    bool publishButtons();
-@@ -229,6 +327,7 @@ public:
+@@ -229,6 +331,7 @@ public:
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
    IOReturn setPowerState(unsigned long state, IOService *device) override;
@@ -12057,15 +12061,18 @@ index 88cc39c9..d30a0649 100644
  };
  
  OSDefineMetaClassAndStructors(ErhaiButtons, IOService)
-@@ -259,6 +358,7 @@ bool ErhaiButtons::start(IOService *provider)
+@@ -259,6 +362,10 @@ bool ErhaiButtons::start(IOService *provider)
    }
    thread_deallocate(thread);
    fRunning = true;
++  fHapticsEnabled = bootArg("elden-haptics", 0) == 1u;
++  setProperty("EldenHapticsEnabled", fHapticsEnabled ? kOSBooleanTrue : kOSBooleanFalse);
++  if (fHapticsEnabled) fHapticsLock = IOLockAlloc();
 +  initHaptics();
    registerService();
    stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
    setProperty("erhai-buttons-stage", uint64_t(uint32_t(erhai_buttons_stage)), 32);
-@@ -587,6 +687,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+@@ -587,6 +694,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
      }
      const bool parked = fParked;
      IOLockUnlock(fLock);
@@ -12073,7 +12080,7 @@ index 88cc39c9..d30a0649 100644
      fWentOff = true;
      note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
           parked ? "the key thread is parked (the kernel reads the power key while suspended)"
-@@ -600,6 +701,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+@@ -600,6 +708,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
    __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
    IOLockWakeup(fLock, &fSleepWanted, false);
    IOLockUnlock(fLock);
@@ -12081,7 +12088,7 @@ index 88cc39c9..d30a0649 100644
    return sm8750power::kAckNow;
  }
  
-@@ -646,3 +748,74 @@ void ErhaiButtons::describe(uint64_t seconds)
+@@ -646,3 +755,89 @@ void ErhaiButtons::describe(uint64_t seconds)
    }
    OSSafeReleaseNULL(interfaces);
  }
@@ -12089,23 +12096,28 @@ index 88cc39c9..d30a0649 100644
 +
 +void ErhaiButtons::initHaptics()
 +{
-+  const uint32_t en = bootArg("elden-haptics", 0);
-+  fHapticsEnabled = (en == 1u);
-+  setProperty("EldenHapticsEnabled", fHapticsEnabled ? kOSBooleanTrue : kOSBooleanFalse);
-+  if (!fHapticsEnabled) return;
-+  if (!fHapticsLock) fHapticsLock = IOLockAlloc();
 +  if (!fHapticsLock) return;
 +  IOLockLock(fHapticsLock);
-+  uint8_t resetMask = 0;
++  fHapticsSleeping = false;
 +  fHapticsReadyMask = 0;
 +  fHapticsIdL = fHapticsIdR = 0;
++  restoreHapticsLocked();
++  IOLockUnlock(fHapticsLock);
++}
++
++// Only probe missing motors. A busy bus or low reset pin during wake can
++// clear both ready bits. Subsequent clicks must still reach this path.
++void ErhaiButtons::restoreHapticsLocked()
++{
++  uint8_t resetMask = 0;
 +  if (fHapticBus.resetPinsHigh(resetMask) && fHapticBus.acquire()) {
 +    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
-+    if ((resetMask & 1u) && ctrl.initMotor(eldenhaptics::kAddrLeft, fHapticsIdL)) fHapticsReadyMask |= 1u;
-+    if ((resetMask & 2u) && ctrl.initMotor(eldenhaptics::kAddrRight, fHapticsIdR)) fHapticsReadyMask |= 2u;
++    if (!(fHapticsReadyMask & 1u) && (resetMask & 1u) && ctrl.initMotor(eldenhaptics::kAddrLeft, fHapticsIdL)) fHapticsReadyMask |= 1u;
++    if (!(fHapticsReadyMask & 2u) && (resetMask & 2u) && ctrl.initMotor(eldenhaptics::kAddrRight, fHapticsIdR)) fHapticsReadyMask |= 2u;
 +    fHapticBus.release();
 +  }
-+  IOLockUnlock(fHapticsLock);
++  fHapticsRetryMs = nowMs() + 500;
++  setProperty("EldenHapticsRetries", fHapticsRetries, 32);
 +  setProperty("EldenHapticsResetMask", resetMask, 32);
 +  setProperty("EldenHapticsReadyMask", fHapticsReadyMask, 32);
 +  setProperty("EldenHapticsLeftID", fHapticsIdL, 32);
@@ -12118,9 +12130,10 @@ index 88cc39c9..d30a0649 100644
 +
 +void ErhaiButtons::standbyHaptics()
 +{
-+  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return;
++  if (!fHapticsLock) return;
 +  IOLockLock(fHapticsLock);
-+  if (fHapticBus.acquire()) {
++  fHapticsSleeping = true;
++  if (fHapticsReadyMask && fHapticBus.acquire()) {
 +    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
 +    if (fHapticsReadyMask & 1u) ctrl.standby(eldenhaptics::kAddrLeft);
 +    if (fHapticsReadyMask & 2u) ctrl.standby(eldenhaptics::kAddrRight);
@@ -12135,12 +12148,21 @@ index 88cc39c9..d30a0649 100644
 +  if (!dict) return kIOReturnBadArgument;
 +  auto *num = OSDynamicCast(OSNumber, dict->getObject("elden-haptic-pulse"));
 +  if (!num) return IOService::setProperties(properties);
-+  if (!fHapticsEnabled || !fHapticsReadyMask || !fHapticsLock) return kIOReturnNotReady;
++  if (!fHapticsLock) return kIOReturnNotReady;
 +  const auto req = eldenhaptics::decodePulse(num->unsigned32BitValue());
 +  if (!req.valid) return kIOReturnBadArgument;
 +  bool ok = false;
 +  IOLockLock(fHapticsLock);
-+  if (!fWentOff && fHapticBus.acquire()) {
++  if (fHapticsSleeping) {
++    IOLockUnlock(fHapticsLock);
++    return kIOReturnNotReady;
++  }
++  if ((req.motorMask & ~fHapticsReadyMask) && nowMs() >= fHapticsRetryMs) {
++    ++fHapticsRetries;
++    restoreHapticsLocked();
++  }
++  const bool ready = (req.motorMask & fHapticsReadyMask) != 0;
++  if (ready && fHapticBus.acquire()) {
 +    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
 +    const uint8_t mask = req.motorMask & fHapticsReadyMask;
 +    bool okL = true, okR = true;
@@ -12150,10 +12172,10 @@ index 88cc39c9..d30a0649 100644
 +    ok = (mask != 0u) && okL && okR;
 +  }
 +  if (ok) ++fHapticsPulses; else ++fHapticsErrors;
-+  const uint32_t pulses = fHapticsPulses, errs = fHapticsErrors;
++  setProperty("EldenHapticsPulses", fHapticsPulses, 32);
++  setProperty("EldenHapticsErrors", fHapticsErrors, 32);
 +  IOLockUnlock(fHapticsLock);
-+  setProperty("EldenHapticsPulses", pulses, 32);
-+  setProperty("EldenHapticsErrors", errs, 32);
++  if (!ready) return kIOReturnNotReady;
 +  return ok ? kIOReturnSuccess : kIOReturnIOError;
 +}
 diff --git a/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
