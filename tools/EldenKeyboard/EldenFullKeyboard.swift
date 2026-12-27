@@ -130,51 +130,88 @@ private enum StickyState {
     case locked
 }
 
-// MARK: - Synthesized 8 ms Mechanical Click Sound
+// MARK: - Keyboard feedback
 
 private final class KeyClickPlayer {
-    var enabled: Bool = true
-    private let queue = DispatchQueue(label: "org.elden.keyboard.sound", qos: .userInteractive)
+    var enabled = true
+    private let queue = DispatchQueue(label:"org.elden.keyboard.sound", qos:.userInteractive)
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
-    private var clickBuf: AVAudioPCMBuffer?
+    private var click: AVAudioPCMBuffer?
 
-    init() {
-        queue.async { [weak self] in self?.setup() }
-    }
-
-    private func setup() {
+    private func start() -> Bool {
+        if engine?.isRunning == true { return true }
         let eng = AVAudioEngine()
         let node = AVAudioPlayerNode()
-        let sr: Double = 44100
-        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1) else { return }
-        let frames = AVAudioFrameCount(sr * 0.008)
-        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else { return }
-        buf.frameLength = frames
-        if let ch = buf.floatChannelData?[0] {
-            for i in 0..<Int(frames) {
-                let t = Double(i) / sr
-                let env = exp(-t * 520.0)
-                let wave = sin(2.0 * .pi * 1650.0 * t) * 0.65 + sin(2.0 * .pi * 3400.0 * t) * 0.35
-                ch[i] = Float(wave * env * 0.20)
-            }
+        let rate = 48000.0
+        let frames = AVAudioFrameCount(rate * 0.039)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate:rate,channels:2),
+              let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:frames),
+              let channels = buffer.floatChannelData else { return false }
+        buffer.frameLength = frames
+        for i in 0..<Int(frames) {
+            let t = Double(i) / rate
+            // Short impact followed by the more muted return of the key.
+            let strike = sin(2 * .pi * 1430 * t) + 0.38 * sin(2 * .pi * 2370 * t)
+            let u = max(0, t - 0.011)
+            let tap = strike * exp(-166 * t) + 0.54 * sin(2 * .pi * 920 * u) * exp(-138 * u)
+            let x = Float(0.62 * tap * min(1, t * 3600) * min(1, (0.039 - t) * 1000))
+            channels[0][i] = x
+            channels[1][i] = x
         }
         eng.attach(node)
-        eng.connect(node, to: eng.mainMixerNode, format: fmt)
+        eng.connect(node,to:eng.mainMixerNode,format:format)
         eng.prepare()
-        try? eng.start()
-        self.engine = eng
-        self.player = node
-        self.clickBuf = buf
+        do { try eng.start() } catch {
+            NSLog("[EldenKeyboard] Audio start failed (%ld)",(error as NSError).code)
+            return false
+        }
+        engine = eng
+        player = node
+        click = buffer
+        return true
+    }
+
+    func prepare() {
+        if enabled { queue.async { _ = self.start() } }
+    }
+
+    func stop() {
+        queue.async {
+            self.player?.stop()
+            self.engine?.stop()
+            self.player = nil
+            self.engine = nil
+            self.click = nil
+        }
     }
 
     func playClick() {
         guard enabled else { return }
-        queue.async { [weak self] in
-            guard let self, let eng = self.engine, let node = self.player, let buf = self.clickBuf else { return }
-            if !eng.isRunning { try? eng.start() }
+        queue.async {
+            guard self.start(), let node = self.player, let click = self.click else { return }
+            node.scheduleBuffer(click,at:nil,options:.interrupts,completionHandler:nil)
             if !node.isPlaying { node.play() }
-            node.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
+        }
+    }
+}
+
+private final class KeyHaptics {
+    var enabled = true
+    private let queue = DispatchQueue(label:"org.elden.keyboard.feedback",qos:.userInitiated)
+    private var lastPulse: TimeInterval = -1
+    func pulse() {
+        let now = CACurrentMediaTime()
+        guard enabled, now - lastPulse >= 0.065 else { return }
+        lastPulse = now
+        queue.async {
+            guard CACurrentMediaTime() - now < 0.10, let match = IOServiceMatching("ErhaiButtons") else { return }
+            let service = IOServiceGetMatchingService(kIOMainPortDefault,match)
+            guard service != IO_OBJECT_NULL else { return }
+            defer { IOObjectRelease(service) }
+            // Driver preset 2: one bounded 12 ms pulse on the two AW86937 motors.
+            let request: NSDictionary = ["elden-haptic-pulse": NSNumber(value:2)]
+            _ = IORegistryEntrySetCFProperties(service,request)
         }
     }
 }
@@ -805,6 +842,16 @@ private final class ActiveTouchSlot {
 private final class FullKeyboardCanvasView: NSView {
     private let injector = KeyInjector()
     private let sound = KeyClickPlayer()
+    private let haptics = KeyHaptics()
+
+    func prepareSound() { sound.prepare() }
+    func stopSound() { sound.stop() }
+    func previewSound() { sound.playClick() }
+    func previewHaptics() { haptics.pulse() }
+    var hapticEnabled: Bool {
+        get { haptics.enabled }
+        set { haptics.enabled = newValue }
+    }
     private let callout = KeyCalloutPopup()
 
     private var stickyMods: [ModKind: StickyState] = [
@@ -1068,6 +1115,7 @@ private final class FullKeyboardCanvasView: NSView {
             Task { @MainActor [weak self] in
                 guard let self, let cur = self.activeSlots[token], cur.key?.id == keyId else { return }
                 cur.didAutoRepeat = true
+                self.haptics.pulse()
                 self.sound.playClick()
                 self.emitKeyAction(key)
                 cur.repeatTickTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
@@ -1137,12 +1185,14 @@ private final class FullKeyboardCanvasView: NSView {
                 case .locked:  stickyMods[m] = .off
                 }
                 lastModTapTime[m] = now
+                haptics.pulse()
                 sound.playClick()
             }
             needsDisplay = true
 
         default:
             if !slot.didAutoRepeat {
+                haptics.pulse()
                 sound.playClick()
                 flashKeyBriefly(key.id)
                 if held, let alternate = key.hold {
@@ -1323,6 +1373,7 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     func cleanup() {
+        sound.stop()
         for slot in activeSlots.values { slot.stopRepeat() }
         activeSlots.removeAll()
         releaseFlashKeyIds.removeAll()
@@ -1340,6 +1391,7 @@ private final class HeaderBarView: NSView {
     var onClose: (() -> Void)?
     var onCycleSize: (() -> Void)?
     var onToggleSound: (() -> Bool)?
+    var onToggleHaptic: (() -> Bool)?
     var onToggleFn: (() -> Bool)?
     var onShortcut: ((CGKeyCode, CGEventFlags) -> Void)?
     var onOpenAccessibility: (() -> Void)?
@@ -1349,6 +1401,7 @@ private final class HeaderBarView: NSView {
     private let trustBtn = NSButton()
     private let sizeBtn = NSButton()
     private let soundBtn = NSButton()
+    private let hapticBtn = NSButton()
     private let fnBtn = NSButton()
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -1431,14 +1484,18 @@ private final class HeaderBarView: NSView {
         fnBtn.action = #selector(doToggleFn)
         stack.addArrangedSubview(fnBtn)
 
-        soundBtn.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: "按键音")
-        soundBtn.imagePosition = .imageOnly
-        soundBtn.bezelStyle = .recessed
-        soundBtn.controlSize = .small
-        soundBtn.toolTip = "按键音开关"
-        soundBtn.target = self
+        for b in [soundBtn,hapticBtn] {
+            b.setButtonType(.pushOnPushOff)
+            b.imagePosition = .imageOnly
+            b.bezelStyle = .accessoryBarAction
+            b.controlSize = .regular
+            b.widthAnchor.constraint(equalToConstant: 36).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            b.target = self
+            stack.addArrangedSubview(b)
+        }
         soundBtn.action = #selector(doToggleSound)
-        stack.addArrangedSubview(soundBtn)
+        hapticBtn.action = #selector(doToggleHaptic)
 
         sizeBtn.toolTip = "切换键盘尺寸"
         sizeBtn.title = "标准"
@@ -1487,8 +1544,22 @@ private final class HeaderBarView: NSView {
     @objc private func doToggleSound() {
         setSound(onToggleSound?() ?? true)
     }
+    @objc private func doToggleHaptic() {
+        setHaptic(onToggleHaptic?() ?? false)
+    }
     func setSound(_ on: Bool) {
-        soundBtn.image = NSImage(systemSymbolName: on ? "speaker.wave.2" : "speaker.slash", accessibilityDescription: "按键音")
+        feedbackButton(soundBtn,on:on,name:"按键音",symbol:on ? "speaker.wave.2.fill" : "speaker.slash")
+    }
+    func setHaptic(_ on: Bool) {
+        feedbackButton(hapticBtn,on:on,name:"按键振动",symbol:on ? "iphone.radiowaves.left.and.right" : "iphone")
+    }
+    private func feedbackButton(_ b: NSButton,on: Bool,name: String,symbol: String) {
+        let title = name + (on ? "已开启" : "已关闭")
+        b.state = on ? .on : .off
+        b.image = NSImage(systemSymbolName:symbol,accessibilityDescription:title)
+        b.contentTintColor = on ? .controlAccentColor : .secondaryLabelColor
+        b.toolTip = title
+        b.setAccessibilityLabel(title)
     }
     @objc private func doToggleFn() {
         let on = onToggleFn?() ?? false
@@ -1678,12 +1749,14 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func pauseFocus() {
+        canvas.cleanup()
         sleeping = true
         resetFocus()
     }
 
     @objc private func resumeFocus() {
         sleeping = false
+        if panel.isVisible { canvas.prepareSound() }
         if !Self.isLoginWindowOrLockedSession() { onScreenUnlocked() }
     }
 
@@ -1918,10 +1991,20 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         let cv = FullKeyboardCanvasView(frame: NSRect(x: 0, y: 0, width: sz.width, height: sz.height - headerH))
         cv.autoresizingMask = [.width, .height]
         cv.soundEnabled = UserDefaults.standard.object(forKey: "KeySounds") as? Bool ?? true
+        cv.hapticEnabled = UserDefaults.standard.object(forKey: "KeyHaptics") as? Bool ?? true
+        hb.setHaptic(cv.hapticEnabled)
+        hb.onToggleHaptic = { [weak cv] in
+            guard let cv else { return false }
+            cv.hapticEnabled.toggle()
+            UserDefaults.standard.set(cv.hapticEnabled, forKey:"KeyHaptics")
+            if cv.hapticEnabled { cv.previewHaptics() }
+            return cv.hapticEnabled
+        }
         hb.setSound(cv.soundEnabled)
         hb.onToggleSound = { [weak cv] in
             guard let cv else { return true }
             cv.soundEnabled.toggle()
+            if cv.soundEnabled { cv.previewSound() } else { cv.stopSound() }
             UserDefaults.standard.set(cv.soundEnabled, forKey: "KeySounds")
             return cv.soundEnabled
         }
@@ -1985,6 +2068,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPanel() {
         refit()
+        canvas.prepareSound()
         headerBar.refreshTrustState()
         panel.orderFrontRegardless()
         updateIcon()
