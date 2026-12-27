@@ -6,6 +6,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #include <dlfcn.h>
 #include <termios.h>
+#include <readpassphrase.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@ void usage() {
         "Usage:\n"
         "  elden-unlock-ctl status\n"
         "  elden-unlock-ctl backup-authdb\n"
+        "  elden-unlock-ctl setup-pattern <user> --interactive\n"
         "  elden-unlock-ctl setup-pin <user> <pin> [--password <pw> | --password-stdin]\n"
         "  elden-unlock-ctl setup-pattern <user> <pattern> [--password <pw> | --password-stdin]\n"
         "  elden-unlock-ctl verify-pin <pin>\n"
@@ -180,6 +182,39 @@ int main(int argc, char **argv) {
         if (argc < 4) { usage(); return 2; }
         std::string user = argv[2];
         std::string rawSecret = argv[3];
+        const bool interactive = cmd == "setup-pattern" && rawSecret == "--interactive";
+        if (interactive) {
+            if (argc != 4 || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 2;
+            if (isAuthDbEnabled() || access(kVaultPath, F_OK) == 0) {
+                fprintf(stderr, "已存在解锁配置。首次录入向导不会覆盖它。\\n");
+                return 1;
+            }
+            fprintf(stderr, "按划过顺序输入 4–9 个不同的编号，跨过的中点会自动加入。输入不会显示。\\n\\n  0   1   2\\n  3   4   5\\n  6   7   8\\n\\n");
+            auto capture = [](const char *prompt, std::string &out) {
+                char buf[64] = {};
+                bool ok = readpassphrase(prompt, buf, sizeof(buf), RPP_REQUIRE_TTY) != nullptr;
+                std::vector<uint8_t> raw, norm;
+                std::string input(buf);
+                secureZero(buf, sizeof(buf));
+                ok = ok && input.size() >= 4 && input.size() <= 9 &&
+                     input.find_first_not_of("012345678") == std::string::npos &&
+                     parsePatternString(input, raw) && normalizePattern(raw, norm);
+                for (size_t i=0; i<input.size(); ++i)
+                    if (input.find(input[i]) != i) ok = false;
+                if (ok) out = patternToCanonicalString(norm);
+                secureZeroString(input);
+                return ok;
+            };
+            std::string confirm;
+            if (!capture("输入图案编号：", rawSecret) ||
+                !capture("再次输入图案：", confirm) || confirm != rawSecret) {
+                secureZeroString(rawSecret);
+                secureZeroString(confirm);
+                fprintf(stderr, "格式不正确或两次图案不同。未保存。\\n");
+                return 2;
+            }
+            secureZeroString(confirm);
+        }
         std::string pass;
         if (!readPasswordArg(argc, argv, 4, pass)) {
             fprintf(stderr, "FAIL: macOS login password required\n");
@@ -233,6 +268,11 @@ int main(int argc, char **argv) {
             }
             std::string canonical = patternToCanonicalString(normNodes);
             ok = encryptSlot(canonical, pass, user, hwUuid, "pattern", salt, iv, kDefaultPbkdf2Iters, env.patternSlot);
+            if (interactive && ok) {
+                std::string checked;
+                ok = decryptSlot(env.patternSlot, canonical, user, hwUuid, env.version, "pattern", checked) && checked == pass;
+                secureZeroString(checked);
+            }
             if (!env.pinSlot.enabled) env.defaultMode = "pattern";
             secureZeroString(canonical);
         }
