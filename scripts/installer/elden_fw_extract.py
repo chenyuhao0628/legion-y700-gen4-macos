@@ -343,6 +343,18 @@ def _copy_file(src: Path, dst: Path) -> None:
     shutil.copy2(src, dst)
 
 
+def _load_sensor_pack_mod():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "elden_sensor_pack.py"
+    spec = importlib.util.spec_from_file_location("elden_sensor_pack", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def extract_from_roots(
     vendor_dir: Path | None,
     modem_dir: Path | None,
@@ -351,6 +363,10 @@ def extract_from_roots(
     linux_fw_out: Path | None,
     cfg: dict,
     strict_pins: bool = False,
+    persist_dir: Path | None = None,
+    soc0_dir: Path | None = None,
+    sensors_pack_out: Path | None = None,
+    build_sensors_pack: bool = True,
 ) -> dict:
     """Extract & verify TB322FC firmware from mounted (or test) vendor_a and modem_a roots."""
     fw_cfg = cfg.get("firmware", {})
@@ -371,6 +387,7 @@ def extract_from_roots(
         "banned_hits": [],
         "pin_mismatches": [],
         "linux_adsp_copied": 0,
+        "sensors_pack": {"built": False, "path": None},
         "ok": False,
     }
 
@@ -448,6 +465,43 @@ def extract_from_roots(
                     _copy_file(p, qcom_dst / lname)
                     report["linux_adsp_copied"] += 1
 
+    # Build TB322FC EFI/DARWIN/erhai-sensors.pack from read-only vendor_a/etc/sensors (+ optional persist + soc0)
+    # so fresh installs have working Sm8750Sensors auto-rotation and ALS auto-brightness (Pitfall #82).
+    pack_target = sensors_pack_out if sensors_pack_out is not None else (macos_out / "erhai-sensors.pack" if (build_sensors_pack and macos_out is not None) else None)
+    if build_sensors_pack and pack_target is not None and vendor_dir is not None and vendor_dir.is_dir():
+        try:
+            sp_mod = _load_sensor_pack_mod()
+            v_sensors = sp_mod.resolve_vendor_sensors_root(vendor_dir)
+            p_reg: Path | None = None
+            persist_warn: str | None = None
+            if persist_dir is not None and persist_dir.is_dir():
+                try:
+                    p_reg = sp_mod.resolve_persist_registry_root(persist_dir)
+                except FileNotFoundError as exc:
+                    persist_warn = str(exc)
+            sp_summary = sp_mod.build_elden_sensor_pack(
+                vendor_sensors_root=v_sensors,
+                out_path=pack_target,
+                persist_root=p_reg,
+                soc0_dir=soc0_dir,
+            )
+            report["sensors_pack"] = {
+                "built": True,
+                "path": str(pack_target),
+                "size_bytes": sp_summary["size_bytes"],
+                "file_count": sp_summary["file_count"],
+                "vendor_json_count": sp_summary["vendor_json_count"],
+                "has_registry": sp_summary["has_registry"],
+                "registry_file_count": sp_summary["registry_file_count"],
+                "soc0_source": sp_summary["soc0_source"],
+                "sha256": sp_summary["sha256"],
+                **({"warning": persist_warn} if persist_warn else {}),
+            }
+        except FileNotFoundError:
+            report["sensors_pack"] = {"built": False, "path": None, "reason": "no_vendor_sensors_config"}
+        except Exception as exc:
+            report["sensors_pack"] = {"built": False, "path": None, "error": str(exc)}
+
     ok = not report["missing_required"] and not report["banned_hits"]
     if strict_pins and report["pin_mismatches"]:
         ok = False
@@ -468,13 +522,19 @@ def mount_and_extract_devices(
     linux_fw_out: Path | None,
     cfg: dict,
     strict_pins: bool = False,
+    persist_dev: Path | None = None,
+    soc0_dir: Path | None = None,
+    sensors_pack_out: Path | None = None,
+    build_sensors_pack: bool = True,
 ) -> dict:
-    """Mount TB322FC super/vendor_{a,b} and modem_{a,b} strictly read-only, extract, and unmount cleanly."""
+    """Mount TB322FC super/vendor_{a,b}, modem_{a,b}, and optional persist (sda6) strictly read-only, extract, and unmount cleanly."""
     slot_idx = 0 if slot == "a" else 1
     cleanups: list[list[str]] = []
     tmp = Path(tempfile.mkdtemp(prefix="elden-fw-mnt-"))
     vendor_mnt: Path | None = None
     modem_mnt: Path | None = None
+    persist_mnt: Path | None = None
+    persist_mount_warn: str | None = None
     try:
         if super_dev and super_dev.exists():
             _set_ro(super_dev)
@@ -544,14 +604,39 @@ def mount_and_extract_devices(
             subprocess.run(["mount", "-t", "vfat", "-o", "ro,shortname=lower", str(modem_dev), str(modem_mnt)], check=True)
             cleanups.append(["umount", str(modem_mnt)])
 
-        return extract_from_roots(
+        if persist_dev and persist_dev.exists():
+            # Strictly read-only mount of protected partition sda6 (`persist`) for factory IMU calibration
+            _set_ro(persist_dev)
+            pfst = detect_fs_type(persist_dev, 0)
+            pmnt = tmp / "persist"
+            pmnt.mkdir()
+            popts = "ro,noload" if pfst == "ext4" else "ro"
+            pcmd = ["mount", "-o", popts]
+            if pfst in ("ext4", "erofs"):
+                pcmd += ["-t", pfst]
+            pcmd += [str(persist_dev), str(pmnt)]
+            rc = subprocess.run(pcmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if rc.returncode == 0:
+                persist_mnt = pmnt
+                cleanups.append(["umount", str(pmnt)])
+            else:
+                persist_mount_warn = f"read-only mount of persist ({persist_dev}) skipped: {rc.stderr.strip() or rc.returncode}"
+
+        rep = extract_from_roots(
             vendor_mnt,
             modem_mnt,
             macos_out=macos_out,
             linux_fw_out=linux_fw_out,
             cfg=cfg,
             strict_pins=strict_pins,
+            persist_dir=persist_mnt,
+            soc0_dir=soc0_dir,
+            sensors_pack_out=sensors_pack_out,
+            build_sensors_pack=build_sensors_pack,
         )
+        if persist_mount_warn and isinstance(rep.get("sensors_pack"), dict):
+            rep["sensors_pack"].setdefault("warning", persist_mount_warn)
+        return rep
     finally:
         for cmd in reversed(cleanups):
             subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -563,11 +648,16 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
     ap.add_argument("--super-dev", type=Path, default=None, help="Block device/image for super (e.g. /dev/disk/by-partlabel/super)")
     ap.add_argument("--modem-dev", type=Path, default=None, help="Block device/image for modem_a (e.g. /dev/disk/by-partlabel/modem_a)")
+    ap.add_argument("--persist-dev", type=Path, default=None, help="Optional block device/image for persist sda6 (strictly RO mount for IMU calibration)")
     ap.add_argument("--vendor-dir", type=Path, default=None, help="Pre-mounted/extracted vendor_a root directory")
     ap.add_argument("--modem-dir", type=Path, default=None, help="Pre-mounted/extracted modem_a root directory")
+    ap.add_argument("--persist-dir", type=Path, default=None, help="Optional pre-mounted/extracted persist root directory")
+    ap.add_argument("--soc0-dir", type=Path, default=Path("/sys/devices/soc0"), help="Optional /sys/devices/soc0 directory (falls back to verified TB322FC defaults)")
     ap.add_argument("--slot", choices=("a", "b"), default="a", help="Active Android A/B slot (default: a)")
     ap.add_argument("--macos-out", type=Path, default=Path("/run/elden-fw"), help="Output dir for macOS project.img firmware")
     ap.add_argument("--linux-fw-out", type=Path, default=Path("/lib/firmware"), help="Output dir for live Linux /lib/firmware")
+    ap.add_argument("--sensors-pack-out", type=Path, default=None, help="Optional output path for erhai-sensors.pack (default: <macos-out>/erhai-sensors.pack)")
+    ap.add_argument("--no-sensors-pack", action="store_true", help="Skip generating erhai-sensors.pack")
     ap.add_argument("--no-macos-out", action="store_true", help="Skip macOS firmware staging")
     ap.add_argument("--no-linux-fw-out", action="store_true", help="Skip Linux /lib/firmware staging")
     ap.add_argument("--strict-pins", action="store_true", help="Fail if any extracted file differs from .096 SHA-256 pin")
@@ -577,6 +667,7 @@ def main() -> int:
     cfg = tomllib.loads(args.config.read_text(encoding="utf-8"))
     macos_out = None if args.no_macos_out else args.macos_out
     linux_fw_out = None if args.no_linux_fw_out else args.linux_fw_out
+    soc0_dir = args.soc0_dir if (args.soc0_dir and args.soc0_dir.is_dir()) else None
 
     if args.vendor_dir or args.modem_dir:
         report = extract_from_roots(
@@ -586,10 +677,15 @@ def main() -> int:
             linux_fw_out=linux_fw_out,
             cfg=cfg,
             strict_pins=args.strict_pins,
+            persist_dir=args.persist_dir,
+            soc0_dir=soc0_dir,
+            sensors_pack_out=args.sensors_pack_out,
+            build_sensors_pack=not args.no_sensors_pack,
         )
     else:
         super_dev = args.super_dev or Path("/dev/disk/by-partlabel/super")
         modem_dev = args.modem_dev or Path(f"/dev/disk/by-partlabel/modem_{args.slot}")
+        persist_dev = args.persist_dev or Path("/dev/disk/by-partlabel/persist")
         report = mount_and_extract_devices(
             super_dev,
             modem_dev,
@@ -598,6 +694,10 @@ def main() -> int:
             linux_fw_out=linux_fw_out,
             cfg=cfg,
             strict_pins=args.strict_pins,
+            persist_dev=persist_dev,
+            soc0_dir=soc0_dir,
+            sensors_pack_out=args.sensors_pack_out,
+            build_sensors_pack=not args.no_sensors_pack,
         )
 
     if args.report_json:

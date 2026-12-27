@@ -380,6 +380,17 @@ def stage_multiboot_esp_and_kits(
     if identity_bin_path is not None:
         shutil.copy2(identity_bin_path, esp_root / "EFI/DARWIN/IDENTITY.BIN")
     if sensors_pack_path is not None:
+        import importlib.util
+
+        sp_path = REPO_ROOT / "scripts/elden_sensor_pack.py"
+        if sp_path.is_file():
+            spec = importlib.util.spec_from_file_location("elden_sensor_pack", sp_path)
+            assert spec is not None and spec.loader is not None
+            sp_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sp_mod)
+            sp_info = sp_mod.inspect_sensor_pack(sensors_pack_path)
+            if not sp_info["ok"]:
+                raise ValueError(f"Invalid erhai-sensors.pack ({sensors_pack_path}): " + "; ".join(sp_info["errors"]))
         shutil.copy2(sensors_pack_path, esp_root / "EFI/DARWIN/erhai-sensors.pack")
 
     # 4. Stage optional Tier 2 iPadOS / Tier 3 Windows directories & clear READMEs

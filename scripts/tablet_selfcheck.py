@@ -309,6 +309,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("CAFF", "pgrep -x caffeinate >/dev/null && echo CAFF_UP || echo CAFF_DOWN"),
         ("PROCS", "for p in WindowServer Dock airportd sm8750-wifi-supplicant; do pgrep -x $p >/dev/null && echo PROC_UP:$p || echo PROC_DOWN:$p; done"),
         ("ROT", "launchctl asuser $(id -u erhai) /opt/erhai/libexec/sm8750-rotated --probe 2>&1 | grep -E 'display 0x1:|ErhaiTouch:'"),
+        ("SENS", "ioreg -rc Sm8750Sensors -d 1 | grep -E 'sm8750-sensors-(pack|edge|seq)' | head -n 4"),
         ("TOUCH_BB", "ioreg -rc NativeGopDisplay -d 1 | grep IOMFBUUID | head -n 1; ioreg -rc ErhaiTouchHID -d 1 | grep -E 'DisplayIntegrated|DisplayUUID|NativeErrors'"),
         ("LOCK", "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>&1 || true"),
         ("BATT", "ioreg -rc ErhaiPower -d 1 | grep -E 'Ready|BatteryErrors|BatteryTimeouts' | head -n 6"),
@@ -374,6 +375,20 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
             rep.fail(f"Process {p}", "NOT running")
 
     rot = section("ROT")
+    sens = section("SENS")
+    if sens:
+        m_pack = re.search(r'"sm8750-sensors-pack"\s*=\s*"([^"]+)"', sens)
+        m_edge = re.search(r'"sm8750-sensors-edge"\s*=\s*"([^"]+)"', sens)
+        if m_pack and m_pack.group(1).startswith("ok:"):
+            edge_str = m_edge.group(1) if m_edge else "unknown"
+            rep.ok("Sensors pack & auto-rotate (Sm8750Sensors)", f"pack {m_pack.group(1)[:64]}, edge={edge_str}")
+        elif m_pack:
+            rep.fail(
+                "Sensors pack & auto-rotate (Sm8750Sensors)",
+                f"pack invalid/missing ({m_pack.group(1)}); stage EFI/DARWIN/erhai-sensors.pack on macos_esp (Pitfall #82)",
+            )
+        else:
+            rep.warn("Sensors pack & auto-rotate (Sm8750Sensors)", sens.replace("\n", " | ")[:140])
     tbb = section("TOUCH_BB")
     m_disp = re.search(r"rotation (\d+) degrees", rot)
     m_gop_uuid = re.search(r'"IOMFBUUID"\s*=\s*"([^"]+)"', tbb)

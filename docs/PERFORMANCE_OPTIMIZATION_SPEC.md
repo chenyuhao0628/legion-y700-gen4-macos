@@ -2,7 +2,7 @@
 
 > **Target**: Lenovo Legion Y700 Gen 4 (`TB322FC` / `elden`, SM8750P 16 GB + 512 GB, macOS 27.3)
 > **Original Pre-Optimization Baseline (`#78`)**: `062b5775` (`27/27` live selfcheck PASS, cold boot to Dock `15.96 s`, `s2idle state=3` `~0.38%/hr`, 60 Hz idle `3.02 W` / 165 Hz `5.78 W`, Adreno 830 Metal `1,757 GFLOPS` / `45.3 GB/s`, AP501U SPI read mean `1008 us`, touch cold-wake reload `357-451 ms`)
-> **Current Promoted `KNOWN_GOOD`**: `b8cef017` (`v0.17.0` Metal 4 TurnipMetal `8ba1bacd` + pure Lenovo `boards/elden/pins/` + 3-tier Lenovo PIL ELF verification + Pitfall #72/#73/#74/#75/#76/#77/#78/#79/#80/#81 gates, `gpu_touch_wifi_usb_v017_dpuflip`, `33/33` live selfcheck PASS, `218`-file patch series, Pitfalls `#1–#81`, automated Python + C++ ASan/UBSan host test gates)
+> **Current Promoted `KNOWN_GOOD`**: `b8cef017` (`v0.17.0` Metal 4 TurnipMetal `8ba1bacd` + pure Lenovo `boards/elden/pins/` + 3-tier Lenovo PIL ELF verification + Pitfall #72/#73/#74/#75/#76/#77/#78/#79/#80/#81/#82 gates, `gpu_touch_wifi_usb_v017_dpuflip`, `33/33` live selfcheck PASS, `218`-file patch series, Pitfalls `#1–#82`, automated Python + C++ ASan/UBSan host test gates)
 > **Machine-Checked Truth**: `config/roadmap.toml` (`perf_refreshd_wakeups` .. `perf_dpu_ubwc_overlay`), `elden_state.toml` (`[[roadmap]]`), `config/experiments.jsonl`, `config/pitfall_registry.toml`.
 > **Discipline**: Single-variable A/B validation on hardware, strict compliance with `config/pitfall_registry.toml`, ASan/UBSan host unit tests where applicable, and ledger recording in `config/experiments.jsonl`.
 

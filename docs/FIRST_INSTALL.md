@@ -22,7 +22,7 @@
 使用 `qdl`（或 Windows QFIL / Partition Manager）先把以下原厂分区读回电脑并妥善留存两份：
 1. **LUN0 主/备分区表**：`0/0+6` -> `gpt_main0.bin`（24,576 B），以及末尾 5 个扇区 -> `gpt_backup0.bin`（20,480 B）
 2. **LUN4 启动与校验链**：`boot_a`（`4/113318+24576`，96 MiB = `100,663,296 B`）、`vbmeta_a`、`dtbo_a`
-3. **本机专有固件提取源**：`vendor_a`、`modem_a`、`bluetooth_a`
+3. **本机专有固件与传感器提取源**：`vendor_a`、`modem_a`、`bluetooth_a`，以及 **`persist`**（LUN0 `sda6`，推荐只读备份，用于打包 `erhai-sensors.pack` 保留原厂加速度计/陀螺仪校准）
 
 ### 1.2 跑只读体检，确认本机 ZUXOS AVB 路线
 
@@ -94,6 +94,24 @@ python3 scripts/check_firmware_pins.py --fw-root <你整理的本地固件目录
 - 若为 **`1.5.10.096`、`1.5.10.063` 或 `1.5.10.096_ST_260201`**：全部 13 项直接精确命中 `PASS`。
 - 若为其他版本（如 **`1.1.11.073` / `1.5.10.138` / `1.5.10.259` / `1.5.10.358` 或未来新 ZUXOS OTA**）：**无需等仓库登记哈希**！最新版 `v0.17.0` 驱动与全部组装/校验脚本已默认支持**联想三层原厂证书链识别**（永久封杀一加固件，同时对合法联想 TB322FC `gen80000_zap.mbn` / `vpu35_4v.mbn` 自动核验 `Elden Attestation CA1` + `Elden Root CA1` 证书链并放行，开机时由高通硬件 QTEE 验签）；触控与 Wi-Fi 固件也会在确认不属于一加黑名单后自动放行。若遇到 `aw882xx_acf.bin` 等罕见差异，可在 Issue 贴出只读 SHA-256 协助核对。
 
+### 2.1 生成传感器配置包 `erhai-sensors.pack`（首次装机必做：自动旋转与自动亮度依赖）
+
+内核驱动 `Sm8750Sensors` 启动时必须在 `macos_esp` 分区读取 `EFI/DARWIN/erhai-sensors.pack` 才会拉起 ADSP 传感器文件服务（Pitfall #82）。**缺失该文件会导致首次装机后自动旋转与自动亮度完全不工作**（预构建包因合规不含厂商 JSON 与单机校准，需用本机分区生成）：
+
+```bash
+# 从第 1 步备份并解包/只读挂载的 vendor_a（含 etc/sensors/sns_reg_config 与 config/json.lst）
+# 及可选的 persist（sda6，保留本机出厂 IMU 校准）生成到仓库外路径：
+python3 scripts/elden_sensor_pack.py build \
+  --vendor-dir <你解包或挂载的vendor_a根目录> \
+  --persist-dir <可选：你解包或挂载的persist根目录> \
+  --out /tmp/erhai-sensors.pack
+
+# 可选只读验包（核对 SSCPACK1 校验和与 json.lst）：
+python3 scripts/elden_sensor_pack.py inspect /tmp/erhai-sensors.pack
+```
+> 若手头暂未备份 `persist`（`sda6`），可省略 `--persist-dir`——生成的包会使用 `vendor_a` 原厂默认参数（`stock defaults`）正常启用自动旋转与自动亮度；后续也可随时补入 `persist` 校准并原地更新 ESP。
+> 若在第 4 步 `elden-assemble-{macos,linux}.py` 中直接传入 `--vendor-dir`（及可选 `--persist-dir`），或将 `vendor_a/etc/sensors` 放入 `--fw-dir/sensors`，组装脚本也会自动把 `erhai-sensors.pack` 生成到 `release/` 目录中供第 5 步自动发现。
+
 ---
 
 ## 3. 安全切分 LUN0 分区表（16+512 / 12+256 通用）
@@ -140,6 +158,7 @@ sudo python3 <legion-y700-gen4-macos>/scripts/elden-assemble-macos.py \
   --prebuilt <下载的elden-prebuilt目录> \
   --upstream <打完补丁的onepluspad-2pro-macos目录> \
   --fw-dir <你提取的10个TB322FC本地固件目录> \
+  --vendor-dir <你解包或挂载的vendor_a根目录> \
   --work /tmp/elden-mac-work \
   --disk-size-mib <第3步打印的disk-size-mib> \
   --user <你的用户名> \
@@ -184,6 +203,7 @@ python3 <legion-y700-gen4-macos>/scripts/elden-assemble-linux.py \
   --prebuilt <下载的elden-prebuilt目录> \
   --upstream <打完补丁的onepluspad-2pro-macos目录> \
   --fw-dir <你提取的10个TB322FC本地固件目录> \
+  --vendor-dir <你解包或挂载的vendor_a根目录> \
   --work /tmp/elden-linux-work \
   --disk-size-mib <第3步打印的disk-size-mib>
 ```
@@ -249,6 +269,7 @@ python3 scripts/prepare_stage2b.py \
   --unixnu-efi "$OUT/UniXNU.efi" \
   --disk-img "$OUT/desktop/volumes/disk.img" \
   --raw-esp-boot "$REL/boot-elden-esp-raw.img" \
+  --sensors-pack /tmp/erhai-sensors.pack \
   --stock-boot <当前底包对应的原厂boot_a.img> \
   --avb-key <AOSP_testkey_rsa4096.pem>
 
@@ -295,6 +316,7 @@ python3 scripts/verify_release.py \
    # 若只想装程序、暂不开启后台自启，可加 --no-autostart；若想让状态栏/软键盘登录自启，可加 --autostart
    ```
    > 若只需单独安装电源键息屏/瞬时锁屏守护进程，也可直接运行 `sudo bash tools/EldenPowerKeySleep/install_powerkey_sleep.sh`。
+   > 若早期首次装机漏放了 `erhai-sensors.pack` 导致自动旋转/自动亮度不工作，无需重装系统，按 [TROUBLESHOOTING.md §7.5](TROUBLESHOOTING.md#fresh-install-sensors-pack) 机内原地补入即可。
 
 ---
 

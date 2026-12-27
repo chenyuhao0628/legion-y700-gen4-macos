@@ -128,7 +128,7 @@ PYTHON_SMOKE = (
     "    assert os.path.isfile(req), f'missing {req}'; "
     "sys.path.insert(0, '/opt/erhai/elden/scripts/installer'); "
     "sys.path.insert(0, '/opt/erhai/elden/scripts'); "
-    "import elden_fw_extract, elden_tablet_install, elden_on_device_engine, elden_setup_server, elden_gpt_carve; "
+    "import elden_fw_extract, elden_tablet_install, elden_on_device_engine, elden_setup_server, elden_gpt_carve, elden_sensor_pack; "
     "assert elden_on_device_engine.main(['--self-test']) == 0; "
     "assert elden_setup_server.main(['--self-test']) == 0; "
     "print('PYTHON_SMOKE_OK')"
@@ -295,22 +295,29 @@ done
 # Lock LUN0 read-only until an explicit confirmed write transaction
 [ -b "$DISK" ] && blockdev --setro "$DISK"
 
-# Stage 1: Detect active A/B slot (_a or _b) and extract tablet's OWN stock firmware strictly read-only
+# Load socinfo early (zero /lib/firmware dependency) so /sys/devices/soc0 is live for erhai-sensors.pack
+if [ -f /lib/modules/socinfo.ko ]; then
+    insmod /lib/modules/socinfo.ko 2>/run/erhai/mod-socinfo.ko.err || echo "[elden-init] insmod socinfo.ko rc=$?"
+fi
+
+# Stage 1: Detect active A/B slot (_a or _b) and extract tablet's OWN stock firmware + erhai-sensors.pack strictly read-only
 SLOT=$(tr ' ' '\\n' </run/erhai/abl-cmdline | sed -n 's/^androidboot\\.slot_suffix=_//p' | head -n 1)
 [ "$SLOT" = "b" ] || SLOT="a"
-echo "[elden-init] Active slot=_${{SLOT}}; extracting local TB322FC stock firmware (read-only)..."
+echo "[elden-init] Active slot=_${{SLOT}}; extracting local TB322FC stock firmware & sensors pack (read-only)..."
 python3 /opt/erhai/elden/scripts/installer/elden_fw_extract.py \\
     --config /opt/erhai/elden/config/elden_config.toml \\
     --slot "$SLOT" \\
     --super-dev /dev/disk/by-partlabel/super \\
     --modem-dev "/dev/disk/by-partlabel/modem_${{SLOT}}" \\
+    --persist-dev /dev/disk/by-partlabel/persist \\
+    --soc0-dir /sys/devices/soc0 \\
     --macos-out /run/elden-fw \\
     --linux-fw-out /lib/firmware \\
     --report-json /run/erhai/fw-extract.json >/run/erhai/fw-extract.log 2>&1 || \\
     echo "[elden-init] WARN: stock firmware auto-extraction incomplete (see /run/erhai/fw-extract.log)"
 
 # Stage 2: Load firmware-dependent kernel modules AFTER /lib/firmware is populated
-for ko in socinfo.ko apfs.ko pci-pwrctrl-pwrseq.ko novatek-nvt36xxx-spi.ko ath.ko ath12k.ko ath12k_wifi7.ko; do
+for ko in apfs.ko pci-pwrctrl-pwrseq.ko novatek-nvt36xxx-spi.ko ath.ko ath12k.ko ath12k_wifi7.ko; do
     if [ -f "/lib/modules/$ko" ]; then
         insmod "/lib/modules/$ko" 2>/run/erhai/mod-$ko.err || echo "[elden-init] insmod $ko rc=$?"
     fi
@@ -866,6 +873,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         "scripts/builder/elden-pack-prebuilt.py",
         "scripts/elden-assemble-macos.py",
         "scripts/elden_gpt_carve.py",
+        "scripts/elden_sensor_pack.py",
         "scripts/elden-sign-boot.py",
         "scripts/check_firmware_pins.py",
         "scripts/verify_release.py",

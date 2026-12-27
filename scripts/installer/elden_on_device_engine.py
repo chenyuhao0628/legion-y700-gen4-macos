@@ -829,12 +829,14 @@ class DeviceOps:
 
 
 def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
-    """Install UniXNU.efi, BOOT.BIN, VERSION, and scan/* onto macos_esp with backup & rollback on failure."""
+    """Install UniXNU.efi, BOOT.BIN, VERSION, optional erhai-sensors.pack, and scan/* onto macos_esp with backup & rollback on failure."""
     targets = [
         (assembled["unixnu_efi"], esp_root / "EFI/BOOT/BOOTAA64.EFI"),
         (assembled["boot_bin"], esp_root / "EFI/DARWIN/BOOT.BIN"),
         (assembled["version_file"], esp_root / "EFI/DARWIN/VERSION"),
     ]
+    if assembled.get("sensors_pack"):
+        targets.append((Path(assembled["sensors_pack"]), esp_root / "EFI/DARWIN/erhai-sensors.pack"))
     for name, src in sorted(assembled.get("scan_files", {}).items()):
         targets.append((Path(src), esp_root / SCAN_REL / name))
 
@@ -968,13 +970,17 @@ def run_on_device_install(
             if not plan_check["already_carved"]:
                 raise RuntimeError("No existing macOS partition layout found on LUN0; choose Clean Install instead.")
             if not cfg.dry_run:
-                # Preserve existing ESP backup folder across ESP reformat
+                # Preserve existing ESP backup folder and erhai-sensors.pack across ESP reformat
                 saved_bak = cfg.work_root / "saved-esp-backup"
+                saved_sensors_pack = cfg.work_root / "saved-erhai-sensors.pack"
                 if saved_bak.exists():
                     shutil.rmtree(saved_bak)
+                saved_sensors_pack.unlink(missing_ok=True)
                 with ops.mount_esp(writable=False) as esp_ro:
                     if (esp_ro / BACKUP_REL).is_dir():
                         shutil.copytree(esp_ro / BACKUP_REL, saved_bak)
+                    if (esp_ro / "EFI/DARWIN/erhai-sensors.pack").is_file():
+                        shutil.copyfile(esp_ro / "EFI/DARWIN/erhai-sensors.pack", saved_sensors_pack)
                 ops.format_esp_fat32()
                 ops.zero_nvram()
                 with ops.mount_esp(writable=True) as esp_rw:
@@ -982,6 +988,9 @@ def run_on_device_install(
                     if saved_bak.is_dir():
                         shutil.copytree(saved_bak, bdir, dirs_exist_ok=True)
                     bdir.mkdir(parents=True, exist_ok=True)
+                    if saved_sensors_pack.is_file():
+                        (esp_rw / "EFI/DARWIN").mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(saved_sensors_pack, esp_rw / "EFI/DARWIN/erhai-sensors.pack")
                     if ref_boot is not None and not (bdir / "boot_a_ref.img").is_file():
                         shutil.copyfile(ref_boot, bdir / "boot_a_ref.img")
                     ti.save_resumable_state(
@@ -1037,6 +1046,16 @@ def run_on_device_install(
             esp_scan_dir=esp_scan_copy,
             progress_cb=emit,
         )
+        # Stage locally extracted erhai-sensors.pack (Pitfall #82: auto-rotation + ALS) if present and valid
+        sensors_pack_sha: str | None = None
+        local_sensors_pack = cfg.fw_dir / "erhai-sensors.pack"
+        if local_sensors_pack.is_file():
+            sp_mod = _load_mod("elden_sensor_pack", cfg.elden_repo / "scripts/elden_sensor_pack.py")
+            sp_info = sp_mod.inspect_sensor_pack(local_sensors_pack)
+            if not sp_info["ok"]:
+                raise RuntimeError("Invalid local erhai-sensors.pack: " + "; ".join(sp_info["errors"]))
+            assembled["sensors_pack"] = local_sensors_pack
+            sensors_pack_sha = sp_info["sha256"]
         emit(steps_map["assemble"], 86, 30)
 
         # ---- STAGE 5: ATOMIC ESP + LOCKED-BL GREEN-SIGNED (OR UNLOCKED RAW GKI v4) BOOT + READBACK ----
@@ -1104,6 +1123,8 @@ def run_on_device_install(
             "rollback_index": rb_out,
             "boot_header_version": hv_out,
             "slot_marked": slot_marked,
+            "sensors_pack_installed": bool(sensors_pack_sha),
+            "sensors_pack_sha256": sensors_pack_sha,
             "fw_warnings": fw_warnings,
             "carve_layout": carve_layout,
         }

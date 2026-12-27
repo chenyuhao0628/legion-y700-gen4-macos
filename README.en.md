@@ -79,14 +79,14 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 | :---: | --- | --- |
 | ✅ | **Wi-Fi 6** | System menu 5 GHz Open / WPA2 / WPA3 connections with automatic reconnect after sleep |
 | ✅ | **Bluetooth 6** | Classic & BLE audio, keyboards, and mice with persistent pairing across reboots |
-| ✅ | **USB-C Hubs & Debugging** | Long-edge USB-C supports hubs, keyboards, mice, drives, USB Ethernet, and using the tablet as a USB host debugger |
+| ✅ | **USB-C Hubs & Debugging** | Long-edge supports hubs, drives, Ethernet & host debugging; short-edge supports USB 2.0 peripherals alongside long-edge PD charging (PC USB link uses long-edge) |
 | 🟡 | **Built-in microSD Reader** | Driver and hotplug detection included; ongoing real-card read/write validation |
 
 ### Power & Sleep
 
 | Status | Module | Details |
 | :---: | --- | --- |
-| ✅ | **Battery & 68W Dual-Port Charging** | Live battery, dual-port wattage & temperature monitoring; both USB-C ports support 68W PD/PPS charging (~50W into battery) |
+| ✅ | **Battery & 68W Dual-Port Charging** | Live dual-port wattage & temperature; either port supports 68W PD/PPS (~50W into battery); note: long-edge PC + short-edge PD is ADSP long-edge-priority limited ([details](docs/TROUBLESHOOTING.md#dual-usbc-charging)) |
 | ✅ | **Battery Care & Bypass Power** | Menu bar toggle for **80% / 40–60% charge limits & bypass charging**, plus one-click firmware charge-limit unlock |
 | ✅ | **Deep Sleep & Wake** | Power-key instant deep sleep (~3% overnight), works cleanly on regular PD wall chargers, with dock & Bluetooth sleep-conflict protection |
 | ✅ | **Low Power Mode & Thermals** | Native Low Power Mode plus hardware thermal monitoring and automatic overheat protection |

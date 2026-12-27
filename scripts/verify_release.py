@@ -1994,7 +1994,7 @@ def check_store_sparse_pair(
     if errors:
         return errors, meta
 
-    def _read_first_chunk(p: Path) -> tuple[tuple[int, int, int, int, int, int, int, int], tuple[int, int, int], bytes]:
+    def _inspect_sparse(p: Path, *, walk_all: bool = False) -> dict:
         with p.open("rb") as fh:
             hdr_b = fh.read(28)
             if len(hdr_b) < 28:
@@ -2003,22 +2003,74 @@ def check_store_sparse_pair(
             magic, maj, _min, fhdr, chdr, bsz, tblks, tchunks, _csum = shdr
             if (magic, maj, fhdr, chdr, bsz) != (0xED26FF3A, 1, 28, 12, 4096):
                 raise ValueError(f"{p.name}: invalid Android sparse header (magic={magic:#x}, bsz={bsz})")
-            ch_b = fh.read(12)
-            if len(ch_b) < 12:
+            ch0_b = fh.read(12)
+            if len(ch0_b) < 12:
                 raise ValueError(f"{p.name}: missing first sparse chunk")
-            ctype, _r, cblks, tsz = struct.unpack("<2H2I", ch_b)
-            blk0 = fh.read(4096) if ctype == 0xCAC1 and cblks >= 1 else b""
-            return (magic, maj, fhdr, chdr, bsz, tblks, tchunks, _csum), (ctype, cblks, tsz), blk0
+            ctype0, _r0, cblks0, tsz0 = struct.unpack("<2H2I", ch0_b)
+            blk0 = fh.read(4096) if ctype0 == 0xCAC1 and cblks0 >= 1 else b""
+            leading_raw_blocks = 0
+            max_raw_blocks = 0
+            summed_blocks = 0
+            if walk_all:
+                fh.seek(28)
+                in_leading_raw = True
+                for idx in range(tchunks):
+                    ch_b = fh.read(12)
+                    if len(ch_b) < 12:
+                        raise ValueError(f"{p.name}: truncated chunk header #{idx}")
+                    ctype, _r, cblks, tsz = struct.unpack("<2H2I", ch_b)
+                    if tsz < 12:
+                        raise ValueError(f"{p.name}: invalid chunk #{idx} total_sz={tsz}")
+                    summed_blocks += cblks
+                    if ctype == 0xCAC1:
+                        if tsz != 12 + cblks * 4096:
+                            raise ValueError(
+                                f"{p.name}: RAW chunk #{idx} total_sz={tsz} != 12 + {cblks}*4096"
+                            )
+                        if in_leading_raw:
+                            leading_raw_blocks += cblks
+                        if cblks > max_raw_blocks:
+                            max_raw_blocks = cblks
+                    else:
+                        in_leading_raw = False
+                    fh.seek(tsz - 12, 1)
+            else:
+                leading_raw_blocks = cblks0 if ctype0 == 0xCAC1 else 0
+                max_raw_blocks = leading_raw_blocks
+                summed_blocks = tblks
+            return {
+                "hdr": (magic, maj, fhdr, chdr, bsz, tblks, tchunks, _csum),
+                "ch0": (ctype0, cblks0, tsz0),
+                "blk0": blk0,
+                "leading_raw_blocks": leading_raw_blocks,
+                "max_raw_blocks": max_raw_blocks,
+                "summed_blocks": summed_blocks,
+            }
 
     try:
-        b_hdr, b_ch0, b_blk0 = _read_first_chunk(body_sparse_path)
-        h_hdr, h_ch0, h_blk0 = _read_first_chunk(header_sparse_path)
+        b_info = _inspect_sparse(body_sparse_path, walk_all=True)
+        h_info = _inspect_sparse(header_sparse_path, walk_all=False)
     except ValueError as exc:
         return [f"STORE SPARSE REDLINE (Pitfall #74): {exc}"], meta
+
+    b_hdr, b_ch0, b_blk0 = b_info["hdr"], b_info["ch0"], b_info["blk0"]
+    h_hdr, h_ch0, h_blk0 = h_info["hdr"], h_info["ch0"], h_info["blk0"]
 
     b_tblks, h_tblks = b_hdr[5], h_hdr[5]
     meta["body_total_blocks"] = b_tblks
     meta["header_total_blocks"] = h_tblks
+    meta["body_max_raw_blocks"] = b_info["max_raw_blocks"]
+    if b_info["summed_blocks"] != b_tblks:
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse chunk block sum ({b_info['summed_blocks']}) "
+            f"!= sparse header total_blocks ({b_tblks})"
+        )
+    if b_info["max_raw_blocks"] > 16384:  # > 64 MiB risks qdl USB bulk / signed-32-bit overflow (e.g. 2 GiB chunk)
+        errors.append(
+            f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse contains oversized RAW chunk "
+            f"({b_info['max_raw_blocks']} blocks = {b_info['max_raw_blocks'] * 4096 / (1 << 20):.1f} MiB > 64 MiB cap; "
+            f"qdl can corrupt huge RAW chunks on UFS); re-pack with scripts/prepare_stage2b.py (<= 16 MiB chunks)"
+        )
     if b_tblks != h_tblks:
         errors.append(
             f"STORE SPARSE REDLINE (Pitfall #74): total_blocks mismatch between disk.sparse ({b_tblks}) "
@@ -2080,10 +2132,10 @@ def check_store_sparse_pair(
     required_blocks = 1 + bmp_blocks + pages
     meta["bitmap_blocks"] = bmp_blocks
     meta["required_blocks"] = required_blocks
-    if b_ch0[1] < 1 + bmp_blocks:
+    if b_info["leading_raw_blocks"] < 1 + bmp_blocks:
         errors.append(
-            f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse chunk 0 ({b_ch0[1]} blocks) is smaller than "
-            f"1 header + {bmp_blocks} bitmap blocks"
+            f"STORE SPARSE REDLINE (Pitfall #74): disk.sparse leading RAW blocks ({b_info['leading_raw_blocks']}) "
+            f"smaller than 1 header + {bmp_blocks} bitmap blocks"
         )
     if required_blocks > b_tblks:
         errors.append(
@@ -2181,6 +2233,84 @@ def format_error_hints(errors: list[str]) -> list[str]:
     return hints
 
 
+def check_sensor_pack(pack_path: Path) -> tuple[list[str], dict]:
+    """Verify TB322FC EFI/DARWIN/erhai-sensors.pack (SSCPACK1) integrity and Lenovo json.lst contract (Pitfall #82)."""
+    errors: list[str] = []
+    if not pack_path.is_file():
+        return [f"Sensor pack not found: {pack_path}"], {}
+    data = pack_path.read_bytes()
+    size = len(data)
+    if size < 32:
+        return [f"Sensor pack too short ({size} B < 32 B): {pack_path}"], {"path": str(pack_path), "size": size}
+    if size > (4 << 20):
+        return [f"Sensor pack exceeds 4 MiB Sm8750Sensors limit ({size:,} B): {pack_path}"], {"path": str(pack_path), "size": size}
+    magic, count, name_bytes, total, checksum, pad = struct.unpack_from("<8sIIQII", data, 0)
+    if magic != b"SSCPACK1":
+        errors.append(f"Sensor pack bad magic {magic!r} (expected b'SSCPACK1')")
+    if pad != 0:
+        errors.append(f"Sensor pack non-zero header padding ({pad:#x})")
+    if count == 0 or count > 8192:
+        errors.append(f"Sensor pack entry count {count} out of range 1..8192")
+    if name_bytes == 0 or name_bytes > 0x100000:
+        errors.append(f"Sensor pack name_bytes {name_bytes} out of range 1..1048576")
+    if total != size:
+        errors.append(f"Sensor pack header total {total} != actual size {size}")
+    head_end = 32 + count * 24 + name_bytes
+    if head_end > size:
+        errors.append(f"Sensor pack header+table+names ({head_end}) exceeds file size ({size})")
+        return errors, {"path": str(pack_path), "size": size}
+    actual_sum = sum(data[32:head_end]) & 0xFFFFFFFF
+    if actual_sum != checksum:
+        errors.append(f"Sensor pack checksum {actual_sum:#010x} != header {checksum:#010x}")
+    names_start = 32 + count * 24
+    prev_raw: bytes | None = None
+    file_names: set[str] = set()
+    for i in range(count):
+        off, sz, noff, flags = struct.unpack_from("<QQII", data, 32 + i * 24)
+        if noff >= name_bytes:
+            errors.append(f"Sensor pack entry {i} name offset {noff} >= {name_bytes}")
+            break
+        nul = data.find(b"\x00", names_start + noff, head_end)
+        if nul < 0:
+            errors.append(f"Sensor pack entry {i} name missing NUL terminator")
+            break
+        raw_name = data[names_start + noff : nul]
+        if prev_raw is not None and raw_name <= prev_raw:
+            errors.append(f"Sensor pack entries not strictly sorted at index {i}")
+            break
+        prev_raw = raw_name
+        name = raw_name.decode("utf-8", errors="replace")
+        if not (flags & 1):
+            if off < head_end or off + sz > total:
+                errors.append(f"Sensor pack entry {i} ({name}) body out of bounds")
+                break
+            file_names.add(name)
+    has_reg = "/vendor/etc/sensors/sns_reg_config" in file_names
+    has_lst = "/vendor/etc/sensors/config/json.lst" in file_names
+    has_oplus_lst = "/odm/etc/sensor/config/json_list" in file_names
+    has_soc = "/sys/devices/soc0/soc_id" in file_names
+    reg_cnt = sum(1 for n in file_names if n.startswith("/mnt/vendor/persist/sensors/registry/registry/"))
+    if not has_reg:
+        errors.append("Sensor pack missing /vendor/etc/sensors/sns_reg_config")
+    if not has_lst:
+        if has_oplus_lst:
+            errors.append("Sensor pack contains OnePlus /odm/etc/sensor/config/json_list instead of Lenovo /vendor/etc/sensors/config/json.lst")
+        else:
+            errors.append("Sensor pack missing /vendor/etc/sensors/config/json.lst")
+    if not has_soc:
+        errors.append("Sensor pack missing /sys/devices/soc0/soc_id")
+    meta = {
+        "path": str(pack_path),
+        "size": size,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "entry_count": count,
+        "file_count": len(file_names),
+        "registry_file_count": reg_cnt,
+        "passed": not errors,
+    }
+    return errors, meta
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Hard pre-flash safety gate for Lenovo Legion Y700 Gen 4 (elden) macOS 27.3")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
@@ -2193,6 +2323,7 @@ def main() -> int:
     ap.add_argument("--match-reference", type=Path, default=None, help="Optional stock boot_a/boot_b backup to automatically inherit expected rollback_index from")
     ap.add_argument("--unlocked-bl", action="store_true", help="Route 2 unlocked bootloader: skip Green-Lock AVB pubkey/rollback checks (still enforces 96 MiB, GKI v4, and 0xC2000000 shim)")
     ap.add_argument("--esp-fat", type=Path, help="Optional esp.fat image to verify ::/EFI/DARWIN/BOOT.BIN matches --boot-bin byte-for-byte")
+    ap.add_argument("--sensors-pack", type=Path, help="Optional EFI/DARWIN/erhai-sensors.pack (SSCPACK1) to verify for auto-rotation & ALS (Pitfall #82)")
     ap.add_argument("--disk-sparse", type=Path, help="Optional Stage 2B disk.sparse to verify UniXNU SHNGDATA persistent store layout")
     ap.add_argument("--disk-header-sparse", type=Path, help="Optional Stage 2B disk-header.sparse paired with --disk-sparse")
     ap.add_argument("--macos-partition-sectors", type=int, default=None, help="Optional target macos partition 4K sector count for --disk-sparse verification")
@@ -2204,8 +2335,8 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary")
     args = ap.parse_args()
 
-    if not any((args.boot_bin, args.project_img, args.boot_a, args.xml, args.disk_sparse, args.disk_header_sparse)):
-        ap.error("Provide at least one of --boot-bin, --project-img, --boot-a, --disk-sparse, or --xml")
+    if not any((args.boot_bin, args.project_img, args.boot_a, args.xml, args.disk_sparse, args.disk_header_sparse, args.sensors_pack)):
+        ap.error("Provide at least one of --boot-bin, --project-img, --boot-a, --sensors-pack, --disk-sparse, or --xml")
 
     with args.config.open("rb") as f:
         cfg = tomllib.load(f)
@@ -2282,6 +2413,11 @@ def main() -> int:
             all_errors.extend(s_errs)
             report["checks"]["store_sparse"] = s_meta
 
+    if args.sensors_pack:
+        sp_errs, sp_meta = check_sensor_pack(args.sensors_pack)
+        all_errors.extend(sp_errs)
+        report["checks"]["sensors_pack"] = sp_meta
+
     if args.xml:
         errs, progs = check_qdl_xml(
             args.xml,
@@ -2329,6 +2465,13 @@ def main() -> int:
                 f"[store sparse] pages={st.get('store_pages')} + 1 hdr + {st.get('bitmap_blocks')} bmp "
                 f"= {st.get('required_blocks')} <= {st.get('body_total_blocks')} sectors "
                 f"(present={st.get('present_pages')})"
+            )
+        if "sensors_pack" in report["checks"] and report["checks"]["sensors_pack"]:
+            sp = report["checks"]["sensors_pack"]
+            st_lbl = "VALID SSCPACK1 ✅" if sp.get("passed") else "INVALID ❌"
+            print(
+                f"[sensors] {sp['path']} ({sp.get('size', 0):,} B, files={sp.get('file_count', 0)}, "
+                f"registry={sp.get('registry_file_count', 0)}) — {st_lbl}"
             )
         if "xml" in report["checks"]:
             progs = report["checks"]["xml"]["programs"]

@@ -1324,11 +1324,60 @@ def compute_boot_args(
     return boot_args, mods, allow_aw, hidpi_portrait
 
 
+def prepare_sensor_pack_for_release(
+    *,
+    fw_dir: Path | None,
+    vendor_dir: Path | None,
+    persist_dir: Path | None,
+    sensors_pack: Path | None,
+    release_dir: Path,
+    dry_run: bool,
+) -> tuple[Path | None, dict | None]:
+    """Validate or build TB322FC `erhai-sensors.pack` into `release_dir` (Pitfall #82)."""
+    sp_mod = load_module("elden_sensor_pack", SCRIPT_DIR / "elden_sensor_pack.py")
+    dst = release_dir / "erhai-sensors.pack"
+    if sensors_pack is not None:
+        if not sensors_pack.is_file():
+            raise FileNotFoundError(f"--sensors-pack not found: {sensors_pack}")
+        info = sp_mod.inspect_sensor_pack(sensors_pack)
+        if not info["ok"]:
+            raise ValueError(f"Invalid --sensors-pack ({sensors_pack}): " + "; ".join(info["errors"]))
+        if not dry_run:
+            release_dir.mkdir(parents=True, exist_ok=True)
+            if sensors_pack.resolve() != dst.resolve():
+                shutil.copyfile(sensors_pack, dst)
+            return dst, info
+        return sensors_pack.resolve(), info
+
+    v_root, p_root = sp_mod.discover_sensor_inputs(
+        fw_dir=fw_dir,
+        vendor_dir=vendor_dir,
+        persist_dir=persist_dir,
+    )
+    if v_root is None:
+        return None, None
+    if dry_run:
+        return dst, {
+            "dry_run": True,
+            "vendor_sensors_root": str(v_root),
+            "has_registry": p_root is not None,
+        }
+    info = sp_mod.build_elden_sensor_pack(
+        vendor_sensors_root=v_root,
+        out_path=dst,
+        persist_root=p_root,
+    )
+    return dst, info
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--prebuilt", type=Path, required=True, help="Directory with elden-prebuilt-*.tar.zst + PREBUILT-SHA256SUMS")
     ap.add_argument("--upstream", type=Path, required=True, help="Patched onepluspad-2pro-macos v0.17.0 checkout")
     ap.add_argument("--fw-dir", type=Path, required=True, help="Directory containing user's 10 local TB322FC stock firmware files")
+    ap.add_argument("--vendor-dir", type=Path, default=None, help="Optional extracted TB322FC vendor_a root (or vendor_a/etc/sensors) to auto-build release/erhai-sensors.pack")
+    ap.add_argument("--persist-dir", type=Path, default=None, help="Optional extracted TB322FC persist (sda6) root for factory IMU calibration in erhai-sensors.pack")
+    ap.add_argument("--sensors-pack", type=Path, default=None, help="Optional pre-built erhai-sensors.pack to validate and copy into <release>/erhai-sensors.pack")
     ap.add_argument("--work", type=Path, required=True, help="Working directory outside the git repo")
     ap.add_argument("--out-release", type=Path, help="Output directory for BOOT.BIN + boot-elden-esp-raw.img (default: <work>/release)")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -1413,11 +1462,42 @@ def main() -> int:
         print(f"    ACCOUNT MODE: custom local user '{resolved_settings.get('user')}' (auto_login={bool(resolved_settings.get('auto_login'))})")
 
     if args.dry_run:
+        sp_path, sp_info = prepare_sensor_pack_for_release(
+            fw_dir=args.fw_dir,
+            vendor_dir=args.vendor_dir,
+            persist_dir=args.persist_dir,
+            sensors_pack=args.sensors_pack,
+            release_dir=release_dir,
+            dry_run=True,
+        )
+        if sp_path is not None and sp_info is not None:
+            print(f"    SENSORS PACK: ready (vendor={sp_info.get('vendor_sensors_root', sp_path)}, persist_cal={bool(sp_info.get('has_registry'))})")
+        else:
+            print("    SENSORS PACK: not provided (for fresh installs, pass --vendor-dir <vendor_a> [--persist-dir <persist>] for auto-rotation & ALS)")
         print("DRY-RUN PASS ✅ All prebuilt archives, firmware pins, and macOS host prerequisites verified.")
         return 0
 
     work.mkdir(parents=True, exist_ok=True)
     release_dir.mkdir(parents=True, exist_ok=True)
+    sensors_pack_out, sensors_pack_info = prepare_sensor_pack_for_release(
+        fw_dir=args.fw_dir,
+        vendor_dir=args.vendor_dir,
+        persist_dir=args.persist_dir,
+        sensors_pack=args.sensors_pack,
+        release_dir=release_dir,
+        dry_run=False,
+    )
+    if sensors_pack_out is not None and sensors_pack_info is not None:
+        print(
+            f"    SENSORS PACK: staged {sensors_pack_out} ({sensors_pack_info['size_bytes']:,} B, "
+            f"{sensors_pack_info['file_count']} files, registry={sensors_pack_info['registry_file_count']})"
+        )
+    else:
+        print(
+            "    [WARN] Pitfall #82: No sensor config found (--vendor-dir / --sensors-pack not provided); "
+            "fresh installs need EFI/DARWIN/erhai-sensors.pack for auto-rotation & ALS.",
+            file=sys.stderr,
+        )
     hydrated_out = work / "out"
     print("==> [2/7] Hydrating verified prebuilt archives...")
     prebuilt_manifest = prebuilt_mod.hydrate_prebuilt(args.prebuilt, hydrated_out, cfg)
@@ -1632,9 +1712,15 @@ def main() -> int:
     print(f"  boot-elden-esp-raw   : {raw_esp_boot}")
     print(f"  UniXNU.efi           : {hydrated_out / 'UniXNU.efi'}")
     print(f"  disk.img             : {disk_img}")
+    if sensors_pack_out is not None:
+        print(f"  erhai-sensors.pack   : {sensors_pack_out}")
+        sp_arg = f" --sensors-pack {sensors_pack_out}"
+    else:
+        print("  erhai-sensors.pack   : NOT GENERATED (fresh install: run scripts/elden_sensor_pack.py build or pass --vendor-dir)")
+        sp_arg = " --vendor-dir <vendor_a_dir> [--persist-dir <persist_dir>]"
     print(f"  Next (first install) : python3 scripts/prepare_stage2b.py --work-dir <dir> --profile {args.profile} \\")
     print(f"                           --boot-bin {boot_bin} --unixnu-efi {hydrated_out / 'UniXNU.efi'} \\")
-    print(f"                           --disk-img {disk_img} --raw-esp-boot {raw_esp_boot} \\")
+    print(f"                           --disk-img {disk_img} --raw-esp-boot {raw_esp_boot}{sp_arg} \\")
     print(f"                           --stock-boot <stock_boot_a.img> --avb-key <AOSP_testkey_rsa4096.pem>")
     return 0
 

@@ -1106,6 +1106,77 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertTrue(hold_p.is_file())
             self.assertEqual(hold_p.read_text(encoding="ascii"), "external\n")
 
+    def test_pitfall82_on_device_extract_and_install_sensors_pack(self) -> None:
+        """Pitfall #82: Plan B firmware extraction must auto-generate erhai-sensors.pack from
+        read-only vendor_a + persist + /sys/devices/soc0, engine must atomically stage it to
+        EFI/DARWIN/erhai-sensors.pack, and installer initramfs must bundle elden_sensor_pack.py."""
+        sp_mod = _load("elden_sensor_pack", "scripts/elden_sensor_pack.py")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vendor_dir = root / "vendor"
+            modem_dir = root / "modem"
+            persist_dir = root / "persist"
+            soc0_dir = root / "soc0"
+            macos_out = root / "macos-fw"
+
+            # Populate vendor_a/etc/sensors + persist/sensors/registry + live soc0
+            (vendor_dir / "etc/sensors/config").mkdir(parents=True)
+            (vendor_dir / "etc/sensors/sns_reg_config").write_text("version=1\nfile=input=json.lst\n", encoding="utf-8")
+            (vendor_dir / "etc/sensors/config/json.lst").write_text("pakala_icm4x6xa_0.json\n", encoding="utf-8")
+            (vendor_dir / "etc/sensors/config/pakala_icm4x6xa_0.json").write_text('{"sensor":"icm4x6xa"}\n', encoding="utf-8")
+            (persist_dir / "sensors/registry/registry").mkdir(parents=True)
+            (persist_dir / "sensors/registry/registry/cal_entry").write_text("cal=1\n", encoding="utf-8")
+            soc0_dir.mkdir(parents=True)
+            for k, v in sp_mod.TB322FC_DEFAULT_SOC0.items():
+                (soc0_dir / k).write_bytes(v)
+            modem_dir.mkdir(parents=True)
+
+            rep = FW_EXT.extract_from_roots(
+                vendor_dir,
+                modem_dir,
+                macos_out=macos_out,
+                linux_fw_out=None,
+                cfg=CFG,
+                persist_dir=persist_dir,
+                soc0_dir=soc0_dir,
+            )
+            sp_rep = rep["sensors_pack"]
+            self.assertTrue(sp_rep["built"], msg=sp_rep)
+            self.assertTrue(sp_rep["has_registry"])
+            self.assertEqual(sp_rep["soc0_source"], "live_sysfs")
+            pack_path = macos_out / "erhai-sensors.pack"
+            self.assertTrue(pack_path.is_file())
+            self.assertTrue(sp_mod.inspect_sensor_pack(pack_path)["ok"])
+
+            # Verify _atomic_write_esp_payload stages EFI/DARWIN/erhai-sensors.pack atomically
+            esp_root = root / "esp"
+            esp_root.mkdir()
+            dummy_efi = root / "UniXNU.efi"
+            dummy_boot = root / "BOOT.BIN"
+            dummy_ver = root / "VERSION"
+            dummy_efi.write_bytes(b"EFI")
+            dummy_boot.write_bytes(b"BOOT")
+            dummy_ver.write_text("{}\n", encoding="utf-8")
+            ENG._atomic_write_esp_payload(
+                esp_root,
+                {
+                    "unixnu_efi": dummy_efi,
+                    "boot_bin": dummy_boot,
+                    "version_file": dummy_ver,
+                    "sensors_pack": pack_path,
+                    "scan_files": {},
+                },
+            )
+            esp_pack = esp_root / "EFI/DARWIN/erhai-sensors.pack"
+            self.assertTrue(esp_pack.is_file())
+            self.assertEqual(esp_pack.read_bytes(), pack_path.read_bytes())
+
+            # Verify installer initramfs build script bundles elden_sensor_pack.py and mounts persist RO
+            ib_src = (REPO_ROOT / "scripts/builder/elden-installer-build.py").read_text(encoding="utf-8")
+            self.assertIn('"scripts/elden_sensor_pack.py"', ib_src)
+            self.assertIn("--persist-dev /dev/disk/by-partlabel/persist", ib_src)
+
 
 if __name__ == "__main__":
     unittest.main()

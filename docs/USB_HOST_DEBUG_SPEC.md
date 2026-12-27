@@ -110,9 +110,13 @@ Audited `Sm8750XhciHost.cpp`, `Sm8750XhciHost.json`, `Sm8750UsbHostStackA2.json`
 - **Composite Devices**: `AppleUSBHostCompositeDevice`, `AppleUSBCDCCompositeDevice`, and `AppleUSBHostiOSDevice` are all linked and active, properly fanning out multi-interface devices (Android ADB + MTP + CDC, iPhone usbmux + PTP + Ethernet, dual-channel FT2232H UART/JTAG).
 - **Verdict on `drivers/soc/usb/`**: **Zero driver bugs found blocking USB debugging.** Leaving `drivers/soc/usb/` untouched avoids unnecessary risk to `xhci-abi.py` PAC gates and Pitfalls #4/#24/#50.
 
-### 2.3 Dual-Port Physical Constraints on TB322FC (Silicon-Verified)
-- **Use the Long-Edge USB-C Port (`connector 1`) for All Data Debugging**: `Sm8750Dwc3` and `Sm8750UsbHost` currently bind to UCSI connector `1` (`TLMM GPIO 29` stays `out low` = long-edge).
-- **Short-Edge Port (`connector 2`) Charging Behavior**: Hardware tests archived in `elden-linux` (`usb-dual-port-test-protocol-20261029.md`) confirmed that TB322FC's ADSP `battery_charger` firmware prioritizes the long-edge port whenever both ports are plugged; short-edge PD negotiates its contract (`ucsi2`) without contributing battery current while long-edge is attached. When debugging a power-hungry phone for extended sessions, use a **powered USB-C PD hub** on the long-edge port (which simultaneously charges Y700 via PD while Y700 acts as USB data Host!).
+### 2.3 Dual-Port Physical & Firmware Constraints on TB322FC (Silicon-Verified)
+- **Long-Edge (`connector 1`, GPIO 29 LOW) vs Short-Edge (`connector 2`, GPIO 29 HIGH) Data Routing**:
+  - **USB Host (peripherals / hubs / dongles)**: `EldenUsbMux.h` (`v0.15.0+` / `v0.17.0`, Exp `#113`) dynamically switches TLMM GPIO 29 so **long-edge PD charging + short-edge USB 2.0 Host** (keyboards, mice, 2.4G receivers, flash drives) works automatically (`auto` / `long` / `short` via `EldenStatus` or `kern.sm8750_usbhost_mux`). DisplayPort Alt-Mode and SuperSpeed wiring exist on the long-edge port only.
+  - **USB Device (`Sm8750Dwc3` — connecting the tablet to a host PC/Mac for `DBG1`/`DBG3`/`en1`)**: Device mode currently stays bound to the **long-edge port (`connector 1`, GPIO 29 LOW)** (`EldenUsbMux.h` switches GPIO 29 HIGH only for Host sessions).
+- **Why "Long-Edge Connected to PC + Short-Edge PD Charger" Cannot Fast-Charge**:
+  - Hardware tests archived in `elden-linux` (`usb-dual-port-test-protocol-20261029.md` §8 and `usb-charging-dualport-20261126.md`) confirmed that TB322FC's ADSP `battery_charger` firmware enforces a **"long-edge first"** charging-port priority whenever **both ports receive external VBUS simultaneously**: short-edge PD negotiates its contract (`ucsi2`), but ADSP refuses to draw battery current from the short-edge port and locks input charging to the long-edge PC SDP port (100–500 mA, below active display load, causing net discharge under `ELDEN_POWER_READONLY=1`).
+  - **Contrast**: When the long-edge port is a **USB Host** sourcing OTG power to a passive peripheral/hub (not receiving external VBUS), plugging a charger into the short-edge port delivers normal charging (`+3.06 A`, Exp `#35`). Alternatively, use a **powered USB-C PD pass-through hub** on the long-edge port when acting as USB Host, or use **Wi-Fi SSH / SMB + single-port 68 W PD charging** when you need fast charging alongside computer debugging/file transfer.
 
 ---
 

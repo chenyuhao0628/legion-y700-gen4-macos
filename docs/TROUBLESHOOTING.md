@@ -205,3 +205,46 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
 - **无损恢复（保留现有用户、登录钥匙串与系统盘数据）**：
   1. **根本修复（推荐）**：用包含 `no-effaceable-storage = 1` 的最新 `boards/elden/board.toml` 重编或更新 `BOOT.BIN` 并仅更新 `macos_esp`（不动 `sda19`）。开机验证 `ioreg -p IODeviceTree -n defaults | grep no-effaceable-storage` 存在后，先确认 `diskutil apfs listUsers /System/Volumes/Data` 仍为 `No cryptographic users`，再备份并移走残留的 `/System/Volumes/Preboot/<VolumeGroupUUID>/var/db/secureaccesstoken.plist`，执行 `sudo killall opendirectoryd`，即可在「系统设置 → 用户与群组 → 更改密码」直接无损改密（同时同步 `login.keychain-db`、自动登录 `/etc/kcpassword` 并签发软件 SecureToken）。
   2. **暂不重编 `BOOT.BIN` 的临时无损改密**：若希望立刻改密且暂不启用软件 SecureToken，可先给账号补回禁用标记（不修改密码哈希和数据）：`sudo dscl . -append /Users/<用户名> AuthenticationAuthority ";DisabledTags;SecureToken" && sudo killall opendirectoryd`，再到「系统设置 → 用户与群组 → 更改密码」改密；日后换上含 `no-effaceable-storage = 1` 的 `BOOT.BIN` 后，再删掉该标记并移走残留 `secureaccesstoken.plist` 即可恢复软件 SecureToken。
+
+### 7.5 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） {#fresh-install-sensors-pack}
+- **症状**：新装机可正常进桌面，系统设置里手动切换旋转正常，但物理旋转平板不会自动横竖屏，环境光自动亮度也无效。
+- **一条命令诊断**（在平板 macOS 终端执行）：
+  ```bash
+  ioreg -rc Sm8750Sensors -d 1 | grep -E 'sm8750-sensors-(pack|edge|seq|rpc)'
+  /opt/erhai/libexec/sm8750-rotated --probe
+  ```
+  若看到 `"sm8750-sensors-pack" = "no pack (EFI/DARWIN/erhai-sensors.pack on the ESP)"` 且 `sm8750-sensors-edge = "none"` / `seq = 0`，即确认是 `macos_esp` 缺少传感器配置包。
+- **根因**：`Sm8750Sensors` 驱动启动时硬依赖 `EFI/DARWIN/erhai-sensors.pack`（包含本机 `vendor_a/etc/sensors/sns_reg_config`、`config/json.lst`、`soc0` 属性及可选的 `persist` 出厂校准）；未提供该文件时驱动不会启动 FastRPC 文件服务，ADSP 加速度计（`icm4x6xa`）与光感（ALS）均不上线。合规预编译包不能分发厂商传感器文件，旧版首次装机流程漏掉了生成这一步。
+- **已装机用户的免重装补救（两种方式任选，均不动系统盘 `sda19`）**：
+  1. 先用本机备份的 `vendor_a`（及可选 `persist`）在电脑或平板上生成 `erhai-sensors.pack`：
+     ```bash
+     python3 scripts/elden_sensor_pack.py build \
+       --vendor-dir <vendor_a目录> [--persist-dir <persist目录>] \
+       --out /tmp/erhai-sensors.pack
+     ```
+  2. **方式 A（推荐：在平板 macOS 机内直接补写，无需进 9008）**：把 `erhai-sensors.pack` 拷到平板 `/tmp/erhai-sensors.pack`，在平板终端执行（利用内核硬件隔离的 `EldenEspDisk` 只写 `macos_esp`，绝不触碰 `sda1..sda15` 与 `sda19`）：
+     ```bash
+     ESP_DEV="/dev/$(ioreg -rc EldenEspDisk -d 4 | awk -F'\"' '/\"BSD Name\"/{print $4; exit}')"
+     echo "ESP_DEV=$ESP_DEV"   # 确认输出类似 /dev/disk2（非空再继续）
+     sudo sysctl -w machdep.elden_esp_rw_lease=60
+     sudo mkdir -p /tmp/elden-esp-mnt && sudo mount_msdos "$ESP_DEV" /tmp/elden-esp-mnt
+     sudo cp /tmp/erhai-sensors.pack /tmp/elden-esp-mnt/EFI/DARWIN/erhai-sensors.pack
+     sync && sudo umount /tmp/elden-esp-mnt
+     sudo sysctl -w machdep.elden_esp_rw_lease=0
+     ```
+     重启后再次执行 `ioreg -rc Sm8750Sensors -d 1 | grep sm8750-sensors-pack`，看到 `ok: ... sns_reg_config json.lst` 即生效（同时请确认未在 `EldenStatus` 菜单栏打开「方向锁定」）。
+  3. **方式 B（9008 仅更新 6 秒 `esp.fat`）**：用 `prepare_stage2b.py --sensors-pack /tmp/erhai-sensors.pack ...` 重新生成带传感器包的 `esp.fat`，仅刷 `macos_esp` 即可。
+
+---
+
+## 8. 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明 {#dual-usbc-charging}
+
+Y700 四代双 USB-C 口共享同一颗 `usb@a600000` 控制器（通过 TLMM GPIO 29 切换 USB 2.0 `D+/D-`），充电选口由高通 ADSP `battery_charger` 固件自主管理。双口组合实测支持矩阵如下：
+
+| 接线方式 | 实际表现 | 原因与建议 |
+| --- | --- | --- |
+| **长边 68W PD 充电** 或 **短边 68W PD 充电**（单口） | ✅ **满血快充（实测约 50W 入电池）** | 双口独立均支持原厂 68W PD/PPS 直充，且支持插普通 PD 充电头深度休眠 |
+| **长边 PD 充电 + 短边接 USB 2.0 外设**（键鼠/U 盘/2.4G 接收器） | ✅ **支持并存** | `EldenUsbMux` 自动识别纯 PD 充电器，将 USB 2.0 Host 切至短边（GPIO 29 HIGH） |
+| **长边接无源外设/扩展坞 + 短边充电**，或 **长边接带 PD 供电的扩展坞** | ✅ **支持并存** | 长边作为 Host 不抢充电输入（或扩展坞直通 PD 供电），实测可边用外设/外屏边充 |
+| **长边连电脑（PC/Mac USB 数据）+ 短边插 PD 充电器** | ❌ **仅通数据，短边不供电（甚至掉电）** | **ADSP `battery_charger` 固件「长边优先」选口策略**（已在 `elden-linux` 与 macOS 实机验证）：当双口同时有外部 VBUS 输入时，ADSP 虽能在短边握手 PD 契约，但**强制只从长边（电脑 5V SDP 口）取电**；电脑 USB 口仅 100–500 mA，低于平板亮屏功耗，导致短边空插不充甚至净放电。**建议**：需要边连电脑调试/传文件边快充时，改用 **Wi-Fi SSH / SMB + 单口 68W PD 快充** |
+| **长边插 PD 充电器 + 短边连电脑** | ℹ️ **充电正常，短边暂不枚举为电脑调试口** | 当前 macOS `EldenUsbMux` 仅支持将 USB Host（接外设）切换至短边，Device 模式（`DBG1`/`DBG3`/`en1` 连电脑）目前固定绑定长边（GPIO 29 LOW） |

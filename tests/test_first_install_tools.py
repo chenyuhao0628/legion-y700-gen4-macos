@@ -315,6 +315,110 @@ class TestFirstInstallTools(unittest.TestCase):
             self.assertEqual(s2b_mod.max_store_disk_mib(54_892_115), 214_415)
             self.assertEqual(s2b_mod.max_store_disk_mib(117_372_499), 458_472)
 
+    def test_sparse_coalescing_16mib_cap_and_split_metadata_bitmap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            raw_p = td_p / "disk.img"
+            body_p = td_p / "disk.sparse"
+            hdr_p = td_p / "disk-header.sparse"
+            pages = 96
+            part_sectors = pages + 6
+            # Non-zero pages at 0, 3 (gap=2 <= 4 -> bridged), 5 (gap=1 <= 4 -> bridged, hits max_raw_pages=6),
+            # 6 (adjacent -> starts next RAW chunk), and 40 (gap=33 > 4 -> DONT_CARE).
+            nz_pages = {
+                0: b"P0" + b"\x11" * 4094,
+                3: b"P3" + b"\x22" * 4094,
+                5: b"P5" + b"\x33" * 4094,
+                6: b"P6" + b"\x44" * 4094,
+                40: b"P40" + b"\x55" * 4093,
+            }
+            buf = bytearray(pages * 4096)
+            for idx, data in nz_pages.items():
+                buf[idx * 4096 : (idx + 1) * 4096] = data
+            raw_p.write_bytes(buf)
+
+            # First test: small-gap coalescing with cap=6 blocks and gap=4 blocks.
+            res = s2b_mod.write_android_sparse_pair(
+                raw_p,
+                body_p,
+                hdr_p,
+                partition_sectors=part_sectors,
+                max_raw_pages=6,
+                coalesce_gap_pages=4,
+            )
+            self.assertEqual(res["present_pages"], len(nz_pages))
+            self.assertEqual(res["bridged_zero_pages"], 3)  # pages 1, 2, 4 bridged as zeros inside RAW
+            self.assertEqual(res["max_raw_blocks"], 6)
+
+            # Decode disk.sparse and verify exact chunk sizes, bitmap (ONLY true non-zero pages set), and payload.
+            sp = body_p.read_bytes()
+            magic, maj, min_v, fhdr, chdr, bsz, tblks, tchunks, _csum = struct.unpack_from("<I4H4I", sp, 0)
+            self.assertEqual((magic, maj, min_v, fhdr, chdr, bsz, tblks), (0xED26FF3A, 1, 0, 28, 12, 4096, part_sectors))
+            disk_buf = bytearray(b"\xee" * (part_sectors * 4096))
+            off = 28
+            out_blk = 0
+            dont_care_count = 0
+            for _ in range(tchunks):
+                ctype, _r, cblks, tsz = struct.unpack_from("<2H2I", sp, off)
+                if ctype == 0xCAC1:
+                    self.assertLessEqual(cblks, 6)
+                    self.assertEqual(tsz, 12 + cblks * 4096)
+                    disk_buf[out_blk * 4096 : (out_blk + cblks) * 4096] = sp[off + 12 : off + tsz]
+                elif ctype == 0xCAC3:
+                    self.assertEqual(tsz, 12)
+                    dont_care_count += 1
+                else:
+                    self.fail(f"Unexpected chunk type {ctype:#x}")
+                out_blk += cblks
+                off += tsz
+            self.assertEqual(out_blk, part_sectors)
+            self.assertGreaterEqual(dont_care_count, 2)  # large gap (7..39) + trailing gap
+            self.assertEqual(disk_buf[:4096], b"\x00" * 4096)
+            bitmap = disk_buf[4096 : 2 * 4096]
+            for idx in range(pages):
+                bit = (bitmap[idx >> 3] >> (idx & 7)) & 1
+                self.assertEqual(bit, 1 if idx in nz_pages else 0, f"bitmap mismatch at page {idx}")
+            for idx, data in nz_pages.items():
+                self.assertEqual(bytes(disk_buf[(2 + idx) * 4096 : (3 + idx) * 4096]), data)
+            for bridged_idx in (1, 2, 4):
+                self.assertEqual(bytes(disk_buf[(2 + bridged_idx) * 4096 : (3 + bridged_idx) * 4096]), b"\x00" * 4096)
+
+            v_errs, v_meta = vr_mod.check_store_sparse_pair(body_p, hdr_p, expected_partition_sectors=part_sectors)
+            self.assertEqual(v_errs, [], v_errs)
+            self.assertEqual(v_meta["body_max_raw_blocks"], 6)
+
+            # Second test: split metadata/bitmap across multiple RAW chunks (max_raw_pages=1 -> block 0 and bitmap split).
+            body_split = td_p / "disk-split.sparse"
+            hdr_split = td_p / "disk-split-header.sparse"
+            res_split = s2b_mod.write_android_sparse_pair(
+                raw_p,
+                body_split,
+                hdr_split,
+                partition_sectors=part_sectors,
+                max_raw_pages=1,
+                coalesce_gap_pages=4,
+            )
+            self.assertEqual(res_split["max_raw_blocks"], 1)
+            self.assertEqual(res_split["store_meta_sha256"], res["store_meta_sha256"])
+            split_errs, _ = vr_mod.check_store_sparse_pair(body_split, hdr_split, expected_partition_sectors=part_sectors)
+            self.assertEqual(split_errs, [], split_errs)
+
+            # Third test: verify_release MUST reject oversized RAW chunks (> 64 MiB = 16384 blocks) to block qdl 32-bit overflow.
+            oversized_p = td_p / "oversized-body.sparse"
+            huge_blks = 16385
+            with oversized_p.open("wb") as of:
+                of.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, huge_blks, 1, 0))
+                of.write(struct.pack("<2H2I", 0xCAC1, 0, huge_blks, 12 + huge_blks * 4096))
+                of.truncate(28 + 12 + huge_blks * 4096)
+            huge_hdr = td_p / "oversized-hdr.sparse"
+            hdr_blk = s2b_mod.build_store_header(huge_blks - 2, 1)
+            with huge_hdr.open("wb") as hf:
+                hf.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, huge_blks, 2, 0))
+                hf.write(struct.pack("<2H2I", 0xCAC1, 0, 1, 12 + 4096) + hdr_blk)
+                hf.write(struct.pack("<2H2I", 0xCAC3, 0, huge_blks - 1, 12))
+            ov_errs, _ = vr_mod.check_store_sparse_pair(oversized_p, huge_hdr, expected_partition_sectors=huge_blks)
+            self.assertTrue(any("RAW chunk" in e and "64 MiB" in e for e in ov_errs), ov_errs)
+
     def test_restore_android_boot_dry_run_supports_oem_259_and_rejects_corrupt(self) -> None:
         restore_sh = SCRIPTS_DIR / "restore_android_boot.sh"
         oem_priv = rsa.generate_private_key(public_exponent=65537, key_size=4096)
@@ -396,6 +500,114 @@ class TestFirstInstallTools(unittest.TestCase):
         xmls = gpt_mod.render_qdl_xmls(res_512["layout"])
         self.assertIn("flash_gpt0_macos.xml flash_stage2b_full.xml", xmls["flash_gpt0_macos.xml"])
         self.assertIn("flash_gpt0_macos.xml flash_stage2b_full.xml", xmls["flash_stage2b_full.xml"])
+
+    def test_pitfall82_elden_sensor_pack_and_stage2b_wiring(self) -> None:
+        """Pitfall #82: elden_sensor_pack builds & validates Lenovo json.lst SSCPACK1 packs,
+        rejects corrupt/OnePlus/in-repo packs, and wires cleanly into Plan A & Stage 2B."""
+        sp_mod = _load_script_mod("elden_sensor_pack", "scripts/elden_sensor_pack.py")
+        asm_mod = _load_script_mod("elden_assemble_macos", "scripts/elden-assemble-macos.py")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vendor = root / "vendor_a"
+            (vendor / "etc/sensors/config").mkdir(parents=True)
+            (vendor / "etc/sensors/sns_reg_config").write_text("version=1\nfile=input=json.lst\n", encoding="utf-8")
+            (vendor / "etc/sensors/config/json.lst").write_text("pakala_icm4x6xa_0.json\n", encoding="utf-8")
+            (vendor / "etc/sensors/config/pakala_icm4x6xa_0.json").write_text('{"config":{}}\n', encoding="utf-8")
+
+            persist = root / "persist"
+            (persist / "sensors/registry/registry").mkdir(parents=True)
+            (persist / "sensors/registry/parsed_file_list.csv").write_text("pakala_icm4x6xa_0.json\n", encoding="utf-8")
+            (persist / "sensors/registry/registry/pakala_icm4x6xa_0.json.icm4x6xa_0").write_text('{"bias":[0,0,0]}\n', encoding="utf-8")
+
+            # 1. Build with vendor_a only (no persist -> stock defaults allowed, 6 TB322FC soc0 defaults)
+            pack_nopersist = root / "out-nopersist.pack"
+            s1 = sp_mod.build_elden_sensor_pack(vendor_sensors_root=vendor, out_path=pack_nopersist)
+            self.assertTrue(s1["ok"])
+            self.assertTrue(s1["has_reg_config"])
+            self.assertTrue(s1["has_json_lst"])
+            self.assertFalse(s1["has_registry"])
+            self.assertEqual(s1["soc0_count"], 6)
+            self.assertEqual(s1["soc0_source"], "default_tb322fc")
+            vr_errs1, vr_meta1 = vr_mod.check_sensor_pack(pack_nopersist)
+            self.assertEqual(vr_errs1, [])
+            self.assertTrue(vr_meta1["passed"])
+
+            # 2. Build with vendor_a + persist (includes factory IMU calibration registry)
+            pack_full = root / "out-full.pack"
+            s2 = sp_mod.build_elden_sensor_pack(vendor_sensors_root=vendor, persist_root=persist, out_path=pack_full)
+            self.assertTrue(s2["ok"])
+            self.assertTrue(s2["has_registry"])
+            self.assertEqual(s2["registry_file_count"], 1)
+            vr_errs2, vr_meta2 = vr_mod.check_sensor_pack(pack_full)
+            self.assertEqual(vr_errs2, [])
+            self.assertEqual(vr_meta2["registry_file_count"], 1)
+
+            # 3. Counterexample A: corrupted checksum must fail BOTH inspect_sensor_pack & verify_release
+            bad_pack = root / "corrupt.pack"
+            bad_raw = bytearray(pack_full.read_bytes())
+            bad_raw[24] ^= 0xFF
+            bad_pack.write_bytes(bad_raw)
+            self.assertFalse(sp_mod.inspect_sensor_pack(bad_pack)["ok"])
+            bad_vr_errs, _ = vr_mod.check_sensor_pack(bad_pack)
+            self.assertTrue(any("checksum" in e.lower() for e in bad_vr_errs), msg=bad_vr_errs)
+
+            # 4. Counterexample B: OnePlus /odm/etc/sensor/config/json_list without Lenovo json.lst MUST fail
+            oplus_blob = sp_mod.pack_sscpack1({
+                "/vendor/etc/sensors/sns_reg_config": b"version=1\n",
+                "/odm/etc/sensor/config/json_list": b"oplus.json\n",
+                "/sys/devices/soc0/soc_id": b"639\n",
+            })
+            oplus_pack = root / "oplus.pack"
+            oplus_pack.write_bytes(oplus_blob)
+            self.assertFalse(sp_mod.inspect_sensor_pack(oplus_pack)["ok"])
+            oplus_vr_errs, _ = vr_mod.check_sensor_pack(oplus_pack)
+            self.assertTrue(any("OnePlus" in e for e in oplus_vr_errs), msg=oplus_vr_errs)
+
+            # 5. Counterexample C: refusing to write private sensor pack inside git repository
+            with self.assertRaisesRegex(ValueError, "git repository"):
+                sp_mod.build_elden_sensor_pack(
+                    vendor_sensors_root=vendor,
+                    out_path=REPO_ROOT / "erhai-sensors.pack",
+                )
+
+            # 6. Plan A assembly helper auto-builds release/erhai-sensors.pack from --vendor-dir (+ --persist-dir)
+            rel_dir = root / "release"
+            sp_out, sp_info = asm_mod.prepare_sensor_pack_for_release(
+                fw_dir=None,
+                vendor_dir=vendor,
+                persist_dir=persist,
+                sensors_pack=None,
+                release_dir=rel_dir,
+                dry_run=False,
+            )
+            self.assertEqual(sp_out, rel_dir / "erhai-sensors.pack")
+            self.assertTrue(sp_out.is_file())
+            self.assertTrue(sp_info["has_registry"])
+
+            # 7. prepare_stage2b.py rejects invalid --sensors-pack and warns clearly when absent
+            p2b_src = (REPO_ROOT / "scripts/prepare_stage2b.py").read_text(encoding="utf-8")
+            self.assertIn("Pitfall #82", p2b_src)
+            self.assertIn("--vendor-dir", p2b_src)
+            boot_dummy = root / "BOOT.BIN"
+            boot_dummy.write_bytes(b"BOOT")
+            efi_dummy = root / "UniXNU.efi"
+            efi_dummy.write_bytes(b"EFI")
+            r_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts/prepare_stage2b.py"),
+                    "--work-dir", str(root / "w-bad"),
+                    "--boot-bin", str(boot_dummy),
+                    "--unixnu-efi", str(efi_dummy),
+                    "--sensors-pack", str(bad_pack),
+                    "--skip-gate",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn("Invalid --sensors-pack", r_bad.stderr)
 
 
 if __name__ == "__main__":

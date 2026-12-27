@@ -1078,3 +1078,19 @@ guards = [
   "run_upstream_host_tests.sh::suite:touch_protocol",
   "test_verify_release.py::test_pitfall81_ap501u_f1_acf_crc_and_sc8541_ibus_guard",
 ]
+
+[[pitfalls]]
+id = 82
+workspace_ids = [84]
+severity = "P1"
+subsystem = "fresh_install_sensors_pack_auto_rotate"
+summary = "Sm8750Sensors::runRpc() refuses to start its FastRPC file service unless EFI/DARWIN/erhai-sensors.pack (SSCPACK1) exists and validates on macos_esp. Fresh installs via Plan A (elden-assemble-{macos,linux}.py + prepare_stage2b.py) and Plan B (elden_fw_extract.py + elden_on_device_engine.py) previously omitted EFI/DARWIN/erhai-sensors.pack, leaving ADSP QMI SNS (0x190) without /vendor/etc/sensors/sns_reg_config, /vendor/etc/sensors/config/json.lst, or /sys/devices/soc0/* so accelerometer auto-rotation (sm8750-rotated) and ALS auto-brightness never activated on freshly installed tablets (while dev tablets kept their manually staged pack across OTA updates). Fix: ship scripts/elden_sensor_pack.py (Lenovo json.lst + verified TB322FC soc0 defaults + optional persist sda6 IMU calibration), wire automatic generation/validation into elden-assemble-{macos,linux}.py, prepare_stage2b.py (with loud Pitfall #82 warning when absent), elden_fw_extract.py, elden_on_device_engine.py, elden-installer-build.py, verify_release.py::check_sensor_pack, and tablet_selfcheck.py::chunk:SENS."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden_sensor_pack.py::build_elden_sensor_pack",
+  "scripts/elden_sensor_pack.py::inspect_sensor_pack",
+  "verify_release.py::check_sensor_pack",
+  "tablet_selfcheck.py::chunk:SENS",
+  "test_first_install_tools.py::test_pitfall82_elden_sensor_pack_and_stage2b_wiring",
+  "test_on_device_installer.py::test_pitfall82_on_device_extract_and_install_sensors_pack",
+]
