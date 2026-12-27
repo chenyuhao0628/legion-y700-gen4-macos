@@ -49,6 +49,20 @@ struct TypingTests {
             precondition(display.contains(grip) && grip.midX == keyboard.midX)
             precondition(y <= 200 ? grip.minY == keyboard.maxY : grip.maxY == keyboard.minY)
         }
+        let start = CGRect(x: -730, y: 150, width: 600, height: 320)
+        for corner in KeyboardGeometry.Corner.allCases {
+            for d in [-500, -30, 0, 30, 500] {
+                let delta = CGPoint(x: corner.left ? -d : d, y: corner.top ? d : -d)
+                let rect = KeyboardGeometry.resized(start, corner: corner, delta: delta, in: display)
+                precondition(display.contains(rect))
+                precondition(rect.width >= 530 && rect.height >= 240)
+                precondition(corner.left ? rect.maxX == start.maxX : rect.minX == start.minX)
+                precondition(corner.top ? rect.minY == start.minY : rect.maxY == start.maxY)
+                if abs(d) <= 30 {
+                    precondition(rect.width == 600 + CGFloat(d) && rect.height == 320 + CGFloat(d))
+                }
+            }
+        }
         var prefs = Preferences()
         precondition(TypingMode.resolve(id: "com.apple.inputmethod.SCIM.ITABC", language: "zh-Hans") == .pinyin)
         precondition(TypingMode.resolve(id: "com.apple.keylayout.ABC", language: "en") == .english)

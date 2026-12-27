@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenKeyboard.app v3.5 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
+// EldenKeyboard.app v3.4 — Pure Native macOS Liquid Glass Multi-Touch 6-Row Keyboard
 // for Lenovo Legion Y700 Gen 4 (TB322FC / elden) bare-metal macOS 27.3.
 //
 // Design rules:
@@ -9,7 +9,7 @@
 //   - True Multi-Touch (NSTouch .direct) + Hold-to-Chord + Fire-on-Release (slide-off cancels).
 //   - Full 6-row macOS layout with native Brightness / Mission Control / Spotlight / Media / Volume row.
 
-private let kEldenKeyboardVersion = "3.5"
+private let kEldenKeyboardVersion = "3.4"
 
 import AppKit
 import SwiftUI
@@ -1802,41 +1802,17 @@ private extension FullKeyboardCanvasView {
 @MainActor
 private final class HeaderBarView: NSView {
     let model: KeyboardState
-    private var dragStartScreen: NSPoint = .zero
-    private var startFrame = NSRect.zero
-    private var resizing = false
-    private var available = NSRect.zero
-    var onResize: ((NSSize) -> Void)?
-    private var handle: NSRect { NSRect(x: bounds.width - 56, y: 0, width: 56, height: bounds.height) }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(handle, cursor: .crosshair)
-    }
-
     init(frame: NSRect, model: KeyboardState) {
         self.model = model
         super.init(frame: frame)
         let strip = NSHostingView(rootView: TopStrip(model: model))
-        strip.frame = bounds.insetBy(dx: 0, dy: 1)
-        strip.frame.size.width -= 56
+        strip.frame = bounds.insetBy(dx: 20, dy: 1)
         strip.autoresizingMask = [.width, .height]
         strip.sizingOptions = []
         addSubview(strip)
     }
     required init?(coder: NSCoder) { fatalError() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func draw(_ dirtyRect: NSRect) {
-        renderSymbol(
-            "arrow.up.right.and.arrow.down.left", in: handle.offsetBy(dx: -2, dy: 7), pointSize: 14, weight: .medium,
-            color: .labelColor)
-        let title = "调大小" as NSString
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10, weight: .medium), .foregroundColor: NSColor.labelColor
-        ]
-        title.draw(at: CGPoint(x: handle.midX - title.size(withAttributes: attrs).width / 2 - 2, y: 4),
-                   withAttributes: attrs)
-    }
     func refreshTrustState() {
         model.requiresPosting = !CGPreflightPostEventAccess()
         model.needsAccess = model.requiresPosting || (model.prefs.auto && !AXIsProcessTrusted())
@@ -1847,41 +1823,16 @@ private final class HeaderBarView: NSView {
         model.updatePageSize(for: newSize.width)
         needsDisplay = true
     }
-    override func mouseDown(with event: NSEvent) {
-        guard let w = window else { return }
-        dragStartScreen = NSEvent.mouseLocation
-        startFrame = w.frame
-        resizing = handle.contains(convert(event.locationInWindow, from: nil))
-        available = (w.screen ?? NSScreen.main)?.visibleFrame.insetBy(dx: 8, dy: 8) ?? w.frame
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard resizing, let w = window else { return }
-        let cur = NSEvent.mouseLocation
-        let dx = cur.x - dragStartScreen.x, dy = cur.y - dragStartScreen.y
-        var target = startFrame
-        target.size = KeyboardGeometry.fit(
-            NSSize(width: startFrame.width + dx, height: startFrame.height + dy), in: available.size)
-        target.origin.x = max(available.minX, min(target.minX, available.maxX - target.width))
-        target.origin.y = max(available.minY, min(target.minY, available.maxY - target.height))
-        if w.frame != target { w.setFrame(target, display: false) }
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        if resizing, let size = window?.frame.size {
-            if size != startFrame.size { onResize?(size) }
-            else if handle.contains(convert(event.locationInWindow, from: nil)) { model.action?("尺寸") }
-        }
-        resizing = false
-    }
 }
 
-// A small child panel keeps the space around the keyboard click-through.
+// The center grip moves the parent panel. Corner grips resize their own panel.
 @MainActor
 private final class KeyboardGrip: NSView {
     private var drag: (point: CGPoint, frame: CGRect, limit: CGRect)?
     private var touchID: NSObjectProtocol?
     private var lastTouch: CFTimeInterval = 0
+    var corner: KeyboardGeometry.Corner?
+    var onResize: ((CGSize) -> Void)?
     var onRelease: (() -> Void)?
     var dragging: Bool { drag != nil }
 
@@ -1914,18 +1865,38 @@ private final class KeyboardGrip: NSView {
 
     required init?(coder: NSCoder) { fatalError("unused") }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: corner == nil ? .openHand : .crosshair)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let corner else { return super.hitTest(point) }
+        let local = convert(point, from: superview)
+        let x = corner.left ? local.x : bounds.width - local.x
+        // The lower grips border the globe and arrow keys. Keep their faces tappable.
+        if !corner.top && x >= 10 && local.y >= 8 { return nil }
+        return super.hitTest(point)
+    }
+
+    private var keyboardWindow: NSWindow? { corner == nil ? window?.parent : window }
+
 
     private func begin(_ location: CGPoint) {
-        guard let window, let keyboard = window.parent, let screen = keyboard.screen else { return }
+        guard let window, let keyboard = keyboardWindow, let screen = keyboard.screen else { return }
         drag = (window.convertPoint(toScreen: convert(location, to: nil)), keyboard.frame,
                 screen.visibleFrame.insetBy(dx: 8, dy: 8))
         needsDisplay = true
     }
 
     private func move(_ location: CGPoint) {
-        guard let drag, let window, let keyboard = window.parent else { return }
+        guard let drag, let window, let keyboard = keyboardWindow else { return }
         let point = window.convertPoint(toScreen: convert(location, to: nil))
+        if let corner {
+            let delta = CGPoint(x: point.x - drag.point.x, y: point.y - drag.point.y)
+            let frame = KeyboardGeometry.resized(drag.frame, corner: corner, delta: delta, in: drag.limit)
+            if keyboard.frame != frame { keyboard.setFrame(frame, display: false) }
+            return
+        }
         let x = drag.frame.minX + point.x - drag.point.x
         let y = drag.frame.minY + point.y - drag.point.y
         keyboard.setFrameOrigin(CGPoint(
@@ -1934,6 +1905,7 @@ private final class KeyboardGrip: NSView {
     }
 
     func end() {
+        if let drag, let size = keyboardWindow?.frame.size, size != drag.frame.size { onResize?(size) }
         touchID = nil
         drag = nil
         needsDisplay = true
@@ -1953,6 +1925,18 @@ private final class KeyboardGrip: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if let corner {
+            let center = NSPoint(x: corner.left ? 18 : bounds.width - 18,
+                                 y: corner.top ? bounds.height - 18 : 18)
+            let start: CGFloat = corner.top ? (corner.left ? 90 : 0) : (corner.left ? 180 : 270)
+            let arc = NSBezierPath()
+            arc.appendArc(withCenter: center, radius: 13, startAngle: start, endAngle: start + 90)
+            arc.lineCapStyle = .round
+            arc.lineWidth = dragging ? 4 : 3
+            (dragging ? NSColor.controlAccentColor : NSColor.labelColor.withAlphaComponent(0.52)).setStroke()
+            arc.stroke()
+            return
+        }
         let r = bounds.insetBy(dx: dragging ? 9 : 14, dy: 10)
         let pill = NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5)
         NSColor(white: 0.12, alpha: dragging ? 0.98 : 0.78).setFill()
@@ -2103,6 +2087,7 @@ private struct FocusPolicy<Element: Equatable> {
 final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingKeyboardPanel!
     private var gripPanel: FloatingKeyboardPanel!
+    private var corners = [KeyboardGrip]()
     private let grip = KeyboardGrip(frame: CGRect(origin: .zero, size: KeyboardGeometry.gripSize))
     private var headerBar: HeaderBarView!
     private var canvas: FullKeyboardCanvasView!
@@ -2111,6 +2096,30 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private let model = KeyboardState()
     private var settings: NSWindow?
     private var lastEditor: AXUIElement?
+
+    private func restartKeyboard() {
+        guard !model.restarting, !screenLocked else { return }
+        model.restarting = true
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.activates = false
+        if CommandLine.arguments.contains("--input-status") { configuration.arguments = ["--input-status"] }
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] app, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let app, app.processIdentifier != getpid(), !app.isTerminated else {
+                    self.model.restarting = false
+                    let alert = NSAlert()
+                    alert.messageText = "无法重启输入法"
+                    alert.informativeText = error?.localizedDescription ?? "当前键盘仍可使用，请稍后重试。"
+                    if let window = self.settings { alert.beginSheetModal(for: window) }
+                    else { alert.runModal() }
+                    return
+                }
+                NSApp.terminate(nil)
+            }
+        }
+    }
 
     @objc private func openSettings() {
         guard !screenLocked else { return }
@@ -2418,8 +2427,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         hb.autoresizingMask = [.width, .minYMargin]
         model.updatePageSize(for: sz.width)
         hb.setSizeTitle(sizeTitle)
-        hb.toolTip = "拖动外侧横条移动键盘。轻点调大小切换预设，拖动调节宽高"
-        hb.onResize = { [weak self] size in
+        let saveSize: (CGSize) -> Void = { [weak self] size in
             guard let self else { return }
             self.customSize = size
             self.usingCustom = true
@@ -2449,6 +2457,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             case "结束命名": self?.hidePanel()
             case "收起": self?.dismissManually()
             case "设置": self?.openSettings()
+            case "重启输入法": self?.restartKeyboard()
             case "授权": self?.openAccessibilitySettings()
             case "尺寸": self?.cycleSize()
             default: break
@@ -2495,6 +2504,17 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         content.autoresizingMask = [.width, .height]
         content.addSubview(hb)
         content.addSubview(cv)
+        for corner in KeyboardGeometry.Corner.allCases {
+            let view = KeyboardGrip(frame: NSRect(x: corner.left ? 0 : sz.width - 26,
+                                                  y: corner.top ? sz.height - 26 : 0, width: 26, height: 26))
+            view.corner = corner
+            view.toolTip = "拖动调整键盘大小"
+            view.autoresizingMask = [corner.left ? .maxXMargin : .minXMargin,
+                                     corner.top ? .minYMargin : .maxYMargin]
+            view.onResize = saveSize
+            corners.append(view)
+            content.addSubview(view)
+        }
         if #available(macOS 26.0, *), let glass = container as? NSGlassEffectView {
             glass.contentView = content
         } else {
@@ -2595,6 +2615,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         trustPollTimer = nil
         canvas.cleanup()
         grip.end()
+        for corner in corners where corner.dragging { corner.end() }
         if gripPanel.parent != nil { panel.removeChildWindow(gripPanel) }
         gripPanel.orderOut(nil)
         panel.orderOut(nil)

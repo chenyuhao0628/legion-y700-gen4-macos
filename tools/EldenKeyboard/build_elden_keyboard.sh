@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build standalone EldenKeyboard.app v3.5 (Full 6-Row Mac Liquid Glass Floating Keyboard + Kernel Virtual HID).
+# Build standalone EldenKeyboard.app v3.4 (Full 6-Row Mac Liquid Glass Floating Keyboard + Kernel Virtual HID).
 #
 # Usage:
 #   bash tools/EldenKeyboard/build_elden_keyboard.sh [--out <dir>]
@@ -32,7 +32,7 @@ TARGET="${ELDEN_MACOS_TARGET:-arm64-apple-macos26.0}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-echo "[1/2] Compiling EldenKeyboard v3.5 (Full 6-Row Mac Liquid Glass + Kernel Virtual HID)..."
+echo "[1/2] Compiling EldenKeyboard v3.4 (Full 6-Row Mac Liquid Glass + Kernel Virtual HID)..."
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
   "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" \
   -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices -framework AVFoundation -framework IOKit \
@@ -57,9 +57,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.5</string>
+    <string>3.4</string>
     <key>CFBundleVersion</key>
-    <string>35</string>
+    <string>34</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>

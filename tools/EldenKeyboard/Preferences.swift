@@ -96,6 +96,7 @@ struct Preferences: Codable, Equatable {
     @Published var fn = false
     @Published var size = ""
     @Published var loading = true
+    @Published var restarting = false
     var keys = [String: CGKeyCode]()
     var changed: ((Preferences) -> Void)?
     var action: ((String) -> Void)?
@@ -152,12 +153,7 @@ struct TopStrip: View {
             model.action?(id)
         } label: {
             Group {
-                if id == "收起" {
-                    VStack(spacing: 1) {
-                        Image(systemName: "keyboard.chevron.compact.down").font(.system(size: 14))
-                        Text("收起").font(.system(size: 10, weight: .medium))
-                    }
-                } else if let symbol = icons[id] {
+                if let symbol = icons[id] {
                     Image(systemName: symbol).font(.system(size: 16, weight: .medium))
                 } else {
                     Text(title).font(.system(size: 14, weight: .medium)).lineLimit(1).padding(.horizontal, 5)
@@ -301,8 +297,16 @@ struct KeyboardSettings: View {
                         }
                         Toggle("触屏全拼显示数字行", isOn: $model.prefs.numberRow).disabled(model.board != .touch)
                         Toggle("聚焦输入框时自动显示", isOn: $model.prefs.auto)
-                        Button("打开辅助功能设置…") { model.action?("授权") }
-                        Text("拖动键盘右上角调节宽高，拖动键盘外侧的横条移动。内置文字和表情上屏需辅助功能权限，外接键盘始终使用系统输入源。").foregroundStyle(.secondary)
+                        HStack {
+                            Button("打开辅助功能设置…") { model.action?("授权") }
+                            Spacer()
+                            Button(model.restarting ? "正在重启…" : "重启输入法", systemImage: "arrow.clockwise") {
+                                model.action?("重启输入法")
+                            }
+                            .disabled(model.restarting)
+                            .help("重新启动触控键盘并检查辅助功能权限，保留当前设置")
+                        }
+                        Text("拖动键盘四角调节宽高，拖动键盘外侧的横条移动。内置文字和表情上屏需辅助功能权限，外接键盘始终使用系统输入源。").foregroundStyle(.secondary)
                     }
                     Section("按键反馈") {
                         Toggle("按键音", isOn: $model.prefs.sounds)
@@ -448,6 +452,22 @@ private struct ShortcutEditor: View {
 }
 
 enum KeyboardGeometry {
+    enum Corner: CaseIterable {
+        case topLeft, topRight, bottomLeft, bottomRight
+        var left: Bool { self == .topLeft || self == .bottomLeft }
+        var top: Bool { self == .topLeft || self == .topRight }
+    }
+
+    static func resized(_ frame: CGRect, corner: Corner, delta: CGPoint, in limit: CGRect) -> CGRect {
+        let requested = CGSize(width: frame.width + (corner.left ? -delta.x : delta.x),
+                               height: frame.height + (corner.top ? delta.y : -delta.y))
+        let fitted = fit(requested, in: limit.size)
+        let width = min(fitted.width, corner.left ? frame.maxX - limit.minX : limit.maxX - frame.minX)
+        let height = min(fitted.height, corner.top ? limit.maxY - frame.minY : frame.maxY - limit.minY)
+        return CGRect(x: corner.left ? frame.maxX - width : frame.minX,
+                      y: corner.top ? frame.minY : frame.maxY - height, width: width, height: height)
+    }
+
     static let gripSize = CGSize(width: 104, height: 30)
 
     static func gripFrame(for keyboard: CGRect, in screen: CGRect) -> CGRect {
