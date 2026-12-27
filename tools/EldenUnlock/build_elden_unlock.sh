@@ -140,12 +140,14 @@ codesign --force --sign "$SIGN_ID" "$OUT_DIR/elden-unlockd"
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/elden-unlock-preview"
 codesign --force --sign "$SIGN_ID" "$BUNDLE"
 
-echo "PASS: Built EldenUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')), elden-unlockd, elden-unlock-ctl, elden-unlock-preview"
+bash "$SCRIPT_DIR/Settings/build.sh" "$OUT_DIR"
+
+echo "PASS: Built EldenUnlock.app, EldenUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')), elden-unlockd, elden-unlock-ctl, elden-unlock-preview"
 
 if [ -n "$DEPLOY_TARGET" ]; then
   echo "==> [5/5] Deploying EldenUnlock safely to $DEPLOY_TARGET (AuthorizationDB remains stock until user enables)..."
   COPYFILE_DISABLE=1 tar -cf - -C "$OUT_DIR" \
-    EldenUnlockPlugin.bundle elden-unlockd elden-unlock-ctl elden-unlock-preview \
+    EldenUnlock.app EldenUnlockPlugin.bundle elden-unlockd elden-unlock-ctl elden-unlock-preview \
     -C "$SCRIPT_DIR" org.elden.unlockd.plist restore_authdb.sh | \
   ssh "$DEPLOY_TARGET" '
     set -euo pipefail
@@ -158,6 +160,9 @@ if [ -n "$DEPLOY_TARGET" ]; then
       chmod 0700 \"/Library/Application Support/org.elden.EldenUnlock\"
       chown root:wheel \"/Library/Application Support/org.elden.EldenUnlock\"
 
+      rsync -a --delete /tmp/elden_unlock_stage/EldenUnlock.app/ /Applications/EldenUnlock.app/
+      chown -R root:wheel /Applications/EldenUnlock.app
+      chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
       rm -rf /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       cp -R /tmp/elden_unlock_stage/EldenUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
       chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
