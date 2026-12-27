@@ -56,8 +56,8 @@ usage() {
             · boot-healthy 仅在开机/登录时执行一次 clear-attempts 即退出（非常驻）；若系统自带 org.erhai.boot-healthy.plist 则不重复安装
   haptics   [系统级 CLI] elden-haptic (/usr/local/bin)
             · 无后台进程，永不自启
-  unlock    [强系统级] EldenUnlockPlugin.bundle (/Library/Security/SecurityAgentPlugins) + elden-unlockd (LaunchDaemon)
-            · 仅部署插件与守护进程，不自动修改 AuthorizationDB；卸载时自动先调用 restore_authdb.sh 还原原生锁屏
+  unlock    [强系统级] EldenUnlock.app + EldenUnlockPlugin.bundle (/Library/Security/SecurityAgentPlugins) + elden-unlockd (LaunchDaemon)
+            · 部署设置应用、插件与守护进程，不自动修改 AuthorizationDB；卸载时自动先调用 restore_authdb.sh 还原原生锁屏
 EOF
 }
 
@@ -307,9 +307,13 @@ install_tool() {
 
     unlock)
       echo "==> [unlock] 安装 EldenUnlock（强系统级锁屏插件，默认不改写 AuthorizationDB）..."
-      local bundle_src d_src ctl_src prev_src plist_src restore_src
+      local settings_src bundle_src d_src ctl_src prev_src plist_src restore_src
       bundle_src="$(find_artifact "EldenUnlock/EldenUnlockPlugin.bundle" "EldenUnlock/build/EldenUnlockPlugin.bundle")" || {
         echo "ERROR: 找不到预编译的 EldenUnlockPlugin.bundle" >&2
+        return 1
+      }
+      settings_src="$(find_artifact "EldenUnlock/EldenUnlock.app" "EldenUnlock/build/EldenUnlock.app")" || {
+        echo "ERROR: 缺少 EldenUnlock.app，请重新构建解锁工具" >&2
         return 1
       }
       d_src="$(find_artifact "EldenUnlock/elden-unlockd" "EldenUnlock/build/elden-unlockd")" || return 1
@@ -321,6 +325,9 @@ install_tool() {
       run_root mkdir -p "/Library/Application Support/org.elden.EldenUnlock" /usr/local/bin /Library/Security/SecurityAgentPlugins
       run_root chmod 0700 "/Library/Application Support/org.elden.EldenUnlock"
       run_root chown root:wheel "/Library/Application Support/org.elden.EldenUnlock"
+      run_root rsync -a --delete "$settings_src/" /Applications/EldenUnlock.app/
+      run_root chown -R root:wheel /Applications/EldenUnlock.app
+      run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
       run_root rsync -a --delete "$bundle_src/" /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root chmod -R 755 /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
@@ -378,6 +385,7 @@ uninstall_tool() {
         run_root bash "$SCRIPT_DIR/EldenUnlock/restore_authdb.sh"
       fi
       disable_system_daemon "org.elden.unlockd"
+      run_root rm -rf /Applications/EldenUnlock.app
       run_root rm -rf /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root rm -f /usr/local/bin/elden-unlock-ctl /usr/local/bin/elden-unlock-preview
       run_root rm -rf "/Library/Application Support/org.elden.EldenUnlock"
