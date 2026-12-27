@@ -347,8 +347,15 @@ def _format_fat32_image(esp_path: Path, esp_mib: int) -> None:
     if mkfs_fat:
         subprocess.run([mkfs_fat, "-F", "32", "-S", "4096", "-s", "8", "-n", "MACOS_ESP", str(esp_path)], check=True)
     elif newfs_msdos:
+        # macOS newfs_msdos sizes a plain file as a 4 MiB floppy unless -s gives the sector count, and it
+        # refuses 8 sectors/cluster at 1 GiB (FAT32 needs >= 65525 clusters): pick the largest power-of-two
+        # cluster that still leaves that many clusters (2 sectors at 1024 MiB, 1 at 512 MiB).
+        tot_4k = size_bytes // 4096
+        spc = 8
+        while spc > 1 and (tot_4k - 32) // spc < 65525 + 128:
+            spc //= 2
         subprocess.run(
-            [newfs_msdos, "-F", "32", "-S", "4096", "-c", "8", "-v", "MACOS_ESP", str(esp_path)],
+            [newfs_msdos, "-F", "32", "-S", "4096", "-c", str(spc), "-s", str(tot_4k), "-v", "MACOS_ESP", str(esp_path)],
             check=True,
             stdout=subprocess.DEVNULL,
         )
