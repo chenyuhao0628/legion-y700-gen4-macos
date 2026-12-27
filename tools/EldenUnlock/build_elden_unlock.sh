@@ -56,6 +56,10 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     -framework Foundation -framework Security -framework OpenDirectory -framework IOKit \
     -o "$OUT_DIR/test_admin_policy"
   "$OUT_DIR/test_admin_policy"
+  swiftc -parse-as-library -target arm64-apple-macos26.0 -sdk "$SDK" "${PLUGIN_ARGS[@]}" \
+    "$SCRIPT_DIR/Settings/SettingsSession.swift" "$SCRIPT_DIR/tests/test_settings_session.swift" \
+    -o "$OUT_DIR/test_settings_session"
+  "$OUT_DIR/test_settings_session"
 fi
 
 rm -rf "$BUNDLE"
