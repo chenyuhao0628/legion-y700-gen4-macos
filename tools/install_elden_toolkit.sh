@@ -312,6 +312,7 @@ install_tool() {
         echo "ERROR: 找不到预编译的 EldenUnlockPlugin.bundle" >&2
         return 1
       }
+      admin_src="$(find_artifact "EldenUnlock/EldenAdmin.bundle" "EldenUnlock/build/EldenAdmin.bundle")" || return 1
       pam_src="$(find_artifact "EldenUnlock/pam_elden.so" "EldenUnlock/build/pam_elden.so")" || return 1
       settings_src="$(find_artifact "EldenUnlock/EldenUnlock.app" "EldenUnlock/build/EldenUnlock.app")" || {
         echo "ERROR: 缺少 EldenUnlock.app，请重新构建解锁工具" >&2
@@ -328,6 +329,9 @@ install_tool() {
       run_root chown root:wheel "/Library/Application Support/org.elden.EldenUnlock"
       run_root install -d -m 0755 -o root -g wheel /Library/Security/EldenUnlock
       run_root install -o root -g wheel -m 0755 "$pam_src" /Library/Security/EldenUnlock/pam_elden.so
+      run_root rsync -a --delete "$admin_src/" /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle/
+      run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
+      run_root chmod -R u+rwX,go+rX,go-w /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
       run_root rsync -a --delete "$settings_src/" /Applications/EldenUnlock.app/
       run_root chown -R root:wheel /Applications/EldenUnlock.app
       run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
@@ -381,6 +385,10 @@ uninstall_tool() {
       run_root rm -f /usr/local/bin/elden-haptic
       ;;
     unlock)
+      if run_root sh -c 'cd "/Library/Application Support/org.elden.EldenUnlock" && ls admin-*.plist >/dev/null 2>&1'; then
+        echo "请先在 EldenUnlock 中关闭管理员快捷验证，恢复系统授权规则。" >&2
+        return 1
+      fi
       if [ -f /etc/pam.d/sudo_local ] && grep -q 'pam_elden' /etc/pam.d/sudo_local; then
         echo "请先在 EldenUnlock 中关闭终端 sudo，保留现有 PAM 模块。" >&2
         return 1
@@ -392,6 +400,7 @@ uninstall_tool() {
         run_root bash "$SCRIPT_DIR/EldenUnlock/restore_authdb.sh"
       fi
       disable_system_daemon "org.elden.unlockd"
+      run_root rm -rf /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
       run_root rm -f /Library/Security/EldenUnlock/pam_elden.so
       run_root rm -rf /Applications/EldenUnlock.app
       run_root rm -rf /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
