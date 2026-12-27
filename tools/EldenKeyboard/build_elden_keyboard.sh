@@ -43,6 +43,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
@@ -70,6 +71,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "[2/2] Signing EldenKeyboard.app (ad-hoc)..."
+ICON_DIR="$(mktemp -d)"
+trap 'rm -rf "$ICON_DIR"' EXIT
+mkdir "$ICON_DIR/AppIcon.iconset"
+swift "$SCRIPT_DIR/../EldenIcon.swift" EldenKeyboard "$ICON_DIR/AppIcon.iconset"
+iconutil -c icns "$ICON_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 codesign --force --sign - --deep "$APP"
 ls -lh "$APP/Contents/MacOS/EldenKeyboard"
 echo "PASS ✅ Built $APP"

@@ -42,6 +42,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>CFBundleExecutable</key><string>EldenStatus</string>
   <key>CFBundleIdentifier</key><string>org.elden.EldenStatus</string>
@@ -62,6 +63,11 @@ swiftc -O -target arm64-apple-macos15.0 \
   -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration \
   "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
 
+ICON_DIR="$(mktemp -d)"
+trap 'rm -rf "$ICON_DIR"' EXIT
+mkdir "$ICON_DIR/AppIcon.iconset"
+swift "$DIR/../EldenIcon.swift" EldenStatus "$ICON_DIR/AppIcon.iconset"
+iconutil -c icns "$ICON_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$APP"
 echo "[OK] Built $APP ($(ls -lh "$APP/Contents/MacOS/EldenStatus" | awk '{print $5}'))"
 
