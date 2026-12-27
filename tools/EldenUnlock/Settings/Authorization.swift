@@ -29,7 +29,7 @@ struct AuthorizationSettings: View {
             if enabled {
                 Toggle(isOn:Binding(get:{state.sudoFaceEnabled == true},set:{ _ in faceChange = true; change = true })) {
                     Label("允许 sudo 使用人脸",systemImage:"faceid")
-                    Text(state.faceEnrolled == true ? "须主动点按识别，匹配后再次确认。" : "请先录入人脸。")
+                    Text(state.faceEnrolled == true ? "点按「使用人脸」后，识别通过即批准本次请求。" : "请先录入人脸。")
                 }.toggleStyle(.switch).disabled(state.faceEnrolled != true)
             }
         }
@@ -68,21 +68,24 @@ struct TerminalPrompt: View {
     @State private var digits = ""
     @State private var busy = false
     @State private var error = ""
-    @State private var matched = false
     @State private var scanning = false
     private let parent = getppid()
     private func face() {
         guard !busy else { return }
-        let confirm=matched
-        busy=true; scanning = !confirm; digits=""; error=""
+        busy=true; scanning=true; digits=""; error=""
         Task {
-            let reply=await Task.detached { UnlockService.send(confirm ? "sudo_face_confirm" : "sudo_face_scan") }.value
-            if confirm && reply.ok { exit(0) }
-            busy=false; scanning=false; matched=reply.ok
-            if !reply.ok { error=reply.message }
+            let reply=await Task.detached { UnlockService.send("sudo_face_scan") }.value
+            guard scanning, parent==getppid(), NSApp.isActive else { cancel() }
+            if reply.ok {
+                // Complete only the still-live, foreground request the user tapped.
+                let approval=await Task.detached { UnlockService.send("sudo_face_confirm") }.value
+                if approval.ok { exit(0) }
+                cancel()
+            }
+            busy=false; scanning=false; error=reply.message
         }
     }
-    private func cancel() {
+    private func cancel() -> Never {
         if !scanning { _ = UnlockService.send("sudo_cancel") }
         exit(0)
     }
@@ -103,16 +106,9 @@ struct TerminalPrompt: View {
             if let s=state, s.ok {
                 Label("sudo 请求管理员权限",systemImage:"terminal").font(.title2.bold())
                 Text("本机终端  ·  " + (s.terminal ?? "")).foregroundStyle(.secondary)
-                if matched || scanning {
-                    Image(systemName:matched ? "checkmark.circle.fill" : "faceid").font(.system(size:52)).foregroundStyle(.teal)
-                    Text(matched ? "人脸匹配，请在 8 秒内确认本次 sudo" : "正在识别人脸…")
-                    if matched {
-                        Button("批准本次 sudo",action:face).buttonStyle(.borderedProminent).controlSize(.large)
-                            .task {
-                                try? await Task.sleep(for:.seconds(8))
-                                if !Task.isCancelled && matched {matched=false; error="确认已过期，请重新验证。"}
-                            }
-                    }
+                if scanning {
+                    Image(systemName:"faceid").font(.system(size:52)).foregroundStyle(.teal)
+                    Text("正在识别人脸，通过后将批准本次 sudo…")
                 } else {
                     Text("仅在刚刚发起命令时验证，输入完成即批准。").font(.callout)
                     if s.pinEnabled == true && s.patternEnabled == true {
@@ -137,7 +133,7 @@ struct TerminalPrompt: View {
                     }
                 }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
-                Button("改用终端密码",action:cancel).keyboardShortcut(.cancelAction).controlSize(.large)
+                Button("改用终端密码",action:{cancel()}).keyboardShortcut(.cancelAction).controlSize(.large)
             } else { ProgressView() }
         }
         .padding(22).frame(width:398,height:524)
@@ -150,6 +146,9 @@ struct TerminalPrompt: View {
             NSApp.activate(ignoringOtherApps:true)
             try? await Task.sleep(for:.seconds(43))
             if !Task.isCancelled { cancel() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didResignActiveNotification)) { _ in
+            if scanning { cancel() }
         }
         .onDisappear { cancel() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in cancel() }
