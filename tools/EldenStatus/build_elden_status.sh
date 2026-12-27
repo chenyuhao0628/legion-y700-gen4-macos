@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build EldenStatus.app v3.5.0 + elden-refreshd (arm64 macOS 27.3) for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+# Build EldenStatus.app v3.5.1 + elden-refreshd (arm64 macOS 27.3) for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 #
 # Usage:
 #   bash tools/EldenStatus/build_elden_status.sh [--out <dir>]
@@ -50,8 +50,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>EldenStatus</string>
   <key>CFBundleDisplayName</key><string>Legion Y700 状态中心</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>3.5.0</string>
-  <key>CFBundleVersion</key><string>350</string>
+  <key>CFBundleShortVersionString</key><string>3.5.1</string>
+  <key>CFBundleVersion</key><string>351</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSAppleEventsUsageDescription</key><string>点按电源菜单后显示系统的重新启动或关机确认窗口。</string>
   <key>LSUIElement</key><true/>
@@ -62,7 +62,7 @@ PLIST
 
 swiftc -O -target arm64-apple-macos15.0 \
   -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration \
-  "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
+  "$DIR/../EldenLockBackdrop.swift" "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
 
 install -m 755 "$DIR/Pattern.command" "$APP/Contents/Resources/Pattern.command"
 ICON_DIR="$(mktemp -d)"

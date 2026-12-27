@@ -392,7 +392,9 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
                         });
                         constexpr double kDrawSeconds = 0.15;
                         constexpr double kHoldSeconds = 0.50;
-                        const double deadline = NSDate.date.timeIntervalSince1970 + kDrawSeconds + kHoldSeconds;
+                        const double fadeStart = NSDate.date.timeIntervalSince1970 + kDrawSeconds + kHoldSeconds;
+                        double deadline = fadeStart;
+                        bool fading = false;
                         const double started = NSProcessInfo.processInfo.systemUptime;
                         for (;;) {
                             double left = deadline - NSDate.date.timeIntervalSince1970;
@@ -410,8 +412,21 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
                                 errCode = "face_cancel";
                                 break;
                             }
-                            if (NSDate.date.timeIntervalSince1970 >= deadline) break;
+                            if (NSDate.date.timeIntervalSince1970 >= deadline) {
+                                if (fading) break;
+                                dispatch_sync(dispatch_get_main_queue(), ^{
+                                    if (token == epoch->load() && done) done(NO, @"unlock_fade", 0, 0, 5, NO);
+                                });
+                                fading = true;
+                                deadline = NSDate.date.timeIntervalSince1970 + 0.18;
+                            }
                         }
+                    }
+                    if (ok && !pass.empty() && strcmp(rpcCmd, "verify_face") != 0) {
+                        dispatch_sync(dispatch_get_main_queue(), ^{
+                            if (token == epoch->load() && done) done(NO, @"unlock_fade", 0, 0, 5, NO);
+                        });
+                        usleep(180000);
                     }
                     if (ok && !pass.empty()) {
                         std::string passMove = std::move(pass);
@@ -459,6 +474,7 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
         };
 
         auto onVerifyNative = ^(NSString *username, NSString *password, EldenUnlockVerifyCallback done) {
+            const unsigned token=++*epoch;
             std::string uStr = (username && username.length > 0) ? [username UTF8String] : kDefaultUser;
             std::string pStr = password ? [password UTF8String] : "";
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -475,8 +491,15 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
 
                 // Even if elden-unlockd is dead, pass credentials to builtin:authenticate so user is NEVER locked out
                 if (ok || !rpcOk) {
+                    if (ok) {
+                        dispatch_sync(dispatch_get_main_queue(), ^{
+                            if (token == epoch->load() && done) done(NO, @"unlock_fade", 0, 0, 5, NO);
+                        });
+                        usleep(180000);
+                    }
                     std::string pLocal = pStr;
                     dispatch_async(dispatch_get_main_queue(), ^{
+                        if (token!=epoch->load()) return;
                         if (done) done(YES, nil, 0, 0, 5, NO);
                         std::string pPass = pLocal;
                         completeUnlock(m, uStr, pPass, rpcOk ? "native_password" : "native_direct_fallback");
@@ -484,6 +507,7 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
                     secureZeroString(pLocal);
                 } else {
                     dispatch_async(dispatch_get_main_queue(), ^{
+                        if (token!=epoch->load()) return;
                         if (done) done(NO, @"wrong_password", 0, 0, 0, YES);
                     });
                 }

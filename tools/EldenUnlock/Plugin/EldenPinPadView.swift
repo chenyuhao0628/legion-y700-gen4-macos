@@ -179,28 +179,6 @@ struct EldenUnlockStatusModel {
     }
 }
 
-private func loadLockscreenBackdrop() -> NSImage? {
-    let candidates = [
-        "/System/Library/Desktop Pictures/.wallpapers/Sonoma Horizon/Sonoma Horizon.heic",
-        "/System/Library/Desktop Pictures/Sonoma.heic",
-        "/System/Library/Desktop Pictures/Mac Blue.heic",
-        "/System/Library/Desktop Pictures/Radial Sky Blue.heic",
-    ]
-    for path in candidates {
-        let url = URL(fileURLWithPath: path)
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { continue }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1904,
-        ]
-        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        }
-    }
-    return nil
-}
-
 struct EldenShakeEffect: GeometryEffect {
     var animatableData: CGFloat
 
@@ -360,7 +338,13 @@ struct EldenUnlockRootView: View {
     let onUpdatePrefs: (String, String, Bool) -> Void
     let onFetchStatus: (@escaping (String) -> Void) -> Void
 
-    @State private var backdrop: NSImage? = loadLockscreenBackdrop()
+    @State private var leaving = false
+
+    private func handleTransition(_ event: String?) -> Bool {
+        guard event == "unlock_fade" else { return false }
+        withAnimation(.easeInOut(duration: 0.18)) { leaving = true }
+        return true
+    }
     @State private var now: Date = Date()
     @State private var status: EldenUnlockStatusModel
     @State private var mode: EldenUnlockMode
@@ -465,6 +449,7 @@ struct EldenUnlockRootView: View {
     private func submitPin(_ pin: String) {
         isVerifying = true
         onVerifyPin(pin) { ok, errCode, failCnt, cdRem, triesLeft, forceNat in
+            if handleTransition(errCode) { return }
             isVerifying = false
             if ok { isUnlocked = true; bannerMessage = ""; return }
             enteredPin = ""
@@ -486,6 +471,7 @@ struct EldenUnlockRootView: View {
         faceMatched = false
         faceTried = true
         if faceScanning {
+            leaving = false
             faceEpoch += 1
             faceScanning = false
             faceInfo = ""
@@ -517,6 +503,7 @@ struct EldenUnlockRootView: View {
         let current = faceEpoch
         onVerifyPattern("face:match") { ok,err,_,_,_,_ in
             guard current == faceEpoch else { return }
+            if handleTransition(err) { return }
             if err == "face_matched" {
                 faceMatched = true
                 faceResultAt = Date()
@@ -530,6 +517,7 @@ struct EldenUnlockRootView: View {
             }
             faceMatched = false
             faceResultAt = nil
+            leaving = false
             faceFailure(err)
             guard err != "face_cancel" else { return }
             faceResultAt = Date()
@@ -606,6 +594,7 @@ struct EldenUnlockRootView: View {
         let value = operation.isEmpty ? patStr : "face:" + operation + ":" + patStr
         if operation == "enroll" { faceInfo = "正在录入人脸" }
         onVerifyPattern(value) { ok, errCode, failCnt, cdRem, triesLeft, forceNat in
+            if handleTransition(errCode) { return }
             isVerifying = false
             if ok { isUnlocked = true; bannerMessage = ""; return }
             faceAction = ""
@@ -620,7 +609,8 @@ struct EldenUnlockRootView: View {
         guard !isVerifying, !nativePassword.isEmpty else { return }
         isVerifying = true
         let pw = nativePassword
-        onVerifyNative(status.username, pw) { ok, _, _, _, _, _ in
+        onVerifyNative(status.username, pw) { ok, errCode, _, _, _, _ in
+            if handleTransition(errCode) { return }
             isVerifying = false
             if ok {
                 isUnlocked = true
@@ -682,27 +672,16 @@ struct EldenUnlockRootView: View {
             let keyGap: CGFloat = isLandscape ? 16 : 20
 
             ZStack {
-                if let img = backdrop {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                        .blur(radius: 14)
-                        .overlay(Color.black.opacity(0.34))
-                } else {
-                    LinearGradient(
-                        colors: [Color(red: 0.06, green: 0.09, blue: 0.16), Color(red: 0.02, green: 0.03, blue: 0.07)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
+                EldenLockBackdrop()
+                Group {
+                    if isLandscape {
+                        landscapeLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    } else {
+                        portraitLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    }
                 }
-
-                if isLandscape {
-                    landscapeLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
-                } else {
-                    portraitLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
-                }
+                .opacity(leaving ? 0 : 1)
+                .allowsHitTesting(!leaving)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .overlay(alignment: .top) {
@@ -711,6 +690,7 @@ struct EldenUnlockRootView: View {
                     EldenFaceIndicator(side: indicatorSide(geo.size), inset: indicatorInset(geo.size),
                                        resultAt: faceResultAt, matched: faceMatched)
                         .padding(.top, indicatorInset(geo.size))
+                        .opacity(leaving ? 0 : 1)
                         .allowsHitTesting(false)
                 }
             }

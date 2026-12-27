@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v3.5.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
+// EldenStatus.app v3.5.1 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
 
 import AppKit
+import SwiftUI
 import Darwin
 import Foundation
 import IOKit
@@ -1247,6 +1248,66 @@ final class EldenLockManager: NSObject {
     private var activePrelockSeq: UInt64 = 0
 
     // Lightweight translucent Liquid Glass HUD pill ("🔒 正在锁屏…") for instant tactile feedback
+    // This window belongs solely to the returning Aqua session. It contains
+    // the shared wallpaper, never a screenshot, and accepts no input.
+    private var returnCover: NSWindow?
+    private var coverWatchdog: Timer?
+
+    private func prepareReturnCover() {
+        finishReturnCover(animated: false)
+        guard switchedForCurrentLock, !Self.isSessionOnConsole(),
+              let display = NSScreen.screens.first, display.frame.width > 1 else { return }
+        let cover = NSWindow(contentRect: display.frame, styleMask: [.borderless],
+                             backing: .buffered, defer: false)
+        cover.hasShadow = false
+        cover.isReleasedWhenClosed = false
+        cover.ignoresMouseEvents = true
+        cover.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 50)
+        cover.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        cover.contentView = NSHostingView(rootView: EldenLockBackdrop())
+        cover.setFrame(display.frame, display: false)
+        returnCover = cover
+        cover.orderFrontRegardless()
+        NSLog("[EldenStatus] return cover prepared")
+        // Fail open on a missed workspace notification. This is a visual
+        // transition only, never a screen lock or a replacement for one.
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.returnCover != nil, Self.isSessionOnConsole() else { return }
+                self.finishReturnCover(animated: true)
+            }
+        }
+        timer.tolerance = 0.5
+        coverWatchdog = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func finishReturnCover(animated: Bool) {
+        coverWatchdog?.invalidate()
+        coverWatchdog = nil
+        guard let cover = returnCover else { return }
+        returnCover = nil
+        guard animated else {
+            cover.orderOut(nil)
+            cover.close()
+            return
+        }
+        if let frame = NSScreen.screens.first?.frame, frame != cover.frame {
+            cover.setFrame(frame, display: true)
+        }
+        NSLog("[EldenStatus] return cover fading")
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.12 : 0.27
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            cover.animator().alphaValue = 0
+        }, completionHandler: {
+            Task { @MainActor in
+                cover.orderOut(nil)
+                cover.close()
+            }
+        })
+    }
+
     private var hudWindow: NSWindow?
     private var hudTimeoutWork: DispatchWorkItem?
 
@@ -1294,6 +1355,7 @@ final class EldenLockManager: NSObject {
                     }
                     self.prelockInFlight = false
                     self.pendingLockAfterSleep = false
+                    self.prepareReturnCover()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                         self?.dismissLockingHud(animated: false)
                     }
@@ -1304,6 +1366,7 @@ final class EldenLockManager: NSObject {
             wsnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     self?.dismissLockingHud(animated: false)
+                    self?.finishReturnCover(animated: true)
                     self?.resetAllStateOnSessionReturn()
                     self?.primeCacheAsync()
                 }
@@ -1351,6 +1414,7 @@ final class EldenLockManager: NSObject {
     }
 
     func stop() {
+        finishReturnCover(animated: false)
         dismissLockingHud(animated: false)
         if prelockNotifyToken != NOTIFY_TOKEN_INVALID {
             notify_cancel(prelockNotifyToken)
@@ -1488,6 +1552,7 @@ final class EldenLockManager: NSObject {
     }
 
     private func showLockingHud() {
+        finishReturnCover(animated: false)
         hudTimeoutWork?.cancel()
         hudTimeoutWork = nil
         dismissLockingHud(animated: false)
@@ -2496,9 +2561,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 }
 
-MainActor.assumeIsolated {
-    let app = NSApplication.shared
-    let delegate = AppDelegate()
-    app.delegate = delegate
-    app.run()
+@main
+struct EldenStatusMain {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
 }

@@ -81,7 +81,7 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
 swiftc -parse-as-library -whole-module-optimization -target arm64-apple-macos26.0 -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -module-name EldenUnlockPlugin \
   -emit-object \
-  "$SCRIPT_DIR/Plugin/EldenPatternGridView.swift" \
+  "$SCRIPT_DIR/../EldenLockBackdrop.swift" "$SCRIPT_DIR/Plugin/EldenPatternGridView.swift" \
   "$SCRIPT_DIR/Plugin/EldenPinPadView.swift" \
   -o "$OUT_DIR/EldenUnlockSwiftUI.o"
 
