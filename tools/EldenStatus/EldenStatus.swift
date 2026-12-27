@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v3.4.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
+// EldenStatus.app v3.5.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
@@ -692,7 +692,27 @@ final class StatusPopoverController: NSViewController {
                                             action: #selector(usbMuxChanged(_:)))
     private lazy var torchRow = controlRow("手电筒", symbol: "flashlight.on.fill", control: torchSeg,
                                            action: #selector(torchLevelChanged(_:)))
-    private lazy var controls = PanelSection(rows: [chargeRow, fwUnlockRow, usbMuxRow, torchRow])
+    private let pointerSeg = NSSegmentedControl(labels:["直接触控","触控板"],trackingMode:.selectOne,target:nil,action:nil)
+    private lazy var pointerRow = controlRow("指针模式",symbol:"cursorarrow",control:pointerSeg,action:#selector(pointerChanged(_:)))
+    private lazy var controls = PanelSection(rows: [pointerRow, chargeRow, fwUnlockRow, usbMuxRow, torchRow])
+    private var padApp: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first
+    }
+    @objc private func pointerChanged(_ sender:NSSegmentedControl) {
+        if sender.selectedSegment == 0 {
+            padApp?.terminate()
+        } else if padApp == nil, let root=Bundle.main.builtInPlugInsURL {
+            let url=root.appendingPathComponent("EldenPad.app")
+            let config=NSWorkspace.OpenConfiguration()
+            config.activates=false
+            dismiss?()
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.25) {
+                NSWorkspace.shared.openApplication(at:url,configuration:config) { _,error in
+                    if error != nil { NSLog("EldenPad did not launch") }
+                }
+            }
+        }
+    }
 
     private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
     private let caffeinateTile = ShortcutButton("保持常亮", symbol: "sun.max", toggle: true)
@@ -1018,7 +1038,7 @@ final class StatusPopoverController: NSViewController {
 
         profileNote.stringValue = s.powerProfile.isEmpty ? "等待功耗服务" :
             (s.powerProfile == profileCodes[profileSeg.selectedSegment] ? s.powerNote : "正在切换…")
-        controls.isHidden = !s.chargeCtrlEnabled && !s.torchAvailable && !s.usbMuxAvailable
+        pointerSeg.selectedSegment = padApp == nil ? 0 : 1
         chargeRow.isHidden = !s.chargeCtrlEnabled
         if s.chargeCtrlEnabled {
             // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
@@ -2330,6 +2350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for obs in lifecycleObservers { wsnc.removeObserver(obs) }
         lifecycleObservers.removeAll()
         removePanelMonitors()
+        NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first?.terminate()
         powerHold.stop()
         EldenLockManager.shared.stop()
     }

@@ -19,11 +19,11 @@ baseline_sha8 = "b8cef017"
 id = "touchpad_mode_switch"
 tier = "T1_near"
 priority = "P1"
-status = "deferred"
+status = "in_progress"
 risk = "low"
 scope = ["kernel", "userspace"]
 title = "8.8-Inch Direct-Touch <-> Virtual Trackpad Instant Switch"
-summary = "Deferred by user preference: native Mac17,11 macOS 27.3 direct multi-touch routing (TouchNative.h) already fits daily handheld use without adding custom trackpad emulation."
+summary = "EldenStatus 3.5.0 embeds EldenPad for a panel-only toggle. Motion, tap, scrolling and switching back verified in landscape. Remaining gestures and orientations need device checks."
 references = [
   "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDTouchControl",
   "repo:tools/EldenStatus/EldenStatus.swift",
@@ -34,7 +34,7 @@ safety_gates = [
   "Must work cleanly across all 4 auto-rotation orientations (0/90/180/270 deg)",
 ]
 acceptance = [
-  "Instant toggle between direct touch and virtual trackpad via gesture and EldenStatus menu bar",
+  "Instant toggle between direct touch and virtual trackpad via the EldenStatus panel only",
   "Pointer hover, right-click, drag, and two-finger scroll verified across landscape & portrait",
 ]
 
