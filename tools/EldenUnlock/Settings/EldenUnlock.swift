@@ -227,7 +227,7 @@ private struct SetupSheet: View {
                     Text("验证后将删除本机人脸数据，保留手势和数字密码。")
                         .foregroundStyle(.secondary).font(.callout)
                 }
-                EldenPatternGridView(gridSize:246,hideTrail:op.face,isDisabled:busy,isError:false,
+                EldenPatternGridView(gridSize:246,hideTrail:false,isDisabled:busy,isError:false,
                                      onBegin:{ error = "" }) { nodes in
                     if nodes.count >= 4 { accept(nodes.map(String.init).joined(separator:"-")) }
                     else { error = "至少连接 4 个点。" }
