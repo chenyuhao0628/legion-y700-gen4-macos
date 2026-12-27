@@ -384,6 +384,35 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
                     }
                     secureZeroString(resp);
 
+                    // Face-only progress event. The main queue stays responsive to sleep,
+                    // cancellation and manual input. Keep the original secret on this worker.
+                    if (ok && !pass.empty() && strcmp(rpcCmd, "verify_face") == 0) {
+                        dispatch_sync(dispatch_get_main_queue(), ^{
+                            if (token == epoch->load() && done) done(NO, @"face_matched", 0, 0, 5, NO);
+                        });
+                        constexpr double kDrawSeconds = 0.15;
+                        constexpr double kHoldSeconds = 0.50;
+                        const double deadline = NSDate.date.timeIntervalSince1970 + kDrawSeconds + kHoldSeconds;
+                        const double started = NSProcessInfo.processInfo.systemUptime;
+                        for (;;) {
+                            double left = deadline - NSDate.date.timeIntervalSince1970;
+                            if (left > 0) usleep(static_cast<useconds_t>(std::min(left, 0.08) * 1e6));
+                            if (token != epoch->load()) { secureZeroString(pass); return; }
+                            bool visible=false, ready=false, manual=true;
+                            std::string state;
+                            if (!daemonRpc(R"({"cmd":"status"})", state) ||
+                                !json_detail::findJsonBool(state, "faceVisible", visible) || !visible ||
+                                !json_detail::findJsonBool(state, "faceReady", ready) || !ready ||
+                                !json_detail::findJsonBool(state, "forceNativePassword", manual) || manual ||
+                                NSProcessInfo.processInfo.systemUptime - started > 1.1 ||
+                                NSDate.date.timeIntervalSince1970 > deadline + 0.45) {
+                                ok = false;
+                                errCode = "face_cancel";
+                                break;
+                            }
+                            if (NSDate.date.timeIntervalSince1970 >= deadline) break;
+                        }
+                    }
                     if (ok && !pass.empty()) {
                         std::string passMove = std::move(pass);
                         dispatch_async(dispatch_get_main_queue(), ^{
