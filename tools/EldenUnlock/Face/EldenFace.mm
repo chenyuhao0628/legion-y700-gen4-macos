@@ -5,6 +5,8 @@
 #include "onnxruntime_c_api.h"
 #include "FaceCapture.h"
 #include <array>
+#include <future>
+#include <memory>
 #include <vector>
 #include <cmath>
 #include <cstdlib>
@@ -137,12 +139,23 @@ static Vec makeImage(CGImageRef cg, int turn) {
     for(int i=0;i<640*640;i++)for(int k=0;k<3;k++)out[k*640*640+i]=rgb[i*4+2-k];
     return out;
 }
-static int runCamera(Network &detector, Network &recognizer,bool enroll,Feature reference){
+struct Models {
+    Network detector{"yunet.onnx",640};
+    Network recognizer{"sface.onnx",112};
+};
+
+static int runCamera(bool enroll,Feature reference){
+    // The worker already has a validated request. Hide model initialization
+    // behind camera startup without keeping the camera or models resident.
+    auto loading=std::async(std::launch::async, [] {
+        return std::make_unique<Models>();
+    });
     CameraClient *cam=[CameraClient new];
     if(![cam open])return 21;
     [cam loadCalibrationForSensor:kSm8750CameraFront];
     if(![cam start:kSm8750CameraFront]){[cam close];return 21;}
     @try {
+        std::unique_ptr<Models> models;
         int turn=-1,seen=0,frames=0,misses=0;
         double lo=1,hi=-1;
         Feature anchor{},sum{};
@@ -153,10 +166,21 @@ static int runCamera(Network &detector, Network &recognizer,bool enroll,Feature 
             if(++frames<=3)continue;
             CGImageRef cg=frame.CGImage;
             if(!cg)continue;
+            if(!models)models=loading.get();
             int angle=turn<0?(frames-4)%4:turn;
-            Vec input=makeImage(cg,angle);
-            Face f={};
-            int result=detect(detector,input,f);
+            Vec input;
+            Face f{};
+            int result=0;
+            // Probe orientation on the first usable frame. Rotations of that
+            // frame can only select an angle, never count as multiple matches.
+            const int probes=(!enroll && frames==4)?4:1;
+            for(int i=0;i<probes;i++){
+                if(i)angle=(angle+1)%4;
+                input=makeImage(cg,angle);
+                f={};
+                result=detect(models->detector,input,f);
+                if(result!=0)break;
+            }
             if(result<0)return 23;
             if(!result) {
                 if(++misses>3){turn=-1;seen=0;sum={};lo=1;hi=-1;}
@@ -165,7 +189,7 @@ static int runCamera(Network &detector, Network &recognizer,bool enroll,Feature 
             misses=0;turn=angle;
             Feature vec{};
             double yaw=0;
-            if(!embed(recognizer,input,f,vec,yaw))continue;
+            if(!embed(models->recognizer,input,f,vec,yaw))continue;
             if(!enroll && !(dot(vec,reference)>=0.56))return 24;
             if(!seen){if(fabs(yaw)>0.17)continue;anchor=vec;}
             if(!(dot(vec,anchor)>=0.56))return 24;
@@ -177,7 +201,9 @@ static int runCamera(Network &detector, Network &recognizer,bool enroll,Feature 
                 if(enroll && fwrite(sum.data(),sizeof(sum),1,stdout)!=1)return 20;
                 return 0;
             }
-            usleep(80000);
+            // CameraClient.frame waits for a separate live frame on each call.
+            // Only enrollment needs extra spacing to observe a head turn.
+            if(enroll)usleep(80000);
         }
         return enroll && seen ? 25 : 22;
     } @finally { [cam close]; }
@@ -191,14 +217,14 @@ int main(int argc,char**argv) { @autoreleasepool {
     api=OrtGetApiBase()->GetApi(ORT_API_VERSION); if(!api)return 20;
     check(api->CreateEnv(ORT_LOGGING_LEVEL_ERROR,"EldenFace",&env));
     check(api->CreateCpuMemoryInfo(OrtArenaAllocator,OrtMemTypeDefault,&memory));
-    Network detector("yunet.onnx",640), recognizer("sface.onnx",112);
     if(!strcmp(argv[1],"--self-test")){
-        Vec blank(640*640*3);Face f={};if(detect(detector,blank,f)!=0)return 20;
-        Vec data(112*112*3);auto v=recognizer.run(data);return v[0].size()==128?0:20;
+        Models models;
+        Vec blank(640*640*3);Face f={};if(detect(models.detector,blank,f)!=0)return 20;
+        Vec data(112*112*3);auto v=models.recognizer.run(data);return v[0].size()==128?0:20;
     }
     if(geteuid()!=0)return 20;
     bool enroll=!strcmp(argv[1],"--enroll");
     Feature ref{};
     if(!enroll && (strcmp(argv[1],"--match")||fread(ref.data(),sizeof(ref),1,stdin)!=1||!normalize(ref)))return 20;
-    return runCamera(detector,recognizer,enroll,ref);
+    return runCamera(enroll,ref);
 }}
