@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v3.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
+// EldenStatus.app v3.1 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
@@ -463,31 +463,14 @@ private enum Theme {
 }
 
 @MainActor
-private final class PanelStack: NSStackView {
-    override func draw(_ dirtyRect: NSRect) {
-        let color = Theme.isDark(self)
-            ? NSColor(srgbRed: 0.06, green: 0.08, blue: 0.11, alpha: 0.78)
-            : NSColor(srgbRed: 0.95, green: 0.97, blue: 1.0, alpha: 0.75)
-        color.setFill()
-        bounds.fill()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-}
-
-@MainActor
 private final class PanelSection: NSStackView {
-    var tint: NSColor? { didSet { needsDisplay = true } }
 
     init(rows: [NSView], spacing: CGFloat = 10) {
         super.init(frame: .zero)
         orientation = .vertical
         alignment = .leading
         self.spacing = spacing
-        edgeInsets = NSEdgeInsets(top: 13, left: 15, bottom: 13, right: 15)
+        edgeInsets = NSEdgeInsets(top: 11, left: 15, bottom: 11, right: 15)
         for item in rows {
             addArrangedSubview(item)
             item.widthAnchor.constraint(equalTo: widthAnchor, constant: -30).isActive = true
@@ -501,16 +484,12 @@ private final class PanelSection: NSStackView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let dark = Theme.isDark(self)
-        let path = NSBezierPath(roundedRect: bounds, xRadius: 18, yRadius: 18)
-        let surface = dark ? NSColor(white: 1, alpha: 0.075) : NSColor.white.withAlphaComponent(0.87)
-        surface.setFill()
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 13, yRadius: 13)
+        NSColor.controlBackgroundColor.withAlphaComponent(Theme.isDark(self) ? 0.42 : 0.62).setFill()
         path.fill()
-        if let tint {
-            let glow = NSGradient(starting: tint.withAlphaComponent(dark ? 0.26 : 0.18),
-                                  ending: tint.withAlphaComponent(0))
-            glow?.draw(in: path, relativeCenterPosition: NSPoint(x: -0.95, y: isFlipped ? -1 : 1))
-        }
+        NSColor.separatorColor.withAlphaComponent(0.16).setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
     }
 }
 
@@ -529,8 +508,8 @@ private final class BatteryLevel: NSView {
         guard width > 0 else { return }
         let fill = NSRect(x: 0, y: 0, width: width, height: bounds.height)
         let path = NSBezierPath(roundedRect: fill, xRadius: 4, yRadius: 4)
-        let end = tint.blended(withFraction: 0.35, of: .white) ?? tint
-        NSGradient(starting: tint, ending: end)?.draw(in: path, angle: 0)
+        tint.setFill()
+        path.fill()
     }
 }
 
@@ -617,13 +596,13 @@ private final class ShortcutButton: NSButton {
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 62),
+            heightAnchor.constraint(equalToConstant: 57),
             icon.heightAnchor.constraint(equalToConstant: 21),
             content.centerXAnchor.constraint(equalTo: centerXAnchor),
             content.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
         wantsLayer = true
-        layer?.cornerRadius = 15
+        layer?.cornerRadius = 12
         layer?.cornerCurve = .continuous
         setAccessibilityLabel(title)
         updateStyle()
@@ -645,7 +624,7 @@ private final class ShortcutButton: NSButton {
     }
 
     private func updateStyle() {
-        let fill = NSColor.white.withAlphaComponent(Theme.isDark(self) ? 0.09 : 0.85)
+        let fill = NSColor.controlBackgroundColor.withAlphaComponent(0.56)
         layer?.backgroundColor = isToggled ? NSColor.controlAccentColor.cgColor : fill.cgColor
         icon.contentTintColor = isToggled ? .white : .labelColor
         caption.textColor = isToggled ? .white : .labelColor
@@ -656,11 +635,12 @@ private final class ShortcutButton: NSButton {
 
 @MainActor
 final class StatusPopoverController: NSViewController {
-    private let stack = PanelStack()
+    var dismiss: (() -> Void)?
+    private let stack = NSStackView()
     private let uptime = Theme.label("", size: 12, color: .secondaryLabelColor)
-    private let percent = Theme.number(34, weight: .bold)
+    private let percent = Theme.number(30, weight: .semibold)
     private let powerState = Theme.label("", weight: .semibold)
-    private let power = Theme.number(22)
+    private let power = Theme.number(20)
     private let batteryLevel = BatteryLevel()
     private let source = Theme.label("", size: 12, color: .secondaryLabelColor)
     private let batteryTemp = Theme.label("", size: 12, color: .secondaryLabelColor)
@@ -687,13 +667,13 @@ final class StatusPopoverController: NSViewController {
     private lazy var fwUnlockRow = makeFwUnlockRow()
     private lazy var chargeRow = controlRow("充电保护", symbol: "battery.75percent", control: chargeSeg,
                                             action: #selector(chargeModeChanged(_:)))
-    private lazy var usbMuxRow = controlRow("USB 路由", symbol: "cable.connector.horizontal", control: usbMuxSeg,
+    private lazy var usbMuxRow = controlRow("USB 口", symbol: "cable.connector.horizontal", control: usbMuxSeg,
                                             action: #selector(usbMuxChanged(_:)))
     private lazy var torchRow = controlRow("手电筒", symbol: "flashlight.on.fill", control: torchSeg,
                                            action: #selector(torchLevelChanged(_:)))
     private lazy var controls = PanelSection(rows: [chargeRow, fwUnlockRow, usbMuxRow, torchRow])
 
-    private let lockOnSleepTile = ShortcutButton("熄屏上锁", symbol: "moon.fill", toggle: true)
+    private let lockOnSleepTile = ShortcutButton("熄屏锁定", symbol: "moon.fill", toggle: true)
     private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
     private let caffeinateTile = ShortcutButton("保持常亮", symbol: "sun.max", toggle: true)
     private var caffeinateProc: Process?
@@ -705,7 +685,7 @@ final class StatusPopoverController: NSViewController {
         root.state = .active
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
+        stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -730,6 +710,7 @@ final class StatusPopoverController: NSViewController {
         more.image = Theme.symbol("ellipsis.circle", size: 18)
         more.isBordered = false
         more.setAccessibilityLabel("更多")
+        more.toolTip = "系统设置与退出"
         more.widthAnchor.constraint(equalToConstant: 32).isActive = true
         more.heightAnchor.constraint(equalToConstant: 32).isActive = true
         let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, more], spacing: 9)
@@ -957,7 +938,6 @@ final class StatusPopoverController: NSViewController {
         let tint: NSColor = s.isCharging
             ? NSColor(srgbRed: 0, green: 0.72, blue: 0.5, alpha: 1)
             : (s.percent <= 20 ? .systemOrange : .systemTeal)
-        overview.tint = tint
         batteryLevel.tint = tint
         batteryLevel.percent = s.percent
         source.stringValue = s.portStatus
@@ -1066,11 +1046,12 @@ final class StatusPopoverController: NSViewController {
     }
 
     @objc private func lockScreenNow() {
-        view.window?.performClose(nil)
+        dismiss?()
         EldenLockManager.shared.lockScreenNow()
     }
 
     @objc private func toggleKeyboard() {
+        dismiss?()
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenKeyboard")
         if running.isEmpty {
             let url = URL(fileURLWithPath: "/Applications/EldenKeyboard.app")
@@ -1112,7 +1093,7 @@ final class StatusPopoverController: NSViewController {
     }
 
     @objc private func openSettings() {
-        view.window?.performClose(nil)
+        dismiss?()
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
     }
 
@@ -1630,12 +1611,15 @@ final class EldenLockManager: NSObject {
 // MARK: - Application Delegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private let panelVC = StatusPopoverController()
     private var timer: Timer?
-    private var eventMonitor: Any?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var closing = false
+    private var closingEventTime: TimeInterval = -1
     private var displaySleeping = false
     private var sessionActive = true
     private var lastMenuTitle = ""
@@ -1655,10 +1639,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             btn.title = " 100% · +100.0W · 165Hz"
             statusItem.length = ceil(btn.intrinsicContentSize.width)
             btn.target = self
+            btn.sendAction(on: [.leftMouseDown, .rightMouseDown])
             btn.action = #selector(togglePopover(_:))
         }
 
         popover.contentViewController = panelVC
+        panelVC.dismiss = { [weak self] in self?.closePanel() }
+        popover.delegate = self
         popover.behavior = .transient
         popover.animates = true
 
@@ -1667,6 +1654,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSNotification.Name("org.elden.EldenStatus.toggle"), object: nil
         )
         let wsnc = NSWorkspace.shared.notificationCenter
+        lifecycleObservers.append(wsnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.closePanel() }
+        })
         wsnc.addObserver(
             self, selector: #selector(frontAppChanged(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil
@@ -1711,22 +1702,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rescheduleTimer()
     }
 
+    func applicationDidResignActive(_ notification: Notification) { closePanel() }
+
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         timer = nil
         let wsnc = NSWorkspace.shared.notificationCenter
         for obs in lifecycleObservers { wsnc.removeObserver(obs) }
         lifecycleObservers.removeAll()
+        removePanelMonitors()
         EldenLockManager.shared.stop()
     }
 
     private func setPollingSuspended(displaySleep: Bool) {
+        if displaySleep { closePanel() }
         displaySleeping = displaySleep
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
     }
 
     private func setSessionActive(_ active: Bool) {
+        if !active { closePanel() }
         sessionActive = active
         rescheduleTimer()
         if !displaySleeping && sessionActive { refresh() }
@@ -1754,7 +1750,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else if s.isCharging {
                 symName = "bolt.fill"
             } else {
-                symName = "battery.100percent"
+                symName = "battery.\(min(4, max(0, Int((Double(s.percent) / 25).rounded()))) * 25)percent"
             }
             if symName != lastMenuSymbol {
                 btn.image = Theme.symbol(symName, size: symName == "bolt.fill" ? 11 : 12, weight: .medium)
@@ -1768,6 +1764,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 btn.title = title
                 lastMenuTitle = title
             }
+            btn.setAccessibilityLabel("Y700 状态中心，" + title)
             if btn.toolTip == nil {
                 btn.toolTip = "Legion Y700 状态控制"
             }
@@ -1778,6 +1775,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func frontAppChanged(_ note: Notification) {
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           app.processIdentifier != ProcessInfo.processInfo.processIdentifier { closePanel() }
         writeRefreshHint()
     }
 
@@ -1802,24 +1801,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func togglePopover(_ sender: Any?) {
-        guard let btn = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(sender)
-            rescheduleTimer()
-            if let mon = eventMonitor { NSEvent.removeMonitor(mon); eventMonitor = nil }
-        } else {
-            let s = EldenSnapshot.collect()
-            panelVC.update(with: s)
-            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
-            rescheduleTimer()
-            eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                Task { @MainActor in
-                    self?.popover.performClose(nil)
-                    self?.rescheduleTimer()
-                }
-            }
+    private func closePanel() {
+        guard popover.isShown, !closing else { return }
+        popover.close()
+    }
+
+    private func removePanelMonitors() {
+        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
+        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        closing = true
+        if let event = NSApp.currentEvent, event.type == .leftMouseDown || event.type == .rightMouseDown {
+            closingEventTime = event.timestamp
         }
+        removePanelMonitors()
+        statusItem.button?.highlight(false)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        closing = false
+        rescheduleTimer()
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        statusItem.button?.highlight(true)
+    }
+
+    private func monitorPanel() {
+        removePanelMonitors()
+        // Direct touch can arrive without a matching mouse down on the tablet.
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .directTouch]
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] event in
+            if event.type == .directTouch && !event.phase.contains(.began) && event.touches(matching: .began, in: nil).isEmpty { return }
+            self?.closePanel()
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown)) { [weak self] event in
+            guard let self, self.popover.isShown else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 { self.closePanel(); return nil }
+                return event
+            }
+            guard let window = event.window, window !== self.statusItem.button?.window,
+                  window !== self.panelVC.view.window, window.parent !== self.panelVC.view.window,
+                  window.level.rawValue < NSWindow.Level.popUpMenu.rawValue else { return event }
+            self.closePanel()
+            return event
+        }
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        guard let btn = statusItem.button, !closing, sessionActive, !displaySleeping else { return }
+        // A transient popover may have closed already while routing this same press.
+        if sender is NSStatusBarButton, NSApp.currentEvent?.timestamp == closingEventTime { return }
+        if popover.isShown { closePanel(); return }
+        panelVC.update(with: EldenSnapshot.collect())
+        NSApp.activate()
+        popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+        guard popover.isShown else { return }
+        panelVC.view.window?.makeKey()
+        monitorPanel()
+        rescheduleTimer()
     }
 }
 
