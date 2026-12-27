@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// EldenStatus.app v3.3.1 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
+// EldenStatus.app v3.4.0 — Compact native macOS Control-Center popover for Legion Y700 Gen 4.
 // - Zero subprocess forks on hot path: reads IOKit & sysctl directly.
 // - Direct selection of adaptive or fixed display refresh rates.
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
@@ -170,6 +170,8 @@ struct EldenSnapshot {
     // Refresh Rate
     var refreshHz: Int = 165
     var refreshReason: String = ""
+    var powerProfile = ""
+    var powerNote = ""
 
     var activeDisplayPowerW: Double {
         let bestInW = max(systemInW, max(lenovoTotalInW, max(shortPowerW, longPowerW)))
@@ -231,6 +233,8 @@ struct EldenSnapshot {
     private static var cachedRefreshHz: Int = 0
     @MainActor
     private static var cachedRefreshReason: String = ""
+    @MainActor private static var cachedPowerProfile = ""
+    @MainActor private static var cachedPowerNote = ""
 
     @MainActor
     private static func readRefreshStateCached(into s: inout EldenSnapshot) {
@@ -243,13 +247,19 @@ struct EldenSnapshot {
             cachedRefreshStateMtime = mtime
             cachedRefreshHz = 0
             cachedRefreshReason = ""
+            cachedPowerProfile = ""
+            cachedPowerNote = ""
             if mtime >= 0,
                let stData = try? Data(contentsOf: URL(fileURLWithPath: path)),
                let obj = try? JSONSerialization.jsonObject(with: stData) as? [String: Any] {
+                cachedPowerProfile = obj["power_profile"] as? String ?? ""
+                cachedPowerNote = obj["power_note"] as? String ?? ""
                 if let r = obj["reason"] as? String { cachedRefreshReason = r }
                 if let ah = obj["active_hz"] as? Int, ah > 0 { cachedRefreshHz = ah }
             }
         }
+        s.powerProfile = cachedPowerProfile
+        s.powerNote = cachedPowerNote
         if !cachedRefreshReason.isEmpty { s.refreshReason = cachedRefreshReason }
         if cachedRefreshHz > 0 { s.refreshHz = cachedRefreshHz }
     }
@@ -668,6 +678,9 @@ final class StatusPopoverController: NSViewController {
     private lazy var autoSmartRow = makeAutoSmartOptions()
     private let refreshConfigPath = "/Users/Shared/elden-refresh.json"
 
+    private let profileCodes = ["eco","balanced","performance"]
+    private let profileSeg = NSSegmentedControl(labels:["省电","平衡","性能"],trackingMode:.selectOne,target:nil,action:nil)
+    private let profileNote = Theme.label("",size:11.5,color:.secondaryLabelColor)
     private let chargeSeg = NSSegmentedControl(labels: ["标准", "80%", "40–60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
     private let usbMuxSeg = NSSegmentedControl(labels: ["自动", "长边", "短边"], trackingMode: .selectOne, target: nil, action: nil)
     private let torchSeg = NSSegmentedControl(labels: ["关", "低", "中", "高"], trackingMode: .selectOne, target: nil, action: nil)
@@ -752,7 +765,19 @@ final class StatusPopoverController: NSViewController {
         readings.distribution = .fillEqually
         let divider = NSBox()
         divider.boxType = .separator
-        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings])
+        let profile = controlRow("功耗模式",symbol:"speedometer",control:profileSeg,action:#selector(changePowerProfile(_:)))
+        profileSeg.setToolTip("提前降低频率，减少耗电",forSegment:0)
+        profileSeg.setToolTip("按机身和芯片温度平衡速度与续航",forSegment:1)
+        profileSeg.setToolTip("常温下开放原厂最高频率，仍保留温控",forSegment:2)
+        profileNote.alignment = .center
+        profileNote.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        let group = NSStackView(views:[profile,profileNote])
+        group.orientation = .vertical
+        group.alignment = .centerX
+        group.spacing = 4
+        profile.widthAnchor.constraint(equalTo:group.widthAnchor).isActive = true
+        profileNote.widthAnchor.constraint(equalTo:group.widthAnchor).isActive = true
+        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group])
     }
 
     private func makeRefreshSection() -> PanelSection {
@@ -867,16 +892,35 @@ final class StatusPopoverController: NSViewController {
         ]
     }
 
-    private func saveRefreshConfigDict(_ dict: [String: Any]) {
+    @discardableResult
+    private func saveRefreshConfigDict(_ dict: [String: Any]) -> Bool {
         if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
             // Non-atomic direct write avoids sticky /Users/Shared rename EPERM (Pitfall #29)
-            try? data.write(to: URL(fileURLWithPath: refreshConfigPath))
-            chmod(refreshConfigPath, 0o666)
+            do { try data.write(to: URL(fileURLWithPath: refreshConfigPath)); return true }
+            catch { return false }
+        }
+        return false
+    }
+
+    @objc private func changePowerProfile(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard profileCodes.indices.contains(idx) else { return }
+        var dict = loadRefreshConfigDict()
+        dict["power_profile"] = profileCodes[idx]
+        guard saveRefreshConfigDict(dict) else {
+            syncRefreshControlsFromDisk()
+            profileNote.stringValue = "保存失败，请检查配置文件权限"
+            return
+        }
+        profileNote.stringValue = "正在切换…"
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.1) { [weak self] in
+            self?.update(with:EldenSnapshot.collect())
         }
     }
 
     private func syncRefreshControlsFromDisk() {
         let dict = loadRefreshConfigDict()
+        profileSeg.selectedSegment = profileCodes.firstIndex(of:dict["power_profile"] as? String ?? "balanced") ?? 1
         let mode = (dict["mode"] as? String) ?? "auto"
         refreshSelector.selectedSegment = RefreshSelector.modes.firstIndex(of: mode) ?? 0
         let daily = (dict["daily_hz"] as? Int) ?? 120
@@ -972,6 +1016,8 @@ final class StatusPopoverController: NSViewController {
         refreshRate.toolTip = s.refreshReason.isEmpty ? nil : s.refreshReason
         syncRefreshControlsFromDisk()
 
+        profileNote.stringValue = s.powerProfile.isEmpty ? "等待功耗服务" :
+            (s.powerProfile == profileCodes[profileSeg.selectedSegment] ? s.powerNote : "正在切换…")
         controls.isHidden = !s.chargeCtrlEnabled && !s.torchAvailable && !s.usbMuxAvailable
         chargeRow.isHidden = !s.chargeCtrlEnabled
         if s.chargeCtrlEnabled {

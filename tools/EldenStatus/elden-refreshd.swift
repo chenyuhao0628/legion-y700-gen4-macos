@@ -15,6 +15,7 @@ private let kWsDisplayDomain   = "com.apple.windowserver.displays" as CFString
 
 struct RefreshConfig: Codable {
     var mode: String = "auto"         // "auto" | "60" | "90" | "120" | "144" | "165"
+    var power_profile = "balanced"
     var daily_hz: Int = 120           // 90 or 120
     var idle_drop: Bool = true        // drop to 60 Hz after idle_sec
     var idle_sec: Double = 4.0        // seconds of HID idle before dropping to 60 Hz on AC
@@ -36,6 +37,8 @@ struct RefreshConfig: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = RefreshConfig()
         mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? d.mode
+        let profile = try c.decodeIfPresent(String.self,forKey:.power_profile) ?? d.power_profile
+        power_profile = (PowerPreset(rawValue:profile) ?? .balanced).rawValue
         daily_hz = try c.decodeIfPresent(Int.self, forKey: .daily_hz) ?? d.daily_hz
         idle_drop = try c.decodeIfPresent(Bool.self, forKey: .idle_drop) ?? d.idle_drop
         idle_sec = try c.decodeIfPresent(Double.self, forKey: .idle_sec) ?? d.idle_sec
@@ -63,6 +66,8 @@ struct RefreshState: Codable {
     var reason: String
     var idle_sec: Double
     var low_power: Bool
+    var power_profile: String
+    var power_note: String
     var display_on: Bool
     var updated_at: Double
 }
@@ -73,6 +78,8 @@ struct RefreshStateKey: Equatable {
     var config_mode: String
     var reason: String
     var low_power: Bool
+    var power_profile: String
+    var power_note: String
     var display_on: Bool
 }
 
@@ -364,9 +371,103 @@ struct BatteryReading {
 }
 
 struct ThermalReading {
+    var cpuC: Double?
+    var gpuC: Double?
+    var validState = false
     var thermalState: Int = 0
     var xoC: Double = 0
     var skinC: Double = 0
+}
+
+// The GUI may select only a preset. Never accept sysctl names, frequencies or
+// thermal trips from the shared JSON. Hardware DVFS and thermal limits stay on.
+enum PowerPreset: String {
+    case eco, balanced, performance
+
+    // Enter warm / hot on either sensor. Values are tuning points, not safety limits.
+    var thresholds: [(chip:Double,skin:Double)] {
+        switch self {
+        case .eco: return [(64,41),(74,45)]
+        case .balanced: return [(70,43),(78,46)]
+        case .performance: return [(76,45),(82,48)]
+        }
+    }
+
+    func limits(_ stage: Int) -> ClockLimits {
+        let table: [ClockLimits]
+        switch self {
+        case .eco: table = [.init(2227200,2649600,660), .init(1996800,2246400,525), .init(1555200,1958400,443)]
+        case .balanced: table = [.init(3072000,3801600,967), .init(2745600,3283200,832), .init(2227200,2649600,660)]
+        case .performance: table = [.init(0,0,0), .init(3321600,3801600,967), .init(2400000,2841600,734)]
+        }
+        return table[stage]
+    }
+}
+
+struct ClockLimits: Equatable {
+    let cpu0, cpu1, gpu: Int32
+    init(_ a:Int32, _ b:Int32, _ g:Int32) { cpu0 = a; cpu1 = b; gpu = g }
+    var summary: String {
+        if cpu0 == 0 { return "上限由系统调度" }
+        return String(format:"上限  CPU %.2f / %.2f GHz   GPU %d MHz",
+                      Double(cpu0)/1e6,Double(cpu1)/1e6,gpu)
+    }
+
+    func apply(read:(String)->Int32? = readSysctlInt32,
+               write:(String,Int32)->Bool = writeSysctlInt32) -> Bool {
+        let keys = ["kern.erhai_cpu.cap0_khz","kern.erhai_cpu.cap1_khz","machdep.sm8750_gpu_max_mhz"]
+        let targets = [cpu0,cpu1,gpu]
+        let old = keys.compactMap(read)
+        guard old.count == keys.count else { return false }
+        var changed: [Int] = []
+        for i in keys.indices where old[i] != targets[i] {
+            if write(keys[i],targets[i]) { changed.append(i) }
+            guard changed.last == i, read(keys[i]) == targets[i] else {
+                for j in changed.reversed() { _ = write(keys[j],old[j]) }
+                return false
+            }
+        }
+        return true
+    }
+}
+
+struct PowerCurve {
+    private(set) var stage = 0
+    private var cooledAt: Double?
+    private var previous: PowerPreset?
+
+    mutating func evaluate(_ request:PowerPreset, _ r:ThermalReading, low:Bool, now:Double) -> (ClockLimits,String) {
+        guard let cpu = r.cpuC, let gpu = r.gpuC, r.validState,
+              [cpu,gpu,r.skinC].allSatisfy({ $0.isFinite && $0 > 0 && $0 < 150 }) else {
+            stage = 2
+            cooledAt = nil
+            return (PowerPreset.eco.limits(2),"测温异常")
+        }
+        let chip = max(cpu,gpu)
+        let preset: PowerPreset = low ? .eco : request
+        let curve = preset.thresholds
+        var demand = min(2,max(0,r.thermalState))
+        for (i,t) in curve.enumerated() where chip >= t.chip || r.skinC >= t.skin {
+            demand = max(demand,i+1)
+        }
+        if demand >= stage || previous != preset {
+            stage = demand
+            cooledAt = nil
+        } else {
+            let t = curve[stage-1]
+            if chip <= t.chip - 4 && r.skinC <= t.skin - 2 {
+                if cooledAt == nil { cooledAt = now }
+                if let since = cooledAt, now - since >= 10 {
+                    stage -= 1
+                    cooledAt = nil
+                }
+            } else { cooledAt = nil }
+        }
+        previous = preset
+        if r.thermalState >= 2 { return (PowerPreset.eco.limits(2),"过热保护") }
+        let label = low && request != .eco ? "低电量" : ["常温","温热","高温"][stage]
+        return (preset.limits(stage),label)
+    }
 }
 
 enum ThermalVrrTier: Int, Equatable {
@@ -537,15 +638,16 @@ private func readBatteryReading() -> BatteryReading {
 
 private func readThermalReading() -> ThermalReading {
     var out = ThermalReading()
-    if let ts = gThermalService.property("thermal-state" as CFString) as? NSNumber {
+    guard let data = gThermalService.properties() else { return out }
+    func number(_ key:String) -> Double? { (data[key] as? NSNumber)?.doubleValue }
+    out.cpuC = number("hottest-cpu-deci-c").map { $0 / 10 }
+    out.gpuC = number("gpu-temp-deci-c").map { $0 / 10 }
+    if let ts = data["thermal-state"] as? NSNumber, (0...3).contains(ts.intValue) {
         out.thermalState = ts.intValue
+        out.validState = true
     }
-    if let xo = gThermalService.property("xo-mC" as CFString) as? NSNumber {
-        out.xoC = Double(xo.intValue) / 1000.0
-    }
-    if let sk = gThermalService.property("skin-mC" as CFString) as? NSNumber {
-        out.skinC = Double(sk.intValue) / 1000.0
-    }
+    out.xoC = (number("xo-mC") ?? 0) / 1000
+    out.skinC = (number("skin-mC") ?? 0) / 1000
     return out
 }
 
@@ -621,6 +723,8 @@ var cachedBattery = BatteryReading()
 var cachedDisplayOn = true
 var cachedIsGame = false
 var cachedIdleDropped = false
+var powerCurve = PowerCurve()
+var powerNote = "等待温度"
 var thermalTracker = ThermalVrrTracker()
 var cachedThermalTier: ThermalVrrTier = .normal
 
@@ -640,8 +744,9 @@ while true {
         lastMetaCheck = now
         let cm = fileMtime(kConfigPath)
         if cm != cfgMtime {
-            cfgMtime = cm
             if let loaded = loadJSON(RefreshConfig.self, path: kConfigPath) {
+                cfgMtime = cm
+                if cfg.power_profile != loaded.power_profile { lastPowerCheck = 0 }
                 cfg = loaded
                 cachedIsGame = recomputeIsGame(cfg, hint)
             }
@@ -680,12 +785,17 @@ while true {
         }
     }
 
-    if now - lastPowerCheck >= 2.0 || lastWrittenKey == nil {
-        lastPowerCheck = now
+    let uptime = ProcessInfo.processInfo.systemUptime
+    if uptime - lastPowerCheck >= 2.0 || lastWrittenKey == nil || lastPowerCheck == 0 {
+        lastPowerCheck = uptime
         cachedLowPower = isKernelLowPowerMode() || hint.low_power
         cachedBattery = readBatteryReading()
+        let reading = readThermalReading()
+        let preset = PowerPreset(rawValue:cfg.power_profile) ?? .balanced
+        let (limits,reason) = powerCurve.evaluate(preset,reading,low:cachedLowPower || cachedBattery.isLow,now:uptime)
+        powerNote = limits.apply() ? reason + " · " + limits.summary : "频率上限未生效，正在重试"
         if cfg.thermal_cap {
-            cachedThermalTier = thermalTracker.update(readThermalReading(), now: now)
+            cachedThermalTier = thermalTracker.update(reading, now: now)
         } else {
             thermalTracker = ThermalVrrTracker()
             cachedThermalTier = .normal
@@ -732,6 +842,8 @@ while true {
             config_mode: cfg.mode,
             reason: decision.reason,
             low_power: lowPwrFlag,
+            power_profile: cfg.power_profile,
+            power_note: powerNote,
             display_on: true
         )
         // Event-gated write: zero steady-state APFS disk churn when refresh state is unchanged.
@@ -743,6 +855,8 @@ while true {
                 reason: key.reason,
                 idle_sec: idle,
                 low_power: key.low_power,
+                power_profile: key.power_profile,
+                power_note: key.power_note,
                 display_on: true,
                 updated_at: now
             ))
@@ -764,6 +878,8 @@ while true {
             config_mode: cfg.mode,
             reason: "息屏休眠",
             low_power: lowPwrFlag,
+            power_profile: cfg.power_profile,
+            power_note: powerNote,
             display_on: false
         )
         if key != lastWrittenKey {
@@ -774,6 +890,8 @@ while true {
                 reason: key.reason,
                 idle_sec: 0,
                 low_power: key.low_power,
+                power_profile: key.power_profile,
+                power_note: key.power_note,
                 display_on: false,
                 updated_at: now
             ))
