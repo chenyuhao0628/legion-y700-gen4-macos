@@ -7,6 +7,7 @@ struct FocusPolicy<Element: Equatable> {
     private var dismissed: Element?
     private var automatic = false
     private var missed = 0
+    private var timeouts = 0
 
     // A fallback shown before permission is granted must never become pinned.
     mutating func launch(auto: Bool, trusted: Bool, arguments: [String]) -> Action {
@@ -26,7 +27,15 @@ struct FocusPolicy<Element: Equatable> {
         self = Self()
         return close ? .hide : .none
     }
+    // A slow app is not evidence that the user left a dismissed editor.
+    mutating func unavailable() -> Action {
+        timeouts += 1
+        guard timeouts >= 4, automatic else { return .none }
+        automatic = false
+        return .hide
+    }
     mutating func update(_ field: Element?, visible: Bool) -> Action {
+        timeouts = 0
         guard let field else {
             // Debounce closing a visible panel, not re-entering a dismissed field.
             dismissed = nil

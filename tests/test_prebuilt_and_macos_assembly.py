@@ -674,6 +674,11 @@ class TestMacOSAssemblerAndRuntimeAcfGuards(unittest.TestCase):
             got = ASSEMBLER.collect_seed_originals(tmpl_root, fake_seed)
             self.assertEqual(got, files)
 
+            fake_seed.SETUP = "Library/Preferences/com.apple.SetupAssistant.plist"
+            files[fake_seed.SETUP] = b"setup-plist"
+            (tmpl_root / fake_seed.SETUP).write_bytes(files[fake_seed.SETUP])
+            self.assertEqual(ASSEMBLER.collect_seed_originals(tmpl_root, fake_seed), files)
+
 
 if __name__ == "__main__":
     unittest.main()

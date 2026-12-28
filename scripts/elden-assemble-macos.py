@@ -1001,7 +1001,8 @@ def collect_seed_originals(tmpl_root: Path, seed_mod) -> dict[str, bytes]:
     LOGIN, DISABLED, GLOBAL), and collects localized User Template .GlobalPreferences.
     """
     originals: dict[str, bytes] = {}
-    for attr in ("USERS", "STAFF", "ADMIN", "LOGIN", "DISABLED", "GLOBAL"):
+    # Older seed modules also expose a SETUP template.
+    for attr in ("USERS", "STAFF", "ADMIN", "LOGIN", "DISABLED", "GLOBAL", "SETUP"):
         rel = getattr(seed_mod, attr, None)
         if not rel:
             continue

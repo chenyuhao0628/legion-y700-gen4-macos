@@ -422,24 +422,25 @@ uninstall_tool() {
         return 1
       fi
       # Check /etc/pam.d/sudo_local as root and distinguish read errors from clean absence.
-      local sudo_rc=0
-      run_root /bin/sh -c '
-        cfg="/etc/pam.d/sudo_local"
-        if [ ! -e "$cfg" ]; then exit 0; fi
-        if [ ! -r "$cfg" ]; then exit 11; fi
-        grep -q "pam_elden" "$cfg"
-        rc=$?
-        if [ "$rc" -eq 0 ]; then exit 10; fi
-        if [ "$rc" -eq 1 ]; then exit 0; fi
-        exit 11
-      ' || sudo_rc=$?
-      if [ "$sudo_rc" -ne 0 ]; then
-        restore_unlockd_if_needed
-        if [ "$sudo_rc" -eq 10 ]; then
-          echo "请先在 EldenUnlock 中关闭终端 sudo，保留现有 PAM 模块。" >&2
-        else
-          echo "ERROR: 无法读取 /etc/pam.d/sudo_local，已中止卸载以避免留下失效 PAM 模块引用。" >&2
+      if ! run_root /bin/sh -c '
+        cd /etc/pam.d || exit 1
+        if [ ! -e sudo_local ] && [ ! -L sudo_local ]; then
+          # Confirm absence even if the metadata lookup failed.
+          files=$(/bin/ls -A1) || exit 1
+          printf "%s\n" "$files" | /usr/bin/grep -Fx sudo_local >/dev/null
+          [ "$?" -eq 1 ]
+          exit
         fi
+        [ -f sudo_local ] || exit 1
+        /usr/bin/grep -F pam_elden sudo_local >/dev/null
+        case $? in
+          1) exit 0 ;;
+          0) echo "请先在 EldenUnlock 中关闭终端 sudo。" >&2 ;;
+          *) echo "无法读取 sudo_local。" >&2 ;;
+        esac
+        exit 1'; then
+        restore_unlockd_if_needed
+        echo "已停止卸载，保留现有 PAM 模块。" >&2
         return 1
       fi
       echo "==> [unlock] 还原 AuthorizationDB 并卸载 EldenUnlock..."

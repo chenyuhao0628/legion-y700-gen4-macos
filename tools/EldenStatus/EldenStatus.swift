@@ -2365,6 +2365,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var barWidth: CGFloat = 0
     private var lifecycleObservers: [NSObjectProtocol] = []
 
+    private var showingPadAlert = false
+
+    @objc private func padAccessDenied(_ notification: Notification) {
+        guard !showingPadAlert, sessionActive, !displaySleeping else { return }
+        showingPadAlert = true
+        defer { showingPadAlert = false }
+        closePanel()
+        let alert = NSAlert()
+        alert.messageText = "触控板模式需要授权"
+        alert.informativeText = """
+        已回到直接触控。请前往“系统设置”→“隐私与安全性”→“系统与App保护覆盖”，允许 EldenPad 控制指针。
+
+        更新后可能需要重新授权。开启权限后，请回到状态中心重新选择“触控板”。
+        """
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "稍后")
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         EldenLockManager.shared.start()
@@ -2401,6 +2424,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(togglePopover(_:)),
             name: NSNotification.Name("org.elden.EldenStatus.toggle"), object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(padAccessDenied(_:)),
+            name: .init("org.elden.EldenPad.postAccessDenied"), object: nil
         )
         let wsnc = NSWorkspace.shared.notificationCenter
         lifecycleObservers.append(wsnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,

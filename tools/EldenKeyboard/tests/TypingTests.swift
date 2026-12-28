@@ -32,6 +32,13 @@ struct TypingTests {
 
     static func main() throws {
         checkFocus()
+        checkSpotlight()
+        try checkWebFocus()
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try "ni 泥 1\nni 你 100\nhao 好 90\n".write(to: fixture, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let unordered = try Lexicon(url: fixture)
+        precondition(unordered.lookup("nihao", rules: [], traditional: false).first?.text == "你好")
         let lexicon = try Lexicon(url: URL(fileURLWithPath: "Pinyin.txt"))
         func lookup(_ code: String, _ rules: Set<String> = [], traditional: Bool = false) -> [Suggestion] {
             lexicon.lookup(code, rules: rules, traditional: traditional)

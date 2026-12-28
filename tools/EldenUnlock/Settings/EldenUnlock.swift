@@ -75,6 +75,9 @@ private struct UnlockHome: View {
                     let pattern = s.patternEnabled == true
                     let pin = s.pinEnabled == true
                     let available = s.faceAvailable == true
+                    if !session.renewalMessage.isEmpty {
+                        Text(session.renewalMessage).fixedSize(horizontal:false,vertical:true)
+                    }
                     if s.renewAdmin == true || s.renewSudo == true {
                         Section {
                             let use = s.renewAdmin == true && s.renewSudo == true ? "sudo 和管理员" :
@@ -145,7 +148,7 @@ private struct SetupSheet: View {
     @State private var confirmed = false
     @State private var busy = false
     @State private var closed = false
-    @State private var activeRequest: CancellableRequest?
+    @State private var enrollment: EnrollmentRequest?
     @FocusState private var typing: Bool
 
     private var heading: String {
@@ -159,8 +162,7 @@ private struct SetupSheet: View {
     private func cancel() {
         guard !closed else { return }
         closed = true
-        activeRequest?.cancel()
-        activeRequest = nil
+        enrollment?.cancel()
         first = ""; digits = ""; password = ""
         finish("")
     }
@@ -178,15 +180,15 @@ private struct SetupSheet: View {
     private func submit(_ value: String) {
         guard !busy && !closed else { return }
         let cmd = op.rawValue, pass = password
+        let request = op == .enroll ? EnrollmentRequest() : nil
+        enrollment = request
         password = ""; typing = false; busy = true; error = ""
-        let req = op == .enroll ? CancellableRequest() : nil
-        activeRequest = req
         Task {
             let reply: Reply
-            if op.face {reply=await Task.detached {UnlockService.send(cmd,secret:value,request:req)}.value}
+            if op.face {reply=await Task.detached {UnlockService.send(cmd,secret:value,enrollment:request)}.value}
             else {reply=await session.perform(cmd,password:pass,secret:value)}
-            if activeRequest === req { activeRequest = nil }
             guard !closed else { return }
+            enrollment = nil
             busy = false
             if reply.ok {
                 closed = true; first = ""
@@ -247,6 +249,7 @@ private struct SetupSheet: View {
         .padding(20).frame(width:430).frame(minHeight:confirmed ? 265 : 423)
         .background(.background)
         .interactiveDismissDisabled()
+        .onDisappear { enrollment?.cancel() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in cancel() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.sessionDidResignActiveNotification)) { _ in cancel() }
     }

@@ -5,9 +5,10 @@ import Combine
 @MainActor
 final class SettingsSession: ObservableObject {
     @Published private(set) var unlocked=false
+    @Published private(set) var renewalMessage=""
     private var token=""
-    private var expiration: Task<Void,Never>?
     private var pendingClose: Task<Void,Never>?
+    private var expiration: Task<Void,Never>?
     private var epoch=0
 
     func lock() {
@@ -16,6 +17,7 @@ final class SettingsSession: ObservableObject {
         let notify=unlocked
         let oldToken=token
         token=""
+        renewalMessage=""
         unlocked=false
         if notify {
             let prev = pendingClose
@@ -37,17 +39,21 @@ final class SettingsSession: ObservableObject {
         let expired=Reply(ok:false,error:"session_expired")
         if !unlocked {
             guard !password.isEmpty else {return expired}
-            if let closing = pendingClose {
-                await closing.value
-                pendingClose = nil
-                guard generation==epoch else {return expired}
-            }
-            let reply=await Task.detached {UnlockService.send("settings_open",password:password)}.value
+            await pendingClose?.value
+            guard generation==epoch else {return expired}
+            pendingClose=nil
+            var reply=await Task.detached {UnlockService.send("settings_open",password:password)}.value
             guard generation==epoch else {return expired}
             guard reply.ok, let key=reply.settingsKey, key.count==64 else {return reply}
             token=key
+            reply.settingsKey=nil
+            var outcomes=[String]()
+            if let ok=reply.renewedSudo {outcomes.append(ok ? "sudo 人脸授权已恢复。" : "sudo 人脸授权恢复失败，请重新验证。")}
+            if let ok=reply.renewedAdmin {outcomes.append(ok ? "管理员人脸授权已恢复。" : "管理员人脸授权恢复失败，请重新验证。")}
+            renewalMessage=outcomes.joined(separator:"\n")
             unlocked=true
             renew()
+            if command=="settings_open" {return reply}
         }
         if command=="settings_open" {return Reply(ok:true)}
         let key=token
@@ -55,7 +61,7 @@ final class SettingsSession: ObservableObject {
             UnlockService.send(command,secret:secret,scope:scope,session:key)
         }.value
         guard generation==epoch else {return expired}
-        if reply.error=="session_expired" || reply.error=="unauthorized" {lock()}
+        if reply.error=="session_expired" || reply.error=="unauthorized" || reply.error=="desktop_unavailable" {lock()}
         else if reply.ok {renew()}
         return reply
     }

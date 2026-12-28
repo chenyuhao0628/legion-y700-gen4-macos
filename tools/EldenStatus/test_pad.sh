@@ -6,6 +6,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sed '/^final class PadDriver/,$d' EldenPad.swift > "$tmp/main.swift"
 cat >> "$tmp/main.swift" <<'TESTS'
+// Initial grant, denial after an update, and revocation while running.
+assert(padCanPostEvents(requestIfNeeded:true, check:{true}, request:{fatalError()}))
+assert(padCanPostEvents(requestIfNeeded:true, check:{false}, request:{true}))
+assert(!padCanPostEvents(requestIfNeeded:true, check:{false}, request:{false}))
+assert(!padCanPostEvents(requestIfNeeded:false, check:{false}, request:{fatalError()}))
+assert(padCanPostEvents(requestIfNeeded:false, check:{true}, request:{fatalError()}))
+print("pad permission checks passed")
 var g=PadGesture()
 func go(_ x:Int,_ count:Int,_ t:Double) -> [PadGesture.Output] {
     g.frame(CGPoint(x:x,y:10),ids:(1<<count)-1,now:t)
@@ -30,6 +37,7 @@ for r in [0,90,180,270] {
 // Rotation while a finger is down must suppress contacts until all fingers lift (no stray click).
 assert(go(10,1,4.0)==[])
 g.cancelActive()
+g.cancelActive() // More than one display notification can arrive before lift.
 assert(go(10,1,4.05)==[])
 assert(go(10,0,4.10)==[])
 assert(go(10,1,4.20)==[])

@@ -132,28 +132,52 @@ using namespace elden_admin;
 }
 @end
 
+// A single mechanism can be invoked for multiple rights in one sheet.
+// Only the main queue touches current. Timers and Swift completions refer
+// weakly to the individual request, never to the next invocation.
+@interface EldenAdminMechanism : NSObject {
+@public
+    const AuthorizationCallbacks *api;
+    AuthorizationEngineRef engine;
+    EldenAdminRequest *current;
+}
+@end
+@implementation EldenAdminMechanism
+@end
+
 static OSStatus destroy(AuthorizationPluginRef){return 0;}
 static OSStatus create(AuthorizationPluginRef p,AuthorizationEngineRef e,AuthorizationMechanismId name,AuthorizationMechanismRef *out){
     if(strcmp(name,"verify"))return errAuthorizationInternal;
-    EldenAdminRequest *r=[EldenAdminRequest new];
-    r->api=(const AuthorizationCallbacks *)p;
-    r->engine=e;
-    *out=(__bridge_retained void *)r;
+    EldenAdminMechanism *m=[EldenAdminMechanism new];
+    m->api=(const AuthorizationCallbacks *)p;
+    m->engine=e;
+    *out=(__bridge_retained void *)m;
     return 0;
 }
 static OSStatus invoke(AuthorizationMechanismRef ref){
-    EldenAdminRequest *r=(__bridge EldenAdminRequest *)ref;
-    dispatch_async(dispatch_get_main_queue(),^{[r present];});
+    EldenAdminMechanism *m=(__bridge EldenAdminMechanism *)ref;
+    dispatch_async(dispatch_get_main_queue(),^{
+        [m->current finish:0]; // Fail closed if a prompt was still outstanding.
+        EldenAdminRequest *r=[EldenAdminRequest new];
+        r->api=m->api;
+        r->engine=m->engine;
+        m->current=r;
+        [r present];
+    });
     return 0;
 }
 static OSStatus deactivate(AuthorizationMechanismRef ref){
-    EldenAdminRequest *r=(__bridge EldenAdminRequest *)ref;
-    dispatch_async(dispatch_get_main_queue(),^{[r close];r->api->DidDeactivate(r->engine);});
+    EldenAdminMechanism *m=(__bridge EldenAdminMechanism *)ref;
+    dispatch_async(dispatch_get_main_queue(),^{
+        [m->current close];
+        m->current=nil;
+        m->api->DidDeactivate(m->engine);
+    });
     return 0;
 }
 static OSStatus release(AuthorizationMechanismRef ref){
-    EldenAdminRequest *r=(__bridge_transfer EldenAdminRequest *)ref;
-    dispatch_async(dispatch_get_main_queue(),^{[r close];});
+    EldenAdminMechanism *m=(__bridge_transfer EldenAdminMechanism *)ref;
+    dispatch_async(dispatch_get_main_queue(),^{[m->current close];m->current=nil;});
     return 0;
 }
 extern "C" OSStatus AuthorizationPluginCreate(const AuthorizationCallbacks *callbacks,

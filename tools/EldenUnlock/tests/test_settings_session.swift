@@ -6,6 +6,7 @@ struct Reply: Sendable {
     let ok: Bool
     var error: String?
     var settingsKey: String?
+    var renewedSudo, renewedAdmin: Bool?
     var message: String {error ?? ""}
 }
 enum UnlockService {
@@ -28,10 +29,11 @@ enum UnlockService {
         if command=="settings_open" {
             guard password=="fixture" else {return Reply(ok:false,error:"wrong_password")}
             lock.withLock { events.append("open") }
-            return Reply(ok:true,settingsKey:key)
+            return Reply(ok:true,settingsKey:key,renewedSudo:false,renewedAdmin:true)
         }
         precondition(password.isEmpty)
         precondition(session==key)
+        if command=="sleep" {return Reply(ok:false,error:"desktop_unavailable")}
         if command=="expire" {return Reply(ok:false,error:"session_expired")}
         return Reply(ok:command=="sudo_enable" || command=="admin_enable" || command=="setup_pin")
     }
@@ -53,6 +55,8 @@ enum UnlockService {
         precondition(!r.ok && !s.unlocked)
         r=await s.perform("settings_open",password:"fixture")
         precondition(r.ok && s.unlocked)
+        precondition(r.settingsKey==nil && r.renewedSudo==false && r.renewedAdmin==true)
+        precondition(s.renewalMessage.contains("sudo 人脸授权恢复失败") && s.renewalMessage.contains("管理员人脸授权已恢复"))
         // Lock immediately followed by re-open must await settings_close before settings_open.
         UnlockService.resetEvents()
         s.lock()
@@ -62,6 +66,10 @@ enum UnlockService {
         s.lock()
         r=await s.perform("admin_enable",password:"",scope:"preferences")
         precondition(!r.ok && !s.unlocked)
+        r=await s.perform("settings_open",password:"fixture")
+        precondition(r.ok && s.unlocked)
+        r=await s.perform("sleep",password:"")
+        precondition(r.error=="desktop_unavailable" && !s.unlocked)
         print("PASS: settings verification reuse, invalidation, close ordering and explicit lock")
     }
 }

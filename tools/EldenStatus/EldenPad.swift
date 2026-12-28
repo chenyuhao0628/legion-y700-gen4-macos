@@ -51,7 +51,7 @@ struct PadGesture {
     }
 
     mutating func cancelActive() {
-        let hadContact = prior > 0 || ids != 0
+        let hadContact = canceled || prior > 0 || ids != 0
         self = Self()
         if hadContact { canceled = true }
     }
@@ -114,6 +114,14 @@ struct PadGesture {
     }
 }
 
+// Check in EldenPad, the process that actually posts pointer events.
+func padCanPostEvents(requestIfNeeded: Bool,
+                      check: () -> Bool = CGPreflightPostEventAccess,
+                      request: () -> Bool = CGRequestPostEventAccess) -> Bool {
+    if check() { return true }
+    return requestIfNeeded && (request() || check())
+}
+
 final class PadDriver: NSObject, NSApplicationDelegate {
     private var device: IOHIDDevice?
     private var manager: IOHIDManager?
@@ -135,9 +143,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ n:Notification) {
         guard allowed() else { stop(); return }
-        if !CGPreflightPostEventAccess() {
-            _ = CGRequestPostEventAccess()
-            stop()
+        guard padCanPostEvents(requestIfNeeded: true) else {
+            permissionLost()
             return
         }
         let m=IOHIDManagerCreate(nil,0)
@@ -164,10 +171,12 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self,selector:#selector(rotate),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
             guard let self else {return}
-            if !self.allowed() || !CGPreflightPostEventAccess() ||
-                NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenStatus").isEmpty {
+            guard self.allowed(),
+                  !NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenStatus").isEmpty else {
                 self.stop()
+                return
             }
+            if !padCanPostEvents(requestIfNeeded: false) { self.permissionLost() }
         }
         // Never keep a panel that isn't delivering contact reports.
         DispatchQueue.main.asyncAfter(deadline:.now()+12) { [weak self] in
@@ -175,6 +184,14 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         }
         NSCursor.setHiddenUntilMouseMoves(false)
         move(CGPoint(x:bounds.midX,y:bounds.midY))
+    }
+
+    private func permissionLost() {
+        // Restore direct touch before Status presents the alert.
+        releaseDevice()
+        DistributedNotificationCenter.default().postNotificationName(
+            .init("org.elden.EldenPad.postAccessDenied"), object: nil, userInfo: nil, deliverImmediately: true)
+        NSApp.terminate(nil)
     }
 
     func applicationWillTerminate(_ n:Notification) { releaseDevice() }

@@ -53,6 +53,10 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     "$STAGE/tools/EldenUnlock/"*.o \
     "$STAGE/tools/EldenUnlock/test_elden_unlock_core" \
     "$STAGE/tools/EldenUnlock/test_elden_unlock_core.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_admin_mechanism" \
+    "$STAGE/tools/EldenUnlock/test_admin_mechanism.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_display_state" \
+    "$STAGE/tools/EldenUnlock/test_display_state.dSYM" \
     "$STAGE/tools/EldenUnlock/test_admin_policy" \
     "$STAGE/tools/EldenUnlock/test_admin_policy.dSYM" \
     "$STAGE/tools/EldenUnlock/test_settings_session" \

@@ -56,6 +56,14 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     -framework Foundation -framework Security -framework OpenDirectory -framework IOKit \
     -o "$OUT_DIR/test_admin_policy"
   "$OUT_DIR/test_admin_policy"
+  clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$SCRIPT_DIR" "$SCRIPT_DIR/tests/test_admin_mechanism.mm" "$SCRIPT_DIR/Authorization/AdminMechanism.mm" \
+    -framework AppKit -framework Security -o "$OUT_DIR/test_admin_mechanism"
+  "$OUT_DIR/test_admin_mechanism"
+  clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$SCRIPT_DIR" "$SCRIPT_DIR/tests/test_display_state.mm" -framework Foundation \
+    -o "$OUT_DIR/test_display_state"
+  "$OUT_DIR/test_display_state"
   swiftc -parse-as-library -target arm64-apple-macos26.0 -sdk "$SDK" "${PLUGIN_ARGS[@]}" \
     "$SCRIPT_DIR/Settings/SettingsSession.swift" "$SCRIPT_DIR/tests/test_settings_session.swift" \
     -o "$OUT_DIR/test_settings_session"

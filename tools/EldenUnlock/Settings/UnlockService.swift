@@ -10,6 +10,7 @@ struct Reply: Decodable, Sendable {
     var sudoFaceEnabled, sudoEnabled, sudoAvailable, sudoConflict: Bool?
     var terminal: String?
     var renewSudo, renewAdmin: Bool?
+    var renewedSudo, renewedAdmin: Bool?
     var settingsKey: String?
     var adminGroups: [String:Int]?
     var adminAvailable, adminFace: Bool?
@@ -21,10 +22,12 @@ struct Reply: Decodable, Sendable {
         case "session_expired": return "设置已锁定，请重新验证账户密码。"
         case "admin_config": return "授权配置与预期不一致。请刷新状态，若显示需要恢复，请先关闭对应项目。"
         case "sudo_config": return "无法安全更新 sudo 配置，已保留原文件。"
+        case "face_cleanup": return "无法清除旧的人脸授权。请刷新状态并重试，清除前无法重新启用。"
         case "wrong_password": return "账户密码不正确，请重试。"
         case "wrong_secret": return "图案不匹配，请重新绘制。"
         case "locked_out": return "请稍后再试，或先用系统密码登录。"
-        case "unauthorized": return "请从「应用程序」打开 EldenUnlock，并保持屏幕亮起。"
+        case "unauthorized": return "无法确认应用身份，请从「应用程序」打开已安装的 EldenUnlock。"
+        case "desktop_unavailable": return "无法确认当前桌面和屏幕状态。请解锁平板并在屏幕亮起后刷新。"
         case "wrong_user": return "请切换到已设置解锁的账户。"
         case "face_manual": return "请改用手势或数字密码，验证通过后可再次使用人脸。"
         case "expired": return "请求已过期，请重新验证。"
@@ -45,50 +48,48 @@ struct Reply: Decodable, Sendable {
     }
 }
 
-final class CancellableRequest: @unchecked Sendable {
+// The sending thread owns close(). Shutdown interrupts a blocked read without
+// risking a second close on a descriptor that has since been reused.
+final class EnrollmentRequest: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private var fd: Int32 = -1
+    private var socketFD: Int32 = -1
 
-    func attach(_ newFd: Int32) -> Bool {
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func attach(_ fd: Int32) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard !cancelled else { return false }
-        fd = newFd
+        socketFD = fd
         return true
     }
-
     func detach() {
         lock.lock()
-        fd = -1
+        socketFD = -1
         lock.unlock()
     }
-
     func cancel() {
         lock.lock()
         cancelled = true
-        let active = fd
+        if socketFD >= 0 { shutdown(socketFD, SHUT_RDWR) }
         lock.unlock()
-        if active >= 0 {
-            _ = shutdown(active, SHUT_RDWR)
-        }
     }
 }
 
 enum UnlockService {
     // Use the existing system daemon. Never pass credentials to a shell or argv.
-    static func send(_ command: String, secret: String = "", password: String = "", scope: String = "", session: String = "", request: CancellableRequest? = nil) -> Reply {
+    static func send(_ command: String, secret: String = "", password: String = "", scope: String = "", session: String = "",
+                     enrollment: EnrollmentRequest? = nil) -> Reply {
+        if enrollment?.isCancelled == true { return Reply(ok:false,error:"face_cancel") }
         let failed = Reply(ok: false)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return failed }
-        guard request?.attach(fd) ?? true else {
-            close(fd)
-            return Reply(ok: false, error: "face_cancel")
-        }
-        defer {
-            request?.detach()
-            close(fd)
-        }
+        defer { close(fd) }
         var one: Int32 = 1
         var wait = timeval(tv_sec: 18, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
@@ -107,6 +108,8 @@ enum UnlockService {
         }
         var uid = uid_t.max, gid = gid_t.max
         guard result == 0, getpeereid(fd, &uid, &gid) == 0, uid == 0 else { return failed }
+        if enrollment?.attach(fd) == false { return Reply(ok:false,error:"face_cancel") }
+        defer { enrollment?.detach() }
         var body = ["cmd":command]
         if !scope.isEmpty { body["scope"] = scope }
         if !session.isEmpty { body["session"] = session }

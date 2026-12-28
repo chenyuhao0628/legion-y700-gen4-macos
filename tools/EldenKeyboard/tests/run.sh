@@ -4,5 +4,5 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
-swiftc -parse-as-library -O FocusPolicy.swift Lexicon.swift Preferences.swift tests/TypingTests.swift -o "$out/typing"
+swiftc -parse-as-library -O FocusPolicy.swift FocusProbe.swift Lexicon.swift Preferences.swift tests/TypingTests.swift tests/FocusTests.swift -o "$out/typing"
 "$out/typing"

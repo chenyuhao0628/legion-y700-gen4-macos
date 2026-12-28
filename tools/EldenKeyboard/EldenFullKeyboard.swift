@@ -1299,15 +1299,11 @@ private final class FullKeyboardCanvasView: NSView {
             if !slot.didAutoRepeat {
                 if held, let alternate = key.hold {
                     if model.mode != .pinyin || !CGPreflightPostEventAccess() { injector.tapKey(alternate.code, flags: alternate.flags) }
-                    else if model.raw.isEmpty { _ = commit(holdLegend(key) ?? alternate.legend) }
-                    else if let n = Int(alternate.legend), (1...model.pageSize).contains(n) { choose(model.page*model.pageSize+n-1) }
-                    else {
-                        while !model.raw.isEmpty {
-                            let count = model.raw.count
-                            if model.choices.isEmpty { performTool("原文") } else { choose(model.page * model.pageSize) }
-                            if model.raw.count >= count { break }
-                        }
-                        if model.raw.isEmpty { _ = commit(holdLegend(key) ?? alternate.legend) }
+                    else if !model.raw.isEmpty, let n = Int(alternate.legend), (1...model.pageSize).contains(n),
+                            model.choices.indices.contains(model.page*model.pageSize+n-1) {
+                        choose(model.page*model.pageSize+n-1)
+                    } else if resolveComposition() {
+                        _ = commit(holdLegend(key) ?? alternate.legend)
                     }
                 } else {
                     emitKeyAction(key)
@@ -1676,6 +1672,14 @@ private extension FullKeyboardCanvasView {
             model.raw.isEmpty
             ? [] : lexicon?.lookup(model.raw, rules: model.prefs.fuzzy, traditional: model.prefs.traditional) ?? []
     }
+    func resolveComposition() -> Bool {
+        while !model.raw.isEmpty {
+            let count = model.raw.count
+            if model.choices.isEmpty { performTool("原文") } else { choose(model.page * model.pageSize) }
+            if model.raw.count >= count { return false }
+        }
+        return true
+    }
     func intercept(_ key: KeyDef, flags: CGEventFlags) -> Bool {
         guard model.mode != .system, model.panel.isEmpty else { return false }
         // Leave ordinary layout keystrokes and unsupported input sources to macOS.
@@ -1711,11 +1715,7 @@ private extension FullKeyboardCanvasView {
             if model.raw.count < 30 { model.raw += label; refreshChoices() }
             return true
         }
-        while !model.raw.isEmpty {
-            let count = model.raw.count
-            if model.choices.isEmpty { performTool("原文") } else { choose(model.page * model.pageSize) }
-            if model.raw.count >= count { return true }
-        }
+        guard resolveComposition() else { return true }
         if model.mode == .english { return false }
         if label.count == 1 {
             let marks = [
@@ -2025,38 +2025,6 @@ private final class LockTriggerPillView: NSView {
     }
 }
 
-// Query focus metadata only. No text, selection, keyboard events or clipboard.
-private enum InputFocus {
-    case unavailable, outside, editor(AXUIElement,Bool)
-
-    static func sample(_ pid: pid_t) -> InputFocus {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.10)
-        var ref: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &ref)
-        if result == .cannotComplete { return .unavailable }
-        guard result == .success, let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return .outside }
-        let item = ref as! AXUIElement
-        AXUIElementSetMessagingTimeout(item, 0.08)
-        func attribute(_ key: String) -> CFTypeRef? {
-            var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(item, key as CFString, &value) == .success else { return nil }
-            return value
-        }
-        guard let role = attribute(kAXRoleAttribute) as? String else { return .unavailable }
-        let editable = attribute("AXEditable") as? Bool
-        guard editable != false else { return .outside }
-        switch role {
-        case "AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField", "AXComboBox":
-            break
-        default:
-            guard editable == true else { return .outside }
-        }
-        guard attribute(kAXEnabledAttribute) as? Bool != false else { return .outside }
-        return .editor(item,role == "AXSecureTextField" || attribute(kAXSubroleAttribute) as? String == "AXSecureTextField")
-    }
-}
-
 @main
 @MainActor
 final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
@@ -2128,19 +2096,22 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private var openedForLock: Bool = false
 
     private var autoEnabled: Bool {
-        UserDefaults.standard.object(forKey: "AutoShowOnFocus") as? Bool ?? true
+        model.prefs.auto
     }
     private var focus = FocusPolicy<AXUIElement>()
     private var focusTimer: Timer?
     private var checking = false
     private var epoch = 0
-    private var timeouts = 0
+    private var target: NSRunningApplication?
+    private var probe = FocusProbe()
     private var trusted = false
     private var sleeping = false
 
     private func resetFocus() {
         epoch &+= 1
-        timeouts = 0
+        lastEditor = nil
+        model.clear()
+        target = nil
         if focus.reset() == .hide { hidePanel() }
     }
 
@@ -2181,31 +2152,45 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             trusted = allowed
             headerBar.refreshTrustState()
             if !allowed { resetFocus() }
+            if CommandLine.arguments.contains("--input-status"),
+               var status = UserDefaults.standard.dictionary(forKey: "LastInputStatus") {
+                status["axTrusted"] = allowed
+                status["postAccess"] = CGPreflightPostEventAccess()
+                UserDefaults.standard.set(status, forKey: "LastInputStatus")
+            }
             NSLog("[EldenKeyboard] AutoShow AX=%d", allowed ? 1 : 0)
         }
         guard allowed, !Self.isLoginWindowOrLockedSession(),
-              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-              pid != getpid() else { return }
+              let app = NSWorkspace.shared.frontmostApplication else { return }
+        if target != app {
+            target = app
+            probe = FocusProbe()
+            model.clear()
+        }
+        let pid = app.processIdentifier
+        let bundle = app.bundleURL
+        let auto = autoEnabled
+        let currentProbe = probe
         let ticket = epoch
         checking = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = InputFocus.sample(pid)
-            DispatchQueue.main.async { [weak self] in
+            var nextProbe = currentProbe
+            let result = nextProbe.sample(pid, bundle: bundle, auto: auto)
+            DispatchQueue.main.async { [weak self, nextProbe] in
                 guard let self else { return }
                 self.checking = false
                 guard self.epoch == ticket, !self.sleeping, !self.screenLocked,
                       !Self.isLoginWindowOrLockedSession(),
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                      NSWorkspace.shared.frontmostApplication == self.target else { return }
+                self.probe = nextProbe
                 var editor: AXUIElement?
                 switch result {
                 case .unavailable:
-                    self.timeouts += 1
-                    if self.timeouts < 3 { return }
+                    if self.focus.unavailable() == .hide { self.hidePanel() }
+                    return
                 case .outside:
-                    self.timeouts = 0
                     self.setSecure(false)
                 case .editor(let item,let secure):
-                    self.timeouts = 0
                     editor = item
                     self.setSecure(secure)
                 }
