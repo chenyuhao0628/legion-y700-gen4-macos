@@ -69,7 +69,7 @@ status = "in_progress"
 risk = "medium"
 scope = ["kernel"]
 title = "Built-In microSD / TF Card Read/Write Validation"
-summary = "EldenSdhcDisk initially used read-only mode (experiment #72). Both dpuflip profiles now select elden-sdhc=2 for read/write access. Set elden-sdhc=1 for read-only access. One exFAT card passed 4 KiB and 1 MiB write and readback tests (experiment #127). Remount persistence, sustained writes, other cards and filesystems, hotplug and sleep/wake still need validation."
+summary = "EldenSdhcDisk initially used read-only mode (experiment #72). Both dpuflip profiles now select elden-sdhc=2 for read/write access. Set elden-sdhc=1 for read-only access. One exFAT card passed 4 KiB and 1 MiB write and readback tests (experiment #128). Remount persistence, sustained writes, other cards and filesystems, hotplug and sleep/wake still need validation."
 references = [
   "ref:elden-linux/kernel/storage (sdhci-msm TF patches & write-loss diagnostics)",
 ]

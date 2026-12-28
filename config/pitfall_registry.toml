@@ -1160,3 +1160,15 @@ guards = [
   "test_elden_ota.py::test_valid_adt_split_image_passes_and_redlines_block",
   "verify_release.py::check_boot_bin",
 ]
+
+[[pitfalls]]
+id = 88
+workspace_ids = []
+severity = "P1"
+subsystem = "sdcc2_write_completion_and_removal"
+summary = "CMD13 can report a write error even when the card is ready in TRAN. Check R1 errors before readiness, then use the existing bounded retry. On a failed transfer, record removal before powering down so clients receive one offline notification. Publish the error counter for failures with and without media present."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:elden_sdhc_host",
+  "test_sdhc_recovery.py::test_write_completion_and_media_recovery",
+]

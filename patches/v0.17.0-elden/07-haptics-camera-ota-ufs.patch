@@ -1,9 +1,9 @@
 diff --git a/drivers/common/ramblock/EldenSdhc.h b/drivers/common/ramblock/EldenSdhc.h
 new file mode 100644
-index 00000000..d3138cce
+index 00000000..7a856d18
 --- /dev/null
 +++ b/drivers/common/ramblock/EldenSdhc.h
-@@ -0,0 +1,1056 @@
+@@ -0,0 +1,1074 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Lenovo Legion Y700 Gen 4 (TB322FC / elden) SM8750 SDCC2 / SDHCI-MSM v5 microSD controller.
 +// Hardware specs verified from sm8750-lenovo-elden.dts (&sdhc_2: sdhci@8804000, cd-gpios GPIO 55
@@ -289,6 +289,22 @@ index 00000000..d3138cce
 +      if (pnmOut[i] < 0x20 || pnmOut[i] > 0x7e) pnmOut[i] = '?';
 +    }
 +  }
++}
++
++enum class WriteStatus : uint8_t { kBusy, kReady, kError };
++
++// SD card-status (R1) errors for write completion. CARD_IS_LOCKED is
++// a state bit and WP_ERASE_SKIP refers to erase operations.
++inline constexpr WriteStatus classifyWriteStatus(uint32_t r1) {
++  constexpr uint32_t kWriteErrorMask =
++      (1u << 31) | (1u << 30) | (1u << 29) | (1u << 28) | (1u << 27) | (1u << 26) |  // Address/length/erase sequence/WP
++      (1u << 24) | (1u << 23) | (1u << 22) | (1u << 21) | (1u << 20) | (1u << 19) |  // Lock/unlock, CRC, illegal command, ECC, CC, error
++      (1u << 16);                                                                  // CSD overwrite
++  if (r1 & kWriteErrorMask) return WriteStatus::kError;
++  constexpr uint32_t kReadyForData = 1u << 8;
++  constexpr uint32_t kStateTran = 4u;
++  return (r1 & kReadyForData) && (((r1 >> 9) & 0xfu) == kStateTran)
++      ? WriteStatus::kReady : WriteStatus::kBusy;
 +}
 +
 +// Pure C++ hotplug / eject / sleep state machine (shared by kernel EldenSdhcDisk and host UBSan/ASan tests).
@@ -848,7 +864,9 @@ index 00000000..d3138cce
 +      while (true) {
 +        uint32_t r13[4] = {};
 +        if (!sendCmd(13, rca, kCmdRespShort | kCmdCrc | kCmdIndex, r13)) return false;
-+        if ((r13[0] & (1u << 8)) && (((r13[0] >> 9) & 0xfu) == 4u)) break;
++        const auto status = classifyWriteStatus(r13[0]);
++        if (status == WriteStatus::kError) return false;
++        if (status == WriteStatus::kReady) break;
 +        if (nowMs() >= wrDl) return false;
 +        IODelay(50);
 +      }
@@ -1061,7 +1079,7 @@ index 00000000..d3138cce
 +
 +#endif  // ELDEN_SDHC_H
 diff --git a/drivers/common/ramblock/NativeRamBlock.cpp b/drivers/common/ramblock/NativeRamBlock.cpp
-index af763038..4ba2eeff 100644
+index af763038..99cd5670 100644
 --- a/drivers/common/ramblock/NativeRamBlock.cpp
 +++ b/drivers/common/ramblock/NativeRamBlock.cpp
 @@ -36,6 +36,7 @@
@@ -1085,7 +1103,7 @@ index af763038..4ba2eeff 100644
  unsigned native_ufs_store_gpt_check(void);
  // Unmap of the direct disk's freed pages (DirectUnmap.h): the UFS side's probe and command (NativeUfs, RootUnmap.h).
  int native_ufs_store_unmap_open(uint64_t, uint32_t *, const char **);
-@@ -898,7 +905,427 @@ public:
+@@ -898,7 +905,428 @@ public:
  };
  OSDefineMetaClassAndStructors(NativeProjectDisk, IOBlockStorageDevice)
  
@@ -1461,13 +1479,14 @@ index af763038..4ba2eeff 100644
 +        if (!ioOk) {
 +          ++ctrl.ioErrors;
 +          if (!ctrl.readCardDetectRaw()) {
-+            ctrl.powerDownCardLocked();
++            // Capture the transition before power-down clears hp.cardPresent.
 +            notifyOffline = ctrl.hp.onMidTransferRemoved();
-+            publishTelemetryLocked();
++            ctrl.powerDownCardLocked();
 +            rc = kIOReturnNoMedia;
 +          } else {
 +            rc = kIOReturnIOError;
 +          }
++          publishTelemetryLocked();
 +          break;
 +        }
 +        done += take;
@@ -1513,7 +1532,7 @@ index af763038..4ba2eeff 100644
  static IOService *prepareProjectDisk(IOService *provider, const uint8_t *image, uint64_t bytes)
  {
    NativeProjectDisk *disk = OSTypeAlloc(NativeProjectDisk);
-@@ -939,6 +1366,8 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
+@@ -939,6 +1367,8 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
      if (native_ufs_store_result(&why) < 0) ram->storeUnavailable(why ? why : "native-ufs-root=0");
    }
    ram->attachStore();
@@ -1522,7 +1541,7 @@ index af763038..4ba2eeff 100644
    ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
    ram->registerService();
    ram->release();
-@@ -1528,6 +1957,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
+@@ -1528,6 +1958,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
    } else if (state == sm8750power::kOff) {
      const bool wasHeld = power.held;
      const uint64_t t0 = mach_absolute_time();
@@ -1530,7 +1549,7 @@ index af763038..4ba2eeff 100644
      const bool held = power.off(store, overlay.active && !overlay.readOnly);
      uint64_t ns = 0;
      absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-@@ -1538,6 +1968,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
+@@ -1538,6 +1969,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
        IOLog("NativeRamBlock: suspend: the store's cache sync FAILED (%llu us): the Data disk keeps running and NativeUfs leaves the "
              "link up for this sleep\n", ns / 1000);
    } else if (power.on()) {
@@ -1588,15 +1607,35 @@ index 8a4cc7cf..79e91a1e 100644
  }
 diff --git a/drivers/common/ramblock/tests/elden_sdhc_host.cpp b/drivers/common/ramblock/tests/elden_sdhc_host.cpp
 new file mode 100644
-index 00000000..3b1f560c
+index 00000000..b1e2132f
 --- /dev/null
 +++ b/drivers/common/ramblock/tests/elden_sdhc_host.cpp
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,198 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include "../EldenSdhc.h"
 +#include <cassert>
 +#include <cstdio>
 +#include <cstring>
++
++static void testWriteStatus() {
++  using namespace elden_sdhc;
++  constexpr uint32_t readyForData = 1u << 8;
++  constexpr uint32_t tran = 4u << 9;
++  constexpr uint32_t prg = 7u << 9;
++  constexpr uint32_t ready = readyForData | tran;
++  assert(classifyWriteStatus(ready) == WriteStatus::kReady);
++  const uint32_t replies[] = {prg, ready};
++  unsigned polls = 0;
++  while (polls < 2 && classifyWriteStatus(replies[polls]) == WriteStatus::kBusy) ++polls;
++  assert(polls == 1 && classifyWriteStatus(replies[polls]) == WriteStatus::kReady);
++  assert(classifyWriteStatus(readyForData | prg) == WriteStatus::kBusy);
++  assert(classifyWriteStatus(tran) == WriteStatus::kBusy);
++  const unsigned errors[] = {16u, 19u, 20u, 21u, 22u, 23u, 24u, 26u, 27u, 28u, 29u, 30u, 31u};
++  for (unsigned bit : errors) {
++    assert(classifyWriteStatus(prg | (1u << bit)) == WriteStatus::kError);
++    assert(classifyWriteStatus(ready | (1u << bit)) == WriteStatus::kError);
++  }
++}
 +
 +static void testHotplugAndSleepStateMachine() {
 +  using namespace elden_sdhc;
@@ -1702,15 +1741,8 @@ index 00000000..3b1f560c
 +    assert(hp.evaluatePoll(true) == PollAction::kProbeInsert);
 +  }
 +
-+  // 9. Mid-transfer card pull notifies offline once and does not double-notify on next poll
-+  {
-+    HotplugState hp;
-+    hp.onProbeResult(true);
-+    assert(hp.onMidTransferRemoved());
-+    assert(!hp.cardPresent && !hp.userEjected && !hp.probeLatched);
-+    assert(hp.evaluatePoll(false) == PollAction::kNone);
-+    assert(hp.evaluatePoll(true) == PollAction::kProbeInsert);
-+  }
++  // The full mid-transfer pull path is exercised with a mock controller in
++  // the downstream test_sdhc_recovery.py suite.
 +}
 +
 +int main() {
@@ -1718,7 +1750,7 @@ index 00000000..3b1f560c
 +
 +  static_assert(kVddMv == 2960u && kVddIoMv == 2960u, "TB322FC SDCC2 must stay 3.3V-only (no-1-8-v)");
 +
-+  // 1. Read-only first policy
++  // 1. Write permission by mode
 +  assert(!allowWriteForMode(kModeDisabled));
 +  assert(!allowWriteForMode(kModeReadOnly));
 +  assert(allowWriteForMode(kModeReadWrite));
@@ -1768,8 +1800,11 @@ index 00000000..3b1f560c
 +  assert(mid == 0x03u);
 +  assert(std::strcmp(pnm, "SC128") == 0);
 +
-+  // 7. Hotplug, eject, s2idle suspend/resume & mid-transfer pull state machine
++  // 7. Hotplug, eject and s2idle suspend/resume
 +  testHotplugAndSleepStateMachine();
++
++  // 8. SD write completion status
++  testWriteStatus();
 +
 +  std::puts("elden_sdhc_host: ALL PASS");
 +  return 0;
