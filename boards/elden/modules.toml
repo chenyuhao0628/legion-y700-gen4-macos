@@ -12,6 +12,7 @@ modules = [
     "Sm8750Dwc3", "Sm8750Wifi", "Sm8750WifiEthernet", "Sm8750AirLink", "Sm8750Bluetooth", "ErhaiAdsp", "ErhaiAudio",
     "ErhaiAudioOutput", "ErhaiPower", "Sm8750UsbHost", "Sm8750Dp", "ErhaiBacklight",
     "Sm8750Sensors", "Sm8750UsbHostStackA2", "Sm8750XhciHost", "Sm8750Torch", "Sm8750Camera",
+    "HakiosFairPlay",
 ]
 
 [group.backlight]

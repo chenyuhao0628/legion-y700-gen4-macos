@@ -1731,3 +1731,41 @@ guards = [
   "scripts/builder/elden-installer-build.py::token:audit_novatek_module_pid_guard",
   "scripts/installer/elden_fw_extract.py::token:non_linear: bool = False",
 ]
+
+[[pitfalls]]
+id = 131
+workspace_ids = []
+severity = "P1"
+subsystem = "fairplay_kext_registration"
+summary = "App Store iOS-wrapper apps on Y700 fail with the misleading macOS prompt requiring a security-policy change when their FairPlay slices are not registered in /dev/hakios_fp; SIP is unrelated and the kernel logs set_code_unprotect() error 10 / kIOReturnNotPrivileged. Register every /Applications/*.app/Wrapper/*.app bundle with redwood_fpdec --kernel-register at boot and on /Applications changes."
+enforcement = "automated_guard"
+guards = [
+  "patches/v1.0.0-elden/09-fairplay-kext.patch::token:hakios_fp_text_crypter_create",
+  "scripts/elden-fairplay-register.sh::token:--kernel-register",
+  "templates/org.erhai.hakiosfp.plist::token:WatchPaths",
+]
+
+[[pitfalls]]
+id = 132
+workspace_ids = []
+severity = "P1"
+subsystem = "fairplay_fast_path_fsid"
+summary = "App Store Fast Path mounts /Applications/<App>.app/Wrapper through a nullfs path under /private/var/folders/.../X/<UUID>, keeping the inode but changing st_dev. A registry keyed only by exact (fsid, fileid, size, cpu) misses on first launch; the driver must retry lookup by fileid, file_size and cpu while ignoring fsid."
+enforcement = "automated_guard"
+guards = [
+  "patches/v1.0.0-elden/09-fairplay-kext.patch::token:Pass 1: tolerate a nullfs",
+  "patches/v1.0.0-elden/09-fairplay-kext.patch::token:pass < 2 && chosen == NULL",
+]
+
+[[pitfalls]]
+id = 133
+workspace_ids = []
+severity = "P1"
+subsystem = "fairplay_kext_loading_devfs"
+summary = "A native FairPlay kext without an IOKit personality is not started by OSKext unless a loaded kext depends on it; add org.erhai.driver.HakiosFairPlay to ErhaiBootMailbox OSBundleLibraries. At start devfs may not be ready, so cache the cdevsw major and retry devfs_make_node in a kernel thread; do not keep SYSCTL_PROC telemetry because _sysctl__hw_children is not an exported kext symbol."
+enforcement = "automated_guard"
+guards = [
+  "patches/v1.0.0-elden/09-fairplay-kext.patch::token:org.erhai.driver.HakiosFairPlay",
+  "patches/v1.0.0-elden/09-fairplay-kext.patch::token:hakios_fp_dev_thread",
+  "patches/v1.0.0-elden/09-fairplay-kext.patch::token:thread_terminate",
+]

@@ -225,6 +225,7 @@ modules = [
   "Sm8750Torch",
   "Sm8750Dp",
   "Sm8750Camera",
+  "HakiosFairPlay",
 ]
 required_bundle_ids = [
   "org.erhai.driver.ARMPlatformStandIn",
@@ -238,6 +239,7 @@ required_bundle_ids = [
   "org.erhai.driver.Sm8750WifiEthernet",
   "org.erhai.driver.Sm8750AirLink",
   "org.erhai.driver.Sm8750Dwc3",
+  "org.erhai.driver.HakiosFairPlay",
 ]
 require_lenovo_zap = true
 require_touch_fw = true
@@ -296,6 +298,7 @@ modules = [
   "Sm8750UsbHostStackA2",
   "Sm8750XhciHost",
   "Sm8750Dp",
+  "HakiosFairPlay",
 ]
 required_bundle_ids = [
   "org.erhai.driver.ARMPlatformStandIn",
@@ -322,6 +325,7 @@ required_bundle_ids = [
   "org.erhai.driver.Sm8750Sensors",
   "org.erhai.driver.Sm8750UsbHost",
   "org.erhai.driver.Sm8750XhciHost",
+  "org.erhai.driver.HakiosFairPlay",
 ]
 require_lenovo_zap = true
 require_touch_fw = true
@@ -439,6 +443,7 @@ modules = [
   "Sm8750Dp",
   "Sm8750Torch",
   "Sm8750Camera",
+  "HakiosFairPlay",
 ]
 required_bundle_ids = [
   "org.erhai.driver.ARMPlatformStandIn",
@@ -467,6 +472,7 @@ required_bundle_ids = [
   "org.erhai.driver.Sm8750XhciHost",
   "org.erhai.driver.Sm8750Torch",
   "org.erhai.driver.Sm8750Camera",
+  "org.erhai.driver.HakiosFairPlay",
 ]
 require_lenovo_zap = true
 require_touch_fw = true
@@ -566,7 +572,7 @@ extra_boot_args = [
 ]
 
 [profiles.gpu_touch_wifi_usb_v017_dpuflip]
-description = "v0.17.0 Plan A full elden profile (30 safe modules, Metal 4 TurnipMetal, unified sm8750-dp=1 + FSA4480 guard, sm8750-usbhost=1 + Pitfall #69 guard, DPU B1b zero-copy + timing::change 60-165Hz, s2idle state=3, AW88461 stereo + WCD9395 mic, UFS 4.1 WB+pri93, GC08A8+S5KJNS+GT9764 AF)"
+description = "v0.17.0 Plan A full elden profile (31 safe modules, Metal 4 TurnipMetal, unified sm8750-dp=1 + FSA4480 guard, sm8750-usbhost=1 + Pitfall #69 guard, DPU B1b zero-copy + timing::change 60-165Hz, s2idle state=3, AW88461 stereo + WCD9395 mic, UFS 4.1 WB+pri93, GC08A8+S5KJNS+GT9764 AF)"
 modules = [
   "ARMPlatformStandIn",
   "NativeUfs",
@@ -598,6 +604,7 @@ modules = [
   "Sm8750Dp",
   "Sm8750Torch",
   "Sm8750Camera",
+  "HakiosFairPlay",
 ]
 required_bundle_ids = [
   "org.erhai.driver.ARMPlatformStandIn",
@@ -627,6 +634,7 @@ required_bundle_ids = [
   "org.erhai.driver.Sm8750Dp",
   "org.erhai.driver.Sm8750Torch",
   "org.erhai.driver.Sm8750Camera",
+  "org.erhai.driver.HakiosFairPlay",
 ]
 require_lenovo_zap = true
 require_touch_fw = true

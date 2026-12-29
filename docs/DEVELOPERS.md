@@ -12,10 +12,10 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | --- | --- |
 | [`boards/elden/board.toml`](../boards/elden/board.toml) + [`gop.toml`](../boards/elden/gop.toml) | Verified TB322FC hardware spec: panel (`CSOT PP8807HB1-1` `1904×3040` / 16:10 HiDPI, `v0.17.0` `gop.toml` + `pins/`), dual USB-C thermistors (`0x747`/`0x147`), sensors (`CB3`, `a-x+y-z`), RTC (`0xb0`), SIP (`lp-sip0=0x6f` + `lp-sip1/2/3=1` + `lp-smb1=1`), WCD9395 capture, camera `WL2868C`/`GC08A8`/`S5KJNS` |
 | [`config/elden_config.toml`](../config/elden_config.toml) | Partition LBAs (`sda1..sda15` redlines, `sda17..sda19` macOS layout), AVB green-lock rules, Lenovo firmware SHA-256 pins, banned module list, and build profiles |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 130 real-hardware pitfalls, enforcement policies and regression guards. |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 133 real-hardware pitfalls, enforcement policies and regression guards. |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Compact JSON-Lines bring-up ledger (`#1..#N`, profile, 8-char SHA-256, status, concise hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Structured project roadmap spec (`T1_near` / `T2_mid` / `T3_long`): chartered tracks, upstream/reference sources, safety gates, and hardware acceptance criteria |
-| [`patches/v1.0.0-elden/`](../patches/v1.0.0-elden/series) · [`v0.17.0-elden/`](../patches/v0.17.0-elden/series) | Active `v1.0.0` (`4c19514f`, 8 patches / 222 files at release) + legacy `v0.17.0` (`8ba1bacd`, 8 patches, 218 files, 0-fuzz) |
+| [`patches/v1.0.0-elden/`](../patches/v1.0.0-elden/series) · [`v0.17.0-elden/`](../patches/v0.17.0-elden/series) | Active `v1.0.0` (`4c19514f`, 9 patches / 244 files at release) + legacy `v0.17.0` (`8ba1bacd`, 8 patches, 218 files, 0-fuzz) |
 | [`docs/PERFORMANCE_OPTIMIZATION_SPEC.md`](PERFORMANCE_OPTIMIZATION_SPEC.md) · [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md) · [`PREBUILT_AND_INSTALLER_SPEC.md`](PREBUILT_AND_INSTALLER_SPEC.md) | Perf ledger (Waves 1–16), USB-C debug spec, and Zero-Linux prebuilt/installer spec (Plans A & B) |
 | [`SECURITY.md`](../SECURITY.md) | Hardware safety redlines, banned modules, and lossless stock Android recovery |
 

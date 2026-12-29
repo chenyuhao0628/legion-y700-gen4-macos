@@ -31,7 +31,7 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    drivers (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750UsbHost,
    Sm8750XhciHost, Sm8750Wifi, Sm8750Dpu, Sm8750Camera, NativeUfs, etc.),
    Sm8750DisplayFollow.h / TouchDisplaySync.h / ControllerLoan.h, and build pipeline.
-   The active subsystem patch series in patches/v1.0.0-elden/ (8 patches / 222 files at the v1.0.0-elden release)
+   The active subsystem patch series in patches/v1.0.0-elden/ (9 patches / 244 files at the v1.0.0-elden release)
    applies cleanly on top of v1.0.0 (4c19514f), and the legacy series in
    patches/v0.17.0-elden/ (8 patches, 218 files) applies cleanly on top of
    v0.17.0 (8ba1bacd); both preserve all upstream SPDX headers and attribution.
@@ -97,6 +97,15 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
    optional worker build in onnxruntime.LICENSE, yunet.LICENSE and sface.LICENSE.
    https://github.com/microsoft/onnxruntime
    https://github.com/opencv/opencv_zoo
+
+10. GIT-LINCC/nx789j-hakios-ios26, revision 3eb1d045885fee477f614d2b696e014e57d9fba2
+    License: MIT
+    Role: HakiosFairPlayCore.h and hakios_fairplay.c adapted into the native
+    kext under drivers/common/fairplay/ (patches/v1.0.0-elden/09-fairplay-kext.patch).
+    Changes: dynamic native-kext locks, kext start glue, devfs retry thread,
+    removal of sysctl telemetry, and fsid fallback for App Store Fast Path
+    nullfs mounts. The pure-integer FairPlay page decryption engine is otherwise
+    unchanged.
 
 EldenKeyboard Pinyin.txt derives from jieba and pypinyin. See
 tools/EldenKeyboard/Lexicon-LICENSE.txt for attribution and MIT terms.

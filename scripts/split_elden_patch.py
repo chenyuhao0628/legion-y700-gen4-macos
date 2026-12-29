@@ -73,6 +73,10 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     ("08-build-tools-and-signing.patch", ("firmware/", "tools/", "kernel/patches/", "tests/")),
+    (
+        "09-fairplay-kext.patch",
+        ("drivers/common/fairplay/", "drivers/common/boot-mailbox/ErhaiBootMailbox.json"),
+    ),
 )
 
 
