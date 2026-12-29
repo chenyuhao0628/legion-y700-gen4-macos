@@ -30,3 +30,15 @@ __attribute__((used,section("__DATA,__interpose")))
 static const struct { const void *alternate, *original; } driverChoice = {
     (const void *)trialDevice,(const void *)MTLCreateSystemDefaultDevice
 };
+
+// Core ML can enumerate devices rather than open the default. Both paths
+// must see the same physical adapter and the same test driver.
+static NSArray<id<MTLDevice>> *trialDevices(void) NS_RETURNS_RETAINED;
+static NSArray<id<MTLDevice>> *trialDevices(void) {
+    id<MTLDevice> device=trialDevice();
+    return device ? @[device] : @[];
+}
+__attribute__((used,section("__DATA,__interpose")))
+static const struct { const void *alternate, *original; } driverListChoice = {
+    (const void *)trialDevices,(const void *)MTLCopyAllDevices
+};

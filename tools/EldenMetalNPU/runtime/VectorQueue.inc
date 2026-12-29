@@ -6,7 +6,7 @@ bool runVector(const Segment &s,bool probe,adreno::Device *gpu,adreno::Queue *qu
     auto &dma=elden::queueSession();
     if (busy.test_and_set(std::memory_order_acquire)) return false;
     Guard guard;
-    ++generation;
+    const auto stamp=++generation;
     const auto &v=s.vector;
     auto &cost=*v.decision;
     if (!dma.queued || !dma.shared || disabled || !v.prefix || !v.output || !v.checked.contents) return false;
@@ -28,10 +28,24 @@ bool runVector(const Segment &s,bool probe,adreno::Device *gpu,adreno::Queue *qu
         (void)dma.drain();
         return false;
     };
-    for (unsigned h=0;h<2;h++) {
+    WeightView view{v.weights,34u*(v.depth/32),v.count,v.depth,2};
+    bool repeat=false;
+    for (unsigned pass=0;pass<3;pass++) {
+        const unsigned h=pass==2;
+        if (pass==1 && !repeat) continue;
         if ((!probe && choice!=h+1) || !v.prepare[h] || !v.join[h]) continue;
         const uint64_t start=mach_absolute_time();
-        if (!dma.begin(1) || !wait(submit(v.prepare[h]))) return reject();
+        if (!dma.begin(1)) return reject();
+        bool hit=false;
+        if (!h && sameOwner(s.weightOwner,dma.session) && v.activation &&
+            (pass==1 || (!probe && weights.ready && weights.candidate(view,stamp)))) {
+            if (!wait(submit(v.activation))) return reject();
+            // Immediate warm probe has no intervening producer. Across
+            // recordings validate scales and quantized bytes after the fence.
+            hit=pass==1 || weights.matches(view,stamp,dma.payload(3));
+            if constexpr (traceQueue) fprintf(stderr,"CACHE vector hit=%d probe=%d bytes=%zu\n",hit,probe,view.size());
+        }
+        if (!hit && !wait(submit(v.prepare[h]))) return reject();
         const uint64_t prepared=mach_absolute_time();
         uint64_t stats[ELDEN_QFIELDS]{};
         auto plan=h ? eldenTilePlan(1,v.count/32,v.depth/32) : v.plan;
@@ -53,6 +67,7 @@ bool runVector(const Segment &s,bool probe,adreno::Device *gpu,adreno::Queue *qu
         bool valid=std::isfinite(norm) && norm>0 && std::isfinite(rms) && rms<=0.00002 &&
                    peak<=0.0002*std::sqrt(norm/n)+0.00002;
         if (!probe) for (unsigned j=n;j<v.count;j++) valid&=std::isfinite(v.output[v.first+j]);
+        if (!probe && !h && valid) weights.observe(view,stamp,dma.payload(3),hit);
         const auto end=mach_absolute_time();
         auto us=unsigned(micros(end-start));
         elden::VectorReport report{};
@@ -64,10 +79,17 @@ bool runVector(const Segment &s,bool probe,adreno::Device *gpu,adreno::Queue *qu
         report.total=us;
         report.ppm=std::isfinite(rms) ? unsigned(std::min(1.e9,rms*1.e6+0.5)) : UINT32_MAX;
         report.valid=valid;
+        if constexpr (traceQueue) fprintf(stderr,"VECQ h=%u hit=%d wall=%u gpu=%u prep=%u service=%u store=%u dsp=%llu cache=%llu ppm=%u valid=%d adopted=%d\n",
+            h,hit,us,report.gpu,report.prepare,report.service,report.store,stats[4],stats[5]+stats[7],report.ppm,valid,!probe && valid);
+        // A second calibration cannot rescue an already slower compute
+        // kernel. Trace builds measure that lower bound explicitly.
+        if (!pass && probe && valid && v.activation && (traceQueue || stats[4]<cost.gpuUs)) repeat=true;
         report.adopted=!probe && valid;
         if (!elden::transfer(dma.channel.stream(),&report,sizeof report,true)) return reject();
         if (valid) {
             unsigned observed=unsigned(micros(mach_absolute_time()-start));
+            // A warm probe alone cannot win for a stream of new weights.
+            if (pass==1) observed=std::max(observed,cost.wallUs[h]);
             cost.wallUs[h]=probe ? observed : unsigned((3ull*cost.wallUs[h]+observed+2)/4);
         } else cost.wallUs[h]=0;
         if (!probe) {

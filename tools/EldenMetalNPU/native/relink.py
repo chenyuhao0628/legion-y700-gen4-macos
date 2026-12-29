@@ -72,13 +72,22 @@ extern "C" kern_return_t clear_wait(thread_t, wait_result_t);
               "-isystem",resource+"/include","-I"+str(inc),"-I"+str(sensors),"-I"+str(sensors/"../Sm8750Rotate"),
               "-I"+str(power)]
     common += ["-I"+str(drivers/"common"/item) for item in ("include","smmu","log","fat","mdt","scm","hid")]
-    srcs = [sensors/"Sm8750Sensors.cpp", sensors/"SensorsPolicy.c", sensors/"SensorsRpc.c"]
+    # The stock GPU kext owns an inline A830Dcvs. Keep its arm64e layout: the
+    # two AB fields occupy alignment holes in v1, and require no new provider.
+    gpu = soc / "gpu/Sm8750Gpu/adreno830"
+    (inc/"dcvs.h").write_text('#include "A830Dcvs.h"\n'
+                              'static_assert(sizeof(A830Dcvs)==968 && alignof(A830Dcvs)==8,"v1 DCVS ABI");\n')
+    srcs = [gpu/"A830Dcvs.cpp", sensors/"Sm8750Sensors.cpp", sensors/"SensorsPolicy.c", sensors/"SensorsRpc.c"]
     if (power/"CdspProbe.cpp").exists():
         srcs += [power/"CdspProbe.cpp",drivers/"common/scm/Sm8750Scm.c"]
     for src in srcs:
         cpp = src.suffix == ".cpp"
         flags = (["-std=c++17","-fno-exceptions","-fno-rtti","-fno-c++-static-destructors"] if cpp else ["-std=gnu11"])
-        if src.parent == sensors:
+        if src.parent == gpu:
+            flags += ["-mgeneral-regs-only", "-include",inc/"dcvs.h"]
+            flags += ["-I"+str(path) for path in (gpu, gpu/"platform/sm8750", gpu.parent/"board",
+                                                   soc/"gpu", soc/"frametrace")]
+        elif src.parent == sensors:
             flags += ["-UTARGET_OS_OSX","-DTARGET_OS_OSX=1"]
             if cpp:
                 flags += ["-include",inc/"sdk.h"]
@@ -108,6 +117,15 @@ def install_objects(out, objects):
     caps = (objects/"CdspProbe.o").is_file()
     check_slots(native/"Sm8750Sensors/Sm8750Sensors.o", objects/"Sm8750Sensors.o", caps)
     for obj in objects.glob("*.o"):
+        if obj.name == "A830Dcvs.o":
+            # The linker consumes coalesced/objects.json. A830Dcvs has no
+            # redirected weak definition on this baseline, so both must match.
+            gpu = native/"Sm8750Gpu"
+            if (gpu/obj.name).read_bytes() != (gpu/"coalesced"/obj.name).read_bytes():
+                raise ValueError("unexpected coalescing of the DCVS object")
+            for directory in (gpu, gpu/"coalesced"):
+                shutil.copyfile(obj, directory/obj.name)
+            continue
         target = "Sm8750Sensors" if obj.stem.startswith(("Sensors","Sm8750Sensors")) else "ErhaiAdsp"
         shutil.copyfile(obj,native/target/obj.name)
     if caps:

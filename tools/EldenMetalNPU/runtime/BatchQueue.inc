@@ -31,11 +31,15 @@ bool executePlanes(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Sub
 #ifdef ELDEN_NPU_RELEASE
         if (!dma.begin(p.width(w))) return abort();
 #endif
-        auto pack=last=submit(s.prepares[w]);
+        // The previous store ends with an all-units barrier. Reuse
+        // its slots only after this barrier, in the same GPU submission.
+        const auto previous=!w ? nullptr : audit ? s.checks[w-1] : s.stores[w-1];
+        auto pack=last=submit(previous,s.prepares[w]);
         if (!pack) return abort();
         if (!w) {
-            prefix=last=submit(audit?s.commands:s.prefix);
+            prefix=submit(nullptr,audit?s.commands:s.prefix);
             if (!prefix) return abort();
+            last=prefix;
         }
         if (!join(pack) || (!w && mode()==Mode::Serial && !join(prefix))) return abort();
         for (unsigned j=0;j<p.width(w);j++) if (!dma.post(j,geometry)) return abort();
@@ -45,8 +49,10 @@ bool executePlanes(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Sub
             service+=v[5]+v[6]+v[7];
             if constexpr (traceQueue) fprintf(stderr,"BJOB %llu %u %llu %llu %llu %llu %llu %llu\n",v[0],j,v[1],v[2],v[4],v[5],v[6],v[7]);
         }
-        last=submit(audit?s.checks[w]:s.stores[w]);
-        if (!last) return abort();
+        if (w+1==p.waves()) {
+            last=submit(nullptr,audit?s.checks[w]:s.stores[w]);
+            if (!last) return abort();
+        }
     }
     if (!join(last)) return abort();
     double norm=0,diff=0,peak=0;

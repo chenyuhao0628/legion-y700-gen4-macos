@@ -666,6 +666,19 @@ if [ -n "$KEYSTORE_CRYPTO_LIBS" ]; then
     -include drivers/common/platform/tests/KeyStoreHostFixture.h $KEYSTORE_CRYPTO_CFLAGS \
     drivers/common/platform/tests/keystore.cpp $KEYSTORE_CRYPTO_LIBS
 fi
+# Exercise DCVS with the upstream fake GMU, power state and recovery service.
+a830=drivers/soc/gpu/Sm8750Gpu/adreno830
+mkdir -p "$OUT/gpu-host/IOKit" "$OUT/gpu-host/kern"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/gpu-host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/gpu-host/kern/clock.h"
+"$CC" $CFLAGS_BASE -I"$a830/platform/sm8750" -I"$a830" -Idrivers/common/include \
+  -c "$a830/platform/sm8750/Sm8750Tsens.c" -o "$OUT/obj/gpu-tsens.o"
+run_cxx gpu_opp_policy -DGPU_HOST_TEST -I"$OUT/gpu-host" -I"$a830/tests" -I"$a830" \
+  -Idrivers/common/include -Idrivers/common/scm -I"$a830/platform/sm8750" -Idrivers/soc/gpu \
+  -Idrivers/board/erhai/gpu drivers/soc/gpu/tests/opp-policy.cpp "$a830/A830Dcvs.cpp" \
+  "$a830/A830PowerState.cpp" "$a830/A830Recovery.cpp" "$OUT/obj/gpu-tsens.o"
 run_cxx gpu_idle -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp
 run_cxx gpu_ceiling -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_ceiling.cpp
 run_cxx vendor_firmware_host -I"$OUT/gen-elden" -Idrivers/board/erhai/gpu -Idrivers/soc/gpu -Idrivers/soc/video -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include drivers/soc/gpu/tests/vendor_firmware_host.cpp

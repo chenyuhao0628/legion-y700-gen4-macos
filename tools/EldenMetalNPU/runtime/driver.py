@@ -27,7 +27,7 @@ def tree_digest(root):
     return digest.hexdigest()
 
 
-def stage(root, out, isolated=True, reference=False, trial=False):
+def stage(root, out, isolated=True, reference=False, trial=False, profile_gpu=False):
     if reference and not isolated:
         raise ValueError("reference must stay isolated")
     if out.exists() or out.is_relative_to(root):
@@ -48,8 +48,18 @@ def stage(root, out, isolated=True, reference=False, trial=False):
         subprocess.run(["git", "apply", "--no-index", "--whitespace=error", HERE / name],
                        cwd=metal, check=True, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(out)})
     if trial:
-        for path in ["runtime/SharedArena.h", "runtime/NativeGrid.h", "runtime/Wave.h", "runtime/Hybrid.inc", "runtime/Transport.h", "runtime/BatchGPU.inc", "runtime/BatchQueue.inc", "runtime/Planes.h", "runtime/Queue.inc", "runtime/Vector.inc", "runtime/VectorGPU.inc", "runtime/VectorQueue.inc", "runtime/PanelGPU.inc",
-                     "runtime/Dma.h", "runtime/Unified.h", "native/ProbeABI.h"]:
+        files = (
+            "native/ProbeABI.h", "runtime/BandQueue.inc", "runtime/BatchGPU.inc",
+            "runtime/BatchQueue.inc", "runtime/Dma.h", "runtime/Graph.h",
+            "runtime/Hybrid.inc", "runtime/Layers.inc", "runtime/NativeGrid.h",
+            "runtime/PanelGPU.inc", "runtime/Planes.h", "runtime/Queue.inc",
+            "runtime/SharedArena.h", "runtime/Stream.h", "runtime/Transport.h",
+            "runtime/Unified.h", "runtime/Vector.inc", "runtime/VectorGPU.inc",
+            "runtime/VectorQueue.inc", "runtime/Wave.h",
+        )
+        if profile_gpu:
+            files += ("runtime/IR3Stats.h", "runtime/GPUProfile.h")
+        for path in files:
             dest = driver / "elden" / path
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(HERE.parent / path, dest)
@@ -70,7 +80,9 @@ def stage(root, out, isolated=True, reference=False, trial=False):
     return metal
 
 
-def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_trial=False, release_npu=False):
+def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_trial=False, release_npu=False, profile_gpu=False):
+    if profile_gpu and (not isolated or not release_npu):
+        raise ValueError("GPU counters require an isolated comparison build")
     if release_npu and (simdgroup_trial or reference):
         raise ValueError("release cannot advertise trial capabilities")
     if simdgroup_trial and (reference or not isolated):
@@ -78,7 +90,7 @@ def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_
     builder = root / "tools/metal_driver.py"
     if hashlib.sha256(builder.read_bytes()).hexdigest() != BUILDER:
         raise ValueError("unexpected upstream build helper")
-    metal = stage(root, out, isolated, reference, simdgroup_trial or release_npu)
+    metal = stage(root, out, isolated, reference, simdgroup_trial or release_npu, profile_gpu)
     os.environ["MACOS_SDK"] = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     spec = importlib.util.spec_from_file_location("metal_driver", builder)
     tool = importlib.util.module_from_spec(spec)
@@ -92,9 +104,13 @@ def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_
     if release_npu:
         tool.FLAGS.append("-DELDEN_NPU_RELEASE=1")
     if isolated:
+        if release_npu:
+            tool.FLAGS.append("-DELDEN_ISOLATED_COMPARE=1")
         if simdgroup_trial:
             tool.FLAGS.append("-DELDEN_SIMDGROUP_TRIAL=1")
-        if not reference:
+        if profile_gpu:
+            tool.FLAGS.append("-DELDEN_GPU_PROFILE=1")
+        elif not reference:
             tool.FLAGS.append("-DELDEN_UNIFIED_TRACE=1")
         tool.FLAGS.extend(["-include", str(out / "prefix.h")])
         tool.PRINCIPAL = "_OBJC_CLASS_$_ExperimentTurnipMetalDevice"
@@ -113,5 +129,10 @@ if __name__ == "__main__":
     mode.add_argument("--candidate", action="store_true", help="build normal classes for offline packaging")
     mode.add_argument("--simdgroup-trial", action="store_true", help="isolated compute diagnostics only, unsafe for MPS")
     mode.add_argument("--release-npu", action="store_true", help="system driver with runtime opt-in and native GPU families")
+    mode.add_argument("--compare-npu", action="store_true", help="isolated A/B build with fixed compute capabilities")
+    mode.add_argument("--profile-gpu", action="store_true", help="isolated GPU-only driver with opt-in IR3 and dispatch samples")
     args = parser.parse_args()
-    build(args.root.resolve(), args.out.resolve(), args.vulkan.resolve(), args.backend.resolve(), not (args.candidate or args.release_npu), args.reference, args.simdgroup_trial, args.release_npu)
+    build(args.root.resolve(), args.out.resolve(), args.vulkan.resolve(), args.backend.resolve(),
+          isolated=not (args.candidate or args.release_npu), reference=args.reference,
+          simdgroup_trial=args.simdgroup_trial, profile_gpu=args.profile_gpu,
+          release_npu=args.release_npu or args.compare_npu or args.profile_gpu)

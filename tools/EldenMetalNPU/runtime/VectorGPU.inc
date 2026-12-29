@@ -19,6 +19,8 @@ static void encodeVector(Recording &rec,Segment &s,const StageArguments &origina
     v.depth=depth;
     v.plan=eldenVectorPlan(groups,blocks);
     v.checked=rec.upkeep.allocate(4*v.count,128);
+    s.weightOwner=original.buffer(1).memory;
+    v.weights=static_cast<const uint8_t *>(sharedSpan(original.buffer(1)).base)+size_t(v.first)*blocks*34;
     v.output=static_cast<const float *>(sharedSpan(original.buffer(3)).base);
     auto gpu=rec.device->_gpu;
     auto encode=[&](AdrenoComputePipeline *pipe,unsigned n,StageArguments args,uint64_t bound) {
@@ -51,7 +53,13 @@ static void encodeVector(Recording &rec,Segment &s,const StageArguments &origina
         StageArguments args=original;
         args.setAddress(config.address,sizeof limits,0);
         args.setAddress(arena,ELDEN_DMA_INPUT,3);
-        if (!h) v.prepare[h]=encode(transfer.stripe,groups*blocks,args,0);
+        if (!h) {
+            v.prepare[h]=encode(transfer.stripe,groups*blocks,args,0);
+            const uint32_t onlyX[]={rows,depth,v.first,0,0,unsigned(probe)};
+            auto activation=rec.upkeep.copy(onlyX,sizeof onlyX);
+            args.setAddress(activation.address,sizeof onlyX,0);
+            v.activation=encode(transfer.stripe,blocks,args,0);
+        }
         else {
             const uint32_t shape[]={1,rows,depth,v.first,0,4,0,0,1,blocks,groups,blocks};
             auto temp=rec.upkeep.copy(shape,sizeof shape);

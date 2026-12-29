@@ -55,13 +55,22 @@ static int run(bool dense) {
     auto x=buffer(2*m*k),w=buffer(2*n*k),y=buffer(4*m*n),z=buffer(m*n/2);
     if (!q || !x || !w || !y || !z) return 3;
     const uint32_t shape[3]={m,n,k};
-    for (unsigned pass=0;pass<4;pass++) {
+    for (unsigned pass=0;pass<=4;pass++) {
         auto *xp=static_cast<_Float16 *>(x.contents),*wp=static_cast<_Float16 *>(w.contents);
-        for(unsigned i=0;i<m*k;i++) xp[i]=_Float16(int((i/k+pass)%5)-2)*0.25f;
-        for(unsigned i=0;i<n*k;i++) wp[i]=_Float16(int((i/k+pass)%9)-4)*0.125f;
-        // Distinguish every depth coordinate from its neighbour.
-        for(unsigned i=0;i<m;i++) xp[i*k+(i+pass)%k]+=0.5f;
-        for(unsigned j=0;j<n;j++) wp[j*k+(j+pass)%k]-=0.25f;
+        // Each RHS row selects a distinct element of every 8-wide
+        // fragment. A swapped pair changes the result even if all
+        // products remain finite. Use exact binary fractions throughout.
+        const bool basis=pass==4;
+        if (basis) {
+            for(unsigned i=0;i<m*k;i++) xp[i]=(int((i+3*(i/k))%8)-4)*0.125f;
+            for(unsigned i=0;i<n*k;i++) wp[i]=i%8==(i/k)%8 ? 1.f : 0.f;
+        } else {
+            for(unsigned i=0;i<m*k;i++) xp[i]=_Float16(int((i/k+pass)%5)-2)*0.25f;
+            for(unsigned i=0;i<n*k;i++) wp[i]=_Float16(int((i/k+pass)%9)-4)*0.125f;
+            // Distinguish every depth coordinate from its neighbour.
+            for(unsigned i=0;i<m;i++) xp[i*k+(i+pass)%k]+=0.5f;
+            for(unsigned j=0;j<n;j++) wp[j*k+(j+pass)%k]-=0.25f;
+        }
         memset(y.contents,0xff,y.length);memset(z.contents,0xff,z.length);
         auto cb=[q commandBuffer];
         auto e=[cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -82,7 +91,8 @@ static int run(bool dense) {
             for(unsigned j=i;j<i+32;j++) {
                 unsigned r=j/n,c=j%n;
                 float a=(int((r+pass)%5)-2)*0.25f,b=(int((c+pass)%9)-4)*0.125f;
-                float v=k*a*b+0.5f*b-0.25f*a-(r%k==c%k?0.125f:0.f);
+                float v=basis ? float(k/8)*(int((c+3*r)%8)-4)*0.125f
+                              : k*a*b+0.5f*b-0.25f*a-(r%k==c%k?0.125f:0.f);
                 if (yp[j]!=v) {fprintf(stderr,"index %u want %g got %g\n",j,v,yp[j]);return 5;}
                 sum+=v;low=fminf(low,v);high=fmaxf(high,v);
             }

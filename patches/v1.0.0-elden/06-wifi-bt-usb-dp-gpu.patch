@@ -7717,3 +7717,189 @@ index 4113066..7525191 100644
      for f in own:
          if f["name"] not in files or f["name"] == "amss20.bin" or f["size"] != files[f["name"]]["size"]:
              raise ValueError(f"{f['name']}: a model replaces a board file other than amss20.bin, of the same size")
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+index 4dfcd73..b96a673 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+@@ -46,4 +46,5 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
+     config_=config;table_=table;io_=io;env_=env;ops_=ops;power_=power;recovery_=recovery;tsens_=tsens;
+     stats_={};
++    abHoldWindows_=abBusy_=0;
+     refusedLevel_=refusedBus_=0;refusedWindow_=0;
+     Sm8750ThermalInit(&thermal_);
+@@ -252,4 +253,5 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+     if(recovery_ && recovery_->pending()) {
+         recovery_->runPending();
++        abHoldWindows_=abBusy_=0;
+         haveSample_=false;   /* the GMU busy counter restarted with the GMU */
+         now=env_.nowNs(env_.context);
+@@ -286,4 +288,5 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
+             account(now);
++            abHoldWindows_=abBusy_=0;
+             bus_=power_->votedBus();
+             __atomic_store_n(&level_,power_->votedLevel(),__ATOMIC_RELEASE);
+@@ -297,7 +300,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         }
+         const auto period=[&] {return ms(idle_ && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs);};
++        const uint32_t before=stats_.windows;
+         if(!haveSample_ || now-lastSample_>=period())window(now);
+         const uint8_t level=wanted(now);
+-        vote(now,level,busOf(level),lastBusyPermille_);
++        vote(now,level,busOf(level),idle_?0:lastBusyPermille_,before!=stats_.windows);
+         seenSubmits_=submits;
+         const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
+@@ -311,4 +315,5 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
+         haveSample_=false;
++        abHoldWindows_=abBusy_=0;   /* M9 starts the next GMU without an AB vote */
+         account(now);
+         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
+@@ -391,4 +396,5 @@ void A830Dcvs::window(uint64_t now)
+     if(!measure(now,&clock))return;
+     ++stats_.windows;
++    if(abHoldWindows_)--abHoldWindows_;
+     sampleThermal();
+     if(idle_)return;
+@@ -412,9 +418,17 @@ uint8_t A830Dcvs::wanted(uint64_t now) const
+ }
+
+-void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille)
++void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,bool sampled)
+ {
+     if(!level || level>table_.count)return;
+     power_->setTarget(level,bus);    /* sent as HFI M9 if the GMU starts before this vote goes out */
+-    if(level==level_ && bus==bus_)return;
++    const bool refresh=level==level_ && bus==bus_;
++    if(refresh) {
++        /* Only a completed measurement may refresh AB. Ignore jitter within 1/8 of this
++         * bus's range but always release a nonzero vote at idle. Never wake the GMU. */
++        if(!config_.abVote || !sampled || abHoldWindows_ || !bus || bus>=table_.ddrLevels ||
++           !table_.ddrKbps[bus] || !table_.ddrKbps[table_.ddrLevels-1])return;
++        const uint32_t delta=busyPermille>abBusy_?busyPermille-abBusy_:abBusy_-busyPermille;
++        if(delta<125 && (busyPermille || !abBusy_))return;
++    }
+     /* The GMU refused this very vote: it goes again with the next window's decision, not on every tick before it. */
+     if(level==refusedLevel_ && bus==refusedBus_ && stats_.windows==refusedWindow_)return;
+@@ -433,5 +447,11 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
+     power_->unlock();
+     if(!active)return;
++#if !defined(GPU_HOST_TEST)
++    /* The DCVS request and provider result, not a measurement of DDR traffic. */
++    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuBw,bw,uint32_t(result),
++               uint32_t(level)|uint32_t(refresh)<<8|uint32_t(config_.abVote)<<9|busyPermille<<16);
++#endif
+     if(result!=kIOReturnSuccess) {
++        if(refresh)abHoldWindows_=64;   /* back off after a refusal; never delay a change of level or bus */
+         ++stats_.voteFailures;
+         adreno830_status_add32(&adreno830_status.vote_failures,1);
+@@ -448,4 +468,11 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
+     }
+     refusedLevel_=refusedBus_=0;
++    if(config_.abVote) {
++        abBusy_=uint16_t(busyPermille);
++        abHoldWindows_=4;   /* at most one AB-only update per 64 ms at the default period */
++    }
++    ++stats_.votes;
++    adreno830_status_add32(&adreno830_status.votes,1);
++    if(refresh)return;   /* no clock change: keep the frame epoch, residency and frequency trace intact */
+     account(now);
+     bus_=bus;
+@@ -455,6 +482,4 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
+     erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
+ #endif
+-    ++stats_.votes;
+-    adreno830_status_add32(&adreno830_status.votes,1);
+ }
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
+index 2c95ba4..2fd77df 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
+@@ -15,5 +15,6 @@
+  *   (adreno830_dcvs_set_ceiling: Sm8750Thermal and the power profile). This driver decides nothing from a temperature: it reads the GPU's
+  *   sensors for the status rows and adreno830_thermal_state().
+- * Votes: GX_BW_PERF_VOTE {1, level, bus | 0xFFFF0000} when the level changes. An error answer is counted and logged and the level kept
++ * Votes: GX_BW_PERF_VOTE when level or bus changes. With M7 AB support, refresh average bandwidth on sustained changes
++ *   at a stable level too. An error answer is counted and logged and the level kept
+  *   (Linux a6xx_gmu_set_freq); the next window votes again. No answer at all is a GMU failure and goes to the recovery (A830FaultHfi).
+  *   While the GMU sleeps the target is recorded (A830PowerState::setTarget) and sent as HFI M9 at the next start.
+@@ -122,5 +123,5 @@ private:
+     void window(uint64_t now);
+     uint8_t wanted(uint64_t now) const;   /* the governor's level with the running boosts, under the ceilings */
+-    void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
++    void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,bool sampled=false);
+     uint8_t fixedLevel() const;
+     void updateWakeTargets();
+@@ -150,4 +151,5 @@ private:
+     /* a vote the GMU refused: not sent again before the next window's decision */
+     uint8_t refusedLevel_=0,refusedBus_=0;
++    uint16_t abHoldWindows_=0;          /* measured windows until another AB-only request */
+     uint32_t refusedWindow_=0;
+     uint32_t published_=0;                    /* adreno830_thermal_state: deci-C (int16) | A830Thermal* flags << 16 */
+@@ -156,4 +158,5 @@ private:
+     uint64_t khzNs_=0;                  /* the clock voted, over the window's time */
+     bool haveSample_=false;
++    uint16_t abBusy_=0;                 /* busy permille of the last successful AB vote at this bus */
+     uint32_t lastBusyPermille_=0;
+     bool idle_=false;
+diff --git a/drivers/soc/gpu/tests/opp-policy.cpp b/drivers/soc/gpu/tests/opp-policy.cpp
+index f40287d..f58017e 100644
+--- a/drivers/soc/gpu/tests/opp-policy.cpp
++++ b/drivers/soc/gpu/tests/opp-policy.cpp
+@@ -374,6 +374,55 @@ static void testInputPrewakeAndBoost()
+ }
+
++/* A constant clock/bus must not freeze AB at the load measured on entry. Drive the
++ * actual GMU counter and service loop, including the no-M7 and refusal paths. */
++static void testBandwidthRefresh()
++{
++    for(bool supported:{false,true}) {
++        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++        A830DcvsConfig c;
++        c.acd=true;c.governor=false;c.fixedLevel=14;c.abVote=supported;
++        initBin2(power,recovery,dcvs,c);
++        dcvs.serviceTick(gEnv.now);
++        const auto step=[&](unsigned busy) {
++            gEnv.now+=16000000;
++            gHw.busyTicks+=uint64_t(A830_XO_HZ)*16*busy/1000000;
++            dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
++            dcvs.serviceTick(gEnv.now);
++        };
++        CHECK(dcvs.level()==14 && dcvs.bus()==11 && gOps.votes.size()==1);
++        CHECK(gOps.votes.back().second==((supported?0x100u:0xffff0000u)|11u));
++        for(unsigned i=0;i<100;++i)step(1000);
++        if(!supported) {CHECK(gOps.votes.size()==1);continue;}
++        CHECK(gOps.votes.size()==2 && gOps.votes.back().second==0xfffe010bu);
++        for(unsigned i=0;i<16;++i)step(900);
++        CHECK(gOps.votes.size()==2);
++        step(500);
++        CHECK(gOps.votes.size()==3 && gOps.votes.back().second==0x8000010bu);
++        for(unsigned i=0;i<3;++i)step(1000);
++        CHECK(gOps.votes.size()==3);
++        gOps.fail["perfVote"]=kIOReturnIOError;
++        step(1000);
++        CHECK(dcvs.stats().voteFailures==1 && !recovery.pending());
++        for(unsigned i=0;i<63;++i)step(1000);
++        CHECK(gOps.count("perfVote")==4);
++        step(1000);
++        CHECK(gOps.votes.size()==4 && gOps.votes.back().second==0xfffe010bu);
++        for(unsigned i=0;i<8;++i) {
++            gEnv.now+=16000000;
++            dcvs.serviceTick(gEnv.now);
++        }
++        CHECK(gOps.votes.size()==5 && gOps.votes.back().second==0x10bu);
++        dcvs.setAcd(false);
++        dcvs.serviceTick(gEnv.now);
++        CHECK(dcvs.level()<14 && gOps.votes.size()==6);
++        gOps.fail["perfVote"]=kIOReturnNotResponding;
++        for(unsigned i=0;i<8 && !recovery.pending();++i)step(1000);
++        CHECK(dcvs.stats().voteTimeouts==1 && recovery.pending());
++    }
++}
++
+ int main()
+ {
++    testBandwidthRefresh();
+     testOppMaxPublication();
+     testFullTableAndAcd();

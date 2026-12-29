@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 
 static NSString *src=@R"msl(
@@ -35,7 +36,9 @@ kernel void offset_features(constant uint4 &shape [[buffer(0)]],device const flo
 }
 )msl";
 
-int main() {
+int main(int argc,char **argv) {
+    const bool odd=argc==2 && !std::strcmp(argv[1],"--odd");
+    if (argc!=1 && !odd) return 64;
     @autoreleasepool {
         auto dev=MTLCreateSystemDefaultDevice();
         auto q=[dev newCommandQueue];
@@ -50,7 +53,9 @@ int main() {
                 if (bias && format!=2) continue;
                 for (unsigned width:{736u,1184u,352u,2080u}) {
                     unsigned k=width+(format && width!=736 ? 5 : 0);
-                    const unsigned n=k>2000 ? 417 : 1337+k/4;
+                    // 31 complete stripes plus a prefix exercise the HVX
+                    // tail and the final row outside a power-of-two extent.
+                    const unsigned n=odd ? 997 : k>2000 ? 417 : 1337+k/4;
                     // Exercise the same pipeline on different layouts and strides.
                     // Include both endpoints of signed int8 and varying block scales.
                     auto weight=[](unsigned i){return int((i*17+i/23+7)%256)-128;};

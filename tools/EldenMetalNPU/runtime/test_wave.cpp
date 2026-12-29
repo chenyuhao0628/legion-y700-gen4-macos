@@ -31,6 +31,22 @@ struct Fake {
     }
 };
 
+// A wired driver must leave the stream empty until the last valid
+// descriptor, even if submission is cancelled after a malformed tile.
+void partialWave() {
+    Relay q;
+    int peer=q.channel.openTestPair();
+    assert(peer>=0);
+    q.registered=q.shared=true;
+    q.count=2;
+    assert(q.post(0,ELDEN_QFULL));
+    assert(!q.post(1,ELDEN_QFULL|ELDEN_QSAME_W));
+    char v;
+    assert(recv(peer,&v,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    assert(q.drain() && !q.count && !q.registered);
+    assert(recv(peer,&v,1,0)==0);
+    close(peer);
+}
 void pairs(bool wired) {
     Relay q;
     Fake dma;
@@ -149,6 +165,7 @@ int main() {
     signedDigits();
     vectorWave();
     reject();
+    partialWave();
     pairs(false);
     pairs(true);
     for (unsigned t=0;t<65536;++t) {

@@ -1428,7 +1428,7 @@ summary = "GPU-only generation and complete queue residence can both occur durin
 enforcement = "automated_guard"
 guards = [
   "tools/EldenMetalNPU/native/test_ring.cpp::token:assert(!ring.submit(4,out) && !ring.take(out))",
-  "tools/EldenMetalNPU/runtime/check_queue.py::token:batch.verify(policy, slots, phases, mode)",
+  "tools/EldenMetalNPU/runtime/check_queue.py::token:batch.verify(policy, slots, phases, mode, bands)",
   "tools/EldenMetalNPU/runtime/test_panels.cpp::token:assert(model.partition(p)==0)",
   "tests/test_metal_queue.py::token:test_kernel_samples",
 ]

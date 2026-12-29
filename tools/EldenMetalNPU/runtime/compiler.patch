@@ -17,9 +17,146 @@
      if (c->isNullValue()) return filled(t, true);
      if (t->isAggregateType()) {
          Value v;
+--- a/compiler/builtins.cpp
++++ b/compiler/builtins.cpp
+@@ -555,22 +555,42 @@
+     const unsigned size = c.immediate(Size), piece = std::min<unsigned>(size & -size, std::min<unsigned>(c.immediate(Alignment), 4));
+     auto *element = llvm::ArrayType::get(llvm::IntegerType::get(c.call.getContext(), 8 * piece), size / piece);
+     auto word = [&](unsigned i) { return nir_u2u32(b, c.def(i)); };
+-    auto at = [&](unsigned pointer, nir_def *place) {
+-        auto *first = c.t.deref(c.operand(pointer), element, piece);
+-        nir_def *n = nir_iadd(b, nir_imul(b, nir_channel(b, place, 1), word(pointer + 1)), nir_channel(b, place, 0));
+-        return nir_build_deref_ptr_as_array(b, first, nir_u2uN(b, n, first->def.bit_size));
+-    };
+-    nir_def *tile = word(TargetTile), *held = word(SourceTile), *width = nir_channel(b, tile, 0);
++    nir_def *tile = word(TargetTile), *held = word(SourceTile), *offset = word(Offset);
++    nir_def *width = nir_channel(b, tile, 0), *total = nir_imul(b, width, nir_channel(b, tile, 1));
+     nir_def *running = nir_channel(b, nir_ballot(b, 4, 32, nir_imm_true(b)), 0), *threads = nir_bit_count(b, running);
+     nir_def *rank = nir_bit_count(b, nir_iand(b, running, lowBits(b, lane(b), 32)));
+-    nir_def *left = nir_usub_sat(b, nir_imul(b, width, nir_channel(b, tile, 1)), rank);
+-    c.t.repeat(nir_udiv(b, nir_iadd(b, left, nir_iadd_imm(b, threads, -1)), threads), [&](nir_def *n) {
+-        n = nir_iadd(b, nir_imul(b, n, threads), rank);
+-        nir_def *place = nir_vec2(b, nir_umod(b, n, width), nir_udiv(b, n, width));
+-        nir_def *from = nir_iadd(b, place, word(Offset));
+-        if (c.immediate(Clamped)) from = nir_umin(b, nir_imax_imm(b, from, 0), nir_iadd_imm(b, held, -1));
+-        Value x = c.t.choose(nir_ball(b, nir_ult(b, from, held)), element, [&] { return c.t.load(at(Source, from), element, 0); }, c.t.zero(element));
+-        c.t.store(at(Target, place), element, x, 0);
++    const bool clamped = c.immediate(Clamped);
++    const auto *origin = dyn_cast<llvm::Constant>(c.operand(Offset));
++    const bool whole = origin && origin->isNullValue() && c.operand(SourceTile) == c.operand(TargetTile);
++    nir_def *nonempty = clamped ? nir_ball(b, nir_ine_imm(b, held, 0)) : nullptr;
++    // Walk the linear index itself. Its stride is the number of participating lanes, including
++    // in a partial group. Saturation keeps the last advance from wrapping on very large tiles.
++    auto *cursor = nir_local_variable_create(b->impl, glsl_uint_type(), "tileIndex");
++    nir_store_var(b, cursor, rank, 1);
++    c.t.repeatWhile([&] { return nir_ult(b, nir_load_var(b, cursor), total); }, [&] {
++        nir_def *n = nir_load_var(b, cursor), *row = nir_udiv(b, n, width);
++        // n = row * width + column. For packed rows the correction folds to zero.
++        auto at = [&](unsigned pointer, nir_def *index) {
++            auto *first = c.t.deref(c.operand(pointer), element, piece);
++            return nir_build_deref_ptr_as_array(b, first, nir_u2uN(b, index, first->def.bit_size));
++        };
++        auto linear = [&](unsigned pitch) { return nir_iadd(b, n, nir_imul(b, row, nir_isub(b, word(pitch), width))); };
++        Value x;
++        if (whole && !clamped) {
++            x = c.t.load(at(Source, linear(SourceRow)), element, 0);
++        } else {
++            nir_def *column = nir_isub(b, n, nir_imul(b, row, width));
++            nir_def *from = nir_iadd(b, nir_vec2(b, column, row), offset);
++            if (clamped) from = nir_umin(b, nir_imax_imm(b, from, 0), nir_iadd_imm(b, held, -1));
++            // Clamping proves both coordinates valid unless the source has an empty dimension.
++            nir_def *valid = clamped ? nonempty : nir_ball(b, nir_ult(b, from, held));
++            x = c.t.choose(valid, element, [&] {
++                nir_def *index = nir_iadd(b, nir_imul(b, nir_channel(b, from, 1), word(SourceRow)), nir_channel(b, from, 0));
++                return c.t.load(at(Source, index), element, 0);
++            }, c.t.zero(element));
++        }
++        c.t.store(at(Target, linear(TargetRow)), element, x, 0);
++        nir_store_var(b, cursor, nir_uadd_sat(b, n, threads), 1);
+     });
+     return {nir_iadd_imm(b, c.t.zero(c.call.getType()).def, 1)};
+ }
 --- a/compiler/matrix.cpp
 +++ b/compiler/matrix.cpp
-@@ -119,7 +119,9 @@
+@@ -84,26 +84,64 @@
+     auto *b = c.b();
+     c.t.stage.threadExecutionWidth = simdgroupThreads;
+     const unsigned threads = 2 * pairs, size = pairs * width, rows = size / threads, own = nir_component_mask(width);
+-    // Lane n of the row is element width * pair ^ n: pair ^ 1 is the thread beside this one, and pair ^ 2 eight further.
+-    std::vector<nir_def *> blocks{left, nir_quad_swap_horizontal(b, left)};
+-    for (unsigned n = 2; n < pairs; ++n) blocks.push_back(nir_shuffle_xor(b, blocks[n - 2], nir_imm_int(b, 8)));
+-    for (nir_def *&block : blocks) block = open(block, 0);
+-    const Place place(b);
+-    nir_def *wanted = nir_ixor(b, place.row, nir_ishl_imm(b, place.pair, util_logbase2(width)));          // lane k from lane k ^ wanted
++    // The row's columns are reordered by row ^ (pair * width). Keep
++    // packed words intact until after exchange, including in render passes.
++    const bool local = c.t.entry.stage == shader::Stage::Compute && !c.t.isTile() &&
++                       left->num_components == width * rows && right->num_components == width * rows;
++    if (local && pairs > 2) c.t.hasMatrixRows = true;
++    const bool grouped = local && pairs > 2 && c.t.groupMatrixRows;
++    const Place place(b);
++    nir_def *wanted = nir_ixor(b, place.row, nir_ishl_imm(b, place.pair, util_logbase2(width)));
++    // Invocation bits are r2,p1,r1,r0,p0. In the grouped expansion test
++    // the needed XOR bits directly instead of forming both coordinates.
++    auto *lane = nir_load_subgroup_invocation(b);
++    auto reverse = [&](unsigned bit) {
++        if (!grouped) return nir_test_mask(b, wanted, bit);
++        if (bit < width) return nir_test_mask(b, lane, bit << 1);
++        if (bit == width) return nir_test_mask(b, nir_ixor(b, lane, nir_ushr_imm(b, lane, width == 2 ? 2 : 4)), 1);
++        return nir_test_mask(b, width == 2 ? nir_ixor(b, lane, nir_ushr_imm(b, lane, 1)) : lane, 8);
++    };
++    auto swap = [&](nir_def *v, unsigned bit) {
++        unsigned swapped[NIR_MAX_VEC_COMPONENTS];
++        for (unsigned n = 0; n < v->num_components; ++n) swapped[n] = n ^ bit;
++        return nir_bcsel(b, reverse(bit), nir_swizzle(b, v, swapped, v->num_components), v);
++    };
++    if (local) {
++        left = open(left, 0);
++        right = open(right, 1);
++        for (unsigned bit = 1; bit < width; bit <<= 1) left = swap(left, bit);
++    }
++    std::vector<nir_def *> blocks{left};
++    if (!grouped) {
++        blocks.push_back(nir_quad_swap_horizontal(b, left));
++        for (unsigned n = 2; n < pairs; ++n) blocks.push_back(nir_shuffle_xor(b, blocks[n - 2], nir_imm_int(b, 8)));
++        if (!local) for (nir_def *&block : blocks) block = open(block, 0);
++    }
+     nir_def *orders[2], *sums[2];
+     for (unsigned r = 0; r < rows; ++r) {
+         nir_def *lanes[16];
+-        for (unsigned n = 0; n < size; ++n) lanes[n] = nir_channel(b, blocks[n / width], r * width + n % width);
+-        orders[r] = nir_vec(b, lanes, size);
+-        for (unsigned bit = 1; bit < size; bit <<= 1) {
+-            unsigned swapped[16];
+-            for (unsigned n = 0; n < size; ++n) swapped[n] = n ^ bit;
+-            orders[r] = nir_bcsel(b, nir_test_mask(b, wanted, bit), nir_swizzle(b, orders[r], swapped, size), orders[r]);
++        const unsigned count = width * blocks.size();
++        for (unsigned n = 0; n < count; ++n) lanes[n] = nir_channel(b, blocks[n / width], r * width + n % width);
++        auto *part = nir_vec(b, lanes, count);
++        for (unsigned bit = local ? width : 1; bit < size; bit <<= 1) {
++            if (grouped) {
++                // Each constant XOR changes only the next pair bit. Its
++                // peer has made the same ordering decisions so far.
++                auto *peer = nir_shuffle_xor(b, part, nir_imm_int(b, bit == width ? 1 : 8));
++                for (unsigned n = 0; n < bit; ++n) {
++                    lanes[n] = nir_channel(b, part, n);
++                    lanes[n + bit] = nir_channel(b, peer, n);
++                }
++                part = nir_vec(b, lanes, 2 * bit);
++            }
++            part = swap(part, bit);
+         }
++        orders[r] = part;
+         sums[r] = nir_channels(b, sum, own << r * width);
+     }
+     for (unsigned k = 0; k < threads; ++k) {
+-        nir_def *held = open(k ? nir_shuffle_xor(b, right, nir_imm_int(b, (k & 3) << 1 | (k & 4) << 2)) : right, 1);
++        nir_def *held = k ? nir_shuffle_xor(b, right, nir_imm_int(b, (k & 3) << 1 | (k & 4) << 2)) : right;
++        if (!local) held = open(held, 1);
+         for (unsigned h = 0; h < rows; ++h)
+             for (unsigned r = 0; r < rows; ++r)
+                 sums[r] = add(sums[r], nir_channel(b, orders[r], k + h * threads), nir_channels(b, held, own << h * width));
+@@ -119,7 +157,9 @@
  template <unsigned pairs> Value multiplyPairs(const Call &c) {
      auto *b = c.b();
      llvm::Type *types[] = {c.operand(0)->getType(), c.operand(1)->getType(), c.operand(2)->getType(), c.call.getType()};
@@ -30,3 +167,103 @@
      auto *between = halves ? types[0] : llvm::Type::getFloatTy(c.call.getContext());
      nir_def *left = convertFloat(b, c.def(0), types[0], between), *right = convertFloat(b, c.def(1), types[1], between), *sum = convertFloat(b, c.def(2), types[2], between);
      sum = product(c, pairs, 2, left, right, sum, [](nir_def *x, int) { return x; }, [&](auto... x) { return addFloats(b, x...); });
+--- a/compiler/translator.h
++++ b/compiler/translator.h
+@@ -86,6 +86,9 @@
+     Translator(const EntryPoint &, const llvm::Module &, const shader::CompileKey &, const nir_shader_compiler_options *);
+     ~Translator();
+     Translation run();
++
++    // A compile-local choice. Neither flag is part of the shader ABI.
++    bool groupMatrixRows = false, hasMatrixRows = false;
+
+     // What builtin emitters use.
+     nir_builder b{};
+--- a/compiler/machine_code.h
++++ b/compiler/machine_code.h
+@@ -6,6 +6,10 @@
+ struct tu_compiler;
+
+ namespace compiler {
++
++struct ComputeCost {
++    unsigned waves = 0, capacity = 0, instructions = 0, maxThreads = 0;
++};
+
+ class CodeGenerator {
+ public:
+@@ -16,7 +20,7 @@
+     // Consumes the shaders of one Metal stage, in pipeline order: one, or vertex, tessellation control and evaluation. Appends the
+     // code of each and completes the header. A maxTotalThreads of zero leaves the limit of a threadgroup open. Returns how often the code
+     // reaches private memory.
+-    unsigned generate(std::vector<nir_shader *> shaders, const shader::CompileKey &, unsigned maxTotalThreads, shader::CompiledStage &, std::vector<uint8_t> &code);
++    unsigned generate(std::vector<nir_shader *> shaders, const shader::CompileKey &, unsigned maxTotalThreads, shader::CompiledStage &, std::vector<uint8_t> &code, ComputeCost *cost = nullptr);
+
+ private:
+     struct State;
+--- a/compiler/machine_code.cpp
++++ b/compiler/machine_code.cpp
+@@ -106,7 +106,7 @@
+
+ }  // namespace
+
+-unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::CompileKey &key, unsigned maxTotalThreads, shader::CompiledStage &stage, std::vector<uint8_t> &code) {
++unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::CompileKey &key, unsigned maxTotalThreads, shader::CompiledStage &stage, std::vector<uint8_t> &code, ComputeCost *cost) {
+     auto &compiler = state->compiler;
+     nir_shader *nir[MESA_SHADER_STAGES]{};
+     tu_shader_key keys[MESA_SHADER_STAGES]{};
+@@ -166,6 +166,10 @@
+     }
+     const unsigned accesses = best.failed ? 0 : best.privateAccesses();
+     const auto *kernel = best.failed ? nullptr : best.stages[MESA_SHADER_COMPUTE];
++    if (kernel && cost) {
++        const auto &info = kernel->variant->info;
++        *cost = {info.max_waves > 0 ? unsigned(info.max_waves) : 0u, state->info.max_waves, info.instrs_count, stage.maxTotalThreads};
++    }
+     const bool asksTurnip = kernel && kernel->variant->const_state->num_driver_params;
+     best.free(compiler);
+     if (best.failed) throw Refusal("The GPU's compiler does not take this function");
+--- a/compiler/compiler.cpp
++++ b/compiler/compiler.cpp
+@@ -99,13 +99,18 @@
+     struct Reply {
+         std::vector<uint8_t> bytes;
+         unsigned privateAccesses;
++        ComputeCost cost{};
++        bool matrixRows = false;
+     };
+     shader::CompileKey dispatched = key;               // by an encoder
+     if (key.stage == shader::Stage::Compute) dispatched.takesCommands = 0;
+-    auto translate = [&] {
+-        auto [stages, vertices, stage] = Translator(entry, *module, dispatched, state->generator.options()).run();
++    auto translate = [&](bool grouped = false) {
++        Translator translator(entry, *module, dispatched, state->generator.options());
++        translator.groupMatrixRows = grouped;
++        auto [stages, vertices, stage] = translator.run();
+         Reply reply{std::vector<uint8_t>(sizeof stage)};
+-        reply.privateAccesses = state->generator.generate(std::move(stages), dispatched, entry.maxTotalThreads, stage, reply.bytes);
++        reply.privateAccesses = state->generator.generate(std::move(stages), dispatched, entry.maxTotalThreads, stage, reply.bytes, &reply.cost);
++        reply.matrixRows = translator.hasMatrixRows;
+         if (vertices) {
+             shader::CompileKey drawn = dispatched;
+             drawn.takesCommands = 1;                   // each of its draws is a command
+@@ -117,6 +122,19 @@
+         return reply;
+     };
+     Reply reply = translate();
++    // Try one alternate schedule only for direct compute kernels limited
++    // to half the device's waves or fewer. Keep the original on failure,
++    // more private traffic, lower occupancy or a smaller dispatch limit.
++    if (reply.matrixRows && !key.takesCommands && reply.cost.waves && reply.cost.waves * 2 <= reply.cost.capacity) {
++        try {
++            Reply trial = translate(true);
++            if (trial.privateAccesses <= reply.privateAccesses && trial.cost.waves >= reply.cost.waves &&
++                trial.cost.maxThreads >= reply.cost.maxThreads && trial.cost.instructions < reply.cost.instructions)
++                reply = std::move(trial);
++        } catch (const Refusal &) {
++            // The first translation is already complete.
++        }
++    }
+     if (reply.privateAccesses && indexesVariables(*module)) {
+         for (auto &function : *module)
+             if (!function.isDeclaration()) unrollLoops(function);

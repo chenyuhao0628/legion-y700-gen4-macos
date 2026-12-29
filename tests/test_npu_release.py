@@ -91,11 +91,15 @@ class NPURelease(unittest.TestCase):
             root = Path(td)
             objects = root / 'new'
             objects.mkdir()
-            for name in ('Sm8750Sensors', 'CdspProbe', 'Sm8750Scm'):
+            for name in ('Sm8750Sensors', 'CdspProbe', 'Sm8750Scm', 'A830Dcvs'):
                 (objects / (name + '.o')).write_bytes(b'object')
             native = root / 'native-kexts'
             (native / 'Sm8750Sensors').mkdir(parents=True)
             (native / 'ErhaiAdsp').mkdir()
+            gpu = native / 'Sm8750Gpu'
+            (gpu / 'coalesced').mkdir(parents=True)
+            for folder in (gpu, gpu / 'coalesced'):
+                (folder / 'A830Dcvs.o').write_bytes(b'original')
             paths = native / 'ErhaiAdsp/objects.json'
             paths.write_text('["/build/native-kexts/ErhaiAdsp/Sm8750Scm.o"]')
             libs = native / 'ErhaiAdsp.json'
@@ -105,6 +109,9 @@ class NPURelease(unittest.TestCase):
                 check.assert_called_once()
                 with self.assertRaisesRegex(ValueError, 'already contains'):
                     install_objects(root, objects)
+            for folder in (gpu, gpu / 'coalesced'):
+                self.assertEqual((folder / 'A830Dcvs.o').read_bytes(), b'object')
+            self.assertFalse((native / 'ErhaiAdsp/A830Dcvs.o').exists())
             self.assertEqual(len(json.loads(paths.read_text())), 2)
             self.assertEqual(json.loads(libs.read_text())['libraries'],
                              {'existing': '1', 'org.erhai.driver.ARMPlatformStandIn': '1.0.0'})

@@ -4220,10 +4220,16 @@ index 00000000..e44a091f
 +    return 0;
 +}
 diff --git a/drivers/soc/frametrace/FrameTrace.h b/drivers/soc/frametrace/FrameTrace.h
-index e5e2858d..5ba58be7 100644
+index e5e2858d..0690bdd5 100644
 --- a/drivers/soc/frametrace/FrameTrace.h
 +++ b/drivers/soc/frametrace/FrameTrace.h
-@@ -66,7 +66,7 @@ struct ErhaiTraceRing {
+@@ -25,3 +25,4 @@
+   kErhaiTraceGpuFrame = 7,        // a: MHz, b: us the GPU worked on a frame, c: us it had until the display needed the frame
+-  // 8..15: free for GPU kinds
++  kErhaiTraceGpuBw = 8,          // a: DCVS bw request, b: provider IOReturn, c: level | refresh << 8 | M7 support at init << 9 | busy permille << 16
++  // 9..15: free for GPU kinds
+   // Display ring (NativeGopDisplay, 16..31)
+@@ -66,7 +67,7 @@ struct ErhaiTraceRing {
  
  static inline __attribute__((always_inline)) bool erhaiTraceOn(const ErhaiTraceRing *ring)
  {

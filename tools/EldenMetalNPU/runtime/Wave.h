@@ -95,6 +95,7 @@ struct Relay {
     Client channel;
     Arena arena;
     bool shared=false,registered=false;
+    uint64_t session=0;
     uint8_t *base=nullptr;
     uint64_t serial=0;
     unsigned count=0,sent=0,received=0;
@@ -120,6 +121,7 @@ struct Relay {
                 drain();
                 return false;
             }
+            ++session;
             registered=true;
         }
         count=n;
@@ -128,12 +130,29 @@ struct Relay {
     }
     bool post(unsigned j,unsigned bits) {
         if ((eldenVectorValid(bits) && (!shared || count!=1)) || j!=sent || j>=count) return false;
-        Request r{waveMagic,count};
         Tile t{bits};
+        if (!t.valid(j,tiles[0])) return false;
+        Request r{waveMagic,count};
         auto write=[&](void *p,size_t n){return transfer(channel.stream(),p,n,true);};
-        if (!t.valid(j,tiles[0]) || (!j && !write(&r,sizeof r)) ||
-            !write(&t,sizeof t) || (!shared && !t.inputs(payload(j),write))) return false;
-        tiles[sent++]=t;
+        if (shared) {
+            // The producer has fenced every slot. Preserve the existing
+            // byte stream so an installed daemon needs no protocol change.
+            // Never publish a partial wave on a local validation error.
+            tiles[j]=t;
+            if (j+1==count) {
+                struct Header { Request request; Tile list[ELDEN_QSLOTS]; };
+                static_assert(offsetof(Header,list)==sizeof(Request));
+                Header header{r,{}};
+                std::copy_n(tiles,count,header.list);
+                if (!write(&header,sizeof(Request)+count*sizeof(Tile))) return false;
+            }
+        } else {
+            // Staged peers interleave payloads with descriptors.
+            if ((!j && !write(&r,sizeof r)) || !write(&t,sizeof t) ||
+                !t.inputs(payload(j),write)) return false;
+            tiles[j]=t;
+        }
+        ++sent;
         return true;
     }
     bool pop(uint64_t (&v)[ELDEN_QFIELDS]) {

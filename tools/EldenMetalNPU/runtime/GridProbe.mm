@@ -57,7 +57,8 @@ int main(int argc,char **argv) {
     @autoreleasepool {
         const bool bench=argc==2 && !strcmp(argv[1],"--bench");
         const bool step=argc==2 && !strcmp(argv[1],"--step");
-        if (argc!=1 && !bench && !step) return 64;
+        const bool reuse=argc==2 && !strcmp(argv[1],"--reuse");
+        if (argc!=1 && !bench && !step && !reuse) return 64;
         using Clock=std::chrono::steady_clock;
         using namespace elden::compute;
         constexpr unsigned n=431,m=1859,k=896;
@@ -83,13 +84,21 @@ int main(int argc,char **argv) {
         auto *thirdData=static_cast<const float *>(third.contents);
         auto *sumData=static_cast<const float *>(sum.contents);
         for (unsigned i=0;i<m*k;i++) wData[i]=Half(int(i/k%5)-2);
-        for (int round=0;step ? getchar()=='+' : round<(bench?10:4);round++) {
-            const int sign=!bench && !step && round==2?-1:1;
-            unsigned parity=bench || step ? round%2 : 0;
+        for (int round=0;step ? getchar()=='+' : round<(bench||reuse?10:4);round++) {
+            const int sign=!bench && !step && !reuse && round==2?-1:1;
+            unsigned parity=bench || reuse || step ? round%2 : 0;
             for (unsigned i=0;i<n*k;i++) xData[i]=Half(sign*((i/k+parity)%2+1.f)/4.f);
             for (id<MTLBuffer> dest in @[out,second,third,sum]) memset(dest.contents,0xff,dest.length);
             auto start=Clock::now();
             auto cb=[queue commandBuffer];
+            // Mutate a weight outside the overlap. A pointer-only cache
+            // passes the guard but fails the exhaustive check below.
+            if (reuse && round==4) wData[m*k-1]+=Half(4);
+            if (reuse && round==7) {
+                auto blit=[cb blitCommandEncoder];
+                [blit fillBuffer:w range:NSMakeRange((m*k-2)*2,4) value:0];
+                [blit endEncoding];
+            }
             auto enc=[cb computeCommandEncoder];
             [enc setComputePipelineState:p];
             [enc setBytes:&l length:sizeof l atIndex:0];
@@ -97,10 +106,19 @@ int main(int argc,char **argv) {
             [enc setBuffer:x offset:0 atIndex:2];
             [enc setThreadgroupMemoryLength:8192 atIndex:0];
             for (id<MTLBuffer> dest in @[out,second,third]) {
+                // A short independent projection stays on the GPU.
+                unsigned cols=m;
+                if (reuse && dest!=out) {
+                    cols=128;
+                    Layout small=l;
+                    small.columns=cols;
+                    small.weightVolume=small.weightPlane=cols*k*2;
+                    [enc setBytes:&small length:sizeof small atIndex:0];
+                }
                 [enc setBuffer:dest offset:0 atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((n+31)/32,(m+63)/64,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                [enc dispatchThreadgroups:MTLSizeMake((n+31)/32,(cols+63)/64,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
             }
-            const unsigned count=n*m;
+            const unsigned count=n*(reuse ? 128 : m);
             [enc setComputePipelineState:consume];
             [enc setBuffer:out offset:0 atIndex:0];
             [enc setBuffer:second offset:0 atIndex:1];
@@ -115,12 +133,26 @@ int main(int argc,char **argv) {
             if (cb.status!=MTLCommandBufferStatusCompleted) return 4;
             for (unsigned i=0;i<n*m;i++) {
                 float expected=(sign*int(k)/4)*(int((i/m+parity)%2)+1)*(int(i%m%5)-2)+(sign<0?3:0);
+                if (reuse) {
+                    if (round>=4 && i%m==m-1) {
+                        float change=round>=7 ? -2.f*(int((m-1)%5)-2) : 4.f;
+                        expected+=change*(int((i/m+parity)%2)+1)/4.f;
+                    }
+                    if (outData[i]!=expected) return 6;
+                    if (i<count) {
+                        float small=(int(k)/4)*(int((i/128+parity)%2)+1)*(int(i%128%5)-2);
+                        if (secondData[i]!=small || thirdData[i]!=small ||
+                            sumData[i]!=expected+2*small) return 7;
+                    }
+                    continue;
+                }
                 if (outData[i]!=expected ||
                     secondData[i]!=expected ||
                     thirdData[i]!=expected ||
                     sumData[i]!=3*expected) return 5;
             }
             printf("PASS grid round=%d elements=%u tensors=3 sum=ok\n",round,n*m);
+            if (reuse) printf("REUSE round=%d ms=%.5f\n",round,elapsed);
             if (step) fflush(stdout);
             if (bench && round>=2) printf("GRID round=%d ms=%.5f\n",round,elapsed);
         }

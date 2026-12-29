@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <algorithm>
+#include "Stream.h"
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,12 @@ inline bool profileEligible(bool matrix) {
 // to the compositor, or to an application that didn't select the trial.
 enum class Mode { Default, GPU, Audit, Serial, Fixed, Parallel };
 inline Mode mode() {
+#ifdef ELDEN_GPU_PROFILE
+    return Mode::GPU;
+#elif defined(ELDEN_ISOLATED_COMPARE)
+    static const bool gpuOnly=std::getenv("TEST_GPU_ONLY")!=nullptr;
+    if (gpuOnly) return Mode::GPU;
+#endif
 #ifdef ELDEN_NPU_RELEASE
     // A root-owned listener is published only after a real queue self-test.
     // Never cache the setting for the lifetime of a Metal device.
@@ -80,7 +87,6 @@ inline bool apart(const void *a,uint64_t na,const void *b,uint64_t nb) {
     return x<y ? y-x>=na : x-y>=nb;
 }
 
-constexpr unsigned tile=1024, height=tile/2, group=64;
 enum class Format { Q8, Half };
 struct Product {
     unsigned rows,columns,depth,first,gpuColumns;
@@ -90,15 +96,92 @@ struct Product {
     uint8_t *y;
     // Lifetime tied to the retained compute pipeline.
     std::atomic<int> *qualification;
+    bool halfOutput=false;
+    // A tall dense array retains a complete GPU prefix along Y. x and
+    // y point to the suffix. Only that bounded suffix lives in DMA.
+    unsigned rowBase=0;
+    // Multiple equal-height bands reuse the same packet addresses.
+    // A banded grid may start at row zero and still needs a Y witness.
+    unsigned bands=1;
+    StreamPlan stream() const {return {bands,columns,depth};}
+    bool streaming() const {return halfOutput && (bands>1 || stream().packets()>ELDEN_QSLOTS);}
+    bool splitRows() const {return rowBase || streaming();}
+    unsigned gpuRows() const {return splitRows() ? rowBase+group : rows;}
+    unsigned prefixGroupsInput() const {return splitRows() ? gpuRows() : gpuColumns;}
     uint64_t elements() const { return uint64_t(rows)*(columns-gpuColumns); }
 };
-// Adjacent dispatches may share read-only inputs. No output may alias
-// any other operand, even across two different suballocations of a heap.
-inline bool independent(const Product &a,const Product &b) {
+// A single bounded, process-local panel. Only the current retained
+// resource may be read. Old addresses are keys, never dereferenced.
+// The packed bytes live in slots zero and one, the exact comparison image in
+// unused slot three. Any other queue use consumes a generation.
+struct WeightView {
+    const uint8_t *source;
+    unsigned stride,rows,depth,layout;
+    size_t size() const {return size_t(stride)*rows;}
+    bool operator==(const WeightView &v) const {
+        return source==v.source && stride==v.stride && rows==v.rows &&
+               depth==v.depth && layout==v.layout;
+    }
+};
+struct WeightMemo {
+    WeightView last{};
+    uint64_t generation=0;
+    bool ready=false;
+    unsigned samples=0,skip=0;
+    uint64_t packUs=0,spentUs=0,savedUs=0;
+    bool candidate(WeightView v,uint64_t epoch) const {
+        return v.source && v.size() && v.size()<=(4u<<20) && generation &&
+               generation+1==epoch && last==v;
+    }
+    bool matches(WeightView v,uint64_t epoch,const void *shadow) const {
+        return ready && candidate(v,epoch) && !memcmp(shadow,v.source,v.size());
+    }
+    void observe(WeightView v,uint64_t epoch,void *shadow,bool hit) {
+        // Admit on the second use only. Streaming weights never copy.
+        bool same=candidate(v,epoch);
+        if (!same) *this={};
+        ready=same && !skip;
+        if (skip) --skip;
+        if (ready && !hit) memcpy(shadow,v.source,v.size());
+        last=v;
+        generation=epoch;
+    }
+    // Exact validation can cost more than a new GPU pack. Compare
+    // measured activation, validation and snapshot costs to an actual
+    // full conversion. Back off for this key, then sample again.
+    bool account(bool checked,bool hit,uint64_t gpuUs,uint64_t cpuUs) {
+        if (!hit && gpuUs) packUs=gpuUs;
+        if (!ready || !packUs) return false;
+        spentUs+=cpuUs;
+        if (!checked) return false;
+        if (hit) {
+            savedUs+=packUs;
+            spentUs+=gpuUs;
+        }
+        if (++samples<8) return false;
+        if (spentUs>=savedUs) {
+            ready=false;
+            skip=32;
+        }
+        samples=0;
+        savedUs=spentUs=0;
+        return !ready;
+    }
+};
+// Serial encoders only. Check all cross-node read/write hazards even
+// for suballocations. Inputs need not be the same to run independently.
+inline bool canOverlap(const Product &a,const Product &b) {
     uint64_t ay=4ull*a.rows*a.columns,by=4ull*b.rows*b.columns;
-    return a.x==b.x && a.format==b.format && a.rows==b.rows && a.scalar==b.scalar && a.depth==b.depth &&
-        apart(a.y,ay,b.y,by) && apart(a.y,ay,b.w,uint64_t(b.columns)*b.weightStride) &&
-        apart(b.y,by,a.w,uint64_t(a.columns)*a.weightStride);
+    return apart(a.y,ay,b.y,by) &&
+        apart(a.y,ay,b.w,uint64_t(b.columns)*b.weightStride) &&
+        apart(a.y,ay,b.x,uint64_t(b.rows)*b.depth*b.scalar) &&
+        apart(b.y,by,a.w,uint64_t(a.columns)*a.weightStride) &&
+        apart(b.y,by,a.x,uint64_t(a.rows)*a.depth*a.scalar);
+}
+// Skipping an input conversion additionally requires identical inputs.
+inline bool independent(const Product &a,const Product &b) {
+    return a.x==b.x && a.format==b.format && a.rows==b.rows &&
+        a.scalar==b.scalar && a.depth==b.depth && canOverlap(a,b);
 }
 
 inline bool plan(const Layout &l, Span w,Span x,Span y,unsigned gx,unsigned gy, Product &p,bool companion=false,bool ring=false) {
@@ -136,6 +219,7 @@ inline bool plan(const Layout &l, Span w,Span x,Span y,unsigned gx,unsigned gy, 
 struct Balance {
     std::atomic<uint64_t> estimate{0};
     std::atomic<unsigned> skipped{0};
+    std::atomic<unsigned> witnessUs{0};
     struct Costs {
         double gpu,packet;
         static double volume(const Product &p,unsigned cols) {
@@ -155,7 +239,7 @@ struct Balance {
         const auto pair=estimate.load(std::memory_order_relaxed);
         return {double(pair>>32),double(uint32_t(pair))};
     }
-    void sample(const Product &p,unsigned cols,uint64_t gpuUs,uint64_t serviceUs) {
+    void sample(const Product &p,unsigned cols,uint64_t gpuUs,uint64_t serviceUs,bool shortPrefix=false) {
         if (!gpuUs || !serviceUs || !cols) return;
         const Costs c=readCosts();
         auto smooth=[](double prior,double value) -> uint64_t {
@@ -165,7 +249,13 @@ struct Balance {
             double v=prior ? prior+rate*(value-prior) : value;
             return uint64_t(std::clamp(v+0.5,1.,1.e8));
         };
-        const auto g=smooth(c.gpu,gpuUs/Costs::volume(p,cols));
+        // A narrow NDArray witness is dominated by fixed dispatch
+        // latency. Extrapolating it to every column can make the full
+        // GPU several times slower on paper. Price the check separately
+        // and keep the calibrated full-grid rate for the comparison.
+        const bool witness=p.halfOutput && !p.rowBase && cols*4<p.columns;
+        if (witness) witnessUs=unsigned(smooth(witnessUs.load(),double(gpuUs)));
+        const auto g=(witness || shortPrefix) && c.gpu ? uint64_t(c.gpu) : smooth(c.gpu,gpuUs/Costs::volume(p,cols));
         const auto h=smooth(c.packet,double(serviceUs)/((p.depth+tile-1)/tile));
         estimate.store((g<<32)|h,std::memory_order_relaxed);
         skipped.store(0,std::memory_order_relaxed);
@@ -178,9 +268,105 @@ struct Balance {
     // The conversion runs on the GPU, so charge it even if the DSP is idle.
     std::atomic<unsigned> conversionUs{250},fenceUs{180},occupancy{0};
     static unsigned chunks(const Product &p) {return (p.depth+tile-1)/tile;}
-    unsigned partition(Product &p) {
+    // The ordinary suffix plan is always available. Extend it backwards
+    // only after validating the original full operand spans in arrayProduct.
+    // Measure one full GPU dispatch before using the first banded result.
+    std::atomic<int> bandsQualified{0},wideQualified{0},carryQualified{0};
+    std::atomic<int> &streamState(StreamPlan plan) {
+        return plan.parts()>ELDEN_QSLOTS ? carryQualified :
+            plan.panels()*plan.parts()>ELDEN_QSLOTS ? wideQualified : bandsQualified;
+    }
+    std::atomic<unsigned> bandRate{0},bandOverhead{0};
+    unsigned rowBands(const Product &p,unsigned count) {
+        if (!count || count>StreamPlan::maxPackets) return 1;
+        const unsigned limit=std::min(1+p.rowBase/height,StreamPlan::maxPackets/count);
+        const StreamPlan plan{limit,p.columns,p.depth};
+        if (!p.halfOutput || p.rows!=height || p.bands!=1 || p.rowBase%32 || p.first ||
+            !plan.valid() || count!=p.stream().packets() || streamState(plan).load()<0)
+            return 1;
+        auto c=readCosts();
+        if (const auto measured=bandRate.load()) c.gpu=measured;
+        if (!c.gpu || !c.packet) return limit;
+        // Only the first wave overlaps the GPU prefix. Column groups
+        // and long inner products each have their own measured round trip.
+        const unsigned waves=plan.waves()/limit;
+        const double first=c.packet*plan.at(0).slots();
+        const double service=c.packet*(count+occupancy.load()/1000.);
+        const double overhead=std::max(double(waves)*bandOverhead.load(),
+            double(count)*conversionUs.load()+double(waves)*fenceUs.load());
+        unsigned result=1;
+        double best=0;
+        for (unsigned b=1;b<=limit;b++) {
+            Product local=p;
+            local.rows=p.rowBase-(b-1)*height+group;
+            const double prefix=c.duration(local,p.columns);
+            const double elapsed=std::max(prefix,first)-first+b*(service+overhead);
+            if (b==1 || elapsed<best*0.96) {result=b;best=elapsed;}
+        }
+        return result;
+    }
+    void extendRows(Product &p,unsigned count) {
+        const unsigned b=rowBands(p,count);
+        if (b==1) return;
+        const unsigned rewind=(b-1)*height;
+        p.bands=b;
+        p.rowBase-=rewind;
+        if (p.x) p.x-=2ull*rewind*p.depth;
+        p.y-=2ull*rewind*p.columns;
+    }
+    void observeBands(const Product &p,bool audit,unsigned slots,uint64_t gpuUs,
+                      uint64_t service,uint64_t elapsed) {
+        if (!gpuUs || !service || !slots || !elapsed || !p.streaming()) return;
+        Product local=p;
+        local.rows=audit ? p.rowBase+p.bands*height : p.gpuRows();
+        const unsigned parts=chunks(p);
+        if (audit || local.rows>=height) {
+            const double rate=gpuUs/Costs::volume(local,p.columns);
+            const double prior=bandRate.load();
+            bandRate=unsigned(std::clamp((prior ? 0.75*prior+0.25*rate : rate)+0.5,1.,1.e8));
+        }
+        // A short witness cannot predict full GPU throughput. The
+        // completed packets still measure the current DSP service rate.
+        sample(local,p.columns,gpuUs,service*parts/(slots*p.bands),local.rows<height);
+        if (audit) return;
+        const auto plan=p.stream();
+        const auto first=service*plan.at(0).slots()/plan.packets();
+        const auto critical=std::max(gpuUs,first)+service-first;
+        const auto residual=elapsed>critical ? (elapsed-critical)/plan.waves() : 0;
+        const auto prior=bandOverhead.load();
+        bandOverhead=unsigned(std::min<uint64_t>(1000000,prior ? (3*prior+residual)/4 : residual));
+    }
+    unsigned partition(Product &p,bool serialGrid=false) {
         unsigned k=chunks(p);
         auto costs=readCosts();
+        if (p.halfOutput) {
+            // Dense half outputs support either a whole grid or a row
+            // suffix. Do not price a column split that cannot be encoded.
+            const unsigned count=k*((p.columns+tile-1)/tile);
+            const bool parallel=mode()==Mode::Parallel;
+            if (p.first || !count) return 0;
+            if (count>ELDEN_QSLOTS && (!parallel || !serialGrid || p.rows!=height ||
+                !p.stream().valid() || streamState(p.stream()).load()<0)) return 0;
+            if (parallel && serialGrid) extendRows(p,count);
+            if (parallel && costs.gpu && costs.packet) {
+                Product full=p,local=p;
+                full.rows=p.rowBase+p.rows*p.bands;
+                local.rows=p.gpuRows();
+                const auto plan=p.stream();
+                if (p.streaming()) {
+                    if (const auto rate=bandRate.load()) costs.gpu=rate;
+                }
+                double prefix=costs.duration(local,p.splitRows() ? p.columns : group);
+                if (!p.splitRows()) prefix=std::max(prefix,double(witnessUs.load()));
+                const double first=plan.at(0).slots()*costs.packet;
+                const double remote=(plan.packets()+occupancy.load()/1000.)*costs.packet;
+                const double overhead=std::max(plan.packets()*double(conversionUs.load())+plan.waves()*double(fenceUs.load()),
+                    p.streaming() ? double(plan.waves())*bandOverhead.load() : 0.);
+                const double total=std::max(prefix,first)-first+remote+overhead;
+                if (total>=costs.duration(full,p.columns)*0.98 && skipped.fetch_add(1)%32!=31) return 0;
+            }
+            return count;
+        }
         // Audit the widest admissible suffix, including every inner
         // panel. Serial is the same assignment without GPU overlap.
         if (mode()==Mode::Audit || mode()==Mode::Serial || !costs.packet || !costs.gpu) {
@@ -208,6 +394,17 @@ struct Balance {
         p.first=first;
         p.gpuColumns=first+group;
         return count*k;
+    }
+    // Retain a full HMX result when its measured cost leaves headroom
+    // for a GPU verification group and queue jitter. Keep partial splits
+    // available when compute or transport has become the bottleneck.
+    bool whole(const Product &p,unsigned count) const {
+        if (!count || p.first || count!=chunks(p)*((p.columns+tile-1)/tile)) return false;
+        const auto c=readCosts();
+        if (!c.gpu || !c.packet) return false;
+        double service=(count+occupancy.load()/1000.)*c.packet;
+        double time=std::max(c.duration(p,group),service)+count*double(conversionUs.load())+fenceUs.load();
+        return time<c.duration(p,p.columns)*0.80;
     }
     // Shorten the last packet in units of one GPU threadgroup. Only use
     // idle prefix time, with headroom for jitter as the suffix gets cheaper.
@@ -465,3 +662,6 @@ struct Comparison {
 } // namespace elden::compute
 #include "Planes.h"
 #include "NativeGrid.h"
+#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
+#include "Graph.h"
+#endif
