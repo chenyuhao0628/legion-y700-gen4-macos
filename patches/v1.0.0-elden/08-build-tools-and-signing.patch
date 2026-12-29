@@ -779,7 +779,7 @@ index 016ebff..d43c010 100644
      add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
      add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index c346a6c3..b1e90c28 100644
+index c346a6c..97327a3 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
 @@ -205,11 +205,12 @@ def display_driver():
@@ -823,6 +823,14 @@ index c346a6c3..b1e90c28 100644
                     ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=camera / 'Sm8750Camera.json')
  
  
+@@ -377,6 +384,7 @@ def storage_group(persistent=False):
+     # drivers/common, like the storage drivers: the same stamp (tools/build storage_version) covers it.
+     software_aes()
+     run(sys.executable, DRIVERS / 'common/boot-mailbox/compile.py')
++    run(sys.executable, DRIVERS / 'common/fairplay/compile.py')
+ 
+ 
+ def run_group(name):
 diff --git a/tools/build-support/tablet.py b/tools/build-support/tablet.py
 index 7e08b08..b115bd7 100644
 --- a/tools/build-support/tablet.py
