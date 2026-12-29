@@ -140,3 +140,7 @@ checks were informed by Qualcomm's optimization guide and sample code.
 https://docs.qualcomm.com/doc/80-NB295-11/80-NB295-11_REV_C_Qualcomm_Snapdragon_Mobile_Platform_Opencl_General_Programming_and_Optimization.pdf
 https://github.com/SnapdragonGameStudios/adreno-gpu-vulkan-code-sample-framework/blob/main/samples/cooperative_matrix/README.md
 https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/OPENCL.md
+
+DataKeep (tools/DataKeep/f2fs-resize.c) is derived from the hackios-xnu-kernel project's tools/android/f2fs-resize.c.
+The snapshot-shared DataKeep wrapper and documentation were adapted for TB322FC/elden; see docs/PRESERVE_DATA_COEXIST.zh.md.
+BSD-2-Clause-Patent.
