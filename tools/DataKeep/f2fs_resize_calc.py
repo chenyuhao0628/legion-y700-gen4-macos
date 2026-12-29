@@ -10,7 +10,7 @@
 
 公式（参考 hackios-xnu-kernel/tools/userdata-carve.py）：
   slack        = block_count - (main_blkaddr + main_segments * blocks_per_seg)
-  new_segments = (part_blocks - main_blkaddr) // blocks_per_seg
+  new_segments = (part_blocks - slack - main_blkaddr) // blocks_per_seg   # reserve slack so new_block_count <= part_blocks
   ioctl_target = main_blkaddr + new_segments * blocks_per_seg   # 传给 F2FS_IOC_RESIZE_FS 的 4K 块数
   new_block_count = ioctl_target + slack                          # 内核缩容后的 block_count
 要求：ioctl_target 是 blocks_per_seg 的整数倍；new_block_count <= part_blocks；new_segments < main_segments。
@@ -53,7 +53,10 @@ def main():
     slack = bc - (mb + ms * k)
     if slack < 0:
         raise SystemExit(f"数据异常：slack={slack} < 0（block_count/main_blkaddr/main_segments 不一致）")
-    new_segs = (args.part_blocks - mb) // k
+    new_segs = (args.part_blocks - slack - mb) // k
+    if new_segs <= 0:
+        print("FAIL: new main segment count <= 0 (part_blocks too small or slack too large)")
+        return 1
     ioctl_target = mb + new_segs * k
     new_bc = ioctl_target + slack
 

@@ -94,7 +94,7 @@ adb reboot   # 重启后再次验证；并确认 /sdcard 数据、应用可正�
 
 ### 3.6 boot_a：Stage0 混合引导 + AVB 签名
 
-- 用 `scripts/elden_multiboot.py hook-boot` 或 `stage`（`--esp-shim` + `--esp-fd` + `--stage0` + 原厂 `--android-boot` + `--avb-key`）生成 `boot-elden-multiboot-signed.img`：Stage0 + BootShim/UEFI + 原厂 Android 内核，AOSP testkey 签名，`rollback_index=1738713600`。
+- 用 `scripts/elden_multiboot.py hook-boot` 或 `stage`（`--esp-shim` + `--esp-fd` + `--stage0` + 原厂 `--android-boot` + `--avb-key`；`hook-boot` 子命令对应参数名是 `--android` 而不是 `--android-boot`）生成 `boot-elden-multiboot-signed.img`：Stage0 + BootShim/UEFI + 原厂 Android 内核，AOSP testkey 签名，`rollback_index=1738713600`。
 - 验证：`python3 scripts/elden-sign-boot.py verify <img>` → `signature_valid`、`payload_hash_valid` 为 true；`elden_multiboot.py inspect-boot <img>` → `passed: true`。
 - 9008 QDL 只刷 `boot_a`（LUN4，start_sector 113318，24576 sectors）。
 - 可选：自定义启动横幅（本机做法）——把 `erhai-esp.fd` 的 SEC 字符串 `Project Silicium for %a %a` 改为 `Project Silicium for Y700`（独立副本，原预编译包不改），再走上面 stage 流程；本机 boot_a sha256 `1ccb471d…1282aad`。

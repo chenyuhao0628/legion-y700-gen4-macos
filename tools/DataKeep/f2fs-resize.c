@@ -8,7 +8,7 @@
  * for a size it must refuse (one block more than there is): EINVAL means it has, ENOTTY not.
  *
  * Built without any C library (raw system calls), for adb's root shell:
- *   tools/android/build.sh
+ *   tools/DataKeep/build.sh (build.sh)
  */
 typedef unsigned long u64;
 
@@ -76,7 +76,13 @@ main(int argc, char **argv)
 				say("f2fs-resize: BLOCKS is a number of 4 KB blocks\n");
 				return 2;
 			}
-			blocks = blocks * 10 + (u64)(*p - '0');
+			u64 d = (u64)(*p - '0');
+			if (blocks > (0xffffffffffffffffUL - d) / 10) {
+				say("f2fs-resize: BLOCKS overflows 64-bit\
+");
+				return 2;
+			}
+			blocks = blocks * 10 + d;
 		}
 	}
 	fd = sys(56, AT_FDCWD, (long)argv[1], O_RDONLY_DIRECTORY, 0);   /* openat */
