@@ -557,6 +557,8 @@ run_cxx wifi_assoc_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrive
 run_cxx wifi_sta_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp
 run_cxx wifi_ps_dtim_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
 run_cxx wifi_perf_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
+run_cxx wifi_tso_lro_host -pthread -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/wifi_tso_lro_host.cpp
+run_cxx wifi_eht_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/wifi_eht_host.cpp
 
 # --- Section B: Display / DPU / NativeGopDisplay suites (all 17 run-host.sh binaries) ---
 run_cxx display_density -Idrivers/soc/gpu -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/tests/density.cpp
