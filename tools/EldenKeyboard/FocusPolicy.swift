@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+import Foundation
+
 // Called only for devices advertising a keyboard HID collection.
 func isExternalKeyboard(transport: String, product: String, vendor: Int, device: Int) -> Bool {
     // The touch injector itself advertises a USB keyboard.
@@ -183,5 +185,201 @@ enum UnicodeTextChunker {
             i = end
         }
         return out
+    }
+}
+
+/// Event-driven focus cadence policy: replaces unconditional 150 ms polling with
+/// AXObserver/NSWorkspace/IOHIDManager callbacks plus an adaptive low-frequency
+/// safety sweep (or 0 Hz pause when sleeping, locked, disabled, or external-suppressed).
+struct FocusSchedulePolicy: Equatable {
+    static let eventDebounce: Double = 0.025
+    static let returnCheckDelay: Double = 0.060
+    static let untrustedBackoff: Double = 1.5
+    static let observerActiveVisible: Double = 0.45
+    static let observerActiveHidden: Double = 1.2
+    static let observerWebPending: Double = 0.30
+    static let fallbackNoObserver: Double = 0.25
+
+    static func sweepInterval(
+        sleeping: Bool,
+        screenLocked: Bool,
+        autoEnabled: Bool,
+        panelVisible: Bool,
+        axTrusted: Bool,
+        externalConnected: Bool,
+        observerAttached: Bool,
+        webPending: Bool
+    ) -> Double? {
+        if sleeping || screenLocked { return nil }
+        if !autoEnabled && !panelVisible { return nil }
+        if !axTrusted { return untrustedBackoff }
+        if externalConnected && !panelVisible { return nil }
+        if !observerAttached { return fallbackNoObserver }
+        if webPending { return observerWebPending }
+        return panelVisible ? observerActiveVisible : observerActiveHidden
+    }
+}
+
+/// Kernel-atomic per-user exclusive file lock (`flock`) for single-instance launches.
+/// Serializes overlapping launches in the kernel so exactly one instance survives,
+/// automatically releases on crash/exit, supports `--replace-pid` restarts, and
+/// leaves `--preview-t9` processes completely isolated.
+final class SingleInstanceLock: @unchecked Sendable {
+    enum AcquireResult {
+        case acquired(SingleInstanceLock)
+        case alreadyHeld
+        case unavailable
+    }
+
+    private let guardLock = NSLock()
+    private var fd: Int32
+
+    private init(fd: Int32) { self.fd = fd }
+
+    deinit { release() }
+
+    func release() {
+        guardLock.lock()
+        let cur = fd
+        fd = -1
+        guardLock.unlock()
+        if cur >= 0 {
+            _ = flock(cur, LOCK_UN)
+            close(cur)
+        }
+    }
+
+    static func defaultPath(uid: uid_t = getuid()) -> String {
+        let base = NSTemporaryDirectory()
+        let sep = base.hasSuffix("/") ? "" : "/"
+        return "\(base)\(sep)org.elden.EldenKeyboard.\(uid).lock"
+    }
+
+    static func acquire(
+        path: String = defaultPath(),
+        waitTimeout: TimeInterval = 0,
+        pollIntervalUs: useconds_t = 20_000
+    ) -> AcquireResult {
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return .unavailable }
+        let deadline = waitTimeout > 0 ? (Date().timeIntervalSinceReferenceDate + waitTimeout) : 0
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                _ = ftruncate(fd, 0)
+                var pidStr = "\(getpid())\n"
+                _ = pidStr.withUTF8 { buf in
+                    pwrite(fd, buf.baseAddress, buf.count, 0)
+                }
+                return .acquired(SingleInstanceLock(fd: fd))
+            }
+            let err = errno
+            if err == EINTR { continue }
+            guard err == EWOULDBLOCK || err == EAGAIN else {
+                close(fd)
+                return .unavailable
+            }
+            if waitTimeout <= 0 || Date().timeIntervalSinceReferenceDate >= deadline {
+                close(fd)
+                return .alreadyHeld
+            }
+            usleep(pollIntervalUs)
+        }
+    }
+}
+
+/// Single-instance launch guard compatible with intentional in-app restarts (`--replace-pid`)
+/// and isolated `--preview-t9` preview processes.
+struct SingleInstancePolicy: Equatable {
+    enum LaunchAction: Equatable {
+        case run
+        case forwardAndExit(show: Bool)
+    }
+
+    static let replacePidFlag = "--replace-pid"
+    static let previewFlag = "--preview-t9"
+    static let replaceWaitTimeout: TimeInterval = 5.0
+
+    static func replacedPid(in arguments: [String]) -> Int32? {
+        guard let idx = arguments.firstIndex(of: replacePidFlag),
+              arguments.indices.contains(idx + 1),
+              let pid = Int32(arguments[idx + 1]), pid > 0 else { return nil }
+        return pid
+    }
+
+    static func isPreviewLaunch(arguments: [String]) -> Bool {
+        arguments.contains(previewFlag)
+    }
+
+    static func wantsShow(arguments: [String]) -> Bool {
+        arguments.contains("--show") || !arguments.contains("--background")
+    }
+
+    /// Serialized single-instance gate backed by `SingleInstanceLock`:
+    /// - `--preview-t9` never contends for the normal instance lock.
+    /// - `--replace-pid <pid>` waits up to `replaceTimeout` for the departing instance
+    ///   to release its exclusive lock before taking over.
+    /// - Concurrent normal launches serialize atomically in the kernel so exactly one
+    ///   process wins and every losing process forwards and exits.
+    static func acquireOrForward(
+        arguments: [String],
+        lockPath: String = SingleInstanceLock.defaultPath(),
+        replaceTimeout: TimeInterval = replaceWaitTimeout
+    ) -> (action: LaunchAction, lock: SingleInstanceLock?) {
+        if isPreviewLaunch(arguments: arguments) {
+            return (.run, nil)
+        }
+        let wait = replacedPid(in: arguments) != nil ? replaceTimeout : 0
+        switch SingleInstanceLock.acquire(path: lockPath, waitTimeout: wait) {
+        case .acquired(let lock):
+            return (.run, lock)
+        case .alreadyHeld:
+            return (.forwardAndExit(show: wantsShow(arguments: arguments)), nil)
+        case .unavailable:
+            return (.run, nil)
+        }
+    }
+}
+
+/// Rate-limits repeated blocking AXObserver attachment attempts for a PID whose
+/// accessibility server rejected or failed registration, keeping the main actor responsive.
+struct ObserverRetryGate: Equatable {
+    static let defaultBackoff: Double = 5.0
+    private(set) var failedPid: Int32 = 0
+    private(set) var retryAfter: Double = 0
+
+    func shouldAttempt(pid: Int32, now: Double) -> Bool {
+        !(failedPid == pid && now < retryAfter)
+    }
+
+    mutating func recordFailure(pid: Int32, now: Double, backoff: Double = defaultBackoff) {
+        failedPid = pid
+        retryAfter = now + backoff
+    }
+
+    mutating func recordSuccess() {
+        reset()
+    }
+
+    mutating func reset() {
+        failedPid = 0
+        retryAfter = 0
+    }
+}
+
+/// Validates that an asynchronous AX focus probe completion still belongs to the
+/// exact frontmost application and epoch that initiated the sample.
+struct FocusSampleGuard: Equatable {
+    static func accepts(
+        ticket: Int,
+        currentEpoch: Int,
+        sampledPid: Int32,
+        targetPid: Int32?,
+        frontmostPid: Int32?,
+        sleeping: Bool,
+        screenLocked: Bool
+    ) -> Bool {
+        guard ticket == currentEpoch, !sleeping, !screenLocked else { return false }
+        guard let targetPid, let frontmostPid else { return false }
+        return sampledPid == targetPid && sampledPid == frontmostPid
     }
 }

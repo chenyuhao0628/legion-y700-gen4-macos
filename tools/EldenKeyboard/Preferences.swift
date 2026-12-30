@@ -128,22 +128,31 @@ struct Preferences: Codable, Equatable {
 }
 
 @MainActor final class KeyboardState: ObservableObject {
-    private static func loadPreferences() -> Preferences {
-        var p = savedPreferences()
-        p.addStarterKeys()
-        return p
+    nonisolated static func loadPreferences(from defaults: UserDefaults = .standard) -> Preferences {
+        var loaded = savedPreferences(from: defaults)
+        loaded.addStarterKeys()
+        return loaded
     }
-    private static func savedPreferences() -> Preferences {
-        let defaults = UserDefaults.standard
+    private nonisolated static func savedPreferences(from defaults: UserDefaults) -> Preferences {
+        var loaded: Preferences
         if let data = defaults.data(forKey: "Typing.v2"),
-           let prefs = try? JSONDecoder().decode(Preferences.self, from: data) { return prefs }
-        guard let data = defaults.data(forKey: "Typing.v1"),
-              var old = try? JSONDecoder().decode(Preferences.self, from: data) else { return Preferences() }
-        // Move only the unchanged default toolbar. Preserve a user's pinned actions.
-        if old.order == Preferences.tools && old.hidden == Preferences.oldHidden {
-            old.hidden = Preferences().hidden
+           let prefs = try? JSONDecoder().decode(Preferences.self, from: data) {
+            loaded = prefs
+        } else if let data = defaults.data(forKey: "Typing.v1"),
+                  var old = try? JSONDecoder().decode(Preferences.self, from: data) {
+            // Move only the unchanged default toolbar. Preserve a user's pinned actions.
+            if old.order == Preferences.tools && old.hidden == Preferences.oldHidden {
+                old.hidden = Preferences().hidden
+            }
+            loaded = old
+        } else {
+            loaded = Preferences()
         }
-        return old
+        // Honor external AutoShowOnFocus toggles written by EldenStatus while stopped.
+        if let externalAuto = defaults.object(forKey: "AutoShowOnFocus") as? Bool {
+            loaded.auto = externalAuto
+        }
+        return loaded
     }
     // A preview has its own output and does not persist layout changes.
     @Published var previewText: String?
@@ -528,7 +537,7 @@ struct KeyboardSettings: View {
                             ForEach(Board.allCases, id: \.self) { Text($0.rawValue) }
                         }
                         Toggle("触屏全拼显示数字行", isOn: $model.prefs.numberRow).disabled(model.board != .touch)
-                        Toggle("聚焦输入框时自动显示", isOn: $model.prefs.auto)
+                        Toggle("点击输入框自动弹出键盘", isOn: $model.prefs.auto)
                         HStack {
                             Button("打开辅助功能设置…") { model.action?("授权") }
                             Spacer()

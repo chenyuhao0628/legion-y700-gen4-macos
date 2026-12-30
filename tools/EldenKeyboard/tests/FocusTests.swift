@@ -212,4 +212,157 @@ extension TypingTests {
         }
         print("PASS key clicks stop on lock, display sleep, disable and idle")
     }
+
+    static func checkEventDrivenPolicies() {
+        // FocusSchedulePolicy: 0 Hz when sleeping, locked, disabled+hidden, or external+hidden.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: true, screenLocked: false, autoEnabled: true, panelVisible: true,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: false) == nil)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: true, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: false) == nil)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: false, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: false, webPending: false) == nil)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: true, observerAttached: true, webPending: false) == nil)
+        // Untrusted AX backs off to 1.5 s instead of 150 ms polling.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: false, externalConnected: false, observerAttached: false, webPending: false)
+            == FocusSchedulePolicy.untrustedBackoff)
+        // Attached AXObserver lowers idle sweep to 1.2 s hidden / 0.45 s visible / 0.30 s web-pending.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: false)
+            == FocusSchedulePolicy.observerActiveHidden)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: true,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: false)
+            == FocusSchedulePolicy.observerActiveVisible)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: true)
+            == FocusSchedulePolicy.observerWebPending)
+        // Manual show with external keyboard still samples secure input while visible.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: true,
+            axTrusted: true, externalConnected: true, observerAttached: true, webPending: false)
+            == FocusSchedulePolicy.observerActiveVisible)
+        // Missing observer falls back to 250 ms polling.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: false, webPending: false)
+            == FocusSchedulePolicy.fallbackNoObserver)
+
+        // SingleInstancePolicy + SingleInstanceLock: atomic serialization eliminates concurrent
+        // double-exit races, isolates --preview-t9, and supports --replace-pid takeover.
+        let lockPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("elden-kbd-lock-\(UUID().uuidString).lock").path
+        defer { try? FileManager.default.removeItem(atPath: lockPath) }
+
+        // 1. Concurrent overlapping launches: exactly 1 wins, all others forward and exit.
+        final class LaunchResults: @unchecked Sendable {
+            private let lock = NSLock()
+            var winners = [SingleInstanceLock]()
+            var forwardedShows = 0
+            func record(_ res: (action: SingleInstancePolicy.LaunchAction, lock: SingleInstanceLock?)) {
+                lock.lock()
+                switch res.action {
+                case .run:
+                    if let lk = res.lock { winners.append(lk) }
+                case .forwardAndExit(let show):
+                    if show { forwardedShows += 1 }
+                }
+                lock.unlock()
+            }
+        }
+        let results = LaunchResults()
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            results.record(SingleInstancePolicy.acquireOrForward(arguments: ["--show"], lockPath: lockPath))
+        }
+        precondition(results.winners.count == 1 && results.forwardedShows == 7)
+
+        // 2. Background duplicate forwards without show; explicit --show with --background shows.
+        let bgDup = SingleInstancePolicy.acquireOrForward(arguments: ["--background"], lockPath: lockPath)
+        precondition(bgDup.action == .forwardAndExit(show: false) && bgDup.lock == nil)
+        let bgShowDup = SingleInstancePolicy.acquireOrForward(arguments: ["--background", "--show"], lockPath: lockPath)
+        precondition(bgShowDup.action == .forwardAndExit(show: true) && bgShowDup.lock == nil)
+
+        // 3. --preview-t9 never contends with the normal instance lock.
+        let previewLaunch = SingleInstancePolicy.acquireOrForward(arguments: ["--preview-t9"], lockPath: lockPath)
+        precondition(previewLaunch.action == .run && previewLaunch.lock == nil)
+
+        // 4. --replace-pid times out cleanly when an unrelated instance keeps holding the lock.
+        let replaceTimeout = SingleInstancePolicy.acquireOrForward(
+            arguments: ["--replace-pid", "100"], lockPath: lockPath, replaceTimeout: 0.06
+        )
+        precondition(replaceTimeout.action == .forwardAndExit(show: true) && replaceTimeout.lock == nil)
+
+        // 5. --replace-pid waits for the departing instance to release and takes over cleanly.
+        let holder = results.winners[0]
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) {
+            holder.release()
+        }
+        let takeover = SingleInstancePolicy.acquireOrForward(
+            arguments: ["--replace-pid", "100"], lockPath: lockPath, replaceTimeout: 2.0
+        )
+        precondition(takeover.action == .run && takeover.lock != nil)
+        takeover.lock?.release()
+
+        // 6. Once released, a fresh normal launch acquires immediately.
+        let fresh = SingleInstancePolicy.acquireOrForward(arguments: [], lockPath: lockPath)
+        precondition(fresh.action == .run && fresh.lock != nil)
+        fresh.lock?.release()
+
+        // ObserverRetryGate throttles repeated blocking AXObserver attachment on the same PID.
+        var retryGate = ObserverRetryGate()
+        precondition(retryGate.shouldAttempt(pid: 42, now: 10.0))
+        retryGate.recordFailure(pid: 42, now: 10.0, backoff: 5.0)
+        precondition(!retryGate.shouldAttempt(pid: 42, now: 10.25))
+        precondition(!retryGate.shouldAttempt(pid: 42, now: 14.99))
+        precondition(retryGate.shouldAttempt(pid: 42, now: 15.0))
+        precondition(retryGate.shouldAttempt(pid: 99, now: 10.25))
+        retryGate.reset()
+        precondition(retryGate.shouldAttempt(pid: 42, now: 10.25))
+
+        // FocusSampleGuard: switching app A (pid 10) -> app B (pid 20) rejects A's in-flight completion
+        // both via epoch mismatch and via captured sampledPid != targetPid/frontmostPid.
+        precondition(FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 10, frontmostPid: 10,
+            sleeping: false, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 6, sampledPid: 10, targetPid: 20, frontmostPid: 20,
+            sleeping: false, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 20, frontmostPid: 20,
+            sleeping: false, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 10, frontmostPid: 20,
+            sleeping: false, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 10, frontmostPid: 10,
+            sleeping: true, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 10, frontmostPid: 10,
+            sleeping: false, screenLocked: true))
+
+        // External AutoShowOnFocus override (e.g. written by EldenStatus while stopped)
+        // must take precedence over stale Typing.v2 payload on load.
+        let suite = "org.elden.EldenKeyboard.test.\(UUID().uuidString)"
+        if let testDefaults = UserDefaults(suiteName: suite) {
+            defer { testDefaults.removePersistentDomain(forName: suite) }
+            var stored = Preferences()
+            stored.auto = true
+            testDefaults.set(try? JSONEncoder().encode(stored), forKey: "Typing.v2")
+            testDefaults.set(false, forKey: "AutoShowOnFocus")
+            let loadedOff = KeyboardState.loadPreferences(from: testDefaults)
+            precondition(loadedOff.auto == false)
+            testDefaults.set(true, forKey: "AutoShowOnFocus")
+            let loadedOn = KeyboardState.loadPreferences(from: testDefaults)
+            precondition(loadedOn.auto == true)
+        }
+        print("PASS event-driven focus schedule and atomic single-instance policies")
+    }
 }

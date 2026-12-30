@@ -10,6 +10,7 @@ struct WebAccessibility {
     private(set) var chromium = false
     private var prepared = false
     private var retryAfter: TimeInterval = 0
+    var isPending: Bool { !prepared }
 
     static func hasChromiumFramework(_ bundle: URL?) -> Bool {
         guard let root = bundle?.appendingPathComponent("Contents/Frameworks"),
@@ -213,6 +214,7 @@ enum SpotlightPanel {
 struct FocusProbe {
     private var web = WebAccessibility()
     var isChromium: Bool { web.chromium }
+    var isWebPending: Bool { web.isPending }
 
     mutating func sample(_ pid: pid_t, bundle: URL?, auto: Bool) -> InputFocus<AXUIElement> {
         if auto, let search = SpotlightPanel.visibleOwner() {
