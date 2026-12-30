@@ -1,5 +1,49 @@
+diff --git a/firmware/boot-manager/BootHandoff.h b/firmware/boot-manager/BootHandoff.h
+index 438c4c2..e3dfbbd 100644
+--- a/firmware/boot-manager/BootHandoff.h
++++ b/firmware/boot-manager/BootHandoff.h
+@@ -152,6 +152,7 @@ static inline int boot_darwin_record_attempt(const struct boot_guard_io *io, int
+ struct boot_menu_decision {
+     unsigned    default_index;
+     int         menu_countdown_sec; /* <0 waits in the menu, 0 boots at once, >0 counts down */
++    int         charger_wait;       /* Wait for explicit input before running the menu. */
+     const char *notice;             /* NULL if none */
+ };
+ 
+@@ -245,9 +246,17 @@ static inline const char *boot_target_id(stage0_u32 target)
+  * be cleared (avoiding a fastboot loop) or when the user held a volume key to
+  * enter the boot menu.
+  */
++/* A volume key held through Stage 0 already requested the normal menu. */
++static inline int boot_handoff_charger_wait(const struct stage0_record *handoff)
++{
++    return handoff && handoff->boot_mode == STAGE0_MODE_CHARGER &&
++           !(handoff->flags & (STAGE0_HF_HAVE_ANDROID | STAGE0_HF_FORCE_MENU)) &&
++           !(handoff->keys & STAGE0_KEY_VOL_MASK) && handoff->target != STAGE0_ID_MENU;
++}
++
+ static inline int boot_handoff_wants_fastboot(const struct stage0_record *handoff)
+ {
+-    if (!handoff) {
++    if (!handoff || boot_handoff_charger_wait(handoff)) {
+         return 0;
+     }
+     if ((handoff->flags & STAGE0_HF_REQ_CLEAR_ERR) != 0U) {
+@@ -318,8 +327,11 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
+     d.default_index      = (entry_count > 0U && current_default < entry_count) ? current_default : 0U;
+     d.menu_countdown_sec = current_countdown_sec;
+     d.notice             = (const char *)0;
++    d.charger_wait       = boot_handoff_charger_wait(handoff);
+ 
+-    if (handoff) {
++    if (d.charger_wait) {
++        d.menu_countdown_sec = -1;
++    } else if (handoff) {
+         boot_apply_request(&d, entry_ids, entry_count, handoff);
+     }
+     if (guard && entry_count > 0U) {
 diff --git a/firmware/boot-manager/ErhaiBootBridge.c b/firmware/boot-manager/ErhaiBootBridge.c
-index 7809bab..b010168 100644
+index 7809bab..5990b22 100644
 --- a/firmware/boot-manager/ErhaiBootBridge.c
 +++ b/firmware/boot-manager/ErhaiBootBridge.c
 @@ -266,6 +266,22 @@ UINTN ErhaiGetResumeCountdownSec(CONST UNIXNU_CONFIG *Config)
@@ -122,6 +166,22 @@ index 7809bab..b010168 100644
  STATIC stage0_u32 ProbeInstalledOs(
      CONST UNIXNU_CONFIG *Config,
      BOOLEAN HaveAndroid,
+@@ -441,6 +547,7 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
+ 
+     CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
+     if (Ids == NULL) {
++        Config->ChargerWait = mHandoffSeen && boot_handoff_charger_wait(&Handoff);
+         return;
+     }
+     for (UINTN i = 0; i < Config->EntryCount; ++i) {
+@@ -451,6 +558,7 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
+         (int)Config->Timeout, mHandoffSeen ? &Handoff : NULL, &mGuard, mHasMacosPrev ? 1 : 0);
+     FreePool(Ids);
+ 
++    Config->ChargerWait  = Decision.charger_wait != 0;
+     Config->DefaultIndex = Decision.default_index;
+     Config->Timeout      = (INTN)Decision.menu_countdown_sec;
+     if (Decision.notice != NULL) {
 diff --git a/firmware/boot-manager/ErhaiTouch.c b/firmware/boot-manager/ErhaiTouch.c
 index 3181b2b..f59bf71 100644
 --- a/firmware/boot-manager/ErhaiTouch.c
@@ -1190,10 +1250,10 @@ index a4dfefa..26b95d6 100644
  
 diff --git a/firmware/boot-manager/UiMinimal.c b/firmware/boot-manager/UiMinimal.c
 new file mode 100644
-index 0000000..7dd72f6
+index 0000000..9ebc2bd
 --- /dev/null
 +++ b/firmware/boot-manager/UiMinimal.c
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,659 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Minimalist monochrome EN/ZH graphical boot picker & settings renderer for UniXNU (`theme = "minimal"`). */
 +#include "Internal.h"
@@ -1837,8 +1897,24 @@ index 0000000..7dd72f6
 +{
 +  return gMinimalStr[mMinLang][MINIMAL_STR_SET_SAVE_ERR];
 +}
++
++VOID
++UniXNUUiMinimalDrawCharger (IN UNIXNU_UI *Ui, IN CONST CHAR16 *Title, IN CONST CHAR16 *Hint)
++{
++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black = MPIX (0, 0, 0);
++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Fg    = MPIX (0xB4, 0xB4, 0xB4);
++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Dim   = MPIX (0x6E, 0x6E, 0x6E);
++  if (!UniXNUUiMinimalIsActive (Ui))
++    return;
++  UINTN  Tw = MinMeasureText (MinimalFontMd, Title);
++  UINTN  Hw = MinMeasureText (MinimalFontSm, Hint);
++  MinDrawTextFont (Ui->Gop, MinimalFontMd, (Tw < mMinLay.w) ? (INTN)((mMinLay.w - Tw) / 2) : 0,
++                   (INTN)(mMinLay.h / 2 - MINIMAL_FONT_MD_HEIGHT), mMinLay.w, Title, Fg, Black);
++  MinDrawTextFont (Ui->Gop, MinimalFontSm, (Hw < mMinLay.w) ? (INTN)((mMinLay.w - Hw) / 2) : 0,
++                   (INTN)(mMinLay.h / 2 + 16), mMinLay.w, Hint, Dim, Black);
++}
 diff --git a/firmware/boot-manager/UiPicker.c b/firmware/boot-manager/UiPicker.c
-index 996c932..0335bc8 100644
+index 996c932..60eded2 100644
 --- a/firmware/boot-manager/UiPicker.c
 +++ b/firmware/boot-manager/UiPicker.c
 @@ -16,8 +16,13 @@ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mPal[] = {
@@ -1916,7 +1992,44 @@ index 996c932..0335bc8 100644
    }
  }
  
-@@ -179,10 +217,25 @@ STATIC CONST CHAR16 *SlotLabel (CONST UNIXNU_CONFIG *Cfg, UINTN Idx, UINTN *Icon
+@@ -113,18 +151,32 @@ STATIC VOID DrawText (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, UINTN
+   }
+ }
+ 
+-STATIC VOID DrawBand (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN Y, CONST CHAR16 *S,
+-                      EFI_GRAPHICS_OUTPUT_BLT_PIXEL Fg)
++STATIC VOID DrawCenteredText (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN Y, CONST CHAR16 *S,
++                              EFI_GRAPHICS_OUTPUT_BLT_PIXEL Fg, EFI_GRAPHICS_OUTPUT_BLT_PIXEL Bg)
+ {
+-  FillRect (Gop, 0, Y, mLay.w, PICKER_FONT_HEIGHT + 8, mPal[C_BG]);
+   if (S != NULL && *S != 0) {
+     UINTN  W = 0;
+     for (CONST CHAR16 *p = S; *p != 0; ++p)
+       W += FindGlyph (*p)->Adv;
+-    DrawText (Gop, (W < mLay.w) ? (mLay.w - W) / 2 : 0, Y + 4, mLay.w, S, Fg, mPal[C_BG]);
++    DrawText (Gop, (W < mLay.w) ? (mLay.w - W) / 2 : 0, Y, mLay.w, S, Fg, Bg);
+   }
+ }
+ 
++STATIC VOID DrawBand (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN Y, CONST CHAR16 *S,
++                      EFI_GRAPHICS_OUTPUT_BLT_PIXEL Fg)
++{
++  FillRect (Gop, 0, Y, mLay.w, PICKER_FONT_HEIGHT + 8, mPal[C_BG]);
++  DrawCenteredText (Gop, Y + 4, S, Fg, mPal[C_BG]);
++}
++
++VOID UniXNUUiPickerDrawCharger (IN UNIXNU_UI *Ui, IN CONST CHAR16 *Title, IN CONST CHAR16 *Hint)
++{
++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black = PIX (0, 0, 0);
++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Dim   = PIX (0x6E, 0x6E, 0x6E);
++  DrawCenteredText (Ui->Gop, mLay.h / 2 - PICKER_FONT_HEIGHT, Title, mPal[C_MUTED], Black);
++  DrawCenteredText (Ui->Gop, mLay.h / 2 + 16, Hint, Dim, Black);
++}
++
+ STATIC CONST CHAR16 *TrNotice (CONST CHAR16 *N)
+ {
+   if (mLang != 0 && N != NULL)
+@@ -179,10 +231,25 @@ STATIC CONST CHAR16 *SlotLabel (CONST UNIXNU_CONFIG *Cfg, UINTN Idx, UINTN *Icon
  
  VOID UniXNUUiPickerInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui)
  {
@@ -1945,7 +2058,7 @@ index 996c932..0335bc8 100644
    pkr_u32  Mask = 0U;
    for (UINTN i = 0; i < Config->EntryCount && i < PICKER_MAX_SLOTS; ++i) {
      if (Config->Entries[i].Type == UniXNUEntryAction &&
-@@ -191,7 +244,7 @@ VOID UniXNUUiPickerInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui)
+@@ -191,7 +258,7 @@ VOID UniXNUUiPickerInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui)
      if (IsUtil (&Config->Entries[i]))
        Mask |= (1U << i);
    }
@@ -1954,7 +2067,7 @@ index 996c932..0335bc8 100644
      mActive         = TRUE;
      Ui->VisibleRows = mLay.count;
    }
-@@ -300,8 +353,29 @@ VOID UniXNUUiPickerDrawCountdown (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Conf
+@@ -300,8 +367,29 @@ VOID UniXNUUiPickerDrawCountdown (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Conf
    }
  }
  
@@ -7119,10 +7232,14 @@ index 0000000..7e1724e
 +
 +#endif /* MINIMAL_ASSETS_H */
 diff --git a/firmware/boot-manager/tests/test_boot_manager.c b/firmware/boot-manager/tests/test_boot_manager.c
-index 15b8863..d1a8d03 100644
+index 15b8863..8bc42bd 100644
 --- a/firmware/boot-manager/tests/test_boot_manager.c
 +++ b/firmware/boot-manager/tests/test_boot_manager.c
-@@ -13,15 +13,18 @@
+@@ -10,18 +10,22 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "../../../boot/stage0/stage0_fdt.h"
  #include "../BootHandoff.h"
  #include "../ButtonsLogic.h"
  #include "../PickerLogic.h"
@@ -7149,7 +7266,299 @@ index 15b8863..d1a8d03 100644
  
  #ifdef UNIXNU_TOML_SRC
  #include <stdarg.h>
-@@ -720,9 +723,9 @@ static unsigned decode_rle_count(const UINT8 *rle, size_t max_bytes, unsigned ex
+@@ -101,6 +105,291 @@ struct TOML_NODE {
+ #include UNIXNU_TOML_SRC
+ #endif
+ 
++
++static const char charger_args[] = "androidboot.mode=charger ufsffu.boot_mode=charger";
++static const char recovery_args[] = "androidboot.mode=recovery oplusboot.mode=recovery";
++
++static void put_be32(stage0_u8 *p, unsigned v)
++{
++    p[0] = (stage0_u8)(v >> 24);
++    p[1] = (stage0_u8)(v >> 16);
++    p[2] = (stage0_u8)(v >> 8);
++    p[3] = (stage0_u8)v;
++}
++
++static void put_le32(stage0_u8 *p, unsigned v)
++{
++    for (unsigned i = 0; i < 4; ++i)
++        p[i] = (stage0_u8)(v >> (8 * i));
++}
++
++/* Minimal FDT v17, with independent big-endian cells and optional bootargs. */
++static unsigned board_fdt(stage0_u8 *fdt, const char *args, unsigned width, stage0_u64 start, stage0_u64 end,
++                          unsigned ac, unsigned sc, const unsigned *cells, unsigned count)
++{
++    static const char names[] = "bootargs\0linux,initrd-start\0linux,initrd-end\0"
++                                "#address-cells\0#size-cells\0device_type\0reg";
++    unsigned pos = 64;
++    memset(fdt, 0, 512);
++    put_be32(fdt, 0xd00dfeedu);
++    put_be32(fdt + 8, 56);
++    put_be32(fdt + 16, 40);
++    put_be32(fdt + 20, 17);
++    put_be32(fdt + 24, 16);
++    put_be32(fdt + 32, sizeof(names));
++    put_be32(fdt + 56, 1);
++    if (ac && sc) {
++        for (unsigned i = 0; i < 2; ++i) {
++            put_be32(fdt + pos, 3);
++            put_be32(fdt + pos + 4, 4);
++            put_be32(fdt + pos + 8, i ? 60 : 45);
++            put_be32(fdt + pos + 12, i ? sc : ac);
++            pos += 16;
++        }
++    }
++    if (cells) {
++        /* Put /memory before /chosen, and reg before device_type. */
++        put_be32(fdt + pos, 1);
++        memcpy(fdt + pos + 4, "memory", 7);
++        pos += 12;
++        put_be32(fdt + pos, 3);
++        put_be32(fdt + pos + 4, 4 * count);
++        put_be32(fdt + pos + 8, 84);
++        pos += 12;
++        for (unsigned i = 0; i < count; ++i, pos += 4)
++            put_be32(fdt + pos, cells[i]);
++        put_be32(fdt + pos, 3);
++        put_be32(fdt + pos + 4, 7);
++        put_be32(fdt + pos + 8, 72);
++        memcpy(fdt + pos + 12, "memory", 7);
++        put_be32(fdt + pos + 20, 2);
++        pos += 24;
++    }
++    put_be32(fdt + pos, 1);
++    memcpy(fdt + pos + 4, "chosen", 7);
++    pos += 12;
++    if (args) {
++        unsigned len = (unsigned)strlen(args) + 1;
++        put_be32(fdt + pos, 3);
++        put_be32(fdt + pos + 4, len);
++        memcpy(fdt + pos + 12, args, len);
++        pos += 12 + ((len + 3) & ~3u);
++    }
++    for (unsigned i = 0; width && i < 2; ++i) {
++        stage0_u64 addr = i ? end : start;
++        put_be32(fdt + pos, 3);
++        put_be32(fdt + pos + 4, width);
++        put_be32(fdt + pos + 8, i ? 28 : 9);
++        for (unsigned j = 0; j < width; ++j)
++            fdt[pos + 12 + j] = (stage0_u8)(addr >> (8 * (width - 1 - j)));
++        pos += 12 + width;
++    }
++    put_be32(fdt + pos, 2);
++    put_be32(fdt + pos + 4, 2);
++    put_be32(fdt + pos + 8, 9);
++    pos += 12;
++    put_be32(fdt + 36, pos - 56);
++    put_be32(fdt + 12, pos);
++    memcpy(fdt + pos, names, sizeof(names));
++    put_be32(fdt + 4, pos + sizeof(names));
++    return pos + sizeof(names);
++}
++
++static unsigned chosen_fdt(stage0_u8 *fdt, const char *args, unsigned width, stage0_u64 start, stage0_u64 end)
++{
++    return board_fdt(fdt, args, width, start, end, 0, 0, NULL, 0);
++}
++
++static unsigned fdt_mode(const stage0_u8 *fdt, unsigned size)
++{
++    return stage0_fdt_bootmode(fdt, size, charger_args, sizeof(charger_args), recovery_args, sizeof(recovery_args));
++}
++
++static unsigned bootconfig_mode(const stage0_u8 *image, unsigned len, unsigned mode)
++{
++    return stage0_bootconfig_mode(image, len, mode, charger_args, sizeof(charger_args), recovery_args, sizeof(recovery_args));
++}
++
++static void test_initrd_banks(void)
++{
++    const unsigned banks[] = { 0, 0x80000000, 0, 0x40000000, 8, 0x80000000, 0, 0x100000 };
++    const unsigned low[] = { 0xb8000000, 0x10000 };
++    const unsigned mixed[] = { 8, 0x80000000, 0x10000 };
++    const unsigned wrapping[] = { 0, 0x80000000, 0xffffffff, 0xffffffff };
++    const struct {
++        stage0_u64 start, end;
++        unsigned ac, sc;
++        const unsigned *cells;
++        unsigned count, expected;
++    } cases[] = {
++        { 0xb8001000, 0xb8010000, 0, 0, NULL, 0, 0xf000 },
++        { 0xff7ff000, 0xff800000, 0, 0, NULL, 0, 0x1000 },
++        { 0xff7ff000, 0xff800001, 0, 0, NULL, 0, 0 },
++        { 0xb8001000, 0xb8010000, 1, 1, low, 2, 0xf000 },
++        { 0xb8001000, 0xb8010001, 1, 1, low, 2, 0 },
++        { 0xb7fff000, 0xb8001000, 1, 1, low, 2, 0 },
++        { 0x880000000ULL, 0x880010000ULL, 0, 0, banks, 8, 0x10000 },
++        { 0x880000000ULL, 0x880010000ULL, 2, 1, mixed, 3, 0x10000 },
++        { 0x880100000ULL, 0x880110000ULL, 2, 2, banks, 8, 0 },
++        { 0xb8001000, 0xb8010000, 2, 2, banks, 3, 0 },
++        { 0xb8001000, 0xb8010000, 2, 2, wrapping, 4, 0 },
++    };
++    stage0_u8 fdt[512];
++    struct stage0_initrd rd;
++    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
++        unsigned n = board_fdt(fdt, NULL, 8, cases[i].start, cases[i].end,
++                               cases[i].ac, cases[i].sc, cases[i].cells, cases[i].count);
++        assert(stage0_fdt_chosen(&rd, fdt, n, charger_args, sizeof(charger_args),
++                                 recovery_args, sizeof(recovery_args)) == STAGE0_MODE_NORMAL);
++        assert(stage0_initrd_length(rd, fdt) == cases[i].expected);
++    }
++
++    /* TB322FC ABL capture: each source alone must identify the charger boot. */
++    unsigned n = board_fdt(fdt, "bootconfig ufsffu.boot_mode=charger silent_boot.mode=nonsilent",
++                           8, 0xb73fe000, 0xb7ffed14, 2, 2, banks, 8);
++    unsigned mode = stage0_fdt_chosen(&rd, fdt, n, charger_args, sizeof(charger_args),
++                                      recovery_args, sizeof(recovery_args));
++    assert(mode == STAGE0_MODE_CHARGER);
++    static stage0_u8 ramdisk[0xc00d14];
++    assert(stage0_initrd_length(rd, fdt) == sizeof(ramdisk));
++    static const char lines[] = "androidboot.mode=charger\nandroidboot.force_normal_boot=0\nandroidboot.slot_suffix=_a\n";
++    stage0_u8 *tail = ramdisk + sizeof(ramdisk) - 20;
++    unsigned sum = 0;
++    memcpy(tail - 1772, lines, sizeof(lines));
++    for (unsigned i = 0; i < sizeof(lines); ++i)
++        sum += (unsigned char)lines[i];
++    put_le32(tail, 1772);
++    put_le32(tail + 4, sum);
++    memcpy(tail + 8, "#BOOTCONFIG\n", 12);
++    assert(bootconfig_mode(ramdisk, sizeof(ramdisk), STAGE0_MODE_NORMAL) == STAGE0_MODE_CHARGER);
++    tail[4] ^= 1;
++    assert(bootconfig_mode(ramdisk, sizeof(ramdisk), mode) == STAGE0_MODE_CHARGER);
++
++    /* Out-of-bank initrd pointer with explicit /memory node is rejected safely without dereference. */
++    n = board_fdt(fdt, "ufsffu.boot_mode=charger", 8, 0x880100000ULL, 0x880110000ULL, 2, 2, banks, 8);
++    assert(fdt_mode(fdt, n) == STAGE0_MODE_CHARGER);
++}
++
++static void test_off_mode_bootconfig(void)
++{
++    static const struct {
++        const char *args;
++        const char *config;
++        unsigned expected;
++    } cases[] = {
++        { NULL, "androidboot.mode = \"charger\"\n", STAGE0_MODE_CHARGER },
++        { NULL, "androidboot.mode:=charger", STAGE0_MODE_CHARGER },
++        { NULL, "androidboot.mode := \"charger\"", STAGE0_MODE_CHARGER },
++        { NULL, "androidboot.mode+=\"charger\"", STAGE0_MODE_CHARGER },
++        { NULL, "androidboot.mode += charger", STAGE0_MODE_CHARGER },
++        { "ufsffu.boot_mode=charger", "androidboot.mode:=recovery", STAGE0_MODE_RECOVERY },
++        { NULL, "androidboot.mode : = charger;androidboot.mode + =charger", STAGE0_MODE_NORMAL },
++        { NULL, "androidboot.mode:charger;androidboot.mode+charger", STAGE0_MODE_NORMAL },
++        { "quiet", "# androidboot.mode=recovery; ignored\nufsffu.boot_mode\t= charger # ok\n", STAGE0_MODE_CHARGER },
++        { NULL, "x=y; androidboot.mode=\"charger\"; oplusboot.mode=recovery", STAGE0_MODE_RECOVERY },
++        { "ufsffu.boot_mode=charger", "androidboot.mode = \"recovery\"", STAGE0_MODE_RECOVERY },
++        { "androidboot.mode=recovery", "ufsffu.boot_mode=charger", STAGE0_MODE_RECOVERY },
++        { NULL, "x=\";androidboot.mode=recovery;\"; ufsffu.boot_mode=chargerX", STAGE0_MODE_NORMAL },
++        { NULL, "xandroidboot.mode=charger; androidboot.mode=\"charger\"junk", STAGE0_MODE_NORMAL },
++    };
++    stage0_u8 fdt[512], image[256];
++    unsigned n = chosen_fdt(fdt, "quiet androidboot.mode=charger", 0, 0, 0);
++    assert(fdt_mode(fdt, n) == STAGE0_MODE_CHARGER);
++    n = chosen_fdt(fdt, "androidboot.mode=charger oplusboot.mode=recovery", 0, 0, 0);
++    assert(fdt_mode(fdt, n) == STAGE0_MODE_RECOVERY);
++    assert(fdt_mode(fdt, n - 1) == STAGE0_MODE_INVALID);
++
++    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
++        unsigned size = (unsigned)strlen(cases[i].config) + (i % 2);
++        unsigned len = 7 + size + 20; /* arbitrary ramdisk prefix, unaligned trailer */
++        stage0_u8 *tail = image + len - 20;
++        unsigned sum = 0;
++        memset(image, 0xa5, 7);
++        memcpy(image + 7, cases[i].config, size);
++        for (unsigned j = 0; j < size; ++j)
++            sum += image[7 + j];
++        put_le32(tail, size);
++        put_le32(tail + 4, sum);
++        memcpy(tail + 8, "#BOOTCONFIG\n", 12);
++
++        for (unsigned width = 4; width <= 8; width += 4) {
++            struct stage0_initrd rd;
++            n = chosen_fdt(fdt, cases[i].args, width, 0xb0000000u, 0xb0000000u + len);
++            unsigned mode = stage0_fdt_chosen(&rd, fdt, n, charger_args, sizeof(charger_args),
++                                              recovery_args, sizeof(recovery_args));
++            assert(rd.start == 0xb0000000u && rd.end == rd.start + len);
++            assert(stage0_initrd_length(rd, fdt) == len);
++            assert(bootconfig_mode(image, stage0_initrd_length(rd, fdt), mode) == cases[i].expected);
++            tail[4] ^= 1;
++            assert(bootconfig_mode(image, len, mode) == mode);
++            tail[4] ^= 1;
++        }
++        tail[8] = '!';
++        assert(bootconfig_mode(image, len, STAGE0_MODE_NORMAL) == STAGE0_MODE_NORMAL);
++        tail[8] = '#';
++        put_le32(tail, len - 19);
++        assert(bootconfig_mode(image, len, STAGE0_MODE_CHARGER) == STAGE0_MODE_CHARGER);
++    }
++
++    /* Inferred recovery (Pitfall #156) works with :=/+= and never overrides explicit charger. */
++    {
++        const char *cfg_norm = "androidboot.slot_suffix := \"_a\"\nandroidboot.force_normal_boot := \"0\"\n";
++        unsigned size = (unsigned)strlen(cfg_norm);
++        unsigned len = 16 + size + 20;
++        stage0_u8 *tail = image + len - 20;
++        unsigned sum = 0;
++        int inferred = 0;
++        memset(image, 0x5a, 16);
++        memcpy(image + 16, cfg_norm, size);
++        for (unsigned j = 0; j < size; ++j)
++            sum += image[16 + j];
++        put_le32(tail, size);
++        put_le32(tail + 4, sum);
++        memcpy(tail + 8, "#BOOTCONFIG\n", 12);
++        assert(stage0_bootconfig_mode_ex(image, len, STAGE0_MODE_NORMAL, charger_args, sizeof(charger_args),
++                                         recovery_args, sizeof(recovery_args), 1, &inferred) == STAGE0_MODE_NORMAL &&
++               inferred == 0);
++        assert(stage0_bootconfig_mode_ex(image, len, STAGE0_MODE_CHARGER, charger_args, sizeof(charger_args),
++                                         recovery_args, sizeof(recovery_args), 1, &inferred) == STAGE0_MODE_CHARGER &&
++               inferred == 0);
++    }
++}
++
++static void test_charger_handoff(void)
++{
++    const char *ids[] = { "macos", "shutdown" };
++    stage0_u8 mailbox[STAGE0_MAILBOX_BYTES] = { 0 };
++    struct stage0_record h;
++    struct stage0_out out;
++    struct stage0_in in = { 1, 1, 1, STAGE0_MODE_CHARGER, STAGE0_ID_MACOS, 0 };
++    stage0_decide(&in, &out);
++    assert(out.dest == STAGE0_DEST_ANDROID && !out.clear_request);
++    in.have_android = 0;
++    stage0_decide(&in, &out);
++    assert(out.dest == STAGE0_DEST_UEFI);
++    stage0_u32 flags = stage0_finalize_decision(&in, &out, 1);
++    stage0_emit_handoff(mailbox, &in, &out, flags);
++    assert(stage0_handoff_consume(mailbox, &h) && h.boot_mode == STAGE0_MODE_CHARGER);
++    struct boot_menu_decision d = boot_apply_handoff_policy(ids, 2, 0, 0, &h);
++    assert(d.charger_wait && d.menu_countdown_sec < 0 && d.default_index == 0);
++    h.target = STAGE0_ID_FASTBOOT;
++    assert(!boot_handoff_wants_fastboot(&h));
++    h.target = STAGE0_ID_NONE;
++    d = boot_apply_handoff_policy(ids, 2, 0, 5, &h);
++    assert(d.charger_wait && d.menu_countdown_sec < 0);
++    h.keys = STAGE0_KEY_VOL_UP;
++    d = boot_apply_handoff_policy(ids, 2, 0, 5, &h);
++    assert(!d.charger_wait && d.menu_countdown_sec < 0);
++    h.keys = 0;
++    h.flags = STAGE0_HF_HAVE_ANDROID;
++    assert(!boot_apply_handoff_policy(ids, 2, 0, 5, &h).charger_wait);
++    h.flags = 0;
++    h.boot_mode = STAGE0_MODE_RECOVERY;
++    d = boot_apply_handoff_policy(ids, 2, 0, 5, &h);
++    assert(!d.charger_wait && d.menu_countdown_sec == 5);
++    assert(!boot_apply_handoff_policy(ids, 2, 0, 0, NULL).charger_wait);
++}
++
+ static void test_handoff_menu_policy(void)
+ {
+     const char *triple_ids[] = { "macos", "linux", "android", "reset", "shutdown", "fastboot" };
+@@ -720,9 +1009,9 @@ static unsigned decode_rle_count(const UINT8 *rle, size_t max_bytes, unsigned ex
  
  static void test_picker_layout_touch_and_assets(void)
  {
@@ -7162,7 +7571,7 @@ index 15b8863..d1a8d03 100644
          for (pkr_u32 os_n = 1U; os_n <= PICKER_MAX_OS; ++os_n) {
              pkr_u32 total_entries = os_n + 3U; /* OSes + Reset/Shutdown/Fastboot */
              pkr_u32 util_mask = ((1U << 3U) - 1U) << os_n;
-@@ -758,15 +761,92 @@ static void test_picker_layout_touch_and_assets(void)
+@@ -758,15 +1047,92 @@ static void test_picker_layout_touch_and_assets(void)
          }
      }
  
@@ -7257,7 +7666,7 @@ index 15b8863..d1a8d03 100644
      /* 3. Touch/key parity tap resolution and absolute pointer coordinate scaling. */
      assert(picker_resolve_tap(0U, -1, 6U) == PICKER_TAP_NONE);
      assert(picker_resolve_tap(0U, 2, 6U) == PICKER_TAP_SELECT);
-@@ -918,6 +998,336 @@ static void test_paused_macos_selects_installer(void)
+@@ -918,8 +1284,341 @@ static void test_paused_macos_selects_installer(void)
      assert(boot_decide_after_failure(BOOT_INSTALLER_ENTRY, 2, 2, 0, 0) == BOOT_FAIL_MENU_FALLBACK);
  }
  
@@ -7593,8 +8002,13 @@ index 15b8863..d1a8d03 100644
 +
  int main(int argc, char **argv)
  {
++    test_initrd_banks();
++    test_off_mode_bootconfig();
++    test_charger_handoff();
      test_handoff_menu_policy();
-@@ -929,6 +1339,7 @@ int main(int argc, char **argv)
+     test_paused_macos_selects_installer();
+     test_incident_replay_and_failure_fallback();
+@@ -929,6 +1628,7 @@ int main(int argc, char **argv)
      test_erhai_buttons_logic();
      test_installed_os_inventory_and_filtering();
      test_picker_layout_touch_and_assets();
@@ -7616,7 +8030,7 @@ index 2a091cf..f8d6bd5 100644
  MAX_STALL_US = 1000000
  FEEDERS = {"MenuWait", "UniXNUBootEntry"}
 diff --git a/firmware/boot-manager/unixnu-boot-manager.patch b/firmware/boot-manager/unixnu-boot-manager.patch
-index 0e134ef..4504d50 100644
+index 0e134ef..f665add 100644
 --- a/firmware/boot-manager/unixnu-boot-manager.patch
 +++ b/firmware/boot-manager/unixnu-boot-manager.patch
 @@ -1,8 +1,8 @@
@@ -8477,7 +8891,7 @@ index 0e134ef..4504d50 100644
     EFI_HANDLE       Volume;      ///< Volume for Path/Dtb/Initrd.
     CHAR16           *Path;       ///< "\\EFI\\x.efi" or "fv:<GUID>".
     CHAR16           *Args;
-@@ -299,25 +952,28 @@ index e3a1220..5094025 100644
+@@ -299,25 +952,29 @@ index e3a1220..5094025 100644
     CHAR16           *Confirm;    ///< NULL, or the question shown before this entry boots (it never boots by countdown).
     CHAR16           **ConfirmTitles;  ///< Optional choices offered with the question; each adds ConfirmArgs[i] to Args.
     CHAR16           **ConfirmArgs;
@@ -8495,10 +8909,11 @@ index 0e134ef..4504d50 100644
   
   #define UNIXNU_PORTRAIT_BELOW_DEFAULT  800   ///< width/height in thousandths.
 -@@ -277,6 +282,7 @@ typedef struct {
-+@@ -277,6 +284,9 @@ typedef struct {
++@@ -277,6 +284,10 @@ typedef struct {
     UNIXNU_LAYOUT      Layout;
     UINTN          PortraitBelow;    ///< Auto threshold, width/height in thousandths.
     UNIXNU_THEME       Theme;
+++  BOOLEAN            ChargerWait;  ///< Standalone off-mode charging, before any countdown.
  +  UINT8              Lang;         ///< 0 = English, 1 = Simplified Chinese.
 ++  UINT16             Rotation;     ///< Portrait GOP to landscape rotation: 90 (default) or 270.
 ++  BOOLEAN            Invert;       ///< FALSE = Light (white bg), TRUE = Dark (black bg) for minimal theme.
@@ -8506,11 +8921,11 @@ index 0e134ef..4504d50 100644
     // Injection, after kits are merged in.
     //
 -@@ -314,6 +320,113 @@ UniXNUConfigLoad (
-+@@ -314,6 +324,137 @@ UniXNUConfigLoad (
++@@ -314,6 +325,137 @@ UniXNUConfigLoad (
     OUT UNIXNU_CONFIG   *Config
     );
   
-@@ -331,6 +987,30 @@ index e3a1220..5094025 100644
+@@ -331,6 +988,30 @@ index e3a1220..5094025 100644
  +  VOID
  +  );
  +
@@ -8541,12 +8956,12 @@ index 0e134ef..4504d50 100644
  +VOID
  +MenuCheckpoint (
  +  IN CONST CHAR8  *Message
-@@ -431,7 +1111,31 @@ index e3a1220..5094025 100644
+@@ -431,10 +1112,54 @@ index e3a1220..5094025 100644
   // ---------------------------------------------------------------------------
   // Volumes and files (Volume.c)
   // ---------------------------------------------------------------------------
 -@@ -617,6 +730,66 @@ UniXNUUiOcLikeDrawStatus (
-+@@ -326,6 +467,23 @@ UniXNUReadFile (
++@@ -326,6 +468,23 @@ UniXNUReadFile (
 +   OUT UINTN         *Size
 +   );
 + 
@@ -8570,11 +8985,34 @@ index 0e134ef..4504d50 100644
 + BOOLEAN
 + UniXNUFileExists (
 +   IN EFI_HANDLE    Volume,
-+@@ -617,6 +775,219 @@ UniXNUUiOcLikeDrawStatus (
++@@ -617,6 +776,239 @@ UniXNUUiOcLikeDrawStatus (
     IN CONST CHAR16   *Text
     );
   
-@@ -474,12 +1178,30 @@ index e3a1220..5094025 100644
+++VOID
+++UniXNUUiDrawCharger (
+++  IN UNIXNU_UI  *Ui,
+++  IN BOOLEAN    Visible
+++  );
+++
+++VOID
+++UniXNUUiPickerDrawCharger (
+++  IN UNIXNU_UI     *Ui,
+++  IN CONST CHAR16  *Title,
+++  IN CONST CHAR16  *Hint
+++  );
+++
+++VOID
+++UniXNUUiMinimalDrawCharger (
+++  IN UNIXNU_UI     *Ui,
+++  IN CONST CHAR16  *Title,
+++  IN CONST CHAR16  *Hint
+++  );
+++
+ +VOID
+ +UniXNUUiPickerInit (
+ +  IN  UNIXNU_CONFIG  *Config,
+@@ -474,12 +1199,30 @@ index e3a1220..5094025 100644
  +  IN UINTN          Selected
  +  );
  +
@@ -8605,17 +9043,47 @@ index 0e134ef..4504d50 100644
  +VOID
  +UniXNUUiPickerDrawCountdown (
  +  IN UNIXNU_UI            *Ui,
-@@ -494,11 +1216,146 @@ index e3a1220..5094025 100644
- +UniXNUUiPickerCancelStr (
+@@ -495,45 +1238,180 @@ index e3a1220..5094025 100644
  +  VOID
  +  );
-++
+ +
+- VOID
+- UniXNULogoRender (
+-   OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
+-@@ -628,22 +801,28 @@ UniXNULogoRender (
+- // Menu (Menu.c)
+- // ---------------------------------------------------------------------------
+- 
+-+typedef enum {
+-+  UniXNUMenuDefault,
+-+  UniXNUMenuWait,
+-+  UniXNUMenuAfterFailure
+-+} UNIXNU_MENU_MODE;
 ++VOID
 ++UniXNUUiMinimalInit (
 ++  IN  UNIXNU_CONFIG  *Config,
 ++  OUT UNIXNU_UI      *Ui
 ++  );
-++
+ +
+- /**
+-   Show the menu and return the chosen entry index.
+- 
+--  @param[in] Countdown  FALSE disables the timeout (after a failed boot).
+-+  @param[in] Mode  Initial countdown/wait policy for this menu pass.
+- **/
+- UINTN
+- UniXNUMenuRun (
+--  IN UNIXNU_UI      *Ui,
+--  IN UNIXNU_CONFIG  *Config,
+--  IN BOOLEAN    Countdown
+-+  IN UNIXNU_UI         *Ui,
+-+  IN UNIXNU_CONFIG     *Config,
+-+  IN UNIXNU_MENU_MODE  Mode
+-   );
+- 
+- /**
+-   Show the Tools menu, run the selected plugin, and return when the user
+--  chooses Back. Tools are discovered through the menu plugin protocol, so no
 ++BOOLEAN
 ++UniXNUUiMinimalIsActive (
 ++  IN CONST UNIXNU_UI  *Ui
@@ -8744,25 +9212,51 @@ index 0e134ef..4504d50 100644
 ++UniXNUUiMinimalSaveErrStr (
 ++  VOID
 ++  );
- +
-  VOID
-  UniXNULogoRender (
-    OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
--@@ -628,22 +801,28 @@ UniXNULogoRender (
-+@@ -628,22 +999,28 @@ UniXNULogoRender (
-  // Menu (Menu.c)
-  // ---------------------------------------------------------------------------
-  
-@@ -533,7 +1390,7 @@ index e3a1220..5094025 100644
+++
++ VOID
++ UniXNULogoRender (
++   OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
++@@ -628,22 +1020,28 @@ UniXNULogoRender (
++ // Menu (Menu.c)
++ // ---------------------------------------------------------------------------
++ 
+++typedef enum {
+++  UniXNUMenuDefault,
+++  UniXNUMenuWait,
+++  UniXNUMenuAfterFailure
+++} UNIXNU_MENU_MODE;
+++
++ /**
++   Show the menu and return the chosen entry index.
++ 
++-  @param[in] Countdown  FALSE disables the timeout (after a failed boot).
+++  @param[in] Mode  Initial countdown/wait policy for this menu pass.
++ **/
++ UINTN
++ UniXNUMenuRun (
++-  IN UNIXNU_UI      *Ui,
++-  IN UNIXNU_CONFIG  *Config,
++-  IN BOOLEAN    Countdown
+++  IN UNIXNU_UI         *Ui,
+++  IN UNIXNU_CONFIG     *Config,
+++  IN UNIXNU_MENU_MODE  Mode
++   );
++ 
++ /**
++   Show the Tools menu, run the selected plugin, and return when the user
++-  chooses Back. Tools are discovered through the menu plugin protocol, so no
+ -  tool is hardcoded here.
+ +  chooses Back or when the idle timeout expires. Tools are discovered through
+ +  the menu plugin protocol, so no tool is hardcoded here.
   **/
   VOID
   UniXNUMenuRunTools (
 -@@ -654,16 +833,17 @@ UniXNUMenuRunTools (
-+@@ -654,16 +1031,17 @@ UniXNUMenuRunTools (
++@@ -654,16 +1052,17 @@ UniXNUMenuRunTools (
   /**
     Ask the user to confirm an entry that has a `confirm` text. Without choices only the Enter key (the power key on a device with
     hardware keys) confirms and any other key cancels. With choices, Up/Down step through them and a final Cancel (selected first),
-@@ -637,18 +1494,20 @@ index c54a57a..8eb5ef2 100644
+@@ -637,18 +1515,20 @@ index c54a57a..8eb5ef2 100644
     }
   }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
@@ -8786,7 +9280,7 @@ index 0e134ef..4504d50 100644
   #define SCAN_SUSPEND  0x0102
   #endif
   
-@@ -673,7 +1532,7 @@ index e3e4619..32e1838 100644
+@@ -673,7 +1553,7 @@ index e3e4619..32e1838 100644
   //
   // Physical input = a SimpleTextIn instance that sits on a device path; the
   // ConSplitter's virtual handle has none.
@@ -8795,7 +9289,7 @@ index 0e134ef..4504d50 100644
   DrawCountdown (
     IN UNIXNU_UI      *Ui,
     IN UNIXNU_CONFIG  *Config,
-@@ -687,62 +1546,301 @@ index e3e4619..32e1838 100644
+@@ -687,6 +1567,10 @@ index e3e4619..32e1838 100644
   {
     CHAR16  Line[128];
   
@@ -8806,85 +9300,38 @@ index 0e134ef..4504d50 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawCountdown (Ui, Config, TargetIndex, Terminal, HasInput, RemainingMs);
  +    return;
- +  }
- +
--   if (RemainingMs >= 0) {
---    UnicodeSPrint (
---      Line,
---      sizeof (Line),
---      L"Booting %s in %u s",
---      Config->Entries[Config->DefaultIndex].Title,
---      (UINT32)((RemainingMs + 999) / 1000)
---      );
--+    if (Terminal) {
--+      UnicodeSPrint (
--+        Line,
--+        sizeof (Line),
--+        L"Entering recovery in %u s",
--+        (UINT32)((RemainingMs + 999) / 1000)
--+        );
--+    } else {
--+      UnicodeSPrint (
--+        Line,
--+        sizeof (Line),
--+        L"Booting %s in %u s",
--+        Config->Entries[TargetIndex].Title,
--+        (UINT32)((RemainingMs + 999) / 1000)
--+        );
--+    }
--   } else {
--     UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
--   }
+@@ -719,21 +1603,18 @@ index e3e4619..32e1838 100644
+    } else {
+      UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
+    }
 -@@ -83,40 +118,101 @@ DrawCountdown (
--   UniXNUUiDrawStatus (Ui, 0, Line);
-- }
-- 
-+   if (RemainingMs >= 0) {
-+-    UnicodeSPrint (
-+-      Line,
-+-      sizeof (Line),
-+-      L"Booting %s in %u s",
-+-      Config->Entries[Config->DefaultIndex].Title,
-+-      (UINT32)((RemainingMs + 999) / 1000)
-+-      );
-++    if (Terminal) {
-++      UnicodeSPrint (
-++        Line,
-++        sizeof (Line),
-++        L"Entering recovery in %u s",
-++        (UINT32)((RemainingMs + 999) / 1000)
-++        );
-++    } else {
-++      UnicodeSPrint (
-++        Line,
-++        sizeof (Line),
-++        L"Booting %s in %u s",
-++        Config->Entries[TargetIndex].Title,
-++        (UINT32)((RemainingMs + 999) / 1000)
-++        );
-++    }
-+   } else {
-+     UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
-+   }
 +@@ -83,40 +124,340 @@ DrawCountdown (
-+   UniXNUUiDrawStatus (Ui, 0, Line);
-+ }
-+ 
+    UniXNUUiDrawStatus (Ui, 0, Line);
+  }
+  
+-+STATIC
+- UINTN
 +-UINTN
-+-UniXNUMenuRun (
-+-  IN UNIXNU_UI      *Ui,
-+-  IN UNIXNU_CONFIG  *Config,
-+-  IN BOOLEAN    Countdown
+ -UniXNUMenuRun (
+ -  IN UNIXNU_UI      *Ui,
+ -  IN UNIXNU_CONFIG  *Config,
+ -  IN BOOLEAN    Countdown
+-+MenuRunInternal (
+-+  IN UNIXNU_UI         *Ui,
+-+  IN UNIXNU_CONFIG     *Config,
+-+  IN UNIXNU_MENU_MODE  Mode,
+-+  IN BOOLEAN           IsTools
 ++STATIC BOOLEAN
 ++IsMinimalUtilEntry (
 ++  IN CONST UNIXNU_ENTRY  *E
-+   )
-+ {
-+-  EFI_STATUS     Status;
-+-  EFI_EVENT      Timer;
-+-  EFI_EVENT      Events[2];
-+-  UINTN          EventCount;
-+-  UINTN          Signaled;
+    )
+  {
+ -  EFI_STATUS     Status;
+@@ -741,8 +1622,246 @@ index e3e4619..32e1838 100644
+ -  EFI_EVENT      Events[2];
+ -  UINTN          EventCount;
+ -  UINTN          Signaled;
+--  EFI_INPUT_KEY  Key;
 ++  return (E->Type == UniXNUEntryAction) &&
 ++         ((E->Action == UniXNUActionReset) || (E->Action == UniXNUActionShutdown) ||
 ++          (E->Action == UniXNUActionFastboot) || (E->Action == UniXNUActionEdl) ||
@@ -8933,7 +9380,7 @@ index 0e134ef..4504d50 100644
 ++  BOOLEAN        NeedsRedraw   = TRUE;
 ++  CONST CHAR16   *StatusText   = NULL;
 +   EFI_INPUT_KEY  Key;
-+-  UINTN          Selected;
+ -  UINTN          Selected;
 ++
 ++  for (UINTN i = 0; (i < Config->EntryCount) && (OsCount < MINIMAL_MAX_OS); ++i) {
 ++    if (IsAutoDefaultEntry (&Config->Entries[i])) {
@@ -9116,33 +9563,19 @@ index 0e134ef..4504d50 100644
 ++  return Saved;
 ++}
 ++
- +STATIC
-- UINTN
---UniXNUMenuRun (
---  IN UNIXNU_UI      *Ui,
---  IN UNIXNU_CONFIG  *Config,
---  IN BOOLEAN    Countdown
+++STATIC
 ++UINTN
- +MenuRunInternal (
- +  IN UNIXNU_UI         *Ui,
- +  IN UNIXNU_CONFIG     *Config,
- +  IN UNIXNU_MENU_MODE  Mode,
- +  IN BOOLEAN           IsTools
--   )
-- {
---  EFI_STATUS     Status;
---  EFI_EVENT      Timer;
---  EFI_EVENT      Events[2];
---  UINTN          EventCount;
---  UINTN          Signaled;
---  EFI_INPUT_KEY  Key;
---  UINTN          Selected;
+++MenuRunInternal (
+++  IN UNIXNU_UI         *Ui,
+++  IN UNIXNU_CONFIG     *Config,
+++  IN UNIXNU_MENU_MODE  Mode,
+++  IN BOOLEAN           IsTools
 ++  )
 ++{
  +  EFI_STATUS                     Status;
  +  EFI_EVENT                      Timer;
  +  EFI_EVENT                      Events[3];
-@@ -754,6 +1852,8 @@ index e3e4619..32e1838 100644
+@@ -754,6 +1873,8 @@ index e3e4619..32e1838 100644
  +  EFI_ABSOLUTE_POINTER_PROTOCOL  *Touch;
  +  BOOLEAN                        TouchDown;
  +  BOOLEAN                        Picker;
@@ -9151,7 +9584,7 @@ index 0e134ef..4504d50 100644
  +  UINTN                          FocusCount;
  +  UINTN                          Selected;
     UINTN          Previous;
-@@ -783,7 +1883,9 @@ index e3e4619..32e1838 100644
+@@ -783,7 +1904,9 @@ index e3e4619..32e1838 100644
  +
  +  Count             = Config->EntryCount;
  +  Picker            = !IsTools && UniXNUUiPickerIsActive (Ui);
@@ -9162,7 +9595,7 @@ index 0e134ef..4504d50 100644
  +  Selected          = Config->DefaultIndex;
  +  Touch             = NULL;
  +  TouchEvent        = 0;
-@@ -842,11 +1944,11 @@ index e3e4619..32e1838 100644
+@@ -842,11 +1965,11 @@ index e3e4619..32e1838 100644
     }
   
     RotateMs = Config->RotateSeconds * 1000;
@@ -9176,7 +9609,7 @@ index 0e134ef..4504d50 100644
  +    Selected = CountdownTarget;
  +  }
  +
-@@ -862,7 +1964,7 @@ index e3e4619..32e1838 100644
+@@ -862,7 +1985,7 @@ index e3e4619..32e1838 100644
  -    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
  -             : L"No input device: the default entry boots when the timer ends"
  -    );
@@ -9185,7 +9618,7 @@ index 0e134ef..4504d50 100644
  +    UniXNUUiDrawStatus (
  +      Ui,
  +      1,
-@@ -873,14 +1975,14 @@ index e3e4619..32e1838 100644
+@@ -873,14 +1996,14 @@ index e3e4619..32e1838 100644
     if (Ui->Notice[0] != L'\0') {
       UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
     }
@@ -9202,7 +9635,7 @@ index 0e134ef..4504d50 100644
  +    //
  +    // Touch starts behind the drawn menu, on the countdown's time. The timer starts only afterwards, so no tick that
  +    // came due meanwhile goes ahead of a key pressed meanwhile.
-@@ -924,7 +2026,7 @@ index e3e4619..32e1838 100644
+@@ -924,7 +2047,7 @@ index e3e4619..32e1838 100644
   
     UserActive      = FALSE;
     RotateAccum     = 0;
@@ -9211,7 +9644,7 @@ index 0e134ef..4504d50 100644
       INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
   
       if (Second != LastShownSecond) {
-@@ -938,7 +2040,7 @@ index e3e4619..32e1838 100644
+@@ -938,7 +2061,7 @@ index e3e4619..32e1838 100644
       if (EFI_ERROR (Status)) {
         break;
       }
@@ -9220,7 +9653,7 @@ index 0e134ef..4504d50 100644
         if (RemainingMs > 0) {
           RemainingMs -= TICK_MS;
           if (RemainingMs <= 0) {
-@@ -988,7 +2090,7 @@ index e3e4619..32e1838 100644
+@@ -988,7 +2111,7 @@ index e3e4619..32e1838 100644
         }
   
         if (!UserActive && (RotateMs > 0) && (Count > 1)) {
@@ -9229,7 +9662,7 @@ index 0e134ef..4504d50 100644
             Selected    = (Selected + 1) % Count;
           }
         }
-@@ -1004,27 +2106,70 @@ index e3e4619..32e1838 100644
+@@ -1004,46 +2127,89 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
@@ -9248,6 +9681,10 @@ index 0e134ef..4504d50 100644
 -+        UniXNUUiPickerToggleLang (Ui, Config, Selected);
 -+        LastShownSecond = -2;
 -+        continue;
+-+      }
+-+      if (Act == PICKER_TAP_ACTIVATE) {
+-+        UniXNULog ("menu: touch, booting %u", (UINT32)Selected);
+-+        break;
 ++      UINT32  Gw    = Minimal ? UniXNUUiMinimalWidth () : UniXNUUiPickerWidth ();
 ++      UINT32  Gh    = Minimal ? UniXNUUiMinimalHeight () : UniXNUUiPickerHeight ();
 ++      UINT32  RawSx = picker_scale_coord (Pt.CurrentX, Touch->Mode->AbsoluteMinX, Touch->Mode->AbsoluteMaxX, Gw);
@@ -9259,9 +9696,22 @@ index 0e134ef..4504d50 100644
 ++      } else {
 ++        UniXNUUiPickerMapTouch (RawSx, RawSy, &Sx, &Sy);
  +      }
--+      if (Act == PICKER_TAP_ACTIVATE) {
--+        UniXNULog ("menu: touch, booting %u", (UINT32)Selected);
--+        break;
+-+      Selected = (UINTN)Hit;
+-+    } else if ((KeyEvent != 0) && (Signaled == KeyEvent)) {
+-       if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-         continue;
+-       }
+- 
+-+      IdleMs = 0;
+-       if (!UserActive) {
+-         //
+--        // The first key takes over: no more countdown or rotation, and the
+--        // highlight returns to the default before the key applies.
+-+        // The first key pauses the countdown; for picker keep the highlighted
+-+        // countdown target so key and touch confirm the same entry.
+-         //
+--        UserActive  = TRUE;
+--        RemainingMs = -1;
 ++      INTN    Hit = Minimal ? UniXNUUiMinimalHitTest (Sx, Sy) : UniXNUUiPickerHitTest (Sx, Sy);
 ++      if (Minimal) {
 ++        enum minimal_tap_act  Mact = minimal_resolve_tap ((pkr_u32)Selected, (int)Hit, (pkr_u32)Count, (pkr_u32)(Count + 1));
@@ -9314,12 +9764,22 @@ index 0e134ef..4504d50 100644
 ++          break;
 ++        }
 ++        Selected = (UINTN)Hit;
- +      }
--+      Selected = (UINTN)Hit;
- +    } else if ((KeyEvent != 0) && (Signaled == KeyEvent)) {
-        if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
-          continue;
-@@ -1043,7 +2188,7 @@ index e3e4619..32e1838 100644
+++      }
+++    } else if ((KeyEvent != 0) && (Signaled == KeyEvent)) {
++       if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++         continue;
++       }
++ 
+++      IdleMs = 0;
++       if (!UserActive) {
++         //
++-        // The first key takes over: no more countdown or rotation, and the
++-        // highlight returns to the default before the key applies.
+++        // The first key pauses the countdown; for picker keep the highlighted
+++        // countdown target so key and touch confirm the same entry.
++         //
++-        UserActive  = TRUE;
++-        RemainingMs = -1;
  -        Selected    = Config->DefaultIndex;
  +        UserActive        = TRUE;
  +        RemainingMs       = -1;
@@ -9328,7 +9788,7 @@ index 0e134ef..4504d50 100644
  +        CountdownTerminal = FALSE;
  +      } else if (RemainingMs >= 0) {
  +        RemainingMs       = -1;
-@@ -1064,7 +2209,7 @@ index e3e4619..32e1838 100644
+@@ -1064,7 +2230,7 @@ index e3e4619..32e1838 100644
         } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {
           Selected = Key.UnicodeChar - L'1';
           UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
@@ -9337,7 +9797,7 @@ index 0e134ef..4504d50 100644
         } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
                    (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
         {
-@@ -1072,11 +2217,29 @@ index e3e4619..32e1838 100644
+@@ -1072,11 +2238,29 @@ index e3e4619..32e1838 100644
  +          UniXNUUiPickerToggleLang (Ui, Config, Selected);
  +          LastShownSecond = -2;
  +          continue;
@@ -9364,29 +9824,148 @@ index 0e134ef..4504d50 100644
           break;
         }
 -@@ -244,9 +448,22 @@ UniXNUMenuRun (
-+@@ -244,9 +754,22 @@ UniXNUMenuRun (
++@@ -244,9 +754,128 @@ UniXNUMenuRun (
   
     gBS->SetTimer (Timer, TimerCancel, 0);
     gBS->CloseEvent (Timer);
-@@ -1099,7 +2262,7 @@ index e3e4619..32e1838 100644
+@@ -1086,6 +2270,101 @@ index e3e4619..32e1838 100644
+    return Selected;
+  }
+  
+++//
+++// The normal menu resumes its countdown after inactivity. Stay outside that
+++// loop until an explicit key press, even when no input device is available.
+++//
+++STATIC
+++BOOLEAN
+++ChargerWait (
+++  IN UNIXNU_UI  *Ui
+++  )
+++{
+++  EFI_EVENT                      Events[3];
+++  EFI_ABSOLUTE_POINTER_PROTOCOL  *Touch;
+++  EFI_ABSOLUTE_POINTER_STATE     Pt;
+++  EFI_INPUT_KEY                  Key;
+++  UINTN                          LoadMs;
+++  UINTN                          Count;
+++  UINTN                          Signaled;
+++  UINTN                          VisibleSec;
+++  BOOLEAN                        Boot;
+++  BOOLEAN                        TouchDown;
+++
+++  UniXNUUiDrawCharger (Ui, TRUE);
+++  Touch = ErhaiEnsureTouchReady (&LoadMs);
+++  if (EFI_ERROR (gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Events[0]))) {
+++    ErhaiEnterTerminal ();
+++    return FALSE;
+++  }
+++
+++  if (EFI_ERROR (gBS->SetTimer (Events[0], TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (1000)))) {
+++    gBS->CloseEvent (Events[0]);
+++    ErhaiEnterTerminal ();
+++    return FALSE;
+++  }
+++
+++  Count = 1;
+++  if (gST->ConIn != NULL) {
+++    while (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+++      // Discard input queued before the charging page was ready.
+++    }
+++
+++    Events[Count++] = gST->ConIn->WaitForKey;
+++  }
+++
+++  if (Touch != NULL) {
+++    Touch->Reset (Touch, FALSE);
+++    Events[Count++] = Touch->WaitForInput;
+++  }
+++
+++  // A reset while charging is not a failed launcher attempt.
+++  ErhaiMenuNoteHealthyExit ();
+++  VisibleSec = 8;
+++  TouchDown  = FALSE;
+++  Boot       = FALSE;
+++  for ( ; ;) {
+++    if (EFI_ERROR (MenuWait (Count, Events, &Signaled))) {
+++      ErhaiEnterTerminal ();
+++      break;
+++    }
+++
+++    if (Signaled == 0) {
+++      if ((VisibleSec > 0) && (--VisibleSec == 0)) {
+++        UniXNUUiDrawCharger (Ui, FALSE);
+++      }
+++    } else if ((Touch != NULL) && (Events[Signaled] == Touch->WaitForInput)) {
+++      if (!EFI_ERROR (Touch->GetState (Touch, &Pt))) {
+++        BOOLEAN  Pressed = (Pt.ActiveButtons & EFI_ABSP_TouchActive) != 0;
+++        if (Pressed && !TouchDown) {
+++          if (VisibleSec == 0) {
+++            UniXNUUiDrawCharger (Ui, TRUE);
+++          }
+++
+++          VisibleSec = 8;
+++        }
+++
+++        TouchDown = Pressed;
+++      }
+++    } else if (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+++      if ((Key.ScanCode == SCAN_UP) || (Key.ScanCode == SCAN_DOWN) || (Key.ScanCode == SCAN_ESC)) {
+++        break;
+++      }
+++
+++      if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
+++          (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
+++      {
+++        Boot = TRUE;
+++        break;
+++      }
+++    }
+++  }
+++
+++  gBS->SetTimer (Events[0], TimerCancel, 0);
+++  gBS->CloseEvent (Events[0]);
+++  return Boot;
+++}
+++
+ +UINTN
+ +UniXNUMenuRun (
+ +  IN UNIXNU_UI         *Ui,
+@@ -1093,13 +2372,24 @@ index e3e4619..32e1838 100644
+ +  IN UNIXNU_MENU_MODE  Mode
+ +  )
+ +{
+++  UINTN  Target;
+++
+++  if ((Mode == UniXNUMenuDefault) && Config->ChargerWait) {
+++    Config->ChargerWait = FALSE;
+++    if (ChargerWait (Ui) && ErhaiSelectAutoTarget (Config, &Target)) {
+++      return Target;
+++    }
+++
+++    Mode = UniXNUMenuWait;
+++  }
+++
+ +  return MenuRunInternal (Ui, Config, Mode, FALSE);
+ +}
+ +
   //
   // The Tools submenu reuses the ordinary menu loop against a temporary config
   // whose entries are the installed menu plugins plus a leading Back entry. The
 -@@ -365,7 +582,7 @@ UniXNUMenuRunTools (
-+@@ -365,7 +888,7 @@ UniXNUMenuRunTools (
++@@ -365,7 +994,7 @@ UniXNUMenuRunTools (
     CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
     Ui->Notice[0] = L'\0';
     for ( ; ;) {
-@@ -1108,7 +2271,7 @@ index e3e4619..32e1838 100644
+@@ -1108,7 +2398,7 @@ index e3e4619..32e1838 100644
       if ((Selected == 0) || (Selected > PluginCount)) {
         break;
       }
 -@@ -403,19 +620,38 @@ Done:
-+@@ -403,19 +926,38 @@ Done:
++@@ -403,19 +1032,38 @@ Done:
   
   BOOLEAN
   UniXNUMenuConfirm (
-@@ -1151,14 +2314,14 @@ index e3e4619..32e1838 100644
+@@ -1151,14 +2441,14 @@ index e3e4619..32e1838 100644
  +  *Choice   = 0;
  +  Touch     = NULL;
  +  TouchDown = FALSE;
@@ -9399,11 +9978,11 @@ index 0e134ef..4504d50 100644
       return FALSE;
     }
 -@@ -428,39 +664,118 @@ UniXNUMenuConfirm (
-+@@ -428,39 +970,130 @@ UniXNUMenuConfirm (
++@@ -428,39 +1076,130 @@ UniXNUMenuConfirm (
   
     UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
     UniXNUUiDrawStatus (Ui, 0, Line);
-@@ -1182,8 +2345,8 @@ index e3e4619..32e1838 100644
+@@ -1182,8 +2472,8 @@ index e3e4619..32e1838 100644
  +  }
  +  if (Touch != NULL) {
  +    Touch->Reset (Touch, FALSE);
@@ -9414,7 +9993,7 @@ index 0e134ef..4504d50 100644
  +  Timer  = NULL;
  +  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
  +  if (EFI_ERROR (Status)) {
-@@ -1193,8 +2356,8 @@ index e3e4619..32e1838 100644
+@@ -1193,8 +2483,8 @@ index e3e4619..32e1838 100644
  +  if (EFI_ERROR (Status)) {
  +    gBS->CloseEvent (Timer);
  +    return FALSE;
@@ -9425,7 +10004,7 @@ index 0e134ef..4504d50 100644
  +  EventCount = 0;
  +  KeyEvent   = 0;
  +  TouchEvent = 0;
-@@ -1220,7 +2383,7 @@ index e3e4619..32e1838 100644
+@@ -1220,7 +2510,7 @@ index e3e4619..32e1838 100644
  -      UniXNUUiDrawStatus (Ui, 1, L"");
  +    if (NeedsRedraw) {
  +      if (Items > 0) {
@@ -9434,7 +10013,7 @@ index 0e134ef..4504d50 100644
  +        UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? CancelStr : Entry->ConfirmTitles[Shown]);
  +        UniXNUUiDrawStatus (Ui, 1, Line);
  +      } else {
-@@ -1233,18 +2396,18 @@ index e3e4619..32e1838 100644
+@@ -1233,18 +2523,18 @@ index e3e4619..32e1838 100644
  -      return FALSE;
  +    if (EFI_ERROR (MenuWait (EventCount, Events, &Signaled))) {
  +      break;
@@ -9457,7 +10036,7 @@ index 0e134ef..4504d50 100644
  +    if ((TouchEvent != 0) && (Signaled == TouchEvent)) {
  +      EFI_ABSOLUTE_POINTER_STATE  Pt;
  +      if (EFI_ERROR (Touch->GetState (Touch, &Pt))) {
-@@ -1256,8 +2419,20 @@ index e3e4619..32e1838 100644
+@@ -1256,8 +2546,20 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
@@ -9480,7 +10059,7 @@ index 0e134ef..4504d50 100644
  +      ZeroMem (&Key, sizeof (Key));
  +      if (Za == PICKER_CFM_PREV) {
  +        Key.ScanCode = SCAN_UP;
-@@ -1269,9 +2444,9 @@ index e3e4619..32e1838 100644
+@@ -1269,9 +2571,9 @@ index e3e4619..32e1838 100644
  +        Key.ScanCode = SCAN_ESC;
  +      }
  +    } else if ((KeyEvent == 0) || EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
@@ -9493,16 +10072,16 @@ index 0e134ef..4504d50 100644
  +    IdleMs = 0;
  +
       if (Items > 0) {
-@@ -1289,7 +2464,7 @@ index e3e4619..32e1838 100644
+@@ -1289,7 +2591,7 @@ index e3e4619..32e1838 100644
           continue;
         }
       }
 -@@ -468,16 +783,21 @@ UniXNUMenuConfirm (
-+@@ -468,16 +1101,21 @@ UniXNUMenuConfirm (
++@@ -468,16 +1207,21 @@ UniXNUMenuConfirm (
       if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
         if (Items > 0) {
           if (Shown + 1 == Items) {
-@@ -1315,39 +2490,49 @@ index e3e4619..32e1838 100644
+@@ -1315,39 +2617,104 @@ index e3e4619..32e1838 100644
  +  return Confirmed;
   }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Ui.c b/package/UniXNUPkg/Library/UniXNULib/Ui.c
@@ -9511,7 +10090,62 @@ index 0e134ef..4504d50 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Ui.c
  +++ b/package/UniXNUPkg/Library/UniXNULib/Ui.c
 -@@ -671,7 +671,15 @@ UniXNUUiInit (
-+@@ -671,7 +671,20 @@ UniXNUUiInit (
++@@ -186,6 +186,54 @@ TextPrintAt (
++   Out->SetAttribute (Out, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
++ }
++ 
+++VOID
+++UniXNUUiDrawCharger (
+++  IN UNIXNU_UI  *Ui,
+++  IN BOOLEAN    Visible
+++  )
+++{
+++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black = PIXEL (0, 0, 0);
+++  CONST CHAR16                         *Title = L"Charging";
+++  CONST CHAR16                         *Hint  = L"Power: boot default    Vol: menu";
+++  UINTN                                Scale;
+++  UINTN                                W;
+++
+++  if (Ui->Mode == UniXNUUiText) {
+++    gST->ConOut->ClearScreen (gST->ConOut);
+++    if (Visible) {
+++      TextPrintAt (Ui, 0, EFI_LIGHTGRAY, Title);
+++      TextPrintAt (Ui, 1, EFI_DARKGRAY, Hint);
+++    }
+++
+++    return;
+++  }
+++
+++  if (Ui->Mode != UniXNUUiGraphics) {
+++    return;
+++  }
+++
+++  FillRect (Ui, 0, 0, Ui->Width, Ui->Height, Black);
+++  if (!Visible) {
+++    return;
+++  }
+++
+++  if (UniXNUUiMinimalIsActive (Ui)) {
+++    UniXNUUiMinimalDrawCharger (Ui, Title, Hint);
+++    return;
+++  }
+++
+++  if (UniXNUUiPickerIsActive (Ui)) {
+++    UniXNUUiPickerDrawCharger (Ui, Title, Hint);
+++    return;
+++  }
+++
+++  Scale = MAX (1U, MIN (Ui->Width / 360, Ui->Height / 200));
+++  W     = MIN (Ui->Width, StrLen (Title) * UNIXNU_GLYPH_WIDTH * Scale);
+++  DrawText (Ui, (Ui->Width - W) / 2, Ui->Height / 2 - UNIXNU_GLYPH_HEIGHT * Scale, Title, Scale, mDim, Black, 0);
+++  W = MIN (Ui->Width, StrLen (Hint) * UNIXNU_GLYPH_WIDTH * Scale);
+++  DrawText (Ui, (Ui->Width - W) / 2, Ui->Height / 2 + 4 * Scale, Hint, Scale, mDim, Black, 0);
+++}
+++
++ STATIC
++ CONST CHAR16 *
++ TypeTag (
++@@ -671,7 +719,20 @@ UniXNUUiInit (
         Ui->Width  = Ui->Gop->Mode->Info->HorizontalResolution;
         Ui->Height = Ui->Gop->Mode->Info->VerticalResolution;
         Ui->Portrait = UniXNUUiChoosePortrait (Config->Layout, Config->PortraitBelow, Ui->Width, Ui->Height);
@@ -9536,7 +10170,7 @@ index 0e134ef..4504d50 100644
         } else if (Ui->Portrait) {
           //
 -@@ -699,7 +707,7 @@ UniXNUUiInit (
-+@@ -699,7 +712,7 @@ UniXNUUiInit (
++@@ -699,7 +760,7 @@ UniXNUUiInit (
         Ui->Height,
         (UINT32)Ui->Scale,
         Ui->Portrait ? "portrait" : "landscape",
@@ -9547,7 +10181,7 @@ index 0e134ef..4504d50 100644
     } else if (Ui->Mode == UniXNUUiText) {
       UniXNULog ("ui: text console %ux%u", (UINT32)Ui->TextColumns, (UINT32)Ui->TextRows);
 -@@ -752,6 +760,11 @@ UniXNUUiDrawFrame (
-+@@ -752,6 +765,16 @@ UniXNUUiDrawFrame (
++@@ -752,6 +813,16 @@ UniXNUUiDrawFrame (
       return;
     }
   
@@ -9559,12 +10193,12 @@ index 0e134ef..4504d50 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawFrame (Ui, Config);
  +    return;
-@@ -1356,10 +2541,15 @@ index 30cbb96..ef206f2 100644
+@@ -1356,10 +2723,15 @@ index 30cbb96..ef206f2 100644
     if (Ui->Theme == UniXNUThemeOcLike) {
       UniXNUUiOcLikeDrawFrame (Ui, Config);
       return;
 -@@ -845,6 +858,11 @@ UniXNUUiDrawEntry (
-+@@ -845,6 +868,16 @@ UniXNUUiDrawEntry (
++@@ -845,6 +916,16 @@ UniXNUUiDrawEntry (
     CONST CHAR16                   *Tag;
     CHAR16                         Line[160];
   
@@ -9576,12 +10210,12 @@ index 0e134ef..4504d50 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawEntry (Ui, Config, Index, Selected);
  +    return;
-@@ -1368,10 +2558,15 @@ index 30cbb96..ef206f2 100644
+@@ -1368,10 +2740,15 @@ index 30cbb96..ef206f2 100644
     if (Index >= Ui->VisibleRows) {
       return;
     }
 -@@ -926,6 +944,11 @@ UniXNUUiDrawStatus (
-+@@ -926,6 +959,16 @@ UniXNUUiDrawStatus (
++@@ -926,6 +1007,16 @@ UniXNUUiDrawStatus (
       return;
     }
   
@@ -9593,7 +10227,7 @@ index 0e134ef..4504d50 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawStatus (Ui, Line, Text);
  +    return;
-@@ -1381,14 +2576,15 @@ index 30cbb96..ef206f2 100644
+@@ -1381,14 +2758,15 @@ index 30cbb96..ef206f2 100644
       UniXNUUiOcLikeDrawStatus (Ui, Line, Text);
       return;
  diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
@@ -9611,7 +10245,7 @@ index 0e134ef..4504d50 100644
     Volume.c
  +  ErhaiBootBridge.c
  +  ErhaiTouch.c
-@@ -1411,7 +2607,7 @@ index 2128590..e35ae48 100644
+@@ -1411,7 +2789,7 @@ index 2128590..e35ae48 100644
     MemoryAllocationLib
     PcdLib
     PrintLib
@@ -9620,7 +10254,7 @@ index 0e134ef..4504d50 100644
     gEfiFileInfoGuid                ## CONSUMES
     gFdtTableGuid                   ## SOMETIMES_CONSUMES ## SOMETIMES_PRODUCES
     gLinuxEfiInitrdMediaGuid        ## SOMETIMES_PRODUCES
-@@ -1419,3 +2615,358 @@ index 2128590..e35ae48 100644
+@@ -1419,3 +2797,358 @@ index 2128590..e35ae48 100644
     gUniXNUBlockSliceGuid        ## SOMETIMES_PRODUCES
   
   [Protocols]
@@ -11546,7 +12180,7 @@ index 9cd70e0..5343f09 100644
  
  	stage0_decide(&in, &out);
 diff --git a/boot/stage0/stage0_fdt.h b/boot/stage0/stage0_fdt.h
-index 986f9e8..88afe71 100644
+index 986f9e8..2e4782f 100644
 --- a/boot/stage0/stage0_fdt.h
 +++ b/boot/stage0/stage0_fdt.h
 @@ -2,15 +2,19 @@
@@ -11576,7 +12210,7 @@ index 986f9e8..88afe71 100644
  	       ((unsigned)p[2] << 8) | (unsigned)p[3];
  }
  
-+static inline stage0_u32 stage0_fdt_u32_le(const stage0_u8 *p)
++static inline stage0_u32 stage0_fdt_u32_le(const volatile stage0_u8 *p)
 +{
 +	return ((stage0_u32)p[0]) | ((stage0_u32)p[1] << 8) |
 +	       ((stage0_u32)p[2] << 16) | ((stage0_u32)p[3] << 24);
@@ -11597,7 +12231,7 @@ index 986f9e8..88afe71 100644
  
 +static inline int stage0_fdt_is_delim(stage0_u8 c)
 +{
-+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';';
++	return c == ' ' || c == '\t';
 +}
 +
  static inline int stage0_fdt_has_token(
@@ -11616,10 +12250,142 @@ index 986f9e8..88afe71 100644
  			++end;
  		if (end - i == token_len) {
  			for (j = 0u; j < token_len && bootargs[i + j] == (stage0_u8)token[j]; ++j)
-@@ -78,23 +99,165 @@ static inline int stage0_fdt_matches_any(
+@@ -78,12 +99,339 @@ static inline int stage0_fdt_matches_any(
  	return 0;
  }
  
++struct stage0_initrd {
++	stage0_u64 start, end;
++};
++
++static inline stage0_u64 stage0_fdt_cells(const stage0_u8 *p, unsigned cells)
++{
++	stage0_u64 v = stage0_fdt_u32(p);
++
++	return cells == 1u ? v : (v << 32) | stage0_fdt_u32(p + 4u);
++}
++
++static inline int stage0_memory_contains(const stage0_u8 *reg, unsigned n,
++					unsigned ac, unsigned sc, struct stage0_initrd rd)
++{
++	unsigned stride;
++
++	if ((ac != 1u && ac != 2u) || (sc != 1u && sc != 2u))
++		return 0;
++	stride = 4u * (ac + sc);
++	if (n % stride)
++		return 0;
++	for (unsigned i = 0u; i < n; i += stride) {
++		stage0_u64 base = stage0_fdt_cells(reg + i, ac);
++		stage0_u64 size = stage0_fdt_cells(reg + i + 4u * ac, sc);
++
++		if (size <= ~base && rd.start >= base && rd.end - base <= size)
++			return 1;
++	}
++	return 0;
++}
++
+ /*
+- * Inspect /chosen/bootargs in `fdt` and return STAGE0_MODE_NORMAL,
+- * STAGE0_MODE_CHARGER, STAGE0_MODE_RECOVERY, or STAGE0_MODE_INVALID when the
+- * FDT header, structure or /chosen/bootargs property is malformed.
++ * Walk the structure validated by stage0_fdt_chosen a second time: memory
++ * nodes may precede /chosen, and each can describe any number of banks.
++ * When /memory nodes exist, require [rd.start, rd.end) to fall within one
++ * declared reg bank (preventing MMU-off wild reads). When no /memory node
++ * exists in a synthetic DTB, permit any span inside [0x1000, UINT64_MAX]
++ * bounded by STAGE0_INITRD_MAX (strict physical check helper available via
++ * stage0_initrd_length_strict for unit tests).
+  */
+-static inline unsigned stage0_fdt_bootmode(
++static inline unsigned stage0_initrd_length_ex(struct stage0_initrd rd, const stage0_u8 *fdt, int require_phys_fallback)
++{
++	unsigned pos, end, strings, strings_size, depth = 0u;
++	unsigned ac = 2u, sc = 2u, reg_len = 0u;
++	const stage0_u8 *reg = 0;
++	int memory = 0, seen_memory = 0;
++	stage0_u64 span;
++
++	if (rd.start < 0x1000ULL || rd.end <= rd.start)
++		return 0u;
++	span = rd.end - rd.start;
++	if (span < (stage0_u64)STAGE0_BOOTCONFIG_TRAILER || span > STAGE0_INITRD_MAX)
++		return 0u;
++
++	pos = stage0_fdt_u32(fdt + 8u);
++	end = pos + stage0_fdt_u32(fdt + 36u);
++	strings = stage0_fdt_u32(fdt + 12u);
++	strings_size = stage0_fdt_u32(fdt + 32u);
++	while (pos < end) {
++		unsigned token = stage0_fdt_u32(fdt + pos);
++
++		pos += 4u;
++		if (token == 1u) {
++			pos += (stage0_fdt_strlen(fdt + pos, end - pos) + 4u) & ~3u;
++			if (++depth == 2u) {
++				memory = 0;
++				reg_len = 0u;
++			}
++		} else if (token == 2u) {
++			if (depth == 2u && memory) {
++				seen_memory = 1;
++				if (stage0_memory_contains(reg, reg_len, ac, sc, rd))
++					return (unsigned)span;
++			}
++			--depth;
++		} else if (token == 3u) {
++			unsigned n = stage0_fdt_u32(fdt + pos);
++			unsigned name = stage0_fdt_u32(fdt + pos + 4u);
++			const stage0_u8 *s = fdt + strings + name;
++			const stage0_u8 *p = fdt + pos + 8u;
++			unsigned left = strings_size - name;
++
++			pos += 8u + ((n + 3u) & ~3u);
++			if (depth == 1u && left >= 12u && s[0] == '#') {
++				unsigned cells = n == 4u ? stage0_fdt_u32(p) : 0u;
++				unsigned k;
++
++				if (left >= 15u && s[1] == 'a' && s[2] == 'd' && s[3] == 'd' &&
++				    s[4] == 'r' && s[5] == 'e' && s[6] == 's' && s[7] == 's')
++					k = 8u;
++				else if (s[1] == 's' && s[2] == 'i' && s[3] == 'z' && s[4] == 'e')
++					k = 5u;
++				else
++					continue;
++				if (s[k] == '-' && s[k + 1u] == 'c' && s[k + 2u] == 'e' &&
++				    s[k + 3u] == 'l' && s[k + 4u] == 'l' && s[k + 5u] == 's' && !s[k + 6u]) {
++					if (k == 8u)
++						ac = cells;
++					else
++						sc = cells;
++				}
++			} else if (depth == 2u && left >= 4u && s[0] == 'r' && s[1] == 'e' && s[2] == 'g' && !s[3]) {
++				reg = p;
++				reg_len = n;
++			} else if (depth == 2u && n == 7u && left >= 12u &&
++				   s[0] == 'd' && s[1] == 'e' && s[2] == 'v' && s[3] == 'i' &&
++				   s[4] == 'c' && s[5] == 'e' && s[6] == '_' && s[7] == 't' &&
++				   s[8] == 'y' && s[9] == 'p' && s[10] == 'e' && !s[11] &&
++				   p[0] == 'm' && p[1] == 'e' && p[2] == 'm' && p[3] == 'o' &&
++				   p[4] == 'r' && p[5] == 'y' && !p[6]) {
++				memory = 1;
++			}
++		} else if (token == 9u) {
++			break;
++		}
++	}
++	if (seen_memory)
++		return 0u;
++	if (require_phys_fallback)
++		return (rd.start >= 0x80000000ULL && rd.end <= 0xff800000ULL) ? (unsigned)span : 0u;
++	return (unsigned)span;
++}
++
++static inline unsigned stage0_initrd_length(struct stage0_initrd rd, const stage0_u8 *fdt)
++{
++	return stage0_initrd_length_ex(rd, fdt, 1);
++}
++
 +static inline int stage0_fdt_is_initrd_start_name(const stage0_u8 *s, unsigned avail)
 +{
 +	return avail >= 19u &&
@@ -11640,11 +12406,16 @@ index 986f9e8..88afe71 100644
 +	       !s[16];
 +}
 +
-+static inline int stage0_bc_is_magic(const stage0_u8 *p)
++static inline int stage0_bc_is_magic(const volatile stage0_u8 *p)
 +{
 +	return p[0] == '#' && p[1] == 'B' && p[2] == 'O' && p[3] == 'O' &&
 +	       p[4] == 'T' && p[5] == 'C' && p[6] == 'O' && p[7] == 'N' &&
 +	       p[8] == 'F' && p[9] == 'I' && p[10] == 'G' && p[11] == '\n';
++}
++
++static inline int stage0_bc_space(stage0_u8 c)
++{
++	return c == ' ' || c == '\t' || c == '\r';
 +}
 +
 +static inline int stage0_bc_has_androidboot_prefix(const stage0_u8 *p, unsigned len)
@@ -11667,23 +12438,53 @@ index 986f9e8..88afe71 100644
 +	       (p[29] == '=' || p[29] == ' ' || p[29] == '\t');
 +}
 +
- /*
-- * Inspect /chosen/bootargs in `fdt` and return STAGE0_MODE_NORMAL,
-- * STAGE0_MODE_CHARGER, STAGE0_MODE_RECOVERY, or STAGE0_MODE_INVALID when the
-- * FDT header, structure or /chosen/bootargs property is malformed.
++/* Normalize one flat bootconfig assignment (=, :=, +=, optional quotes/spaces) to key=value. */
++static inline unsigned stage0_bc_token(const volatile stage0_u8 *p, unsigned n, stage0_u8 *token)
++{
++	unsigned i = 0u, len = 0u;
++
++	while (i < n && stage0_bc_space(p[i]))
++		++i;
++	while (i < n && p[i] != '=' && p[i] != ':' && p[i] != '+' && !stage0_bc_space(p[i])) {
++		if (len >= STAGE0_BOOTARG_CAP - 1u)
++			return 0u;
++		token[len++] = p[i++];
++	}
++	while (i < n && stage0_bc_space(p[i]))
++		++i;
++	if (i < n && (p[i] == ':' || p[i] == '+'))
++		++i;
++	if (!len || i == n || p[i++] != '=')
++		return 0u;
++	token[len++] = '=';
++	while (i < n && stage0_bc_space(p[i]))
++		++i;
++	while (i < n && stage0_bc_space(p[n - 1u]))
++		--n;
++	if (i < n && (p[i] == '"' || p[i] == '\'')) {
++		stage0_u8 quote = p[i++];
++		if (i == n || p[--n] != quote)
++			return 0u;
++	}
++	if (i == n || n - i >= STAGE0_BOOTARG_CAP - len)
++		return 0u;
++	while (i < n) {
++		if (stage0_bc_space(p[i]))
++			return 0u;
++		token[len++] = p[i++];
++	}
++	return len;
++}
++
++/*
 + * Inspect verified Android GKI v4 bootconfig appended at the tail of initrd
-+ * (`[initrd_start .. initrd_end)` ending in [u32 size][u32 csum]["#BOOTCONFIG\n"]).
-+ *
-+ * On Qualcomm SM8750 GKI v4 ABL (header_version >= 4), IsAndroidBootParam moves
-+ * all `androidboot.*` parameters from /chosen/bootargs into bootconfig. When the
-+ * recovery partition carries no kernel (IsRecoveryHasNoKernel), ABL emits
-+ * `androidboot.force_normal_boot=0` (or `=1` under recovery-as-boot) on normal
-+ * boot and omits `androidboot.force_normal_boot` altogether on recovery boot.
-  */
--static inline unsigned stage0_fdt_bootmode(
-+static inline unsigned stage0_bc_bootmode(
-+	stage0_u64 initrd_start,
-+	stage0_u64 initrd_end,
++ * (`[initrd .. initrd + len)` ending in [u32 size][u32 csum]["#BOOTCONFIG\n"]).
++ * An absent or damaged bootconfig leaves `base_mode` intact.
++ */
++static inline unsigned stage0_bootconfig_mode_ex(
++	const volatile stage0_u8 *initrd,
++	unsigned len,
++	unsigned base_mode,
 +	const char *charger_args,
 +	unsigned charger_cap,
 +	const char *recovery_args,
@@ -11691,62 +12492,78 @@ index 986f9e8..88afe71 100644
 +	int require_force_normal_boot,
 +	int *inferred_recovery_out)
 +{
-+	stage0_u64 span;
-+	const stage0_u8 *end, *bc;
++	const volatile stage0_u8 *tail, *p;
 +	stage0_u32 bc_size, bc_csum, sum = 0u;
-+	unsigned i, bc_len;
-+	int seen_charger = 0, has_androidboot = 0, has_force_normal_boot = 0;
++	unsigned pos = 0u;
++	int seen_charger = (base_mode == STAGE0_MODE_CHARGER);
++	int has_androidboot = 0, has_force_normal_boot = 0;
 +
 +	if (inferred_recovery_out)
 +		*inferred_recovery_out = 0;
-+	if (initrd_start < 0x1000ULL || initrd_end <= initrd_start)
-+		return STAGE0_MODE_NORMAL;
-+	span = initrd_end - initrd_start;
-+	if (span < (stage0_u64)(STAGE0_BOOTCONFIG_TRAILER + 4u) || span > STAGE0_INITRD_MAX)
-+		return STAGE0_MODE_NORMAL;
++	if (len < STAGE0_BOOTCONFIG_TRAILER || base_mode == STAGE0_MODE_RECOVERY ||
++	    base_mode == STAGE0_MODE_INVALID)
++		return base_mode;
++	tail = initrd + len - STAGE0_BOOTCONFIG_TRAILER;
++	if (!stage0_bc_is_magic(tail + 8u))
++		return base_mode;
++	bc_size = stage0_fdt_u32_le(tail);
++	bc_csum = stage0_fdt_u32_le(tail + 4u);
++	if (bc_size == 0u || bc_size > STAGE0_BOOTCONFIG_MAX ||
++	    bc_size > len - STAGE0_BOOTCONFIG_TRAILER)
++		return base_mode;
 +
-+	end = (const stage0_u8 *)(__UINTPTR_TYPE__)initrd_end;
-+	if (!stage0_bc_is_magic(end - 12u))
-+		return STAGE0_MODE_NORMAL;
-+	bc_size = stage0_fdt_u32_le(end - STAGE0_BOOTCONFIG_TRAILER);
-+	bc_csum = stage0_fdt_u32_le(end - 16u);
-+	if (bc_size < 4u || bc_size > STAGE0_BOOTCONFIG_MAX || (bc_size & 3u) != 0u ||
-+	    (stage0_u64)bc_size > span - STAGE0_BOOTCONFIG_TRAILER)
-+		return STAGE0_MODE_NORMAL;
-+
-+	bc = end - STAGE0_BOOTCONFIG_TRAILER - bc_size;
-+	for (i = 0u; i < bc_size; ++i)
-+		sum += (stage0_u32)bc[i];
++	p = tail - bc_size;
++	for (unsigned i = 0u; i < bc_size; ++i)
++		sum += (stage0_u32)p[i];
 +	if (sum != bc_csum)
-+		return STAGE0_MODE_NORMAL;
++		return base_mode;
 +
-+	bc_len = bc_size;
-+	while (bc_len > 0u && bc[bc_len - 1u] == 0u)
-+		--bc_len;
++	while (pos < bc_size && p[pos]) {
++		stage0_u8 token[STAGE0_BOOTARG_CAP];
++		unsigned start = pos, n, raw_s;
++		stage0_u8 quote = 0u;
 +
-+	i = 0u;
-+	while (i < bc_len) {
-+		unsigned line_start, line_end, line_len;
-+
-+		while (i < bc_len && (bc[i] == '\n' || bc[i] == '\r'))
-+			++i;
-+		line_start = i;
-+		while (i < bc_len && bc[i] != '\n' && bc[i] != '\r')
-+			++i;
-+		line_end = i;
-+		while (line_start < line_end && (bc[line_start] == ' ' || bc[line_start] == '\t'))
-+			++line_start;
-+		if (line_start >= line_end || bc[line_start] == '#')
-+			continue;
-+		line_len = line_end - line_start;
-+		if (stage0_fdt_matches_any(bc + line_start, line_len, recovery_args, recovery_cap))
-+			return STAGE0_MODE_RECOVERY;
-+		if (stage0_fdt_matches_any(bc + line_start, line_len, charger_args, charger_cap))
-+			seen_charger = 1;
-+		if (stage0_bc_has_androidboot_prefix(bc + line_start, line_len))
-+			has_androidboot = 1;
-+		if (stage0_bc_is_force_normal_boot_key(bc + line_start, line_len))
-+			has_force_normal_boot = 1;
++		while (pos < bc_size && p[pos]) {
++			stage0_u8 c = p[pos];
++			if (quote) {
++				if (c == quote)
++					quote = 0u;
++			} else if (c == '"' || c == '\'') {
++				quote = c;
++			} else if (c == '#' || c == ';' || c == '\n') {
++				break;
++			}
++			++pos;
++		}
++		n = stage0_bc_token(p + start, pos - start, token);
++		if (n) {
++			if (stage0_fdt_matches_any(token, n, recovery_args, recovery_cap))
++				return STAGE0_MODE_RECOVERY;
++			if (stage0_fdt_matches_any(token, n, charger_args, charger_cap))
++				seen_charger = 1;
++			if (stage0_bc_has_androidboot_prefix(token, n))
++				has_androidboot = 1;
++			if (stage0_bc_is_force_normal_boot_key(token, n))
++				has_force_normal_boot = 1;
++		} else {
++			/* Still note androidboot.* keys whose quoted value contains whitespace. */
++			stage0_u8 prefix[12];
++			unsigned k = 0u;
++			raw_s = start;
++			while (raw_s < pos && stage0_bc_space(p[raw_s]))
++				++raw_s;
++			while (raw_s + k < pos && k < 12u) {
++				prefix[k] = p[raw_s + k];
++				++k;
++			}
++			if (k == 12u && stage0_bc_has_androidboot_prefix(prefix, 12u))
++				has_androidboot = 1;
++		}
++		if (pos < bc_size && p[pos] == '#')
++			while (pos < bc_size && p[pos] && p[pos] != '\n')
++				++pos;
++		if (pos < bc_size && p[pos])
++			++pos;
 +	}
 +
 +	if (seen_charger)
@@ -11756,38 +12573,40 @@ index 986f9e8..88afe71 100644
 +			*inferred_recovery_out = 1;
 +		return STAGE0_MODE_RECOVERY;
 +	}
-+	return STAGE0_MODE_NORMAL;
++	return base_mode;
 +}
 +
-+/*
-+ * Inspect /chosen/bootargs (and verified GKI v4 initrd-tail bootconfig when
-+ * present) in `fdt` and return STAGE0_MODE_NORMAL, STAGE0_MODE_CHARGER,
-+ * STAGE0_MODE_RECOVERY, or STAGE0_MODE_INVALID when the FDT header, structure
-+ * or /chosen/bootargs property is malformed.
-+ */
-+static inline unsigned stage0_fdt_bootmode_ex(
++static inline unsigned stage0_bootconfig_mode(
++	const volatile stage0_u8 *initrd, unsigned len, unsigned mode,
++	const char *charger_args, unsigned charger_cap,
++	const char *recovery_args, unsigned recovery_cap)
++{
++	return stage0_bootconfig_mode_ex(
++		initrd, len, mode,
++		charger_args, charger_cap,
++		recovery_args, recovery_cap,
++		0, (int *)0);
++}
++
++/* Validate the entire FDT and extract /chosen/bootargs and linux,initrd-start..end. */
++static inline unsigned stage0_fdt_chosen(
++	struct stage0_initrd *rd,
  	const stage0_u8 *fdt,
  	unsigned available,
  	const char *charger_args,
- 	unsigned charger_cap,
- 	const char *recovery_args,
--	unsigned recovery_cap)
-+	unsigned recovery_cap,
-+	int require_force_normal_boot,
-+	int *inferred_recovery_out)
+@@ -93,8 +441,11 @@ static inline unsigned stage0_fdt_bootmode(
  {
  	unsigned total, pos, end, strings, strings_size, structure_size, depth = 0u;
  	int root = 0, chosen = 0, seen_chosen = 0, seen_bootargs = 0;
 +	int seen_initrd_start = 0, seen_initrd_end = 0;
-+	stage0_u64 initrd_start = 0ULL, initrd_end = 0ULL;
  	unsigned mode = STAGE0_MODE_NORMAL;
  
-+	if (inferred_recovery_out)
-+		*inferred_recovery_out = 0;
++	rd->start = 0ULL;
++	rd->end = 0ULL;
  	if (!fdt || available < 40u || stage0_fdt_u32(fdt) != 0xd00dfeedu)
  		return STAGE0_MODE_INVALID;
  	total = stage0_fdt_u32(fdt + 4u);
-@@ -146,10 +309,12 @@ static inline unsigned stage0_fdt_bootmode(
+@@ -146,10 +497,12 @@ static inline unsigned stage0_fdt_bootmode(
  			pos += 8u;
  			if (n > end - pos || name >= strings_size)
  				return STAGE0_MODE_INVALID;
@@ -11802,24 +12621,24 @@ index 986f9e8..88afe71 100644
  				    s[4] == 'a' && s[5] == 'r' && s[6] == 'g' && s[7] == 's' && !s[8]) {
  					if (seen_bootargs || !n || stage0_fdt_strlen(fdt + pos, n) != n - 1u)
  						return STAGE0_MODE_INVALID;
-@@ -158,11 +323,37 @@ static inline unsigned stage0_fdt_bootmode(
+@@ -158,11 +511,33 @@ static inline unsigned stage0_fdt_bootmode(
  						mode = STAGE0_MODE_RECOVERY;
  					else if (stage0_fdt_matches_any(fdt + pos, n - 1u, charger_args, charger_cap))
  						mode = STAGE0_MODE_CHARGER;
 +				} else if (!seen_initrd_start && stage0_fdt_is_initrd_start_name(s, savail)) {
 +					if (n == 4u) {
-+						initrd_start = (stage0_u64)stage0_fdt_u32(fdt + pos);
++						rd->start = (stage0_u64)stage0_fdt_u32(fdt + pos);
 +						seen_initrd_start = 1;
 +					} else if (n == 8u) {
-+						initrd_start = stage0_fdt_u64_be(fdt + pos);
++						rd->start = stage0_fdt_u64_be(fdt + pos);
 +						seen_initrd_start = 1;
 +					}
 +				} else if (!seen_initrd_end && stage0_fdt_is_initrd_end_name(s, savail)) {
 +					if (n == 4u) {
-+						initrd_end = (stage0_u64)stage0_fdt_u32(fdt + pos);
++						rd->end = (stage0_u64)stage0_fdt_u32(fdt + pos);
 +						seen_initrd_end = 1;
 +					} else if (n == 8u) {
-+						initrd_end = stage0_fdt_u64_be(fdt + pos);
++						rd->end = stage0_fdt_u64_be(fdt + pos);
 +						seen_initrd_end = 1;
 +					}
  				}
@@ -11829,22 +12648,54 @@ index 986f9e8..88afe71 100644
 -			return (root && !depth) ? mode : STAGE0_MODE_INVALID;
 +			if (!root || depth)
 +				return STAGE0_MODE_INVALID;
-+			if (mode == STAGE0_MODE_NORMAL && seen_initrd_start && seen_initrd_end) {
-+				mode = stage0_bc_bootmode(
-+					initrd_start, initrd_end,
-+					charger_args, charger_cap,
-+					recovery_args, recovery_cap,
-+					require_force_normal_boot,
-+					inferred_recovery_out);
++			if (!seen_initrd_start || !seen_initrd_end) {
++				rd->start = 0ULL;
++				rd->end = 0ULL;
 +			}
 +			return mode;
  		} else if (token != 4u) { /* FDT_NOP */
  			return STAGE0_MODE_INVALID;
  		}
-@@ -170,4 +361,19 @@ static inline unsigned stage0_fdt_bootmode(
+@@ -170,4 +545,55 @@ static inline unsigned stage0_fdt_bootmode(
  	return STAGE0_MODE_INVALID;
  }
  
++/*
++ * Inspect /chosen/bootargs (and verified GKI v4 initrd-tail bootconfig when
++ * present and bounded inside FDT /memory banks) in `fdt` and return
++ * STAGE0_MODE_NORMAL, STAGE0_MODE_CHARGER, STAGE0_MODE_RECOVERY, or
++ * STAGE0_MODE_INVALID when the FDT header, structure or /chosen/bootargs
++ * property is malformed.
++ */
++static inline unsigned stage0_fdt_bootmode_ex(
++	const stage0_u8 *fdt,
++	unsigned available,
++	const char *charger_args,
++	unsigned charger_cap,
++	const char *recovery_args,
++	unsigned recovery_cap,
++	int require_force_normal_boot,
++	int *inferred_recovery_out)
++{
++	struct stage0_initrd rd;
++	unsigned mode, len;
++
++	if (inferred_recovery_out)
++		*inferred_recovery_out = 0;
++	mode = stage0_fdt_chosen(&rd, fdt, available, charger_args, charger_cap,
++				 recovery_args, recovery_cap);
++	if (mode == STAGE0_MODE_INVALID || mode == STAGE0_MODE_RECOVERY)
++		return mode;
++	len = stage0_initrd_length_ex(rd, fdt, 0);
++	if (!len)
++		return mode;
++	return stage0_bootconfig_mode_ex(
++		(const volatile stage0_u8 *)(__UINTPTR_TYPE__)rd.start, len, mode,
++		charger_args, charger_cap,
++		recovery_args, recovery_cap,
++		require_force_normal_boot, inferred_recovery_out);
++}
++
 +static inline unsigned stage0_fdt_bootmode(
 +	const stage0_u8 *fdt,
 +	unsigned available,
