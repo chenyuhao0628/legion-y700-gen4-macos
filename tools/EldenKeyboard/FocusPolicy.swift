@@ -185,3 +185,138 @@ enum UnicodeTextChunker {
         return out
     }
 }
+
+/// Event-driven focus cadence policy: replaces unconditional 150 ms polling with
+/// AXObserver/NSWorkspace/IOHIDManager callbacks plus an adaptive low-frequency
+/// safety sweep (or 0 Hz pause when sleeping, locked, disabled, or external-suppressed).
+struct FocusSchedulePolicy: Equatable {
+    static let eventDebounce: Double = 0.025
+    static let returnCheckDelay: Double = 0.060
+    static let untrustedBackoff: Double = 1.5
+    static let observerActiveVisible: Double = 0.45
+    static let observerActiveHidden: Double = 1.2
+    static let observerWebPending: Double = 0.30
+    static let fallbackNoObserver: Double = 0.25
+
+    static func sweepInterval(
+        sleeping: Bool,
+        screenLocked: Bool,
+        autoEnabled: Bool,
+        panelVisible: Bool,
+        axTrusted: Bool,
+        externalConnected: Bool,
+        observerAttached: Bool,
+        webPending: Bool
+    ) -> Double? {
+        if sleeping || screenLocked { return nil }
+        if !autoEnabled && !panelVisible { return nil }
+        if !axTrusted { return untrustedBackoff }
+        if externalConnected && !panelVisible { return nil }
+        if !observerAttached { return fallbackNoObserver }
+        if webPending { return observerWebPending }
+        return panelVisible ? observerActiveVisible : observerActiveHidden
+    }
+}
+
+/// Single-instance launch guard compatible with intentional in-app restarts (`--replace-pid`)
+/// and isolated `--preview-t9` preview processes.
+struct SingleInstancePolicy: Equatable {
+    enum LaunchAction: Equatable {
+        case run
+        case forwardAndExit(show: Bool)
+    }
+
+    static let replacePidFlag = "--replace-pid"
+    static let previewFlag = "--preview-t9"
+
+    static func replacedPid(in arguments: [String]) -> Int32? {
+        guard let idx = arguments.firstIndex(of: replacePidFlag),
+              arguments.indices.contains(idx + 1),
+              let pid = Int32(arguments[idx + 1]), pid > 0 else { return nil }
+        return pid
+    }
+
+    /// Parses Darwin `KERN_PROCARGS2` buffer (`int32 argc`, exec_path\0, NUL padding, argv[0..argc-1]).
+    static func argvFromProcArgs2(_ bytes: [UInt8]) -> [String] {
+        guard bytes.count >= 4 else { return [] }
+        let argc = Int(Int32(bytes[0])
+            | (Int32(bytes[1]) << 8)
+            | (Int32(bytes[2]) << 16)
+            | (Int32(bytes[3]) << 24))
+        guard argc > 0, argc <= 1024 else { return [] }
+        var i = 4
+        while i < bytes.count && bytes[i] != 0 { i += 1 }
+        while i < bytes.count && bytes[i] == 0 { i += 1 }
+        var out: [String] = []
+        out.reserveCapacity(min(argc, 16))
+        while out.count < argc && i < bytes.count {
+            let start = i
+            while i < bytes.count && bytes[i] != 0 { i += 1 }
+            if let s = String(bytes: bytes[start..<i], encoding: .utf8) {
+                out.append(s)
+            }
+            if i < bytes.count { i += 1 }
+        }
+        return out
+    }
+
+    static func isPreviewProcArgs2(_ bytes: [UInt8]) -> Bool {
+        argvFromProcArgs2(bytes).dropFirst().contains(previewFlag)
+    }
+
+    static func decide(
+        myPid: Int32,
+        runningPids: [Int32],
+        arguments: [String]
+    ) -> LaunchAction {
+        let replacePid = replacedPid(in: arguments)
+        let others = runningPids.filter { $0 != myPid && $0 != replacePid }
+        guard !others.isEmpty else { return .run }
+        let wantsShow = arguments.contains("--show") || !arguments.contains("--background")
+        return .forwardAndExit(show: wantsShow)
+    }
+}
+
+/// Rate-limits repeated blocking AXObserver attachment attempts for a PID whose
+/// accessibility server rejected or failed registration, keeping the main actor responsive.
+struct ObserverRetryGate: Equatable {
+    static let defaultBackoff: Double = 5.0
+    private(set) var failedPid: Int32 = 0
+    private(set) var retryAfter: Double = 0
+
+    func shouldAttempt(pid: Int32, now: Double) -> Bool {
+        !(failedPid == pid && now < retryAfter)
+    }
+
+    mutating func recordFailure(pid: Int32, now: Double, backoff: Double = defaultBackoff) {
+        failedPid = pid
+        retryAfter = now + backoff
+    }
+
+    mutating func recordSuccess() {
+        reset()
+    }
+
+    mutating func reset() {
+        failedPid = 0
+        retryAfter = 0
+    }
+}
+
+/// Validates that an asynchronous AX focus probe completion still belongs to the
+/// exact frontmost application and epoch that initiated the sample.
+struct FocusSampleGuard: Equatable {
+    static func accepts(
+        ticket: Int,
+        currentEpoch: Int,
+        sampledPid: Int32,
+        targetPid: Int32?,
+        frontmostPid: Int32?,
+        sleeping: Bool,
+        screenLocked: Bool
+    ) -> Bool {
+        guard ticket == currentEpoch, !sleeping, !screenLocked else { return false }
+        guard let targetPid, let frontmostPid else { return false }
+        return sampledPid == targetPid && sampledPid == frontmostPid
+    }
+}

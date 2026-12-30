@@ -554,6 +554,10 @@ run_cxx wifi_poll_adapt_host -Idrivers/soc/wifi/Sm8750Wifi drivers/soc/wifi/Sm87
 run_cxx wifi_tx_recovery_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp
 run_cxx wifi_ps_dtim_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
 run_cxx wifi_perf_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
+run_cxx wifi_tso_lro_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/wifi_tso_lro_host.cpp
+run_cxx wifi_eht_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/wifi_eht_host.cpp
+run_cxx_noleak dpu_external_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/external_host.cpp
+run_cxx_noleak dpu_yuv_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_yuv_host.cpp
 
 # --- Section B: Display / DPU / NativeGopDisplay suites (all 17 run-host.sh binaries) ---
 run_cxx display_density -Idrivers/soc/gpu -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/tests/density.cpp

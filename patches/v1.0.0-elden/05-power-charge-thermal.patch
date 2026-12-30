@@ -1577,7 +1577,7 @@ index 00000000..fe000131
 +
 +} // namespace erhaipower
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
-index 6444d197..aef27385 100644
+index 6444d19..7c52b88 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
 +++ b/drivers/soc/power/ErhaiPower.cpp
 @@ -17,6 +17,8 @@
@@ -1982,7 +1982,7 @@ index 6444d197..aef27385 100644
  static void feedPump(uint64_t now) {
      const PbmState &b = session.battery;
      const int32_t *v = b.value;
-@@ -849,6 +1091,7 @@ static void feedPump(uint64_t now) {
+@@ -849,11 +1091,13 @@ static void feedPump(uint64_t now) {
      IOLockUnlock(runtime.lock);
      if (changed) wakePump();
  }
@@ -1990,22 +1990,42 @@ index 6444d197..aef27385 100644
  
  // The port for Sm8750Dwc3 (UsbcPresence), after each pass: a committed status stands until a failure, a link change or a change
  // indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
-@@ -864,8 +1107,14 @@ static void publishPresence() {
+ static void publishPresence() {
+     static UsbcPort *port;
++    static UsbcPort *port2;
+     if (!port) {
+         const UsbcPort unknown = {};
+         OSData *d = OSData::withBytes(&unknown, sizeof unknown);
+@@ -863,9 +1107,27 @@ static void publishPresence() {
+         d->release();
      }
      const Sm8750ChargeContract &c = session.contract;
-     port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
-+    if (c.cap_connectors > 1) {
-+        const uint32_t prev = __atomic_load_n(&otherPresenceWord, __ATOMIC_RELAXED);
-+        const uint32_t next = UsbcPresence::next(prev, c.other_valid, c.other_connected);
-+        __atomic_store_n(&otherPresenceWord, next, __ATOMIC_RELEASE);
+-    port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
++    // Keep second-resource creation conditional on multi-connector capability (or explicit connector 2),
++    // but once created always update it—including after GLINK resets when cap_connectors clears to 0.
++    if (!port2 && (c.cap_connectors > 1 || c.connector == 2)) {
++        const UsbcPort unknown2 = {};
++        if (OSData *d2 = OSData::withBytes(&unknown2, sizeof unknown2)) {
++            port2 = static_cast<UsbcPort *>(const_cast<void *>(d2->getBytesNoCopy()));
++            IOService::publishResource(UsbcPresence::kResource2, d2);
++            d2->release();
++        }
 +    }
++    const auto phys = UsbcPresence::mapPhysical(
++        c.connector, c.status_valid != 0, c.connected != 0,
++        c.other_valid != 0, c.other_connected != 0);
++    port->publish(UsbcPresence::next(port->read(), phys.port1Valid, phys.port1Connected));
++    if (port2) port2->publish(UsbcPresence::next(port2->read(), phys.port2Valid, phys.port2Connected));
++    const uint32_t prevOther = __atomic_load_n(&otherPresenceWord, __ATOMIC_RELAXED);
++    const uint32_t nextOther = UsbcPresence::next(prevOther, phys.port2Valid, phys.port2Connected);
++    __atomic_store_n(&otherPresenceWord, nextOther, __ATOMIC_RELEASE);
  }
  
 +#ifndef ELDEN_POWER_READONLY
  static void pumpPen(bool ready, uint64_t now) {
      IOLockLock(runtime.lock);
      const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
-@@ -883,6 +1132,7 @@ static void pumpPen(bool ready, uint64_t now) {
+@@ -883,6 +1145,7 @@ static void pumpPen(bool ready, uint64_t now) {
      }
      if (notify) wakePen();
  }
@@ -2013,7 +2033,7 @@ index 6444d197..aef27385 100644
  
  static void worker(void *, wait_result_t) {
      IOLockLock(runtime.lock);
-@@ -922,27 +1172,59 @@ static void worker(void *, wait_result_t) {
+@@ -922,27 +1185,59 @@ static void worker(void *, wait_result_t) {
          }
          uint64_t now = uptimeMs();
          if (ready) pump(now);
@@ -2086,7 +2106,7 @@ index 6444d197..aef27385 100644
          }
          if (notifyUsbc) {
              IOLockUnlock(runtime.lock);
-@@ -952,7 +1234,9 @@ static void worker(void *, wait_result_t) {
+@@ -952,7 +1247,9 @@ static void worker(void *, wait_result_t) {
          bool plugged = false;
          if (!runtime.count && !runtime.wake) {
              uint64_t deadline;
@@ -2097,7 +2117,7 @@ index 6444d197..aef27385 100644
              const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
              if (penWait && penWait < delay) delay = penWait;
              // A refresh comes on time, a pump session's without DarkWake timer coalescing (timer_call.c).
-@@ -973,7 +1257,7 @@ static void worker(void *, wait_result_t) {
+@@ -973,7 +1270,7 @@ static void worker(void *, wait_result_t) {
                  Sm8750ChargeContract &c = session.contract;
                  if (ready && c.quarantined) {
                      sm8750_contract_link(&c, true);
@@ -2106,7 +2126,7 @@ index 6444d197..aef27385 100644
                  }
                  session.refresh = 0;
                  session.slowRefresh = 0;
-@@ -984,13 +1268,18 @@ static void worker(void *, wait_result_t) {
+@@ -984,13 +1281,18 @@ static void worker(void *, wait_result_t) {
          runtime.wake = false;
          IOLockUnlock(runtime.lock);
          // A charger plugged in asleep woke the tablet, maybe with its cover closed: no sleep before charge() has decided about it.
@@ -2125,7 +2145,7 @@ index 6444d197..aef27385 100644
      IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
      OSData *d = chosen ? OSDynamicCast(OSData, chosen->getProperty("erhai-battery-gauge")) : nullptr;
      uint32_t address = 0;
-@@ -1004,11 +1293,27 @@ static void gaugeStart() {
+@@ -1004,11 +1306,27 @@ static void gaugeStart() {
      if (gaugeReady) gaugeBus.take(sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs, kGaugeStretchNs));
      else IOLog("ErhaiPower: battery gauge at %#x: the I2C pins do not map; the battery stays unknown\n", address);
      number("BatteryGaugeAddress", address);
@@ -2153,7 +2173,7 @@ index 6444d197..aef27385 100644
      unsigned bootLimit = 0;
      PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
      chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
-@@ -1039,6 +1344,13 @@ static bool start(IOService *service) {
+@@ -1039,6 +1357,13 @@ static bool start(IOService *service) {
      service->registerService();
      if (!erhai_smc_start(service))
          IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
@@ -2167,7 +2187,7 @@ index 6444d197..aef27385 100644
      return true;
  }
  }
-@@ -1055,6 +1367,13 @@ class ErhaiPower : public IOService {
+@@ -1055,6 +1380,13 @@ class ErhaiPower : public IOService {
      OSDeclareDefaultStructors(ErhaiPower)
  public:
      void stop(IOService *provider) override {
@@ -2181,7 +2201,7 @@ index 6444d197..aef27385 100644
          // The worker returns to 5 V and drops its sleep assertion on its next decision.
          __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
          IOService::stop(provider);
-@@ -1062,6 +1381,57 @@ public:
+@@ -1062,6 +1394,57 @@ public:
      IOReturn setProperties(OSObject *properties) override {
          OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
          if (!dict) return kIOReturnBadArgument;
@@ -2239,7 +2259,7 @@ index 6444d197..aef27385 100644
          OSObject *limitObj = dict->getObject("erhai-charge-limit");
          OSObject *suspendObj = dict->getObject("erhai-input-suspend");
          OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *suspend = OSDynamicCast(OSNumber, suspendObj);
-@@ -1077,6 +1447,7 @@ public:
+@@ -1077,6 +1460,7 @@ public:
          if (r.limit) erhaipower::storeChargeLimit(unsigned(r.limitValue));
          erhaipower::wakeWorker();
          return kIOReturnSuccess;
@@ -2728,18 +2748,19 @@ index 48d3faa2..a38e054e 100644
 +    return s;
 +}
 diff --git a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-index 164ee8f3..fd80b6fd 100644
+index 164ee8f..6f225d0 100644
 --- a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 +++ b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  // Copyright (c) 2026 Leo Zhang.
  #include "ChargeContract.h"
 +#include "UsbcObservation.h"
++#include "../../UsbcWake.h"
  #include <cassert>
  #include <cstdio>
  #include <cstring>
-@@ -40,7 +41,7 @@ struct Ppm {
+@@ -40,7 +42,7 @@ struct Ppm {
      Sm8750ChargeContract c{};
      uint64_t now=10;
      uint64_t control=0;
@@ -2748,7 +2769,7 @@ index 164ee8f3..fd80b6fd 100644
      uint32_t rdo=fixedRdo(2,1600);
      uint32_t pdos[7]={fixed(5000,3000),fixed(9000,2000),pps(3300,11000,3000),fixed(12000,1500),fixed(15000,1500),0,0};
      unsigned count=5;
-@@ -91,8 +92,9 @@ struct Ppm {
+@@ -91,8 +93,9 @@ struct Ppm {
                  cci=1u<<31;
                  if(cmd==6) { cci|=16u<<8; msg[0]=4; msg[4]=uint8_t(connectorCount); msg[5]=missingPdoFeature?0:16; }
                  else if(cmd==0x12) {
@@ -2759,7 +2780,7 @@ index 164ee8f3..fd80b6fd 100644
                      sm8750_contract_put32(msg+4,changeOnVerify&&c.stage==Sm8750ContractVerify ? fixedRdo(1,500) : rdo);
                  } else if(cmd==0x10) {
                      unsigned offset=(control>>24)&255;
-@@ -319,4 +321,57 @@ static void asynchronousNonPd() {
+@@ -319,4 +322,84 @@ static void asynchronousNonPd() {
      uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
      assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
  }
@@ -2816,13 +2837,108 @@ index 164ee8f3..fd80b6fd 100644
 +    assert(p.reads - readsBefore == 2);
 +}
 +
++static void presenceMappingAndResetInvalidation() {
++    using erhaipower::UsbcPresence;
++    // Default connector=1: primary -> physical 1, sibling -> physical 2.
++    {
++        auto p = UsbcPresence::mapPhysical(1, true, true, true, false);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port1Valid, p.port1Connected) & 3u) == UsbcPresence::kPartner);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port2Valid, p.port2Connected) & 3u) == UsbcPresence::kEmpty);
++    }
++    // Override erhai-ucsi-connector=2: primary (conn 2 partner) -> physical 2, sibling (conn 1 empty) -> physical 1.
++    {
++        auto p = UsbcPresence::mapPhysical(2, true, true, true, false);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port1Valid, p.port1Connected) & 3u) == UsbcPresence::kEmpty);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port2Valid, p.port2Connected) & 3u) == UsbcPresence::kPartner);
++    }
++    // Transport reset clears cap_connectors/status_valid/other_valid -> existing port2 must transition Empty -> Unknown.
++    {
++        uint32_t port1 = UsbcPresence::kPartner;
++        uint32_t port2 = UsbcPresence::next(UsbcPresence::kPartner, true, false);  // kEmpty with detach count=1
++        assert(UsbcPresence::empty(port2));
++        auto p = UsbcPresence::mapPhysical(1, false, false, false, false);
++        port1 = UsbcPresence::next(port1, p.port1Valid, p.port1Connected);
++        port2 = UsbcPresence::next(port2, p.port2Valid, p.port2Connected);
++        assert((port1 & 3u) == UsbcPresence::kUnknown);
++        assert((port2 & 3u) == UsbcPresence::kUnknown && !UsbcPresence::empty(port2));
++    }
++}
++
 +int main() {
-+    dualConnectorDrain(); pdWithoutPdosRefreshSkipsProbe(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
++    presenceMappingAndResetInvalidation(); dualConnectorDrain(); pdWithoutPdosRefreshSkipsProbe(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
 diff --git a/drivers/soc/power/UsbcWake.h b/drivers/soc/power/UsbcWake.h
-index 066ad137..2317e9a2 100644
+index 066ad13..2e47f8e 100644
 --- a/drivers/soc/power/UsbcWake.h
 +++ b/drivers/soc/power/UsbcWake.h
-@@ -95,6 +95,25 @@ struct UsbcWakeTracker {
+@@ -17,6 +17,7 @@ namespace erhaipower {
+ // when the role leaves device; a refresh or a repeated status changes nothing.
+ struct UsbcPresence {
+     static constexpr const char *kResource = "ErhaiUsbcPresence";
++    static constexpr const char *kResource2 = "ErhaiUsbcPresence2";
+     static constexpr uint32_t kUnknown = 0, kEmpty = 1, kPartner = 2;
+ 
+     static uint32_t next(uint32_t word, bool known, bool connected)
+@@ -26,6 +27,23 @@ struct UsbcPresence {
+     }
+     static uint32_t detaches(uint32_t word) { return word >> 2; }
+     static bool empty(uint32_t word) { return (word & 3u) == kEmpty; }
++
++    struct PhysicalPair {
++        bool port1Valid = false, port1Connected = false;
++        bool port2Valid = false, port2Connected = false;
++    };
++
++    // Map primary (c.connector) and sibling snapshots to physical connector 1 (ErhaiUsbcPresence)
++    // and physical connector 2 (ErhaiUsbcPresence2), preserving connector=1 default and swapping
++    // when erhai-ucsi-connector=2 is configured.
++    static PhysicalPair mapPhysical(uint8_t primaryConnector,
++                                    bool primaryValid, bool primaryConnected,
++                                    bool otherValid, bool otherConnected)
++    {
++        if (primaryConnector == 2)
++            return {otherValid, otherConnected, primaryValid, primaryConnected};
++        return {primaryValid, primaryConnected, otherValid, otherConnected};
++    }
+ };
+ 
+ struct UsbcPort {
+@@ -34,15 +52,30 @@ struct UsbcPort {
+ 
+ #ifdef KERNEL
+     // Published once ErhaiPower's worker runs, for the rest of the boot; null until then, and without ErhaiPower.
+-    static UsbcPort *find()
++    static UsbcPort *findPort(uint8_t connector = 1)
+     {
++        if (connector == 2) {
++            static UsbcPort *published2;
++            UsbcPort *p = __atomic_load_n(&published2, __ATOMIC_ACQUIRE);
++            if (!p)
++                if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(UsbcPresence::kResource2)))
++                    if (d->getLength() == sizeof(UsbcPort)) {
++                        p = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
++                        __atomic_store_n(&published2, p, __ATOMIC_RELEASE);
++                    }
++            return p;
++        }
+         static UsbcPort *published;
+-        if (!published)
++        UsbcPort *p = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
++        if (!p)
+             if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(UsbcPresence::kResource)))
+-                if (d->getLength() == sizeof(UsbcPort))
+-                    published = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
+-        return published;
++                if (d->getLength() == sizeof(UsbcPort)) {
++                    p = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
++                    __atomic_store_n(&published, p, __ATOMIC_RELEASE);
++                }
++        return p;
+     }
++    static UsbcPort *find() { return findPort(1); }
+     uint32_t read() const { return __atomic_load_n(&word, __ATOMIC_ACQUIRE); }
+     // The reader that sleeps: with its word registered before it reads, no change goes unseen.
+     void follow(volatile uint32_t *wake) { __atomic_store_n(&waiter, wake, __ATOMIC_SEQ_CST); }
+@@ -95,6 +128,25 @@ struct UsbcWakeTracker {
      }
  };
  

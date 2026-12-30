@@ -170,6 +170,7 @@ struct TypingTests {
         checkFocus()
         checkSpotlight()
         try checkWebFocus()
+        checkEventDrivenPolicies()
         let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try "ni 泥 1\nni 你 100\nhao 好 90\n".write(to: fixture, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: fixture) }

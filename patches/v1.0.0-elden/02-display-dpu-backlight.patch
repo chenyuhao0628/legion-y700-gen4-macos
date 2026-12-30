@@ -1,5 +1,5 @@
 diff --git a/drivers/board/erhai/backlight/Backlight.cpp b/drivers/board/erhai/backlight/Backlight.cpp
-index 1a87d074..932abc79 100644
+index 1a87d07..932abc7 100644
 --- a/drivers/board/erhai/backlight/Backlight.cpp
 +++ b/drivers/board/erhai/backlight/Backlight.cpp
 @@ -1,8 +1,8 @@
@@ -683,7 +683,7 @@ index 1a87d074..932abc79 100644
 +
 +#endif  // ELDEN_BACKLIGHT_AW99706
 diff --git a/drivers/board/erhai/backlight/BacklightLogic.h b/drivers/board/erhai/backlight/BacklightLogic.h
-index d2235453..eac20e26 100644
+index d223545..eac20e2 100644
 --- a/drivers/board/erhai/backlight/BacklightLogic.h
 +++ b/drivers/board/erhai/backlight/BacklightLogic.h
 @@ -31,7 +31,17 @@ struct PolicyState {
@@ -948,7 +948,7 @@ index d2235453..eac20e26 100644
  }  // namespace erhaibacklight
 diff --git a/drivers/board/erhai/backlight/EldenWl2868c.h b/drivers/board/erhai/backlight/EldenWl2868c.h
 new file mode 100644
-index 00000000..77757274
+index 0000000..7775727
 --- /dev/null
 +++ b/drivers/board/erhai/backlight/EldenWl2868c.h
 @@ -0,0 +1,208 @@
@@ -1161,7 +1161,7 @@ index 00000000..77757274
 +
 +}  // namespace eldenwl2868c
 diff --git a/drivers/board/erhai/backlight/generate.py b/drivers/board/erhai/backlight/generate.py
-index db3b4fd9..a126f7bd 100644
+index db3b4fd..a126f7b 100644
 --- a/drivers/board/erhai/backlight/generate.py
 +++ b/drivers/board/erhai/backlight/generate.py
 @@ -1,6 +1,6 @@
@@ -1283,7 +1283,7 @@ index db3b4fd9..a126f7bd 100644
 +if __name__ == "__main__":
      generate(Path(sys.argv[1]), Path(sys.argv[2]))
 diff --git a/drivers/board/erhai/backlight/tests/backlight.cpp b/drivers/board/erhai/backlight/tests/backlight.cpp
-index 3b48b086..f469a038 100644
+index 3b48b08..f469a03 100644
 --- a/drivers/board/erhai/backlight/tests/backlight.cpp
 +++ b/drivers/board/erhai/backlight/tests/backlight.cpp
 @@ -339,8 +339,200 @@ static void testRequestDeduplication()
@@ -1488,7 +1488,7 @@ index 3b48b086..f469a038 100644
    testDarkWakeStaysOffThenDisplayOnRestores();
    testRetryAndFailureReporting();
 diff --git a/drivers/common/include/Sm8750UsbcContract.h b/drivers/common/include/Sm8750UsbcContract.h
-index be6dbde8..cfa6fba9 100644
+index be6dbde..cfa6fba 100644
 --- a/drivers/common/include/Sm8750UsbcContract.h
 +++ b/drivers/common/include/Sm8750UsbcContract.h
 @@ -36,7 +36,15 @@ static inline int sm8750_usbc_observation_fresh(const Sm8750UsbcObservation *s,
@@ -1508,7 +1508,7 @@ index be6dbde8..cfa6fba9 100644
  #ifdef __cplusplus
  }
 diff --git a/drivers/soc/display/NativeGopDisplay/GopCompose.h b/drivers/soc/display/NativeGopDisplay/GopCompose.h
-index 74fde12b..0da19daf 100644
+index 74fde12..0da19da 100644
 --- a/drivers/soc/display/NativeGopDisplay/GopCompose.h
 +++ b/drivers/soc/display/NativeGopDisplay/GopCompose.h
 @@ -441,6 +441,7 @@ struct Job {
@@ -1743,7 +1743,7 @@ index 74fde12b..0da19daf 100644
    void swapDone(bool flipped)
    {
 diff --git a/drivers/soc/display/NativeGopDisplay/GopExternal.h b/drivers/soc/display/NativeGopDisplay/GopExternal.h
-index 776e3d93..d0160d72 100644
+index 776e3d9..d0160d7 100644
 --- a/drivers/soc/display/NativeGopDisplay/GopExternal.h
 +++ b/drivers/soc/display/NativeGopDisplay/GopExternal.h
 @@ -31,6 +31,54 @@ constexpr bool settled(bool frame, uint32_t result)
@@ -1802,7 +1802,7 @@ index 776e3d93..d0160d72 100644
  constexpr uint32_t vendorNumber(const char (&v)[4]) { return (v[0] & 31u) << 10 | (v[1] & 31u) << 5 | (v[2] & 31u); }
  
 diff --git a/drivers/soc/display/NativeGopDisplay/GopRefresh.h b/drivers/soc/display/NativeGopDisplay/GopRefresh.h
-index 2acb0c6d..d67ac154 100644
+index 2acb0c6..d67ac15 100644
 --- a/drivers/soc/display/NativeGopDisplay/GopRefresh.h
 +++ b/drivers/soc/display/NativeGopDisplay/GopRefresh.h
 @@ -69,9 +69,16 @@ struct VblDecision {
@@ -1838,7 +1838,7 @@ index 2acb0c6d..d67ac154 100644
  constexpr uint64_t fenceDeadlineAbs(uint64_t nowAbs, uint64_t lastVsyncAbs, uint64_t periodAbs, uint64_t marginAbs)
 diff --git a/drivers/soc/display/NativeGopDisplay/GopRotate.h b/drivers/soc/display/NativeGopDisplay/GopRotate.h
 new file mode 100644
-index 00000000..ca54e2f2
+index 0000000..ca54e2f
 --- /dev/null
 +++ b/drivers/soc/display/NativeGopDisplay/GopRotate.h
 @@ -0,0 +1,37 @@
@@ -1880,10 +1880,23 @@ index 00000000..ca54e2f2
 +
 +}  // namespace goprotate
 diff --git a/drivers/soc/display/NativeGopDisplay/GopScale.h b/drivers/soc/display/NativeGopDisplay/GopScale.h
-index 4b1ec0d3..b6b0320c 100644
+index 4b1ec0d..6c3a785 100644
 --- a/drivers/soc/display/NativeGopDisplay/GopScale.h
 +++ b/drivers/soc/display/NativeGopDisplay/GopScale.h
-@@ -32,18 +32,19 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
+@@ -28,22 +28,32 @@ inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t d
+   return sw >= dw && sh >= dh && g.source == gopcompose::panelRect(dw, dh) && g.destination == g.source;
+ }
+ 
++// Destination rectangles wholly inside the panel can be routed to Sm8750Dpu's
++// partial-destination rectangle path (OUT_XY/OUT_SIZE + solid-fill unused pipes).
++// Out-of-bounds / clipped destinations stay on CPU composition.
++inline bool destInside(const Rect &dest, const Rect &whole)
++{
++  return !dest.empty() && dest.x >= whole.x && dest.y >= whole.y &&
++         dest.right() <= whole.right() && dest.bottom() <= whole.bottom();
++}
++
+ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job,
                   const BaseGeometry &geometry, const Rect &cursor, const Rect &whole,
                   bool scaled, bool flipEnabled, bool retryPending, bool damageOk, bool hwCursor = false)
  {
@@ -1908,12 +1921,14 @@ index 4b1ec0d3..b6b0320c 100644
        if (cursor.empty() && (!hwCursor || panel.cursor.empty()))
          return draw;
        if (hwCursor && flipEnabled && job.flip && !job.refresh) {
-@@ -52,14 +53,14 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
+@@ -51,15 +61,15 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
+         draw.cursorOnlyFlip = true;
        }
      }
-     const bool canFlip = flipEnabled && job.base && (hwCursor || cursor.empty()) && geometry.destination == whole;
+-    const bool canFlip = flipEnabled && job.base && (hwCursor || cursor.empty()) && geometry.destination == whole;
 -    // Try DPU scaling on swaps and post-fence-timeout retries, never on post-fallback VBL refreshes.
 -    if (canFlip && ((!job.refresh && job.flip && fullJob) || (job.refresh && retryPending)))
++    const bool canFlip = flipEnabled && job.base && (hwCursor || cursor.empty()) && destInside(geometry.destination, whole);
 +    // Try DPU scaling on swaps, wake replays, and post-fence-timeout retries, never on post-fallback VBL refreshes.
 +    if (canFlip && ((!job.refresh && job.flip && fullJob) || (job.refresh && retryOrWake)))
        draw.tryFlip = true;
@@ -1928,7 +1943,7 @@ index 4b1ec0d3..b6b0320c 100644
    }
    const gopcompose::Damage damage = gopcompose::cursorDamage(panel.cursor, cursor);
 diff --git a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-index 2e6202d5..6077c869 100644
+index 2e6202d..8ae22b1 100644
 --- a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 @@ -51,6 +51,7 @@
@@ -2034,7 +2049,22 @@ index 2e6202d5..6077c869 100644
      int32_t fCursorX, fCursorY;       // copy thread: where the cursor was drawn last (its layer origin)
      uint32_t fCursorLogs;
      uint32_t fGlyphW, fGlyphH;        // copy thread: the cursor surface's size last logged
-@@ -818,6 +852,15 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -622,6 +656,14 @@ private:
+     // cursor is on the panel every frame is composed into the boot framebuffer (and that put back), flips resume once it hides.
+     bool fFlipMode;
+     bool fHwCursor;
++    bool fExtVigScaling = false;
++    bool fYuvFlip = false;
++    IOLock *fYuvPropLock = nullptr;
++    IONotifier *fDpuInterest = nullptr;
++    uint32_t readDpuCaps() const;
++    bool resolveYuvFlip() const;
++    void syncYuvProperties();
++    static IOReturn dpuInterest(void *target, void *refCon, UInt32 messageType, IOService *provider, void *messageArgument, vm_size_t argSize);
+     // native-gop-display-builtin=1 (default 0): the panel published as a built-in display ("external" false, as a Mac's internal
+     // panel), so System Settings and CGDisplayIsBuiltin call it built-in. Off by default: WindowServer treats a built-in display
+     // differently (CoreBrightness's backlight service, docs/drivers/backlight.md section 5), not yet tried on the tablet.
+@@ -818,6 +860,15 @@ bool NativeGopDisplay::readFramebuffer()
      if (size && fVideo.v_rowBytes * fVideo.v_height > size)
          GOPLOG("the framebuffer (%lu bytes) is larger than the ADT's region (%llu bytes)\n",
                fVideo.v_rowBytes * fVideo.v_height, size);
@@ -2050,7 +2080,7 @@ index 2e6202d5..6077c869 100644
      return true;
  }
  
-@@ -825,10 +868,10 @@ bool NativeGopDisplay::readFramebuffer()
+@@ -825,10 +876,10 @@ bool NativeGopDisplay::readFramebuffer()
  void NativeGopDisplay::drawBars()
  {
      static const uint32_t colors[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
@@ -2065,7 +2095,7 @@ index 2e6202d5..6077c869 100644
      }
  }
  
-@@ -844,8 +887,16 @@ bool NativeGopDisplay::startPanel(IOService *provider)
+@@ -844,8 +895,16 @@ bool NativeGopDisplay::startPanel(IOService *provider)
      uint32_t builtin = 0;
      PE_parse_boot_argn("native-gop-display-builtin", &builtin, sizeof(builtin));
      fBuiltin = builtin == 1;
@@ -2082,16 +2112,19 @@ index 2e6202d5..6077c869 100644
      char mm[32] = {};
      if (PE_parse_boot_arg_str("native-gop-display-mm", mm, sizeof(mm))) {
          uint32_t w = 0, h = 0;
-@@ -963,7 +1014,7 @@ bool NativeGopDisplay::startPanel(IOService *provider)
+@@ -963,7 +1022,10 @@ bool NativeGopDisplay::startPanel(IOService *provider)
      PE_parse_boot_argn("sm8750-dpu-flip", &dpuFlip, sizeof(dpuFlip));
      unsigned flip = dpuLevel >= 2 && dpuFlip >= 4 ? 1 : 0;
      PE_parse_boot_argn("native-gop-display-flip", &flip, sizeof(flip));
 -    fFlipMode = flip != 0;
 +    fFlipMode = !fRotate90 && (flip != 0);
++    unsigned dpuYuv = 0;
++    PE_parse_boot_argn("sm8750-dpu-yuv", &dpuYuv, sizeof(dpuYuv));
++    fYuvFlip = fFlipMode && (dpuYuv != 0);
      unsigned hwCursor = 1;
      PE_parse_boot_argn("native-gop-display-hw-cursor", &hwCursor, sizeof(hwCursor));
      fHwCursor = false;
-@@ -997,7 +1048,7 @@ bool NativeGopDisplay::startPanel(IOService *provider)
+@@ -997,7 +1059,7 @@ bool NativeGopDisplay::startPanel(IOService *provider)
                 fVblIdleStop ? "stops while nothing moves (native-gop-display-vbl=2)" : "runs while the display is on");
      if (!readFramebuffer())
          return false;
@@ -2100,7 +2133,7 @@ index 2e6202d5..6077c869 100644
                                                                           kIODirectionInOut);
      if (memory) {
          fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-@@ -1008,7 +1059,7 @@ bool NativeGopDisplay::startPanel(IOService *provider)
+@@ -1008,7 +1070,7 @@ bool NativeGopDisplay::startPanel(IOService *provider)
          return false;
      }
      fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -2109,7 +2142,7 @@ index 2e6202d5..6077c869 100644
      // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
      // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
      // 2026-11-12), a graphics boot's is cleared to black; native-gop-display-fill=0xRRGGBB paints a colour, -bars=1 the colour bars.
-@@ -1026,9 +1077,9 @@ bool NativeGopDisplay::startPanel(IOService *provider)
+@@ -1026,9 +1088,9 @@ bool NativeGopDisplay::startPanel(IOService *provider)
      if (plan.kind == gopcompose::StartFill::Bars) {
          drawBars();
      } else if (plan.kind != gopcompose::StartFill::Keep) {
@@ -2122,7 +2155,56 @@ index 2e6202d5..6077c869 100644
                  row[x] = plan.pixel;
          }
      }
-@@ -1160,6 +1211,30 @@ void NativeGopDisplay::stop(IOService *provider)
+@@ -1068,6 +1130,10 @@ bool NativeGopDisplay::startExternal()
+     fDpuVsyncSymbol = OSSymbol::withCStringNoCopy(kSm8750DpuVsyncFunction);
+     fDpuFlipSymbol = OSSymbol::withCStringNoCopy(kSm8750DpuFlipFunction);
+     fFlipMode = fHwCursor = true;
++    fExtVigScaling = false;  // Derived from Sm8750Dpu's selected external path (VIG + QSEED4 ready) on plug.
++    unsigned dpuYuv = 0;
++    PE_parse_boot_argn("sm8750-dpu-yuv", &dpuYuv, sizeof(dpuYuv));
++    fYuvFlip = dpuYuv != 0;
+     return fGpuFrameSymbol && fDpuVsyncSymbol && fDpuFlipSymbol;
+ }
+ 
+@@ -1081,12 +1147,13 @@ bool NativeGopDisplay::start(IOService *provider)
+     __atomic_store_n(&sDisplays[fOutput], this, __ATOMIC_RELEASE);
+     fCopyLock = IOLockAlloc();
+     fSwapWaitLock = IOLockAlloc();
++    fYuvPropLock = IOLockAlloc();
+     fSwapTimeline.reset();
+     fSwapWaitStopping = false;
+     fSwapWaitActive = 0;
+     fSubmittingSwaps = 0;
+     thread_t copier = nullptr;
+-    if (!fCopyLock || !fSwapWaitLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
++    if (!fCopyLock || !fSwapWaitLock || !fYuvPropLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
+         GOPLOG("no copy thread\n");
+         if (fCopyLock)
+             IOLockFree(fCopyLock);
+@@ -1094,6 +1161,9 @@ bool NativeGopDisplay::start(IOService *provider)
+         if (fSwapWaitLock)
+             IOLockFree(fSwapWaitLock);
+         fSwapWaitLock = nullptr;
++        if (fYuvPropLock)
++            IOLockFree(fYuvPropLock);
++        fYuvPropLock = nullptr;
+         OSSafeReleaseNULL(fScanoutMap);
+         fScanout = nullptr;
+         return false;
+@@ -1148,6 +1218,12 @@ void NativeGopDisplay::stop(IOService *provider)
+     IOMobileFramebufferLegacy::stop(provider);
+     stopCopies();
+     stopSwapWaiters();
++    if (IONotifier *interest = __atomic_exchange_n(&fDpuInterest, nullptr, __ATOMIC_ACQ_REL))
++        interest->remove();
++    if (fYuvPropLock) {
++        IOLockFree(fYuvPropLock);
++        fYuvPropLock = nullptr;
++    }
+     releaseSurfaceMaps();
+     if (fTables)
+         IOFree(fTables, sizeof(gopcompose::Tables));
+@@ -1160,6 +1236,30 @@ void NativeGopDisplay::stop(IOService *provider)
      fTables = nullptr;
      fRow = nullptr;
      fLine = nullptr;
@@ -2153,7 +2235,7 @@ index 2e6202d5..6077c869 100644
      if (fThumbLuma)
          IOFree(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
      if (fThumbCount)
-@@ -1238,7 +1313,9 @@ void NativeGopDisplay::unplugged(void *context)
+@@ -1238,7 +1338,9 @@ void NativeGopDisplay::unplugged(void *context)
  
  void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
  {
@@ -2164,7 +2246,7 @@ index 2e6202d5..6077c869 100644
          fExternal = display;
          const Sm8750DpDisplay::Mode &mode = fExternal.modes[fExternal.current];
          setExternalMode_gated(mode);
-@@ -1248,6 +1325,16 @@ void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
+@@ -1248,6 +1350,16 @@ void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
          hotPlug_notify(1);
          GOPLOG("external display: %s %s plugged in, %u modes, %ux%u at %u Hz\n", display.vendor, display.name, display.count,
                 mode.timing.width, mode.timing.height, fRefreshHz);
@@ -2181,7 +2263,7 @@ index 2e6202d5..6077c869 100644
      }
      Job job;
      if (fPipe.currentJob(&job)) {   // it started black
-@@ -1263,6 +1350,7 @@ void NativeGopDisplay::unplug_gated()
+@@ -1263,6 +1375,7 @@ void NativeGopDisplay::unplug_gated()
          return;
      fPlugged = false;
      fHwVsyncLive = false;
@@ -2189,10 +2271,10 @@ index 2e6202d5..6077c869 100644
      hotPlug_notify(0);
      swap_begin_gated();   // a swap held for its time waited for a vsync that does not come any more
      releaseLayers();   // a job under way holds its own
-@@ -1374,9 +1462,22 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
+@@ -1374,9 +1487,22 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
      return kIOReturnSuccess;
  }
-
+ 
 +// Called only by actual hardware/software ticks. A submission or completion
 +// can also enter swap_begin_gated(), but must not run a failed replay again.
 +void NativeGopDisplay::resumePresentationOnVbl()
@@ -2212,7 +2294,7 @@ index 2e6202d5..6077c869 100644
      display->fTickRuns++;
      uint64_t now = mach_absolute_time(), late = 0;
      if (display->fVBLDue && now > display->fVBLDue)
-@@ -1454,20 +1555,36 @@ IOReturn NativeGopDisplay::swap_begin_gated()
+@@ -1454,20 +1580,36 @@ IOReturn NativeGopDisplay::swap_begin_gated()
          }
      }
      reconcileIdle_gated();
@@ -2263,7 +2345,7 @@ index 2e6202d5..6077c869 100644
      }
      if (!timedHeld) {
          switch (gopcompose::queueTick(at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr, fInFlight.full())) {
-@@ -1585,21 +1702,29 @@ IOReturn NativeGopDisplay::swap_begin_gated()
+@@ -1585,21 +1727,29 @@ IOReturn NativeGopDisplay::swap_begin_gated()
          fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
      }
      const bool vsyncClients = vsyncClientsWanted();
@@ -2298,7 +2380,7 @@ index 2e6202d5..6077c869 100644
      if (vbl.idleStopped && !fVblIdle)
          fIdleStops++;
      fVblIdle = vbl.idleStopped;
-@@ -1799,6 +1924,7 @@ void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, in
+@@ -1799,6 +1949,7 @@ void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, in
          __atomic_store_n(&display->fCalibratedPeriodAbs, display->fPeriodTracker.periodAbs, __ATOMIC_RELEASE);
      display->dispatchVsyncNotify(edgeAbs, display->effectivePeriodAbs());
      display->recordVblankEdge(edgeAbs, edgeSeq);
@@ -2306,7 +2388,7 @@ index 2e6202d5..6077c869 100644
      display->fTickRuns++;
      display->fHwVsyncTicks++;
      display->swap_begin_gated();
-@@ -2025,7 +2151,8 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client,
+@@ -2025,7 +2176,8 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client,
              fSwapTimeline.noteSubmit(recSwapID);
          IOLockUnlock(waitLock);
      }
@@ -2316,7 +2398,7 @@ index 2e6202d5..6077c869 100644
      if (rec && fBacklightCallout)
          swapBrightness(reinterpret_cast<const uint8_t *>(rec));
      const IOReturn ret = IOMobileFramebufferLegacy::swap_submit(rec, client, out);
-@@ -2087,10 +2214,44 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
+@@ -2087,10 +2239,44 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
          __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
          fLastVsyncNotifyAbs = 0;
      }
@@ -2362,7 +2444,75 @@ index 2e6202d5..6077c869 100644
          swap_begin_gated();
      return kIOReturnSuccess;
  }
-@@ -2333,7 +2494,8 @@ void NativeGopDisplay::program_hardware_gated()
+@@ -2119,10 +2305,67 @@ IOService *NativeGopDisplay::dpuService(bool now)
+         dpu->release();
+         return found;
+     }
++    if (IONotifier *interest = dpu->registerInterest(gIOGeneralInterest, dpuInterest, this, nullptr)) {
++        IONotifier *prev = __atomic_exchange_n(&fDpuInterest, interest, __ATOMIC_ACQ_REL);
++        if (prev) prev->remove();
++    }
++    syncYuvProperties();
+     GOPLOG("Sm8750Dpu service found: %s\n", dpu->getName());
+     return dpu;
+ }
+ 
++uint32_t NativeGopDisplay::readDpuCaps() const
++{
++    static Sm8750DpuCaps *published = nullptr;
++    Sm8750DpuCaps *p = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
++    if (!p) {
++        if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(kSm8750DpuCapsResource))) {
++            if (d->getLength() == sizeof(Sm8750DpuCaps)) {
++                p = static_cast<Sm8750DpuCaps *>(const_cast<void *>(d->getBytesNoCopy()));
++                __atomic_store_n(&published, p, __ATOMIC_RELEASE);
++            }
++        }
++    }
++    return p ? __atomic_load_n(&p->bits, __ATOMIC_ACQUIRE) : 0u;
++}
++
++bool NativeGopDisplay::resolveYuvFlip() const
++{
++    if (!fFlipMode)
++        return false;
++    const uint32_t caps = readDpuCaps();
++    if (caps & kSm8750DpuCapPublished)
++        return (caps & (isExternal() ? kSm8750DpuCapExtYuvReady : kSm8750DpuCapPanelYuvReady)) != 0;
++    return __atomic_load_n(&fYuvFlip, __ATOMIC_ACQUIRE);
++}
++
++void NativeGopDisplay::syncYuvProperties()
++{
++    if (fYuvPropLock) IOLockLock(fYuvPropLock);
++    const bool yuv = resolveYuvFlip();
++    const bool prev = __atomic_exchange_n(&fYuvFlip, yuv, __ATOMIC_ACQ_REL);
++    if (prev != yuv) {
++        setProperty("IOMFBYUVSupportKey", yuv ? kOSBooleanTrue : kOSBooleanFalse);
++        setProperty("IOMFBYUV420UnSupported", yuv ? kOSBooleanFalse : kOSBooleanTrue);
++        GOPLOG("%s YUV NV12 capability updated: %u -> %u\n",
++               isExternal() ? "external display" : "panel", prev ? 1u : 0u, yuv ? 1u : 0u);
++    }
++    if (fYuvPropLock) IOLockUnlock(fYuvPropLock);
++}
++
++IOReturn NativeGopDisplay::dpuInterest(void *target, void *, UInt32 messageType, IOService *, void *messageArgument, vm_size_t)
++{
++    if (messageType != kIOMessageServicePropertyChange)
++        return kIOReturnSuccess;
++    if (messageArgument &&
++        strcmp(static_cast<const char *>(messageArgument), "sm8750-dpu-yuv") != 0 &&
++        strcmp(static_cast<const char *>(messageArgument), "sm8750-dpu-caps") != 0)
++        return kIOReturnSuccess;
++    if (auto *self = static_cast<NativeGopDisplay *>(target))
++        self->syncYuvProperties();
++    return kIOReturnSuccess;
++}
++
+ // Every call: "sm8750-display-power" (Sm8750Policy, ErhaiBacklight, ErhaiKeyboard read it), and on a change of it a property-change
+ // message to the interested clients. Their handlers run here, inside the framebuffer's gated power change: they only record it.
+ void NativeGopDisplay::publishDisplayPower(bool on)
+@@ -2333,7 +2576,8 @@ void NativeGopDisplay::program_hardware_gated()
      findGpu();
      gopcompose::LayerChange change;
      Job job = fPipe.swapJob(layers, fFlipMode, &change);
@@ -2372,7 +2522,7 @@ index 2e6202d5..6077c869 100644
          fPipe.refreshLeft = 0;
      erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, 0, uint32_t(job.content));
      for (const void *surface : change.taken)   // the layers' own references
-@@ -2362,20 +2524,53 @@ void NativeGopDisplay::program_hardware_gated()
+@@ -2362,20 +2606,53 @@ void NativeGopDisplay::program_hardware_gated()
      // The job and the completion rule in one step under the lock: the copy thread cannot take a job that reads a surface this swap
      // releases between the check and the offer (the offer merges such a job into this one, which reads only what stays on screen).
      retainJob(job);
@@ -2429,7 +2579,7 @@ index 2e6202d5..6077c869 100644
      if (admission.hadJob && admission.offer == gopcompose::Offer::Merged) {
          if (!admission.displaced.refresh)
              fCopiesSkipped++;   // a swap's job the copy thread had no time for: this newer state replaces it
-@@ -2384,16 +2579,61 @@ void NativeGopDisplay::program_hardware_gated()
+@@ -2384,16 +2661,61 @@ void NativeGopDisplay::program_hardware_gated()
      for (const void *released : change.released)   // still held by any job that reads them
          if (released)
              reinterpret_cast<const OSObject *>(released)->release();
@@ -2493,7 +2643,71 @@ index 2e6202d5..6077c869 100644
  void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry)
  {
      if (surface)
-@@ -2462,7 +2702,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
+@@ -2431,20 +2753,38 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
+     request->keepBase = keepBase ? 1u : 0u;
+     if (!keepBase && surface) {
+         const uint32_t format = ioSurfacePixelFormat(surface), planes = ioSurfacePlaneCount(surface);
+-        const bool own = format == gopcompose::kFormatBGRALossless && planes == 1;   // laid out as SurfacePixels.h says
++        const bool yuvReady = resolveYuvFlip();
++        if (yuvReady != __atomic_load_n(&fYuvFlip, __ATOMIC_RELAXED))
++            syncYuvProperties();
++        const bool isNv12 = yuvReady && planes == 2 &&
++                            (format == kSm8750DpuFormatNv12Video || format == kSm8750DpuFormatNv12Full);
++        const bool own = !isNv12 && format == gopcompose::kFormatBGRALossless && planes == 1;   // laid out as SurfacePixels.h says
+         const SurfacePixels pixels = own ? planePixels(surface, 0) : SurfacePixels{ioSurfaceBaseOffset(surface), ioSurfaceBytesPerRow(surface), 4, 0, 0};
+         if (const uint64_t now = uint64_t(format) << 32 | pixels.flagsBytesPerRow; now != fLayout && fLayouts++ < 8) {
+             fLayout = now;
+             GOPLOG("%s frames: %llux%llu format %#x, compression type %u, %llu bytes: %s\n", isExternal() ? "external display" : "panel",
+                    ioSurfaceWidth(surface), ioSurfaceHeight(surface), format, own ? ioSurfaceCompressionTypeOfPlane(surface, 0) : 0, ioSurfaceAllocSize(surface),
+-                   pixels.flagsBytesPerRow ? "compressed" : "plain rows");
++                   isNv12 ? "NV12 semi-planar" : pixels.flagsBytesPerRow ? "compressed" : "plain rows");
+         }
+         request->surface = surface;
+         request->memory = ioSurfaceMemory(surface);
+-        request->offset = pixels.offset - pixels.flagsBytes;
+-        request->rowBytes = pixels.bytesPerRow;
+-        request->flagsBytes = pixels.flagsBytes;
+-        request->flagsRowBytes = pixels.flagsBytesPerRow;
++        if (isNv12) {
++            request->offset = ioSurfacePlaneOffset(surface, 0);
++            request->rowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
++            request->plane1Offset = ioSurfacePlaneOffset(surface, 1);
++            request->plane1RowBytes = static_cast<uint32_t>(ioSurfacePlaneBytesPerRow(surface, 1));
++            request->flagsBytes = 0;
++            request->flagsRowBytes = 0;
++            request->format = format;
++            request->planes = 2;
++        } else {
++            request->offset = pixels.offset - pixels.flagsBytes;
++            request->rowBytes = pixels.bytesPerRow;
++            request->flagsBytes = pixels.flagsBytes;
++            request->flagsRowBytes = pixels.flagsBytesPerRow;
++            request->format = own ? gopcompose::kFormatBGRA : format;
++            request->planes = planes;
++        }
+         request->width = ioSurfaceWidth(surface);
+         request->height = ioSurfaceHeight(surface);
+         if (geometry) {
+@@ -2452,9 +2792,16 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
+             request->sourceY = geometry->source.y;
+             request->sourceWidth = geometry->source.w;
+             request->sourceHeight = geometry->source.h;
++            const uint32_t outW = static_cast<uint32_t>(fVideo.v_width), outH = static_cast<uint32_t>(fVideo.v_height);
++            if (!geometry->destination.empty() && geometry->destination.x >= 0 && geometry->destination.y >= 0 &&
++                uint64_t(geometry->destination.x) + uint64_t(geometry->destination.w) <= outW &&
++                uint64_t(geometry->destination.y) + uint64_t(geometry->destination.h) <= outH) {
++                request->destX = static_cast<uint32_t>(geometry->destination.x);
++                request->destY = static_cast<uint32_t>(geometry->destination.y);
++                request->destWidth = static_cast<uint32_t>(geometry->destination.w);
++                request->destHeight = static_cast<uint32_t>(geometry->destination.h);
++            }
+         }
+-        request->format = own ? gopcompose::kFormatBGRA : format;
+-        request->planes = planes;
+         request->copyUs = fCopies ? static_cast<uint32_t>(fCopyNs / fCopies / 1000) : 0;
+     }
+     if (!keepBase && !surface) {
+@@ -2462,7 +2809,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
      } else if (fHwCursor && pointer && !pointer->onPanel.empty()) {
          auto &c = request->cursor;
          const gopcompose::Overlay &o = pointer->overlay;
@@ -2502,7 +2716,7 @@ index 2e6202d5..6077c869 100644
          if (pointer->scaled) {
              c.surface = c.memory = pointer->scaled;
              c.rowBytes = kPointerMax * 4;
-@@ -2512,7 +2752,8 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *,
+@@ -2512,7 +2859,8 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *,
          if (display->fBacklightCallout)
              display->backlightCallout(true);
      }
@@ -2512,7 +2726,7 @@ index 2e6202d5..6077c869 100644
          display->swap_begin_gated();
  }
  
-@@ -2572,7 +2813,7 @@ void NativeGopDisplay::queueRefresh(const Job &job)
+@@ -2572,7 +2920,7 @@ void NativeGopDisplay::queueRefresh(const Job &job)
      const gopcompose::Offer result = gopcompose::offer(fSlot, job, &displaced);
      if (result == gopcompose::Offer::Taken)
          fCopyRequestTime = mach_absolute_time();
@@ -2521,7 +2735,7 @@ index 2e6202d5..6077c869 100644
          IOLockWakeup(fCopyLock, &fSlot, true);
      IOLockUnlock(fCopyLock);
      if (result == gopcompose::Offer::Dropped)
-@@ -2646,6 +2887,7 @@ static void invalidateRows(const gopcompose::RowSource &source, int64_t x0, int6
+@@ -2646,6 +2994,7 @@ static void invalidateRows(const gopcompose::RowSource &source, int64_t x0, int6
  NativeGopDisplay::Pointer NativeGopDisplay::pointerOf(const Job &job)
  {
      Pointer p;
@@ -2529,7 +2743,7 @@ index 2e6202d5..6077c869 100644
      IOSurface *surface = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
      if (!surface || !fCursorMode)
          return p;
-@@ -2714,9 +2956,11 @@ void NativeGopDisplay::scalePointer(Pointer &p, const gopcompose::BaseGeometry &
+@@ -2714,9 +3063,11 @@ void NativeGopDisplay::scalePointer(Pointer &p, const gopcompose::BaseGeometry &
  // One job on the copy thread, after its wait for the GPU: whether it is drawn at all (GopCompose.h verdict: never a frame the GPU has not
  // finished), the plan of what the panel shows (planJob), then a flip, a composition, or both (a refused flip is composed and the boot
  // framebuffer put back).
@@ -2542,7 +2756,7 @@ index 2e6202d5..6077c869 100644
      if (isExternal())
          return flipExternal(job, finished, covered, flipped);
      if (job.kind == Job::kFull && !job.refresh)
-@@ -2729,7 +2973,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
+@@ -2729,7 +3080,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
          ++fUnfinishedTotal;
          setProperty("frames-unfinished", fUnfinishedTotal, 64);
          bool bootBack = false, preserved = false;
@@ -2551,7 +2765,7 @@ index 2e6202d5..6077c869 100644
              fPanel.current = false;   // the next job composes the whole panel
              fUnfinishedJobs++;
              const Rect whole = gopcompose::panelRect(uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
-@@ -2740,7 +2984,10 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
+@@ -2740,7 +3091,10 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
                  if (fallback.preserve)
                      compose(fallback.plan, fallback.job, fFlippedSurface, Pointer{}, &preserved);
                  Sm8750DpuFlipRequest request;
@@ -2563,7 +2777,7 @@ index 2e6202d5..6077c869 100644
                  setFlippedSurface(nullptr, {});
                  fPanel.flipped = false;
                  fPanel.cursor = Rect();
-@@ -2850,8 +3097,11 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
+@@ -2850,8 +3204,11 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
          fCursorX = pointer.overlay.x;
          fCursorY = pointer.overlay.y;
      }
@@ -2576,7 +2790,7 @@ index 2e6202d5..6077c869 100644
      gopcompose::commitJob(fPanel, plan, *flipped, onPanel);
      if (latched || copied)
          countShown(job, latched, (*flipped && latched) || (copied && plan.bootBack) ? request.latchTimeAbs : 0);
-@@ -2900,7 +3150,11 @@ void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered,
+@@ -2900,7 +3257,11 @@ void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered,
              if (request.latched)
                  countShown(job, true, request.latchTimeAbs);
          }
@@ -2589,7 +2803,7 @@ index 2e6202d5..6077c869 100644
      }
      __atomic_store_n(&fUnfinished, !*settled, __ATOMIC_RELEASE);
  }
-@@ -2944,7 +3198,7 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
+@@ -2944,7 +3305,7 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
      GpuFrame frame = {{job.base, job.overlay}, job.refresh ? start : UINT64_MAX,
                        timed ? goprefresh::fenceDeadlineAbs(start, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs) : 0,
                        period, 0, 0};
@@ -2598,7 +2812,7 @@ index 2e6202d5..6077c869 100644
      IOReturn status;
      for (;;) {
          // A mode change can finish during the wait. Only the cursor follows the new rate, the GPU still sees the original target.
-@@ -2982,8 +3236,11 @@ void NativeGopDisplay::showCursor(Job &job)
+@@ -2982,8 +3343,11 @@ void NativeGopDisplay::showCursor(Job &job)
  {
      gopcompose::CursorTaken taken;
      IOLockLock(fCopyLock);
@@ -2611,7 +2825,7 @@ index 2e6202d5..6077c869 100644
      if (taken.shared && job.overlay)
          reinterpret_cast<const OSObject *>(job.overlay)->retain();
      IOLockUnlock(fCopyLock);
-@@ -3008,6 +3265,7 @@ void NativeGopDisplay::showCursor(Job &job)
+@@ -3008,6 +3372,7 @@ void NativeGopDisplay::showCursor(Job &job)
      if (request.latched)
          presented(job.newestContent(), true, 4u, request.latchTimeAbs);
      IOLockLock(fCopyLock);
@@ -2619,7 +2833,7 @@ index 2e6202d5..6077c869 100644
      fCursorSerial = fBusy.cursor;
      IOLockUnlock(fCopyLock);
      if (fJobDone)
-@@ -3041,10 +3299,67 @@ void NativeGopDisplay::copyLoop()
+@@ -3041,10 +3406,67 @@ void NativeGopDisplay::copyLoop()
              continue;
          }
          Job job;
@@ -2688,7 +2902,7 @@ index 2e6202d5..6077c869 100644
          uint64_t waited = 0;
          absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
          IOLockUnlock(fCopyLock);
-@@ -3066,14 +3381,44 @@ void NativeGopDisplay::copyLoop()
+@@ -3066,14 +3488,44 @@ void NativeGopDisplay::copyLoop()
          const bool finished = gpu != kIOReturnTimeout, covered = gpu == kIOReturnSuccess;
          erhaiTrace(fTrace, kErhaiTraceFenceDone, uint32_t(job.content), fence,
                     (finished ? 1u : 0u) | (covered ? 2u : 0u) | (fence ? 4u : 0u) | (job.refresh ? 8u : 0u));
@@ -2735,7 +2949,7 @@ index 2e6202d5..6077c869 100644
          uint64_t done = 0;
          const bool signal = gopcompose::finishJob(fBusy, &done, fWaitSerial);
          fDoneSerial = done;
-@@ -3196,11 +3541,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
+@@ -3196,11 +3648,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
          }
      } else {
          const auto *display = read->display;
@@ -2750,7 +2964,7 @@ index 2e6202d5..6077c869 100644
          width = GOP_SHOT_WIDTH;
          height = GOP_SHOT_HEIGHT;
      }
-@@ -3270,10 +3615,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
+@@ -3270,10 +3722,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
                                  : kIOReturnNotFound;
      display->holdFrame(false);
      OSSafeReleaseNULL(dpu);
@@ -2762,7 +2976,7 @@ index 2e6202d5..6077c869 100644
      if (request.error)
          return request.error;
      if (!req->oldptr || read.header.source != GOP_SHOT_BOOT)
-@@ -3383,6 +3726,41 @@ bool NativeGopDisplay::ensureBuffers()
+@@ -3383,6 +3833,41 @@ bool NativeGopDisplay::ensureBuffers()
          GOPLOG("no memory for the row buffers\n");
          return false;
      }
@@ -2804,7 +3018,7 @@ index 2e6202d5..6077c869 100644
      fTables->init();
      fLine = line;
      return true;
-@@ -3446,6 +3824,7 @@ struct NativeGopDisplay::Band {
+@@ -3446,6 +3931,7 @@ struct NativeGopDisplay::Band {
      BandJob *shared;
      Rect rect;
      uint64_t readNs, convertNs, writeNs;
@@ -2812,7 +3026,7 @@ index 2e6202d5..6077c869 100644
      bool aborted;
  };
  
-@@ -3460,10 +3839,10 @@ void NativeGopDisplay::composeBand(Band *band)
+@@ -3460,10 +3946,10 @@ void NativeGopDisplay::composeBand(Band *band)
      const gopcompose::Overlay &o = *shared.overlay;
      const Rect &onPanel = *shared.onPanel, &r = band->rect;
      const Job &job = *shared.job;
@@ -2825,7 +3039,7 @@ index 2e6202d5..6077c869 100644
      const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
      const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
      auto *scaleRows = scaled ? static_cast<uint32_t *>(IOMalloc(scaleBytes)) : nullptr;
-@@ -3478,58 +3857,102 @@ void NativeGopDisplay::composeBand(Band *band)
+@@ -3478,58 +3964,102 @@ void NativeGopDisplay::composeBand(Band *band)
              if (x >= geometry.destination.x && x < geometry.destination.right())
                  xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
      }
@@ -2964,7 +3178,7 @@ index 2e6202d5..6077c869 100644
  }
  
  void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
-@@ -3635,22 +4058,39 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3635,22 +4165,39 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          bzero(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
          bzero(fThumbCount, kThumbCols * kThumbRows * sizeof(uint32_t));
      }
@@ -3010,7 +3224,7 @@ index 2e6202d5..6077c869 100644
              ++bandCount;
          }
      }
-@@ -3693,8 +4133,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3693,8 +4240,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          // row partition and without concurrent writes to fThumbLuma/fThumbCount.
          __asm__ volatile("dsb sy" ::: "memory");
          for (uint64_t y = 0; y < height; y += kSampleStep) {
@@ -3027,7 +3241,7 @@ index 2e6202d5..6077c869 100644
          }
      }
      if (plan.damage && !refresh && !aborted && haveBase)   // a frame from its region: what it left out must still be on the panel
-@@ -3749,10 +4195,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3749,10 +4302,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      }
      if (refresh)
          return false;
@@ -3044,7 +3258,7 @@ index 2e6202d5..6077c869 100644
      if (!fFirstLitLogged && stats.samples && fLastLitPerMille >= 500) {   // the login window (or a desktop) reached the panel
          fFirstLitLogged = true;
          uint64_t nowNs = 0;
-@@ -3792,7 +4240,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
+@@ -3792,7 +4347,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
          const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
          gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables);
          const uint32_t wanted = fLine[x];
@@ -3055,7 +3269,35 @@ index 2e6202d5..6077c869 100644
          if (shown != wanted && !bad++) {
              fAuditX = x;
              fAuditY = y;
-@@ -4001,7 +4451,8 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3945,8 +4502,25 @@ bool NativeGopDisplay::createDisplayAttributes()
+     const Sm8750DpuTiming &preferred = fExternal.modes[0].timing;
+     const uint32_t width = isExternal() ? preferred.width : static_cast<uint32_t>(fVideo.v_width);
+     const uint32_t height = isExternal() ? preferred.height : static_cast<uint32_t>(fVideo.v_height);
+-    const gopexternal::Size source = isExternal() ? gopexternal::largest(fExternal)
+-                                                  : gopexternal::Size{sm8750dpu::kRenderMaxWidth, sm8750dpu::kRenderMaxHeight};
++    (void)dpuService(true);
++    const uint32_t dpuCaps = readDpuCaps();
++    // Derive external scaling and YUV capability from Sm8750Dpu's actual hardware path (VIG allocated + QSEED ready).
++    fExtVigScaling = isExternal() && ((dpuCaps & kSm8750DpuCapExtScaleReady) != 0);
++    const bool yuvNow = resolveYuvFlip();
++    __atomic_store_n(&fYuvFlip, yuvNow, __ATOMIC_RELEASE);
++    gopexternal::Size source = isExternal() ? gopexternal::largest(fExternal)
++                                            : gopexternal::Size{sm8750dpu::kRenderMaxWidth, sm8750dpu::kRenderMaxHeight};
++    if (isExternal() && fExtVigScaling) {
++        // Mirror scaling via VIG2(+VIG3)+QSEED4: allow up to 3840x2400 (fits within 64 MiB external SMMU window).
++        const uint32_t panelLong = sm8750dpu::kPanelWidth > sm8750dpu::kPanelHeight ? sm8750dpu::kPanelWidth : sm8750dpu::kPanelHeight;
++        const uint32_t panelShort = sm8750dpu::kPanelWidth < sm8750dpu::kPanelHeight ? sm8750dpu::kPanelWidth : sm8750dpu::kPanelHeight;
++        if (source.width < panelLong) source.width = panelLong;
++        if (source.height < panelShort) source.height = panelShort;
++        if (source.width < 3840u) source.width = 3840u;
++        if (source.height < 2160u) source.height = 2160u;
++        if (source.width > 3840u) source.width = 3840u;
++        if (source.height > 2400u) source.height = 2400u;
++    }
+     bool done = false;
+     OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
+     OSDictionary *chromaticity = OSDictionary::withCapacity(3);
+@@ -4001,7 +4575,8 @@ bool NativeGopDisplay::createDisplayAttributes()
                  break;
          } else {
              const uint64_t productID = fBuiltin ? sm8750dpu::kBuiltinProductId : sm8750dpu::kProductId;
@@ -3065,7 +3307,45 @@ index 2e6202d5..6077c869 100644
                    appendNumber(product, "ProductID", productID, fBuiltin ? 64 : 32) &&
                    appendNumber(product, "SerialNumber", width << 16 | height) &&
                    appendString(product, "ProductName", sm8750dpu::kProductName) &&
-@@ -4145,6 +4596,7 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
+@@ -4054,17 +4629,21 @@ bool NativeGopDisplay::createDisplayAttributes()
+         OSSafeReleaseNULL(pipeHeights);
+         if (!pipeLimits)
+             break;
+-        const uint32_t scale = isExternal() ? 1 : 4;   // the external output's pipes do not scale
++        const uint32_t scale = (!isExternal() || fExtVigScaling) ? 4 : 1;
+         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", scale) && appendNumber(scalingLimits, "RGBLayer_MaxScale", scale)))
+             break;
+-        // Expose Layer 1 for the hardware cursor (<= 512x512, matching DpuCursor::kMaxDim) while keeping general RGB/YUV multi-plane off.
++        // Expose Layer 1 for the hardware cursor (<= 512x512, matching DpuCursor::kMaxDim); opt-in NV12 YUV via sm8750-dpu-yuv=1.
+         const uint32_t maxLayers = fHwCursor ? 2u : 1u;
+         if (!appendNumber(numLayers, "MaxNumLayers", maxLayers, 32) || !setProperty("IOMFBNumLayers", numLayers))
+             break;
+         setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse);
+         setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", fHwCursor ? kOSBooleanTrue : kOSBooleanFalse);
+-        setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
+-        setProperty("IOMFBYUV420UnSupported", kOSBooleanTrue);
++        if (fYuvPropLock) IOLockLock(fYuvPropLock);
++        const bool yuvProp = resolveYuvFlip();
++        __atomic_store_n(&fYuvFlip, yuvProp, __ATOMIC_RELEASE);
++        setProperty("IOMFBYUVSupportKey", yuvProp ? kOSBooleanTrue : kOSBooleanFalse);
++        setProperty("IOMFBYUV420UnSupported", yuvProp ? kOSBooleanFalse : kOSBooleanTrue);
++        if (fYuvPropLock) IOLockUnlock(fYuvPropLock);
+         setProperty("IOMFBYUVPackedUnSupported", kOSBooleanTrue);
+         // QuartzCore (AppleDisplay::update_display_limits) defaults IOMFBSupportsICC to true when absent;
+         // neither NativeGopDisplay nor Sm8750Dpu implements IOMFB per-layer ICC LUT/matrix hooks yet.
+@@ -4097,8 +4676,9 @@ bool NativeGopDisplay::createDisplayAttributes()
+         GOPLOG("createDisplayAttributes failed (%s)\n", done ? "set_digital_out_mode" : "an element or a property");
+         return false;
+     }
+-    GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); %s; yuv=0\n",
+-           fHwCursor ? 2u : 1u, fHwCursor ? "base + hw cursor plane (512x512)" : "single composed plane");
++    GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); %s; yuv=%u%s\n",
++           fHwCursor ? 2u : 1u, fHwCursor ? "base + hw cursor plane (512x512)" : "single composed plane",
++           yuvNow ? 1u : 0u, (isExternal() && fExtVigScaling) ? "; ext-vig=1 (QSEED4)" : "");
+     if (fBuiltin && fFlipMode && !setProperty("hardware-scale-api", uint64_t(kSm8750DpuFlipVersion), 32))
+         return false;
+     return true;
+@@ -4145,6 +4725,7 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
  // The panel runs in the mode by now. An external display is black until the stream runs in it, and plug_gated() brings the first frame then.
  IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
  {
@@ -3073,7 +3353,7 @@ index 2e6202d5..6077c869 100644
      if (isExternal()) {
          const Sm8750DpDisplay::Mode *mode = gopexternal::findMode(fExternal, timingID);
          if (!mode)
-@@ -4152,14 +4604,21 @@ IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
+@@ -4152,14 +4733,21 @@ IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
          if (mode == &fExternal.modes[fExternal.current])
              return publishMode(timingID);
          setExternalMode_gated(*mode);
@@ -3097,7 +3377,7 @@ index 2e6202d5..6077c869 100644
  
  IOReturn NativeGopDisplay::publishMode(unsigned int timingID)
 diff --git a/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp b/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
-index e5c7ab83..df089b73 100644
+index e5c7ab8..df089b7 100644
 --- a/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 @@ -36,6 +36,7 @@
@@ -3402,7 +3682,7 @@ index e5c7ab83..df089b73 100644
    testRefresh();
    testDamage();
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuCold.h b/drivers/soc/display/Sm8750Dpu/DpuCold.h
-index 9a5634ce..ec01087a 100644
+index 9a5634c..ec01087 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuCold.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuCold.h
 @@ -33,6 +33,7 @@
@@ -3617,7 +3897,7 @@ index 9a5634ce..ec01087a 100644
  }  // namespace cold
  }  // namespace sm8750dpu
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuCursor.h b/drivers/soc/display/Sm8750Dpu/DpuCursor.h
-index e8627ba1..e1eb9b87 100644
+index e8627ba..e1eb9b8 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuCursor.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuCursor.h
 @@ -82,20 +82,33 @@ struct Target {
@@ -3660,7 +3940,7 @@ index e8627ba1..e1eb9b87 100644
  }
  
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuDsc.h b/drivers/soc/display/Sm8750Dpu/DpuDsc.h
-index 2ae5d742..d6975ca7 100644
+index 2ae5d74..d6975ca 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuDsc.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuDsc.h
 @@ -18,7 +18,7 @@ constexpr uint32_t kNoPingpong = 0xf;
@@ -3673,10 +3953,18 @@ index 2ae5d742..d6975ca7 100644
    return (latency + c.sliceWidth + c.sliceWidth - 1) / c.sliceWidth;
  }
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
-index 9f3d3211..5182a113 100644
+index 9f3d321..a236367 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
-@@ -278,25 +278,45 @@ class KernelHw {
+@@ -12,6 +12,7 @@
+ //   sm8750-dpu-watch=S     the fault/underrun check while a surface is on the panel (default 10, 0 off; nothing wakes while the boot
+ //                         framebuffer is)
+ #include <IOKit/IOService.h>
++#include <IOKit/IOMessage.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+@@ -278,25 +279,45 @@ class KernelHw {
                                                                    : "INTF1's vsync wakes a latch wait, enabled only while a flush is pending")
                                                     : "CTL_FLUSH polled instead");
    }
@@ -3731,7 +4019,57 @@ index 9f3d3211..5182a113 100644
    uint64_t irqCount() const { return gBlock.attached ? gBlock.line.count() : 0; }
    uint32_t takeIrqBits() { return __atomic_exchange_n(&sticky, 0u, __ATOMIC_ACQ_REL); }
    void vsyncArm() { seen = waiter.now(); }
-@@ -754,6 +774,14 @@ struct TimingIo {
+@@ -499,6 +520,49 @@ const OSSymbol *volatile gSymbol;
+ const OSSymbol *volatile gVsyncSymbol;
+ volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
+ volatile bool gPanelPaused;        // under gLock: no flips or watch while timing is stopped
++volatile uint32_t gExtVigEnabled = (kPanelWidth <= 2560u ? 1u : 0u);  // sm8750-dpu-ext-vig / machdep.sm8750_dpu_ext_vig
++volatile uint32_t gYuvEnabled = 0u;                               // sm8750-dpu-yuv / machdep.sm8750_dpu_yuv
++
++static Sm8750DpuCaps *gDpuCaps = nullptr;
++
++// Called once lock-free during flipRun() before gLock/gServing/gPathReady so updateDpuCapBits()
++// never allocates or invokes IOKit registry APIs under driver mutexes and never drops concurrent updates.
++static void initDpuCapsResource()
++{
++  if (__atomic_load_n(&gDpuCaps, __ATOMIC_ACQUIRE)) return;
++  const Sm8750DpuCaps zero{0u};
++  if (OSData *d = OSData::withBytes(&zero, sizeof zero)) {
++    auto *ptr = static_cast<Sm8750DpuCaps *>(const_cast<void *>(d->getBytesNoCopy()));
++    __atomic_store_n(&gDpuCaps, ptr, __ATOMIC_RELEASE);
++    IOService::publishResource(kSm8750DpuCapsResource, d);
++    d->release();
++  }
++}
++
++static void updateDpuCapBits(uint32_t clearMask, uint32_t setMask)
++{
++  Sm8750DpuCaps *p = __atomic_load_n(&gDpuCaps, __ATOMIC_ACQUIRE);
++  if (!p) return;
++  uint32_t cur = __atomic_load_n(&p->bits, __ATOMIC_RELAXED);
++  for (;;) {
++    const uint32_t next = (cur & ~clearMask) | setMask;
++    if (__atomic_compare_exchange_n(&p->bits, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
++  }
++}
++
++static void publishPanelCapsBits(bool panelYuvReady)
++{
++  updateDpuCapBits(kSm8750DpuCapPanelYuvReady, kSm8750DpuCapPublished | (panelYuvReady ? kSm8750DpuCapPanelYuvReady : 0u));
++}
++
++#if SM8750_DPU_EXTERNAL
++static void publishExternalCapsBits(bool extScaleReady, bool extYuvReady)
++{
++  const uint32_t bits = kSm8750DpuCapPublished | (extScaleReady ? kSm8750DpuCapExtScaleReady : 0u) |
++                        (extYuvReady ? kSm8750DpuCapExtYuvReady : 0u);
++  updateDpuCapBits(kSm8750DpuCapExtScaleReady | kSm8750DpuCapExtYuvReady, bits);
++}
++#endif
+ sm8750irq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
+ IOService *gOwner;
+ 
+@@ -754,6 +818,14 @@ struct TimingIo {
  };
  }  // namespace
  
@@ -3746,7 +4084,7 @@ index 9f3d3211..5182a113 100644
  IOReturn modeFunction(unsigned mode)
  {
    if (mode >= sizeof kModes / sizeof kModes[0]) return kIOReturnBadArgument;
-@@ -769,11 +797,46 @@ IOReturn modeFunction(unsigned mode)
+@@ -769,11 +841,46 @@ IOReturn modeFunction(unsigned mode)
      if (!why) gFlipper.mode = mode;
      gFlipper.vsyncOff();
    }
@@ -3793,7 +4131,196 @@ index 9f3d3211..5182a113 100644
  #endif
  
  #if SM8750_DPU_EXTERNAL
-@@ -1240,9 +1303,20 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
+@@ -846,26 +953,43 @@ IOReturn outputFunction(Sm8750DpuOutputRequest *r)
+       if (!gExternal.pages) gExternal.pages = static_cast<uint64_t *>(IOMalloc(smmu::kExternalSurfaces.slotPages() * sizeof(uint64_t)));
+       gExternal.cfg.watchS = gFlipper.cfg.watchS;
+       gExternal.cfg.summaryS = gFlipper.cfg.summaryS;
++      gExternal.cfg.yuvEnabled = __atomic_load_n(&gYuvEnabled, __ATOMIC_ACQUIRE) != 0;
+       gExternalHw.underruns = 0;
++      const unsigned mixers = sm8750DpuMixers(r->timing, r->dsc.slices);
++      const bool useVig = __atomic_load_n(&gExtVigEnabled, __ATOMIC_ACQUIRE) != 0 &&
++                          yuv::canAllocateExternal(gShared.panelVigMask, mixers);
+       externalBandwidth(r->timing);
+-      if (!externalHeld() || sm8750_bandwidth_settle() || !gExternal.start(r->timing, kExternalMixer, r->dsc)) {
++      if (!externalHeld() || sm8750_bandwidth_settle() || !gExternal.start(r->timing, kExternalMixer, r->dsc, useVig)) {
+         externalBandwidth({});
+         result = kIOReturnError;
+       }
++      publishExternalCapsBits(gExternal.extScaleReady(), gExternal.yuvReady());
+       break;
+     }
+     case kSm8750DpuOutputStop: {
+       const bool clean = gExternal.stop();
++      publishExternalCapsBits(false, false);
+       externalBandwidth({});
+       if (!clean) result = kIOReturnTimeout;
+       break;
+     }
+     default: result = kIOReturnBadArgument;
+   }
++  const bool extScaleNow = gExternal.extScaleReady();
++  const bool extYuvNow = gExternal.yuvReady();
++  const uint32_t extDscSlices = gExternal.layout.dsc.slices;
++  const unsigned extMixers = gExternal.layout.mixers;
++  const bool extUseVig = gExternal.layout.useVig;
++  const bool extScaleFlag = gExternal.scaleReady;
+   IOLockUnlock(lock);
+   if (r->op == kSm8750DpuOutputStart || r->op == kSm8750DpuOutputStop) {
+-    note("external output: %s %ux%u (%u kHz%s, %u mixers from LM%u): %#x", r->op == kSm8750DpuOutputStart ? "start" : "stop", r->timing.width,
+-         r->timing.height, r->timing.pixelKhz, gExternal.layout.dsc.slices ? " compressed" : "", gExternal.layout.mixers, kExternalMixer, result);
++    if (gOwner) {
++      gOwner->setProperty("sm8750-dpu-external-scale-ready", extScaleNow);
++      gOwner->setProperty("sm8750-dpu-external-yuv-ready", extYuvNow);
++    }
++    note("external output: %s %ux%u (%u kHz%s, %u mixers from LM%u, %s): %#x", r->op == kSm8750DpuOutputStart ? "start" : "stop", r->timing.width,
++         r->timing.height, r->timing.pixelKhz, extDscSlices ? " compressed" : "", extMixers, kExternalMixer,
++         extUseVig ? (extScaleFlag ? "VIG+QSEED4" : "VIG") : "DMA", result);
+     gWatch.kick();
+   }
+   return result;
+@@ -1051,10 +1175,14 @@ bool watchExternal()
+   if (running) gExternal.watch();
+   const bool watching = running && gExternal.watching();
+   const uint32_t frames = running ? gExternal.frames() : 0;
++  const bool extUseVig = running && gExternal.layout.useVig;
+   const flip::Stats st = gExternal.st;
+   IOLockUnlock(lock);
+   if (!gOwner) return watching;
+   gOwner->setProperty("sm8750-dpu-external", running);
++  gOwner->setProperty("sm8750-dpu-external-vig", extUseVig);
++  gOwner->setProperty("sm8750-dpu-external-scaled-flips", st.extVigScaledFlips, 64);
++  gOwner->setProperty("sm8750-dpu-external-yuv-flips", st.yuvFlips, 64);
+   gOwner->setProperty("sm8750-dpu-external-frames", frames, 32);
+   gOwner->setProperty("sm8750-dpu-external-flips", st.flips, 64);
+   gOwner->setProperty("sm8750-dpu-external-cursor-flips", st.cursorFlips, 64);
+@@ -1079,6 +1207,7 @@ void publishWatchProperties(const WatchState &w)
+   gOwner->setProperty("sm8750-dpu-frames", w.frames, 32);
+   gOwner->setProperty("sm8750-dpu-flips", w.st.flips, 64);
+   gOwner->setProperty("sm8750-dpu-compressed-flips", w.st.compressedFlips, 64);
++  gOwner->setProperty("sm8750-dpu-yuv-flips", w.st.yuvFlips, 64);
+   gOwner->setProperty("sm8750-dpu-decode-errors", w.st.decodeErrors, 64);
+ }
+ 
+@@ -1138,6 +1267,72 @@ int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+   return SYSCTL_OUT(req, out, strlen(out) + 1);
+ }
+ 
++int extVigSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
++{
++  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
++  int value = int(__atomic_load_n(&gExtVigEnabled, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int(oid, &value, 0, req);
++  if (err || !req->newptr) return err;
++  if (value != 0 && value != 1) return EINVAL;
++  __atomic_store_n(&gExtVigEnabled, uint32_t(value), __ATOMIC_RELEASE);
++  return 0;
++}
++
++int yuvSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
++{
++  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
++  int value = int(__atomic_load_n(&gYuvEnabled, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int(oid, &value, 0, req);
++  if (err || !req->newptr) return err;
++  if (value != 0 && value != 1) return EINVAL;
++  const bool enable = value != 0;
++  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
++#if SM8750_DPU_EXTERNAL
++  IOLock *elock = __atomic_load_n(&gExternalLock, __ATOMIC_ACQUIRE);
++#endif
++  // Lock order: gLock -> gExternalLock (matching watch loop, never reversed).
++  // Reject disabling YUV while either output is actively scanning an NV12 surface.
++  if (lock) IOLockLock(lock);
++#if SM8750_DPU_EXTERNAL
++  if (elock) IOLockLock(elock);
++#endif
++  bool busy = !enable && gFlipper.activeYuvSurface();
++#if SM8750_DPU_EXTERNAL
++  if (!enable && gExternal.activeYuvSurface()) busy = true;
++#endif
++  bool panelYuvNow = false;
++#if SM8750_DPU_EXTERNAL
++  bool extScaleNow = false, extYuvNow = false;
++#endif
++  if (!busy) {
++    __atomic_store_n(&gYuvEnabled, uint32_t(value), __ATOMIC_RELEASE);
++    gFlipper.cfg.yuvEnabled = enable;
++    panelYuvNow = gFlipper.yuvReady();
++    publishPanelCapsBits(panelYuvNow);
++#if SM8750_DPU_EXTERNAL
++    gExternal.cfg.yuvEnabled = enable;
++    extScaleNow = gExternal.extScaleReady();
++    extYuvNow = gExternal.yuvReady();
++    publishExternalCapsBits(extScaleNow, extYuvNow);
++#endif
++  }
++#if SM8750_DPU_EXTERNAL
++  if (elock) IOLockUnlock(elock);
++#endif
++  if (lock) IOLockUnlock(lock);
++  if (busy) return EBUSY;
++  if (gOwner) {
++    gOwner->setProperty("sm8750-dpu-yuv", enable);
++    gOwner->setProperty("sm8750-dpu-panel-yuv-ready", panelYuvNow);
++#if SM8750_DPU_EXTERNAL
++    gOwner->setProperty("sm8750-dpu-external-scale-ready", extScaleNow);
++    gOwner->setProperty("sm8750-dpu-external-yuv-ready", extYuvNow);
++#endif
++    gOwner->messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-dpu-yuv"));
++  }
++  return 0;
++}
++
+ void registerCleanSkipSysctl()
+ {
+   static struct sysctl_oid oid;
+@@ -1151,6 +1346,28 @@ void registerCleanSkipSysctl()
+   oid.oid_version = SYSCTL_OID_VERSION;
+   sysctl_register_oid(&oid);
+ 
++  static struct sysctl_oid oidExtVig;
++  oidExtVig.oid_parent = &sysctl__machdep_children;
++  oidExtVig.oid_number = OID_AUTO;
++  oidExtVig.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  oidExtVig.oid_name = "sm8750_dpu_ext_vig";
++  oidExtVig.oid_handler = extVigSysctl;
++  oidExtVig.oid_fmt = "I";
++  oidExtVig.oid_descr = "Sm8750Dpu external VIG2/VIG3 + QSEED4 hardware scaling (0 DMA fallback, 1 VIG when free)";
++  oidExtVig.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid(&oidExtVig);
++
++  static struct sysctl_oid oidYuv;
++  oidYuv.oid_parent = &sysctl__machdep_children;
++  oidYuv.oid_number = OID_AUTO;
++  oidYuv.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  oidYuv.oid_name = "sm8750_dpu_yuv";
++  oidYuv.oid_handler = yuvSysctl;
++  oidYuv.oid_fmt = "I";
++  oidYuv.oid_descr = "Sm8750Dpu VIG NV12 ('420v'/'420f') hardware scanout (0 off, 1 opt-in)";
++  oidYuv.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid(&oidYuv);
++
+   static struct sysctl_oid oidMisr;
+   oidMisr.oid_parent = &sysctl__machdep_children;
+   oidMisr.oid_number = OID_AUTO;
+@@ -1180,9 +1397,14 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
+   if (cfg.watchS > 3600) cfg.watchS = 3600;
+   cfg.cadenceS = bootArg("sm8750-dpu-cadence", 0);
+   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
++  __atomic_store_n(&gExtVigEnabled, bootArg("sm8750-dpu-ext-vig", kPanelWidth <= 2560u ? 1u : 0u) != 0 ? 1u : 0u, __ATOMIC_RELEASE);
++  const bool yuvOn = bootArg("sm8750-dpu-yuv", 0) != 0;
++  __atomic_store_n(&gYuvEnabled, yuvOn ? 1u : 0u, __ATOMIC_RELEASE);
++  cfg.yuvEnabled = yuvOn;
+   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
+-  note("B1b: sm8750-dpu-flip=%u irq=%u flush=%#x underrun-stops-ladder=%u latch=%u ms watch=%u s smmu=%u cadence=%u s", cfg.level,
+-       cfg.irq, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cadenceS);
++  note("B1b: sm8750-dpu-flip=%u irq=%u flush=%#x underrun-stops-ladder=%u latch=%u ms watch=%u s smmu=%u cadence=%u s ext-vig=%u yuv=%u", cfg.level,
++       cfg.irq, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cadenceS,
++       unsigned(__atomic_load_n(&gExtVigEnabled, __ATOMIC_ACQUIRE)), unsigned(yuvOn));
+   IOMemoryMap *mdss = mapIo(kMdss, kDsi[1] + kDsiBytes - kMdss);
+   if (!mdss) {
+     stage(-6, "B1b: the MDSS/DPU block does not map");
+@@ -1240,9 +1462,20 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
    const bool ready = gFlipper.state == flip::State::ready;
  #if !SM8750_DPU_COMMAND_PANEL
    if (ready) {
@@ -3817,10 +4344,18 @@ index 9f3d3211..5182a113 100644
    }
  #endif
    IOLockUnlock(lock);
-@@ -1268,6 +1342,12 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
+@@ -1267,7 +1500,20 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
+       note("external output: no memory for its tables (%u pages, physically contiguous)", smmu::kExternalTablePages);
    }
  #endif
++  initDpuCapsResource();
++  IOLockLock(lock);
++  const bool panelYuvNow = gFlipper.yuvReady();
++  publishPanelCapsBits(panelYuvNow);
++  IOLockUnlock(lock);
++  if (gOwner) gOwner->setProperty("sm8750-dpu-panel-yuv-ready", panelYuvNow);
    __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
++  if (gOwner) gOwner->messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-dpu-caps"));
 +#if !SM8750_DPU_COMMAND_PANEL
 +  publishDpuMode(gFlipper.mode);
 +  registerDpuModeSysctl();
@@ -3831,19 +4366,231 @@ index 9f3d3211..5182a113 100644
    gPathReady.kick();
  #endif
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.h b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
-index 97d5f80d..fc14cdbc 100644
+index 97d5f80..95b2df2 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
-@@ -852,7 +852,7 @@ class Flipper {
+@@ -48,6 +48,7 @@
+ #include "DpuCadence.h"
+ #include "DpuScale.h"
+ #include "DpuUbwc.h"
++#include "DpuYuv.h"
+ #include "Sm8750DpuFlipClient.h"
+ 
+ namespace sm8750dpu {
+@@ -120,6 +121,7 @@ struct Shared {
+   uint64_t guardPa = 0;
+   uint32_t enabled[2] = {0, 0};
+   uint64_t smmuFaults[2] = {0, 0};   // seen in each output's windows (the frame stayed)
++  uint32_t panelVigMask = 0;         // bit v: VIGv owned by the panel path (VIG0..3)
+ };
+ 
+ // The SPI handler: what the MDSS line carries now. Clears the DPU's enabled status bits (the line drops) and returns them; 0 is a
+@@ -206,27 +208,45 @@ struct Target {
+   bool surface = false;       // not the boot framebuffer (the alpha bit cleared when the path has one)
+   uint32_t sourceX = 0, sourceY = 0, sourceWidth = kPanelWidth, sourceHeight = kPanelHeight;
+   uint32_t flags = 0, flagsStride = 0;   // the flags' address of a compressed surface; no stride: plain rows
++  uint32_t destX = 0, destY = 0, destWidth = 0, destHeight = 0;   // 0 width/height = full output
++  bool yuv = false;
++  uint32_t uvBase = 0, uvStride = 0, yuvMatrix = 0;
+ };
+ constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
+ {
+   return t.base + (offset / kSplashStride) * t.stride + offset % kSplashStride;
+ }
+-inline bool isScaled(const Target &t)
++inline bool isScaled(const Target &t, uint32_t outW = kPanelWidth, uint32_t outH = kPanelHeight)
+ {
+-  return t.surface && (t.sourceWidth != kPanelWidth || t.sourceHeight != kPanelHeight || t.sourceX || t.sourceY);
++  if (!t.surface) return false;
++  const uint32_t dw = t.destWidth ? t.destWidth : outW, dh = t.destHeight ? t.destHeight : outH;
++  return t.sourceWidth != outW || t.sourceHeight != outH || t.sourceX || t.sourceY ||
++         t.destX || t.destY || dw != outW || dh != outH;
+ }
+-inline bool sameScale(const Target &a, const Target &b)
++inline bool sameScale(const Target &a, const Target &b, uint32_t outW = kPanelWidth, uint32_t outH = kPanelHeight)
+ {
+-  const bool sa = isScaled(a), sb = isScaled(b);
++  if (a.yuv != b.yuv) return false;
++  if (a.yuv)
++    return a.sourceX == b.sourceX && a.sourceY == b.sourceY &&
++           a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight &&
++           a.destX == b.destX && a.destY == b.destY &&
++           a.destWidth == b.destWidth && a.destHeight == b.destHeight &&
++           a.yuvMatrix == b.yuvMatrix;
++  const bool sa = isScaled(a, outW, outH), sb = isScaled(b, outW, outH);
+   if (!sa && !sb) return true;
+   return sa == sb && a.sourceX == b.sourceX && a.sourceY == b.sourceY &&
+-         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight;
++         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight &&
++         a.destX == b.destX && a.destY == b.destY &&
++         a.destWidth == b.destWidth && a.destHeight == b.destHeight;
+ }
+ inline bool sameTarget(const Target &a, const Target &b)
+ {
+   return a.base == b.base && a.stride == b.stride && a.flags == b.flags && a.flagsStride == b.flagsStride && a.surface == b.surface &&
+          a.sourceX == b.sourceX && a.sourceY == b.sourceY &&
+-         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight;
++         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight &&
++         a.destX == b.destX && a.destY == b.destY &&
++         a.destWidth == b.destWidth && a.destHeight == b.destHeight &&
++         a.yuv == b.yuv && a.uvBase == b.uvBase && a.uvStride == b.uvStride && a.yuvMatrix == b.yuvMatrix;
+ }
+ 
+ // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
+@@ -239,7 +259,7 @@ struct Need {
+   uint64_t bytes = 0;         // from the offset: the last row's end
+ };
+ inline Need checkSurface(const Sm8750DpuFlipRequest &r, uint32_t outputWidth = kPanelWidth, uint32_t outputHeight = kPanelHeight,
+-                         uint32_t slotBytes = smmu::kSurfaces.slotBytes)
++                         uint32_t slotBytes = smmu::kSurfaces.slotBytes, bool allowYuv = false)
+ {
+   Need n;
+   if (r.size < sizeof(Sm8750DpuFlipRequest) || r.version != kSm8750DpuFlipVersion) {
+@@ -247,6 +267,35 @@ inline Need checkSurface(const Sm8750DpuFlipRequest &r, uint32_t outputWidth = k
+     return n;
+   }
+   const uint32_t w = r.sourceWidth ? r.sourceWidth : outputWidth, h = r.sourceHeight ? r.sourceHeight : outputHeight;
++  if ((r.destWidth || r.destHeight) &&
++      (!r.destWidth || !r.destHeight || uint64_t(r.destX) + r.destWidth > outputWidth || uint64_t(r.destY) + r.destHeight > outputHeight)) {
++    n.result = kSm8750DpuFlipSize;
++    return n;
++  }
++  if (allowYuv && yuv::isNv12(r.format)) {
++    if (r.flagsRowBytes) n.result = kSm8750DpuFlipFormat;
++    else if (r.planes != 2) n.result = kSm8750DpuFlipPlanes;
++    else if (w < 2 || h < 2 || w > 8192 || h > 8192 || (w & 1u) || (h & 1u) || (r.sourceX & 1u) || (r.sourceY & 1u) ||
++             uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height || (r.width & 1u) || (r.height & 1u))
++      n.result = kSm8750DpuFlipSize;
++    else if (r.rowBytes > 0xffff || r.width > r.rowBytes || r.rowBytes % kRowAlign ||
++             r.plane1RowBytes > 0xffff || r.width > r.plane1RowBytes || r.plane1RowBytes % kRowAlign)
++      n.result = kSm8750DpuFlipStride;
++    else if (r.offset % kRowAlign || r.plane1Offset < r.offset || r.plane1Offset % kRowAlign)
++      n.result = kSm8750DpuFlipAlign;
++    if (n.result != kSm8750DpuFlipShown) return n;
++    const uint64_t yEnd = r.offset + (uint64_t(r.sourceY) + h - 1) * r.rowBytes + (uint64_t(r.sourceX) + w);
++    const uint64_t uvEnd = r.plane1Offset + ((uint64_t(r.sourceY) + h) / 2 - 1) * r.plane1RowBytes + (uint64_t(r.sourceX) + w);
++    const uint64_t totalEnd = uvEnd > yEnd ? uvEnd : yEnd;
++    if (totalEnd < r.offset) {
++      n.result = kSm8750DpuFlipSize;
++      return n;
++    }
++    n.bytes = totalEnd - r.offset;
++    if (r.offset > slotBytes || totalEnd + 4096 > slotBytes - smmu::kGuardPages * 4096ull)
++      n.result = kSm8750DpuFlipSize;
++    return n;
++  }
+   if (r.format != kFourccBgra) n.result = kSm8750DpuFlipFormat;
+   else if (r.planes > 1) n.result = kSm8750DpuFlipPlanes;
+   else if (!w || !h || w > 8192 || h > 8192 || uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kSm8750DpuFlipSize;
+@@ -298,6 +347,7 @@ struct Config {
+   uint32_t summaryS = 60;     // the rate-limited summary line
+   uint32_t detailFlips = 8;   // flips logged one by one
+   uint32_t cadenceS = 0;      // sm8750-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
++  bool yuvEnabled = false;    // sm8750-dpu-yuv=1 (default 0 off): allow semi-planar NV12 ('420v'/'420f') on VIG pipes
+ };
+ 
+ enum class State : uint8_t { off, ready, failed };
+@@ -379,6 +429,7 @@ struct Cadence {
+ struct Stats {
+   uint64_t flips = 0, reshows = 0, toBoot = 0, maps = 0, evictions = 0, cleans = 0;
+   uint64_t compressedFlips = 0, decodeErrors = 0;
++  uint64_t yuvFlips = 0, extVigScaledFlips = 0;
+   uint64_t cursorFlips = 0, cursorOnlyFlips = 0, cursorMaps = 0, cursorCleans = 0, cursorCleanUs = 0;
+   uint64_t latchUs = 0, latchMaxUs = 0, mapUs = 0, cleanUs = 0, workUs = 0, copyUs = 0;
+   uint64_t latchTimeouts = 0;   // flushes that did not latch within the timeout (that frame refused, the next one flips)
+@@ -618,25 +669,57 @@ class Flipper {
+   // div 3, MMCX NOM_L1), leaving 26.3% headroom with no runtime clock vote change required.
+   void programBase(const Target &t)
+   {
+-    const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
+-    const bool compressed = t.flagsStride != 0;
+-    const bool layoutChanged = ubwcReady && (!programmedValid || compressed != (programmed.flagsStride != 0));
++    const uint32_t outW = width ? width : kPanelWidth, outH = height ? height : kPanelHeight;
++    const bool scaled = isScaled(t, outW, outH);
++    const bool scaleChanged = !programmedValid || !sameScale(programmed, t, outW, outH);
++    const bool compressed = !t.yuv && t.flagsStride != 0;
++    const bool leftYuv = programmedValid && programmed.yuv && !t.yuv;
++    const bool layoutChanged = ubwcReady && (!programmedValid || compressed != (!programmed.yuv && programmed.flagsStride != 0) || leftYuv);
+     if (layoutChanged && compressed)
+       for (const ubwc::Word &w : ubwc::kMdssWords) hw.wr(kMdss + w.offset, w.value);
++    const uint32_t dstX = t.destX, dstY = t.destY;
++    const uint32_t dstW = t.destWidth ? t.destWidth : outW, dstH = t.destHeight ? t.destHeight : outH;
++    const bool partialDest = dstX != 0 || dstY != 0 || dstW != outW || dstH != outH;
++    const bool prevHadOutRect = programmedValid && (programmed.yuv || programmed.destX != 0 || programmed.destY != 0 ||
++                                                    programmed.destWidth != 0 || programmed.destHeight != 0);
+     for (unsigned i = 0; i < path.count; ++i) {
+       const PipeState &ps = path.pipe[i];
+       const uint64_t b = kMdp + kPipes[ps.pipe].base;
++      if (t.yuv && scaleReady) {
++        if (layoutChanged) plainRows[i].restore(hw, b);
++        bool pipeUsed = true;
++        const unsigned row = yuv::programNv12Pipe(
++            hw, b, scaling[i], t.sourceWidth, t.sourceHeight, t.sourceX, t.sourceY, dstX, dstY, dstW, dstH,
++            t.base, t.uvBase, t.stride, t.uvStride, static_cast<yuv::ColorMatrix>(t.yuvMatrix), plainRows[i].opMode,
++            &pipeUsed);
++        if (!pipeUsed)
++          hw.wr(b + kSrcFormat, ps.format[0] | output::kSolidFill);
++        if (i == 0 && scaleChanged && row < scale::kSepLuts)
++          hw.note("YUV NV12 %ux%u -> %ux%u+%u+%u: table %u, csc10 %08x, qseed %08x",
++                  t.sourceWidth, t.sourceHeight, dstW, dstH, dstX, dstY, row, hw.rd(b + yuv::kCsc10OpMode),
++                  hw.rd(b + 0xa04));
++        continue;
++      }
++      if (leftYuv) yuv::clearCsc10(hw, b);
++      bool pipeUsed = true;
+       if (scaleReady && scaleChanged) {
+-        if (isScaled(t)) {
+-          const unsigned row = scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight,
+-                                              t.sourceX, t.sourceY);
++        if (scaled) {
++          if (prevHadOutRect && !partialDest) scale::restoreOutRect(hw, b, scaling[i]);
++          const unsigned row = partialDest
++              ? scale::programRect(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, t.sourceX, t.sourceY,
++                                   dstX, dstY, dstW, dstH, &pipeUsed)
++              : scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, outW, outH, t.sourceX, t.sourceY);
+           // Read back what the scaler holds, so a log shows whether the table and filter landed.
+-          if (i == 0 && row < scale::kSepLuts)
++          if (i == 0 && pipeUsed && row < scale::kSepLuts)
+             hw.note("QSEED %ux%u: table %u, op mode %08x, LUT ctrl %08x, LUT words 0/16/32 %08x %08x %08x", t.sourceWidth,
+                     t.sourceHeight, row, hw.rd(b + 0xa04), hw.rd(b + scale::kLutCtrl), hw.rd(b + 0xb00),
+                     hw.rd(b + 0xb40), hw.rd(b + 0xb80));
+-        } else
++        } else {
+           scale::restore(hw, b, scaling[i]);
++          if (prevHadOutRect) scale::restoreOutRect(hw, b, scaling[i]);
++        }
++      } else if (scaleReady && scaled && partialDest) {
++        pipeUsed = scale::clipPipeRect(scaling[i], dstX, dstY, dstW, dstH).active;
+       }
+       if (layoutChanged) {
+         if (compressed)
+@@ -645,7 +728,12 @@ class Flipper {
+           plainRows[i].restore(hw, b);
+       }
+       if (layoutChanged || (ubwcReady && scaleChanged))   // the scaler's words, just written, include it
+-        hw.wr(b + kOpMode, plainRows[i].opMode | (scaleReady && isScaled(t) ? scale::kPixelExtension : 0) | (compressed ? ubwc::kOpModeDecompress : 0));
++        hw.wr(b + kOpMode, plainRows[i].opMode | (scaleReady && scaled && pipeUsed ? scale::kPixelExtension : 0) | (compressed ? ubwc::kOpModeDecompress : 0));
++      if (!pipeUsed) {
++        hw.wr(b + kConstColor, 0u);
++        hw.wr(b + kSrcFormat, ps.format[0] | output::kSolidFill);
++        continue;
++      }
+       if (compressed) {
+         hw.wr(b + kSrc2Addr, t.flags);
+         hw.wr(b + kYStride1, t.flagsStride);
+@@ -852,7 +940,10 @@ class Flipper {
        hw.note("B1b: not flippable: %s", path.why);
        return false;
      }
 -    scaleReady = path.count == 2 * kPanelLinks;
 +    scaleReady = path.count == 2 || path.count == 2 * kPanelLinks;
++    shared.panelVigMask = 0;
++    for (unsigned i = 0; i < path.count; ++i)
++      if (kPipes[path.pipe[i].pipe].vig) shared.panelVigMask |= 1u << kPipes[path.pipe[i].pipe].id;
      for (unsigned i = 0; i < path.count && scaleReady; ++i) {
        const PipeState &ps = path.pipe[i];
        scaleReady = kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
-@@ -868,11 +868,11 @@ class Flipper {
+@@ -868,11 +959,11 @@ class Flipper {
      hw.note("QSEED full-panel scaling: %s; compressed surfaces: %s (MDSS UBWC words were %08x %08x %08x)", scaleReady ? "ready" : "unsupported boot geometry",
              ubwcReady ? "ready" : "unsupported boot geometry", hw.rd(kMdss + ubwc::kMdssWords[0].offset), hw.rd(kMdss + ubwc::kMdssWords[1].offset),
              hw.rd(kMdss + ubwc::kMdssWords[2].offset));
@@ -3857,7 +4604,17 @@ index 97d5f80d..fc14cdbc 100644
      foundIntrEn = hw.rd(kMdp + kTopIntrEn);
      writeEn(0);
      irqClear(0xffffffffu);
-@@ -1044,7 +1044,7 @@ class Flipper {
+@@ -957,7 +1048,8 @@ class Flipper {
+   bool smmuStart(const SmmuSurvey &m, bool identityVerified)
+   {
+     SmmuIo io{hw};
+-    auto &[on, plan, found, tables, guardPa, enabled, faults] = shared;
++    auto &[on, plan, found, tables, guardPa, enabled, faults, panelVigMask] = shared;
++    (void)panelVigMask;
+     const uint32_t idr0 = io.rd(smmu::kIdr0), idr2 = io.rd(smmu::kIdr2);
+     plan = smmu::planBank(m, idr0, idr2, identityVerified);
+     if (!plan.ok) {
+@@ -1044,7 +1136,7 @@ class Flipper {
    {
      Need n;
      if (c.op == kSm8750DpuCursorKeep || c.op == kSm8750DpuCursorHide) return n;
@@ -3866,7 +4623,7 @@ index 97d5f80d..fc14cdbc 100644
        n.result = kSm8750DpuFlipFormat;
        return n;
      }
-@@ -1187,7 +1187,8 @@ class Flipper {
+@@ -1187,7 +1279,8 @@ class Flipper {
        out.apply = cursorReady;
        return kSm8750DpuFlipShown;
      }
@@ -3876,7 +4633,7 @@ index 97d5f80d..fc14cdbc 100644
      if (!cursorReady) return kSm8750DpuFlipOff;
      const Need need = checkCursor(c);
      if (need.result != kSm8750DpuFlipShown) return need.result;
-@@ -1244,7 +1245,7 @@ class Flipper {
+@@ -1244,7 +1337,7 @@ class Flipper {
      ++st.cursorCleans;
      const uint32_t iova = Out::kCursors.iova(unsigned(cs)) + uint32_t(c.offset);
      out.target = cursor::plan(plane, iova, uint32_t(c.rowBytes), uint32_t(c.width), uint32_t(c.height), c.panelX, c.panelY,
@@ -3885,8 +4642,53 @@ index 97d5f80d..fc14cdbc 100644
      out.apply = true;
      out.slot = out.target.visible() ? cs : -1;
      return kSm8750DpuFlipShown;
-@@ -1373,7 +1374,7 @@ class Flipper {
-                    r.flagsRowBytes ? start : 0, r.flagsRowBytes};
+@@ -1306,14 +1399,27 @@ class Flipper {
+     const uint64_t t0 = hw.nowUs();
+     r.latchUs = r.workUs = 0;
+     if (state != State::ready) return refuse(r, kSm8750DpuFlipOff);
+-    const Need need = checkSurface(r, width, height, Out::kSurfaces.slotBytes);
++    const bool allowYuv = cfg.yuvEnabled && scaleReady && ubwcReady;
++    const Need need = checkSurface(r, width, height, Out::kSurfaces.slotBytes, allowYuv);
+     if (need.result != kSm8750DpuFlipShown) return refuse(r, need.result);
+-    if (r.flagsRowBytes && !ubwcReady) return refuse(r, kSm8750DpuFlipFormat);
++    const bool isYuv = allowYuv && yuv::isNv12(r.format);
++    if (r.flagsRowBytes && (!ubwcReady || isYuv)) return refuse(r, kSm8750DpuFlipFormat);
+     const uint32_t sw = r.sourceWidth ? r.sourceWidth : width, sh = r.sourceHeight ? r.sourceHeight : height;
+-    if (sw != width || sh != height || r.sourceX || r.sourceY) {
++    const uint32_t dstX = (r.destWidth || r.destHeight) ? r.destX : 0;
++    const uint32_t dstY = (r.destWidth || r.destHeight) ? r.destY : 0;
++    const uint32_t dstW = r.destWidth ? r.destWidth : width;
++    const uint32_t dstH = r.destHeight ? r.destHeight : height;
++    const bool partialDest = dstX != 0 || dstY != 0 || dstW != width || dstH != height;
++    if (isYuv) {
++      for (unsigned i = 0; i < path.count; ++i)
++        if (!yuv::supportedNv12Rect(scaling[i], sw, sh, r.sourceX, r.sourceY, dstX, dstY, dstW, dstH))
++          return refuse(r, kSm8750DpuFlipSize);
++    } else if (sw != width || sh != height || r.sourceX || r.sourceY || partialDest) {
+       if (!scaleReady) return refuse(r, kSm8750DpuFlipSize);
+       for (unsigned i = 0; i < path.count; ++i)
+-        if (!scale::supported(scaling[i], sw, sh, kPanelWidth, kPanelHeight)) return refuse(r, kSm8750DpuFlipSize);
++        if (partialDest ? !scale::supportedRect(scaling[i], sw, sh, dstX, dstY, dstW, dstH)
++                        : !scale::supported(scaling[i], sw, sh, width, height))
++          return refuse(r, kSm8750DpuFlipSize);
+     }
+     for (unsigned i = 0; i < smmu::kSlots; ++i)
+       if (slots.slot[i].key == r.surface && slots.slot[i].key2 != r.memory) cleanEpochs[i] = {};
+@@ -1368,12 +1474,18 @@ class Flipper {
+       ++st.refused[curErr];   // nobody could copy the frame and draw the cursor into it: shown without
+       pc = {cursorReady, -1, {}};
+     }
+-    const uint32_t start = Out::kSurfaces.iova(unsigned(s)) + uint32_t(r.offset);
++    const uint32_t slotBase = Out::kSurfaces.iova(unsigned(s));
++    const uint32_t start = slotBase + uint32_t(r.offset);
++    const uint32_t uvBase = isYuv ? slotBase + uint32_t(r.plane1Offset) : 0u;
++    const uint32_t uvStride = isYuv ? r.plane1RowBytes : 0u;
++    const uint32_t yuvMat = isYuv ? uint32_t(yuv::resolveMatrix(r.format, r.colorMatrix)) : 0u;
+     const Target t{start + uint32_t(r.flagsBytes), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh,
+-                   r.flagsRowBytes ? start : 0, r.flagsRowBytes};
++                   r.flagsRowBytes ? start : 0, r.flagsRowBytes,
++                   partialDest ? dstX : 0u, partialDest ? dstY : 0u, partialDest ? dstW : 0u, partialDest ? dstH : 0u,
++                   isYuv, uvBase, uvStride, yuvMat};
      const bool baseChanged = !(s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t));
      const bool curNewProgram = pc.apply && (!cursorProgrammedValid || !cursorProgrammed.sameGeometry(pc.target) ||
 -                                            cursorSlots.pending >= 0);
@@ -3894,11 +4696,652 @@ index 97d5f80d..fc14cdbc 100644
      const bool curNeedsWait = pc.apply && (curNewProgram || !cursorCurrent.sameGeometry(pc.target));
      if (!baseChanged && curNeedsWait && unlatched) return refuse(r, kSm8750DpuFlipLatch);
      if (!baseChanged && !curNeedsWait) {
+@@ -1414,6 +1526,9 @@ class Flipper {
+     if (baseChanged) {
+       ++st.flips;
+       st.compressedFlips += t.flagsStride != 0;
++      st.yuvFlips += t.yuv ? 1u : 0u;
++      if constexpr (!Out::kPanel)
++        if (layout.useVig && isScaled(t, width, height)) ++st.extVigScaledFlips;
+     } else ++st.reshows;
+     st.recordCleanShown(action);
+     ++st.windowFlips;
+@@ -1480,6 +1595,31 @@ class Flipper {
+     summary(false);
+   }
+   bool watching() const { return state == State::ready && (slots.shown >= 0 || cursorSlots.shown >= 0) && cfg.watchS; }
++  bool activeYuvSurface() const
++  {
++    return state == State::ready &&
++           ((slots.shown >= 0 && current.yuv) ||
++            (slots.pending >= 0 && programmedValid && programmed.yuv));
++  }
++  bool yuvReady() const
++  {
++    if (state != State::ready || !cfg.yuvEnabled || !scaleReady || !ubwcReady) return false;
++    if constexpr (!Out::kPanel)
++      if (!layout.useVig) return false;
++    return true;
++  }
++  bool extScaleReady() const requires(!Out::kPanel)
++  {
++    return state == State::ready && layout.useVig && scaleReady;
++  }
++  // Runtime YUV toggle: disabling while an NV12 surface is actively scanned out is rejected so
++  // the framebuffer never loses scanout support mid-frame; replacement with BGRA unblocks it.
++  bool setYuvEnabled(bool enable)
++  {
++    if (!enable && activeYuvSurface()) return false;
++    cfg.yuvEnabled = enable;
++    return true;
++  }
+ 
+   // sm8750-dpu-cadence: one latched flip of a new surface at latchedUs (just after its latch: the presented time to within the wake-up),
+   // whose request reached the flip at arrivedUs (after the caller's GPU fence wait): arrive = arrivedUs - the previous latch, so a
+@@ -1535,13 +1675,14 @@ class Flipper {
+   }
+ 
+   // The external output up at a timing: its path connected and black, the flips served. The bank translates (the panel's ladder) and the
+-  // pixel clock runs.
+-  bool start(const Sm8750DpuTiming &t, unsigned firstMixer, const Sm8750DpuDscConfig &dsc = {})
++  // pixel clock runs. When useVig is true and VIG2(+VIG3) are free from the panel path, QSEED4 scaling and YUV NV12 are enabled.
++  bool start(const Sm8750DpuTiming &t, unsigned firstMixer, const Sm8750DpuDscConfig &dsc = {}, bool useVig = false)
+     requires(!Out::kPanel)
+   {
+     const unsigned mixers = sm8750DpuMixers(t, dsc.slices);
+     if (state == State::ready || !shared.smmuOn || !shared.tables.external || !pages || !mixers) return false;
+-    layout = {t, firstMixer, mixers, dsc};
++    if (useVig && !yuv::canAllocateExternal(shared.panelVigMask, mixers)) useVig = false;
++    layout = {t, firstMixer, mixers, dsc, useVig};
+     width = t.width;
+     height = t.height;
+     plane = layout.plane();
+@@ -1553,11 +1694,14 @@ class Flipper {
+     path.clear = output::kSolidFill;
+     for (unsigned i = 0; i < mixers; ++i) {
+       path.pipe[i] = {};
+-      path.pipe[i].pipe = output::kPipe[i];
++      path.pipe[i].pipe = layout.pipeIndex(i);
+       path.pipe[i].format[0] = output::kFormat | output::kSolidFill;
+     }
+     output::connect(hw, layout, cursorDefaults);
+-    for (unsigned i = 0; i < mixers; ++i) plainRows[i].capture(hw, kMdp + kPipes[output::kPipe[i]].base);
++    for (unsigned i = 0; i < mixers; ++i) plainRows[i].capture(hw, kMdp + kPipes[layout.pipeIndex(i)].base);
++    scaleReady = useVig;
++    for (unsigned i = 0; i < mixers && scaleReady; ++i)
++      scaleReady = scale::capture(hw, kMdp + kPipes[layout.pipeIndex(i)].base, scaling[i], width, height);
+     ubwcReady = cursorReady = true;
+     current = programmed = Target{};   // nothing shown: the fill
+     programmedValid = cursorProgrammedValid = true;
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuOutput.h b/drivers/soc/display/Sm8750Dpu/DpuOutput.h
+index eb744fd..df6c106 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuOutput.h
++++ b/drivers/soc/display/Sm8750Dpu/DpuOutput.h
+@@ -12,7 +12,7 @@
+ namespace sm8750dpu {
+ namespace output {
+ 
+-constexpr unsigned kCtl = 1, kIntf = 0, kPipe[2] = {4, 5}, kCursorPipe = 6;   // DMA0, DMA1; DMA2
++constexpr unsigned kCtl = 1, kIntf = 0, kDmaPipe[2] = {4, 5}, kVigPipe[2] = {2, 3}, kPipe[2] = {4, 5}, kCursorPipe = 6;   // DMA0/1 or VIG2/3; DMA2
+ constexpr uint32_t kFormat = 0x000236ffu;            // linear BGRA8888, its alpha not used
+ constexpr uint32_t kSolidFill = 1u << 22;            // SRC_FORMAT: the constant color, nothing fetched
+ constexpr uint32_t kOpaque = 0x100, kOpaqueAlpha = 0x03ff0000u;   // BLEND_OP and CONST_ALPHA of the base stage
+@@ -34,11 +34,14 @@ struct Layout {
+   Sm8750DpuTiming timing{};
+   unsigned first = 0, mixers = 0;
+   Sm8750DpuDscConfig dsc{};
++  bool useVig = false;       // true: VIG2 (+ VIG3 for 2-LM) with QSEED4 scaling; false: legacy DMA0 (+ DMA1)
++  constexpr unsigned pipeIndex(unsigned i) const { return useVig ? kVigPipe[i] : kDmaPipe[i]; }
++  static constexpr uint32_t pipeSel(unsigned idx) { return (kPipes[idx].vig ? 0x40u : 0u) | kPipes[idx].id; }
+   constexpr uint32_t part() const { return timing.width / mixers; }
+   constexpr uint32_t mixerFlush() const { return 1u << kLmFlushBit[first] | (mixers == 2 ? 1u << kLmFlushBit[first + 1] : 0u); }
+   constexpr uint32_t pipeBits(unsigned Pipe::*bit) const
+   {
+-    return 1u << kPipes[kPipe[0]].*bit | (mixers == 2 ? 1u << kPipes[kPipe[1]].*bit : 0u);
++    return 1u << kPipes[pipeIndex(0)].*bit | (mixers == 2 ? 1u << kPipes[pipeIndex(1)].*bit : 0u);
+   }
+   constexpr uint32_t pathFlush() const
+   {
+@@ -96,8 +99,13 @@ void connect(Hw &hw, const Layout &l, const cursor::PipeDefaults &defs)
+   const uint32_t size = l.timing.height << 16 | l.part(), active = l.pipeBits(&Pipe::activeBit);
+   clearMixers(hw, l);
+   for (unsigned i = 0; i < l.mixers; ++i) {
+-    const uint64_t pipe = kMdp + kPipes[kPipe[i]].base;
++    const unsigned pIdx = l.pipeIndex(i);
++    const uint64_t pipe = kMdp + kPipes[pIdx].base;
+     cursor::startPipe(hw, pipe, defs, kFormat | kSolidFill);
++    if (kPipes[pIdx].vig) {
++      hw.wr(pipe + 0xa04, 0u);    // QSEED4 OP_MODE off before capture/first frame
++      hw.wr(pipe + 0x1a00, 0u);   // CSC10 OP_MODE off
++    }
+     for (uint32_t ext : cursor::kPixExt) hw.wr(pipe + ext + 8, size);
+     hw.wr(pipe + kSrcSize, size);
+     hw.wr(pipe + kSrcXy, i * l.part());
+@@ -112,8 +120,9 @@ void connect(Hw &hw, const Layout &l, const cursor::PipeDefaults &defs)
+     hw.wr(mixer(m, lmStage(0) + kLmConstAlpha), kOpaqueAlpha);
+     hw.wr(mixer(m, lmStage(0) + kLmBlendOp), kOpaque);
+     // Both mixers of a pair are staged alike: each draws its half of the picture's columns.
+-    hw.wr(mixer(m, lmStage(0) + kLmFgSrcSel),
+-          l.mixers == 2 ? kPipes[kPipe[0]].id | kPipes[kPipe[1]].id << 8 : 0xc000u | kPipes[kPipe[0]].id);
++    const uint32_t sel0 = Layout::pipeSel(l.pipeIndex(0));
++    const uint32_t sel1 = l.mixers == 2 ? Layout::pipeSel(l.pipeIndex(1)) : 0xc0u;
++    hw.wr(mixer(m, lmStage(0) + kLmFgSrcSel), sel0 | (sel1 << 8));
+   }
+   hw.wr(kMdp + kTopDpPhyIntfSel, kDpPhySelect);
+   timing(hw, l.timing, l.dsc);
+@@ -155,6 +164,13 @@ bool disconnect(Hw &hw, const Layout &l, uint32_t timeoutMs)
+   bool reset = false;
+   for (uint32_t us = 0; !(reset = !(hw.rd(ctl(kCtlSwReset)) & 1u)) && us < 2000; us += 50) hw.delayUs(50);
+   clearMixers(hw, l);
++  if (l.useVig) {
++    for (unsigned i = 0; i < l.mixers; ++i) {
++      const uint64_t pipe = kMdp + kPipes[l.pipeIndex(i)].base;
++      hw.wr(pipe + 0xa04, 0u);
++      hw.wr(pipe + 0x1a00, 0u);
++    }
++  }
+   hw.wr(ctl(kCtlLayerActive), 0);
+   hw.wr(ctl(kCtlFetchActive), 0);
+   hw.wr(ctl(kCtlPipeActive), 0);
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuScale.h b/drivers/soc/display/Sm8750Dpu/DpuScale.h
+index b7cb18b..0f0a563 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuScale.h
++++ b/drivers/soc/display/Sm8750Dpu/DpuScale.h
+@@ -95,6 +95,7 @@ constexpr unsigned kCount = sizeof(kRegs) / sizeof(kRegs[0]);
+ struct Saved {
+   uint32_t value[kCount] = {};
+   uint32_t x = 0, y = 0, w = 0, h = 0;
++  uint32_t outSize = 0, outXy = 0;
+   bool valid = false;
+ };
+ 
+@@ -106,6 +107,8 @@ bool capture(Hw &hw, uint64_t b, Saved &s, uint32_t panelW, uint32_t panelH)
+   for (unsigned i = 0; i < kCount; ++i)
+     s.value[i] = hw.rd(b + kRegs[i]);
+   const uint32_t src = s.value[0], xy = s.value[1], out = hw.rd(b + 0xc);
++  s.outSize = out;
++  s.outXy = xy;
+   s.x = xy & 0xffff;
+   s.y = xy >> 16;
+   s.w = src & 0xffff;
+@@ -123,12 +126,118 @@ void restore(Hw &hw, uint64_t b, const Saved &s)
+     hw.wr(b + kRegs[i], s.value[i]);
+ }
+ 
++template <class Hw>
++void restoreOutRect(Hw &hw, uint64_t b, const Saved &s)
++{
++  if (!s.valid)
++    return;
++  hw.wr(b + 0x00c, s.outSize);
++  hw.wr(b + 0x010, s.outXy);
++}
++
+ inline bool supported(const Saved &s, uint32_t sw, uint32_t sh, uint32_t pw, uint32_t ph)
+ {
+   Axis x, y;
+   return s.valid && axis(sw, pw, s.x, s.w, kHalfSupportH, x) && axis(sh, ph, s.y, s.h, kHalfSupportV, y);
+ }
+ 
++// Clip a destination rect [dstX, dstX+dstW) x [dstY, dstY+dstH) to one mixer pipe's saved tile [s.x, s.x+s.w) x [s.y, s.y+s.h).
++struct ClipRect {
++  bool active = false;
++  uint32_t outX = 0, outY = 0, outW = 0, outH = 0;
++  uint32_t beginX = 0, beginY = 0;   // offset inside destination rect for global QSEED phase continuity
++};
++
++inline ClipRect clipPipeRect(const Saved &s, uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH)
++{
++  ClipRect c{};
++  if (!s.valid || !dstW || !dstH) return c;
++  const uint64_t x0 = dstX > s.x ? dstX : s.x;
++  const uint64_t y0 = dstY > s.y ? dstY : s.y;
++  const uint64_t x1 = (uint64_t(dstX) + dstW) < (uint64_t(s.x) + s.w) ? (uint64_t(dstX) + dstW) : (uint64_t(s.x) + s.w);
++  const uint64_t y1 = (uint64_t(dstY) + dstH) < (uint64_t(s.y) + s.h) ? (uint64_t(dstY) + dstH) : (uint64_t(s.y) + s.h);
++  if (x1 <= x0 || y1 <= y0) return c;
++  c.active = true;
++  c.outX = uint32_t(x0);
++  c.outY = uint32_t(y0);
++  c.outW = uint32_t(x1 - x0);
++  c.outH = uint32_t(y1 - y0);
++  c.beginX = uint32_t(x0 - dstX);
++  c.beginY = uint32_t(y0 - dstY);
++  return c;
++}
++
++inline bool supportedRect(const Saved &s, uint32_t sw, uint32_t sh,
++                          uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH)
++{
++  if (!s.valid || !dstW || !dstH) return false;
++  const ClipRect c = clipPipeRect(s, dstX, dstY, dstW, dstH);
++  if (!c.active) return true;
++  Axis x, y;
++  return axis(sw, dstW, c.beginX, c.outW, kHalfSupportH, x) &&
++         axis(sh, dstH, c.beginY, c.outH, kHalfSupportV, y);
++}
++
++// Program QSEED4 for an arbitrary destination rect (letterbox/pillarbox mirror scaling across 1 or 2 LMs).
++// Sets *usedOut = false if this pipe does not overlap the destination rect (caller programs solid-fill black).
++template <class Hw>
++unsigned programRect(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
++                     uint32_t sx, uint32_t sy, uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH,
++                     bool *usedOut = nullptr)
++{
++  const ClipRect c = clipPipeRect(s, dstX, dstY, dstW, dstH);
++  if (!c.active) {
++    if (usedOut) *usedOut = false;
++    hw.wr(b + 0xa04, 0u);
++    hw.wr(b + 0x00c, (s.h << 16) | s.w);
++    hw.wr(b + 0x010, (s.y << 16) | s.x);
++    hw.wr(b + 0x000, (s.h << 16) | s.w);
++    hw.wr(b + 0x008, (s.y << 16) | s.x);
++    return 0;
++  }
++  Axis x, y;
++  if (!axis(sw, dstW, c.beginX, c.outW, kHalfSupportH, x) || !axis(sh, dstH, c.beginY, c.outH, kHalfSupportV, y))
++    return kSepLuts;
++  const uint32_t size = (y.count << 16) | x.count;
++  const uint32_t reqSize = (y.req << 16) | x.req;
++  const uint32_t outSize = (c.outH << 16) | c.outW;
++  const uint32_t outXy = (c.outY << 16) | c.outX;
++  const uint32_t lrExt = (uint32_t(x.rightFtch) << 24) | (uint32_t(x.leftFtch) << 8);
++  const uint32_t tbExt = (uint32_t(y.rightFtch) << 24) | (uint32_t(y.leftFtch) << 8);
++  const uint32_t preload = (y.preload << 24) | (x.preload << 16) | (y.preload << 8) | x.preload;
++  hw.wr(b + 0x000, size);
++  hw.wr(b + 0x008, ((sy + y.first) << 16) | (sx + x.first));
++  hw.wr(b + 0x00c, outSize);
++  hw.wr(b + 0x010, outXy);
++  hw.wr(b + 0x038, s.value[2] | kPixelExtension);
++  for (unsigned ch = 0; ch < 3; ++ch) {
++    const uint32_t ext = 0x100 + ch * 0x10;
++    hw.wr(b + ext, lrExt);
++    hw.wr(b + ext + 4, tbExt);
++    hw.wr(b + ext + 8, reqSize);
++  }
++  hw.wr(b + 0xa10, x.step);
++  hw.wr(b + 0xa14, y.step);
++  hw.wr(b + 0xa18, x.step);
++  hw.wr(b + 0xa1c, y.step);
++  hw.wr(b + 0xa20, preload);
++  hw.wr(b + 0xa40, reqSize);
++  hw.wr(b + 0xa44, reqSize);
++  hw.wr(b + 0xa48, outSize);
++  hw.wr(b + 0xa90, x.phase);
++  hw.wr(b + 0xa94, y.phase);
++  hw.wr(b + 0xa98, x.phase);
++  hw.wr(b + 0xa9c, y.phase);
++  const unsigned row = lutRow(x.step, y.step);
++  const uint32_t *lut = kSepLut[row];
++  for (unsigned i = 0; i < kSepLutWords; ++i)
++    hw.wr(b + 0xa00 + kLutY + 4 * i, lut[i]);
++  hw.wr(b + kLutCtrl, kLutSwap);
++  hw.wr(b + 0xa04, kOpModeSeparableOpaque);
++  if (usedOut) *usedOut = true;
++  return row;
++}
++
+ // Returns the coefficient table written, kSepLuts if nothing was.
+ template <class Hw>
+ unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuYuv.h b/drivers/soc/display/Sm8750Dpu/DpuYuv.h
+new file mode 100644
+index 0000000..5a8c921
+--- /dev/null
++++ b/drivers/soc/display/Sm8750Dpu/DpuYuv.h
+@@ -0,0 +1,325 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// SM8750 DPU 12.0 VIG YUV (semi-planar NV12: '420v'/'420f') CSC10, 4:2:0 QSEED4 chroma upsampling,
++// and VIG pipe arbiter for external display mirror scaling & multi-plane YUV scanout.
++// Hardware register offsets match DpuHw.h / DpuCold.h (CSC10 at VIG +0x1a00..+0x1a44, 18 words;
++// QSEED3_V1_10_LITE at VIG +0xa00..+0xb84). Independent implementation.
++#pragma once
++#include <stdint.h>
++#include "DpuHw.h"
++#include "DpuScale.h"
++
++namespace sm8750dpu {
++namespace yuv {
++
++constexpr uint32_t kFourccNv12Video = 0x34323076u;   // '420v' (video / limited range)
++constexpr uint32_t kFourccNv12Full  = 0x34323066u;   // '420f' (full range)
++
++constexpr bool isNv12(uint32_t fourcc)
++{
++  return fourcc == kFourccNv12Video || fourcc == kFourccNv12Full;
++}
++
++// SSPP_SRC_FORMAT (+0x30) for linear semi-planar 8-bit 4:2:0 NV12:
++//   C0/C1/C2 = 8bpc (0x3f), BPP-1 = 0 (1-byte Y plane), UNPACK_COUNT-1 = 1 (2-comp UV plane),
++//   SRC_FORMAT_IS_YUV = 1 (bit 15, Linux dpu_hw_sspp.c), UNPACK_TIGHT = 1 (bit 17),
++//   FETCH_PLANES = 2 pseudo-planar (bits 20:19), CHROMA_SAMP = 3 H2V2 (bits 24:23).
++constexpr uint32_t kSrcFormatIsYuv = 1u << 15;
++constexpr uint32_t kFormatNv12 = (3u << 23) | (2u << 19) | (1u << 17) | kSrcFormatIsYuv | (1u << 12) | 0x3fu;
++// SSPP_SRC_UNPACK_PATTERN (+0x34): interleaved Cb (C1=1) then Cr (C2=2) in plane 1.
++constexpr uint32_t kUnpackNv12 = 0x00000201u;
++// SSPP_VIG_OP_MODE (+0x38): CSC enable (bit 17) + YUV input source format (bit 19).
++constexpr uint32_t kOpModeCsc10En = (1u << 19) | (1u << 17);
++// QSEED3_V1_10_LITE OP_MODE (+0xa04) for YUV 4:2:0:
++//   bit 31 = 0 (YUV, not RGB8), bits 19:18 = 1 (bilinear chroma upsample),
++//   bits 17:16 = 2 (separable 4-tap LUT for luma), bit 14 = 1 (blend), bit 0 = 1 (enable).
++constexpr uint32_t kQseedOpModeYuv420 = (1u << 18) | (2u << 16) | (1u << 14) | 1u;
++
++// VIG CSC10 register offsets from VIG SSPP base (18 words: +0x1a00..+0x1a44, matching DpuCold.h::kCscWords).
++constexpr uint32_t kCsc10OpMode     = 0x1a00u;
++constexpr uint32_t kCsc10OpModeYuvToRgb = (1u << 1) | 1u;  // VIG_CSC_10_EN (bit 0) | SRC_DATA_FORMAT_YUV (bit 1)
++constexpr uint32_t kCsc10Coeff0     = 0x1a04u;
++constexpr uint32_t kCsc10PreClamp0  = 0x1a18u;
++constexpr uint32_t kCsc10PostClamp0 = 0x1a24u;
++constexpr uint32_t kCsc10PreBias0   = 0x1a30u;
++constexpr uint32_t kCsc10PostBias0  = 0x1a3cu;
++constexpr uint32_t kCsc10Mask13     = 0x1fffu;
++constexpr uint32_t kCsc10BiasMask   = 0x3ffu;
++
++enum ColorMatrix : uint32_t {
++  kMatrixAuto = 0,
++  kMatrixBt709Limited = 1,
++  kMatrixBt709Full = 2,
++  kMatrixBt601Limited = 3,
++  kMatrixBt601Full = 4,
++};
++
++constexpr ColorMatrix resolveMatrix(uint32_t fourcc, uint32_t requested)
++{
++  if (requested >= kMatrixBt709Limited && requested <= kMatrixBt601Full)
++    return static_cast<ColorMatrix>(requested);
++  return fourcc == kFourccNv12Full ? kMatrixBt709Full : kMatrixBt709Limited;
++}
++
++// 10-bit CSC10 configuration (S3.9 matrix coefficients in row-major [R, G, B] x [Y, Cb, Cr],
++// 10-bit clamp ranges [0..1023], and signed 10-bit pre/post biases).
++struct Csc10Config {
++  int16_t coeff[9];       // S3.9 fixed point (scale = 512)
++  uint16_t preMin[3];
++  uint16_t preMax[3];
++  uint16_t postMin[3];
++  uint16_t postMax[3];
++  int16_t preBias[3];
++  int16_t postBias[3];
++};
++
++constexpr Csc10Config kCscBt709Limited = {
++  {596, 0, 918, 596, -109, -273, 596, 1081, 0},
++  {64, 64, 64},
++  {940, 960, 960},
++  {0, 0, 0},
++  {1023, 1023, 1023},
++  {-64, -512, -512},
++  {0, 0, 0},
++};
++
++constexpr Csc10Config kCscBt709Full = {
++  {512, 0, 806, 512, -96, -240, 512, 950, 0},
++  {0, 0, 0},
++  {1023, 1023, 1023},
++  {0, 0, 0},
++  {1023, 1023, 1023},
++  {0, -512, -512},
++  {0, 0, 0},
++};
++
++constexpr Csc10Config kCscBt601Limited = {
++  {596, 0, 817, 596, -201, -416, 596, 1033, 0},
++  {64, 64, 64},
++  {940, 960, 960},
++  {0, 0, 0},
++  {1023, 1023, 1023},
++  {-64, -512, -512},
++  {0, 0, 0},
++};
++
++constexpr Csc10Config kCscBt601Full = {
++  {512, 0, 718, 512, -176, -366, 512, 907, 0},
++  {0, 0, 0},
++  {1023, 1023, 1023},
++  {0, 0, 0},
++  {1023, 1023, 1023},
++  {0, -512, -512},
++  {0, 0, 0},
++};
++
++inline const Csc10Config &csc10Table(ColorMatrix m)
++{
++  switch (m) {
++    case kMatrixBt709Full:    return kCscBt709Full;
++    case kMatrixBt601Limited: return kCscBt601Limited;
++    case kMatrixBt601Full:    return kCscBt601Full;
++    case kMatrixAuto:
++    case kMatrixBt709Limited:
++    default:                  return kCscBt709Limited;
++  }
++}
++
++struct Rgb10 {
++  uint16_t r = 0, g = 0, b = 0;
++};
++
++// Fixed-point CSC10 pixel evaluator matching the DPU 10-bit datapath (for host verification).
++inline Rgb10 evalCsc10Pixel(const Csc10Config &c, uint8_t y8, uint8_t cb8, uint8_t cr8)
++{
++  const int32_t inRaw[3] = {int32_t(y8) << 2, int32_t(cb8) << 2, int32_t(cr8) << 2};
++  int32_t x[3] = {};
++  for (unsigned i = 0; i < 3; ++i) {
++    int32_t v = inRaw[i];
++    if (v < int32_t(c.preMin[i])) v = int32_t(c.preMin[i]);
++    if (v > int32_t(c.preMax[i])) v = int32_t(c.preMax[i]);
++    x[i] = v + int32_t(c.preBias[i]);
++  }
++  uint16_t out[3] = {};
++  for (unsigned row = 0; row < 3; ++row) {
++    const int64_t acc = int64_t(c.coeff[row * 3 + 0]) * x[0] +
++                        int64_t(c.coeff[row * 3 + 1]) * x[1] +
++                        int64_t(c.coeff[row * 3 + 2]) * x[2];
++    int32_t v = int32_t((acc + (acc >= 0 ? 256 : -256)) / 512) + int32_t(c.postBias[row]);
++    if (v < int32_t(c.postMin[row])) v = int32_t(c.postMin[row]);
++    if (v > int32_t(c.postMax[row])) v = int32_t(c.postMax[row]);
++    out[row] = uint16_t(v);
++  }
++  return {out[0], out[1], out[2]};
++}
++
++constexpr uint32_t packCoeffPair(int16_t lo, int16_t hi)
++{
++  return (uint32_t(uint16_t(lo)) & kCsc10Mask13) | ((uint32_t(uint16_t(hi)) & kCsc10Mask13) << 16);
++}
++
++template <class Hw>
++void writeCsc10(Hw &hw, uint64_t pipeBase, const Csc10Config &c)
++{
++  hw.wr(pipeBase + kCsc10Coeff0 + 0x00u, packCoeffPair(c.coeff[0], c.coeff[1]));
++  hw.wr(pipeBase + kCsc10Coeff0 + 0x04u, packCoeffPair(c.coeff[2], c.coeff[3]));
++  hw.wr(pipeBase + kCsc10Coeff0 + 0x08u, packCoeffPair(c.coeff[4], c.coeff[5]));
++  hw.wr(pipeBase + kCsc10Coeff0 + 0x0cu, packCoeffPair(c.coeff[6], c.coeff[7]));
++  hw.wr(pipeBase + kCsc10Coeff0 + 0x10u, uint32_t(uint16_t(c.coeff[8])) & kCsc10Mask13);
++  for (unsigned i = 0; i < 3; ++i) {
++    // Linux dpu_hw_util.c packs clamp intervals as (min << 16) | max.
++    hw.wr(pipeBase + kCsc10PreClamp0 + 4u * i, (uint32_t(c.preMin[i]) << 16) | uint32_t(c.preMax[i]));
++    hw.wr(pipeBase + kCsc10PostClamp0 + 4u * i, (uint32_t(c.postMin[i]) << 16) | uint32_t(c.postMax[i]));
++    hw.wr(pipeBase + kCsc10PreBias0 + 4u * i, uint32_t(uint16_t(c.preBias[i])) & kCsc10BiasMask);
++    hw.wr(pipeBase + kCsc10PostBias0 + 4u * i, uint32_t(uint16_t(c.postBias[i])) & kCsc10BiasMask);
++  }
++  hw.wr(pipeBase + kCsc10OpMode, kCsc10OpModeYuvToRgb);
++}
++
++template <class Hw>
++void clearCsc10(Hw &hw, uint64_t pipeBase)
++{
++  hw.wr(pipeBase + kCsc10OpMode, 0u);
++}
++
++// ----------------------------------------------------------------------------------------------- VIG Pipe Arbiter
++// SM8750 exposes 4 VIG pipes (VIG0..3 = kPipes[0..3]).
++// - On 2-LM panels (e.g. Legion Y700 Gen4 / elden), panel uses VIG0+VIG1 (mask 0x3), leaving VIG2+VIG3 free.
++// - On 4-LM panels (e.g. OnePlus Pad 2 Pro / erhai), panel occupies VIG0..3 (mask 0xf), so external falls back to DMA0+DMA1.
++constexpr uint32_t kAllVigMask = 0x0fu;
++
++constexpr bool canAllocateExternal(uint32_t panelVigMask, unsigned extMixers)
++{
++  if (extMixers == 1) return (panelVigMask & (1u << 2)) == 0;
++  if (extMixers == 2) return (panelVigMask & ((1u << 2) | (1u << 3))) == 0;
++  return false;
++}
++
++struct OverlayAlloc {
++  bool ok = false;
++  unsigned pipes = 0;
++  unsigned pipeIdx[2] = {0, 0};
++};
++
++inline OverlayAlloc allocateOverlayVig(uint32_t usedVigMask, uint32_t srcWidth, uint32_t maxSinglePipeW = 2560u)
++{
++  OverlayAlloc out{};
++  if (!srcWidth || srcWidth > maxSinglePipeW * 2u) return out;
++  const unsigned need = srcWidth > maxSinglePipeW ? 2u : 1u;
++  unsigned found = 0;
++  for (unsigned v = 0; v < 4 && found < need; ++v) {
++    if ((usedVigMask >> v) & 1u) continue;
++    out.pipeIdx[found++] = v;
++  }
++  if (found == need) {
++    out.ok = true;
++    out.pipes = need;
++  }
++  return out;
++}
++
++// --------------------------------------------------------------------------------------- 4:2:0 QSEED4 + CSC10 NV12
++inline bool supportedNv12Rect(const scale::Saved &s, uint32_t sw, uint32_t sh, uint32_t sx, uint32_t sy,
++                              uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH)
++{
++  if (!s.valid || !dstW || !dstH || sw < 2 || sh < 2 || (sw & 1u) || (sh & 1u) || (sx & 1u) || (sy & 1u))
++    return false;
++  const scale::ClipRect clip = scale::clipPipeRect(s, dstX, dstY, dstW, dstH);
++  if (!clip.active) return true;
++  scale::Axis lx, ly, cx, cy;
++  return scale::axis(sw, dstW, clip.beginX, clip.outW, scale::kHalfSupportH, lx) &&
++         scale::axis(sh, dstH, clip.beginY, clip.outH, scale::kHalfSupportV, ly) &&
++         scale::axis(sw >> 1, dstW, clip.beginX, clip.outW, scale::kHalfSupportH, cx) &&
++         scale::axis(sh >> 1, dstH, clip.beginY, clip.outH, scale::kHalfSupportV, cy);
++}
++
++// Program one VIG pipe for semi-planar NV12 ('420v'/'420f') with QSEED4 4:2:0 chroma upsampling and CSC10.
++// Returns the luma separable LUT row written, or scale::kSepLuts on unsupported geometry.
++template <class Hw>
++unsigned programNv12Pipe(Hw &hw, uint64_t b, const scale::Saved &s, uint32_t sw, uint32_t sh, uint32_t sx, uint32_t sy,
++                         uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH,
++                         uint32_t yIova, uint32_t uvIova, uint32_t yStride, uint32_t uvStride,
++                         ColorMatrix matrix, uint32_t baseOpMode, bool *usedOut = nullptr)
++{
++  if (!s.valid || !dstW || !dstH || sw < 2 || sh < 2 || (sw & 1u) || (sh & 1u) || (sx & 1u) || (sy & 1u))
++    return scale::kSepLuts;
++  const scale::ClipRect clip = scale::clipPipeRect(s, dstX, dstY, dstW, dstH);
++  if (!clip.active) {
++    if (usedOut) *usedOut = false;
++    clearCsc10(hw, b);
++    hw.wr(b + 0xa04, 0u);
++    hw.wr(b + kOutSize, (s.h << 16) | s.w);
++    hw.wr(b + kOutXy, (s.y << 16) | s.x);
++    hw.wr(b + kSrcSize, (s.h << 16) | s.w);
++    hw.wr(b + kSrcXy, (s.y << 16) | s.x);
++    hw.wr(b + kConstColor, 0u);
++    return 0;
++  }
++  scale::Axis lx, ly, cx, cy;
++  if (!scale::axis(sw, dstW, clip.beginX, clip.outW, scale::kHalfSupportH, lx) ||
++      !scale::axis(sh, dstH, clip.beginY, clip.outH, scale::kHalfSupportV, ly) ||
++      !scale::axis(sw >> 1, dstW, clip.beginX, clip.outW, scale::kHalfSupportH, cx) ||
++      !scale::axis(sh >> 1, dstH, clip.beginY, clip.outH, scale::kHalfSupportV, cy))
++    return scale::kSepLuts;
++
++  const uint32_t lumaSize = (ly.count << 16) | lx.count;
++  const uint32_t lumaReq  = (ly.req << 16) | lx.req;
++  const uint32_t uvReq    = (cy.req << 16) | cx.req;
++  const uint32_t outSize  = (clip.outH << 16) | clip.outW;
++  const uint32_t outXy    = (clip.outY << 16) | clip.outX;
++  const uint32_t lumaLr   = (uint32_t(lx.rightFtch) << 24) | (uint32_t(lx.leftFtch) << 8);
++  const uint32_t lumaTb   = (uint32_t(ly.rightFtch) << 24) | (uint32_t(ly.leftFtch) << 8);
++  const uint32_t uvLr     = (uint32_t(cx.rightFtch) << 24) | (uint32_t(cx.leftFtch) << 8);
++  const uint32_t uvTb     = (uint32_t(cy.rightFtch) << 24) | (uint32_t(cy.leftFtch) << 8);
++  const uint32_t preload  = (cy.preload << 24) | (cx.preload << 16) | (ly.preload << 8) | lx.preload;
++
++  hw.wr(b + kSrcSize, lumaSize);
++  hw.wr(b + kSrcXy, ((sy + ly.first) << 16) | (sx + lx.first));
++  hw.wr(b + kOutSize, outSize);
++  hw.wr(b + kOutXy, outXy);
++  hw.wr(b + kSrc0Addr, yIova);
++  hw.wr(b + kSrc1Addr, uvIova);
++  hw.wr(b + kYStride0, (uvStride << 16) | yStride);
++  hw.wr(b + kMultirect, 0u);
++  hw.wr(b + kSrcFormat, kFormatNv12);
++  hw.wr(b + kUnpack, kUnpackNv12);
++
++  // SW_PIX_EXT: C0 = Y (luma), C1/C2 = Cb/Cr (4:2:0 chroma).
++  hw.wr(b + 0x100, lumaLr);
++  hw.wr(b + 0x104, lumaTb);
++  hw.wr(b + 0x108, lumaReq);
++  for (unsigned c = 1; c < 3; ++c) {
++    const uint32_t ext = 0x100u + c * 0x10u;
++    hw.wr(b + ext, uvLr);
++    hw.wr(b + ext + 4u, uvTb);
++    hw.wr(b + ext + 8u, uvReq);
++  }
++
++  // QSEED4: separate Y and 4:2:0 UV steps, preloads, source req sizes, and phases.
++  hw.wr(b + 0xa10, lx.step);
++  hw.wr(b + 0xa14, ly.step);
++  hw.wr(b + 0xa18, cx.step);
++  hw.wr(b + 0xa1c, cy.step);
++  hw.wr(b + 0xa20, preload);
++  hw.wr(b + 0xa40, lumaReq);
++  hw.wr(b + 0xa44, uvReq);
++  hw.wr(b + 0xa48, outSize);
++  hw.wr(b + 0xa90, lx.phase);
++  hw.wr(b + 0xa94, ly.phase);
++  hw.wr(b + 0xa98, cx.phase);
++  hw.wr(b + 0xa9c, cy.phase);
++
++  const unsigned row = scale::lutRow(lx.step, ly.step);
++  const uint32_t *lut = scale::kSepLut[row];
++  for (unsigned i = 0; i < scale::kSepLutWords; ++i)
++    hw.wr(b + 0xa00 + scale::kLutY + 4u * i, lut[i]);
++  hw.wr(b + scale::kLutCtrl, scale::kLutSwap);
++  hw.wr(b + 0xa04, kQseedOpModeYuv420);
++
++  writeCsc10(hw, b, csc10Table(matrix));
++  hw.wr(b + kOpMode, baseOpMode | scale::kPixelExtension | kOpModeCsc10En);
++  if (usedOut) *usedOut = true;
++  return row;
++}
++
++}  // namespace yuv
++}  // namespace sm8750dpu
 diff --git a/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h b/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
-index 68167232..a6cd8da8 100644
+index 6816723..0a79460 100644
 --- a/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
 +++ b/drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
-@@ -99,9 +99,10 @@ enum Sm8750DpuFlipResult : uint32_t {
+@@ -22,7 +22,21 @@
+ 
+ #define kSm8750DpuServiceClass "Sm8750Dpu"
+ #define kSm8750DpuFlipFunction "Sm8750DpuFlip"
+-#define kSm8750DpuFlipVersion 8u
++#define kSm8750DpuFlipVersion 9u
++constexpr uint32_t kSm8750DpuFormatNv12Video = 0x34323076u;   // '420v'
++constexpr uint32_t kSm8750DpuFormatNv12Full  = 0x34323066u;   // '420f'
++
++// Published once by Sm8750Dpu via IOService::publishResource() so NativeGopDisplay derives
++// advertised external scaling and NV12 capabilities from the actual active hardware path.
++#define kSm8750DpuCapsResource "Sm8750DpuCaps"
++constexpr uint32_t kSm8750DpuCapExtScaleReady = 1u << 0;  // external output active on VIG+QSEED4 (scaleReady)
++constexpr uint32_t kSm8750DpuCapPanelYuvReady = 1u << 1;  // panel active with yuvEnabled && scaleReady && ubwcReady
++constexpr uint32_t kSm8750DpuCapExtYuvReady   = 1u << 2;  // external active with yuvEnabled && useVig && scaleReady && ubwcReady
++constexpr uint32_t kSm8750DpuCapPublished     = 1u << 31; // Sm8750Dpu has populated capability bits
++
++struct Sm8750DpuCaps {
++  uint32_t bits;
++};
+ 
+ // The output every request names: the panel, or the display on the USB-C port (Sm8750DpuOutput.h starts and stops it). A board without
+ // [display.external] has only the first.
+@@ -99,9 +113,10 @@ enum Sm8750DpuFlipResult : uint32_t {
  };
  
  enum Sm8750DpuCursorOp : uint32_t {
@@ -3912,8 +5355,21 @@ index 68167232..a6cd8da8 100644
  };
  
  struct Sm8750DpuCursorRequest {
+@@ -136,6 +151,12 @@ struct Sm8750DpuFlipRequest {
+   uint32_t copyUs;            // the caller's mean copy time so far (0: unknown): what a flip saves, for Sm8750Dpu's log
+   // Full-panel source ROI; zero width/height keeps the legacy native request.
+   uint32_t sourceX, sourceY, sourceWidth, sourceHeight;
++  // Destination rect on the active output (for letterbox/pillarbox scaling); zero width/height fills the output.
++  uint32_t destX, destY, destWidth, destHeight;
++  // Optional plane 1 (CbCr) for semi-planar NV12 ('420v'/'420f') surfaces; zero for packed 'BGRA'.
++  uint64_t plane1Offset;
++  uint32_t plane1RowBytes;
++  uint32_t colorMatrix;       // 0 auto ('420v'->BT.709 limited, '420f'->BT.709 full), 1..4 explicit DpuYuv::ColorMatrix
+   Sm8750DpuCursorRequest cursor;
+   // out
+   uint32_t result;            // Sm8750DpuFlipResult
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
-index f37cdd7e..a500a025 100644
+index f37cdd7..a500a02 100644
 --- a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
 @@ -15,6 +15,7 @@
@@ -4011,8 +5467,514 @@ index f37cdd7e..a500a025 100644
    if (failures) {
      std::printf("%d failures\n", failures);
      return 1;
+diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_yuv_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_yuv_host.cpp
+new file mode 100644
+index 0000000..4dd8760
+--- /dev/null
++++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_yuv_host.cpp
+@@ -0,0 +1,267 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host test for Issue #38: SM8750 DPU VIG YUV NV12 ('420v'/'420f') CSC10 accuracy,
++// 4:2:0 QSEED4 chroma upsampling & split-pipe seam continuity, VIG arbiter (2-LM vs 4-LM),
++// and end-to-end flip acceptance / opt-in rollback / BGRA<->NV12 state restoration.
++#include "flip_rig.h"
++
++static int failures;
++#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
++
++static bool near10(uint16_t a, uint16_t b, uint16_t tol = 8)
++{
++  return (a > b ? a - b : b - a) <= tol;
++}
++
++static void testCsc10Accuracy()
++{
++  using namespace sm8750dpu::yuv;
++  // BT.709 limited: black (16,128,128), white (235,128,128), mid-gray (126,128,128), red (63,102,240), green (173,42,26), blue (32,240,118).
++  const auto &m709l = csc10Table(kMatrixBt709Limited);
++  auto p = evalCsc10Pixel(m709l, 16, 128, 128);
++  CHECK(p.r == 0 && p.g == 0 && p.b == 0);
++  p = evalCsc10Pixel(m709l, 0, 128, 128);   // below-black clamped
++  CHECK(p.r == 0 && p.g == 0 && p.b == 0);
++  p = evalCsc10Pixel(m709l, 235, 128, 128);
++  CHECK(near10(p.r, 1020) && near10(p.g, 1020) && near10(p.b, 1020));
++  p = evalCsc10Pixel(m709l, 63, 102, 240);
++  CHECK(near10(p.r, 1020, 12) && p.g <= 12 && p.b <= 12);
++  p = evalCsc10Pixel(m709l, 173, 42, 26);
++  CHECK(p.r <= 12 && near10(p.g, 1020, 12) && p.b <= 12);
++  p = evalCsc10Pixel(m709l, 32, 240, 118);
++  CHECK(p.r <= 12 && p.g <= 12 && near10(p.b, 1020, 12));
++
++  // BT.709 full: black (0,128,128), white (255,128,128), red (54,99,255).
++  const auto &m709f = csc10Table(kMatrixBt709Full);
++  p = evalCsc10Pixel(m709f, 0, 128, 128);
++  CHECK(p.r == 0 && p.g == 0 && p.b == 0);
++  p = evalCsc10Pixel(m709f, 255, 128, 128);
++  CHECK(near10(p.r, 1020) && near10(p.g, 1020) && near10(p.b, 1020));
++  p = evalCsc10Pixel(m709f, 54, 99, 255);
++  CHECK(near10(p.r, 1020, 12) && p.g <= 12 && p.b <= 12);
++
++  // BT.601 limited: black (16,128,128), white (235,128,128), red (81,90,240).
++  const auto &m601l = csc10Table(kMatrixBt601Limited);
++  p = evalCsc10Pixel(m601l, 16, 128, 128);
++  CHECK(p.r == 0 && p.g == 0 && p.b == 0);
++  p = evalCsc10Pixel(m601l, 235, 128, 128);
++  CHECK(near10(p.r, 1020) && near10(p.g, 1020) && near10(p.b, 1020));
++  p = evalCsc10Pixel(m601l, 81, 90, 240);
++  CHECK(near10(p.r, 1020, 12) && p.g <= 12 && p.b <= 12);
++
++  // BT.601 full: black (0,128,128), white (255,128,128), red (76,85,255).
++  const auto &m601f = csc10Table(kMatrixBt601Full);
++  p = evalCsc10Pixel(m601f, 0, 128, 128);
++  CHECK(p.r == 0 && p.g == 0 && p.b == 0);
++  p = evalCsc10Pixel(m601f, 255, 128, 128);
++  CHECK(near10(p.r, 1020) && near10(p.g, 1020) && near10(p.b, 1020));
++  p = evalCsc10Pixel(m601f, 76, 85, 255);
++  CHECK(near10(p.r, 1020, 12) && p.g <= 12 && p.b <= 12);
++
++  // Verify resolveMatrix defaults & explicit override.
++  CHECK(resolveMatrix(kFourccNv12Video, kMatrixAuto) == kMatrixBt709Limited);
++  CHECK(resolveMatrix(kFourccNv12Full, kMatrixAuto) == kMatrixBt709Full);
++  CHECK(resolveMatrix(kFourccNv12Video, kMatrixBt601Limited) == kMatrixBt601Limited);
++  CHECK(resolveMatrix(kFourccNv12Full, kMatrixBt601Full) == kMatrixBt601Full);
++
++  // Verify writeCsc10 touches exact 18 words (+0x1a00..+0x1a44) and clearCsc10 zeroes OPMODE.
++  DpuModel m;
++  const uint64_t b = kMdp + kPipes[2].base;
++  writeCsc10(m, b, m709l);
++  CHECK(m.rd(b + kCsc10OpMode) == 3u);
++  CHECK(m.rd(b + kCsc10Coeff0) == packCoeffPair(596, 0));
++  CHECK(m.rd(b + kCsc10PreClamp0) == ((64u << 16) | 940u));
++  CHECK(m.rd(b + kCsc10PostClamp0) == ((0u << 16) | 1023u));
++  CHECK(m.rd(b + kCsc10PreBias0) == (uint32_t(uint16_t(-64)) & kCsc10BiasMask));
++  CHECK(m.rd(b + kCsc10PostBias0 + 8u) == 0u);
++  clearCsc10(m, b);
++  CHECK(m.rd(b + kCsc10OpMode) == 0u);
++}
++
++static void testVigArbiter()
++{
++  using namespace sm8750dpu::yuv;
++  // Elden 2-LM panel (VIG0+VIG1 -> 0x3): VIG2 & VIG3 available for external or overlay.
++  CHECK(canAllocateExternal(0x3u, 1) && canAllocateExternal(0x3u, 2));
++  CHECK(!canAllocateExternal(0x3u, 0) && !canAllocateExternal(0x3u, 3));
++  // Erhai 4-LM panel (VIG0..3 -> 0xf): no free VIG -> fallback to DMA.
++  CHECK(!canAllocateExternal(0xfu, 1) && !canAllocateExternal(0xfu, 2));
++
++  // Overlay VIG allocation: 1080p video -> 1 VIG (VIG2); 4K video -> 2 VIGs (VIG2+VIG3); exhausted -> refused.
++  auto a1 = allocateOverlayVig(0x3u, 1920);
++  CHECK(a1.ok && a1.pipes == 1 && a1.pipeIdx[0] == 2);
++  auto a2 = allocateOverlayVig(0x3u, 3840);
++  CHECK(a2.ok && a2.pipes == 2 && a2.pipeIdx[0] == 2 && a2.pipeIdx[1] == 3);
++  auto a3 = allocateOverlayVig(0x7u, 3840);   // only VIG3 left: 4K needs 2 pipes -> denied
++  CHECK(!a3.ok);
++  auto a4 = allocateOverlayVig(0x7u, 1920);   // 1080p needs 1 pipe -> gets VIG3
++  CHECK(a4.ok && a4.pipes == 1 && a4.pipeIdx[0] == 3);
++  auto a5 = allocateOverlayVig(0xfu, 1920);   // 4-LM panel -> denied
++  CHECK(!a5.ok);
++}
++
++static void testNv12QseedSeam()
++{
++  using namespace sm8750dpu;
++  // 2-LM split 3040x1904 (2 x 1520), scaling 1920x1080 NV12 letterboxed to 3040x1710 at y=97.
++  DpuModel m;
++  scale::Saved s[2];
++  for (unsigned p = 0; p < 2; ++p) {
++    const uint64_t b = kMdp + kPipes[p].base;
++    m.regs[b + 0xa00] = scale::kQseed4Version;
++    m.regs[b + kSrcSize] = (1904u << 16) | 1520u;
++    m.regs[b + kSrcXy] = p * 1520u;
++    m.regs[b + kOutSize] = (1904u << 16) | 1520u;
++    m.regs[b + kOutXy] = p * 1520u;
++    CHECK(scale::capture(m, b, s[p], 3040, 1904));
++    CHECK(yuv::supportedNv12Rect(s[p], 1920, 1080, 0, 0, 0, 97, 3040, 1710));
++    bool used = false;
++    const unsigned row = yuv::programNv12Pipe(
++        m, b, s[p], 1920, 1080, 0, 0, 0, 97, 3040, 1710,
++        0x10000000u, 0x10200000u, 1920, 1920, yuv::kMatrixBt709Limited, 0u, &used);
++    CHECK(used && row < scale::kSepLuts);
++    CHECK((m.rd(b + kSrcFormat) & (1u << 15)) != 0u);
++    CHECK(m.rd(b + kSrcFormat) == 0x0192903fu);
++    CHECK(m.rd(b + kUnpack) == yuv::kUnpackNv12);
++    CHECK(m.rd(b + kYStride0) == ((1920u << 16) | 1920u));
++    CHECK(m.rd(b + 0xa04) == yuv::kQseedOpModeYuv420);
++    CHECK(m.rd(b + yuv::kCsc10OpMode) == 3u);
++    CHECK((m.rd(b + kOpMode) & (scale::kPixelExtension | yuv::kOpModeCsc10En)) ==
++          (scale::kPixelExtension | yuv::kOpModeCsc10En));
++    // Verify 4:2:0 chroma phase step is half of luma phase step!
++    CHECK(m.rd(b + 0xa18) == (m.rd(b + 0xa10) >> 1) || m.rd(b + 0xa18) + 1 == (m.rd(b + 0xa10) >> 1));
++    CHECK(m.rd(b + 0xa1c) == (m.rd(b + 0xa14) >> 1) || m.rd(b + 0xa1c) + 1 == (m.rd(b + 0xa14) >> 1));
++    CHECK(m.rd(b + kOutSize) == (1710u << 16 | 1520u));
++    CHECK(m.rd(b + kOutXy) == (97u << 16 | (p * 1520u)));
++  }
++  // Verify exact Q21 phase continuity across the seam x=1520 for luma AND chroma!
++  const auto spanAxis = [&](uint64_t b, uint32_t extOff, uint32_t stepOff, uint32_t phaseOff, unsigned preloadShift,
++                            uint32_t roiStart, uint32_t dstCount) {
++    const int64_t leftF = int64_t((m.rd(b + extOff) >> 8) & 0xffu);
++    const int64_t preload = int64_t((m.rd(b + 0xa20) >> preloadShift) & 0x7fu);
++    const int64_t step = int64_t(m.rd(b + stepOff));
++    const int64_t phase = int64_t(m.rd(b + phaseOff));
++    const int64_t first = ((int64_t(roiStart) - leftF + preload - int64_t(scale::kHalfSupportH + 2)) << 21) + phase;
++    return std::pair<int64_t, int64_t>{first, first + int64_t(dstCount - 1) * step};
++  };
++  const uint64_t b0 = kMdp + kPipes[0].base, b1 = kMdp + kPipes[1].base;
++  const auto l0 = spanAxis(b0, 0x100, 0xa10, 0xa90, 0, m.rd(b0 + kSrcXy) & 0xffffu, 1520);
++  const auto l1 = spanAxis(b1, 0x100, 0xa10, 0xa90, 0, m.rd(b1 + kSrcXy) & 0xffffu, 1520);
++  CHECK(l0.second + int64_t(m.rd(b0 + 0xa10)) == l1.first);
++  // Reject odd NV12 dimensions/crops cleanly.
++  CHECK(!yuv::supportedNv12Rect(s[0], 1919, 1080, 0, 0, 0, 0, 3040, 1904));
++  CHECK(!yuv::supportedNv12Rect(s[0], 1920, 1080, 1, 0, 0, 0, 3040, 1904));
++}
++
++static void testNv12FlipEndToEnd()
++{
++  // 2-LM panel rig (variant 0: VIG0+VIG1) with QSEED4 version populated.
++  Rig rig(0);
++  for (unsigned v = 0; v < 2; ++v) rig.dpu.regs[kMdp + kPipes[v].base + 0xa00] = scale::kQseed4Version;
++  rig.s = {};
++  survey(rig.s, [&](uint64_t pa) { return rig.dpu.rd(pa); });
++  CHECK(rig.ready());
++  CHECK(rig.f.scaleReady && rig.f.ubwcReady && rig.shared.panelVigMask == 0x3u);
++
++  // NV12 1920x1080 surface: Y = 1920*1080, UV at +0x200000 (64B aligned), stride=1920 (multiple of 64).
++  const uint32_t yStride = 1920, uvOffset = 0x200000u, uvStride = 1920;
++  FakeSurface nv12(0x900000000ull, uvOffset + uint64_t(uvStride) * 540 + 4096);
++  FakeSurface bgra(0x910000000ull, uint64_t(kPanelHeight) * kSplashStride);
++
++  auto makeNv12Req = [&](FakeSurface *s, uint32_t fmt) {
++    Sm8750DpuFlipRequest r{};
++    r.size = sizeof r;
++    r.version = kSm8750DpuFlipVersion;
++    r.surface = s;
++    r.memory = &s->length;
++    r.width = 1920;
++    r.height = 1080;
++    r.rowBytes = yStride;
++    r.planes = 2;
++    r.format = fmt;
++    r.sourceWidth = 1920;
++    r.sourceHeight = 1080;
++    r.plane1Offset = uvOffset;
++    r.plane1RowBytes = uvStride;
++    return r;
++  };
++
++  // Opt-in gate: default cfg.yuvEnabled == false refuses NV12 with kSm8750DpuFlipFormat (safe fallback).
++  Sm8750DpuFlipRequest q = makeNv12Req(&nv12, yuv::kFourccNv12Video);
++  CHECK(rig.f.request(q) == kSm8750DpuFlipFormat);
++
++  // Enable opt-in YUV NV12 scanout.
++  rig.f.cfg.yuvEnabled = true;
++  q = makeNv12Req(&nv12, yuv::kFourccNv12Video);
++  CHECK(rig.f.request(q) == kSm8750DpuFlipShown && q.latched && rig.f.st.yuvFlips == 1);
++  const uint64_t v0 = kMdp + kPipes[0].base;
++  CHECK(rig.dpu.rd(v0 + kSrcFormat) == 0x0192903fu);
++  CHECK(rig.dpu.rd(v0 + kUnpack) == yuv::kUnpackNv12);
++  CHECK(rig.dpu.rd(v0 + yuv::kCsc10OpMode) == 3u);
++  CHECK(rig.dpu.rd(v0 + 0xa04) == yuv::kQseedOpModeYuv420);
++
++  // Full-range '420f' with explicit BT.601 full matrix + 2-LM hardware cursor simultaneously.
++  FakeSurface arrow(0x920000000ull, 64 * 256);
++  q = makeNv12Req(&nv12, yuv::kFourccNv12Full);
++  q.colorMatrix = yuv::kMatrixBt601Full;
++  q.cursor = curReq(&arrow, 100, 120);
++  CHECK(rig.f.request(q) == kSm8750DpuFlipShown && rig.f.st.yuvFlips == 2 && rig.f.st.cursorFlips >= 1);
++  CHECK(rig.dpu.rd(v0 + yuv::kCsc10Coeff0) == yuv::packCoeffPair(512, 0));
++
++  // Validation guards: bad plane count, odd dimension, unaligned plane1Offset, bad dest rect.
++  auto bad = makeNv12Req(&nv12, yuv::kFourccNv12Video);
++  bad.planes = 1;
++  CHECK(rig.f.request(bad) == kSm8750DpuFlipPlanes);
++  bad = makeNv12Req(&nv12, yuv::kFourccNv12Video);
++  bad.sourceWidth = 1919;
++  CHECK(rig.f.request(bad) == kSm8750DpuFlipSize);
++  bad = makeNv12Req(&nv12, yuv::kFourccNv12Video);
++  bad.plane1Offset = uvOffset + 16;
++  CHECK(rig.f.request(bad) == kSm8750DpuFlipAlign);
++  bad = makeNv12Req(&nv12, yuv::kFourccNv12Video);
++  bad.destX = kPanelWidth; bad.destWidth = 64; bad.destHeight = 64;
++  CHECK(rig.f.request(bad) == kSm8750DpuFlipSize);
++
++  // Active NV12 surface blocks disabling YUV until replaced by a non-NV12 surface.
++  CHECK(rig.f.activeYuvSurface() && rig.f.yuvReady());
++  CHECK(!rig.f.setYuvEnabled(false));
++  CHECK(rig.f.cfg.yuvEnabled && rig.f.yuvReady());
++
++  // Transition NV12 -> BGRA -> boot framebuffer: CSC10 off, kUnpack restored to BGRA, QSEED4 off.
++  Sm8750DpuFlipRequest rb = req(&bgra, kSplashStride);
++  rb.width = kPanelWidth; rb.height = kPanelHeight;
++  CHECK(rig.f.request(rb) == kSm8750DpuFlipShown);
++  CHECK(!rig.f.activeYuvSurface());
++  CHECK(rig.dpu.rd(v0 + yuv::kCsc10OpMode) == 0u);
++  CHECK(rig.dpu.rd(v0 + kUnpack) == 0x03020001u);
++  CHECK((rig.dpu.rd(v0 + 0xa04) & 1u) == 0u);
++
++  // Pending unlatched NV12 flip must also block disabling YUV.
++  rig.f.slots.pending = 0;
++  rig.f.programmedValid = true;
++  rig.f.programmed.yuv = true;
++  CHECK(rig.f.activeYuvSurface());
++  CHECK(!rig.f.setYuvEnabled(false));
++  rig.f.slots.pending = -1;
++  rig.f.programmedValid = false;
++  rig.f.programmed.yuv = false;
++  CHECK(!rig.f.activeYuvSurface());
++
++  // Runtime rollback succeeds once BGRA is active, updates yuvReady(), and refuses new NV12 flips.
++  CHECK(rig.f.setYuvEnabled(false) && !rig.f.yuvReady());
++  q = makeNv12Req(&nv12, yuv::kFourccNv12Video);
++  CHECK(rig.f.request(q) == kSm8750DpuFlipFormat);
++  rb.surface = rb.memory = nullptr;
++  CHECK(rig.f.request(rb) == kSm8750DpuFlipShown);
++  CHECK(rig.f.st.underruns == 0 && rig.f.smmuFaults() == 0);
++  rig.letGo();
++}
++
++int main()
++{
++  testCsc10Accuracy();
++  testVigArbiter();
++  testNv12QseedSeam();
++  testNv12FlipEndToEnd();
++  if (!failures) std::printf("Sm8750Dpu YUV NV12 & VIG arbiter host tests: all passed\n");
++  return failures != 0;
++}
+diff --git a/drivers/soc/display/Sm8750Dpu/tests/external_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/external_host.cpp
+index 46b3b5b..6a24c4a 100644
+--- a/drivers/soc/display/Sm8750Dpu/tests/external_host.cpp
++++ b/drivers/soc/display/Sm8750Dpu/tests/external_host.cpp
+@@ -51,7 +51,13 @@ struct Display : DpuModel {
+   void latch()
+   {
+     for (const Pipe &p : kPipes)
+-      if (flush1 >> p.flushBit & 1u) take(kMdp + p.base, 0x344);
++      if (flush1 >> p.flushBit & 1u) {
++        take(kMdp + p.base, 0x344);
++        if (p.vig) {
++          take(kMdp + p.base + 0xa00, 0x1a0);
++          take(kMdp + p.base + 0x1a00, 0x48);
++        }
++      }
+     for (unsigned m = 0; m < kLmCount; ++m)
+       if (flush1 >> kLmFlushBit[m] & 1u) take(kMdp + kLmBase + kLmStride * m, 0x400);
+     if (flush1 >> 17 & 1u) take(kC, 0x200);
+@@ -71,17 +77,41 @@ struct Display : DpuModel {
+     return UINT64_MAX;
+   }
+   // The pixel a pipe has at column x (of the mixers it is staged in) and row y; false outside of it.
+-  bool pixel(unsigned id, uint32_t x, uint32_t y, uint64_t *pa)
++  bool pixel(unsigned pipeIdx, uint32_t x, uint32_t y, uint64_t *pa)
+   {
+-    const Pipe &p = kPipes[4 + id];
++    const Pipe &p = kPipes[pipeIdx];
+     const uint64_t b = kMdp + p.base;
+     const uint32_t size = now(b + kOutSize), at = now(b + kOutXy), source = now(b + kSrcXy);
+     if (x - (at & 0xffffu) >= (size & 0xffffu) || y - (at >> 16) >= size >> 16) return false;
+     if (!(now(kC + kCtlPipeActive) >> p.activeBit & now(kC + kCtlFetchActive) >> p.activeBit & 1u)) wrong("an idle pipe is staged");
+-    if (now(b + kSrcSize) != size || now(b + cursor::kPixExt[0] + 8) != size) wrong("a pipe scales");
++    const bool qseedOn = p.vig && (now(b + 0xa04) & 1u);
++    if (!qseedOn && (now(b + kSrcSize) != size || now(b + cursor::kPixExt[0] + 8) != size)) wrong("a pipe scales");
+     *pa = 0;
+     if (now(b + sm8750dpu::kSrcFormat) & output::kSolidFill) return true;
+-    const uint32_t sx = x - (at & 0xffffu) + (source & 0xffffu), sy = y - (at >> 16) + (source >> 16), start = now(b + kSrc0Addr);
++    const uint32_t start = now(b + kSrc0Addr);
++    if (qseedOn) {
++      if (now(b + 0xa48) != size || now(b + 0xa40) != now(b + cursor::kPixExt[0] + 8)) wrong("bad QSEED4 size");
++      const uint32_t srcSz = now(b + kSrcSize);
++      const uint32_t sw = srcSz & 0xffffu, sh = srcSz >> 16;
++      const uint32_t ow = size & 0xffffu, oh = size >> 16;
++      const uint32_t sx = (source & 0xffffu) + uint32_t(uint64_t(x - (at & 0xffffu)) * sw / ow);
++      const uint32_t sy = (source >> 16) + uint32_t(uint64_t(y - (at >> 16)) * sh / oh);
++      const uint32_t stride = now(b + kYStride0) & 0xffffu;
++      if (now(b + yuv::kCsc10OpMode) & 1u) {
++        if (now(b + sm8750dpu::kSrcFormat) != yuv::kFormatNv12 || now(b + sm8750dpu::kUnpack) != yuv::kUnpackNv12)
++          wrong("bad NV12 format registers");
++        const uint32_t uvStride = now(b + kYStride0) >> 16;
++        fetchAt(now(b + kSrc1Addr) + (sy / 2) * uvStride + (sx & ~1u));
++        *pa = fetchAt(start + sy * stride + sx);
++      } else if ((now(b + sm8750dpu::kSrcFormat) & ubwc::kFormatFrameMask) == ubwc::kFormatFrameUbwc) {
++        fetchAt(now(b + kSrc2Addr) + sy / 4 * now(b + kYStride1) + sx / 16);
++        *pa = fetchAt(start + sy / 4 * 4 * stride + sx / 16 * 256);
++      } else {
++        *pa = fetchAt(start + sy * stride + sx * 4);
++      }
++      return true;
++    }
++    const uint32_t sx = x - (at & 0xffffu) + (source & 0xffffu), sy = y - (at >> 16) + (source >> 16);
+     if ((now(b + sm8750dpu::kSrcFormat) & ubwc::kFormatFrameMask) == ubwc::kFormatFrameUbwc) {
+       for (const ubwc::Word &w : ubwc::kPipeWords)
+         if (now(b + w.offset) != w.value || !(now(b + sm8750dpu::kOpMode) & ubwc::kOpModeDecompress)) wrong("compressed rows on a pipe set for plain ones");
+@@ -122,15 +152,22 @@ struct Display : DpuModel {
+             xs.insert(x);
+             ys.insert(now(arrow + kOutXy) >> 16);
+           }
++      bool mixerHasScaledVig = false;
+       for (uint32_t x : xs)
+         for (uint32_t y : ys)
+           for (unsigned stage = 0; stage < kLmStages; ++stage) {
+             const uint32_t sources = now(lm + lmStage(stage) + kLmFgSrcSel);
+             for (uint32_t s : {sources & 0xffu, sources >> 8 & 0xffu}) {
+               if (s == 0xc0) continue;
+-              if (s > 5) wrong("a stage names no DMA pipe");
++              const unsigned type = s >> 6, id = s & 0xfu;
++              if ((type != 0 && type != 1) || (type == 0 && id > 5) || (type == 1 && id > 3)) {
++                wrong("a stage names no valid pipe");
++                continue;
++              }
++              const unsigned pipeIdx = type == 1 ? id : 4 + id;
++              if (type == 1 && (now(kMdp + kPipes[pipeIdx].base + 0xa04) & 1u)) mixerHasScaledVig = true;
+               uint64_t pa;
+-              if (!pixel(s, x, y, &pa)) continue;
++              if (!pixel(pipeIdx, x, y, &pa)) continue;
+               auto &into = stage ? pointer : shown;
+               if (into.count({x, y})) wrong("two pipes on one pixel");
+               into[{x, y}] = pa;
+@@ -138,7 +175,12 @@ struct Display : DpuModel {
+           }
+       for (uint32_t x : xs)
+         for (uint32_t y : ys)
+-          if (!shown.count({x, y})) wrong("a hole in the picture");
++          if (!shown.count({x, y})) {
++            if (mixerHasScaledVig && now(lm + kLmBorder0) == 0 && now(lm + kLmBorder1) == 0)
++              shown[{x, y}] = 0;   // LM black border for letterbox/pillarbox scaling
++            else
++              wrong("a hole in the picture");
++          }
+     }
+   }
+   void frame1()   // INTF0's frame start
+@@ -213,11 +255,12 @@ struct Pair {
+   Flipper<HostHw> panel{hw, shared};
+   Flipper<ExternalHw, ExternalOutput> out{ext, shared};
+   std::vector<uint64_t> list = std::vector<uint64_t>(sm::kSurfaces.slotPages()), list1 = std::vector<uint64_t>(sm::kExternalSurfaces.slotPages());
+-  explicit Pair(bool ready = true, bool external = true)
++  explicit Pair(bool ready = true, bool external = true, int panelVariant = 3)
+   {
+     smmu.ram = &ram;
+     dpu.smmu = &smmu;
+-    bootState(dpu, 3);
++    bootState(dpu, panelVariant);
++    for (unsigned v = 0; v < 4; ++v) dpu.regs[kMdp + kPipes[v].base + 0xa00] = scale::kQseed4Version;
+     Survey s;
+     survey(s, [&](uint64_t pa) { return dpu.rd(pa); });
+     const SmmuSurvey m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
+@@ -516,6 +559,105 @@ static void testPanel()
+   CHECK(!alone.empty() && plain(alone) == plain(beside));
+ }
+ 
++// External VIG2 (+ VIG3 for 2-LM) hardware mirror scaling + letterbox/pillarbox on 2-LM panel (elden),
++// and automatic DMA fallback on 4-LM panel (erhai).
++static void testExternalVigScaling()
++{
++  // 4-LM panel (variant 3) owns VIG0..3: requesting useVig=true must cleanly fall back to DMA0.
++  {
++    Pair erhai(true, true, 3);
++    CHECK(erhai.shared.panelVigMask == 0x0fu);
++    CHECK(erhai.out.start(k1440p60, kExternalMixer, {}, true));
++    CHECK(!erhai.out.layout.useVig && !erhai.out.scaleReady && erhai.black());
++    CHECK(erhai.dpu.now(kMdp + kLmBase + kLmStride * kExternalMixer + lmStage(0) + kLmFgSrcSel) == 0xc000u);
++    CHECK(erhai.out.stop());
++  }
++
++  // 2-LM panel (variant 0: VIG0+VIG1) leaves VIG2+VIG3 free for external mirror scaling.
++  {
++    Pair elden(true, true, 0);
++    CHECK(elden.shared.panelVigMask == 0x03u);
++
++    // 1-LM 1080p60 on VIG2: full-screen mirror scaling + 16:10 -> 16:9 pillarbox + 1:1 restore.
++    CHECK(elden.out.start(k1080p60, kExternalMixer, {}, true));
++    CHECK(elden.out.layout.useVig && elden.out.scaleReady && elden.out.layout.pipeIndex(0) == 2);
++    CHECK(elden.black());
++    CHECK(elden.dpu.now(kMdp + kLmBase + kLmStride * kExternalMixer + lmStage(0) + kLmFgSrcSel) == 0xc042u);
++
++    const uint32_t tabW = 3040, tabH = 1904, tabStride = (tabW * 4 + 63) & ~63u;
++    FakeSurface tab(0x910000000ull, uint64_t(tabStride) * tabH);
++    Sm8750DpuFlipRequest q = req(&tab, tabStride);
++    q.width = tabW; q.height = tabH;
++    q.sourceWidth = tabW; q.sourceHeight = tabH;
++    CHECK(elden.out.request(q) == kSm8750DpuFlipShown && elden.out.st.extVigScaledFlips == 1);
++    elden.run(1);
++    const uint64_t vig2 = kMdp + kPipes[2].base;
++    CHECK(elden.dpu.now(vig2 + 0xa04) == scale::kOpModeSeparableOpaque);
++    CHECK(elden.dpu.now(vig2 + kOutSize) == (1080u << 16 | 1920u));
++
++    // Pillarbox: 16:10 (3040x1904) centered inside 1920x1080 -> destX=96, destW=1728, destH=1080.
++    q.destX = 96; q.destY = 0; q.destWidth = 1728; q.destHeight = 1080;
++    CHECK(elden.out.request(q) == kSm8750DpuFlipShown && elden.out.st.extVigScaledFlips == 2);
++    elden.run(1);
++    CHECK(elden.dpu.now(vig2 + kOutXy) == 96u);
++    CHECK(elden.dpu.now(vig2 + kOutSize) == (1080u << 16 | 1728u));
++    CHECK(elden.dpu.now(vig2 + 0xa48) == (1080u << 16 | 1728u));
++    CHECK((elden.dpu.shown[{0, 540}] == 0 && elden.dpu.shown[{1919, 540}] == 0 && elden.dpu.shown[{960, 540}] != 0));
++
++    // Return to 1:1 native 1080p60: QSEED4 off, OUT_XY=0, OUT_SIZE=1920x1080.
++    FakeSurface native1080(0x918000000ull, 1920ull * 4 * 1080);
++    q = outReq(&native1080, k1080p60);
++    CHECK(elden.out.request(q) == kSm8750DpuFlipShown && elden.shows(native1080, 1920 * 4));
++    CHECK((elden.dpu.now(vig2 + 0xa04) & 1u) == 0);
++    CHECK(elden.dpu.now(vig2 + kOutXy) == 0 && elden.dpu.now(vig2 + kOutSize) == (1080u << 16 | 1920u));
++    CHECK(elden.out.stop() && (elden.dpu.now(vig2 + 0xa04) & 1u) == 0 && (elden.dpu.now(vig2 + yuv::kCsc10OpMode) & 1u) == 0);
++
++    // 2-LM 4K 2160p60 on VIG2+VIG3: pillarbox 3040x1904 -> 3456x2160 at destX=192 across LM seam x=1920.
++    CHECK(elden.out.start(k2160p60, kExternalMixer, {}, true));
++    CHECK(elden.out.layout.useVig && elden.out.scaleReady && elden.out.layout.mixers == 2 && elden.black());
++    CHECK(elden.dpu.now(kMdp + kLmBase + kLmStride * kExternalMixer + lmStage(0) + kLmFgSrcSel) == 0x4342u);
++    FakeSurface arrow(0x920000000ull, 64 * 256);
++    q = req(&tab, tabStride);
++    q.width = tabW; q.height = tabH;
++    q.sourceWidth = tabW; q.sourceHeight = tabH;
++    q.destX = 192; q.destY = 0; q.destWidth = 3456; q.destHeight = 2160;
++    q.cursor = curReq(&arrow, 1900, 100);
++    CHECK(elden.out.request(q) == kSm8750DpuFlipShown);
++    elden.run(1);
++    const uint64_t vig3 = kMdp + kPipes[3].base;
++    CHECK(elden.dpu.now(vig2 + kOutXy) == 192u && elden.dpu.now(vig2 + kOutSize) == (2160u << 16 | 1728u));
++    CHECK(elden.dpu.now(vig3 + kOutXy) == 1920u && elden.dpu.now(vig3 + kOutSize) == (2160u << 16 | 1728u));
++    CHECK(elden.dpu.now(vig2 + 0xa10) == elden.dpu.now(vig3 + 0xa10));
++    // Verify exact Q21 phase continuity across the LM0/LM1 seam at x=1920!
++    const auto endOfPipe = [&](uint64_t base, uint32_t dstCount) -> std::pair<int64_t, int64_t> {
++      const int64_t roi = int64_t(elden.dpu.now(base + kSrcXy) & 0xffffu);
++      const int64_t leftF = int64_t((elden.dpu.now(base + 0x100) >> 8) & 0xffu);
++      const int64_t preload = int64_t(elden.dpu.now(base + 0xa20) & 0x7fu);
++      const int64_t step = int64_t(elden.dpu.now(base + 0xa10));
++      const int64_t phase = int64_t(elden.dpu.now(base + 0xa90));
++      const int64_t first = ((roi - leftF + preload - int64_t(scale::kHalfSupportH + 2)) << 21) + phase;
++      return {first, first + int64_t(dstCount - 1) * step};
++    };
++    const auto spanL = endOfPipe(vig2, 1728), spanR = endOfPipe(vig3, 1728);
++    CHECK(spanL.second + int64_t(elden.dpu.now(vig2 + 0xa10)) == spanR.first);
++    CHECK((elden.dpu.pointer[{1900, 100}] == arrow.pages[0] && elden.dpu.pointer[{1963, 100}] == arrow.pages[0] + 63 * 4));
++    CHECK(elden.out.extScaleReady());
++    CHECK(elden.out.st.underruns == 0 && elden.out.smmuFaults() == 0 && elden.out.stop());
++    CHECK(!elden.out.extScaleReady());
++    // 4-LM panel (all 4 VIGs occupied): even with useVig=true requested, DPU degrades to DMA and extScaleReady() MUST stay false.
++    {
++      Pair erhaiVig;
++      erhaiVig.shared.panelVigMask = 0xfu;
++      CHECK(erhaiVig.out.start(k2160p60, kExternalMixer, {}, true));
++      CHECK(!erhaiVig.out.layout.useVig && !erhaiVig.out.scaleReady && !erhaiVig.out.extScaleReady());
++      CHECK(!erhaiVig.out.yuvReady());
++      CHECK(erhaiVig.out.stop());
++    }
++    for (const std::string &w : elden.dpu.problems) std::printf("FAIL ext-vig: %s\n", w.c_str());
++    failures += int(elden.dpu.problems.size());
++  }
++}
++
+ int main()
+ {
+   testMode(k1440p60, 1);
+@@ -528,6 +670,7 @@ int main()
+   testTrouble();
+   testVsync();
+   testPanel();
++  testExternalVigScaling();
+   if (!failures) std::printf("Sm8750Dpu external output host tests: all passed\n");
+   return failures != 0;
+ }
 diff --git a/drivers/soc/display/dpu/board-header.py b/drivers/soc/display/dpu/board-header.py
-index 0ceb104e..6eeb2067 100644
+index 0ceb104..6eeb206 100644
 --- a/drivers/soc/display/dpu/board-header.py
 +++ b/drivers/soc/display/dpu/board-header.py
 @@ -80,7 +80,11 @@ def generate(board):
@@ -4037,7 +5999,7 @@ index 0ceb104e..6eeb2067 100644
          f'constexpr uint32_t kDscBpc = {dsc["bpc"]}u;',
          f'constexpr uint32_t kDscBpp = {dsc["bpp"]}u;',
 diff --git a/drivers/soc/display/tests/cold-path.cpp b/drivers/soc/display/tests/cold-path.cpp
-index 5ec10896..8ddf3ed6 100644
+index 5ec1089..8ddf3ed 100644
 --- a/drivers/soc/display/tests/cold-path.cpp
 +++ b/drivers/soc/display/tests/cold-path.cpp
 @@ -491,8 +491,8 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
@@ -4127,7 +6089,7 @@ index 5ec10896..8ddf3ed6 100644
  }
 diff --git a/drivers/soc/display/tests/rotate-tile.cpp b/drivers/soc/display/tests/rotate-tile.cpp
 new file mode 100644
-index 00000000..e44a091f
+index 0000000..e44a091
 --- /dev/null
 +++ b/drivers/soc/display/tests/rotate-tile.cpp
 @@ -0,0 +1,88 @@
@@ -4219,8 +6181,58 @@ index 00000000..e44a091f
 +    std::printf("rotate-tile: ok (10 full & edge-case bit-exact checks passed)\n");
 +    return 0;
 +}
+diff --git a/drivers/soc/display/tests/scale-policy.cpp b/drivers/soc/display/tests/scale-policy.cpp
+index 3ea7f75..9b9cbaa 100644
+--- a/drivers/soc/display/tests/scale-policy.cpp
++++ b/drivers/soc/display/tests/scale-policy.cpp
+@@ -86,11 +86,42 @@ static void testPlanPolicy()
+     commitJob(hwScaledPanel, scaledCurHide, true, Rect{});
+     CHECK(gopscale::plan(hwScaledPanel, cursorJob, geometry, Rect{}, whole, true, true, false, false, true).count == 0);
+ 
+-    // Non-fullscreen destination does not try full-panel QSEED scanout, still composes on CPU.
++    // Supported in-bounds partial destination routes through DPU rectangle path while keeping
++    // full CPU fallback and cursor rules intact; out-of-bounds destinations stay on CPU.
+     auto partial = geometry;
+     partial.destination.w /= 2;
+-    Plan letterbox = gopscale::plan(PanelState{}, frame, partial, Rect{}, whole, true, true, false, false);
+-    CHECK(!letterbox.tryFlip && letterbox.full && letterbox.count == 1);
++    Plan partialFlip = gopscale::plan(PanelState{}, frame, partial, Rect{}, whole, true, true, false, false);
++    CHECK(partialFlip.tryFlip && partialFlip.full && partialFlip.count == 1 && partialFlip.bootBack);
++    // Refused partial RGB flip falls back cleanly to CPU composition without VBL retry spin.
++    PanelState partialFallback;
++    commitJob(partialFallback, partialFlip, false, Rect{});
++    CHECK(!partialFallback.flipped && partialFallback.current);
++    Plan partialPostRefusal = gopscale::plan(partialFallback, retry, partial, Rect{}, whole, true, true, false, false);
++    CHECK(!partialPostRefusal.tryFlip && partialPostRefusal.full && partialPostRefusal.count == 1);
++    // Without hardware cursor, a visible cursor still forces CPU composition over partial destinations.
++    Plan partialSwCur = gopscale::plan(PanelState{}, frame, partial, cursorRect, whole, true, true, false, false, false);
++    CHECK(!partialSwCur.tryFlip && partialSwCur.cursorForced && partialSwCur.full && partialSwCur.count == 1);
++
++    // Letterboxed 1920x1080 NV12 frame onto 1904x3040 panel ({0, 985, 1904, 1070}) must attempt DPU flip.
++    const Rect eldenWhole = panelRect(1904, 3040);
++    const BaseGeometry nv12Letterbox{panelRect(1920, 1080), Rect{0, 985, 1904, 1070}};
++    SwapLayers nv12Swap;
++    nv12Swap.mask = 1;
++    nv12Swap.surface[0] = &image;
++    nv12Swap.geometry = nv12Letterbox;
++    Pipeline nv12Pipe;
++    Job nv12Frame = nv12Pipe.swapJob(nv12Swap, true, &change);
++    Plan nv12Plan = gopscale::plan(PanelState{}, nv12Frame, nv12Letterbox, Rect{}, eldenWhole, true, true, false, false, true);
++    CHECK(nv12Plan.tryFlip && nv12Plan.full && nv12Plan.count == 1 && nv12Plan.bootBack);
++    // Out-of-bounds / clipped destination must NOT attempt DPU flip.
++    auto clipped = nv12Letterbox;
++    clipped.destination.x = -16;
++    Plan clippedPlan = gopscale::plan(PanelState{}, nv12Frame, clipped, Rect{}, eldenWhole, true, true, false, false, true);
++    CHECK(!clippedPlan.tryFlip && clippedPlan.full && clippedPlan.count == 1);
++    auto overflow = nv12Letterbox;
++    overflow.destination.y = 2500;
++    Plan overflowPlan = gopscale::plan(PanelState{}, nv12Frame, overflow, Rect{}, eldenWhole, true, true, false, false, true);
++    CHECK(!overflowPlan.tryFlip && overflowPlan.full && overflowPlan.count == 1);
+ 
+     // 3. Default 200% (!scaled) equivalence to gopcompose::planJob across swap, damage, cursor and refresh.
+     PanelState pMain, pScale;
 diff --git a/drivers/soc/frametrace/FrameTrace.h b/drivers/soc/frametrace/FrameTrace.h
-index e5e2858d..5ba58be7 100644
+index e5e2858..5ba58be 100644
 --- a/drivers/soc/frametrace/FrameTrace.h
 +++ b/drivers/soc/frametrace/FrameTrace.h
 @@ -66,7 +66,7 @@ struct ErhaiTraceRing {
@@ -4233,7 +6245,7 @@ index e5e2858d..5ba58be7 100644
  
  static __attribute__((noinline, cold)) void erhaiTraceSlow(ErhaiTraceRing *ring, uint32_t kind, uint32_t a, uint32_t b, uint32_t c)
 diff --git a/userland/gop-shot/GopShot.h b/userland/gop-shot/GopShot.h
-index ab3afd97..d5616bd5 100644
+index ab3afd9..d5616bd 100644
 --- a/userland/gop-shot/GopShot.h
 +++ b/userland/gop-shot/GopShot.h
 @@ -9,8 +9,8 @@

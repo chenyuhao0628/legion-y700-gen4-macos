@@ -1,8 +1,52 @@
+diff --git a/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h b/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h
+index 78b2959..d6baa00 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h
++++ b/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h
+@@ -380,6 +380,15 @@ public:
+   // one; the reconnect watchdog starts over, its budget and its 10 s, so it does not act on the session that ended. A partner, or
+   // nothing known, sets the override again: the default, which every takeover sets (Linux: the role back to device, or run_stop's
+   // pre_run_stop). A write the Hal could not make (asleep) waits for a later pass.
++  void resetPortWatch(uint32_t currentDetaches)
++  {
++    detachesSeen = currentDetaches;
++    overrideCleared = false;
++    reconnects = 0;
++    recoveryRow = 0;
++    recoveryGaveUp = false;
++  }
++
+   void followPort()
+   {
+     uint32_t detaches = 0;
 diff --git a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
-index 9f7b54b..9161e65 100644
+index 9f7b54b..723f654 100644
 --- a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
 +++ b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
-@@ -2143,6 +2143,10 @@ bool repeaterTuning(bool host)
+@@ -903,6 +903,9 @@ void shellThread(void *, wait_result_t)
+        kq == 0 ? ", poll and kqueue" : " only (cdevsw_setkqueueok refused)");
+ }
+ 
++volatile uint32_t gDevicePort = 1u;
++volatile bool gDevicePortChanged = false;
++
+ // ------------------------------------------------------------------------------------------------------- the gadget's Hal
+ struct KernelHal {
+   uint32_t rd(uint32_t off) { return coreRd(off); }
+@@ -1004,10 +1007,11 @@ struct KernelHal {
+       }
+     }
+   }
+-  // ErhaiPower's word (UsbcPresence): until it is published, and without ErhaiPower, nothing is known.
++  // ErhaiPower's word (UsbcPresence / UsbcPresence2): watches the connector currently routed to Device mode.
+   bool usbcEmpty(uint32_t *detaches)
+   {
+-    erhaipower::UsbcPort *const port = erhaipower::UsbcPort::find();
++    const uint8_t activePort = sm8750usb::sanitizeDevicePort(__atomic_load_n(&gDevicePort, __ATOMIC_ACQUIRE));
++    erhaipower::UsbcPort *const port = erhaipower::UsbcPort::findPort(activePort);
+     if (port) port->follow(&gWake.gen);
+     const uint32_t w = port ? port->read() : 0;
+     *detaches = erhaipower::UsbcPresence::detaches(w);
+@@ -2143,6 +2147,10 @@ bool repeaterTuning(bool host)
  bool repeaterMode(bool host)
  {
    using namespace sm8750hw;
@@ -13,19 +57,116 @@ index 9f7b54b..9161e65 100644
    const bool tuned = repeaterTuning(host);
    const uint8_t value = host ? kRptClk19p2 : 0;
    int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
+@@ -2385,6 +2393,11 @@ void usbThread(void *prepared, wait_result_t)
+     timedOut = false;
+     const bool logAgain = logPump();
+     gGadget.pump();
++    if (__atomic_exchange_n(&gDevicePortChanged, false, __ATOMIC_ACQ_REL)) {
++      uint32_t curDetaches = 0;
++      (void)gHal.usbcEmpty(&curDetaches);
++      gGadget.resetPortWatch(curDetaches);
++    }
+     gGadget.tick();
+     if (gSleep.state() == SleepState::awake) {   // the controller recovery (USB-WEDGE.md) and its test hook
+       if (gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
+@@ -2705,6 +2718,19 @@ IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool wai
+     __atomic_store_n(&gBorrower, static_cast<const CoreLine *>(param1), __ATOMIC_RELEASE);
+     return kIOReturnSuccess;
+   }
++  if (functionName && functionName->isEqualTo(kDevicePortFunction)) {
++    const uint8_t nextPort = sanitizeDevicePort(uint32_t(uintptr_t(param1)));
++    const uint8_t prevPort = sanitizeDevicePort(__atomic_exchange_n(&gDevicePort, uint32_t(nextPort), __ATOMIC_ACQ_REL));
++    if (prevPort != nextPort) {
++      if (erhaipower::UsbcPort *oldP = erhaipower::UsbcPort::findPort(prevPort)) oldP->follow(nullptr);
++      __atomic_store_n(&gDevicePortChanged, true, __ATOMIC_RELEASE);
++      setProperty("sm8750-usb-device-port", uint64_t(nextPort), 32);
++      note("hand-off: device port switched %u -> %u (watching %s)", prevPort, nextPort,
++           nextPort == 2 ? erhaipower::UsbcPresence::kResource2 : erhaipower::UsbcPresence::kResource);
++      gWake.kick();
++    }
++    return kIOReturnSuccess;
++  }
+   if (!functionName || !functionName->isEqualTo(kHandoffFunction))
+     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+   uint32_t *state = static_cast<uint32_t *>(param2);
+@@ -2876,6 +2902,10 @@ bool Sm8750Dwc3::start(IOService *provider)
+     IOService::addMatchingNotification(gIOPublishNotification, matching, usbcPublished, nullptr);
+     matching->release();
+   }
++  if (OSDictionary *matching2 = IOService::resourceMatching(erhaipower::UsbcPresence::kResource2)) {
++    IOService::addMatchingNotification(gIOPublishNotification, matching2, usbcPublished, nullptr);
++    matching2->release();
++  }
+   if (kernel_thread_start(usbThread, prepare ? &gColdLast : nullptr, &thread) != KERN_SUCCESS) { stage(-8, "USB thread"); return true; }
+   thread_deallocate(thread);
+   note("system sleep: in the power tree (%#x): disconnect before freeze; full hardware restore and new enumeration on wake",
+diff --git a/drivers/soc/usb/Sm8750Dwc3/UsbHandoff.h b/drivers/soc/usb/Sm8750Dwc3/UsbHandoff.h
+index 3d8cbec..512a3d4 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/UsbHandoff.h
++++ b/drivers/soc/usb/Sm8750Dwc3/UsbHandoff.h
+@@ -39,6 +39,10 @@ struct CoreLine {
+   void (*handler)(void *);
+   void *context;
+ };
++// Dual USB-C device port route (connector 1 = long-edge, connector 2 = short-edge): tells Sm8750Dwc3
++// which UCSI presence resource (ErhaiUsbcPresence vs ErhaiUsbcPresence2) owns the active Device session.
++constexpr const char *kDevicePortFunction = "sm8750-usb-device-port";
++inline uint8_t sanitizeDevicePort(uint32_t port) { return port == 2u ? 2u : 1u; }
+ 
+ inline const char *handoffStateName(uint32_t s)
+ {
+diff --git a/drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp b/drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp
+index 2fd8303..eb50a11 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp
++++ b/drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp
+@@ -1122,7 +1122,19 @@ static void recoveryAcrossDetach(bool quiet)
+   h.portEmpty = false;
+   step(g);
+   CHECK(wedgeRecover() && !g.wedged() && !g.recoveryGaveUp && h.softResets == G::kRecoveryTries + 1);
+-  std::printf("controller recovery: given up on one partner, tried again after a detach\n");
++  // Switching device ports via resetPortWatch() after exhausting recoveryRow must restore
++  // the controller-recovery budget so the next port's partner gets a fresh recovery attempt.
++  for (unsigned i = 0; i <= G::kRecoveryTries; ++i) {
++    g.markWedged("exhausted before port switch", i);
++    (void)wedgeRecover();
++  }
++  CHECK(g.wedged() && g.recoveryGaveUp && !g.recoveryAllowed());
++  h.detaches = 7;
++  g.resetPortWatch(h.detaches);
++  CHECK(g.recoveryRow == 0 && !g.recoveryGaveUp && g.recoveryAllowed());
++  step(g);
++  CHECK(wedgeRecover() && !g.wedged() && !g.recoveryGaveUp);
++  std::printf("controller recovery: given up on one partner, tried again after a detach and port switch\n");
+ }
+ 
+ // EP0 left the controller's way and the controller recovery (USB-WEDGE.md), against the FakeHal's model of the core's control state
+diff --git a/drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp b/drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp
+index ccda531..3ff29dd 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp
++++ b/drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp
+@@ -54,6 +54,7 @@ int main()
+   CHECK(handoffCoreFree(false, kHoOff));                                     // no Sm8750Dwc3: the core is ours
+   CHECK(!handoffCoreFree(true, kHoOff) && !handoffCoreFree(true, kHoDevice) && !handoffCoreFree(true, kHoStarting));
+   CHECK(handoffCoreFree(true, kHoReleased) && !handoffCoreFree(true, kHoFailed) && !handoffCoreFree(true, kHoUnsafe));
++  CHECK(sanitizeDevicePort(1) == 1 && sanitizeDevicePort(2) == 2 && sanitizeDevicePort(0) == 1 && sanitizeDevicePort(99) == 1);
+   // A round.
+   Thread t;
+   t.ask = kAskRelease;
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
 new file mode 100644
-index 0000000..76a931c
+index 0000000..74db147
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,260 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Dual USB-C High-Speed D+/D- mux (TLMM GPIO 29) control & arbitration for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 +// Hardware contract (verified in elden-linux dwc3-v18 host-role tests + DP-0 FSA4480 @0x42 live probe):
 +//   - Single DWC3 controller (usb@a600000) behind external PTN3222 (@0x4f) + 2:1 analog HS mux on TLMM GPIO 29:
 +//       OUT = 0 (low)  -> connector@0 / UCSI connector 1 (long-edge: USB 3.2 + DP Alt-Mode + DBG1/DBG3/en1)
 +//       OUT = 1 (high) -> connector@1 / UCSI connector 2 (short-edge: USB 2.0 Host + 68W PD, FSA4480 @0x42 default USB2 passthrough)
-+//   - Device mode (Sm8750Dwc3 DBG1/DBG3/en1) ALWAYS stays on connector 1 (GPIO 29 LOW).
++//   - Device mode (Sm8750Dwc3 DBG1/DBG3/en1) defaults to connector 1 (GPIO 29 LOW) and may also route to
++//     connector 2 (GPIO 29 HIGH, USB 2.0 HS 480 Mbps via FSA4480 @0x42) when long-edge is idle or holds a
++//     power-only PD fast charger (dual USB-C: long-edge 68W PD charging + short-edge PC data).
 +//   - Switching GPIO 29 MUST only happen while Sm8750Dwc3 has released the controller and xHCI is not active.
 +// Portable, header-only, no I/O (host tests in tests/mux_host.cpp).
 +#pragma once
@@ -130,13 +271,64 @@ index 0000000..76a931c
 +  if (!p1.connected) return false;
 +  if (isPowerOnlyPdCharger(p1)) return false;
 +  if (p1.hostEligible) return true;
-+  if (p1.partnerType == sm8750ucsi::kPartnerNone || p1.partnerType == sm8750ucsi::kPartnerAudio) return false;
++  if (p1.partnerType == sm8750ucsi::kPartnerAudio) return false;
++  if (p1.partnerType == sm8750ucsi::kPartnerNone)
++    return (p1.partnerFlags & (sm8750ucsi::kPartnerFlagUsb | sm8750ucsi::kPartnerFlagAltMode)) != 0;
 +  return true;
++}
++
++// Debounces routing Device mode onto short-edge (1 -> 2) so a PD dock's initial ~1.4 s DFP->UFP
++// data-role swap never triggers a spurious DWC3 detach/re-attach cycle; returning (2 -> 1) is immediate.
++struct ShortDeviceGate {
++  static constexpr uint64_t kDebounceMs = 1800;
++  uint64_t pendingSince = 0;
++
++  bool ready(uint8_t currentPort, uint8_t targetPort, uint64_t now, uint64_t &wakeAt, bool shortSessionEnded = false)
++  {
++    wakeAt = 0;
++    if (shortSessionEnded) pendingSince = 0;
++    if (targetPort != 2 || currentPort == 2) {
++      pendingSince = 0;
++      return true;
++    }
++    if (!pendingSince) pendingSince = now ? now : 1;
++    const uint64_t due = pendingSince + kDebounceMs;
++    if (now >= due) {
++      pendingSince = 0;
++      return true;
++    }
++    wakeAt = due;
++    return false;
++  }
++
++  void reset() { pendingSince = 0; }
++};
++
++// Pure helpers for device-port switch recovery & reclaim retry:
++// 1. In upstream UsbHandoff.h, kAskRelease is ignored from kHoUnsafe/kHoFailed (only kAskReclaim
++//    recovers those states back to kHoDevice).
++// 2. When reclaim fails after a port switch, retry reclaim on subsequent passes even when the
++//    mux route already matches and neither host session ended.
++inline bool handoffNeedsReclaimRecovery(uint32_t state)
++{
++  return state == 4u /* kHoFailed */ || state == 5u /* kHoUnsafe */;
++}
++
++// Returns true if the HS mux device route must be (re)applied, including when a
++// previous switch failed both target and fallback writes (routeUnconfirmed).
++constexpr bool shouldRetryDeviceMuxSwitch(uint8_t activePort, uint8_t targetPort, bool muxHigh, bool routeUnconfirmed)
++{
++  return routeUnconfirmed || (targetPort != activePort) || (muxHigh != (targetPort == 2u));
++}
++
++inline bool shouldRetryDeviceReclaim(bool reclaimPending, bool session1Ended, bool session2Ended, bool liveReturned)
++{
++  return reclaimPending || ((session1Ended || session2Ended) && !liveReturned);
 +}
 +
 +struct MuxDecision {
 +  uint8_t port = 1;      // 1 = long-edge (GPIO 29 LOW), 2 = short-edge (GPIO 29 HIGH)
-+  bool wantHost = false; // true = xHCI Host on `port`; false = Device mode armed on port 1 (GPIO 29 LOW)
++  bool wantHost = false; // true = xHCI Host on `port`; false = Device mode on `port`
 +  const char *why = "";
 +
 +  // A peripheral waiting on the other port cannot start until the route changes.
@@ -152,11 +344,19 @@ index 0000000..76a931c
 +  return p.hostEligible && !isPowerOnlyPdCharger(p);
 +}
 +
++// Host computer / PC attached as DFP (we sink, non-power-only PD charger): eligible for USB 2.0 Device mode.
++inline bool hasDeviceDataPartner(const MuxPortSnapshot &p)
++{
++  return p.connected && !p.provider && !isPowerOnlyPdCharger(p) && p.partnerType == sm8750ucsi::kPartnerDfp;
++}
++
 +inline MuxDecision decideMuxTarget(MuxPolicy policy, bool muxSupported,
-+                                   const MuxPortSnapshot &p1, const MuxPortSnapshot &p2, bool dpActive = false)
++                                   const MuxPortSnapshot &p1, const MuxPortSnapshot &p2, bool dpActive = false,
++                                   bool allowShortDevice = true)
 +{
 +  const bool p1Host = hasHostDataPartner(p1);
 +  const bool p2Host = hasHostDataPartner(p2);
++  const bool p2Device = allowShortDevice && hasDeviceDataPartner(p2);
 +  if (!muxSupported || policy == MuxPolicy::LongOnly) {
 +    if (p1Host) return {1, true, "long-edge UFP (long-only)"};
 +    if (isPowerOnlyPdCharger(p1)) return {1, false, "long-edge device (power-only PD charger)"};
@@ -164,6 +364,7 @@ index 0000000..76a931c
 +  }
 +  if (policy == MuxPolicy::ShortPrefer) {
 +    if (p2Host) return {2, true, "short-edge UFP (short-prefer)"};
++    if (p2Device) return {2, false, "short-edge device (short-prefer)"};
 +    if (p1Host) return {1, true, "long-edge UFP (short-edge idle)"};
 +    if (isPowerOnlyPdCharger(p1) || isPowerOnlyPdCharger(p2))
 +      return {1, false, "long-edge device (power-only PD charger)"};
@@ -176,7 +377,15 @@ index 0000000..76a931c
 +  }
 +  if (p1Host) return {1, true, "long-edge UFP (long priority)"};
 +  if (!longEdgeHasDataClaim(p1) && p2Host)
-+    return {2, true, p1.connected ? "short-edge UFP (long-edge power-only PD)" : "short-edge UFP (long-edge idle)"};
++    return {2, true,
++            !p1.connected ? "short-edge UFP (long-edge idle)"
++            : isPowerOnlyPdCharger(p1) ? "short-edge UFP (long-edge power-only PD)"
++                                       : "short-edge UFP (long-edge non-data)"};
++  if (!longEdgeHasDataClaim(p1) && p2Device)
++    return {2, false,
++            !p1.connected ? "short-edge device (long-edge idle)"
++            : isPowerOnlyPdCharger(p1) ? "short-edge device (long-edge power-only PD)"
++                                       : "short-edge device (long-edge non-data)"};
 +  if (isPowerOnlyPdCharger(p1) || isPowerOnlyPdCharger(p2))
 +    return {1, false, "long-edge device (power-only PD charger)"};
 +  return {1, false, longEdgeHasDataClaim(p1) ? "long-edge device (long data partner)" : "long-edge device (both idle)"};
@@ -210,7 +419,7 @@ index 0000000..76a931c
 +
 +}  // namespace sm8750usbhost
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-index 60bdfbf..129e132 100644
+index 60bdfbf..bc987e6 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 @@ -20,12 +20,16 @@
@@ -239,14 +448,27 @@ index 60bdfbf..129e132 100644
  using namespace sm8750usbhost;
  using sm8750spmi::Window;
  
-@@ -825,6 +831,35 @@ bool sharedDomain()
+@@ -825,6 +831,69 @@ bool sharedDomain()
    return ok;
  }
  
 +// ---- dual-port HS mux (TLMM GPIO 29 on elden, inert when hsMuxGpio < 0)
 +uint32_t gMuxPolicy;
++uint32_t gShortDeviceEnabled = 1u;
 +bool gMuxHigh;
 +uint8_t gActiveHostPort;
++uint8_t gActiveDevicePort = 1;
++bool gMuxRouteUnconfirmed = false;
++bool gDeviceReclaimPending = false;
++
++void dwc3SetDevicePort(uint8_t port)
++{
++  dwc3Find();
++  if (!gDwc3) return;
++  (void)gDwc3->callPlatformFunction(sm8750usb::kDevicePortFunction, false,
++                                    reinterpret_cast<void *>(uintptr_t(sm8750usb::sanitizeDevicePort(port))),
++                                    nullptr, nullptr, nullptr);
++}
 +
 +int muxSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 +{
@@ -258,7 +480,18 @@ index 60bdfbf..129e132 100644
 +  portKick(false);
 +  return 0;
 +}
++int shortDeviceSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int value = int(__atomic_load_n(&gShortDeviceEnabled, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int(oidp, &value, 0, req);
++  if (err || !req->newptr) return err;
++  if (value != 0 && value != 1) return EINVAL;
++  __atomic_store_n(&gShortDeviceEnabled, uint32_t(value), __ATOMIC_RELEASE);
++  portKick(false);
++  return 0;
++}
 +struct sysctl_oid gMuxOid;
++struct sysctl_oid gShortDeviceOid;
 +void registerMuxSysctl()
 +{
 +  gMuxOid.oid_parent = &sysctl__kern_children;
@@ -270,12 +503,22 @@ index 60bdfbf..129e132 100644
 +  gMuxOid.oid_descr = "Dual USB-C HS mux policy (0=auto, 1=long, 2=short)";
 +  gMuxOid.oid_version = SYSCTL_OID_VERSION;
 +  sysctl_register_oid(&gMuxOid);
++
++  gShortDeviceOid.oid_parent = &sysctl__kern_children;
++  gShortDeviceOid.oid_number = OID_AUTO;
++  gShortDeviceOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gShortDeviceOid.oid_name = "sm8750_usbhost_short_device";
++  gShortDeviceOid.oid_handler = shortDeviceSysctl;
++  gShortDeviceOid.oid_fmt = "I";
++  gShortDeviceOid.oid_descr = "Route USB 2.0 Device mode (DBG1/DBG3/en1) to short-edge when long-edge is PD charging or idle (0=off, 1=on)";
++  gShortDeviceOid.oid_version = SYSCTL_OID_VERSION;
++  sysctl_register_oid(&gShortDeviceOid);
 +}
 +
  // ---- the live host session (the switch's "host")
  struct LiveHost {
    bool active = false;
-@@ -906,7 +941,7 @@ bool giveBack()
+@@ -906,7 +975,7 @@ bool giveBack()
  
  // The controller borrowed from Sm8750Dwc3 and run as a host.
  enum class Start : uint8_t { host, failed, busy };   // failed: not again on this connection; busy: ask again
@@ -284,7 +527,7 @@ index 60bdfbf..129e132 100644
  {
    using namespace sm8750usb;
    if (!sharedDomain() || !appleGone()) return Start::busy;   // XNU ends a terminate after 15 s at most
-@@ -923,11 +958,32 @@ Start hostStart(IOService *self, int vbus, int orientation)
+@@ -923,12 +992,49 @@ Start hostStart(IOService *self, int vbus, int orientation)
    }
    const bool lent = handoffCoreFree(true, st);
    const char *failure = lent ? nullptr : handoffStateName(st);
@@ -303,37 +546,143 @@ index 60bdfbf..129e132 100644
 -    failure = liveUp(gLive, orientation);
 +    // Short-edge (port 2) is USB 2.0 only: pass orientation = -1 so long-edge QMP combo PHY stays free for 4-lane DP.
 +    failure = liveUp(gLive, targetPort == 2 ? -1 : orientation);
-+  }
-+  if (!failure) {
-+    gActiveHostPort = targetPort;
-+    return Start::host;
-+  }
-+  if (lent && muxSupported && gMuxHigh) {
-+    (void)setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, false);
-+    gMuxHigh = false;
-+    IOSleep(2);
-+    note("hs-mux: TLMM GPIO %d restored -> low/long after failed start", erhaiusb::hsMuxGpio);
    }
 -  if (!failure) return Start::host;
+-  const char *role = giveBack() ? "device" : "no role";
++  if (!failure) {
++    gActiveHostPort = targetPort;
++    gDeviceReclaimPending = false;
++    return Start::host;
++  }
++  if (lent && muxSupported && (gMuxHigh || gMuxRouteUnconfirmed || targetPort == 2 || gActiveDevicePort != 1)) {
++    const bool rbOk = setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, false);
++    if (rbOk) {
++      gMuxHigh = false;
++      gActiveDevicePort = 1;
++      gMuxRouteUnconfirmed = false;
++    } else {
++      bool rdOk = false;
++      const bool hwHigh = readHsMuxHigh(gHal, erhaiusb::hsMuxGpio, &rdOk);
++      if (rdOk) {
++        gMuxHigh = hwHigh;
++        gActiveDevicePort = hwHigh ? 2u : 1u;
++      }
++      gMuxRouteUnconfirmed = true;
++    }
++    dwc3SetDevicePort(gActiveDevicePort);
++    IOSleep(2);
++    note("hs-mux: TLMM GPIO %d restored -> low/long after failed start", erhaiusb::hsMuxGpio);
++  }
 +  gActiveHostPort = 0;
-   const char *role = giveBack() ? "device" : "no role";
++  const bool returned = giveBack();
++  gDeviceReclaimPending = !returned;
++  const char *role = returned ? "device" : "no role";
    note("host session %u FAILED: %s; %s", gLive.sessions, failure, role);
    publishLoan(self, "failed", role);
-@@ -938,6 +994,13 @@ Start hostStart(IOService *self, int vbus, int orientation)
+   // Never lent: Sm8750Dwc3 itself had failed, which the return has just repaired.
+@@ -938,12 +1044,99 @@ Start hostStart(IOService *self, int vbus, int orientation)
  bool hostStop(IOService *self, const char *end)
  {
    liveDown(gLive);
-+  if (erhaiusb::hsMuxGpio >= 0 && gMuxHigh) {
-+    (void)setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, false);
-+    gMuxHigh = false;
-+    IOSleep(2);
-+    note("hs-mux: TLMM GPIO %d restored -> low/long before reclaim", erhaiusb::hsMuxGpio);
+-  const char *role = giveBack() ? "device" : "no role";
+-  note("host session %u: END %s, %s", gLive.sessions, end, role);
++  if (erhaiusb::hsMuxGpio >= 0) {
++    // Always reclaim on port 1 (low/long) so any 1 -> 2 Device-mode transition passes
++    // through ShortDeviceGate's 1800 ms debounce in portThread rather than bypassing it.
++    if (gMuxHigh || gMuxRouteUnconfirmed) {
++      const bool ok = setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, false);
++      if (ok) {
++        gMuxHigh = false;
++        gActiveDevicePort = 1u;
++        gMuxRouteUnconfirmed = false;
++      } else {
++        bool rdOk = false;
++        const bool hwHigh = readHsMuxHigh(gHal, erhaiusb::hsMuxGpio, &rdOk);
++        if (rdOk) {
++          gMuxHigh = hwHigh;
++          gActiveDevicePort = hwHigh ? 2u : 1u;
++        }
++        gMuxRouteUnconfirmed = true;
++      }
++      IOSleep(2);
++      note("hs-mux: TLMM GPIO %d -> low/long before reclaim (%s)", erhaiusb::hsMuxGpio,
++           ok ? "ok" : "READBACK MISMATCH");
++    } else {
++      gActiveDevicePort = 1u;
++    }
++    dwc3SetDevicePort(gActiveDevicePort);
 +  }
 +  gActiveHostPort = 0;
-   const char *role = giveBack() ? "device" : "no role";
-   note("host session %u: END %s, %s", gLive.sessions, end, role);
++  const bool returned = giveBack();
++  gDeviceReclaimPending = !returned;
++  const char *role = returned ? "device" : "no role";
++  note("host session %u: END %s, %s (device port %u)", gLive.sessions, end, role, gActiveDevicePort);
    publishLoan(self, end, role);
-@@ -954,6 +1017,36 @@ int usb3Orientation(const PortPins &pins)
+   return gLive.returned;
+ }
+ 
++// Glitch-free Device-mode port switch (long-edge <-> short-edge) while xHCI is inactive:
++// parks Sm8750Dwc3, flips TLMM GPIO 29, informs Sm8750Dwc3 which UCSI presence resource to watch,
++// then reclaims so the PC enumerates cleanly without touching Host mode or asserting sleep-hold.
++bool switchDevicePort(IOService *self, uint8_t targetPort)
++{
++  using namespace sm8750usb;
++  if (erhaiusb::hsMuxGpio < 0 || gLive.active) return false;
++  targetPort = sanitizeDevicePort(targetPort);
++  uint32_t st = dwc3Ask(kAskRelease, 2000);
++  if (st == kHoDevice || st == kHoReleasing) st = dwc3Ask(kAskCancel, 5000);
++  if (!handoffCoreFree(true, st)) {
++    // Upstream handoffDecide ignores kAskRelease from kHoUnsafe/kHoFailed; issue kAskReclaim
++    // without changing the mux so Sm8750Dwc3 recovers to a releasable kHoDevice state before retry.
++    if (handoffNeedsReclaimRecovery(st)) {
++      const bool recovered = giveBack();
++      gDeviceReclaimPending = !recovered;
++      note("hs-mux: device port %u switch deferred (%s, recovery=%s)",
++           targetPort, handoffStateName(st), recovered ? "device" : "failed");
++    } else {
++      note("hs-mux: device port %u switch deferred (%s)", targetPort, handoffStateName(st));
++    }
++    return false;
++  }
++  const bool wantHigh = (targetPort == 2);
++  const bool muxOk = setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, wantHigh);
++  if (muxOk) {
++    gMuxHigh = wantHigh;
++    gActiveDevicePort = targetPort;
++    gMuxRouteUnconfirmed = false;
++  } else {
++    const bool fbOk = wantHigh && setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, false);
++    if (fbOk) {
++      gMuxHigh = false;
++      gActiveDevicePort = 1;
++      gMuxRouteUnconfirmed = false;
++    } else {
++      // Both target and fallback writes failed: preserve actual/unconfirmed state so retry fires.
++      bool rdOk = false;
++      const bool hwHigh = readHsMuxHigh(gHal, erhaiusb::hsMuxGpio, &rdOk);
++      if (rdOk) {
++        gMuxHigh = hwHigh;
++        gActiveDevicePort = hwHigh ? 2u : 1u;
++      }
++      gMuxRouteUnconfirmed = true;
++    }
++  }
++  IOSleep(2);
++  dwc3SetDevicePort(gActiveDevicePort);
++  const bool reclaimed = giveBack();
++  gDeviceReclaimPending = !reclaimed;
++  note("hs-mux: device mode routed -> port %u (%s, GPIO %d=%u, %s, reclaim=%s)",
++       gActiveDevicePort, gActiveDevicePort == 2 ? "short-edge USB 2.0" : "long-edge",
++       erhaiusb::hsMuxGpio, unsigned(gMuxHigh), muxOk ? "ok" : "READBACK MISMATCH",
++       reclaimed ? "device" : "failed");
++  self->setProperty("sm8750-usbhost-device-port", uint32_t(gActiveDevicePort), 32);
++  return muxOk && reclaimed;
++}
++
+ // The plug's side for USB 3's two lanes: 0, 1, or -1 when a display has all four or nobody knows. The firmware tells it with an
+ // alternate mode only; the PMIC's pin says it for any plug.
+ int usb3Orientation(const PortPins &pins)
+@@ -954,6 +1147,37 @@ int usb3Orientation(const PortPins &pins)
    return int(load(sm8750hw::kTlmm + 0x1000ull * unsigned(erhaiusb::orientationGpio) + 4) & 1);
  }
  
@@ -361,7 +710,8 @@ index 60bdfbf..129e132 100644
 +    self->setProperty("sm8750-usbhost-mux-available", true);
 +    self->setProperty("sm8750-usbhost-mux-policy", muxPolicyName(policy));
 +    self->setProperty("sm8750-usbhost-mux-policy-code", uint32_t(policy), 32);
-+    self->setProperty("sm8750-usbhost-mux-port", uint32_t(gActiveHostPort ? gActiveHostPort : mux.port), 32);
++    self->setProperty("sm8750-usbhost-mux-port", uint32_t(gActiveHostPort ? gActiveHostPort : gActiveDevicePort), 32);
++    self->setProperty("sm8750-usbhost-device-port", uint32_t(gActiveDevicePort), 32);
 +    self->setProperty("sm8750-usbhost-mux-gpio29", uint32_t(gMuxHigh ? 1u : 0u), 32);
 +    self->setProperty("sm8750-usbhost-mux-why", mux.why);
 +  }
@@ -370,7 +720,7 @@ index 60bdfbf..129e132 100644
  // What the port's facts say, in the log and the registry when it changed.
  void portLine(IOService *self, const sm8750ucsi::ConnectorStatus *s, const PortPins &pins, bool hosting)
  {
-@@ -963,8 +1056,10 @@ void portLine(IOService *self, const sm8750ucsi::ConnectorStatus *s, const PortP
+@@ -963,8 +1187,10 @@ void portLine(IOService *self, const sm8750ucsi::ConnectorStatus *s, const PortP
    char line[sizeof last], partner[96] = "status not known", display[48] = "";
    if (s && !s->connected) strlcpy(partner, "empty", sizeof partner);
    else if (s)
@@ -383,7 +733,7 @@ index 60bdfbf..129e132 100644
    if (pins.now.pin) snprintf(display, sizeof display, ", DisplayPort pin %c%s", '@' + (pins.now.pin & 7), pins.hpd ? ", HPD" : "");
    snprintf(line, sizeof line, "%s; pins: %s%s%s; controller: %s", partner, muxName(pins.now.mux),
             pins.now.orientation == 0 ? ", normal" : pins.now.orientation == 1 ? ", reverse" : "", display,
-@@ -983,7 +1078,22 @@ void portThread(IOService *self)
+@@ -983,7 +1209,25 @@ void portThread(IOService *self)
    sm8750_usbc_wake_attach(usbcWake, nullptr);
    // Resolved while the gadget still runs: a missing class must never cost it.
    const bool hostable = controllerClassPresent();
@@ -404,10 +754,22 @@ index 60bdfbf..129e132 100644
 +  PortSession session, session2;
 +  MuxPortLatch latch1, latch2;
 +  MuxDecision muxDec = {};
++  ShortDeviceGate shortDevGate;
++  bool wasAsleep = false;
++  bool muxResyncPending = false;
    for (;;) {
      const uint32_t seen = gPort.wake.now();
      __atomic_store_n(&gPort.stale, false, __ATOMIC_RELEASE);
-@@ -1002,28 +1112,93 @@ void portThread(IOService *self)
+@@ -991,6 +1235,8 @@ void portThread(IOService *self)
+     const bool asleep = gPort.asleep, sleeping = gPort.sleepPending;
+     gPort.sleepPending = false;
+     IOSimpleLockUnlock(gPort.lock);
++    if (wasAsleep && !asleep) muxResyncPending = true;
++    wasAsleep = asleep;
+ 
+     const PortPins pins = portSwitch();
+     const Sm8750PortDisplay shown = pins.display(!asleep);
+@@ -1002,28 +1248,157 @@ void portThread(IOService *self)
      if (const auto display = __atomic_load_n(&gPort.display, __ATOMIC_ACQUIRE)) display(gPort.displayContext, &shown);
      if (sleeping) {
        session.barred = false;   // a start that failed on the way to sleep says nothing about the connection
@@ -425,8 +787,23 @@ index 60bdfbf..129e132 100644
 +      }
        Sm8750UsbcObservation observed = {};
        sm8750_usbc_observation(&observed);
-       const sm8750ucsi::ConnectorStatus read = sm8750ucsi::decodeStatus(observed.status, observed.status_bytes);
-       const sm8750ucsi::ConnectorStatus *status = sm8750_usbc_observation_fresh(&observed, now) ? &read : nullptr;
+-      const sm8750ucsi::ConnectorStatus read = sm8750ucsi::decodeStatus(observed.status, observed.status_bytes);
+-      const sm8750ucsi::ConnectorStatus *status = sm8750_usbc_observation_fresh(&observed, now) ? &read : nullptr;
++      sm8750ucsi::ConnectorStatus read = {};
++      const sm8750ucsi::ConnectorStatus *status = nullptr;
++      sm8750ucsi::ConnectorStatus read2 = {};
++      const sm8750ucsi::ConnectorStatus *status2 = nullptr;
++      auto routeObs = [&](const Sm8750UsbcObservation &obs) {
++        if (!sm8750_usbc_observation_fresh_any(&obs, now)) return;
++        if (obs.connector == 1) {
++          read = sm8750ucsi::decodeStatus(obs.status, obs.status_bytes);
++          status = &read;
++        } else if (muxSupported && obs.connector == 2) {
++          read2 = sm8750ucsi::decodeStatus(obs.status, obs.status_bytes);
++          status2 = &read2;
++        }
++      };
++      routeObs(observed);
        const erhaipower::UsbcPort *usbc = erhaipower::UsbcPort::find();
        const uint32_t presence = usbc ? usbc->read() : 0;
 -      const PortSession::Step step = hostable ? session.step(status, usbc ? &presence : nullptr, now) : PortSession::Step::none;
@@ -439,15 +816,13 @@ index 60bdfbf..129e132 100644
 -      } else if (session.ended && !gLive.returned) {
 -        note("the controller asked back again: %s", giveBack() ? "device" : "no role");
 +
-+      sm8750ucsi::ConnectorStatus read2 = {};
-+      const sm8750ucsi::ConnectorStatus *status2 = nullptr;
 +      uint32_t presence2 = 0;
 +      if (muxSupported) {
 +        Sm8750UsbcObservation observed2 = {};
 +        sm8750_usbc_observation_other(&observed2);
-+        read2 = sm8750ucsi::decodeStatus(observed2.status, observed2.status_bytes);
-+        if (sm8750_usbc_observation_fresh_any(&observed2, now)) status2 = &read2;
-+        presence2 = sm8750_usbc_other_presence();
++        routeObs(observed2);
++        const erhaipower::UsbcPort *usbc2 = erhaipower::UsbcPort::findPort(2);
++        presence2 = usbc2 ? usbc2->read() : sm8750_usbc_other_presence();
 +      }
 +
 +      if (!muxSupported) {
@@ -474,7 +849,8 @@ index 60bdfbf..129e132 100644
 +          uint32_t vidPid = 0;
 +          snap1.usbEnumerated = usbDevices(&vidPid) != 0;
 +        }
-+        const MuxDecision newMux = decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0);
++        const bool allowShortDev = __atomic_load_n(&gShortDeviceEnabled, __ATOMIC_ACQUIRE) != 0;
++        const MuxDecision newMux = decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0, allowShortDev);
 +        if (newMux.port != muxDec.port || newMux.wantHost != muxDec.wantHost) {
 +          note("hs-mux: target port %u %s (%s)", newMux.port, newMux.wantHost ? "host" : "device", newMux.why);
 +        }
@@ -490,18 +866,70 @@ index 60bdfbf..129e132 100644
 +        }
 +        if (!session.hosting && !session2.hosting && hostable) {
 +          if (muxDec.wantHost && muxDec.port == 1 && step1 == PortSession::Step::start) {
++            shortDevGate.reset();
 +            const Start started = hostStart(self, status ? int(status->provider) : -1, usb3Orientation(pins), 1);
 +            if (started == Start::busy) session.later(nowMs() + 2000);
 +            else session.done(PortSession::Step::start, started == Start::host);
 +          } else if (muxDec.wantHost && muxDec.port == 2 && step2 == PortSession::Step::start) {
++            shortDevGate.reset();
 +            const Start started = hostStart(self, status2 ? int(status2->provider) : -1, -1, 2);
 +            if (started == Start::busy) session2.later(nowMs() + 2000);
 +            else session2.done(PortSession::Step::start, started == Start::host);
-+          } else if ((session.ended || session2.ended) && !gLive.returned) {
-+            note("the controller asked back again: %s", giveBack() ? "device" : "no role");
++          } else if (!muxDec.wantHost) {
++            if (muxResyncPending) {
++              muxResyncPending = false;
++              bool rdOk = false;
++              const bool hwHigh = readHsMuxHigh(gHal, erhaiusb::hsMuxGpio, &rdOk);
++              if (rdOk) {
++                gMuxHigh = hwHigh;
++                gActiveDevicePort = hwHigh ? 2u : 1u;
++                gMuxRouteUnconfirmed = false;
++                dwc3SetDevicePort(gActiveDevicePort);
++              } else {
++                gMuxRouteUnconfirmed = true;
++              }
++            }
++            const bool needSwitch = shouldRetryDeviceMuxSwitch(
++                gActiveDevicePort, muxDec.port, gMuxHigh, gMuxRouteUnconfirmed);
++            if (needSwitch) {
++              uint64_t devDue = 0;
++              if (shortDevGate.ready(gActiveDevicePort, muxDec.port, now, devDue, session2.ended)) {
++                if (!switchDevicePort(self, muxDec.port)) {
++                  const uint64_t retryAt = nowMs() + 1000;
++                  if (!nextDeadline || retryAt < nextDeadline) nextDeadline = retryAt;
++                }
++              } else if (devDue && (!nextDeadline || devDue < nextDeadline)) {
++                nextDeadline = devDue;
++              }
++            } else {
++              shortDevGate.reset();
++              if (shouldRetryDeviceReclaim(gDeviceReclaimPending, session.ended, session2.ended, gLive.returned)) {
++                const bool reclaimed = giveBack();
++                gDeviceReclaimPending = !reclaimed;
++                note("the controller asked back again (port %u): %s", gActiveDevicePort, reclaimed ? "device" : "no role");
++                if (!reclaimed) {
++                  const uint64_t retryAt = nowMs() + 1000;
++                  if (!nextDeadline || retryAt < nextDeadline) nextDeadline = retryAt;
++                }
++              }
++            }
++          } else {
++            shortDevGate.reset();
++            if (shouldRetryDeviceReclaim(gDeviceReclaimPending, session.ended, session2.ended, gLive.returned)) {
++              const bool reclaimed = giveBack();
++              gDeviceReclaimPending = !reclaimed;
++              note("the controller asked back again (port %u): %s", gActiveDevicePort, reclaimed ? "device" : "no role");
++              if (!reclaimed) {
++                const uint64_t retryAt = nowMs() + 1000;
++                if (!nextDeadline || retryAt < nextDeadline) nextDeadline = retryAt;
++              }
++            }
 +          }
++        } else {
++          shortDevGate.reset();
 +        }
-+        nextDeadline = muxDec.deadline(session, session2);
++        const uint64_t hostDue = muxDec.deadline(session, session2);
++        if (hostDue && (!nextDeadline || hostDue < nextDeadline)) nextDeadline = hostDue;
        }
 -      portLine(self, status, pins, session.hosting);
 +
@@ -511,7 +939,7 @@ index 60bdfbf..129e132 100644
      }
  
      // The start of an attached device, sampled for the trace.
-@@ -1031,7 +1206,7 @@ void portThread(IOService *self)
+@@ -1031,7 +1406,7 @@ void portThread(IOService *self)
        traceSample(gLive.x);
        gPort.wake.wait(seen, 20);
      }
@@ -520,7 +948,7 @@ index 60bdfbf..129e132 100644
    }
  }
  
-@@ -1047,6 +1222,7 @@ class Sm8750UsbHost : public IOService {
+@@ -1047,6 +1422,7 @@ class Sm8750UsbHost : public IOService {
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
    IOReturn setPowerState(unsigned long state, IOService *device) override;
@@ -528,7 +956,7 @@ index 60bdfbf..129e132 100644
    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                  void *param4) override;
  };
-@@ -1074,6 +1250,29 @@ bool sm8750_port_phy(bool on, uint8_t lanes, uint8_t orientation)
+@@ -1074,6 +1450,29 @@ bool sm8750_port_phy(bool on, uint8_t lanes, uint8_t orientation)
  // macOS runs the halt/restart actions at the shutdown's paging-off stage and again at the restart (IOPMrootDomain.cpp,
  // handlePlatformHaltRestart); the panic actions only from the panic flow (IOPlatformExpert.cpp, PEHaltRestartInternal's panic
  // types), and a restart that a panic began skips the halt actions, so both bits set is a panic after an orderly restart began.
@@ -729,10 +1157,10 @@ index eb2e6a5..deff6ce 100644
  }
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
 new file mode 100644
-index 0000000..61f218d
+index 0000000..49a8007
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,311 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for EldenUsbMux.h (TLMM GPIO 29 glitch-free select + dual-port UCSI arbitration + Pitfall #69).
 +#include "EldenUsbMux.h"
@@ -795,6 +1223,12 @@ index 0000000..61f218d
 +  // Readback mismatch reports failure.
 +  h.failReadback = true;
 +  assert(!setHsMuxLevel(h, 29, true));
++
++  // Unconfirmed route after failed port 2->1 switch must keep needSwitch=true even if cache matches port 1.
++  assert(!shouldRetryDeviceMuxSwitch(1, 1, false, false));
++  assert(shouldRetryDeviceMuxSwitch(1, 1, false, true));
++  assert(shouldRetryDeviceMuxSwitch(2, 1, true, true));
++  assert(shouldRetryDeviceMuxSwitch(2, 1, true, false));
 +}
 +
 +void testArbitrationPolicies()
@@ -910,6 +1344,121 @@ index 0000000..61f218d
 +  assert(!snap.connected && !snap.hostEligible && snap.partnerType == 0);
 +}
 +
++void testDualUsbcChargeAndPcDevice()
++{
++  const MuxPortSnapshot empty{};
++  const MuxPortSnapshot macDfp{true, false, false, kPartnerDfp, kPartnerFlagUsb, kModeDefault};
++  const MuxPortSnapshot macPdDfp{true, false, false, kPartnerDfp, kPartnerFlagUsb, kModePd};
++  const MuxPortSnapshot pdChargerNone{true, false, false, kPartnerNone, 0, kModePd};
++  const MuxPortSnapshot pdChargerUfpNoUsb{true, true, false, kPartnerUfp, 0, kModePd};
++  const MuxPortSnapshot pdChargerDfpNoUsb{true, false, false, kPartnerDfp, 0, kModePd};
++  const MuxPortSnapshot ufp{true, true, true, kPartnerUfp, kPartnerFlagUsb, kModeDefault};
++
++  // Helper checks: real PC DFP counts as device data partner; power-only PD charger DFP does NOT!
++  assert(hasDeviceDataPartner(macDfp));
++  assert(hasDeviceDataPartner(macPdDfp));
++  assert(!hasDeviceDataPartner(pdChargerDfpNoUsb));
++  assert(!hasDeviceDataPartner(pdChargerUfpNoUsb));
++  assert(!hasDeviceDataPartner(pdChargerNone));
++  assert(!hasDeviceDataPartner(ufp));
++  assert(!hasDeviceDataPartner(empty));
++
++  // Long-edge = 68W PD wall charger + Short-edge = PC/Mac DFP -> route Device mode to port 2 (GPIO 29 HIGH, role="device")!
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerUfpNoUsb, macDfp); assert(d.port == 2 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerDfpNoUsb, macPdDfp); assert(d.port == 2 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerNone, macDfp); assert(d.port == 2 && !d.wantHost); }
++  // Long-edge idle + Short-edge PC/Mac -> also routes Device mode to port 2 in Auto!
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, empty, macDfp); assert(d.port == 2 && !d.wantHost); }
++  // Both ports have PC/Mac -> Auto preserves Long-edge priority (port 1); ShortPrefer picks port 2.
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, macDfp, macDfp); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, macDfp, macDfp); assert(d.port == 2 && !d.wantHost); }
++  // Long-edge PD charger + Short-edge PD charger -> stays on port 1 Device mode (Pitfall #69).
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerUfpNoUsb, pdChargerDfpNoUsb); assert(d.port == 1 && !d.wantHost); }
++  // LongOnly & allowShortDevice=false rollback keep Device mode locked to port 1.
++  { auto d = decideMuxTarget(MuxPolicy::LongOnly, true, pdChargerUfpNoUsb, macDfp); assert(d.port == 1 && !d.wantHost); }
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, pdChargerUfpNoUsb, macDfp, false, false); assert(d.port == 1 && !d.wantHost); }
++  // Unplugging Long-edge charger while Short-edge PC is connected keeps port 2 Device mode continuously!
++  { auto d1 = decideMuxTarget(MuxPolicy::Auto, true, pdChargerUfpNoUsb, macDfp);
++    auto d2 = decideMuxTarget(MuxPolicy::Auto, true, empty, macDfp);
++    assert(d1.port == 2 && d2.port == 2 && !d1.wantHost && !d2.wantHost); }
++  // Real-hardware regression (Bug #6): transient kPartnerNone + kPartnerFlagUsb on Long-Edge PC attach
++  // MUST retain Long-Edge data claim so Sm8750UsbHost never thrashes back to Short-Edge dock host mode.
++  const MuxPortSnapshot transientPcNoneUsb{true, false, false, kPartnerNone, kPartnerFlagUsb, kModeDefault};
++  assert(longEdgeHasDataClaim(transientPcNoneUsb));
++  { auto d = decideMuxTarget(MuxPolicy::Auto, true, transientPcNoneUsb, ufp); assert(d.port == 1 && !d.wantHost); }
++
++  // Real-hardware regression (Bug #7): ShortDeviceGate debounces 1 -> 2 so a PD dock's ~1.35 s DFP->UFP
++  // data-role swap never flips Device mode to port 2, while 2 -> 1 fallback is immediate.
++  ShortDeviceGate gate;
++  uint64_t wakeAt = 0;
++  assert(!gate.ready(1, 2, 1000, wakeAt) && wakeAt == 2800);
++  assert(!gate.ready(1, 2, 2350, wakeAt) && wakeAt == 2800);
++  // Dock flips to UFP -> reset cancels debounce cleanly.
++  gate.reset();
++  assert(!gate.ready(1, 2, 3000, wakeAt) && wakeAt == 4800);
++  assert(gate.ready(1, 2, 4800, wakeAt) && wakeAt == 0);
++  // Returning 2 -> 1 is always immediate (0 ms delay).
++  assert(gate.ready(2, 1, 5000, wakeAt) && wakeAt == 0);
++
++  // Loop-level regression: connector 2 detaches & reattaches between loop passes without manual gate.reset().
++  // PortSession::step sets session2.ended=true on detach-counter change while latch2 adopts the new DFP partner;
++  // ShortDeviceGate must restart the 1800 ms debounce from the replacement's timestamp.
++  {
++    PortSession s1, s2;
++    MuxPortLatch l1, l2;
++    ShortDeviceGate loopGate;
++    ConnectorStatus dfp{};
++    dfp.connected = true;
++    dfp.provider = false;
++    dfp.partnerType = kPartnerDfp;
++    dfp.partnerFlags = kPartnerFlagUsb;
++    dfp.powerMode = kModeDefault;
++    uint32_t pres2 = erhaipower::UsbcPresence::next(0, true, true);
++    auto runPass = [&](uint64_t ts) {
++      (void)s2.step(&dfp, &pres2, ts);
++      const MuxPortSnapshot snap1 = l1.follow(nullptr, s1);
++      const MuxPortSnapshot snap2 = l2.follow(&dfp, s2);
++      const MuxDecision dec = decideMuxTarget(MuxPolicy::Auto, true, snap1, snap2, false, true);
++      assert(dec.port == 2 && !dec.wantHost);
++      uint64_t due = 0;
++      const bool ok = loopGate.ready(1, dec.port, ts, due, s2.ended);
++      return std::pair<bool, uint64_t>{ok, due};
++    };
++    auto r0 = runPass(1000);
++    assert(!r0.first && r0.second == 2800);
++    // Detach + immediate reattach between passes increments detach counter in pres2.
++    pres2 = erhaipower::UsbcPresence::next(pres2, true, false);
++    pres2 = erhaipower::UsbcPresence::next(pres2, true, true);
++    auto r1 = runPass(2700);
++    assert(s2.ended && !r1.first && r1.second == 4500);
++    // At 2800 ms (only 100 ms after replacement), gate must NOT allow switching yet.
++    auto r2 = runPass(2800);
++    assert(!s2.ended && !r2.first && r2.second == 4500);
++    // Full 1800 ms after replacement (4500 ms) allows the switch.
++    auto r3 = runPass(4500);
++    assert(r3.first && r3.second == 0);
++  }
++
++  // ShortPrefer + long-edge peripheral + short-edge PC with allowShortDevice=false MUST preserve long-edge host!
++  {
++    auto d = decideMuxTarget(MuxPolicy::ShortPrefer, true, ufp, macDfp, false, false);
++    assert(d.port == 1 && d.wantHost);
++  }
++
++  // Reclaim retry must run independently of mux-route equality & host session.ended once a switch reclaim fails.
++  assert(!shouldRetryDeviceReclaim(false, false, false, true));
++  assert(shouldRetryDeviceReclaim(true, false, false, false));
++  assert(shouldRetryDeviceReclaim(true, false, false, true));
++  assert(shouldRetryDeviceReclaim(false, true, false, false));
++
++  // Failed release landing in kHoFailed (4) or kHoUnsafe (5) requires kAskReclaim recovery before next release.
++  assert(handoffNeedsReclaimRecovery(4u));
++  assert(handoffNeedsReclaimRecovery(5u));
++  assert(!handoffNeedsReclaimRecovery(1u));  // kHoDevice
++  assert(!handoffNeedsReclaimRecovery(2u));  // kHoReleased
++  assert(!handoffNeedsReclaimRecovery(0u));  // kHoOff
++}
++
 +}  // namespace
 +
 +int main()
@@ -919,6 +1468,7 @@ index 0000000..61f218d
 +  testDisplayPortAndMouse();
 +  testPitfall69UcsiDecode();
 +  testLatchAcrossInFlight();
++  testDualUsbcChargeAndPcDevice();
 +  std::puts("usb-host-mux: PASS");
 +  return 0;
 +}

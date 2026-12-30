@@ -169,4 +169,138 @@ extension TypingTests {
         precondition(policy.update(outside, visible: true) == .hide)
         print("PASS browser activation, nested focus, password, read-only and timeout handling")
     }
+
+    static func checkEventDrivenPolicies() {
+        // FocusSchedulePolicy: 0 Hz when sleeping, locked, disabled+hidden, or external+hidden.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: true, screenLocked: false, autoEnabled: true, panelVisible: true,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: false) == nil)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: true, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: false) == nil)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: false, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: false, webPending: false) == nil)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: true, observerAttached: true, webPending: false) == nil)
+        // Untrusted AX backs off to 1.5 s instead of 150 ms polling.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: false, externalConnected: false, observerAttached: false, webPending: false)
+            == FocusSchedulePolicy.untrustedBackoff)
+        // Attached AXObserver lowers idle sweep to 1.2 s hidden / 0.45 s visible / 0.30 s web-pending.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: false)
+            == FocusSchedulePolicy.observerActiveHidden)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: true,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: false)
+            == FocusSchedulePolicy.observerActiveVisible)
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: true, webPending: true)
+            == FocusSchedulePolicy.observerWebPending)
+        // Manual show with external keyboard still samples secure input while visible.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: true,
+            axTrusted: true, externalConnected: true, observerAttached: true, webPending: false)
+            == FocusSchedulePolicy.observerActiveVisible)
+        // Missing observer falls back to 250 ms polling.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: true, externalConnected: false, observerAttached: false, webPending: false)
+            == FocusSchedulePolicy.fallbackNoObserver)
+
+        // SingleInstancePolicy: deduplicate normal launches while allowing --replace-pid handoff.
+        precondition(SingleInstancePolicy.decide(myPid: 100, runningPids: [100], arguments: []) == .run)
+        precondition(SingleInstancePolicy.decide(myPid: 200, runningPids: [100, 200], arguments: [])
+            == .forwardAndExit(show: true))
+        precondition(SingleInstancePolicy.decide(myPid: 200, runningPids: [100, 200], arguments: ["--show"])
+            == .forwardAndExit(show: true))
+        precondition(SingleInstancePolicy.decide(myPid: 200, runningPids: [100, 200], arguments: ["--background"])
+            == .forwardAndExit(show: false))
+        precondition(SingleInstancePolicy.decide(myPid: 200, runningPids: [100, 200], arguments: ["--background", "--show"])
+            == .forwardAndExit(show: true))
+        precondition(SingleInstancePolicy.decide(
+            myPid: 200, runningPids: [100, 200], arguments: ["--replace-pid", "100"]) == .run)
+        precondition(SingleInstancePolicy.decide(
+            myPid: 200, runningPids: [99, 100, 200], arguments: ["--replace-pid", "100"])
+            == .forwardAndExit(show: true))
+
+        // KERN_PROCARGS2 parser excludes --preview-t9 helper processes from normal instance guard.
+        func makeProcArgs2(exec: String, argv: [String]) -> [UInt8] {
+            let argc = Int32(argv.count)
+            var out: [UInt8] = [
+                UInt8(truncatingIfNeeded: argc),
+                UInt8(truncatingIfNeeded: argc >> 8),
+                UInt8(truncatingIfNeeded: argc >> 16),
+                UInt8(truncatingIfNeeded: argc >> 24),
+            ]
+            out.append(contentsOf: exec.utf8)
+            out.append(contentsOf: [0, 0, 0])
+            for arg in argv {
+                out.append(contentsOf: arg.utf8)
+                out.append(0)
+            }
+            return out
+        }
+        let previewBuf = makeProcArgs2(exec: "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard",
+                                       argv: ["EldenKeyboard", "--preview-t9"])
+        let normalBuf = makeProcArgs2(exec: "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard",
+                                      argv: ["EldenKeyboard", "--background"])
+        precondition(SingleInstancePolicy.isPreviewProcArgs2(previewBuf))
+        precondition(!SingleInstancePolicy.isPreviewProcArgs2(normalBuf))
+        precondition(!SingleInstancePolicy.isPreviewProcArgs2([]))
+
+        // ObserverRetryGate throttles repeated blocking AXObserver attachment on the same PID.
+        var retryGate = ObserverRetryGate()
+        precondition(retryGate.shouldAttempt(pid: 42, now: 10.0))
+        retryGate.recordFailure(pid: 42, now: 10.0, backoff: 5.0)
+        precondition(!retryGate.shouldAttempt(pid: 42, now: 10.25))
+        precondition(!retryGate.shouldAttempt(pid: 42, now: 14.99))
+        precondition(retryGate.shouldAttempt(pid: 42, now: 15.0))
+        precondition(retryGate.shouldAttempt(pid: 99, now: 10.25))
+        retryGate.reset()
+        precondition(retryGate.shouldAttempt(pid: 42, now: 10.25))
+
+        // FocusSampleGuard: switching app A (pid 10) -> app B (pid 20) rejects A's in-flight completion
+        // both via epoch mismatch and via captured sampledPid != targetPid/frontmostPid.
+        precondition(FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 10, frontmostPid: 10,
+            sleeping: false, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 6, sampledPid: 10, targetPid: 20, frontmostPid: 20,
+            sleeping: false, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 20, frontmostPid: 20,
+            sleeping: false, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 10, frontmostPid: 20,
+            sleeping: false, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 10, frontmostPid: 10,
+            sleeping: true, screenLocked: false))
+        precondition(!FocusSampleGuard.accepts(
+            ticket: 5, currentEpoch: 5, sampledPid: 10, targetPid: 10, frontmostPid: 10,
+            sleeping: false, screenLocked: true))
+
+        // External AutoShowOnFocus override (e.g. written by EldenStatus while stopped)
+        // must take precedence over stale Typing.v2 payload on load.
+        let suite = "org.elden.EldenKeyboard.test.\(UUID().uuidString)"
+        if let testDefaults = UserDefaults(suiteName: suite) {
+            defer { testDefaults.removePersistentDomain(forName: suite) }
+            var stored = Preferences()
+            stored.auto = true
+            testDefaults.set(try? JSONEncoder().encode(stored), forKey: "Typing.v2")
+            testDefaults.set(false, forKey: "AutoShowOnFocus")
+            let loadedOff = KeyboardState.loadPreferences(from: testDefaults)
+            precondition(loadedOff.auto == false)
+            testDefaults.set(true, forKey: "AutoShowOnFocus")
+            let loadedOn = KeyboardState.loadPreferences(from: testDefaults)
+            precondition(loadedOn.auto == true)
+        }
+        print("PASS event-driven focus schedule and single-instance policies")
+    }
 }

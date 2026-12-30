@@ -2001,11 +2001,19 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self._assert_host_suites_wired("usb_host_mux", "touch_display_sync")
         patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
         usb = vr._extract_patch_section(patch, "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
-        self.assertIn("decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0)", usb)
+        self.assertIn("decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0, allowShortDev)", usb)
+        self.assertIn("handoffNeedsReclaimRecovery(st)", usb)
+        self.assertIn("shouldRetryDeviceReclaim(gDeviceReclaimPending", usb)
         self.assertIn("snap1.usbEnumerated = usbDevices(&vidPid) != 0", usb)
         self.assertIn("muxDec.deadline(session, session2)", usb)
         self.assertIn("testDisplayPortAndMouse();", patch)
         self.assertIn("testExternalDisplayPublishesFirst();", patch)
+        dpu = vr._extract_patch_section(patch, "drivers/soc/display/Sm8750Dpu/DpuFlip.cpp") or ""
+        ngd = vr._extract_patch_section(patch, "drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp") or ""
+        pwr = vr._extract_patch_section(patch, "drivers/soc/power/ErhaiPower.cpp") or ""
+        self.assertIn("kSm8750DpuCapsResource", dpu)
+        self.assertIn("kSm8750DpuCapExtScaleReady", ngd)
+        self.assertIn("UsbcPresence::mapPhysical", pwr)
         check = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
         self.assertIn("ioreg -rk sm8750-display-power-messages", check)
         self.assertNotIn("grep IOMFBUUID | head", check)

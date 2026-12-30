@@ -139,7 +139,7 @@ index 79f6e3e..1d19c56 100644
  
    if (!rxLock_ || !rx_ || !events_ || !events_->init(owner, this) || !txPool_ || !rxPool_) {
 diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
-index 6fc7f5b..dac055d 100644
+index 6fc7f5b..647b514 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 +++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
 @@ -99,6 +99,7 @@ using sm8750smmu::planSmmuStream;
@@ -150,7 +150,14 @@ index 6fc7f5b..dac055d 100644
  #include "WifiFirmware.h"
  #include <IOKit/IOUserClient.h>
  #include <libkern/c++/OSDictionary.h>
-@@ -114,6 +115,7 @@ void erhai_wifi_release_firmware();
+@@ -108,12 +109,14 @@ void erhai_wifi_release_firmware();
+ #include "WifiLink.h"
+ #include "WifiMhi.h"
+ #include "WifiNet.h"
++#include "WifiTso.h"
+ #include "WifiPbl.h"
+ #include "WifiProfile.h"
+ #include "WifiRddm.h"
  #include "WifiSmmuWindow.h"
  #include <Sm8750SmmuLock.h>
  #include "WifiSta.h"
@@ -158,7 +165,7 @@ index 6fc7f5b..dac055d 100644
  #include "WifiNameScan.h"
  #include "WifiAssocSnapshot.h"
  #include "WifiUserControl.h"
-@@ -153,7 +155,7 @@ struct Args {
+@@ -153,7 +156,7 @@ struct Args {
    uint32_t l8, l8status, l8blocks, l8tracems;
    uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
    uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, bgScanS, phy, apple80211;
@@ -167,7 +174,7 @@ index 6fc7f5b..dac055d 100644
    char country[3];   // sm8750-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
  };
  Args gArgs;
-@@ -350,6 +352,8 @@ void readArgs()
+@@ -350,6 +353,8 @@ void readArgs()
    gArgs.reoPool = bootArg("sm8750-wifi-reopool", 1) ? 1 : 0;
    // sm8750-wifi-kickout-ends=1 (2026-11-20, WIFI-DEAF-REJOIN.md): the firmware's kickout ends the association, as before
    gArgs.kickoutEnds = bootArg("sm8750-wifi-kickout-ends", 0) ? 1 : 0;
@@ -176,7 +183,7 @@ index 6fc7f5b..dac055d 100644
    // sm8750-wifi-bgscan=S (review of ee9980a, #3): a background scan every S s while associated, its list published for the
    // menu's snapshot; by default 120 with the menu binding on (sm8750-wifi-apple80211=1), 0 (only a fast pass's one) without.
    gArgs.apple80211 = bootArg("sm8750-wifi-apple80211", 0);
-@@ -2916,6 +2920,7 @@ struct PassEnd {
+@@ -2916,6 +2921,7 @@ struct PassEnd {
    uint32_t pass = 0;
    int level = 0;              // the level the pass reached
    bool failed = false;        // that level failed
@@ -184,7 +191,7 @@ index 6fc7f5b..dac055d 100644
    bool opened = false;        // the port opened on this pass (Wi-Fi was back)
    bool fast = false;          // a restart's fast join: no scan, the last network directly (sm8750-wifi-fastrestart)
    bool fastJoinFailed = false;   // the fast join ended without the port opening (not a stopped link, not a dead chip)
-@@ -2924,6 +2929,7 @@ struct PassEnd {
+@@ -2924,6 +2930,7 @@ struct PassEnd {
                                // back after 103 s" was the wait for a profile placed after the boot)
  };
  PassEnd gPass;
@@ -192,7 +199,7 @@ index 6fc7f5b..dac055d 100644
  bool gFastNext;               // the next pass is a fast one (restartWait decides)
  ScanEntry gLastNet;           // the network of the last open port (a copy of the join's choice; its name is never logged)
  bool gLastNetValid;
-@@ -2931,6 +2937,7 @@ Ce gCe;
+@@ -2931,6 +2938,7 @@ Ce gCe;
  HttRx gHtt;                         // the receive rings and their buffers (P23), out of the same window
  bool gHttPlanned;
  Dp gDp;                             // level 8: the data path's rings (WifiDp.h), out of the same window
@@ -200,7 +207,7 @@ index 6fc7f5b..dac055d 100644
  bool gDpPlanned;
  Link gLink;
  volatile bool gLinkRunning;         // the ladder's thread is inside level 6 or 7: the power hook asks it to stop instead of racing
-@@ -3247,7 +3254,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
+@@ -3247,7 +3255,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
      step = linkRun(gLink, nowMs());
      // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
      // and dropped (nothing is associated yet).
@@ -210,7 +217,21 @@ index 6fc7f5b..dac055d 100644
      if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {   // MHI still carries the firmware's health while the copy engine runs
        note("level 6: the chip reported a system error or its crash dump environment during %s", linkStepName(step));
        gChipDead = true;
-@@ -3731,6 +3739,45 @@ int sysctlNativeBoot(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+@@ -3275,6 +3284,13 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
+        "%u scan channel(s), %u radio(s), chain mask %#x, %u memory request(s)",
+        gLink.caps.rfChains, gLink.caps.boardId, gLink.caps.htCaps, gLink.caps.vhtCaps, gLink.caps.heRadio.vht5,
+        gLink.caps.sysCaps, gLink.caps.scanChannels, gLink.caps.supportedMacs, gLink.caps.chainMask, gLink.caps.memRequests);
++  if (gLink.caps.ehtRadio.ext2Seen) {
++    const EhtRadio &er = gLink.caps.ehtRadio;
++    note("level 6: EHT probe (read-only EXT2): mac_phy_ext=%u words=%u hw_mode=%u phy=%u bands=%#x fw_eht=%u "
++         "mac5=%#x/%#x phy5=%#x/%#x/%#x mcs_ext=%#x",
++         er.macPhyExtFound ? 1u : 0u, er.macPhyExtWords, er.hwMode, er.phyId, er.bands, er.fwSupportsEht ? 1u : 0u,
++         er.mac5[0], er.mac5[1], er.phy5[0], er.phy5[1], er.phy5[2], er.suppMcsExt5);
++  }
+   if (gLink.ready.seen) {
+     char mac[24] = {};
+     ScanEntry asAddress;
+@@ -3731,6 +3747,69 @@ int sysctlNativeBoot(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  }
  struct sysctl_oid gOidNativeBoot;
  
@@ -253,10 +274,34 @@ index 6fc7f5b..dac055d 100644
 +}
 +struct sysctl_oid gOidTxOpt;
 +
++int sysctlEhtCaps(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  const EhtRadio er = gLink.caps.ehtRadio;
++  uint32_t ehtAps = 0;
++  const ScanEntry *entries = __atomic_load_n(&gLink.scan.entries, __ATOMIC_ACQUIRE);
++  const uint32_t cap = __atomic_load_n(&gLink.scan.capacity, __ATOMIC_ACQUIRE);
++  const uint32_t cnt = __atomic_load_n(&gLink.scan.count, __ATOMIC_ACQUIRE);
++  const uint32_t n = cnt < cap ? cnt : cap;
++  if (entries) {
++    for (uint32_t i = 0; i < n; ++i) {
++      if (entries[i].eht.seen) ++ehtAps;
++    }
++  }
++  char line[384];
++  snprintf(line, sizeof line,
++           "ext2=%u mac_phy_ext=%u words=%u hw_mode=%u phy=%u bands=%#x fw_eht=%u "
++           "mac5=%#x,%#x phy5=%#x,%#x,%#x mcs_ext=%#x svc_ext=%u:%#x,%#x,%#x,%#x eht_aps=%u",
++           er.ext2Seen ? 1u : 0u, er.macPhyExtFound ? 1u : 0u, er.macPhyExtWords, er.hwMode, er.phyId, er.bands,
++           er.fwSupportsEht ? 1u : 0u, er.mac5[0], er.mac5[1], er.phy5[0], er.phy5[1], er.phy5[2], er.suppMcsExt5,
++           er.svcExtWordCount, er.svcExtWords[0], er.svcExtWords[1], er.svcExtWords[2], er.svcExtWords[3], ehtAps);
++  return SYSCTL_OUT(req, line, strlen(line) + 1);
++}
++struct sysctl_oid gOidEhtCaps;
++
  }  // namespace
  
  // The Apple80211 front end lives in Sm8750WifiEthernet.cpp.  SET 20 is parsed there
-@@ -3892,6 +3939,32 @@ void registerPsSysctl()
+@@ -3892,6 +3971,44 @@ void registerPsSysctl()
    gOidPs.oid_version = SYSCTL_OID_VERSION;
    gOidPs.oid_refcnt = 0;
    sysctl_register_oid(&gOidPs);
@@ -286,10 +331,22 @@ index 6fc7f5b..dac055d 100644
 +  gOidTxOpt.oid_version = SYSCTL_OID_VERSION;
 +  gOidTxOpt.oid_refcnt = 0;
 +  sysctl_register_oid(&gOidTxOpt);
++  gOidEhtCaps.oid_parent = &sysctl__machdep_children;
++  gOidEhtCaps.oid_number = OID_AUTO;
++  gOidEhtCaps.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
++  gOidEhtCaps.oid_arg1 = nullptr;
++  gOidEhtCaps.oid_arg2 = 0;
++  gOidEhtCaps.oid_name = "sm8750_wifi_eht_caps";
++  gOidEhtCaps.oid_handler = sysctlEhtCaps;
++  gOidEhtCaps.oid_fmt = "A";
++  gOidEhtCaps.oid_descr = "Sm8750Wifi read-only 802.11be (EHT) firmware EXT2 & scanned AP capability summary";
++  gOidEhtCaps.oid_version = SYSCTL_OID_VERSION;
++  gOidEhtCaps.oid_refcnt = 0;
++  sysctl_register_oid(&gOidEhtCaps);
  }
  
  void registerJoinSysctl()
-@@ -4318,8 +4391,8 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
+@@ -4318,8 +4435,8 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
             : "level 7: the peer's association not confirmed within %u ms (the join goes on)", b);
      return;
    case kStaRepKickoutKept:
@@ -300,11 +357,12 @@ index 6fc7f5b..dac055d 100644
      return;
    case kStaRepDisconnect:
      note("level 7: the association ended: %s, reason %u (%s), %u ms after the station came up", staDisconnectName(a), b,
-@@ -4408,11 +4481,56 @@ IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, th
+@@ -4408,11 +4525,57 @@ IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, th
  sm8750_wifi_net_client gNetClient;
  sm8750_wifi_queue_handler gQueueHandler;
  uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
 +uint32_t gTxDirect, gTxFallback, gTxReapMid;
++uint32_t gTsoPackets, gTsoSegments, gTsoStalls, gTsoRejected;
  bool gNetAttached, gNetToldAny;
  int gNetToldState = SM8750_WIFI_LINK_DOWN;
  NetQueue gTxQueue;       // frames of en0 and EAPOL frames of the port, for the ladder's thread to send
@@ -357,27 +415,31 @@ index 6fc7f5b..dac055d 100644
  uint32_t netQueueAction(sm8750_wifi_queue_action action)
  {
    if (!gNetCallLock) return 0;
-@@ -4429,13 +4547,16 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+@@ -4429,13 +4592,18 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
    IOLockLock(gTxLock);
    const uint32_t depth = netQueueCount(gTxQueue), high = gTxQueue.highWater, stalls = gTxStalls, resumes = gTxResumes;
    const uint32_t budget = gTxBudget, buffers = gNoBuffer, ring = gRingFull;
 +  const uint32_t direct = gTxDirect, fallback = gTxFallback, reapMid = gTxReapMid;
++  const uint32_t tsoPkts = gTsoPackets, tsoSegs = gTsoSegments, tsoStalls = gTsoStalls, tsoRej = gTsoRejected;
    IOLockUnlock(gTxLock);
 -  char line[400];
 +  char line[512];
    snprintf(line, sizeof line, "depth=%u high_water=%u budget=%u no_buffer=%u ring_full=%u enobufs=%u "
 -           "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u", depth, high, budget,
-+           "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u "
-+           "tx_opt=%u tx_direct=%u tx_fallback=%u tx_reap_mid=%u", depth, high, budget,
-            buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
-            (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
+-           buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
+-           (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
 -           (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost);
++           "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u "
++           "tx_opt=%u tx_direct=%u tx_fallback=%u tx_reap_mid=%u tso_pkts=%u tso_segs=%u tso_stalls=%u tso_rej=%u",
++           depth, high, budget, buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes,
++           familyDrops, (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
 +           (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost,
-+           __atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE), direct, fallback, reapMid);
++           __atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE), direct, fallback, reapMid, tsoPkts, tsoSegs, tsoStalls,
++           tsoRej);
    return SYSCTL_OUT(req, line, strlen(line) + 1);
  }
  
-@@ -4916,6 +5037,26 @@ void portRegister()
+@@ -4916,6 +5084,26 @@ void portRegister()
    if (!gCtlRegistered) note("level 8: ctl_register refused it (%d): the WPA2 handshake has no way in", rc);
  }
  
@@ -404,7 +466,7 @@ index 6fc7f5b..dac055d 100644
  // ---- en0's side (Sm8750WifiEthernet's threads) ----
  void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbps = 0)
  {
-@@ -4925,6 +5066,7 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbp
+@@ -4925,6 +5113,7 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData, uint32_t rateMbp
    gNetLink.txData = txData;
    gNetLink.rateMbps = rateMbps;
    IOLockUnlock(gNetLock);
@@ -412,7 +474,7 @@ index 6fc7f5b..dac055d 100644
  }
  
  // en0's link, told on the ladder's thread (and once by the attach itself).
-@@ -4973,6 +5115,7 @@ extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client
+@@ -4973,6 +5162,7 @@ extern "C" int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client
    uint8_t mac[6];
    for (unsigned i = 0; i < 6; ++i) mac[i] = gNetLink.own[i];
    IOLockUnlock(gNetLock);
@@ -420,7 +482,7 @@ index 6fc7f5b..dac055d 100644
    client->link(client->ctx, state, mac, rateMbps);
    __atomic_store_n(&gNetToldState, state, __ATOMIC_RELEASE);
    IOLockUnlock(gNetCallLock);
-@@ -4990,26 +5133,41 @@ extern "C" void sm8750_wifi_net_detach(void *ctx)
+@@ -4990,26 +5180,41 @@ extern "C" void sm8750_wifi_net_detach(void *ctx)
      gNetClient = sm8750_wifi_net_client{};
    }
    IOLockUnlock(gNetLock);
@@ -471,7 +533,7 @@ index 6fc7f5b..dac055d 100644
    if (result == NetOffer::queued) wakeTx();
    if (result == NetOffer::retry) ++gTxStalls;
    IOLockUnlock(gTxLock);
-@@ -5026,8 +5184,8 @@ static int offerFrame(void *ctx, const uint8_t *header, uint32_t headerBytes, ui
+@@ -5026,8 +5231,8 @@ static int offerFrame(void *ctx, const uint8_t *header, uint32_t headerBytes, ui
  extern "C" int sm8750_wifi_net_send(const uint8_t *frame, uint32_t length)
  {
    if (!frame) return EMSGSIZE;
@@ -482,15 +544,13 @@ index 6fc7f5b..dac055d 100644
      return true;
    });
  }
-@@ -5039,14 +5197,27 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
+@@ -5039,15 +5244,161 @@ extern "C" int sm8750_wifi_net_send_mbuf(void *ctx, mbuf_t packet, uint32_t leng
      __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
      return EMSGSIZE;
    }
 -  uint8_t header[kNativeEapolHeaderBytes] = {};
 -  const uint32_t headerBytes = length < sizeof header ? length : uint32_t(sizeof header);
 -  if (mbuf_copydata(packet, 0, headerBytes, header) != 0) {
--    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
--    return EMSGSIZE;
 +  uint8_t headerBuf[kNativeEapolHeaderBytes] = {};
 +  const uint32_t headerBytes = length < sizeof headerBuf ? length : uint32_t(sizeof headerBuf);
 +  const size_t firstLen = mbuf_len(packet);
@@ -504,9 +564,7 @@ index 6fc7f5b..dac055d 100644
 +      return EMSGSIZE;
 +    }
 +    header = headerBuf;
-   }
--  return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
--    return mbuf_copydata(packet, 0, length, f.bytes) == 0;
++  }
 +  const bool singleSeg = firstData && !mbuf_next(packet) && firstLen >= length;
 +  return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](uint8_t *dst) {
 +    if (singleSeg) {
@@ -514,10 +572,147 @@ index 6fc7f5b..dac055d 100644
 +      return true;
 +    }
 +    return mbuf_copydata(packet, 0, length, dst) == 0;
-   });
++  });
++}
++
++extern "C" int sm8750_wifi_net_send_tso_mbuf(void *ctx, mbuf_t packet, uint32_t length, uint32_t mss, int ipv6,
++                                             int can_retry)
++{
++  if (!ctx || !packet) return EINVAL;
++  if (!gNetLock || !gTxLock) return ENETDOWN;
++  uint8_t origHdr[kTsoMaxHeaderBytes] = {};
++  const uint32_t hdrAvail = length < sizeof origHdr ? length : uint32_t(sizeof origHdr);
++  if (hdrAvail < 54u || mbuf_copydata(packet, 0, hdrAvail, origHdr) != 0) {
++    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
++    return EMSGSIZE;
++  }
++  TsoPlan plan;
++  if (!tsoAnalyze(origHdr, hdrAvail, length, mss, ipv6 != 0, plan)) {
++    IOLockLock(gTxLock);
++    ++gTsoRejected;
++    IOLockUnlock(gTxLock);
+     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+     return EMSGSIZE;
+   }
+-  return offerFrame(ctx, header, headerBytes, length, can_retry != 0, csum_flags, [&](NetFrame &f) {
+-    return mbuf_copydata(packet, 0, length, f.bytes) == 0;
+-  });
++
++  const bool userAllowed = gUserControl.allowed(gUserControl.read());
++  const bool txOpt = __atomic_load_n(&gTxOptWanted, __ATOMIC_ACQUIRE) != 0;
++  IOLockLock(gTxLock);
++  const NetInterfaceTx tx = netTxGateCheck(gTxGate, userAllowed, ctx, origHdr,
++                                           hdrAvail < kNativeEapolHeaderBytes ? hdrAvail : kNativeEapolHeaderBytes,
++                                           plan.headerLen + plan.mss);
++  if (!tx.open || tx.traffic != NetTraffic::data) {
++    IOLockUnlock(gTxLock);
++    __atomic_add_fetch(&gNetSendDown, 1u, __ATOMIC_RELAXED);
++    return ENETDOWN;
++  }
++  const uint32_t used = netQueueCount(gTxQueue);
++  const uint32_t maxSlots = gTxQueue.slots > 1u ? (gTxQueue.slots - 1u) : 0u;
++  const uint32_t freeSlots = used < maxSlots ? (maxSlots - used) : 0u;
++  const uint32_t dataCap = netDataCapacity(gTxQueue);
++  const uint32_t freeData = gTxQueue.dataCount < dataCap ? (dataCap - gTxQueue.dataCount) : 0u;
++  // Never return retryable EAGAIN for a TSO burst that exceeds total usable queue capacity:
++  // retaining it would stall the output queue forever even after draining completely.
++  if (plan.segmentCount > maxSlots || plan.segmentCount > dataCap) {
++    ++gTsoRejected;
++    IOLockUnlock(gTxLock);
++    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
++    return EMSGSIZE;
++  }
++  if (freeSlots < plan.segmentCount || freeData < plan.segmentCount) {
++    ++gTxQueue.full;
++    if (can_retry && gTxQueue.slots >= 2u) {
++      gTxQueue.stalled = true;
++      ++gTxStalls;
++      ++gTsoStalls;
++      IOLockUnlock(gTxLock);
++      return EAGAIN;
++    }
++    IOLockUnlock(gTxLock);
++    __atomic_add_fetch(&gNetSendFull, 1u, __ATOMIC_RELAXED);
++    return ENOBUFS;
++  }
++
++  const uint32_t savedHead = gTxQueue.head;
++  const uint32_t savedDataCount = gTxQueue.dataCount;
++  const uint32_t savedQueued = gTxQueue.queued;
++  bool ok = true;
++  uint32_t committed = 0;
++  uint8_t segHdr[kTsoMaxHeaderBytes] = {};
++  for (uint32_t seg = 0; seg < plan.segmentCount; ++seg) {
++    uint32_t payOff = 0, payLen = 0, csumFlags = 0;
++    if (!tsoBuildSegmentHeader(plan, origHdr, seg, segHdr, payOff, payLen, csumFlags)) {
++      ok = false;
++      break;
++    }
++    const uint32_t segLen = uint32_t(plan.headerLen) + payLen;
++    NetFrame &f = gTxQueue.slot[gTxQueue.head];
++    f.dmaBuf = kNetDmaBufNone;
++    uint8_t *dst = f.bytes;
++    uint32_t bufIdx = 0;
++    bool usedDma = false;
++    if (txOpt && gTxGate.dmaReady) {
++      if (dpAllocTxBuf(gDp, bufIdx)) {
++        dst = gDp.tx[bufIdx].va;
++        usedDma = true;
++      } else {
++        ++gTxFallback;
++      }
++    }
++    memcpy(dst, segHdr, plan.headerLen);
++    if (mbuf_copydata(packet, payOff, payLen, dst + plan.headerLen) != 0) {
++      if (usedDma) dpReleaseTxBuf(gDp, bufIdx);
++      ok = false;
++      break;
++    }
++    f.dmaBuf = usedDma ? uint16_t(bufIdx) : kNetDmaBufNone;
++    f.length = uint16_t(segLen);
++    f.traffic = NetTraffic::data;
++    f.csumFlags = uint8_t(csumFlags & SM8750_WIFI_CSUM_MASK);
++    gTxQueue.head = (gTxQueue.head + 1u) % gTxQueue.slots;
++    ++gTxQueue.dataCount;
++    ++gTxQueue.queued;
++    ++committed;
++  }
++
++  if (!ok) {
++    // Roll back any staged DMA buffers and queue slots atomically.
++    uint32_t pos = savedHead;
++    for (uint32_t i = 0; i < committed; ++i) {
++      NetFrame &f = gTxQueue.slot[pos];
++      if (f.dmaBuf != kNetDmaBufNone) {
++        dpReleaseTxBuf(gDp, f.dmaBuf);
++        f.dmaBuf = kNetDmaBufNone;
++      }
++      pos = (pos + 1u) % gTxQueue.slots;
++    }
++    gTxQueue.head = savedHead;
++    gTxQueue.dataCount = savedDataCount;
++    gTxQueue.queued = savedQueued;
++    ++gTsoRejected;
++    IOLockUnlock(gTxLock);
++    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
++    return EMSGSIZE;
++  }
++
++  const uint32_t depthNow = netQueueCount(gTxQueue);
++  if (depthNow > gTxQueue.highWater) gTxQueue.highWater = depthNow;
++  ++gTsoPackets;
++  gTsoSegments += committed;
++  // wakeTx() only fires workKick() when depth == 1; a multi-segment TSO burst moves
++  // an empty queue directly to depth >= 2, so kick immediately whenever used == 0.
++  if (used == 0u) workKick();
++  else wakeTx();
++  IOLockUnlock(gTxLock);
++  __atomic_add_fetch(&gNetSendOk, committed, __ATOMIC_RELAXED);
++  return 0;
  }
  
-@@ -5365,7 +5536,7 @@ __attribute__((noinline)) void awdlShutdownBounded(IOService *owner, uint32_t ma
+ extern "C" void sm8750_wifi_enterprise_observe(uint32_t link_generation, uint64_t owner_id)
+@@ -5365,7 +5716,7 @@ __attribute__((noinline)) void awdlShutdownBounded(IOService *owner, uint32_t ma
        linkRun(gLink, now);
        if (gDpPlanned && gDp.programmed) {
          dpAwdlRx(gDp, true);
@@ -526,7 +721,7 @@ index 6fc7f5b..dac055d 100644
        }
        awdlTurn(owner, now);
        if (gAwdlBridge->state == AwdlState::Off) break;
-@@ -6203,6 +6374,7 @@ void level8Follow(uint64_t now)
+@@ -6203,6 +6554,7 @@ void level8Follow(uint64_t now)
      gL8.txUp = true;
      const HttPeerMap *peer = httPeerMapOf(gHtt, gLink.options.vdevId, gSta.bssid);
      if (gArgs.l8 & kL8Tx) dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
@@ -534,7 +729,7 @@ index 6fc7f5b..dac055d 100644
      if (staEnterpriseActive(gSta) && !gSta.authorized) {
        if (gProfileLock) {
          IOLockLock(gProfileLock);
-@@ -6223,6 +6395,7 @@ void level8Follow(uint64_t now)
+@@ -6223,6 +6575,7 @@ void level8Follow(uint64_t now)
      gL8.earlyEap.clear();
      gL8.linkUpTold = true;
      gL8.authorizedAt = now;
@@ -542,7 +737,7 @@ index 6fc7f5b..dac055d 100644
      gL8.disconnectGraceUntil = 0;
      gL8.disconnectGraceLogged = false;
      netLinkSnapshot(SM8750_WIFI_8021X_STATE_AUTHORIZED, true, gDp.txReady, phyMetrics(gSta.phy, gSta.choice.net).rateMbps);
-@@ -6247,12 +6420,8 @@ void level8Follow(uint64_t now)
+@@ -6247,12 +6600,8 @@ void level8Follow(uint64_t now)
               SM8750_WIFI_POST_JOIN_DISCONNECT_GRACE_MS,
               (unsigned long long)(now - gL8.authorizedAt));
        }
@@ -556,7 +751,7 @@ index 6fc7f5b..dac055d 100644
        if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
        return;
      }
-@@ -6263,7 +6432,7 @@ void level8Follow(uint64_t now)
+@@ -6263,7 +6612,7 @@ void level8Follow(uint64_t now)
      gL8.txUp = false;
      gL8.linkUpTold = false;
      gL8.lastReason = uint16_t(gSta.disconnectReason);
@@ -565,7 +760,7 @@ index 6fc7f5b..dac055d 100644
      IOLockLock(gNetLock);
      gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
      gNetLink.txEapol = false;
-@@ -6276,9 +6445,10 @@ void level8Follow(uint64_t now)
+@@ -6276,9 +6625,10 @@ void level8Follow(uint64_t now)
      gNetLink.joinGeneration = 0;
      gNetLink.rateMbps = 0;
      IOLockUnlock(gNetLock);
@@ -577,7 +772,7 @@ index 6fc7f5b..dac055d 100644
      IOLockUnlock(gTxLock);
      IOLockLock(gPortLock);
      netKeysReset(gKeys);
-@@ -6583,36 +6753,96 @@ void level8Requests(uint64_t now)
+@@ -6583,36 +6933,96 @@ void level8Requests(uint64_t now)
  // stay queued: the completions that make room come with an interrupt.
  void level8Transmit()
  {
@@ -702,7 +897,7 @@ index 6fc7f5b..dac055d 100644
    if (staged) dpFlushTx(gDp, gChipIo);
    if (resume) netQueueAction(SM8750_WIFI_TX_RESUME);
  }
-@@ -6691,26 +6921,33 @@ void level8Turn(uint64_t now)
+@@ -6691,26 +7101,33 @@ void level8Turn(uint64_t now)
            IOLockUnlock(gNetCallLock);
          });
      level8EarlyInput(batch);
@@ -741,7 +936,7 @@ index 6fc7f5b..dac055d 100644
    }
    staGroupFrames(gSta, gDp.st.groupRead - groupRead, gDp.st.groupMissed - groupMissed, gDp.st.groupMissedKey, now);
    level8Follow(now);
-@@ -6744,7 +6981,7 @@ void level8End(IOService *owner, uint64_t now)
+@@ -6744,7 +7161,7 @@ void level8End(IOService *owner, uint64_t now)
      gL8.txUp = false;
      gL8.saeArmedGeneration = 0;
      gSaeRelayDrained = 0;
@@ -750,7 +945,7 @@ index 6fc7f5b..dac055d 100644
      IOLockLock(gNetLock);
      gNetLink.state = SM8750_WIFI_8021X_STATE_IDLE;
      gNetLink.txEapol = false;
-@@ -6757,13 +6994,12 @@ void level8End(IOService *owner, uint64_t now)
+@@ -6757,13 +7174,12 @@ void level8End(IOService *owner, uint64_t now)
      gNetLink.joinGeneration = 0;
      gNetLink.rateMbps = 0;
      IOLockUnlock(gNetLock);
@@ -766,7 +961,7 @@ index 6fc7f5b..dac055d 100644
    IOLockLock(gPortLock);
    netKeysReset(gKeys);
    netSaeAuthReset(gSaePortAuth);
-@@ -7277,6 +7513,7 @@ __attribute__((noinline)) void ladderReset()
+@@ -7277,6 +7693,7 @@ __attribute__((noinline)) void ladderReset()
    renew(gCe);
    renew(gHtt);
    gHttPlanned = false;
@@ -774,7 +969,7 @@ index 6fc7f5b..dac055d 100644
    renew(gDp);
    gDpPlanned = false;
    linkReset(gLink);
-@@ -7732,6 +7969,14 @@ int level7(IOService *owner)
+@@ -7732,6 +8149,14 @@ int level7(IOService *owner)
      if (generation == request.generation && !stopping)
        recordAppleJoin(generation, staAppleAssociateResult(gSta), nowMs());
      if (gArgs.level >= 8) level8Turn(now);
@@ -789,7 +984,7 @@ index 6fc7f5b..dac055d 100644
      // The root-only profile file, read by the kext itself while the join waits (a RAM probe's Data may have no helper): when
      // there is one, it is the profile's source (§13.2); the sysctl is the way in without one.
      if (!gSta.profileSet && gArgs.l7file && gSta.step == kStaProfileWait && now >= nextFileTry && gProfileLock) {
-@@ -7806,6 +8051,8 @@ int level7(IOService *owner)
+@@ -7806,6 +8231,8 @@ int level7(IOService *owner)
      IOLockUnlock(gPortLock);
    }
    if (userStopped) {
@@ -798,7 +993,7 @@ index 6fc7f5b..dac055d 100644
      if (gUserControl.radioStop()) stoppedOnRequest = true;
      // A power cycle is acknowledged only after physical power down. A
      // station leave completes here, before any new profile is allowed to run.
-@@ -7825,6 +8072,10 @@ int level7(IOService *owner)
+@@ -7825,6 +8252,10 @@ int level7(IOService *owner)
    }
    // Keep AWDL WMI event delivery active across rejoinWait() and awdlShutdownBounded() without touching finished gSta.
    gLink.hook = gArgs.level >= 8 ? awdlOnlyHook : nullptr;
@@ -809,7 +1004,7 @@ index 6fc7f5b..dac055d 100644
    if (!why && !stoppedOnRequest && joinRequest().nativeOwner) {
      bool rearmed = false;
      if (notOurs && gArgs.level >= 8 && gArgs.rejoin && rejoinStep < 3 && gProfileLock) {
-@@ -8386,7 +8637,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
+@@ -8386,7 +8817,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
    PassEnd &e = gPass;
    e.pass = pass;
    e.level = 0;
@@ -818,7 +1013,7 @@ index 6fc7f5b..dac055d 100644
    e.fast = pass > 1 && gFastNext;
    e.fastJoinFailed = false;
    e.level7At = 0;
-@@ -8656,6 +8907,9 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
+@@ -8656,6 +9087,9 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
    } else if (e.failed && e.fastJoinFailed) {
      next = kNextFailure;
      why = "the fast join did not open the port";
@@ -828,7 +1023,7 @@ index 6fc7f5b..dac055d 100644
    } else if (e.failed) {
      next = kNextFailure;
      why = e.level == 7 ? "level 7 failed (the link to the firmware stopped)" : "a level failed";
-@@ -8779,17 +9033,10 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
+@@ -8779,17 +9213,10 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
    // The restart.
    __atomic_add_fetch(&gRestarts, 1u, __ATOMIC_RELEASE);
    if (woke || userRestart) {
@@ -847,7 +1042,7 @@ index 6fc7f5b..dac055d 100644
      if (userRestart) {
        setProperty("sm8750-wifi-user-radio", "on: firmware restarting");
        note("Sm8750WifiPowerLifecycleV1 radio on: clean firmware restart");
-@@ -8800,6 +9047,14 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
+@@ -8800,6 +9227,14 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
      else ++gRestartsFail;
      gRestartWhy = why;
    }
@@ -863,10 +1058,24 @@ index 6fc7f5b..dac055d 100644
    // one that failed to open it; a failed level, or that, restarts with the scans.
    gFastNext = !joinRequest().nativeOwner && gArgs.fastRestart && gLastNetValid &&
 diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
-index aa272dd..89f77a8 100644
+index aa272dd..05b7a33 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
-@@ -105,6 +105,9 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+@@ -49,6 +49,13 @@ extern "C" uint64_t proc_uniqueid(proc_t);
+ extern "C" int sm8750_kev_post_msg(struct kev_msg *) __asm__("_kev_post_msg");
+ // kpi_interface.h's KERNEL_PRIVATE setter (Private.exports).
+ extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
++// XNU dlil_attach_filter (bsd/net/dlil.c): iflt_attach hardcodes flags=0 (missing DLIL_IFF_TSO=0x1),
++// which increments ifp->if_flt_no_tso_count and unconditionally disables TCP TF_TSO even for an
++// ioctl+event-only filter (iff_input=nullptr, iff_output=nullptr). Passing DLIL_IFF_TSO |
++// DLIL_IFF_INTERNAL (matching bsd/net/if_bridge.c) keeps TSO eligible and detaches symmetrically.
++extern "C" errno_t sm8750_dlil_attach_filter(ifnet_t interface, const struct iff_filter *filter,
++                                             interface_filter_t *filter_ref, uint32_t flags)
++    __asm__("_dlil_attach_filter");
+ // IONetworkInterface::setInterfaceSubType(unsigned int), a non-virtual member exported by the 27.3 IONetworkingFamily and absent
+ // from the SDK's header: called with the interface as its object (x0) and the subfamily (w1); true when it took the value
+ // (the interface not yet attached to the network stack).
+@@ -105,6 +112,9 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
    uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
    sm8750wifi::a80211::ScanEnds fScanEnds;   // the scans' ends owed and the lists published (guarded by fLock): the
                                             // association tick posts them
@@ -876,7 +1085,7 @@ index aa272dd..89f77a8 100644
    uint64_t fRadioAskAt = 0;                 // mach_continuous_time of the last ask of the radio (the log)
    unsigned long fOtherSeen[16] = {};
    unsigned fOtherCount = 0;
-@@ -132,10 +135,11 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+@@ -132,10 +142,11 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
    void syncDriverAvailable(bool force, const char *why);
    void waitAssociationOutcome(bool enterprise);
    void scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t serial);
@@ -890,7 +1099,7 @@ index aa272dd..89f77a8 100644
    void noteIdentity(const char *why);
    void setOverride(bool on, bool onInterface);
    void applyInterfaceBinding(bool on);
-@@ -145,19 +149,31 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+@@ -145,19 +156,31 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
    void applyGrant(bool on);
  
    // Armed only while the driver runs, and counted: stop() waits for every call to be out of its callback (review F4).
@@ -926,7 +1135,7 @@ index aa272dd..89f77a8 100644
      {
        __atomic_fetch_add(&self->fCallsInside, 1u, __ATOMIC_ACQ_REL);
        __atomic_fetch_sub(&self->fCallsArmed, 1u, __ATOMIC_ACQ_REL);
-@@ -192,11 +208,14 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+@@ -192,11 +215,14 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
                       uint32_t type, int32_t value, IOReturn result);
    static int sysctlUc(struct sysctl_oid *, void *, int, struct sysctl_req *req);
    static int sysctlGaps(struct sysctl_oid *, void *, int, struct sysctl_req *req);
@@ -942,7 +1151,7 @@ index aa272dd..89f77a8 100644
    // The country generation (sm8750_wifi_country) COUNTRY_CODE_CHANGED was last posted for; guarded by fLock
    uint32_t fCountryPosted = 0;
    bool fCountryPostedValid = false;
-@@ -255,7 +274,7 @@ void note80211(const char *fmt, ...)
+@@ -255,7 +281,7 @@ void note80211(const char *fmt, ...)
  IOSimpleLock *gA80211Gate;             // guards the two words below
  Sm8750Wifi80211 *gA80211;               // retained while set
  unsigned gA80211Busy;                  // handlers inside the gate
@@ -951,7 +1160,7 @@ index aa272dd..89f77a8 100644
  
  // The driver for a sysctl handler, retained for the call (nullptr once the unregister has closed the gate).
  Sm8750Wifi80211 *a80211Enter()
-@@ -346,6 +365,16 @@ bool registerAcceptSysctl(Sm8750Wifi80211 *self)
+@@ -346,6 +372,16 @@ bool registerAcceptSysctl(Sm8750Wifi80211 *self)
    gA80211GapsOid.oid_descr = "Sm8750Wifi80211's 207/51 gap fixes (bit 0 CHANNELS_INFO, bit 1 COUNTRY_CODE)";
    gA80211GapsOid.oid_version = SYSCTL_OID_VERSION;
    sysctl_register_oid(&gA80211GapsOid);
@@ -968,7 +1177,7 @@ index aa272dd..89f77a8 100644
    return true;
  }
  // The gate closed, every handler inside it waited for, then the retain given back: after this the driver may be freed.
-@@ -355,6 +384,7 @@ void unregisterAcceptSysctl()
+@@ -355,6 +391,7 @@ void unregisterAcceptSysctl()
    sysctl_unregister_oid(&gA80211UcOid);
    sysctl_unregister_oid(&gA80211ShengOid);
    sysctl_unregister_oid(&gA80211GapsOid);
@@ -976,7 +1185,7 @@ index aa272dd..89f77a8 100644
    if (!gA80211Gate) return;
    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gA80211Gate);
    Sm8750Wifi80211 *self = gA80211;
-@@ -434,6 +464,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
+@@ -434,6 +471,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
    if (PE_parse_boot_argn("sm8750-wifi-apple80211-accept", &accept, sizeof accept)) fState->accept = accept;
    uint32_t gaps = kGapDefault;
    if (PE_parse_boot_argn("sm8750-wifi-apple80211-gaps", &gaps, sizeof gaps)) fState->gaps = gaps & kGapAll;
@@ -985,7 +1194,7 @@ index aa272dd..89f77a8 100644
    // The UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): what their hardware-verified macOS-27.3 en0 binding
    // does that ours does not, each its own A/B on this one front end. The medium bit was already applied where the dictionary
    // is published (Sm8750WifiEthernet::start read the same argument); the grant is installed during interface configuration.
-@@ -475,6 +507,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
+@@ -475,6 +514,8 @@ bool Sm8750Wifi80211::start(IOService *provider)
    note80211("sheng mode %#x (machdep.sm8750_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, "
              "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B)",
              unsigned(fState->sheng));
@@ -994,7 +1203,21 @@ index aa272dd..89f77a8 100644
    // The interface registers at the boot, long before configd names it; the network stack registers it again once it has
    // attached it under its BSD name (IONetworkStack::attachNetworkInterfaceToBSD). Each publication runs the attach step,
    // which goes on once the ifnet is there.
-@@ -789,6 +823,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+@@ -518,8 +559,12 @@ void Sm8750Wifi80211::attachStep()
+   filter.iff_event = &Sm8750Wifi80211::filterEvent;
+   filter.iff_ioctl = &Sm8750Wifi80211::filterIoctl;
+   filter.iff_detached = &Sm8750Wifi80211::filterDetached;
++  // Apply boot-requested TSO offload once ifnet exists (start() runs before BSD attach).
++  syncTsoOffloadIfEnabled();
+   retain();   // the filter's reference, given back in filterDetached
+-  const errno_t e = iflt_attach(ifp, &filter, &fFilter);
++  constexpr uint32_t kDlilIffTso = 0x01u;
++  constexpr uint32_t kDlilIffInternal = 0x02u;
++  const errno_t e = sm8750_dlil_attach_filter(ifp, &filter, &fFilter, kDlilIffTso | kDlilIffInternal);
+   if (e) {
+     fFilter = nullptr;
+     release();
+@@ -789,6 +834,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
          note80211("Sm8750WifiSET20SourceV1 accepted caller=%s", !strcmp(caller, "airportd") ? "airportd" : "other");
          waitAssociationOutcome(enterprise);
          syncAssociation(true);
@@ -1002,7 +1225,7 @@ index aa272dd..89f77a8 100644
        }
      } else if (a.error) {
        if (a.associationHeaderValid) {
-@@ -811,7 +846,10 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+@@ -811,7 +857,10 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
      memcpy(was, fState->country, sizeof was);
      IOLockUnlock(fLock);
      a.error = sm8750_wifi_set_country(a.country);
@@ -1014,7 +1237,7 @@ index aa272dd..89f77a8 100644
      note80211("%s: Sm8750WifiCountryV1 SET51 %s (was %s) -> %d (%s)", fIfName, a.country, was, a.error,
                !a.error ? "the firmware's regulatory event confirmed it" : a.error == EINVAL ? "the firmware refused it"
                : a.error == ETIMEDOUT ? "no answer in time: the radio keeps its domain" : a.error == ENXIO ? "the radio is not up"
-@@ -824,6 +862,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
+@@ -824,6 +873,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
      if (powerSetAccepted)
        note80211("Sm8750WifiPowerAckV2 SET19 %s accepted: coherent power notification", a.powerOn ? "on" : "off");
      syncAssociation(true, powerSetAccepted);
@@ -1022,7 +1245,7 @@ index aa272dd..89f77a8 100644
    }
    if (a.effects & kDoVirtualIfCreate) {
      a.error = sm8750_wifi_airlink_request_create(fIfName, a.virtualIfMac, a.virtualIfRole);
-@@ -1083,13 +1122,14 @@ void Sm8750Wifi80211::scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t
+@@ -1083,13 +1133,14 @@ void Sm8750Wifi80211::scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t
    IOLockLock(fLock);
    scanEndOwed(fScanEnds, kind, serial);
    IOLockUnlock(fLock);
@@ -1038,7 +1261,7 @@ index aa272dd..89f77a8 100644
  {
    int result = 0;
    uint32_t published = 0;
-@@ -1105,6 +1145,7 @@ void Sm8750Wifi80211::radioScanEnds()
+@@ -1105,6 +1156,7 @@ void Sm8750Wifi80211::radioScanEnds()
    const bool power = fState->power;
    const uint32_t networks = fState->scan.count;
    IOLockUnlock(fLock);
@@ -1046,7 +1269,7 @@ index aa272dd..89f77a8 100644
    if (changed && power) postEvent(sm8750wifi::a80211::kEvScanCacheUpdated);
    if (!due) return;
    uint64_t ns = 0;
-@@ -1239,6 +1280,17 @@ void Sm8750Wifi80211::linkChanged(bool up)
+@@ -1239,6 +1291,17 @@ void Sm8750Wifi80211::linkChanged(bool up)
    // and completion events are kept coherent.
    (void)up;
    syncAssociation(true);
@@ -1064,7 +1287,7 @@ index aa272dd..89f77a8 100644
  }
  
  // Pull the supplicant's stable snapshot and turn changes into the kev stream
-@@ -1246,7 +1298,7 @@ void Sm8750Wifi80211::linkChanged(bool up)
+@@ -1246,7 +1309,7 @@ void Sm8750Wifi80211::linkChanged(bool up)
  // Ethernet personality live in a separate kext and have no callback ABI to
  // the apple80211 front end.  Polling also covers roam/rejoin and a firmware
  // initiated leave uniformly.
@@ -1073,7 +1296,7 @@ index aa272dd..89f77a8 100644
  {
    using namespace sm8750wifi::a80211;
    if (!fState || !fSyncLock) return;
-@@ -1304,6 +1356,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
+@@ -1304,6 +1367,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
              old.channel != next.channel ||
              old.phyKind != next.phyKind || old.bandwidthMhz != next.bandwidthMhz || old.rate != next.rate;
    IOLockUnlock(fLock);
@@ -1081,7 +1304,7 @@ index aa272dd..89f77a8 100644
    if (!emit) { IOLockUnlock(fSyncLock); return; }
    const int32_t quality = linkQuality(next.authorized, next.rssi);
    if (quality != fLinkQuality) {
-@@ -1333,10 +1386,27 @@ void Sm8750Wifi80211::associationTick(thread_call_param_t p, thread_call_param_t
+@@ -1333,10 +1397,27 @@ void Sm8750Wifi80211::associationTick(thread_call_param_t p, thread_call_param_t
    auto *self = static_cast<Sm8750Wifi80211 *>(p);
    Tick tick(self);
    if (!tick.run) return;
@@ -1113,7 +1336,7 @@ index aa272dd..89f77a8 100644
  }
  
  // sheng bit 0x20's answer, their if_ioctl form word for word (WifiNet.cpp:712-719): "the framework lists wireless interfaces
-@@ -1447,7 +1517,7 @@ void Sm8750Wifi80211::refreshRegulatoryCountry()
+@@ -1447,7 +1528,7 @@ void Sm8750Wifi80211::refreshRegulatoryCountry()
  // restart whose firmware kept another domain, an answer after its request's wait): GET 51 answers the new one, and airportd is
  // told once per change with COUNTRY_CODE_CHANGED (it clears its scan cache and reads the country again). The tick's first look
  // only takes the generation: the country airportd read at its start is no change.
@@ -1122,7 +1345,7 @@ index aa272dd..89f77a8 100644
  {
    char text[3] = {};
    uint32_t generation = 0;
-@@ -1458,6 +1528,7 @@ void Sm8750Wifi80211::countryChanged(bool force)
+@@ -1458,6 +1539,7 @@ void Sm8750Wifi80211::countryChanged(bool force)
    fCountryPosted = generation;
    fCountryPostedValid = true;
    IOLockUnlock(fLock);
@@ -1130,7 +1353,7 @@ index aa272dd..89f77a8 100644
    if (changed) refreshRegulatoryCountry();
    if (!post) return;
    postEvent(sm8750wifi::a80211::kEvCountryCodeChanged);
-@@ -1891,6 +1962,51 @@ int Sm8750Wifi80211::sysctlSheng(struct sysctl_oid *, void *, int, struct sysctl
+@@ -1891,6 +1973,51 @@ int Sm8750Wifi80211::sysctlSheng(struct sysctl_oid *, void *, int, struct sysctl
    return 0;
  }
  
@@ -1182,7 +1405,7 @@ index aa272dd..89f77a8 100644
  void Sm8750Wifi80211::report(const char *why)
  {
    IOLockLock(fLock);
-@@ -1936,17 +2052,21 @@ void Sm8750Wifi80211::reportTick(thread_call_param_t p, thread_call_param_t)
+@@ -1936,17 +2063,21 @@ void Sm8750Wifi80211::reportTick(thread_call_param_t p, thread_call_param_t)
    self->arm(self->fReportCall, kReportMs);
  }
  
@@ -1211,7 +1434,7 @@ index aa272dd..89f77a8 100644
      IOSleep(10);
    }
    note80211("a thread call was still armed or running after 5 s at the stop");
-@@ -1956,7 +2076,13 @@ void Sm8750Wifi80211::stop(IOService *provider)
+@@ -1956,7 +2087,13 @@ void Sm8750Wifi80211::stop(IOService *provider)
  {
    if (fPublished) fPublished->remove();   // no publication arms the attach step from here on
    fPublished = nullptr;
@@ -1227,22 +1450,479 @@ index aa272dd..89f77a8 100644
    fSysctl = false;
    quiesceCalls();
 diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
-index 2e64a1f..3f6c653 100644
+index 2e64a1f..559afe6 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
 +++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiEthernet.cpp
-@@ -195,7 +195,11 @@ void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t leng
-     ++self->fRxDrops;
+@@ -30,9 +30,11 @@
+ #include <IOKit/IOBSD.h>   // kIOBSDNameKey
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
++#include <sys/sysctl.h>
+ #include <sys/kpi_mbuf.h>
+ #include <net/kpi_interface.h>
+ #include <net/if.h>   // IFF_UP, IFF_RUNNING
++#include <sys/socket.h>
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"   // the family's headers mix anonymous enums
+ #define __PRIVATE_SPI__   // the shipped family uses IONetworkController's reserved slots 2-5
+@@ -42,6 +44,8 @@
+ #include <IOKit/network/IOBasicOutputQueue.h>
+ #pragma clang diagnostic pop
+ #include "Sm8750WifiNet.h"
++#include "WifiTso.h"
++#include "WifiLro.h"
+ #include "WifiApple80211.h"   // kSheng*: the UniXNU-sheng binding bits, read where the medium is chosen (below; the class
+                               // that acts on them is included at the end of this file)
+ 
+@@ -83,10 +87,23 @@ class Sm8750WifiEthernet : public IOEthernetController {
+   UInt64 fTxDown = 0, fTxSize = 0, fTxRefused = 0, fEnables = 0, fDisables = 0;
+   UInt32 fRxBatchCount = 0;
+   UInt64 fRxBatchBytes = 0;
++  uint32_t fTsoEnabled = 0;
++  uint32_t fLroEnabled = 0;
++  UInt64 fTsoFrames = 0;
++  IOLock *fTsoLock = nullptr;
++  sm8750wifi::LroState *fLro = nullptr;
+   int fLastRefusal = 0;
+   unsigned fRxLogged = 0;
+   void counters(const char *why);
++  void deliverRxFrame(const uint8_t *frame, uint32_t length, uint32_t csum_valid);
++  void applyTsoOffload(bool enable);
+ 
++ public:
++  static int sysctlTso(struct sysctl_oid *, void *, int, struct sysctl_req *req);
++  static int sysctlLro(struct sysctl_oid *, void *, int, struct sysctl_req *req);
++  static int sysctlOffload(struct sysctl_oid *, void *, int, struct sysctl_req *req);
++
++ private:
+   static void netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);
+   static void netFlush(void *ctx);
+   static void netLink(void *ctx, int state, const uint8_t *mac, uint32_t rate_mbps);
+@@ -100,6 +117,13 @@ class Sm8750WifiEthernet : public IOEthernetController {
+   // the hook for the sheng event pair.
+   virtual void linkChanged(bool) {}
+   void syncRunning(bool authorized, bool force = false);
++  void syncTsoOffloadIfEnabled()
++  {
++    if (fTsoLock) IOLockLock(fTsoLock);
++    const bool on = __atomic_load_n(&fTsoEnabled, __ATOMIC_ACQUIRE) != 0;
++    applyTsoOffload(on);
++    if (fTsoLock) IOLockUnlock(fTsoLock);
++  }
+   bool setMedium11(bool on11);
+ 
+   // The link's medium, for Sm8750Wifi80211 (the subclass included at the end of this file): the Ethernet one is always there,
+@@ -125,6 +149,14 @@ class Sm8750WifiEthernet : public IOEthernetController {
+   }
+   void free() override
+   {
++    if (fLro) {
++      IOFreeData(fLro, sizeof(sm8750wifi::LroState));
++      fLro = nullptr;
++    }
++    if (fTsoLock) {
++      IOLockFree(fTsoLock);
++      fTsoLock = nullptr;
++    }
+     OSSafeReleaseNULL(fWorkLoop);
+     IOEthernetController::free();
+   }
+@@ -140,6 +172,7 @@ class Sm8750WifiEthernet : public IOEthernetController {
+   }
+   IOReturn enable(IONetworkInterface *) override
+   {
++    syncTsoOffloadIfEnabled();
+     runQueueOp(QueueOp::enable, 1);
+     ++fEnables;
+     note("the interface is brought up (enable %llu): the stack may send now%s", fEnables,
+@@ -163,7 +196,13 @@ class Sm8750WifiEthernet : public IOEthernetController {
+     *checksumMask = kChecksumIP | kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6;
+     return kIOReturnSuccess;
+   }
+-  UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
++  UInt32 getFeatures() const override
++  {
++    UInt32 features = kIONetworkFeatureNoBSDWait;
++    if (__atomic_load_n(&fTsoEnabled, __ATOMIC_ACQUIRE))
++      features |= kIONetworkFeatureTSOIPv4 | kIONetworkFeatureTSOIPv6;
++    return features;
++  }
+   UInt32 outputPacket(mbuf_t packet, void *) override { return sendPacket(packet, false); }
+   IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
+   IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
+@@ -184,20 +223,192 @@ void Sm8750WifiEthernet::counters(const char *why)
+        fTxRefused, fLastRefusal, fQueue ? fQueue->IOBasicOutputQueue::getDropCount() : 0, fRxFrames, fRxDrops);
+ }
+ 
+-// A received frame, on Sm8750Wifi's thread (serialized by Sm8750Wifi's gNetCallLock): into an mbuf of the family's input
+-// queue, flushed at poll end or before an EAPOL handoff by netFlush().
+-void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid)
++namespace {
++IOSimpleLock *gEthSysctlGate = nullptr;
++Sm8750WifiEthernet *gEthSysctlOwner = nullptr;
++unsigned gEthSysctlBusy = 0;
++struct sysctl_oid gOidWifiTso;
++struct sysctl_oid gOidWifiLro;
++struct sysctl_oid gOidWifiOffload;
++
++Sm8750WifiEthernet *ethSysctlEnter()
+ {
+-  auto *self = static_cast<Sm8750WifiEthernet *>(ctx);
+-  if (!self || !self->fInterface || !frame || length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) return;
+-  mbuf_t m = self->allocatePacket(length);
++  if (!gEthSysctlGate) return nullptr;
++  const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gEthSysctlGate);
++  Sm8750WifiEthernet *owner = gEthSysctlOwner;
++  if (owner) ++gEthSysctlBusy;
++  IOSimpleLockUnlockEnableInterrupt(gEthSysctlGate, s);
++  return owner;
++}
++
++void ethSysctlLeave()
++{
++  if (!gEthSysctlGate) return;
++  const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gEthSysctlGate);
++  if (gEthSysctlBusy) --gEthSysctlBusy;
++  IOSimpleLockUnlockEnableInterrupt(gEthSysctlGate, s);
++}
++
++void registerEthOffloadSysctls(Sm8750WifiEthernet *self)
++{
++  if (gEthSysctlGate) return;
++  gEthSysctlGate = IOSimpleLockAlloc();
++  if (!gEthSysctlGate) return;
++  self->retain();
++  gEthSysctlOwner = self;
++  gEthSysctlBusy = 0;
++  auto reg = [](struct sysctl_oid &oid, const char *name, int kind, const char *fmt, const char *descr,
++                int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *)) {
++    bzero(&oid, sizeof oid);
++    oid.oid_parent = &sysctl__machdep_children;
++    oid.oid_number = OID_AUTO;
++    oid.oid_kind = kind;
++    oid.oid_name = name;
++    oid.oid_handler = handler;
++    oid.oid_fmt = fmt;
++    oid.oid_descr = descr;
++    oid.oid_version = SYSCTL_OID_VERSION;
++    sysctl_register_oid(&oid);
++  };
++  reg(gOidWifiTso, "sm8750_wifi_tso", int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), "I",
++      "Sm8750WifiEthernet SW-assisted TSO (0 off, 1 on)", Sm8750WifiEthernet::sysctlTso);
++  reg(gOidWifiLro, "sm8750_wifi_lro", int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), "I",
++      "Sm8750WifiEthernet per-batch TCP LRO (0 off, 1 on)", Sm8750WifiEthernet::sysctlLro);
++  reg(gOidWifiOffload, "sm8750_wifi_offload", int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2), "A",
++      "Sm8750WifiEthernet TSO/LRO runtime counters", Sm8750WifiEthernet::sysctlOffload);
++}
++
++void unregisterEthOffloadSysctls()
++{
++  if (!gEthSysctlGate) return;
++  sysctl_unregister_oid(&gOidWifiTso);
++  sysctl_unregister_oid(&gOidWifiLro);
++  sysctl_unregister_oid(&gOidWifiOffload);
++  const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gEthSysctlGate);
++  Sm8750WifiEthernet *owner = gEthSysctlOwner;
++  gEthSysctlOwner = nullptr;
++  IOSimpleLockUnlockEnableInterrupt(gEthSysctlGate, s);
++  for (unsigned waited = 0; waited < 500; ++waited) {
++    const IOInterruptState inner = IOSimpleLockLockDisableInterrupt(gEthSysctlGate);
++    const unsigned busy = gEthSysctlBusy;
++    IOSimpleLockUnlockEnableInterrupt(gEthSysctlGate, inner);
++    if (!busy) break;
++    IOSleep(10);
++  }
++  IOSimpleLockFree(gEthSysctlGate);
++  gEthSysctlGate = nullptr;
++  if (owner) owner->release();
++}
++}  // namespace
++
++void Sm8750WifiEthernet::applyTsoOffload(bool enable)
++{
++  ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr;
++  if (!ifp) return;
++  const ifnet_offload_t cur = ifnet_offload(ifp);
++  const ifnet_offload_t next = enable ? (cur | IFNET_TSO_IPV4 | IFNET_TSO_IPV6)
++                                      : (cur & ~ifnet_offload_t(IFNET_TSO_IPV4 | IFNET_TSO_IPV6));
++  ifnet_set_offload(ifp, next);
++  // XNU kpi_interface.c requires IFNET_TSO_IPV4/IPV6 in if_hwassist before ifnet_set_tso_mtu() accepts the limit.
++  // XNU applies the TSO MTU to the IP packet length, while tsoAnalyze() bounds the full Ethernet frame (+14 B).
++  if (enable) {
++    const uint32_t tsoIpMax = sm8750wifi::kTsoMaxSuperFrame - 14u;
++    ifnet_set_tso_mtu(ifp, AF_INET, tsoIpMax);
++    ifnet_set_tso_mtu(ifp, AF_INET6, tsoIpMax);
++  }
++}
++
++int Sm8750WifiEthernet::sysctlTso(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  Sm8750WifiEthernet *self = ethSysctlEnter();
++  if (!self) return ENODEV;
++  int value = int(__atomic_load_n(&self->fTsoEnabled, __ATOMIC_ACQUIRE));
++  int err = SYSCTL_OUT(req, &value, sizeof value);
++  if (!err && req->newptr) {
++    int incoming = 0;
++    if (req->newlen != sizeof incoming) err = EINVAL;
++    else {
++      err = SYSCTL_IN(req, &incoming, sizeof incoming);
++      if (!err && incoming != 0 && incoming != 1) err = EINVAL;
++      if (!err) {
++        if (self->fTsoLock) IOLockLock(self->fTsoLock);
++        __atomic_store_n(&self->fTsoEnabled, uint32_t(incoming), __ATOMIC_RELEASE);
++        self->applyTsoOffload(incoming != 0);
++        if (self->fTsoLock) IOLockUnlock(self->fTsoLock);
++        note("machdep.sm8750_wifi_tso=%d (max %u B)", incoming, sm8750wifi::kTsoMaxSuperFrame);
++      }
++    }
++  }
++  ethSysctlLeave();
++  return err;
++}
++
++int Sm8750WifiEthernet::sysctlLro(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  Sm8750WifiEthernet *self = ethSysctlEnter();
++  if (!self) return ENODEV;
++  int value = int(__atomic_load_n(&self->fLroEnabled, __ATOMIC_ACQUIRE));
++  int err = SYSCTL_OUT(req, &value, sizeof value);
++  if (!err && req->newptr) {
++    int incoming = 0;
++    if (req->newlen != sizeof incoming) err = EINVAL;
++    else {
++      err = SYSCTL_IN(req, &incoming, sizeof incoming);
++      if (!err && incoming != 0 && incoming != 1) err = EINVAL;
++      if (!err) {
++        __atomic_store_n(&self->fLroEnabled, uint32_t(incoming), __ATOMIC_RELEASE);
++        note("machdep.sm8750_wifi_lro=%d (max %u B / %u segs)", incoming, sm8750wifi::kLroMaxFrame,
++             sm8750wifi::kLroMaxSegments);
++      }
++    }
++  }
++  ethSysctlLeave();
++  return err;
++}
++
++int Sm8750WifiEthernet::sysctlOffload(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  Sm8750WifiEthernet *self = ethSysctlEnter();
++  if (!self) return ENODEV;
++  sm8750wifi::LroCounters lc;
++  if (self->fLro) lc = self->fLro->stats;
++  ifnet_t ifp = self->fInterface ? self->fInterface->getIfnet() : nullptr;
++  uint32_t hwassist = ifp ? uint32_t(ifnet_offload(ifp)) : 0u;
++  u_int32_t v4Mtu = 0, v6Mtu = 0;
++  if (ifp) {
++    ifnet_get_tso_mtu(ifp, AF_INET, &v4Mtu);
++    ifnet_get_tso_mtu(ifp, AF_INET6, &v6Mtu);
++  }
++  char line[320];
++  snprintf(line, sizeof line,
++           "tso=%u lro=%u tso_frames=%llu lro_in=%llu lro_out=%llu lro_merged=%llu lro_flushes=%llu lro_bypass=%llu "
++           "hwassist=%#x v4mtu=%u v6mtu=%u",
++           __atomic_load_n(&self->fTsoEnabled, __ATOMIC_ACQUIRE),
++           __atomic_load_n(&self->fLroEnabled, __ATOMIC_ACQUIRE),
++           (unsigned long long)__atomic_load_n(&self->fTsoFrames, __ATOMIC_RELAXED),
++           (unsigned long long)lc.inFrames, (unsigned long long)lc.outFrames,
++           (unsigned long long)lc.mergedFrames, (unsigned long long)lc.flushes,
++           (unsigned long long)lc.bypassFrames, hwassist, unsigned(v4Mtu), unsigned(v6Mtu));
++  const int err = SYSCTL_OUT(req, line, strlen(line) + 1);
++  ethSysctlLeave();
++  return err;
++}
++
++void Sm8750WifiEthernet::deliverRxFrame(const uint8_t *frame, uint32_t length, uint32_t csum_valid)
++{
++  if (!fInterface || !frame || length < 14 || length > sm8750wifi::kLroMaxFrame) return;
++  mbuf_t m = allocatePacket(length);
+   if (!m) {
+-    ++self->fRxDrops;
++    ++fRxDrops;
      return;
    }
 -  if (mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
+-    self->freePacket(m);
+-    ++self->fRxDrops;
 +  // allocatePacket(length) returns a single contiguous mbuf with length already set for length <= MCLBYTES (2048);
 +  // copy directly into mbuf_data() on the common single-cluster path and fall back to mbuf_copyback() otherwise.
 +  if (!mbuf_next(m) && mbuf_len(m) >= length && mbuf_data(m)) {
 +    memcpy(mbuf_data(m), frame, length);
 +  } else if (mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
-     self->freePacket(m);
-     ++self->fRxDrops;
++    freePacket(m);
++    ++fRxDrops;
      return;
+   }
+   if (csum_valid) {
+@@ -207,33 +418,58 @@ void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t leng
+     if (csum_valid & SM8750_WIFI_CSUM_UDP4) validMask |= kChecksumUDP;
+     if (csum_valid & SM8750_WIFI_CSUM_TCP6) validMask |= kChecksumTCPIPv6;
+     if (csum_valid & SM8750_WIFI_CSUM_UDP6) validMask |= kChecksumUDPIPv6;
+-    if (validMask) self->setChecksumResult(m, kChecksumFamilyTCPIP, validMask, validMask);
++    if (validMask) setChecksumResult(m, kChecksumFamilyTCPIP, validMask, validMask);
+   }
+-  const UInt32 submitted = self->fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
++  const UInt32 submitted = fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
+   if (submitted) {
+-    const UInt64 bytes = self->fRxBatchBytes + length;
+-    self->fRxBatchCount = 0;
+-    self->fRxBatchBytes = 0;
+-    if (ifnet_t ifp = self->fInterface->getIfnet()) {
++    const UInt64 bytes = fRxBatchBytes + length;
++    fRxBatchCount = 0;
++    fRxBatchBytes = 0;
++    if (ifnet_t ifp = fInterface->getIfnet()) {
+       if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+         ifnet_stat_increment_in(ifp, submitted, bytes, 0);
+     }
+   } else {
+-    ++self->fRxBatchCount;
+-    self->fRxBatchBytes += length;
++    ++fRxBatchCount;
++    fRxBatchBytes += length;
+   }
+-  ++self->fRxFrames;
+-  if (self->fRxLogged < 6) {
+-    ++self->fRxLogged;
+-    note("in: frame %llu, %u bytes, type %#06x, %s", self->fRxFrames, length, unsigned(frame[12] << 8 | frame[13]),
++  ++fRxFrames;
++  if (fRxLogged < 6) {
++    ++fRxLogged;
++    note("in: frame %llu, %u bytes, type %#06x, %s", fRxFrames, length, unsigned(frame[12] << 8 | frame[13]),
+          (frame[0] & 1) ? "group addressed" : "to us");
+   }
+ }
+ 
++// A received frame, on Sm8750Wifi's thread (serialized by Sm8750Wifi's gNetCallLock): into an mbuf of the family's input
++// queue, flushed at poll end or before an EAPOL handoff by netFlush().
++void Sm8750WifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid)
++{
++  auto *self = static_cast<Sm8750WifiEthernet *>(ctx);
++  if (!self || !self->fInterface || !frame || length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) return;
++  auto emit = [self](const uint8_t *buf, uint32_t len, uint32_t csum) {
++    self->deliverRxFrame(buf, len, csum);
++  };
++  if (self->fLro && __atomic_load_n(&self->fLroEnabled, __ATOMIC_ACQUIRE)) {
++    sm8750wifi::lroInput(*self->fLro, frame, length, csum_valid, emit);
++    return;
++  }
++  if (self->fLro && sm8750wifi::lroHasPending(*self->fLro)) {
++    sm8750wifi::lroFlushAll(*self->fLro, emit);
++  }
++  self->deliverRxFrame(frame, length, csum_valid);
++}
++
+ void Sm8750WifiEthernet::netFlush(void *ctx)
+ {
+   auto *self = static_cast<Sm8750WifiEthernet *>(ctx);
+-  if (!self || !self->fInterface || !self->fRxBatchCount) return;
++  if (!self || !self->fInterface) return;
++  if (self->fLro && sm8750wifi::lroHasPending(*self->fLro)) {
++    sm8750wifi::lroFlushAll(*self->fLro, [self](const uint8_t *buf, uint32_t len, uint32_t csum) {
++      self->deliverRxFrame(buf, len, csum);
++    });
++  }
++  if (!self->fRxBatchCount) return;
+   const UInt32 submitted = self->fInterface->flushInputQueue();
+   const UInt64 bytes = self->fRxBatchBytes;
+   self->fRxBatchCount = 0;
+@@ -253,6 +489,9 @@ void Sm8750WifiEthernet::netLink(void *ctx, int state, const uint8_t *mac, uint3
+   if (!self) return;
+   if (state != SM8750_WIFI_LINK_DOWN && state != SM8750_WIFI_LINK_DATA && state != SM8750_WIFI_LINK_EAP)
+     state = SM8750_WIFI_LINK_DOWN;
++  if (state == SM8750_WIFI_LINK_DOWN && self->fLro && sm8750wifi::lroHasPending(*self->fLro)) {
++    netFlush(self);
++  }
+   const bool queueOpen = state != SM8750_WIFI_LINK_DOWN;
+   const bool dataUp = state == SM8750_WIFI_LINK_DATA;
+   // The station takes en0's address unless a join profile names one of its own (WifiProfile.h, mac=); en0 then takes the
+@@ -379,8 +618,18 @@ IOReturn Sm8750WifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, vo
+ UInt32 Sm8750WifiEthernet::sendPacket(mbuf_t packet, bool queued)
+ {
+   const size_t length = mbuf_pkthdr_len(packet);
+-  uint32_t csumFlags = 0;
+-  if (length <= SM8750_WIFI_NET_FRAME_MAX) {
++  mbuf_tso_request_flags_t tsoFlags = 0;
++  u_int32_t tsoMss = 0;
++  mbuf_get_tso_requested(packet, &tsoFlags, &tsoMss);
++  const bool wantTso = (tsoFlags & (MBUF_TSO_IPV4 | MBUF_TSO_IPV6)) != 0 && tsoMss != 0;
++
++  int rc = EMSGSIZE;
++  if (wantTso) {
++    rc = sm8750_wifi_net_send_tso_mbuf(this, packet, uint32_t(length), tsoMss,
++                                       (tsoFlags & MBUF_TSO_IPV6) != 0 ? 1 : 0, queued ? 1 : 0);
++    if (!rc) __atomic_add_fetch(&fTsoFrames, 1u, __ATOMIC_RELAXED);
++  } else if (length <= SM8750_WIFI_NET_FRAME_MAX) {
++    uint32_t csumFlags = 0;
+     UInt32 demand = 0;
+     getChecksumDemand(packet, kChecksumFamilyTCPIP, &demand);
+     if (demand & kChecksumIP) csumFlags |= SM8750_WIFI_CSUM_IP4;
+@@ -388,10 +637,8 @@ UInt32 Sm8750WifiEthernet::sendPacket(mbuf_t packet, bool queued)
+     if (demand & kChecksumUDP) csumFlags |= SM8750_WIFI_CSUM_UDP4;
+     if (demand & kChecksumTCPIPv6) csumFlags |= SM8750_WIFI_CSUM_TCP6;
+     if (demand & kChecksumUDPIPv6) csumFlags |= SM8750_WIFI_CSUM_UDP6;
++    rc = sm8750_wifi_net_send_mbuf(this, packet, uint32_t(length), queued, csumFlags);
+   }
+-  const int rc = length <= SM8750_WIFI_NET_FRAME_MAX
+-                     ? sm8750_wifi_net_send_mbuf(this, packet, uint32_t(length), queued, csumFlags)
+-                     : EMSGSIZE;
+   if (queued && rc == EAGAIN) return kIOReturnOutputStall;  // only the family owns this mbuf
+   freePacket(packet);
+   if (!rc) {
+@@ -435,6 +682,13 @@ bool Sm8750WifiEthernet::start(IOService *provider)
+   uint32_t txErrno = 1;
+   if (!PE_parse_boot_argn("sm8750-wifi-txerr", &txErrno, sizeof txErrno)) txErrno = 1;
+   fTxErrno = txErrno != 0;
++  uint32_t tsoArg = 0, lroArg = 0;
++  PE_parse_boot_argn("sm8750-wifi-tso", &tsoArg, sizeof tsoArg);
++  PE_parse_boot_argn("sm8750-wifi-lro", &lroArg, sizeof lroArg);
++  __atomic_store_n(&fTsoEnabled, tsoArg ? 1u : 0u, __ATOMIC_RELEASE);
++  __atomic_store_n(&fLroEnabled, lroArg ? 1u : 0u, __ATOMIC_RELEASE);
++  if (!fTsoLock) fTsoLock = IOLockAlloc();
++  if (!fLro) fLro = static_cast<sm8750wifi::LroState *>(IOMallocZeroData(sizeof(sm8750wifi::LroState)));
+   // The address Sm8750Wifi gives its function (Sm8750Wifi::start always sets it), read before attachInterface publishes it.
+   if (OSData *mac = OSDynamicCast(OSData, provider->getProperty("local-mac-address")))
+     if (mac->getLength() == sizeof fAddress.bytes) memcpy(fAddress.bytes, mac->getBytesNoCopy(), sizeof fAddress.bytes);
+@@ -477,9 +731,11 @@ bool Sm8750WifiEthernet::start(IOService *provider)
+     note("cannot attach the interface");
+     return false;
+   }
++  syncTsoOffloadIfEnabled();
+   // IOBuiltin came from the provider's built-in property (IONetworkInterface::init); configd names the interface with the unit
+   // the provider reserves, and IOPrimaryInterface follows at that naming (IONetworkInterface::setUnitNumber).
+   fInterface->registerService(kIOServiceSynchronous);
++  registerEthOffloadSysctls(this);
+   // Sm8750Wifi's network boundary: from here its thread may hand frames and the link's state to this driver.
+   sm8750_wifi_net_client client;
+   bzero(&client, sizeof client);
+@@ -502,8 +758,13 @@ bool Sm8750WifiEthernet::start(IOService *provider)
+ 
+ void Sm8750WifiEthernet::stop(IOService *provider)
+ {
++  unregisterEthOffloadSysctls();
+   if (fAttached) sm8750_wifi_net_detach(this);   // returns when no callback of ours runs
+   fAttached = false;
++  if (fLro) {
++    IOFreeData(fLro, sizeof(sm8750wifi::LroState));
++    fLro = nullptr;
++  }
+   runQueueOp(QueueOp::link, SM8750_WIFI_LINK_DOWN);
+   counters("at the stop");
+   if (fInterface) {
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h
+index 7d065f9..bed9c02 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h
+@@ -77,6 +77,10 @@ int sm8750_wifi_net_attach_queue(const struct sm8750_wifi_net_client *client, sm
+ struct __mbuf;
+ /* Copies the mbuf without consuming it. EAGAIN lets IOBasicOutputQueue retain and retry it. */
+ int sm8750_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry, uint32_t csum_flags);
++/* Software-assisted TSO (GSO): atomically reserves all segment slots and segments a TCP super-frame directly into
++ * 1-copy DMA buffers without consuming `packet`. Returns EAGAIN if insufficient queue room (zero partial enqueue). */
++int sm8750_wifi_net_send_tso_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, uint32_t mss, int ipv6,
++                                  int can_retry);
+ /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
+ void sm8750_wifi_net_detach(void *ctx);
+ /* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
 index d198968..f7a4d8c 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
@@ -1356,6 +2036,28 @@ index 444b2cc..17bce4c 100644
    return wmiEnd(w);
  }
  
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDot11.h b/drivers/soc/wifi/Sm8750Wifi/WifiDot11.h
+index ed77623..0f3a3e3 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiDot11.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiDot11.h
+@@ -289,6 +289,8 @@ struct Dot11Answer {
+   bool htOpSeen = false, vhtOpSeen = false;
+   HeCaps he;
+   HeOperation heOp;
++  EhtCaps eht;
++  EhtOperation ehtOp;
+ };
+ 
+ // A management frame the firmware passed up while a join runs: which of the join's answers it is, if any, and whether it
+@@ -340,6 +342,8 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
+       } else if (id == kHeExtensionId && bytes) {
+         if (body[at + 2] == kHeExtCapId) heParseCap(a.he, body + at + 2, bytes);
+         else if (body[at + 2] == kHeExtOpId) heParseOp(a.heOp, body + at + 2, bytes);
++        else if (body[at + 2] == kEhtExtCapId) ehtParseCap(a.eht, body + at + 2, bytes);
++        else if (body[at + 2] == kEhtExtOpId) ehtParseOp(a.ehtOp, body + at + 2, bytes);
+       } else if (id == kDot11ElementVendor && bytes >= 4 && body[at + 2] == 0x00 && body[at + 3] == 0x50 &&
+                body[at + 4] == 0xf2 && body[at + 5] == 0x02)
+         a.qos = true;
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
 index 3f49666..9d6f981 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
@@ -1803,6 +2505,358 @@ index 3f49666..9d6f981 100644
  }
  
  }  // namespace sm8750wifi
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiEht.h b/drivers/soc/wifi/Sm8750Wifi/WifiEht.h
+new file mode 100644
+index 0000000..f567ba3
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiEht.h
+@@ -0,0 +1,346 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room IEEE 802.11be (EHT / Wi-Fi 7) capability parsing, WMI SERVICE_READY_EXT2
++// firmware discovery, rate calculation (MCS 12/13 4096-QAM), and readiness gating.
++// Single-link 5 GHz non-MLO scope only; BA window remains bounded to 256 frames (kBaWindowHe).
++// Independent clean-room implementation.
++#pragma once
++
++#include <stdint.h>
++#include "WifiHe.h"
++
++namespace sm8750wifi {
++
++constexpr uint8_t kEhtExtensionId = 255u;
++constexpr uint8_t kEhtExtOpId = 106u;
++constexpr uint8_t kEhtExtCapId = 108u;
++
++// EHT Operation Parameters bits (IEEE 802.11be §9.4.2.321)
++constexpr uint8_t kEhtOpInfoPresent = 1u << 0;
++constexpr uint8_t kEhtOpDisabledSubchanPresent = 1u << 1;
++
++// EHT Operation Information Control bits [2:0] -> channel width
++constexpr uint8_t kEhtOpWidth20 = 0u;
++constexpr uint8_t kEhtOpWidth40 = 1u;
++constexpr uint8_t kEhtOpWidth80 = 2u;
++constexpr uint8_t kEhtOpWidth160 = 3u;
++constexpr uint8_t kEhtOpWidth320 = 4u;
++
++// EHT PHY Capabilities Information byte 0 bits
++constexpr uint8_t kEhtPhyCap0Width320 = 1u << 1;
++
++// WMI TLV tags already defined in WifiHw.h:
++//   kWmiTagServiceReadyExt2Event = 0x334
++//   kWmiTagMacPhyCapabilitiesExt = 0x36f
++//   kWmiTagArrayStruct           = 0x012
++constexpr uint32_t kEhtTagArrayStruct = 0x012u;
++constexpr uint32_t kEhtTagMacPhyCapsExt = 0x36fu;
++
++struct EhtCaps {
++  uint8_t mac[2] = {};
++  uint8_t phy[9] = {};
++  uint8_t mcsMap[9] = {};  // 3 B (<=80 or 20-only 4 B), 6 B (160), or 9 B (320)
++  uint8_t mcsMapLen = 0;
++  bool seen = false;
++};
++
++struct EhtOperation {
++  uint8_t params = 0;
++  uint8_t basicMcs[4] = {};
++  uint8_t channelWidth = 0;
++  uint8_t ccfs0 = 0;
++  uint8_t ccfs1 = 0;
++  uint16_t disabledSubchannel = 0;
++  bool hasOpInfo = false;
++  bool hasDisabledSubchannel = false;
++  bool seen = false;
++};
++
++// Firmware EHT capabilities parsed read-only from WMI_SERVICE_READY_EXT2 (0x04022)
++// and WMI_SERVICE_AVAILABLE extended service bitmap words.
++struct EhtRadio {
++  bool ext2Seen = false;
++  bool macPhyExtFound = false;
++  bool fwSupportsEht = false;
++  uint32_t hwMode = 0;
++  uint32_t pdevId = 0;
++  uint32_t phyId = 0;
++  uint32_t bands = 0;
++  uint32_t mac5[2] = {};
++  uint32_t phy5[3] = {};
++  uint32_t suppMcsExt5 = 0;
++  uint32_t capInternal = 0;
++  uint32_t macPhyExtWords = 0;
++  uint32_t svcExtWords[8] = {};
++  uint32_t svcExtWordCount = 0;
++};
++
++namespace ehtdetail {
++
++inline uint16_t get16(const uint8_t *p) { return uint16_t(p[0] | (uint16_t(p[1]) << 8)); }
++inline uint32_t get32(const uint8_t *p)
++{
++  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++}
++inline bool nextTlv(const uint8_t *&p, uint32_t &left, uint32_t &tag, const uint8_t *&val, uint32_t &len)
++{
++  if (left < 4u) return false;
++  const uint32_t hdr = get32(p);
++  tag = hdr >> 16;
++  len = hdr & 0xffffu;
++  const uint32_t padded = (len + 3u) & ~3u;
++  if (4u + padded > left) return false;
++  val = p + 4u;
++  p += 4u + padded;
++  left -= 4u + padded;
++  return true;
++}
++
++}  // namespace ehtdetail
++
++// Parses IEEE 802.11be Element 255 ext 108 (EHT Capabilities).
++// `body[0]` must be kEhtExtCapId (108); `bytes` is the full element body length including ext ID.
++inline bool ehtParseCap(EhtCaps &out, const uint8_t *body, uint32_t bytes)
++{
++  // Minimum: 1 (extId) + 2 (MAC cap) + 9 (PHY cap) + 3 (<=80 MHz MCS-NSS set) = 15 bytes.
++  if (!body || bytes < 15u || body[0] != kEhtExtCapId) return false;
++  EhtCaps c;
++  c.mac[0] = body[1];
++  c.mac[1] = body[2];
++  for (unsigned i = 0; i < 9; ++i) c.phy[i] = body[3 + i];
++  const uint32_t mcsAvail = bytes - 12u;
++  const uint32_t take = mcsAvail > sizeof c.mcsMap ? uint32_t(sizeof c.mcsMap) : mcsAvail;
++  for (uint32_t i = 0; i < take; ++i) c.mcsMap[i] = body[12 + i];
++  c.mcsMapLen = uint8_t(take);
++  c.seen = true;
++  out = c;
++  return true;
++}
++
++// Parses IEEE 802.11be Element 255 ext 106 (EHT Operation).
++// `body[0]` must be kEhtExtOpId (106).
++inline bool ehtParseOp(EhtOperation &out, const uint8_t *body, uint32_t bytes)
++{
++  // Minimum: 1 (extId) + 1 (params) + 4 (Basic EHT-MCS and NSS Set) = 6 bytes.
++  if (!body || bytes < 6u || body[0] != kEhtExtOpId) return false;
++  EhtOperation op;
++  op.params = body[1];
++  for (unsigned i = 0; i < 4; ++i) op.basicMcs[i] = body[2 + i];
++  uint32_t at = 6u;
++  if (op.params & kEhtOpInfoPresent) {
++    if (at + 3u > bytes) return false;
++    op.hasOpInfo = true;
++    op.channelWidth = body[at] & 0x07u;
++    op.ccfs0 = body[at + 1u];
++    op.ccfs1 = body[at + 2u];
++    at += 3u;
++    if (op.params & kEhtOpDisabledSubchanPresent) {
++      if (at + 2u > bytes) return false;
++      op.hasDisabledSubchannel = true;
++      op.disabledSubchannel = ehtdetail::get16(body + at);
++    }
++  }
++  op.seen = true;
++  out = op;
++  return true;
++}
++
++// Captures extended service bitmap words from WMI_SERVICE_AVAILABLE payload for telemetry.
++inline void ehtRecordServiceAvailable(EhtRadio &out, const uint8_t *ev, uint32_t evBytes)
++{
++  if (!ev || evBytes < 8u) return;
++  const uint32_t words = (evBytes / 4u) - 1u;  // word 0 is segment offset
++  const uint32_t take = words > 8u ? 8u : words;
++  out.svcExtWordCount = take;
++  for (uint32_t i = 0; i < take; ++i) out.svcExtWords[i] = ehtdetail::get32(ev + (1u + i) * 4u);
++}
++
++// Read-only parser for WMI_SERVICE_READY_EXT2 (0x04022) WMI_TAG_MAC_PHY_CAPABILITIES_EXT (0x36f).
++// Extracts 5 GHz EHT capability words matching the selected `targetHwMode` and `targetPhyId`
++// (or any 5 GHz row if `targetPhyId == 0xffffffffu`). Never fails boot on unknown/shorter rows.
++inline bool ehtParseServiceReadyExt2(EhtRadio &out, uint32_t targetHwMode, uint32_t targetPhyId,
++                                     const uint8_t *payload, uint32_t length)
++{
++  using namespace ehtdetail;
++  out.ext2Seen = true;
++  if (!payload || length < 4u) return false;
++
++  const uint8_t *p = payload;
++  uint32_t left = length;
++  uint32_t tag = 0, len = 0;
++  const uint8_t *val = nullptr;
++  while (nextTlv(p, left, tag, val, len)) {
++    if (tag != kEhtTagArrayStruct) continue;
++    const uint8_t *ap = val;
++    uint32_t al = len;
++    uint32_t rTag = 0, rLen = 0;
++    const uint8_t *rVal = nullptr;
++    while (nextTlv(ap, al, rTag, rVal, rLen)) {
++      if (rTag != kEhtTagMacPhyCapsExt || (rLen & 3u) || rLen < 12u) continue;
++      const uint32_t words = rLen / 4u;
++      const uint32_t hwMode = get32(rVal + 0);
++      const uint32_t pdevId = get32(rVal + 4);
++      const uint32_t phyId = get32(rVal + 8);
++      if (hwMode != targetHwMode) continue;
++      if (targetPhyId != 0xffffffffu && phyId != targetPhyId) continue;
++
++      out.macPhyExtFound = true;
++      out.hwMode = hwMode;
++      out.pdevId = pdevId;
++      out.phyId = phyId;
++      out.macPhyExtWords = words;
++      // Standard WMI_MAC_PHY_CAPABILITIES_EXT layout (words 3..14 carry band mask and
++      // 2G/5G EHT MAC/PHY capability info in ath12k/wmi.h): capture safely when present.
++      if (words >= 4u) out.bands = get32(rVal + 12u);
++      // 5 GHz EHT capability words (when struct carries full EHT block >= 24 words)
++      if (words >= 19u) {
++        out.mac5[0] = get32(rVal + 12u * 4u);
++        out.mac5[1] = get32(rVal + 13u * 4u);
++        out.phy5[0] = get32(rVal + 14u * 4u);
++        out.phy5[1] = get32(rVal + 15u * 4u);
++        out.phy5[2] = get32(rVal + 16u * 4u);
++        out.suppMcsExt5 = get32(rVal + 17u * 4u);
++        out.capInternal = get32(rVal + 18u * 4u);
++        out.fwSupportsEht = (out.phy5[0] | out.phy5[1] | out.phy5[2] | out.suppMcsExt5) != 0u;
++      }
++      return true;
++    }
++  }
++  return false;
++}
++
++// IEEE 802.11be EHT OFDM PHY rate in Mbps (supports MCS 0..13, including 4096-QAM 3/4 and 5/6).
++inline uint32_t ehtRateMbps(uint16_t bwMhz, uint8_t nss, uint8_t mcs, uint16_t giNs = 800u)
++{
++  static constexpr uint8_t kScale12[14] = {6, 12, 18, 24, 36, 48, 54, 60, 72, 80, 90, 100, 108, 120};
++  if (mcs >= 14u || !nss || nss > 8u) return 0u;
++  uint32_t nsd = 0;
++  switch (bwMhz) {
++  case 20: nsd = 234u; break;
++  case 40: nsd = 468u; break;
++  case 80: nsd = 980u; break;
++  case 160: nsd = 1960u; break;
++  default: return 0u;  // 320 MHz is 6 GHz only; 5 GHz single-link caps at 160 MHz
++  }
++  const uint32_t symTenthsUs = giNs == 3200u ? 160u : giNs == 1600u ? 144u : 136u;
++  const uint64_t num = uint64_t(nsd) * kScale12[mcs] * nss * 10ull;
++  const uint64_t den = uint64_t(symTenthsUs) * 12ull;
++  return uint32_t((num + den / 2u) / den);
++}
++
++// Decodes max Rx/Tx EHT MCS (7/9/11/13) from a 3-byte EHT-MCS Map (bw <= 80 or 160 MHz) for `nss`.
++inline int ehtMaxMcsFromMap3(const uint8_t map3[3], uint8_t nss, bool tx)
++{
++  if (!map3 || !nss || nss > 8u) return -1;
++  // Each 3-byte map holds 6 nibbles: [0..7 Rx, 0..7 Tx, 8..9 Rx, 8..9 Tx, 10..11 Rx, 10..11 Tx]
++  // Wait: IEEE 802.11be §9.4.2.320.4 Table 9-401f encodes 3 bytes as:
++  //   byte 0: low nibble = Max NSS for MCS 0..9 Rx, high nibble = Max NSS for MCS 0..9 Tx
++  //   byte 1: low nibble = Max NSS for MCS 10..11 Rx, high nibble = Max NSS for MCS 10..11 Tx
++  //   byte 2: low nibble = Max NSS for MCS 12..13 Rx, high nibble = Max NSS for MCS 12..13 Tx
++  const uint8_t shift = tx ? 4u : 0u;
++  const uint8_t nss9 = (map3[0] >> shift) & 0x0fu;
++  const uint8_t nss11 = (map3[1] >> shift) & 0x0fu;
++  const uint8_t nss13 = (map3[2] >> shift) & 0x0fu;
++  if (nss13 >= nss) return 13;
++  if (nss11 >= nss) return 11;
++  if (nss9 >= nss) return 9;
++  return -1;
++}
++
++// Builds a single-link 5 GHz non-MLO EHT Capabilities IE body (starting with kEhtExtCapId=108).
++// Returns total body bytes written (15 B for <=80 MHz, 18 B for 160 MHz), or 0 on error.
++inline uint32_t ehtBuildCapBody(const EhtRadio &radio, const EhtCaps &ap, bool bw160, uint8_t nss, uint8_t *out,
++                                uint32_t cap)
++{
++  if (!out || !ap.seen || !nss || nss > 2u) return 0u;
++  const uint32_t mcsBytes = bw160 ? 6u : 3u;
++  const uint32_t need = 1u + 2u + 9u + mcsBytes;
++  if (cap < need) return 0u;
++
++  out[0] = kEhtExtCapId;
++  // Intersect MAC/PHY capabilities conservatively; clear 320 MHz bit (5 GHz single-link max 160 MHz).
++  out[1] = uint8_t(ap.mac[0] & uint8_t(radio.mac5[0] & 0xffu));
++  out[2] = uint8_t(ap.mac[1] & uint8_t((radio.mac5[0] >> 8) & 0xffu));
++  const uint8_t fwPhy[9] = {
++      uint8_t(radio.phy5[0] & 0xffu),         uint8_t((radio.phy5[0] >> 8) & 0xffu),
++      uint8_t((radio.phy5[0] >> 16) & 0xffu), uint8_t((radio.phy5[0] >> 24) & 0xffu),
++      uint8_t(radio.phy5[1] & 0xffu),         uint8_t((radio.phy5[1] >> 8) & 0xffu),
++      uint8_t((radio.phy5[1] >> 16) & 0xffu), uint8_t((radio.phy5[1] >> 24) & 0xffu),
++      uint8_t(radio.phy5[2] & 0xffu),
++  };
++  for (unsigned i = 0; i < 9u; ++i) out[3u + i] = uint8_t(ap.phy[i] & fwPhy[i]);
++  out[3u] &= uint8_t(~kEhtPhyCap0Width320);
++
++  // Advertise symmetric Rx/Tx NSS up to `nss` capped by AP map (MCS 0..13).
++  auto fillMap3 = [&](uint8_t *dst, const uint8_t *apMap3) {
++    for (unsigned i = 0; i < 3u; ++i) {
++      const uint8_t apRx = apMap3[i] & 0x0fu;
++      const uint8_t apTx = (apMap3[i] >> 4) & 0x0fu;
++      const uint8_t rx = apRx < nss ? apRx : nss;
++      const uint8_t tx = apTx < nss ? apTx : nss;
++      dst[i] = uint8_t((rx & 0x0fu) | ((tx & 0x0fu) << 4));
++    }
++  };
++  fillMap3(out + 12u, ap.mcsMap);
++  if (bw160) {
++    const uint8_t *ap160 = ap.mcsMapLen >= 6u ? (ap.mcsMap + 3u) : ap.mcsMap;
++    fillMap3(out + 15u, ap160);
++  }
++  return need;
++}
++
++struct EhtReadiness {
++  bool ready = false;
++  uint8_t maxWidthMhz = 0;
++  int maxMcs = -1;
++  uint32_t maxRateMbps = 0;
++  const char *why = "";
++};
++
++// Evaluates whether a scanned 5 GHz AP + local firmware are eligible for single-link EHT.
++// Any unmet prerequisite returns ready=false with a clear reason so association stays on safe HE.
++inline EhtReadiness ehtAssessCandidate(const EhtRadio &radio, const EhtCaps &apCap, const EhtOperation &apOp,
++                                       uint32_t freqMhz, uint8_t nss, bool regAllows160)
++{
++  EhtReadiness r;
++  if (freqMhz < 4900u || freqMhz > 5920u) {
++    r.why = "non-5GHz band (6 GHz and 2.4 GHz EHT excluded)";
++    return r;
++  }
++  if (!radio.ext2Seen || !radio.macPhyExtFound) {
++    r.why = "firmware WMI_SERVICE_READY_EXT2 MAC_PHY_CAPABILITIES_EXT absent";
++    return r;
++  }
++  if (!radio.fwSupportsEht) {
++    r.why = "firmware reported zero 5 GHz EHT capability words";
++    return r;
++  }
++  if (!apCap.seen || apCap.mcsMapLen < 3u) {
++    r.why = "AP beacon/probe lacks EHT Capabilities IE (255 ext 108)";
++    return r;
++  }
++  const uint8_t cappedNss = nss > 2u ? 2u : (nss ? nss : 1u);
++  const bool want160 = regAllows160 && apCap.mcsMapLen >= 6u &&
++                       (!apOp.seen || !apOp.hasOpInfo || apOp.channelWidth >= kEhtOpWidth160);
++  uint8_t bw = 80u;
++  if (want160) bw = 160u;
++  else if (apOp.seen && apOp.hasOpInfo) {
++    if (apOp.channelWidth == kEhtOpWidth20) bw = 20u;
++    else if (apOp.channelWidth == kEhtOpWidth40) bw = 40u;
++  }
++  const uint8_t *map3 = (bw == 160u && apCap.mcsMapLen >= 6u) ? (apCap.mcsMap + 3u) : apCap.mcsMap;
++  const int rxMcs = ehtMaxMcsFromMap3(map3, cappedNss, false);
++  const int txMcs = ehtMaxMcsFromMap3(map3, cappedNss, true);
++  const int mcs = rxMcs < txMcs ? rxMcs : txMcs;
++  if (mcs < 0) {
++    r.why = "no common EHT MCS for station NSS";
++    return r;
++  }
++  r.ready = true;
++  r.maxWidthMhz = bw;
++  r.maxMcs = mcs;
++  r.maxRateMbps = ehtRateMbps(bw, cappedNss, uint8_t(mcs));
++  r.why = "ready";
++  return r;
++}
++
++}  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
 index 1816f7e..1524381 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
@@ -1831,6 +2885,464 @@ index ff1463b..aae6ccb 100644
  // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
  // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
  // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiLink.h b/drivers/soc/wifi/Sm8750Wifi/WifiLink.h
+index 8940d24..4f0e926 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiLink.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiLink.h
+@@ -969,7 +969,11 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
+   }
+   case kWmiEvtServiceReadyExt2:
+     ++link.extEvents;
+-    if (id == uint32_t(kWmiEvtServiceReadyExt2)) link.ext2Seen = true;
++    if (id == uint32_t(kWmiEvtServiceReadyExt2)) {
++      link.ext2Seen = true;
++      const uint32_t phyFilter = link.caps.heRadio.bands ? link.caps.heRadio.phyId : 0xffffffffu;
++      (void)ehtParseServiceReadyExt2(link.caps.ehtRadio, link.caps.hwMode, phyFilter, payload, payloadLength);
++    }
+     return;
+   case kWmiEvtRegChanListCc:
+   case kWmiEvtRegChanListCcExt:
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiLro.h b/drivers/soc/wifi/Sm8750Wifi/WifiLro.h
+new file mode 100644
+index 0000000..27043bb
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiLro.h
+@@ -0,0 +1,435 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Portable per-poll-batch software TCP Large Receive Offload (LRO) for Sm8750WifiEthernet.
++// Zero dynamic heap allocation (fixed 8 x 16 KiB slot pool); unconditionally flushed on
++// every dpPoll() netFlush(), link down, stop(), and sysctl disable so packets are never
++// held past a single RX interrupt batch and AWDL/EAPOL/control traffic is untouched.
++#pragma once
++
++#include <stdint.h>
++#include <string.h>
++#include "Sm8750WifiNet.h"
++#include "WifiTso.h"
++
++namespace sm8750wifi {
++
++constexpr uint32_t kLroSlots = 8u;
++constexpr uint32_t kLroMaxFrame = 16384u;
++constexpr uint32_t kLroMaxSegments = 16u;
++
++struct LroCounters {
++  uint64_t inFrames = 0;
++  uint64_t outFrames = 0;
++  uint64_t mergedFrames = 0;
++  uint64_t flushes = 0;
++  uint64_t bypassFrames = 0;
++};
++
++struct LroKey {
++  bool ipv6 = false;
++  uint8_t eth[12] = {};    // dst[6] + src[6]
++  uint8_t srcIp[16] = {};
++  uint8_t dstIp[16] = {};
++  uint16_t srcPort = 0;
++  uint16_t dstPort = 0;
++};
++
++inline bool lroKeyEqual(const LroKey &a, const LroKey &b)
++{
++  if (a.ipv6 != b.ipv6 || a.srcPort != b.srcPort || a.dstPort != b.dstPort) return false;
++  if (memcmp(a.eth, b.eth, 12) != 0) return false;
++  const size_t ipBytes = a.ipv6 ? 16u : 4u;
++  return memcmp(a.srcIp, b.srcIp, ipBytes) == 0 && memcmp(a.dstIp, b.dstIp, ipBytes) == 0;
++}
++
++struct LroSlot {
++  bool active = false;
++  LroKey key;
++  uint8_t ttlOrHop = 0;
++  uint8_t tosOrTc = 0;
++  bool hasTs = false;
++  uint32_t lastTsVal = 0;
++  uint32_t lastAck = 0;
++  uint32_t nextSeq = 0;
++  uint32_t length = 0;
++  uint32_t csumValid = 0;
++  uint16_t ipHdrLen = 0;
++  uint16_t tcpOffset = 0;
++  uint16_t tcpHdrLen = 0;
++  uint16_t segCount = 0;
++  uint32_t lastUsed = 0;
++  uint8_t buf[kLroMaxFrame] = {};
++};
++
++struct LroState {
++  LroSlot slots[kLroSlots];
++  uint32_t tick = 0;
++  LroCounters stats;
++};
++
++namespace lrodetail {
++
++struct ParsedTcp {
++  bool isTcp = false;
++  bool flushAll = false;
++  bool eligible = false;
++  bool hasTs = false;
++  bool isPsh = false;
++  LroKey key;
++  uint8_t ttlOrHop = 0;
++  uint8_t tosOrTc = 0;
++  uint8_t tcpFlags = 0;
++  uint16_t ipHdrLen = 0;
++  uint16_t tcpOffset = 0;
++  uint16_t tcpHdrLen = 0;
++  uint32_t seq = 0;
++  uint32_t ack = 0;
++  uint16_t window = 0;
++  uint32_t tsVal = 0;
++  uint32_t tsEcr = 0;
++  uint32_t payloadOffset = 0;
++  uint32_t payloadLen = 0;
++  uint32_t wireFrameLen = 0;
++};
++
++inline uint32_t onesCompSumBytes(const uint8_t *data, uint32_t len)
++{
++  uint32_t sum = 0;
++  uint32_t i = 0;
++  for (; i + 1u < len; i += 2u) sum += tsodetail::be16(data + i);
++  if (i < len) sum += uint32_t(data[i]) << 8;
++  return sum;
++}
++
++inline bool verifyIpTcpChecksum(const uint8_t *frame, const ParsedTcp &p)
++{
++  using namespace tsodetail;
++  const uint8_t *ip = frame + 14;
++  const uint8_t *tcp = frame + p.tcpOffset;
++  const uint32_t tcpLen = p.wireFrameLen - p.tcpOffset;
++  if (tcpLen < 20u || tcpLen > 0xffffu) return false;
++  uint32_t sum = 0;
++  if (p.key.ipv6) {
++    sum = tcpPseudoPartialV6(ip, tcpLen);
++  } else {
++    if (ipv4HeaderChecksum(ip, p.ipHdrLen) != be16(ip + 10)) return false;
++    sum = tcpPseudoPartialV4(ip, uint16_t(tcpLen));
++  }
++  sum += onesCompSumBytes(tcp, tcpLen);
++  return fold16(sum) == 0xffffu;
++}
++
++inline uint16_t computeTcpWireChecksum(const uint8_t *ip, bool ipv6, const uint8_t *tcp, uint32_t tcpLen)
++{
++  using namespace tsodetail;
++  uint32_t sum = ipv6 ? tcpPseudoPartialV6(ip, tcpLen) : tcpPseudoPartialV4(ip, uint16_t(tcpLen));
++  // Sum TCP bytes before checksum field (offset 16..17), skip checksum field, then sum remainder.
++  sum += onesCompSumBytes(tcp, 16u);
++  if (tcpLen > 18u) sum += onesCompSumBytes(tcp + 18u, tcpLen - 18u);
++  return uint16_t(~fold16(sum));
++}
++
++inline ParsedTcp parseFrame(const uint8_t *frame, uint32_t length, uint32_t csumValid)
++{
++  using namespace tsodetail;
++  ParsedTcp p;
++  if (!frame || length < 34u || length > SM8750_WIFI_NET_FRAME_MAX) return p;
++  if (frame[0] & 1u) return p;  // skip multicast/broadcast
++
++  const uint16_t ethType = be16(frame + 12);
++  uint32_t ipTotalWire = 0;
++  if (ethType == kEthTypeIpv4) {
++    const uint8_t *ip4 = frame + 14;
++    if ((ip4[0] >> 4) != 4u) return p;
++    const uint32_t ihl = uint32_t(ip4[0] & 0x0fu) * 4u;
++    if (ihl < 20u) return p;
++    if (ip4[9] != kIpProtoTcp) return p;
++    const uint32_t totalLen = be16(ip4 + 2);
++    if (totalLen < ihl || 14u + totalLen > length) return p;
++    if ((be16(ip4 + 6) & 0x3fffu) != 0u) {
++      // Fragmented IPv4 TCP packet: flush buffered LRO slots before bypassing to preserve ordering.
++      p.flushAll = true;
++      return p;
++    }
++    if (totalLen < ihl + 20u) return p;
++    p.key.ipv6 = false;
++    memcpy(p.key.eth, frame, 12);
++    memcpy(p.key.srcIp, ip4 + 12, 4);
++    memcpy(p.key.dstIp, ip4 + 16, 4);
++    p.tosOrTc = ip4[1];
++    p.ttlOrHop = ip4[8];
++    p.ipHdrLen = uint16_t(ihl);
++    p.tcpOffset = uint16_t(14u + ihl);
++    ipTotalWire = 14u + totalLen;
++  } else if (ethType == kEthTypeIpv6) {
++    if (length < 14u + 40u) return p;
++    const uint8_t *ip6 = frame + 14;
++    if ((ip6[0] >> 4) != 6u) return p;
++    const uint32_t payLen = be16(ip6 + 4);
++    if (payLen == 0u || 14u + 40u + payLen > length) {
++      if (payLen == 0u && ip6[6] == 0u) p.flushAll = true;
++      return p;
++    }
++    ipTotalWire = 14u + 40u + payLen;
++    uint8_t nextHdr = ip6[6];
++    uint32_t off = 54u;
++    bool hadIpv6Ext = false;
++    if (nextHdr != kIpProtoTcp) {
++      // Walk a bounded IPv6 extension-header chain so TCP packets carrying extension
++      // headers still flush any buffered same-flow LRO segments before bypassing.
++      constexpr uint32_t kMaxIpv6ExtHeaders = 8u;
++      uint32_t extCount = 0u;
++      while (nextHdr != kIpProtoTcp) {
++        if (extCount >= kMaxIpv6ExtHeaders) {
++          p.flushAll = true;
++          return p;
++        }
++        uint32_t extLen = 0u;
++        if (nextHdr == 0u || nextHdr == 43u || nextHdr == 60u) {
++          // Hop-by-Hop (0), Routing (43), Destination Options (60): (Hdr Ext Len + 1) * 8 bytes.
++          if (off + 8u > ipTotalWire) {
++            p.flushAll = true;
++            return p;
++          }
++          extLen = (uint32_t(frame[off + 1u]) + 1u) * 8u;
++        } else if (nextHdr == 51u) {
++          // Authentication Header (51, RFC 4302): (Payload Len + 2) * 4 bytes.
++          if (off + 8u > ipTotalWire) {
++            p.flushAll = true;
++            return p;
++          }
++          extLen = (uint32_t(frame[off + 1u]) + 2u) * 4u;
++        } else if (nextHdr == 44u) {
++          // Fragment Header (44): non-coalesceable; flush buffered slots to preserve ordering.
++          p.flushAll = true;
++          return p;
++        } else {
++          // Non-TCP upper-layer protocol (UDP=17, ICMPv6=58, No Next Header=59, ESP=50)
++          // needs no flush; any unknown protocol after an extension header flushes safely.
++          if (hadIpv6Ext && nextHdr != 17u && nextHdr != 58u && nextHdr != 59u && nextHdr != 50u) {
++            p.flushAll = true;
++          }
++          return p;
++        }
++        if (extLen < 8u || off + extLen > ipTotalWire) {
++          p.flushAll = true;
++          return p;
++        }
++        nextHdr = frame[off];
++        off += extLen;
++        hadIpv6Ext = true;
++        ++extCount;
++      }
++    }
++    if (off + 20u > ipTotalWire) {
++      if (hadIpv6Ext) p.flushAll = true;
++      return p;
++    }
++    p.key.ipv6 = true;
++    memcpy(p.key.eth, frame, 12);
++    memcpy(p.key.srcIp, ip6 + 8, 16);
++    memcpy(p.key.dstIp, ip6 + 24, 16);
++    p.tosOrTc = uint8_t(((ip6[0] & 0x0fu) << 4) | (ip6[1] >> 4));
++    p.ttlOrHop = ip6[7];
++    p.ipHdrLen = uint16_t(off - 14u);
++    p.tcpOffset = uint16_t(off);
++  } else {
++    return p;
++  }
++
++  const uint8_t *tcp = frame + p.tcpOffset;
++  const uint32_t doff = uint32_t(tcp[12] >> 4) * 4u;
++  if (doff < 20u || uint32_t(p.tcpOffset) + doff > ipTotalWire) return p;
++
++  p.isTcp = true;
++  p.key.srcPort = be16(tcp + 0);
++  p.key.dstPort = be16(tcp + 2);
++  p.seq = be32(tcp + 4);
++  p.ack = be32(tcp + 8);
++  p.tcpFlags = tcp[13];
++  p.window = be16(tcp + 14);
++  p.tcpHdrLen = uint16_t(doff);
++  p.payloadOffset = uint32_t(p.tcpOffset) + doff;
++  p.payloadLen = ipTotalWire - p.payloadOffset;
++  p.wireFrameLen = ipTotalWire;
++
++  // Never coalesce IPv4 packets with IP options or IPv6 packets with extension headers,
++  // while keeping p.isTcp=true + flow key so lroInput() flushes earlier same-flow segments first.
++  if (!p.key.ipv6 && p.ipHdrLen != 20u) return p;
++  if (p.key.ipv6 && p.ipHdrLen != 40u) return p;
++  // Never coalesce ECN Congestion Experienced packets.
++  if ((p.tosOrTc & 0x03u) == 0x03u) return p;
++  // Require pure ACK or ACK|PSH with non-zero payload.
++  if ((p.tcpFlags & uint8_t(~(kTcpFlagAck | kTcpFlagPsh))) != 0u) return p;
++  if (!(p.tcpFlags & kTcpFlagAck) || p.payloadLen == 0u) return p;
++
++  // Allow either 20-byte bare TCP header or 32-byte standard NOP+NOP+Timestamp.
++  if (doff == 32u) {
++    const uint8_t *opt = tcp + 20;
++    if (opt[0] != 1u || opt[1] != 1u || opt[2] != 8u || opt[3] != 10u) return p;
++    p.hasTs = true;
++    p.tsVal = be32(opt + 4);
++    p.tsEcr = be32(opt + 8);
++  } else if (doff != 20u) {
++    return p;
++  }
++
++  // Require either hardware RX checksum verification or verified software IP+TCP checksums
++  // (WCN7851 hardware RX currently leaves csumValid == 0 on frames verified in SW).
++  const bool hwCsumOk = p.key.ipv6
++                            ? ((csumValid & SM8750_WIFI_CSUM_TCP6) != 0u)
++                            : ((csumValid & (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4)) ==
++                               (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4));
++  if (!hwCsumOk && !verifyIpTcpChecksum(frame, p)) return p;
++
++  p.isPsh = (p.tcpFlags & kTcpFlagPsh) != 0u;
++  p.eligible = true;
++  return p;
++}
++
++inline int findSlot(const LroState &st, const LroKey &key)
++{
++  for (uint32_t i = 0; i < kLroSlots; ++i) {
++    if (st.slots[i].active && lroKeyEqual(st.slots[i].key, key)) return int(i);
++  }
++  return -1;
++}
++
++inline uint32_t pickVictimSlot(const LroState &st)
++{
++  uint32_t victim = 0;
++  for (uint32_t i = 0; i < kLroSlots; ++i) {
++    if (!st.slots[i].active) return i;
++    if (st.slots[i].lastUsed < st.slots[victim].lastUsed) victim = i;
++  }
++  return victim;
++}
++
++}  // namespace lrodetail
++
++template <class EmitFn>
++inline void lroFlushSlot(LroState &st, uint32_t idx, EmitFn &&emit)
++{
++  using namespace tsodetail;
++  if (idx >= kLroSlots || !st.slots[idx].active) return;
++  LroSlot &s = st.slots[idx];
++  uint32_t outCsum = s.csumValid;
++  if (s.segCount > 1u) {
++    uint8_t *ip = s.buf + 14;
++    uint8_t *tcp = s.buf + s.tcpOffset;
++    const uint32_t tcpLen = s.length - s.tcpOffset;
++    if (s.key.ipv6) {
++      putBe16(ip + 4, uint16_t(tcpLen));
++      outCsum |= SM8750_WIFI_CSUM_TCP6;
++    } else {
++      putBe16(ip + 2, uint16_t(s.length - 14u));
++      putBe16(ip + 10, ipv4HeaderChecksum(ip, s.ipHdrLen));
++      outCsum |= (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4);
++    }
++    putBe16(tcp + 16, lrodetail::computeTcpWireChecksum(ip, s.key.ipv6, tcp, tcpLen));
++  }
++  s.active = false;
++  ++st.stats.flushes;
++  ++st.stats.outFrames;
++  emit(s.buf, s.length, outCsum);
++}
++
++template <class EmitFn>
++inline void lroFlushAll(LroState &st, EmitFn &&emit)
++{
++  for (uint32_t i = 0; i < kLroSlots; ++i) {
++    if (st.slots[i].active) lroFlushSlot(st, i, emit);
++  }
++}
++
++inline bool lroHasPending(const LroState &st)
++{
++  for (uint32_t i = 0; i < kLroSlots; ++i)
++    if (st.slots[i].active) return true;
++  return false;
++}
++
++template <class EmitFn>
++inline void lroInput(LroState &st, const uint8_t *frame, uint32_t length, uint32_t csumValid, EmitFn &&emit)
++{
++  using namespace tsodetail;
++  using namespace lrodetail;
++  ++st.stats.inFrames;
++  const ParsedTcp p = parseFrame(frame, length, csumValid);
++  if (!p.eligible) {
++    // Preserve strict per-flow ordering for pure ACKs / FIN / RST / OOO / IP options / IPv6 ext headers.
++    if (p.flushAll) {
++      lroFlushAll(st, emit);
++    } else if (p.isTcp) {
++      const int existing = findSlot(st, p.key);
++      if (existing >= 0) lroFlushSlot(st, uint32_t(existing), emit);
++    }
++    ++st.stats.bypassFrames;
++    ++st.stats.outFrames;
++    emit(frame, length, csumValid);
++    return;
++  }
++
++  const int existing = findSlot(st, p.key);
++  if (existing >= 0) {
++    LroSlot &s = st.slots[uint32_t(existing)];
++    const bool tsOk = !s.hasTs || int32_t(p.tsVal - s.lastTsVal) >= 0;
++    const bool ackOk = int32_t(p.ack - s.lastAck) >= 0;
++    const bool compatible = s.hasTs == p.hasTs && s.ttlOrHop == p.ttlOrHop && s.tosOrTc == p.tosOrTc &&
++                            s.tcpHdrLen == p.tcpHdrLen && s.nextSeq == p.seq && tsOk && ackOk &&
++                            s.segCount < kLroMaxSegments && s.length + p.payloadLen <= kLroMaxFrame;
++    if (compatible) {
++      memcpy(s.buf + s.length, frame + p.payloadOffset, p.payloadLen);
++      s.length += p.payloadLen;
++      s.nextSeq += p.payloadLen;
++      s.lastAck = p.ack;
++      ++s.segCount;
++      s.lastUsed = ++st.tick;
++      ++st.stats.mergedFrames;
++
++      uint8_t *tcp = s.buf + s.tcpOffset;
++      putBe32(tcp + 8, p.ack);
++      tcp[13] |= p.tcpFlags;
++      putBe16(tcp + 14, p.window);
++      if (s.hasTs) {
++        s.lastTsVal = p.tsVal;
++        putBe32(tcp + 28, p.tsEcr);
++      }
++
++      if (p.isPsh || s.segCount >= kLroMaxSegments || s.length + 1460u > kLroMaxFrame) {
++        lroFlushSlot(st, uint32_t(existing), emit);
++      }
++      return;
++    }
++    // Sequence gap, retransmit, header delta, or capacity reached: flush existing first.
++    lroFlushSlot(st, uint32_t(existing), emit);
++  }
++
++  // Interactive PSH single-segment packet: emit immediately without occupying a slot.
++  if (p.isPsh) {
++    ++st.stats.outFrames;
++    emit(frame, length, csumValid);
++    return;
++  }
++
++  const uint32_t slotIdx = pickVictimSlot(st);
++  if (st.slots[slotIdx].active) lroFlushSlot(st, slotIdx, emit);
++  LroSlot &s = st.slots[slotIdx];
++  s.active = true;
++  s.key = p.key;
++  s.ttlOrHop = p.ttlOrHop;
++  s.tosOrTc = p.tosOrTc;
++  s.hasTs = p.hasTs;
++  s.lastTsVal = p.tsVal;
++  s.lastAck = p.ack;
++  s.nextSeq = p.seq + p.payloadLen;
++  s.length = p.wireFrameLen;
++  s.csumValid = csumValid;
++  s.ipHdrLen = p.ipHdrLen;
++  s.tcpOffset = p.tcpOffset;
++  s.tcpHdrLen = p.tcpHdrLen;
++  s.segCount = 1u;
++  s.lastUsed = ++st.tick;
++  memcpy(s.buf, frame, p.wireFrameLen);
++}
++
++}  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiNet.h b/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
 index 376824e..4a360aa 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiNet.h
@@ -1984,6 +3496,238 @@ index cfb6449..75e5b6b 100644
        (s.groupLostAt && nowMs - s.groupLostAt < kGroupHoldOffMs))
      return;
    s.groupLostAt = nowMs;
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiTso.h b/drivers/soc/wifi/Sm8750Wifi/WifiTso.h
+new file mode 100644
+index 0000000..9c4ff35
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiTso.h
+@@ -0,0 +1,226 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Portable host-side TCP Segmentation Offload (SW GSO) helper for Sm8750Wifi.
++// Segments large IPv4/IPv6 TCP super-frames into standard <= SM8750_WIFI_NET_FRAME_MAX
++// Ethernet II frames that feed directly into the verified 1-copy DMA / 32-byte TCL
++// descriptor path without touching hardware TCL msdu_ext_desc or SMMU bank 81 mappings.
++#pragma once
++
++#include <stdint.h>
++#include "Sm8750WifiNet.h"
++
++namespace sm8750wifi {
++
++constexpr uint32_t kTsoMaxSuperFrame = 16384u;
++// XNU permits peer MSS down to TCP_MINMSS (216, i.e. 204 B with timestamps or 176 B with 40 B options).
++// Floor at 64 B with kTsoMaxSegments = 256 (ceil((16384 - 54) / 64) == 256 <= netDataCapacity 510) so every
++// legal XNU TSO burst within the advertised 16370 B IP limit is segmented cleanly instead of failing EMSGSIZE.
++constexpr uint32_t kTsoMaxSegments = 256u;
++constexpr uint32_t kTsoMinMss = 64u;
++constexpr uint32_t kTsoMaxHeaderBytes = 128u;  // 14 Eth + 40 IPv6 + 60 TCP = 114 B max
++
++constexpr uint16_t kEthTypeIpv4 = 0x0800u;
++constexpr uint16_t kEthTypeIpv6 = 0x86ddu;
++constexpr uint8_t kIpProtoTcp = 6u;
++
++constexpr uint8_t kTcpFlagFin = 0x01u;
++constexpr uint8_t kTcpFlagSyn = 0x02u;
++constexpr uint8_t kTcpFlagRst = 0x04u;
++constexpr uint8_t kTcpFlagPsh = 0x08u;
++constexpr uint8_t kTcpFlagAck = 0x10u;
++constexpr uint8_t kTcpFlagUrg = 0x20u;
++constexpr uint8_t kTcpFlagEce = 0x40u;
++constexpr uint8_t kTcpFlagCwr = 0x80u;
++
++namespace tsodetail {
++
++inline uint16_t be16(const uint8_t *p) { return uint16_t((uint16_t(p[0]) << 8) | p[1]); }
++
++inline uint32_t be32(const uint8_t *p)
++{
++  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
++}
++
++inline void putBe16(uint8_t *p, uint16_t v)
++{
++  p[0] = uint8_t(v >> 8);
++  p[1] = uint8_t(v & 0xffu);
++}
++
++inline void putBe32(uint8_t *p, uint32_t v)
++{
++  p[0] = uint8_t(v >> 24);
++  p[1] = uint8_t((v >> 16) & 0xffu);
++  p[2] = uint8_t((v >> 8) & 0xffu);
++  p[3] = uint8_t(v & 0xffu);
++}
++
++inline uint16_t fold16(uint32_t sum)
++{
++  while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
++  return uint16_t(sum);
++}
++
++// RFC 1071 16-bit IPv4 header checksum (ones-complement negated).
++inline uint16_t ipv4HeaderChecksum(const uint8_t *ip, uint32_t ihlBytes)
++{
++  uint32_t sum = 0;
++  for (uint32_t i = 0; i < ihlBytes; i += 2) {
++    if (i == 10) continue;  // skip checksum field itself
++    sum += be16(ip + i);
++  }
++  return uint16_t(~fold16(sum));
++}
++
++// Un-inverted ones-complement pseudo-header sum (matching XNU in_pseudo / CSUM_TCP).
++inline uint16_t tcpPseudoPartialV4(const uint8_t *ip, uint16_t tcpLen)
++{
++  uint32_t sum = 0;
++  sum += be16(ip + 12) + be16(ip + 14);  // src
++  sum += be16(ip + 16) + be16(ip + 18);  // dst
++  sum += uint32_t(kIpProtoTcp);
++  sum += uint32_t(tcpLen);
++  return fold16(sum);
++}
++
++// Un-inverted ones-complement IPv6 pseudo-header sum (matching XNU in6_pseudo / CSUM_TCPIPV6).
++inline uint16_t tcpPseudoPartialV6(const uint8_t *ip6, uint32_t tcpLen)
++{
++  uint32_t sum = 0;
++  for (uint32_t i = 8; i < 40; i += 2) sum += be16(ip6 + i);  // src (16 B) + dst (16 B)
++  sum += (tcpLen >> 16) & 0xffffu;
++  sum += tcpLen & 0xffffu;
++  sum += uint32_t(kIpProtoTcp);
++  return fold16(sum);
++}
++
++}  // namespace tsodetail
++
++struct TsoPlan {
++  bool valid = false;
++  bool ipv6 = false;
++  uint16_t ipOffset = 14;
++  uint16_t ipHdrLen = 0;
++  uint16_t tcpOffset = 0;
++  uint16_t tcpHdrLen = 0;
++  uint16_t headerLen = 0;
++  uint16_t mss = 0;
++  uint16_t baseIpId = 0;
++  uint8_t origTcpFlags = 0;
++  uint32_t baseSeq = 0;
++  uint32_t totalLen = 0;
++  uint32_t payloadLen = 0;
++  uint32_t segmentCount = 0;
++};
++
++struct TsoCounters {
++  uint64_t packets = 0;
++  uint64_t segments = 0;
++  uint64_t rejected = 0;
++  uint64_t stalls = 0;
++};
++
++// Validates a TSO super-frame header and computes segmentation geometry.
++// `hdr` must contain at least the Ethernet + IP + TCP headers (`hdrAvail` bytes).
++inline bool tsoAnalyze(const uint8_t *hdr, uint32_t hdrAvail, uint32_t totalLen, uint32_t mss, bool wantIpv6,
++                       TsoPlan &out)
++{
++  using namespace tsodetail;
++  out = {};
++  if (!hdr || hdrAvail < 54u || totalLen <= 54u || totalLen > kTsoMaxSuperFrame) return false;
++  if (mss < kTsoMinMss || mss > SM8750_WIFI_NET_FRAME_MAX) return false;
++
++  const uint16_t ethType = be16(hdr + 12);
++  if (wantIpv6) {
++    if (ethType != kEthTypeIpv6) return false;
++    if (hdrAvail < 14u + 40u + 20u) return false;
++    const uint8_t *ip6 = hdr + 14;
++    if ((ip6[0] >> 4) != 6u || ip6[6] != kIpProtoTcp) return false;
++    out.ipv6 = true;
++    out.ipHdrLen = 40u;
++  } else {
++    if (ethType != kEthTypeIpv4) return false;
++    const uint8_t *ip4 = hdr + 14;
++    const uint32_t ver = ip4[0] >> 4;
++    const uint32_t ihl = uint32_t(ip4[0] & 0x0fu) * 4u;
++    if (ver != 4u || ihl < 20u || ihl > 60u) return false;
++    if (ip4[9] != kIpProtoTcp) return false;
++    // Reject IPv4 fragments (MF or non-zero fragment offset).
++    if ((be16(ip4 + 6) & 0x3fffu) != 0u) return false;
++    out.ipv6 = false;
++    out.ipHdrLen = uint16_t(ihl);
++    out.baseIpId = be16(ip4 + 4);
++  }
++
++  out.ipOffset = 14u;
++  out.tcpOffset = uint16_t(14u + out.ipHdrLen);
++  if (hdrAvail < uint32_t(out.tcpOffset) + 20u) return false;
++  const uint8_t *tcp = hdr + out.tcpOffset;
++  const uint32_t tcpLen = uint32_t(tcp[12] >> 4) * 4u;
++  if (tcpLen < 20u || tcpLen > 60u) return false;
++  const uint32_t hdrLen = uint32_t(out.tcpOffset) + tcpLen;
++  if (hdrLen > kTsoMaxHeaderBytes || hdrLen > hdrAvail || hdrLen >= totalLen) return false;
++
++  const uint8_t flags = tcp[13];
++  // Never segment connection control or urgent frames.
++  if (flags & (kTcpFlagSyn | kTcpFlagRst | kTcpFlagUrg)) return false;
++  if (hdrLen + mss > SM8750_WIFI_NET_FRAME_MAX) return false;
++
++  const uint32_t payload = totalLen - hdrLen;
++  const uint32_t segs = (payload + mss - 1u) / mss;
++  if (segs == 0u || segs > kTsoMaxSegments) return false;
++
++  out.tcpHdrLen = uint16_t(tcpLen);
++  out.headerLen = uint16_t(hdrLen);
++  out.mss = uint16_t(mss);
++  out.origTcpFlags = flags;
++  out.baseSeq = be32(tcp + 4);
++  out.totalLen = totalLen;
++  out.payloadLen = payload;
++  out.segmentCount = segs;
++  out.valid = true;
++  return true;
++}
++
++// Builds segment `segIdx` header into `outHdr` (at least `plan.headerLen` bytes) and
++// returns its payload byte offset, payload length, and hardware TX checksum flags.
++inline bool tsoBuildSegmentHeader(const TsoPlan &plan, const uint8_t *origHdr, uint32_t segIdx, uint8_t *outHdr,
++                                  uint32_t &payloadOff, uint32_t &payloadLen, uint32_t &csumFlags)
++{
++  using namespace tsodetail;
++  if (!plan.valid || !origHdr || !outHdr || segIdx >= plan.segmentCount) return false;
++  const uint32_t relOff = segIdx * uint32_t(plan.mss);
++  if (relOff >= plan.payloadLen) return false;
++  const uint32_t rem = plan.payloadLen - relOff;
++  const uint32_t segPay = rem > plan.mss ? uint32_t(plan.mss) : rem;
++  const bool isLast = (segIdx + 1u == plan.segmentCount);
++
++  for (uint32_t i = 0; i < plan.headerLen; ++i) outHdr[i] = origHdr[i];
++
++  uint8_t *ip = outHdr + plan.ipOffset;
++  uint8_t *tcp = outHdr + plan.tcpOffset;
++  const uint32_t tcpTotal = uint32_t(plan.tcpHdrLen) + segPay;
++
++  putBe32(tcp + 4, plan.baseSeq + relOff);
++  uint8_t flags = plan.origTcpFlags;
++  if (!isLast) flags &= uint8_t(~(kTcpFlagFin | kTcpFlagPsh));
++  if (segIdx > 0u) flags &= uint8_t(~kTcpFlagCwr);
++  tcp[13] = flags;
++
++  if (plan.ipv6) {
++    putBe16(ip + 4, uint16_t(tcpTotal));
++    putBe16(tcp + 16, tcpPseudoPartialV6(ip, tcpTotal));
++    csumFlags = SM8750_WIFI_CSUM_TCP6;
++  } else {
++    putBe16(ip + 2, uint16_t(uint32_t(plan.ipHdrLen) + tcpTotal));
++    putBe16(ip + 4, uint16_t(plan.baseIpId + segIdx));
++    putBe16(ip + 10, 0u);  // hardware TCL IPv4 checksum offload fills header checksum
++    putBe16(tcp + 16, tcpPseudoPartialV4(ip, uint16_t(tcpTotal)));
++    csumFlags = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
++  }
++
++  payloadOff = uint32_t(plan.headerLen) + relOff;
++  payloadLen = segPay;
++  return true;
++}
++
++}  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiTxRecovery.h b/drivers/soc/wifi/Sm8750Wifi/WifiTxRecovery.h
 new file mode 100644
 index 0000000..2ce3614
@@ -2049,10 +3793,34 @@ index 0000000..2ce3614
 +
 +}  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
-index 231b82b..bfa172e 100644
+index 231b82b..0ecd0ac 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiWmi.h
-@@ -342,7 +342,9 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask)
+@@ -27,6 +27,7 @@
+ #include <stdint.h>
+ #include "WifiHw.h"
+ #include "WifiHe.h"
++#include "WifiEht.h"
+ 
+ namespace sm8750wifi {
+ 
+@@ -139,6 +140,7 @@ struct WmiServiceReady {
+   uint32_t serviceBitmap[4] = {};
+   bool bitmapSeen = false, heBitmapSeen = false, he = false;
+   HeRadio heRadio;
++  EhtRadio ehtRadio;
+   uint32_t hwMode = 0, phyMap = 0, hwModeConfig = 0;
+   uint32_t regCap1 = 0, regCap2 = 0, regModes = 0;
+   bool regCapsSeen = false;
+@@ -185,6 +187,7 @@ inline bool wmiParseServiceAvailable(WmiServiceReady &out, const uint8_t *payloa
+   if (!ev || size < 4 * 5) return false;
+   const uint32_t bit = kWmiSvcDb2Dbm - kWmiSvcExtFirst;
+   out.db2dbm = (wmiGet(ev, 1 + bit / 32) >> (bit % 32)) & 1;
++  ehtRecordServiceAvailable(out.ehtRadio, ev, size);
+   return true;
+ }
+ 
+@@ -342,7 +345,9 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask)
    wmiPut(cfg, 43, kWmiCfgFlag1);
    wmiPut(cfg, 53, kWmiCfgUsePdevId);
    wmiPut(cfg, 56, kWmiCfgPeerMapUnmapVersion);
@@ -2063,7 +3831,7 @@ index 231b82b..bfa172e 100644
  }
  
  // The initialisation command: the fixed structure (its host interface versions are all zero, which is what this firmware's own
-@@ -450,6 +452,8 @@ inline uint32_t wmiBuildVdevCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t
+@@ -450,6 +455,8 @@ inline uint32_t wmiBuildVdevCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t
        wmiPut(entry + 4, 1, chains ? chains : 1);
        wmiPut(entry + 4, 2, chains ? chains : 1);
      }
@@ -2072,6 +3840,33 @@ index 231b82b..bfa172e 100644
    return wmiEnd(w);
  }
  
+@@ -648,6 +655,8 @@ struct ScanEntry {
+   bool htCapSeen = false, htOpSeen = false, vhtCapSeen = false, vhtOpSeen = false, wmm = false;
+   HeCaps he;
+   HeOperation heOp;
++  EhtCaps eht;
++  EhtOperation ehtOp;
+   uint32_t heardRound = 0;          // the list's round when a frame of the network last came (scanExpire)
+ };
+ 
+@@ -872,6 +881,8 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
+     } else if (id == kHeExtensionId && bytes) {
+       if (body[0] == kHeExtCapId) heParseCap(out.he, body, bytes);
+       else if (body[0] == kHeExtOpId) heParseOp(out.heOp, body, bytes);
++      else if (body[0] == kEhtExtCapId) ehtParseCap(out.eht, body, bytes);
++      else if (body[0] == kEhtExtOpId) ehtParseOp(out.ehtOp, body, bytes);
+     } else if (id == kDot11ElementVendor && bytes >= 4 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 &&
+                body[3] == 0x01) {
+       out.security.wpa1 = true;
+@@ -1005,6 +1016,8 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
+     }
+     if (found.he.seen) have.he = found.he;
+     if (found.heOp.seen) have.heOp = found.heOp;
++    if (found.eht.seen) have.eht = found.eht;
++    if (found.ehtOp.seen) have.ehtOp = found.ehtOp;
+     have.wmm = have.wmm || found.wmm;
+     have.heardRound = found.heardRound;
+     if (isProbe) ++have.probes;
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
 index c5d49ec..061e91e 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
@@ -2367,6 +4162,174 @@ index 0000000..873800c
 +  assert(kick(0, 100) == Watch::Keep);
 +  assert(s.disconnect == kStaDiscKickout && !s.kickouts);
 +  std::puts("WIFI_TX_RECOVERY_PASS");
++}
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/wifi_eht_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_eht_host.cpp
+new file mode 100644
+index 0000000..9c23bff
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_eht_host.cpp
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan+UBSan regression tests for 802.11be (EHT / Wi-Fi 7) capability parsing,
++// WMI_SERVICE_READY_EXT2 firmware discovery, IE decoding, rate table, and readiness gating.
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <vector>
++
++#include "WifiEht.h"
++#include "WifiWmi.h"
++#include "WifiDot11.h"
++
++using namespace sm8750wifi;
++
++namespace {
++
++static void pushU32(std::vector<uint8_t> &v, uint32_t w)
++{
++  v.push_back(uint8_t(w & 0xffu));
++  v.push_back(uint8_t((w >> 8) & 0xffu));
++  v.push_back(uint8_t((w >> 16) & 0xffu));
++  v.push_back(uint8_t((w >> 24) & 0xffu));
++}
++
++static std::vector<uint8_t> makeTlv(uint32_t tag, const std::vector<uint8_t> &body)
++{
++  std::vector<uint8_t> out;
++  pushU32(out, (tag << 16) | uint32_t(body.size()));
++  out.insert(out.end(), body.begin(), body.end());
++  while (out.size() & 3u) out.push_back(0);
++  return out;
++}
++
++static void testEhtExt2ParsingAndServiceAvailable()
++{
++  // Build synthetic WMI_SERVICE_READY_EXT2 with 2 WMI_TAG_MAC_PHY_CAPABILITIES_EXT rows (2.4G + 5G).
++  std::vector<uint8_t> row2g;
++  for (uint32_t w = 0; w < 20; ++w) pushU32(row2g, w == 0 ? 1u : w == 2 ? 0u : w == 3 ? 1u : 0u);
++  std::vector<uint8_t> row5g;
++  for (uint32_t w = 0; w < 20; ++w) {
++    uint32_t val = 0;
++    if (w == 0) val = 1u;              // hwMode = DBS (1)
++    else if (w == 1) val = 1u;         // pdevId = 1
++    else if (w == 2) val = 1u;         // phyId = 1
++    else if (w == 3) val = 2u;         // 5 GHz band
++    else if (w == 12) val = 0x00000015u;
++    else if (w == 14) val = 0x00240012u;
++    else if (w == 15) val = 0x000000ffu;
++    else if (w == 17) val = 0x22222222u;
++    pushU32(row5g, val);
++  }
++  auto t2 = makeTlv(kEhtTagMacPhyCapsExt, row2g);
++  auto t5 = makeTlv(kEhtTagMacPhyCapsExt, row5g);
++  std::vector<uint8_t> arrBody;
++  arrBody.insert(arrBody.end(), t2.begin(), t2.end());
++  arrBody.insert(arrBody.end(), t5.begin(), t5.end());
++  auto ext2 = makeTlv(kEhtTagArrayStruct, arrBody);
++
++  EhtRadio radio;
++  assert(ehtParseServiceReadyExt2(radio, 1u, 1u, ext2.data(), uint32_t(ext2.size())));
++  assert(radio.ext2Seen && radio.macPhyExtFound && radio.fwSupportsEht);
++  assert(radio.hwMode == 1u && radio.phyId == 1u && radio.macPhyExtWords == 20u);
++  assert(radio.mac5[0] == 0x15u && radio.phy5[0] == 0x00240012u && radio.suppMcsExt5 == 0x22222222u);
++
++  // Truncated/short EXT2 never crashes and leaves fwSupportsEht=false.
++  EhtRadio empty;
++  uint8_t shortBuf[8] = {0};
++  assert(!ehtParseServiceReadyExt2(empty, 1u, 1u, shortBuf, sizeof shortBuf));
++  assert(empty.ext2Seen && !empty.macPhyExtFound && !empty.fwSupportsEht);
++
++  // WMI_SERVICE_AVAILABLE extended service bitmap capture.
++  std::vector<uint8_t> svcBody;
++  pushU32(svcBody, 128u);
++  pushU32(svcBody, 0x11111111u);
++  pushU32(svcBody, 0x22222222u);
++  pushU32(svcBody, 0x33333333u);
++  pushU32(svcBody, 0x44444444u);
++  ehtRecordServiceAvailable(radio, svcBody.data(), uint32_t(svcBody.size()));
++  assert(radio.svcExtWordCount == 4u && radio.svcExtWords[0] == 0x11111111u && radio.svcExtWords[3] == 0x44444444u);
++}
++
++static void testEhtBeaconAndAssocResponseParsing()
++{
++  // Construct a minimal 802.11 Beacon containing EHT Cap (255 ext 108) and EHT Op (255 ext 106).
++  std::vector<uint8_t> beacon(24u + 12u, 0);
++  beacon[0] = 0x80;  // Beacon
++  beacon[16] = 0x02; beacon[21] = 0x99;
++  // SSID IE
++  beacon.push_back(0); beacon.push_back(4);
++  beacon.push_back('W'); beacon.push_back('i'); beacon.push_back('F'); beacon.push_back('i');
++  // EHT Capabilities IE (255 ext 108, 18 bytes: 1 ext + 2 mac + 9 phy + 6 mcs for 160 MHz)
++  const uint8_t ehtCapBody[18] = {
++      kEhtExtCapId,
++      0x15, 0x00,                                  // MAC cap
++      0x02, 0x10, 0x24, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,  // PHY cap (has 320 MHz bit 1 set)
++      0x22, 0x22, 0x22,                            // <=80 MHz: 2x2 up to MCS 13
++      0x22, 0x22, 0x22,                            // 160 MHz: 2x2 up to MCS 13
++  };
++  beacon.push_back(kEhtExtensionId);
++  beacon.push_back(uint8_t(sizeof ehtCapBody));
++  beacon.insert(beacon.end(), ehtCapBody, ehtCapBody + sizeof ehtCapBody);
++  // EHT Operation IE (255 ext 106, with op info + disabled subchannel bitmap)
++  const uint8_t ehtOpBody[11] = {
++      kEhtExtOpId,
++      uint8_t(kEhtOpInfoPresent | kEhtOpDisabledSubchanPresent),
++      0x22, 0x22, 0x22, 0x22,  // basic MCS
++      kEhtOpWidth160, 50u, 0u, // 160 MHz, ccfs0=50
++      0x04, 0x00,              // disabled subchannel bitmap = 0x0004
++  };
++  beacon.push_back(kEhtExtensionId);
++  beacon.push_back(uint8_t(sizeof ehtOpBody));
++  beacon.insert(beacon.end(), ehtOpBody, ehtOpBody + sizeof ehtOpBody);
++
++  ScanEntry entry;
++  bool isProbe = true;
++  assert(wmiParseBeacon(entry, beacon.data(), uint32_t(beacon.size()), isProbe));
++  assert(!isProbe);
++  assert(entry.eht.seen && entry.eht.mcsMapLen == 6u);
++  assert(entry.ehtOp.seen && entry.ehtOp.hasOpInfo && entry.ehtOp.channelWidth == kEhtOpWidth160);
++  assert(entry.ehtOp.hasDisabledSubchannel && entry.ehtOp.disabledSubchannel == 0x0004u);
++
++  // Verify rate calculation (IEEE 802.11be 2x2 160 MHz MCS 13 GI 800 ns = 2882 Mbps, 80 MHz = 1441 Mbps).
++  assert(ehtRateMbps(160, 2, 13, 800) == 2882u);
++  assert(ehtRateMbps(80, 2, 13, 800) == 1441u);
++  assert(ehtRateMbps(160, 2, 11, 800) == 2402u);
++  assert(ehtRateMbps(320, 2, 13, 800) == 0u);  // 320 MHz excluded on 5 GHz single-link
++
++  // Verify readiness gating and IE builder (320 MHz bit cleared on 5 GHz).
++  EhtRadio radio;
++  radio.ext2Seen = true;
++  radio.macPhyExtFound = true;
++  radio.fwSupportsEht = true;
++  radio.mac5[0] = 0xffffu;
++  radio.phy5[0] = 0xffffffffu;
++  radio.phy5[1] = 0xffffffffu;
++  radio.phy5[2] = 0xffffffffu;
++  const EhtReadiness ready160 = ehtAssessCandidate(radio, entry.eht, entry.ehtOp, 5180u, 2u, true);
++  assert(ready160.ready && ready160.maxWidthMhz == 160u && ready160.maxMcs == 13 && ready160.maxRateMbps == 2882u);
++  const EhtReadiness ready80 = ehtAssessCandidate(radio, entry.eht, entry.ehtOp, 5180u, 2u, false);
++  assert(ready80.ready && ready80.maxWidthMhz == 80u && ready80.maxRateMbps == 1441u);
++  // 6 GHz and missing firmware EXT2 must gracefully decline (safe fallback to HE).
++  assert(!ehtAssessCandidate(radio, entry.eht, entry.ehtOp, 6175u, 2u, true).ready);
++  radio.fwSupportsEht = false;
++  assert(!ehtAssessCandidate(radio, entry.eht, entry.ehtOp, 5180u, 2u, true).ready);
++
++  radio.fwSupportsEht = true;
++  uint8_t built[32] = {};
++  const uint32_t builtLen = ehtBuildCapBody(radio, entry.eht, true, 2u, built, sizeof built);
++  assert(builtLen == 18u && built[0] == kEhtExtCapId);
++  assert((built[3] & kEhtPhyCap0Width320) == 0u);  // 320 MHz bit stripped on 5 GHz
++}
++
++}  // namespace
++
++int main()
++{
++  testEhtExt2ParsingAndServiceAvailable();
++  testEhtBeaconAndAssocResponseParsing();
++  printf("wifi_eht_host: all 2 test suites passed\n");
++  return 0;
 +}
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
 new file mode 100644
@@ -2895,6 +4858,404 @@ index 0000000..f41bd28
 +  testTeardownAndPollWithReap();
 +  testAdaptiveAssocTick();
 +  std::printf("wifi_perf_host: all 6 test suites passed\n");
++  return 0;
++}
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/wifi_tso_lro_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_tso_lro_host.cpp
+new file mode 100644
+index 0000000..a3cd441
+--- /dev/null
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_tso_lro_host.cpp
+@@ -0,0 +1,392 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan+UBSan regression tests for Sm8750Wifi SW-assisted TSO (WifiTso.h)
++// and per-poll-batch TCP LRO (WifiLro.h).
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <vector>
++
++#include "WifiTso.h"
++#include "WifiLro.h"
++#include "WifiNet.h"
++
++using namespace sm8750wifi;
++
++namespace {
++
++static std::vector<uint8_t> makeTcpV4Frame(uint32_t seq, uint32_t ack, uint8_t flags, uint16_t ipId,
++                                           uint16_t window, const std::vector<uint8_t> &payload,
++                                           bool withTs = false, uint32_t tsVal = 0, uint32_t tsEcr = 0,
++                                           uint16_t srcPort = 443, uint16_t dstPort = 52000, uint8_t tos = 0)
++{
++  const uint32_t tcpHdrLen = withTs ? 32u : 20u;
++  const uint32_t totalIpLen = 20u + tcpHdrLen + uint32_t(payload.size());
++  std::vector<uint8_t> f(14u + totalIpLen, 0);
++  // Ethernet dst/src (unicast) + EtherType 0x0800
++  f[0] = 0x02; f[1] = 0x11; f[2] = 0x22; f[3] = 0x33; f[4] = 0x44; f[5] = 0x55;
++  f[6] = 0x02; f[7] = 0xaa; f[8] = 0xbb; f[9] = 0xcc; f[10] = 0xdd; f[11] = 0xee;
++  tsodetail::putBe16(f.data() + 12, kEthTypeIpv4);
++  // IPv4 header
++  uint8_t *ip = f.data() + 14;
++  ip[0] = 0x45;
++  ip[1] = tos;
++  tsodetail::putBe16(ip + 2, uint16_t(totalIpLen));
++  tsodetail::putBe16(ip + 4, ipId);
++  tsodetail::putBe16(ip + 6, 0x4000u);  // DF
++  ip[8] = 64;
++  ip[9] = kIpProtoTcp;
++  ip[12] = 10; ip[13] = 0; ip[14] = 0; ip[15] = 1;
++  ip[16] = 10; ip[17] = 0; ip[18] = 0; ip[19] = 2;
++  tsodetail::putBe16(ip + 10, tsodetail::ipv4HeaderChecksum(ip, 20));
++  // TCP header
++  uint8_t *tcp = ip + 20;
++  tsodetail::putBe16(tcp + 0, srcPort);
++  tsodetail::putBe16(tcp + 2, dstPort);
++  tsodetail::putBe32(tcp + 4, seq);
++  tsodetail::putBe32(tcp + 8, ack);
++  tcp[12] = uint8_t((tcpHdrLen / 4u) << 4);
++  tcp[13] = flags;
++  tsodetail::putBe16(tcp + 14, window);
++  if (withTs) {
++    tcp[20] = 1; tcp[21] = 1; tcp[22] = 8; tcp[23] = 10;
++    tsodetail::putBe32(tcp + 24, tsVal);
++    tsodetail::putBe32(tcp + 28, tsEcr);
++  }
++  if (!payload.empty()) memcpy(tcp + tcpHdrLen, payload.data(), payload.size());
++  return f;
++}
++
++static std::vector<uint8_t> makeTcpV6Frame(uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
++                                           const std::vector<uint8_t> &payload, uint16_t srcPort = 443,
++                                           uint16_t dstPort = 53000)
++{
++  const uint32_t tcpHdrLen = 20u;
++  const uint32_t payLen = tcpHdrLen + uint32_t(payload.size());
++  std::vector<uint8_t> f(14u + 40u + payLen, 0);
++  f[0] = 0x02; f[5] = 0x55;
++  f[6] = 0x02; f[11] = 0xee;
++  tsodetail::putBe16(f.data() + 12, kEthTypeIpv6);
++  uint8_t *ip6 = f.data() + 14;
++  ip6[0] = 0x60;
++  tsodetail::putBe16(ip6 + 4, uint16_t(payLen));
++  ip6[6] = kIpProtoTcp;
++  ip6[7] = 64;
++  ip6[8] = 0xfd; ip6[23] = 1;
++  ip6[24] = 0xfd; ip6[39] = 2;
++  uint8_t *tcp = ip6 + 40;
++  tsodetail::putBe16(tcp + 0, srcPort);
++  tsodetail::putBe16(tcp + 2, dstPort);
++  tsodetail::putBe32(tcp + 4, seq);
++  tsodetail::putBe32(tcp + 8, ack);
++  tcp[12] = 0x50;
++  tcp[13] = flags;
++  tsodetail::putBe16(tcp + 14, window);
++  if (!payload.empty()) memcpy(tcp + 20, payload.data(), payload.size());
++  return f;
++}
++
++static void testTsoIpv4SegmentationAndReassembly()
++{
++  const uint32_t totalPayload = 5000u;
++  std::vector<uint8_t> payload(totalPayload);
++  for (uint32_t i = 0; i < totalPayload; ++i) payload[i] = uint8_t((i * 131u + 17u) & 0xffu);
++  const uint32_t baseSeq = 0x10000000u;
++  auto super = makeTcpV4Frame(baseSeq, 0x2000u, kTcpFlagAck | kTcpFlagPsh | kTcpFlagFin | kTcpFlagCwr,
++                              0x1234u, 65535u, payload, true, 1000u, 900u);
++  TsoPlan plan;
++  assert(tsoAnalyze(super.data(), 128u, uint32_t(super.size()), 1448u, false, plan));
++  assert(plan.valid && !plan.ipv6);
++  assert(plan.headerLen == 66u);
++  assert(plan.payloadLen == totalPayload);
++  assert(plan.segmentCount == 4u);  // 1448 * 3 + 656 = 5000
++
++  std::vector<uint8_t> reassembled;
++  uint8_t hdr[kTsoMaxHeaderBytes] = {};
++  for (uint32_t s = 0; s < plan.segmentCount; ++s) {
++    uint32_t pOff = 0, pLen = 0, csum = 0;
++    assert(tsoBuildSegmentHeader(plan, super.data(), s, hdr, pOff, pLen, csum));
++    assert(csum == (SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4));
++    assert(pLen == (s < 3 ? 1448u : 656u));
++    const uint8_t *ip = hdr + 14;
++    const uint8_t *tcp = hdr + 34;
++    assert(tsodetail::be16(ip + 2) == uint16_t(20u + 32u + pLen));
++    assert(tsodetail::be16(ip + 4) == uint16_t(0x1234u + s));
++    assert(tsodetail::be16(ip + 10) == 0u);
++    assert(tsodetail::be32(tcp + 4) == baseSeq + s * 1448u);
++    assert(tsodetail::be16(tcp + 16) == tsodetail::tcpPseudoPartialV4(ip, uint16_t(32u + pLen)));
++    const uint8_t f = tcp[13];
++    if (s == 0) assert((f & kTcpFlagCwr) != 0);
++    else assert((f & kTcpFlagCwr) == 0);
++    if (s < 3) assert((f & (kTcpFlagFin | kTcpFlagPsh)) == 0);
++    else assert((f & (kTcpFlagFin | kTcpFlagPsh)) == (kTcpFlagFin | kTcpFlagPsh));
++    reassembled.insert(reassembled.end(), super.begin() + pOff, super.begin() + pOff + pLen);
++  }
++  assert(reassembled == payload);
++}
++
++static void testTsoIpv6AndRejects()
++{
++  std::vector<uint8_t> payload(3000u, 0x5au);
++  auto super6 = makeTcpV6Frame(0x4000u, 0x5000u, kTcpFlagAck | kTcpFlagPsh, 32768u, payload);
++  TsoPlan plan;
++  assert(tsoAnalyze(super6.data(), 128u, uint32_t(super6.size()), 1420u, true, plan));
++  assert(plan.valid && plan.ipv6 && plan.headerLen == 74u && plan.segmentCount == 3u);
++  uint8_t hdr[kTsoMaxHeaderBytes] = {};
++  uint32_t pOff = 0, pLen = 0, csum = 0;
++  assert(tsoBuildSegmentHeader(plan, super6.data(), 2u, hdr, pOff, pLen, csum));
++  assert(csum == SM8750_WIFI_CSUM_TCP6);
++  assert(pLen == 160u);
++  assert(tsodetail::be16(hdr + 18) == uint16_t(20u + 160u));
++  assert(tsodetail::be16(hdr + 54 + 16) == tsodetail::tcpPseudoPartialV6(hdr + 14, 180u));
++
++  // Reject SYN / RST / URG / fragmented IPv4 / oversized super-frame / tiny MSS / wrong EtherType.
++  auto syn = makeTcpV4Frame(1u, 0u, kTcpFlagSyn, 1u, 1024u, std::vector<uint8_t>(2000u, 1));
++  assert(!tsoAnalyze(syn.data(), 128u, uint32_t(syn.size()), 1448u, false, plan));
++  auto frag = makeTcpV4Frame(1u, 1u, kTcpFlagAck, 1u, 1024u, std::vector<uint8_t>(2000u, 1));
++  tsodetail::putBe16(frag.data() + 14 + 6, 0x2000u);  // MF=1
++  assert(!tsoAnalyze(frag.data(), 128u, uint32_t(frag.size()), 1448u, false, plan));
++  assert(!tsoAnalyze(super6.data(), 128u, kTsoMaxSuperFrame + 1u, 1420u, true, plan));
++  assert(!tsoAnalyze(super6.data(), 128u, uint32_t(super6.size()), 32u, true, plan));
++  assert(!tsoAnalyze(super6.data(), 128u, uint32_t(super6.size()), 1420u, false, plan));
++
++  // Small-MSS XNU TSO bursts: peer MSS=216 with 12B timestamps -> 204 B segments (4162 B and max-frame),
++  // MSS=256 (63 segments), and floor MSS=64 (max 256 segments within kTsoMaxSuperFrame) must all be accepted.
++  auto mss204 = makeTcpV4Frame(0x7000u, 1u, kTcpFlagAck | kTcpFlagPsh, 1u, 32768u,
++                               std::vector<uint8_t>(4096u, 0x2au), true, 10u, 5u);
++  assert(mss204.size() == 4162u);
++  assert(tsoAnalyze(mss204.data(), 128u, uint32_t(mss204.size()), 204u, false, plan));
++  assert(plan.valid && plan.segmentCount == 21u);
++  auto mss256 = makeTcpV4Frame(0x8000u, 1u, kTcpFlagAck | kTcpFlagPsh, 1u, 32768u, std::vector<uint8_t>(63u * 256u, 0x3cu));
++  assert(mss256.size() == 14u + 20u + 20u + 63u * 256u && mss256.size() <= kTsoMaxSuperFrame);
++  assert(tsoAnalyze(mss256.data(), 128u, uint32_t(mss256.size()), 256u, false, plan));
++  assert(plan.valid && plan.segmentCount == 63u);
++  auto mss64Max = makeTcpV4Frame(0x9000u, 1u, kTcpFlagAck | kTcpFlagPsh, 1u, 32768u, std::vector<uint8_t>(16330u, 0x4du));
++  assert(mss64Max.size() == kTsoMaxSuperFrame);
++  assert(tsoAnalyze(mss64Max.data(), 128u, uint32_t(mss64Max.size()), 64u, false, plan));
++  assert(plan.valid && plan.segmentCount == 256u);
++}
++
++static void testLroIpv4CoalesceFlushAndOrdering()
++{
++  LroState st;
++  std::vector<std::vector<uint8_t>> emitted;
++  std::vector<uint32_t> emittedCsum;
++  auto emit = [&](const uint8_t *buf, uint32_t len, uint32_t csum) {
++    emitted.emplace_back(buf, buf + len);
++    emittedCsum.push_back(csum);
++  };
++  const uint32_t v4Csum = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
++
++  // Feed 3 sequential 1000 B TCP segments with timestamps, then 1 PSH segment -> must coalesce into 1 frame and flush immediately.
++  std::vector<uint8_t> expected;
++  for (uint32_t i = 0; i < 4; ++i) {
++    std::vector<uint8_t> chunk(1000u);
++    for (uint32_t j = 0; j < 1000u; ++j) chunk[j] = uint8_t((i * 37u + j) & 0xffu);
++    expected.insert(expected.end(), chunk.begin(), chunk.end());
++    const uint8_t fl = (i == 3) ? uint8_t(kTcpFlagAck | kTcpFlagPsh) : kTcpFlagAck;
++    auto f = makeTcpV4Frame(1000u + i * 1000u, 5000u + i, fl, uint16_t(100u + i), uint16_t(4096u + i * 16u),
++                            chunk, true, 700u + i, 300u + i);
++    lroInput(st, f.data(), uint32_t(f.size()), v4Csum, emit);
++    if (i < 3) assert(emitted.empty());
++  }
++  assert(emitted.size() == 1u);
++  assert(st.stats.mergedFrames == 3u && st.stats.outFrames == 1u);
++  assert(!lroHasPending(st));
++  const auto &out = emitted[0];
++  assert(out.size() == 14u + 20u + 32u + 4000u);
++  // Verify rewritten IPv4 totalLen and exact RFC 1071 header checksum.
++  const uint8_t *ip = out.data() + 14;
++  assert(tsodetail::be16(ip + 2) == uint16_t(20u + 32u + 4000u));
++  assert(tsodetail::be16(ip + 10) == tsodetail::ipv4HeaderChecksum(ip, 20u));
++  // Verify latest ACK, window, PSH, TSecr propagated and payload is byte-identical.
++  const uint8_t *tcp = out.data() + 34;
++  assert(tsodetail::be32(tcp + 4) == 1000u);
++  assert(tsodetail::be32(tcp + 8) == 5003u);
++  assert((tcp[13] & kTcpFlagPsh) != 0);
++  assert(tsodetail::be16(tcp + 14) == uint16_t(4096u + 3u * 16u));
++  assert(tsodetail::be32(tcp + 28) == 303u);
++  assert(memcmp(out.data() + 66, expected.data(), expected.size()) == 0);
++
++  // Ordering invariant: buffered data segment followed by pure ACK on same flow flushes data BEFORE pure ACK.
++  emitted.clear();
++  auto seg1 = makeTcpV4Frame(9000u, 10u, kTcpFlagAck, 1u, 4096u, std::vector<uint8_t>(500u, 0xaa));
++  auto pureAck = makeTcpV4Frame(9500u, 20u, kTcpFlagAck, 2u, 4096u, {});
++  lroInput(st, seg1.data(), uint32_t(seg1.size()), v4Csum, emit);
++  assert(emitted.empty() && lroHasPending(st));
++  lroInput(st, pureAck.data(), uint32_t(pureAck.size()), v4Csum, emit);
++  assert(emitted.size() == 2u);
++  assert(emitted[0].size() == 554u);  // data first
++  assert(emitted[1].size() == 54u);   // pure ACK second
++  assert(!lroHasPending(st));
++
++  // Ordering invariant: IPv4-options ACK on same flow must flush buffered data FIRST before bypassing.
++  emitted.clear();
++  auto optData = makeTcpV4Frame(9600u, 20u, kTcpFlagAck, 3u, 4096u, std::vector<uint8_t>(300u, 0xbb));
++  auto optAck = makeTcpV4Frame(9900u, 25u, kTcpFlagAck, 4u, 4096u, {});
++  // Insert 4 NOP IPv4 option bytes after the 20-byte IPv4 header (ihl 5 -> 6, totalLen +4).
++  optAck.insert(optAck.begin() + 34, {1u, 1u, 1u, 1u});
++  optAck[14] = 0x46u;  // IPv4, IHL=6 (24 bytes)
++  tsodetail::putBe16(optAck.data() + 14 + 2, uint16_t(optAck.size() - 14u));
++  tsodetail::putBe16(optAck.data() + 14 + 10, 0u);
++  tsodetail::putBe16(optAck.data() + 14 + 10, tsodetail::ipv4HeaderChecksum(optAck.data() + 14, 24u));
++  lroInput(st, optData.data(), uint32_t(optData.size()), v4Csum, emit);
++  assert(emitted.empty() && lroHasPending(st));
++  lroInput(st, optAck.data(), uint32_t(optAck.size()), v4Csum, emit);
++  assert(emitted.size() == 2u);
++  assert(emitted[0].size() == 354u);  // buffered data flushed first
++  assert(emitted[1].size() == 58u);   // IPv4-options ACK emitted second
++  assert(!lroHasPending(st));
++
++  // Regressed ACK must flush buffered aggregate first so higher cumulative ACK is never discarded.
++  emitted.clear();
++  auto ackHi = makeTcpV4Frame(15000u, 5000u, kTcpFlagAck, 1u, 4096u, std::vector<uint8_t>(1000u, 0x41));
++  auto ackLo = makeTcpV4Frame(16000u, 4000u, uint8_t(kTcpFlagAck | kTcpFlagPsh), 2u, 4096u, std::vector<uint8_t>(1000u, 0x42));
++  lroInput(st, ackHi.data(), uint32_t(ackHi.size()), v4Csum, emit);
++  assert(emitted.empty() && lroHasPending(st));
++  lroInput(st, ackLo.data(), uint32_t(ackLo.size()), v4Csum, emit);
++  assert(emitted.size() == 2u && !lroHasPending(st));
++  assert(tsodetail::be32(emitted[0].data() + 34 + 8) == 5000u);
++  assert(tsodetail::be32(emitted[1].data() + 34 + 8) == 4000u);
++  // TCP serial-number wraparound: 0xffffff00 -> 0x00000100 advances (merges), reverse flushes separately.
++  emitted.clear();
++  auto wrapA = makeTcpV4Frame(17000u, 0xffffff00u, kTcpFlagAck, 3u, 4096u, std::vector<uint8_t>(500u, 0x51));
++  auto wrapB = makeTcpV4Frame(17500u, 0x00000100u, uint8_t(kTcpFlagAck | kTcpFlagPsh), 4u, 4096u, std::vector<uint8_t>(500u, 0x52));
++  lroInput(st, wrapA.data(), uint32_t(wrapA.size()), v4Csum, emit);
++  lroInput(st, wrapB.data(), uint32_t(wrapB.size()), v4Csum, emit);
++  assert(emitted.size() == 1u && tsodetail::be32(emitted[0].data() + 34 + 8) == 0x00000100u && !lroHasPending(st));
++  emitted.clear();
++  auto wrapBackA = makeTcpV4Frame(18000u, 0x00000100u, kTcpFlagAck, 5u, 4096u, std::vector<uint8_t>(500u, 0x53));
++  auto wrapBackB = makeTcpV4Frame(18500u, 0xffffff00u, uint8_t(kTcpFlagAck | kTcpFlagPsh), 6u, 4096u, std::vector<uint8_t>(500u, 0x54));
++  lroInput(st, wrapBackA.data(), uint32_t(wrapBackA.size()), v4Csum, emit);
++  lroInput(st, wrapBackB.data(), uint32_t(wrapBackB.size()), v4Csum, emit);
++  assert(emitted.size() == 2u && tsodetail::be32(emitted[0].data() + 34 + 8) == 0x00000100u &&
++         tsodetail::be32(emitted[1].data() + 34 + 8) == 0xffffff00u && !lroHasPending(st));
++
++  // Out-of-order segment flushes held flow first, then starts cleanly; lroFlushAll drains remaining.
++  emitted.clear();
++  auto sA = makeTcpV4Frame(20000u, 1u, kTcpFlagAck, 1u, 4096u, std::vector<uint8_t>(400u, 0x11));
++  auto sOoo = makeTcpV4Frame(20800u, 1u, kTcpFlagAck, 2u, 4096u, std::vector<uint8_t>(400u, 0x22));
++  lroInput(st, sA.data(), uint32_t(sA.size()), v4Csum, emit);
++  lroInput(st, sOoo.data(), uint32_t(sOoo.size()), v4Csum, emit);
++  assert(emitted.size() == 1u && tsodetail::be32(emitted[0].data() + 34 + 4) == 20000u);
++  lroFlushAll(st, emit);
++  assert(emitted.size() == 2u && tsodetail::be32(emitted[1].data() + 34 + 4) == 20800u);
++  assert(!lroHasPending(st));
++
++  // ECN CE packet and bad-checksum packet (csumValid == 0) must bypass safely.
++  emitted.clear();
++  auto ecn = makeTcpV4Frame(30000u, 1u, kTcpFlagAck, 1u, 4096u, std::vector<uint8_t>(200u, 0x33), false, 0, 0, 443,
++                            52000, 0x03);
++  lroInput(st, ecn.data(), uint32_t(ecn.size()), v4Csum, emit);
++  assert(emitted.size() == 1u && !lroHasPending(st));
++  auto badCsum = makeTcpV4Frame(30200u, 1u, kTcpFlagAck, 2u, 4096u, std::vector<uint8_t>(200u, 0x44));
++  lroInput(st, badCsum.data(), uint32_t(badCsum.size()), 0u, emit);
++  assert(emitted.size() == 2u && !lroHasPending(st));
++
++  // Valid-checksum frames with csumValid == 0 (SW-verified RX path, e.g. WCN7851) must coalesce and emit valid wire checksums.
++  emitted.clear();
++  emittedCsum.clear();
++  auto sw1 = makeTcpV4Frame(40000u, 1u, kTcpFlagAck, 10u, 8192u, std::vector<uint8_t>(1000u, 0x5a), true, 100u, 50u);
++  auto sw2 = makeTcpV4Frame(41000u, 2u, uint8_t(kTcpFlagAck | kTcpFlagPsh), 11u, 8192u, std::vector<uint8_t>(500u, 0xa5),
++                            true, 101u, 51u);
++  tsodetail::putBe16(sw1.data() + 34 + 16,
++                     lrodetail::computeTcpWireChecksum(sw1.data() + 14, false, sw1.data() + 34, uint32_t(sw1.size() - 34)));
++  tsodetail::putBe16(sw2.data() + 34 + 16,
++                     lrodetail::computeTcpWireChecksum(sw2.data() + 14, false, sw2.data() + 34, uint32_t(sw2.size() - 34)));
++  lroInput(st, sw1.data(), uint32_t(sw1.size()), 0u, emit);
++  assert(emitted.empty() && lroHasPending(st));
++  lroInput(st, sw2.data(), uint32_t(sw2.size()), 0u, emit);
++  assert(emitted.size() == 1u && !lroHasPending(st));
++  assert(emitted[0].size() == 14u + 20u + 32u + 1500u);
++  assert(emittedCsum[0] == v4Csum);
++  assert(tsodetail::be16(emitted[0].data() + 34 + 16) ==
++         lrodetail::computeTcpWireChecksum(emitted[0].data() + 14, false, emitted[0].data() + 34,
++                                           uint32_t(emitted[0].size() - 34)));
++}
++
++static void testLroIpv6AndSlotEviction()
++{
++  LroState st;
++  std::vector<std::vector<uint8_t>> emitted;
++  auto emit = [&](const uint8_t *buf, uint32_t len, uint32_t) { emitted.emplace_back(buf, buf + len); };
++
++  // Coalesce 2 IPv6 segments + flushAll.
++  auto v6a = makeTcpV6Frame(100u, 1u, kTcpFlagAck, 8192u, std::vector<uint8_t>(1200u, 0x77));
++  auto v6b = makeTcpV6Frame(1300u, 2u, kTcpFlagAck, 8192u, std::vector<uint8_t>(1200u, 0x88));
++  lroInput(st, v6a.data(), uint32_t(v6a.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  lroInput(st, v6b.data(), uint32_t(v6b.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  assert(emitted.empty());
++  lroFlushAll(st, emit);
++  assert(emitted.size() == 1u);
++  assert(emitted[0].size() == 14u + 40u + 20u + 2400u);
++  assert(tsodetail::be16(emitted[0].data() + 18) == uint16_t(20u + 2400u));
++
++  // Ordering invariant: IPv6 TCP ACK carrying a Destination Options extension header (60 -> 6)
++  // must flush buffered same-flow data FIRST without disturbing unrelated IPv6 flows.
++  emitted.clear();
++  auto v6Data = makeTcpV6Frame(5000u, 10u, kTcpFlagAck, 8192u, std::vector<uint8_t>(300u, 0xaa), 443u, 53000u);
++  auto v6Other = makeTcpV6Frame(100u, 1u, kTcpFlagAck, 8192u, std::vector<uint8_t>(200u, 0xbb), 443u, 53001u);
++  auto v6DstOptAck = makeTcpV6Frame(5300u, 20u, kTcpFlagAck, 8192u, {}, 443u, 53000u);
++  // Insert 8-byte Destination Options header (nextHdr=6 TCP, hdrExtLen=0 => 8B, PadN=4).
++  v6DstOptAck.insert(v6DstOptAck.begin() + 54, {kIpProtoTcp, 0u, 1u, 4u, 0u, 0u, 0u, 0u});
++  v6DstOptAck[14 + 6] = 60u;  // Destination Options
++  tsodetail::putBe16(v6DstOptAck.data() + 14 + 4, uint16_t(v6DstOptAck.size() - 54u));
++  tsodetail::putBe16(v6DstOptAck.data() + 62 + 16,
++                     lrodetail::computeTcpWireChecksum(v6DstOptAck.data() + 14, true, v6DstOptAck.data() + 62, 20u));
++  lroInput(st, v6Data.data(), uint32_t(v6Data.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  lroInput(st, v6Other.data(), uint32_t(v6Other.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  assert(emitted.empty() && lroHasPending(st));
++  lroInput(st, v6DstOptAck.data(), uint32_t(v6DstOptAck.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  assert(emitted.size() == 2u);
++  assert(emitted[0].size() == 374u);  // buffered data flushed first
++  assert(emitted[1].size() == 82u);   // Destination Options ACK second
++  assert(lroHasPending(st));          // unrelated flow still buffered
++  lroFlushAll(st, emit);
++  assert(emitted.size() == 3u && emitted[2].size() == 274u && !lroHasPending(st));
++
++  // Chained IPv6 extension headers (Hop-by-Hop 0 -> Routing 43 -> TCP 6) also flush same flow first.
++  emitted.clear();
++  auto v6ChainAck = makeTcpV6Frame(5300u, 21u, kTcpFlagAck, 8192u, {}, 443u, 53000u);
++  v6ChainAck.insert(v6ChainAck.begin() + 54,
++                    {43u, 0u, 1u, 4u, 0u, 0u, 0u, 0u, kIpProtoTcp, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
++  v6ChainAck[14 + 6] = 0u;  // Hop-by-Hop -> Routing -> TCP
++  tsodetail::putBe16(v6ChainAck.data() + 14 + 4, uint16_t(v6ChainAck.size() - 54u));
++  lroInput(st, v6Data.data(), uint32_t(v6Data.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  lroInput(st, v6ChainAck.data(), uint32_t(v6ChainAck.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  assert(emitted.size() == 2u && emitted[0].size() == 374u && emitted[1].size() == 90u && !lroHasPending(st));
++
++  // IPv6 Fragment header (44) flushes buffered slots before bypassing.
++  emitted.clear();
++  auto v6Frag = makeTcpV6Frame(5300u, 22u, kTcpFlagAck, 8192u, {}, 443u, 53000u);
++  v6Frag.insert(v6Frag.begin() + 54, {kIpProtoTcp, 0u, 0u, 1u, 0u, 0u, 0u, 1u});
++  v6Frag[14 + 6] = 44u;  // Fragment
++  tsodetail::putBe16(v6Frag.data() + 14 + 4, uint16_t(v6Frag.size() - 54u));
++  lroInput(st, v6Data.data(), uint32_t(v6Data.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  lroInput(st, v6Frag.data(), uint32_t(v6Frag.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  assert(emitted.size() == 2u && emitted[0].size() == 374u && emitted[1].size() == 82u && !lroHasPending(st));
++
++  // Eviction across > kLroSlots concurrent flows drops zero packets.
++  emitted.clear();
++  for (uint16_t port = 0; port < kLroSlots + 4u; ++port) {
++    auto f = makeTcpV6Frame(1u, 1u, kTcpFlagAck, 4096u, std::vector<uint8_t>(300u, uint8_t(port)), 443u,
++                            uint16_t(40000u + port));
++    lroInput(st, f.data(), uint32_t(f.size()), SM8750_WIFI_CSUM_TCP6, emit);
++  }
++  assert(emitted.size() == 4u);
++  lroFlushAll(st, emit);
++  assert(emitted.size() == kLroSlots + 4u);
++  assert(!lroHasPending(st));
++}
++
++}  // namespace
++
++int main()
++{
++  testTsoIpv4SegmentationAndReassembly();
++  testTsoIpv6AndRejects();
++  testLroIpv4CoalesceFlushAndOrdering();
++  testLroIpv6AndSlotEviction();
++  printf("wifi_tso_lro_host: all 4 test suites passed\n");
 +  return 0;
 +}
 diff --git a/drivers/soc/wifi/abi/26C91-mac17j.json b/drivers/soc/wifi/abi/26C91-mac17j.json

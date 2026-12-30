@@ -1019,7 +1019,9 @@ final class StatusPopoverController: NSViewController {
                                            action: #selector(torchLevelChanged(_:)))
     private let pointerSeg = NSSegmentedControl(labels:["直接触控","触控板"],trackingMode:.selectOne,target:nil,action:nil)
     private lazy var pointerRow = controlRow("指针模式",symbol:"cursorarrow",control:pointerSeg,action:#selector(pointerChanged(_:)))
-    private lazy var controls = PanelSection(rows: [pointerRow, chargeRow, fwUnlockRow, usbMuxRow, torchRow])
+    private let autoKbdSwitch = NSSwitch()
+    private lazy var autoKbdRow = makeAutoKbdRow()
+    private lazy var controls = PanelSection(rows: [pointerRow, autoKbdRow, chargeRow, fwUnlockRow, usbMuxRow, torchRow])
     private var padApp: NSRunningApplication? {
         NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first
     }
@@ -1206,6 +1208,21 @@ final class StatusPopoverController: NSViewController {
         let row = Theme.row([Theme.icon("bolt.circle", size: 13), fwUnlockLabel, Theme.spacer(), btn], spacing: 7)
         row.isHidden = true
         return row
+    }
+
+    private func makeAutoKbdRow() -> NSStackView {
+        let icon = Theme.icon("keyboard")
+        icon.widthAnchor.constraint(equalToConstant: 21).isActive = true
+        autoKbdSwitch.state = KeyboardAutoShowPrefs.isEnabled() ? .on : .off
+        autoKbdSwitch.target = self
+        autoKbdSwitch.action = #selector(autoKbdChanged(_:))
+        autoKbdSwitch.setAccessibilityLabel("点击输入框自动弹出键盘")
+        return Theme.row([icon, Theme.label("点输入框自动弹出"), Theme.spacer(), autoKbdSwitch])
+    }
+
+    @objc private func autoKbdChanged(_ sender: NSSwitch) {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        KeyboardAutoShowPrefs.setEnabled(sender.state == .on)
     }
 
     private func controlRow(_ title: String, symbol: String, control: NSSegmentedControl, action: Selector) -> NSStackView {
@@ -1612,6 +1629,7 @@ final class StatusPopoverController: NSViewController {
         let desktop = DesktopController.shared
         pointerSeg.isEnabled = !desktop.ownsPointer
         pointerSeg.selectedSegment = desktop.ownsPointer ? (desktop.mode == .pad ? 1 : -1) : (padApp == nil ? 0 : 1)
+        autoKbdSwitch.state = KeyboardAutoShowPrefs.isEnabled() ? .on : .off
         chargeRow.isHidden = !s.chargeCtrlEnabled
         if s.chargeCtrlEnabled {
             // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
@@ -1629,9 +1647,13 @@ final class StatusPopoverController: NSViewController {
         usbMuxRow.isHidden = !s.usbMuxAvailable
         if s.usbMuxAvailable {
             usbMuxSeg.selectedSegment = max(0, min(2, s.usbMuxPolicyCode))
-            usbMuxRow.toolTip = s.usbMuxPort == 2
-                ? "当前活动口：短边 USB 2.0 Host (GPIO29=\(s.usbMuxGpio29))"
-                : "当前活动口：长边 USB-C (GPIO29=\(s.usbMuxGpio29))"
+            if s.usbMuxPort == 2 {
+                usbMuxRow.toolTip = s.usbHostRole == "host"
+                    ? "当前活动口：短边 USB 2.0 Host (GPIO29=\(s.usbMuxGpio29))"
+                    : "当前活动口：短边 USB 2.0 连接电脑（长边可独立 PD 快充，GPIO29=\(s.usbMuxGpio29)）"
+            } else {
+                usbMuxRow.toolTip = "当前活动口：长边 USB-C (GPIO29=\(s.usbMuxGpio29))"
+            }
         }
         torchRow.isHidden = !s.torchAvailable
         if s.torchAvailable {
@@ -2631,6 +2653,28 @@ private struct MenuLayout {
     }
 }
 
+private enum KeyboardAutoShowPrefs {
+    private static let domain = "org.elden.EldenKeyboard" as CFString
+    private static let key = "AutoShowOnFocus" as CFString
+    private static let setNotification = NSNotification.Name("org.elden.EldenKeyboard.setAutoShow")
+
+    static func isEnabled() -> Bool {
+        CFPreferencesAppSynchronize(domain)
+        guard let value = CFPreferencesCopyAppValue(key, domain) else { return true }
+        if let flag = value as? Bool { return flag }
+        if let num = value as? NSNumber { return num.boolValue }
+        return true
+    }
+
+    static func setEnabled(_ enabled: Bool) {
+        CFPreferencesSetAppValue(key, enabled ? kCFBooleanTrue : kCFBooleanFalse, domain)
+        CFPreferencesAppSynchronize(domain)
+        DistributedNotificationCenter.default().postNotificationName(
+            setNotification, object: enabled ? "1" : "0", userInfo: nil, deliverImmediately: true
+        )
+    }
+}
+
 @MainActor
 private final class StatusPreferences: NSObject {
     private(set) var layout = MenuLayout.load()
@@ -2640,6 +2684,7 @@ private final class StatusPreferences: NSObject {
     private var labels = [NSTextField]()
     private var values = [NSTextField]()
     private var toggles = [NSSwitch]()
+    private let autoKbdSwitch = NSSwitch()
     private var snapshot = EldenSnapshot()
     static var quickWake: Bool { UserDefaults.standard.object(forKey:"QuickWake") as? Bool ?? true }
 
@@ -2655,6 +2700,7 @@ private final class StatusPreferences: NSObject {
         guard window != nil else { return }
         snapshot = s
         preview.attributedStringValue = layout.title(s)
+        autoKbdSwitch.state = KeyboardAutoShowPrefs.isEnabled() ? .on : .off
         for (i,kind) in layout.order.enumerated() {
             labels[i].stringValue = kind.label
             values[i].stringValue = kind.value(s)
@@ -2714,6 +2760,11 @@ private final class StatusPreferences: NSObject {
         quick.setAccessibilityLabel("快速回亮")
         add(PanelSection(rows:[Theme.row([Theme.icon("moon.zzz.fill"),Theme.label("快速回亮"),Theme.spacer(),quick]),
             Theme.label("锁定后短暂延迟系统睡眠，方便再次按电源键亮屏。",size:12,color:.secondaryLabelColor)],spacing:6))
+        autoKbdSwitch.state = KeyboardAutoShowPrefs.isEnabled() ? .on : .off
+        autoKbdSwitch.target = self
+        autoKbdSwitch.action = #selector(changeAutoKbd(_:))
+        autoKbdSwitch.setAccessibilityLabel("点击输入框自动弹出键盘")
+        add(PanelSection(rows:[Theme.row([Theme.icon("keyboard"),Theme.label("点击输入框自动弹出键盘"),Theme.spacer(),autoKbdSwitch])]))
         let w = NSWindow(contentRect:NSRect(origin:.zero,size:stack.fittingSize),
                          styleMask:[.titled,.closable],backing:.buffered,defer:false)
         w.title = "EldenStatus 设置"
@@ -2734,6 +2785,9 @@ private final class StatusPreferences: NSObject {
     @objc private func moveDown(_ b: NSButton) { layout.move(b.tag,1); commit() }
     @objc private func changeWake(_ b: NSSwitch) {
         UserDefaults.standard.set(b.state == .on,forKey:"QuickWake")
+    }
+    @objc private func changeAutoKbd(_ b: NSSwitch) {
+        KeyboardAutoShowPrefs.setEnabled(b.state == .on)
     }
 }
 
