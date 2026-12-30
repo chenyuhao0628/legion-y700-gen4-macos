@@ -24,7 +24,9 @@ int main(int argc, char **argv)
     snprintf(owner, sizeof owner, "SUDO_UID=%s", uid);
     char *env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", owner, NULL};
     umask(0077);
-    if (chdir(BASE "/machine") || !freopen("/dev/null", "r", stdin))
+    const char *machine = access(BASE "/bin/elden-init", X_OK) == 0
+        ? BASE "/instance/machine" : BASE "/machine";
+    if (chdir(machine) || !freopen("/dev/null", "r", stdin))
         return 1;
     int fd = open("console.log", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0)

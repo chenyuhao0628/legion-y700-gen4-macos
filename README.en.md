@@ -51,6 +51,8 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 ### System & Performance
 
+> Experimental [Docker Engine](tools/EldenVirt) builds preinstall the driver. Guests start manually. One boot triggered a guard reset.
+
 | Status | Module | Details |
 | :---: | --- | --- |
 | ✅ | **macOS System** | Native macOS 27.3 (26C62), ~16 s cold boot straight to desktop; runs native arm64 & ad-hoc signed apps |

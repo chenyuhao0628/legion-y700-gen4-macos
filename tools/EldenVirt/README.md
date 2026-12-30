@@ -1,13 +1,32 @@
 # Y700 四代原生 Gunyah 与 Docker Engine 实验
 
-适用主机为 TB322FC / elden，系统基线为 macOS 27.3（26C62）、v1.0.0-elden。标准发布配置不启用本实验。
+适用主机为 TB322FC / elden，实机验收基线为 macOS 27.3（26C62）、v1.0.0-elden。
 能启动容器的是 ARM64 Linux 来宾里的 Docker Engine。Y700 上的 macOS 使用原生 IOKit 驱动和用户态 VMM。
 此方案不使用 QEMU，不提供 Docker Desktop 所依赖的 Apple 虚拟化接口。
 
+**草稿评审中。** 实机曾在首次启用 VM 驱动后、启动来宾前保护复位。即便不开 Docker，驱动也随内核加载。
+基于 v1.0.3-elden 重新制作的预装包做过离线链接、ESP 配套检查和开发 Mac 来宾测试，尚未完成整机新装和冷启动验收。
+已发布的旧包没有这份预装内容。与任务 #41 的关系见[研究记录](../../docs/VIRT_GUNYAH_RESEARCH.md)。
+
 ## 已安装的 Y700 怎么用
 
-在平板的 macOS 终端中，用部署时指定的账户执行。无需接开发 Mac。首次启动会要求本机管理员密码。
+**使用本分支制作的普通版新装包**。VM 驱动已编入内核。Docker 入口是 `/usr/local/bin/docker`，指向
+`/Library/EldenDocker/docker`。使用包含 `/usr/local/bin` 的终端，或直接执行绝对路径。没有开机服务。
+第一次 `vm-start` 通过 sudo 验证本地管理员，准备 8 GiB 上限的稀疏盘，生成设备独有的 SSH 身份并绑定该账户。
+初次启动会在来宾内离线安装 Docker Engine。查询状态不会初始化磁盘。无需连接开发 Mac。
 如果刚启动 macOS，等约 5 分钟，让启动守卫进入 `healthy`。发现意外重启时先按[真机验收步骤](#第四步已授权且-vm-模式通过后的验收)重新检查。
+
+```sh
+docker vm-status
+docker vm-start
+docker info
+docker run --rm --pull=never elden/alpine:local uname -m
+docker vm-stop
+```
+
+容器应输出 `aarch64`。离线模板自带 Alpine。要试 `hello-world`，先按下文导入镜像。
+
+**此前分阶段手动部署的机器**。使用部署时指定的账户和完整路径。已验证的测试盘另导入了 `hello-world`。
 
 ```sh
 D=/Library/EldenDocker/docker
@@ -18,7 +37,7 @@ D=/Library/EldenDocker/docker
 ```
 
 预期看到 `Hello from Docker!` 与 `aarch64`。这两个镜像已保存在已验收的来宾盘中。
-目前按需启动，不注册开机服务，也不修改系统的 `docker` 命令。要在当前终端简写，可执行 `alias docker=/Library/EldenDocker/docker`。
+手动部署没有添加全局命令。要在当前终端简写，可执行 `alias docker=/Library/EldenDocker/docker`。
 
 - **停机与省电**。运行时占用 4 个虚拟 CPU、2 GiB 来宾内存和 4 MiB 共享内存，`caffeinate -i` 阻止自动空闲睡眠。
   先用 `"$D" ps` 检查并停止需要保存的工作，再用 `"$D" vm-stop` 关闭来宾。确认 `"$D" vm-status` 显示已停止。
@@ -48,6 +67,57 @@ D=/Library/EldenDocker/docker
 **不要拿此目录生成的任意单文件做普通 OTA。** 此设备的活动 ESP 从 LBA 39526824 开始，示例 XML 是 86835200。
 数值仅用于解释此次差异，不得复用为目标地址。旧 EFI 两处相同，DARWIN 和 UNIXNU 下的 BOOT 则不同。
 本实验按具名的 `EldenEspDisk` 和全盘只读摘要识别设备。普通 OTA 的新版本会拒绝拆开实验配套，旧版本不具备这项保护。
+
+## 普通版发行包的制作与验证
+
+使用配套版本的安装工具和预编译包。Mac、Linux 新建系统盘和机内安装器的 `install` 模式默认选择预装。
+Mac 和 Linux 组装命令加 `--no-docker` 可以使用原始引导配置。复用旧系统盘、机内的 `update` 和
+`reinstall-macos` 模式不会自动加装。保留旧盘更新前必须先停机和备份。普通 OTA 无法更新现有 Gunyah 配套。
+不要用旧版安装器或单独的 BOOT.BIN 更新这种系统。
+
+以下步骤供发行维护者在 Apple silicon Mac 上离线组装，不需要平板、ESP 备份或已部署的来宾盘。
+工具要求和 `CACHE/base.tar.gz` 见下节。按第三步生成 `G/Image`、`G/build/.config` 和 `G/first.img` 即可，
+不需要创建第三步中的测试密钥和私有盘。固定的 Image 和配置摘要对应 Homebrew clang 23.1.6。
+`BASE_DIST` 指向已核验的同版本普通版预编译包目录，可替换为同版本构建输出并省略第一次 `hydrate`。
+需要随本分支重新构建工具箱，以免旧的 `elden-ota` 单独覆盖 VM 内核或启动器。
+工具箱构建还需要 Rust、Cargo 和项目要求的运行时及人脸组件。已有同版本人脸组件时可传 `--face-dir` 复用。
+
+```bash
+set -euo pipefail
+umask 077
+V="$PWD/tools/EldenVirt"
+P="$PWD/scripts/builder/elden-pack-prebuilt.py"
+W="$PWD/.build/docker-factory"
+mkdir -p "$W"
+export PROJECT_REVISION=4c19514fc7847b5dd0d81e6828c0347e28923fb3
+python3 "$V/stage.py" "$CACHE/base.tar.gz" "$W/src" --mode vm
+bash "$V/host-check.sh" "$W/src"
+python3 "$V/build_loader.py" --tree "$W/src" --cache "$CACHE/firmware" --fetch --output "$W/UniXNU.efi"
+python3 "$P" hydrate --dist "$BASE_DIST" --out "$W/out"
+python3 "$V/build_factory.py" --tree "$W/src" --efi "$W/UniXNU.efi" \
+    --image "$G/Image" --config "$G/build/.config" --cache "$CACHE" --fetch \
+    --output "$W/out/factory-docker"
+(umask 022 && bash scripts/package_toolkit_release.sh --out "$W/kit" --upstream "$W/src")
+ditto -xk "$W"/kit/EldenToolbox-*-macos-arm64.zip "$W/apps"
+python3 "$P" pack --repo "$W/src" --out "$W/out" --dist "$W/dist" \
+    --toolbox-app "$W/apps/EldenToolbox.app"
+python3 "$P" verify --dist "$W/dist" --require-current-drivers --toolkit-dir "$W/kit"
+python3 "$P" hydrate --dist "$W/dist" --out "$W/check"
+export ELDEN_FACTORY_INSTALL="$W/check/factory-docker/install"
+export ELDEN_FIRST_IMG="$G/first.img"
+(cd "$V/guest/provision" && GOOS=darwin GOARCH=arm64 GO111MODULE=off GOWORK=off \
+    GOPROXY=off go test -count=1 -v -run '^TestFactoryBoot$' .)
+```
+
+`--fetch` 仅补齐固定摘要的公开依赖，缓存齐全可去掉。离线测试只在临时目录生成身份并运行来宾。
+`pack` 对 v1 普通版要求完整的 `factory-docker` 目录。要生成不含 VM 的原始配置包，另选输出目录并加
+`--without-docker`。现有三个归档中的普通版文件仍用于旧盘。额外文件在独立目录，清单限定路径、摘要、
+权限、驱动与 EFI 交接版本，拒绝已初始化的磁盘和私钥。压缩下载量在本次打包中增加约 90 MB。
+
+配套文件包含两个路径的 EFI 和两个路径的 BOOT.BIN。用 `scripts/verify_release.py --factory-docker`
+同时传入 `--boot-bin`、`--unixnu-efi` 和 `--esp-fat` 核对四份读回。机内安装器写后比对文件，失败时尝试回滚。
+这些检查不覆盖突然掉电。单独记录整机新装、重复冷启动、待机唤醒及故障恢复结果后再评估正式发布。
+发布二进制前请核对 [NOTICE](../../NOTICE)、`SOURCES.txt`、CLI 许可证和 Linux、Alpine 包对应的源码与许可材料。
 
 ## 第一步，在开发 Mac 制作配套
 
@@ -260,7 +330,9 @@ codesign --force --sign - "$OUT/spawn-guest"
 codesign --verify --strict "$OUT/spawn-guest"
 ```
 
-以下是已验收的 `/Library/EldenDocker` 布局。顶层和可执行文件归 root 所有，禁止普通用户写入。
+以下是实机手动部署的 `/Library/EldenDocker` 布局。新版预装将 `account`、`machine/`、`client/`
+放到 `instance/` 下，并增加 `bin/elden-init`、`Image` 和无密钥的 `guest.ext4.gz`。
+顶层和可执行文件归 root 所有，禁止普通用户写入。
 不要设置 setuid。只在首次部署时写入新盘，更新工具时不得覆盖已有磁盘和密钥。
 
 | 相对路径 | 内容与权限 |

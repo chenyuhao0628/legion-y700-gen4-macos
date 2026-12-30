@@ -1980,12 +1980,14 @@ id = 147
 workspace_ids = []
 severity = "P1"
 subsystem = "elden_gunyah_handoff"
-summary = "TB322FC v1.0.0 loads Virtualization.framework but isSupported is false. IOUserEthernet alone does not provide a VM. An enumerated USB port can precede the diagnostic shell by tens of seconds. Verify both ABI markers, the 40-byte RM property, closed write lease and exact driver state after boot. Keep the experimental Gunyah module out of standard profiles."
+summary = "TB322FC v1.0.0 loads Virtualization.framework but isSupported is false. IOUserEthernet alone does not provide a VM. An enumerated USB port can precede the diagnostic shell by tens of seconds. Verify both ABI markers, the 40-byte RM property, closed write lease and exact driver state after boot. Keep the base profile intact. Only derive the paired VM variant for fresh installs with a checked Docker bundle. Never auto-start the guest."
 enforcement = "script_and_live"
 guards = [
   "scripts/check_virt_live.py::probe",
   "scripts/check_virt_live.py::check_mode",
   "scripts/verify_release.py::check_gunyah_profile",
+  "scripts/elden_docker.py::activate",
+  "test_factory_docker.py::test_fresh_default_does_not_apply_to_updates_or_legacy_releases",
   "test_elden_virt.py::test_profile_separation",
   "test_elden_virt.py::test_require_running_predecessor",
 ]
@@ -2000,9 +2002,13 @@ enforcement = "script_and_live"
 guards = [
   "scripts/check_virt_live.py::confirm_backup",
   "scripts/verify_release.py::check_gunyah_abi",
+  "scripts/elden_docker.py::check_updater",
+  "test_factory_docker.py::test_factory_cannot_bundle_an_updater_that_splits_the_pair",
+  "test_factory_docker.py::test_multiboot_selects_the_right_pair_and_checks_both_copies",
+  "test_on_device_installer.py::test_gunyah_esp_checks_every_copy_and_rolls_back_on_mismatch",
   "tools/EldenVirt/prepare_esp.py::transition",
-  "tools/EldenVirt/verify_kc.py::check_slots",
-  "tools/EldenVirt/verify_kc.py::check_vmm",
+  "scripts/elden_gunyah_kc.py::check_slots",
+  "scripts/elden_gunyah_kc.py::check_vmm",
   "test_elden_virt.py::test_four_fat_payloads_are_independent",
   "test_elden_virt.py::test_recovery_rehearsal_is_always_dry",
   "test_elden_virt.py::test_no_skipped_virt_stage",

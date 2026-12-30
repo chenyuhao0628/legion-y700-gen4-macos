@@ -1000,6 +1000,8 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         "scripts/builder/elden-pack-prebuilt.py",
         "scripts/builder/elden-pack-linux-prebuilt.py",
         "scripts/elden-assemble-macos.py",
+        "scripts/elden_docker.py",
+        "scripts/elden_gunyah_kc.py",
         "scripts/elden_gpt_carve.py",
         "scripts/elden_multiboot.py",
         "scripts/elden_sensor_pack.py",

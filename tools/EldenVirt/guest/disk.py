@@ -79,12 +79,13 @@ def populate(root, out, files, key):
                     root / 'sbin/elden-vsock', HERE / 'vsock_linux_arm64.go'], check=True,
                    env=dict(os.environ, GOOS='linux', GOARCH='arm64', CGO_ENABLED='0',
                             GOWORK='off', GOPROXY='off', GOTOOLCHAIN='local'))
+    configure_ssh(root, out, key)
+
+
+def configure_ssh(root, out, key):
     ssh = root / 'etc/ssh'
     ssh.mkdir()
     host = ssh / 'ssh_host_ed25519_key'
-    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'elden-guest', '-f', host],
-                   check=True)
-    write(out / 'known_hosts', 'elden-guest ' + public_key(host.with_suffix('.pub').read_text()) + '\n', 0o600)
     write(ssh / 'elden.conf', """HostKey /etc/ssh/ssh_host_ed25519_key
 PermitRootLogin forced-commands-only
 AuthenticationMethods publickey
@@ -103,6 +104,15 @@ AllowUsers root
 """)
     auth = root / 'root/.ssh'
     auth.mkdir(mode=0o700)
+    if key is None:
+        # Factory media carry NO identities. The root-only installer fills
+        # these fixed-size ext4 data blocks before the VMM ever sees the disk.
+        write(host, 'ELDEN-EMPTY-host-v1'.ljust(1024), 0o600)
+        write(auth / 'authorized_keys', 'ELDEN-EMPTY-client-v1'.ljust(1024), 0o600)
+        return
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'elden-guest', '-f', host],
+                   check=True)
+    write(out / 'known_hosts', 'elden-guest ' + public_key(host.with_suffix('.pub').read_text()) + '\n', 0o600)
     write(auth / 'authorized_keys', 'restrict,port-forwarding,permitopen="127.0.0.1:*",'
           f'command="/etc/elden-command" {key}\n', 0o600)
 
@@ -141,6 +151,20 @@ def build(cache, keyfile, dest, fetch=False):
         filesystem(root, out)
         out.rename(dest)
     print('PASS private guest disk and pinned known_hosts created')
+
+
+def factory_seed(cache, destination, fetch=False):
+    """Only construct from pinned sources. Do not accept a pre-existing user disk."""
+    files = inputs(cache, fetch)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        out = Path(tmp)
+        root = out / 'root'
+        populate(root, out, files, None)
+        filesystem(root, out)
+        seed = out / 'guest.ext4.gz'
+        with seed.open('xb') as stream:
+            subprocess.run(['gzip', '-n', '-1', '-c', out / 'docker.img'], stdout=stream, check=True)
+        os.link(seed, destination)
 
 
 if __name__ == '__main__':

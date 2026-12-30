@@ -6,9 +6,25 @@ umask 077
 base=/Library/EldenDocker
 die() { printf '%s\n' "$*" >&2; exit 1; }
 [ "$#" -gt 0 ] || set -- vm-status
-owner=$(/bin/cat "$base/account")
-case "$owner" in ''|*[!0-9]*) die 'Cannot identify the local Docker user.' ;; esac
 me=$(/usr/bin/id -u)
+state=$base
+if [ -x "$base/bin/elden-init" ]; then
+    state=$base/instance
+fi
+if [ "$state" != "$base" ] && [ ! -e "$state" ] && [ ! -L "$state" ]; then
+    case "$1" in
+        vm-status) echo 'Docker VM is stopped. Use docker vm-start to initialize it.'; exit 0 ;;
+        vm-start)
+            if [ "$me" != 0 ]; then exec /usr/bin/sudo -- "$base/docker" vm-start; fi
+            owner=${SUDO_UID:-0}
+            case "$owner" in ''|*[!0-9]*|0) die 'Start Docker from a local administrator account.' ;; esac
+            ;;
+        *) die "Start Docker with $base/docker vm-start" ;;
+    esac
+else
+    owner=$(/bin/cat "$state/account")
+    case "$owner" in ''|*[!0-9]*) die 'Cannot identify the local Docker user.' ;; esac
+fi
 [ "$me" = "$owner" ] || [ "$me" = 0 ] || die 'This guest belongs to a different local account.'
 
 if [ "$me" = 0 ] && [ "$1" != vm-start ]; then
@@ -27,9 +43,8 @@ if [ "$1" = vm-start ]; then
     fi
     PATH=/usr/bin:/bin:/usr/sbin:/sbin
     export PATH
-    cd "$base/machine"
-    mkdir .starting 2>/dev/null || die 'Startup already in progress. Check the VM before retrying.'
-    trap 'rmdir .starting' EXIT
+    mkdir "$base/.starting" 2>/dev/null || die 'Startup already in progress. Check the VM before retrying.'
+    trap 'rmdir "$base/.starting"' EXIT
     if pgrep -x erhai-virt >/dev/null; then
         [ -S "$endpoint" ] || die 'A VMM is already running. Check the console log.'
         echo 'Docker VM is already running.'
@@ -39,11 +54,17 @@ if [ "$1" = vm-start ]; then
         die 'Wait for the Y700 boot guard to report healthy (about 5 minutes after boot).'
     [ "$(sysctl -n hw.activecpu)" = 8 ] && [ "$(sysctl -n machdep.elden_esp_rw_lease)" = 0 ] ||
         die 'Check active CPUs and close the ESP write lease before running a guest.'
+    if [ "$state" != "$base" ] && [ ! -d "$state" ]; then
+        echo 'Preparing a private Docker disk and keys for this account...'
+        "$base/bin/elden-init" "$owner"
+    fi
+    [ "$(/bin/cat "$state/account")" = "$owner" ] || die 'Docker owner changed during startup.'
+    cd "$state/machine"
     rm -f "$base/endpoint"
     pid=$("$base/bin/spawn-guest" "$owner")
     i=0
     while [ "$i" -lt 120 ]; do
-        kill -0 "$pid" 2>/dev/null || die "Guest exited. See $base/machine/console.log"
+        kill -0 "$pid" 2>/dev/null || die "Guest exited. See $state/machine/console.log"
         if grep -aq '^ELDEN_DOCKER_READY' console.log && grep -aq '^ELDEN_VSOCK_READY' console.log; then
             sock=$(sed -nE 's|^ELDEN_SSH_SOCKET=(/private/tmp/elden-virt-[[:alnum:]]{6}/ssh.sock)$|\1|p' console.log)
             [ -S "$sock" ] && [ "$(stat -f%u "$sock")" = "$owner" ] ||
@@ -57,15 +78,15 @@ if [ "$1" = vm-start ]; then
         sleep 1
         i=$((i + 1))
     done
-    die "Guest startup timed out. Inspect $base/machine/console.log before retrying."
+    die "Guest startup timed out. Inspect $state/machine/console.log before retrying."
 fi
 
 if [ ! -S "$endpoint" ]; then
     if [ "$1" = vm-status ]; then echo 'Docker VM is stopped.'; exit 0; fi
     die "Start Docker with $base/docker vm-start"
 fi
-export ELDEN_KEY="$base/client/id_ed25519" ELDEN_HOSTS="$base/client/known_hosts"
-export DOCKER_CONFIG="$base/client/config"
+export ELDEN_KEY="$state/client/id_ed25519" ELDEN_HOSTS="$state/client/known_hosts"
+export DOCKER_CONFIG="$state/client/config"
 case "$1" in
     vm-status)
         exec "$base/bin/elden-docker" "$endpoint" info --format 'Engine {{.ServerVersion}} {{.Architecture}}, {{.NCPU}} CPUs, {{.ContainersRunning}} running'

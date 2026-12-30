@@ -58,7 +58,8 @@ def build(cache, dest, fetch=False):
         env = dict(os.environ, GOOS='darwin', GOARCH='arm64', CGO_ENABLED='0', GOWORK='off',
                    GOPROXY='off', GOTOOLCHAIN='local', GO111MODULE='off')
         subprocess.run(['go', 'test', '.'], env=env, cwd=HERE / 'client', check=True)
-        subprocess.run(['go', 'build', '-trimpath', '-ldflags=-s -w -buildid=', '-o', wrapper, '.'],
+        # GOPATH mode assigns '.' an absolute pseudo-import path, even with -trimpath.
+        subprocess.run(['go', 'build', '-trimpath', '-ldflags=-s -w -buildid=', '-o', wrapper, 'main.go'],
                        env=env, cwd=HERE / 'client', check=True)
         for tool in (docker, wrapper, crane):
             subprocess.run(['codesign', '--verify', '--strict', tool], check=True)

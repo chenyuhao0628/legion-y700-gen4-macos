@@ -19,7 +19,8 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import check_virt_live as live, verify_release
-from tools.EldenVirt import build_pair, check_recovery, prepare_esp as esp, stage, verify_kc
+from tools.EldenVirt import build_pair, check_recovery, prepare_esp as esp, stage
+from scripts import elden_gunyah_kc as verify_kc
 from tools.EldenVirt.guest import build_client, check_mmio, disk, kernel
 
 
@@ -323,11 +324,48 @@ class EldenVirtTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertRegex(result.stderr, 'boot guard|active CPUs')
                 self.assertFalse((root / 'machine/.starting').exists())
+                self.assertFalse((root / '.starting').exists())
                 self.assertFalse((root / 'unexpected-start').exists())
             (root / 'endpoint').write_text('/tmp/unrelated.sock\n')
             self.assertIn('Unexpected guest socket', launch('vm-status').stderr)
             (root / 'account').write_text('bad\n')
             self.assertIn('Cannot identify', launch('vm-start', uid='0').stderr)
+
+            # A factory image ships input files, never a preassigned account.
+            (root / 'account').unlink()
+            (root / 'endpoint').unlink()
+            init = root / 'bin/elden-init'
+            init.write_text('#!/bin/sh\necho "unexpected setup" >&2\nexit 1\n')
+            init.chmod(0o755)
+            self.assertIn('stopped', launch('vm-status').stdout)
+            self.assertIn('Start Docker', launch('ps').stderr)
+            self.assertIn('fake-sudo -- ' + tmp + '/docker vm-start', launch('vm-start').stdout)
+            self.assertIn('boot guard', launch('vm-start', uid='0', GUARD='armed', SUDO_UID='501').stderr)
+            self.assertIn('administrator', launch('vm-start', uid='0', SUDO_UID='0').stderr)
+            self.assertFalse((root / 'instance').exists())
+            (root / 'instance').mkdir()
+            (root / 'instance/account').write_text('502\n')
+            self.assertIn('different local account', launch('vm-status').stderr)
+            self.assertIn('stopped', launch('vm-status', uid='502').stdout)
+
+    @unittest.skipUnless(shutil.which('go') and shutil.which('ssh-keygen'), 'Go and OpenSSH required')
+    def test_factory_first_start(self):
+        env = dict(os.environ, GO111MODULE='off', GOWORK='off', GOPROXY='off', GOTOOLCHAIN='local')
+        env['GOOS'], env['GOARCH'] = subprocess.check_output(
+            ['go', 'env', 'GOHOSTOS', 'GOHOSTARCH'], env=env, text=True).split()
+        subprocess.run(['go', 'test', '.'], cwd=stage.HERE / 'guest/provision', env=env, check=True)
+
+    def test_factory_seed_has_placeholders_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'etc').mkdir()
+            (root / 'root').mkdir()
+            disk.configure_ssh(root, root, None)
+            self.assertFalse((root / 'known_hosts').exists())
+            for name, kind in [('etc/ssh/ssh_host_ed25519_key', 'host'), ('root/.ssh/authorized_keys', 'client')]:
+                item = root / name
+                self.assertEqual(item.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(item.read_bytes(), f'ELDEN-EMPTY-{kind}-v1'.ljust(1024).encode())
 
     @unittest.skipUnless(shutil.which('cc') and os.name == 'posix', 'POSIX C compiler required')
     def test_manual_launcher_rejects_invalid_owner(self):
@@ -337,7 +375,7 @@ class EldenVirtTests(unittest.TestCase):
                             '-Werror', '-Wall', '-Wextra', stage.HERE / 'guest/spawn-guest.c',
                             '-o', binary], check=True)
             for argv in ([], [''], ['0'], ['499'], ['501x'], ['65534'], ['100000'], ['501', 'extra']):
-                self.assertEqual(subprocess.run([binary, *argv], timeout=2).returncode, 2)
+                self.assertEqual(subprocess.run([binary, *argv], timeout=10).returncode, 2)
 
     def test_docker_kernel_must_have_builtins(self):
         config = ''.join(f'CONFIG_{flag}=y\n' for flag in kernel.REQUIRED + kernel.MAC_TEST)

@@ -16,13 +16,14 @@ import tempfile
 import tomllib
 
 if __package__:
-    from . import check_handoff, mac_driver, stage, verify_kc
+    from . import check_handoff, mac_driver, stage
 else:
-    import check_handoff, mac_driver, stage, verify_kc
+    import check_handoff, mac_driver, stage
 
 ROOT = stage.ROOT
 sys.path.insert(0, str(ROOT / 'scripts'))
 import verify_release as gate
+import elden_gunyah_kc as verify_kc
 
 
 def sha(path):

@@ -1,6 +1,6 @@
 # macOS 宿主经 Gunyah 运行虚拟机：开源进展核对与起步方案（TB322FC / elden）
 
-> 核对日期：2026-12-29。硬件：联想拯救者 Y700 四代（TB322FC，SM8750，`elden`）。
+> 资料核对于 2026-12-29，实机结果更新于 2026-12-30。硬件为联想拯救者 Y700 四代（TB322FC，SM8750，`elden`）。
 > 范围：EL2 被原厂 Gunyah 占用时，macOS（XNU at EL1）经 Gunyah 资源管理器（RM）创建/运行子虚拟机，并为后续
 > Hypervisor.framework / Virtualization.framework 兼容做前置评估。
 > 结构化基线：[`config/virt_research.toml`](../config/virt_research.toml)；
@@ -24,6 +24,21 @@
   两次独立启动来宾均能通过私有 vsock 使用官方 hello-world，验证了数据卷持久性、本机 HTTP 端口转发和关机后的资源回收。
   旧版 elden Linux 曾在 `VM_INIT` 收到 `0xA MEM_INVALID`，本次使用的内核、引导器与内存布局未复现该错误。
   初次启动宿主发生过一次保护复位。长期稳定性、带来宾休眠和来宾直接联网仍未验证。
+
+### 与 [任务 #41](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/41) 的对应关系
+
+macOS 作为 Primary VM，经驱动与 RM 通信，由原厂 Gunyah 在 EL2 调度同层的 ARM64 Linux Secondary VM。
+没有嵌套虚拟化，保持原厂 Gunyah、TZ 和 XBL 不变。
+
+| 提案 | 已有证据与剩余问题 |
+|---|---|
+| Phase 0 可行性 | 实机支持本次普通 ARM64 来宾所需的 VMID、内存借还和 vCPU 执行。没有枚举全部 RM 权限。Apple 接口差异见第 5 节。 |
+| Phase 1 最小验证 | #206 至 #210 覆盖交接、RM、来宾执行、退出与资源回收。#208 的保护复位发生在创建来宾前，原因未定，稳定性验收仍开放。 |
+| Phase 2 运行环境 | 使用原生 VMM 和 virtio 运行 Linux 与 Docker Engine。未移植 QEMU 或接入 UTM。容器可经 vsock 转发本机端口，来宾直接出网待验。 |
+| Phase 3 应用兼容 | Y700 上没有实现 Hypervisor.framework 或 Virtualization.framework 兼容层。开发 Mac 仅用前者测试设备模型。 |
+
+建议分开验收打包后的冷启动、来宾重复启停和异常回收、休眠唤醒、网络以及 Apple API 兼容。
+本分支的普通版预装提案属于发行集成，超出 #41 的初步验收范围。当前证据不足以将任务整体标为完成。
 
 ## 2. 证据范围
 
@@ -81,6 +96,8 @@
 ### 4.1 标准配置和实验配置
 
 标准 `boards/elden/modules.toml`、板级补丁及 KNOWN_GOOD 保持不变。
+新装入口可从含 `docker` 清单的普通版预编译包派生 `gunyah_vm` 配置。设备记录基于 v1.0.0-elden；
+针对 v1.0.3-elden 重打包的引导器和内核仅做了离线验证。[发行说明](../tools/EldenVirt/README.md)列出默认行为和退回选项。
 本分支固定 PR #858 的 head `490580ff`，对应 base `4c19514f`（v1.0.0）。
 `stage.py` 在独立目录先应用当前 series 中的 elden 补丁，再应用实验补丁和驱动代码。
 默认运行 `check_virt_port.py` 检查标准配置，实验树另传 `--tree` 和 `--strict`。

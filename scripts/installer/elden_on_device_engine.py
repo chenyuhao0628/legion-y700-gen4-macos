@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -367,6 +368,8 @@ class DeviceOps:
         progress_cb,
     ) -> dict:
         """Execute Linux arm64 APFS + Mach-O inventory + KC + BOOT.BIN + GKI v4 raw boot assembly."""
+        import elden_docker
+
         def _emit(pct: int, eta_s: int, stage_pct: int = -1, detail: str = "") -> None:
             if progress_cb is not None:
                 try:
@@ -410,6 +413,7 @@ class DeviceOps:
         cfg_toml = tomllib.loads((elden_repo / "config/elden_config.toml").read_text(encoding="utf-8"))
         asm_mod = _load_mod("elden_assemble_macos", elden_repo / "scripts/elden-assemble-macos.py")
         boot_args, mods, allow_aw, hidpi_portrait = asm_mod.compute_boot_args(cfg_toml, self.cfg.profile, False)
+        docker = elden_docker.activate(cfg_toml, hydrated_out, self.cfg.profile, mods, fresh=mode == "install")
 
         # check_assembly initialized this installer process with the embedded board and revision.
         import apfs_vm  # type: ignore
@@ -427,6 +431,8 @@ class DeviceOps:
             hidpi_portrait=hidpi_portrait,
             user_recipe=recipe_toml,
         )
+        if docker:
+            elden_docker.append_data(recipe_files, hydrated_out)
         # Materialize recipe TOML compatible with upstream build_volumes.project() / build_volumes.system()
         profile_dict = {
             "base": work_dir,
@@ -675,12 +681,17 @@ class DeviceOps:
             ELDEN_MODULES=",".join(mods),
             PYTHONDONTWRITEBYTECODE="1",
         )
+        if docker:
+            # Only the staged upstream tree contains the complete board, including its DTS.
+            elden_docker.link_env(link_env, hydrated_out, upstream)
         subprocess.run(
             [sys.executable, str(upstream / "tools/build-support/collection.py"), str(hydrated_out), "--persistent-data"],
             cwd=str(upstream),
             env=link_env,
             check=True,
         )
+        if docker:
+            elden_docker.verify_link(upstream, hydrated_out)
         kc_bin = hydrated_out / "kernelcollection-persistent.bin"
         root_uuid = next(v["uuid"] for v in layout_record["main"]["volumes"] if v["role"] == 1)
 
@@ -731,6 +742,7 @@ class DeviceOps:
                 "--config", str(elden_repo / "config/elden_config.toml"),
                 "--profile", self.cfg.profile,
                 "--boot-bin", str(boot_bin),
+                *(["--factory-docker", "--unixnu-efi", str(hydrated_out / "UniXNU.efi")] if docker else []),
                 "--project-img", str(scratch_proj),
                 "--allow-unlisted-lenovo-mbn",
             ],
@@ -744,11 +756,17 @@ class DeviceOps:
 
         return {
             "boot_bin": boot_bin,
+            "factory_docker": docker,
             "raw_esp_boot": raw_esp_boot,
             "unixnu_efi": hydrated_out / "UniXNU.efi",
             "version_file": version_file,
             "scan_files": scan_outputs,
         }
+
+
+def _file_sha(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
 
 
 def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
@@ -759,6 +777,8 @@ def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
         (assembled["boot_bin"], esp_root / "EFI/DARWIN/BOOT.BIN"),
         (assembled["version_file"], esp_root / "EFI/DARWIN/VERSION"),
     ]
+    if assembled.get("factory_docker"):
+        targets.insert(2, (assembled["boot_bin"], esp_root / "EFI/UniXNU/BOOT.BIN"))
     if assembled.get("unixnu_toml"):
         targets.append((Path(assembled["unixnu_toml"]), esp_root / "EFI/UniXNU/unixnu.toml"))
     if assembled.get("ext4_dxe"):
@@ -784,6 +804,9 @@ def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
             tmp = dst.with_name(dst.name + ".tmp")
             shutil.copyfile(src, tmp)
             os.replace(tmp, dst)
+        for src, dst in targets:
+            if src.stat().st_size != dst.stat().st_size or _file_sha(src) != _file_sha(dst):
+                raise RuntimeError("ESP readback mismatch: " + dst.name)
     except Exception:
         for dst, bak in reversed(backups):
             dst.with_name(dst.name + ".tmp").unlink(missing_ok=True)
@@ -938,6 +961,13 @@ def run_on_device_install(
             if not plan_check["already_carved"]:
                 raise RuntimeError("No existing macOS partition layout found on LUN0; choose Clean Install instead.")
             with ops.mount_esp(writable=False) as esp_ro:
+                if cfg.mode == "update":
+                    from verify_release import requires_gunyah_pair
+                    for path in ("EFI/BOOT/BOOTAA64.EFI", "EFI/UniXNU/UniXNU.efi",
+                                 "EFI/DARWIN/BOOT.BIN", "EFI/UniXNU/BOOT.BIN"):
+                        member = esp_ro / path
+                        if member.is_file() and requires_gunyah_pair(member):
+                            raise RuntimeError("This installation needs a paired Gunyah update. Existing disk preserved.")
                 layout, menu_text = installed_layout(partitions, esp_ro)
                 backup = esp_ro / BACKUP_REL
                 if cfg.mode == "reinstall-macos" and not cfg.dry_run:

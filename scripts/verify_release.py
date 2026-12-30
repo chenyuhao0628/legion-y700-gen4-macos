@@ -569,6 +569,33 @@ GUNYAH_EFI_PATHS = ("EFI/BOOT/BOOTAA64.EFI", "EFI/UNIXNU/UNIXNU.EFI")
 GUNYAH_BOOT_PATHS = ("EFI/DARWIN/BOOT.BIN", "EFI/UNIXNU/BOOT.BIN")
 
 
+def requires_gunyah_pair(path: Path) -> bool:
+    """Detect either half of a Gunyah pair, including a damaged or old ABI."""
+    markers = (b"elden-gh-abi-", b"org.erhai.driver.Sm8750Gunyah", b"elden-gunyah-vm\0")
+    previous = b""
+    with path.open("rb") as stream:
+        while block := stream.read(1 << 20):
+            data = previous + block
+            if any(marker in data for marker in markers):
+                return True
+            previous = block[-64:]
+    return False
+
+
+def factory_config(cfg: dict, profile_name: str) -> dict:
+    """Derive one VM profile without weakening the original profile or OTA gate."""
+    spec = cfg.get("gunyah_experiment", {})
+    abi = spec.get("factory_abi", "")
+    if (not spec.get("base_profile") or profile_name != spec["base_profile"]
+            or not GUNYAH_ABI.fullmatch(abi.encode())
+            or spec.get("bundle_id") != "org.erhai.driver.Sm8750Gunyah"):
+        raise ValueError("Expected the pinned elden Docker base profile and loader ABI")
+    base = cfg["profiles"][profile_name]
+    vm = dict(base, gunyah_mode="vm", gunyah_abi=abi, modules=[*base["modules"], "Sm8750Gunyah"],
+              required_bundle_ids=[*base["required_bundle_ids"], spec["bundle_id"]])
+    return dict(cfg, profiles=dict(cfg["profiles"], gunyah_vm=vm))
+
+
 def check_gunyah_abi(prof: dict, data: bytes, name: str) -> list[str]:
     """Both components must contain the same single, NUL-terminated wire ID."""
     if not prof.get("gunyah_mode"):
@@ -2660,6 +2687,7 @@ def main() -> int:
     ap.add_argument("--boot-bin", type=Path, help="Path to BOOT.BIN (or kernelcollection) to verify")
     ap.add_argument("--project-img", type=Path, help="Optional scratch-project.img or project.img to verify Sm8750Video-elden Project staging")
     ap.add_argument("--profile", default="gpu_touch_wifi_usb_v017_dpuflip", help="Profile name in elden_config.toml")
+    ap.add_argument("--factory-docker", action="store_true", help="Check the pinned fresh-install Gunyah VM pair")
     ap.add_argument("--diff-against", type=Path, help="Optional baseline BOOT.BIN for module/boot-arg diff")
     ap.add_argument("--boot-a", type=Path, help="Optional boot_a/boot_b image to verify AVB Green Lock invariants")
     ap.add_argument("--expected-rollback-index", type=int, default=None, help="Override expected AVB rollback_index for --boot-a (e.g. 1738713600)")
@@ -2685,6 +2713,13 @@ def main() -> int:
 
     with args.config.open("rb") as f:
         cfg = tomllib.load(f)
+
+    if args.factory_docker:
+        try:
+            cfg = factory_config(cfg, args.profile)
+        except ValueError as exc:
+            ap.error(str(exc))
+        args.profile = "gunyah_vm"
 
     all_errors: list[str] = []
     all_warnings: list[str] = []

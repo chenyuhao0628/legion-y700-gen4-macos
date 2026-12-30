@@ -690,7 +690,12 @@ def main() -> int:
     else:
         print("[3/4] Skipping boot_a signing (pass --raw-esp-boot + --stock-boot + --avb-key, or --unlocked-bl).")
 
-    if not args.skip_gate:
+    if __package__:
+        from .verify_release import requires_gunyah_pair
+    else:
+        from verify_release import requires_gunyah_pair
+    factory_docker = requires_gunyah_pair(args.unixnu_efi) or requires_gunyah_pair(args.boot_bin)
+    if factory_docker or not args.skip_gate:
         print("[4/4] Running mandatory pre-flash gate (verify_release.py)...")
         gate_cmd = [
             sys.executable,
@@ -704,6 +709,8 @@ def main() -> int:
             "--esp-fat",
             str(esp_path),
         ]
+        if factory_docker:
+            gate_cmd.extend(["--factory-docker", "--unixnu-efi", str(args.unixnu_efi)])
         if resolved_sensors_pack:
             gate_cmd.extend(["--sensors-pack", str(resolved_sensors_pack)])
         if args.allow_unlisted_lenovo_mbn:

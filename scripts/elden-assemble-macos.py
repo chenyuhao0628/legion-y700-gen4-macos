@@ -1605,6 +1605,10 @@ def build_system_disk_macos(
             rel = PurePosixPath(item["path"])
             dst = mnt_data / str(rel)
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if str(rel.parent) in ("Library/EldenDocker", "Library/EldenDocker/bin"):
+                # A private build umask must not hide the launcher from the login account.
+                # instance/ and its secrets are created separately on first manual start.
+                os.chmod(dst.parent, 0o755)
             if "link" in item:
                 if dst.is_symlink() or dst.exists():
                     dst.unlink()
@@ -1940,6 +1944,7 @@ def main() -> int:
     ap.add_argument("--out-release", type=Path, help="Output directory for BOOT.BIN + boot-elden-esp-raw.img (default: <work>/release)")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     ap.add_argument("--profile", default=DEFAULT_PROFILE)
+    ap.add_argument("--no-docker", action="store_true", help="Use stock EFI and kernel and omit Docker on fresh installs")
     ap.add_argument("--disk-size-mib", type=int, default=458472, help="Target macOS disk size in MiB reserving UniXNU store header+bitmap (512GB=458472, 256GB=214415)")
     ap.add_argument("--recipe", type=Path, help="Optional custom account/locale recipe.toml (see templates/recipe.example.toml)")
     ap.add_argument("--user", default=None, help="Custom local macOS admin username (overrides default 'erhai'; pair with --password)")
@@ -2087,6 +2092,9 @@ def main() -> int:
     hydrated_out = work / "out"
     print("==> [2/7] Hydrating verified prebuilt archives...")
     prebuilt_manifest = prebuilt_mod.hydrate_prebuilt(args.prebuilt, hydrated_out, cfg)
+    elden_docker = prebuilt_mod.elden_docker
+    docker = elden_docker.activate(cfg, hydrated_out, args.profile, mods,
+                                   fresh=not (args.existing_disk or args.existing_disk_json), disabled=args.no_docker)
     rev_short = (prebuilt_manifest.get("upstream_commit") or "")[:12]
     if rev_short and not os.environ.get("PROJECT_REVISION"):
         os.environ["PROJECT_REVISION"] = rev_short
@@ -2144,6 +2152,8 @@ def main() -> int:
         include_toolbox=not args.no_toolbox,
     )
 
+    if docker:
+        elden_docker.append_data(recipe_files, hydrated_out)
     scanner = compile_native_macho_inventory(
         upstream, work, prebuilt_hint=args.macho_inventory, allow_compile=not args.existing_disk_json
     )
@@ -2232,12 +2242,16 @@ def main() -> int:
         ELDEN_MODULES=",".join(mods),
         PYTHONDONTWRITEBYTECODE="1",
     )
+    if docker:
+        elden_docker.link_env(link_env, hydrated_out, REPO_ROOT)
     subprocess.run(
         [sys.executable, str(upstream / "tools/build-support/collection.py"), str(hydrated_out), "--persistent-data"],
         cwd=str(upstream),
         env=link_env,
         check=True,
     )
+    if docker:
+        elden_docker.verify_link(upstream, hydrated_out)
     kc_bin = hydrated_out / "kernelcollection-persistent.bin"
     layout_data = json.loads((vol_work / "disk.json").read_text())
     root_uuid = next(v["uuid"] for v in layout_data["main"]["volumes"] if v["role"] == 1)
@@ -2295,6 +2309,7 @@ def main() -> int:
         "built_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "assembled_on": "macos-native",
         "profile": args.profile,
+        "factory_docker": prebuilt_manifest["docker"]["abi"] if docker else None,
         "size_bytes": len(blob),
         "sha256": boot_sha,
         "driver_count": len(drivers),
@@ -2305,7 +2320,7 @@ def main() -> int:
     (release_dir / "BOOT.BIN.manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 
     # 7. Run mandatory scripts/verify_release.py hard gate
-    if not args.skip_verify:
+    if docker or not args.skip_verify:
         print("==> [7/7] Running scripts/verify_release.py hard gate...")
         vr_cmd = [
             sys.executable,
@@ -2313,6 +2328,7 @@ def main() -> int:
             "--config", str(args.config.resolve()),
             "--profile", args.profile,
             "--boot-bin", str(boot_bin),
+            *(["--factory-docker", "--unixnu-efi", str(hydrated_out / "UniXNU.efi")] if docker else []),
             "--project-img", str(scratch_proj),
         ]
         if not args.strict_firmware_pins:

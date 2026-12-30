@@ -187,6 +187,8 @@ for sc in \
   elden-self-update.sh \
   elden-assemble-linux.py \
   elden-assemble-macos.py \
+  elden_docker.py \
+  elden_gunyah_kc.py \
   elden-installer-prep.py \
   elden-sign-boot.py \
   elden_avb_downgrade_diag.py \
