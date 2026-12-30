@@ -1974,3 +1974,50 @@ guards = [
   "tools/EldenVoice/tests/HoldTests.swift::token:VoiceFold.duration == 0.28",
   "tools/EldenVoice/tests/run.sh::token:tests/WindowTests.swift",
 ]
+
+[[pitfalls]]
+id = 147
+workspace_ids = []
+severity = "P1"
+subsystem = "elden_gunyah_handoff"
+summary = "TB322FC v1.0.0 loads Virtualization.framework but isSupported is false. IOUserEthernet alone does not provide a VM. An enumerated USB port can precede the diagnostic shell by tens of seconds. Verify both ABI markers, the 40-byte RM property, closed write lease and exact driver state after boot. Keep the experimental Gunyah module out of standard profiles."
+enforcement = "script_and_live"
+guards = [
+  "scripts/check_virt_live.py::probe",
+  "scripts/check_virt_live.py::check_mode",
+  "scripts/verify_release.py::check_gunyah_profile",
+  "test_elden_virt.py::test_profile_separation",
+  "test_elden_virt.py::test_require_running_predecessor",
+]
+
+[[pitfalls]]
+id = 148
+workspace_ids = []
+severity = "P0"
+subsystem = "elden_esp_gunyah_pair"
+summary = "The active TB322FC ESP can differ from the template LBA and contain a stale UNIXNU/BOOT.BIN after OTA. DBG3 nohup may fail before the updater starts. Never retry blindly. Compare the full readback and running geometry, update both EFI and both BOOT paths together, check the handoff ABI and linked IOKit slots, and start with the passive probe."
+enforcement = "script_and_live"
+guards = [
+  "scripts/check_virt_live.py::confirm_backup",
+  "scripts/verify_release.py::check_gunyah_abi",
+  "tools/EldenVirt/prepare_esp.py::transition",
+  "tools/EldenVirt/verify_kc.py::check_slots",
+  "tools/EldenVirt/verify_kc.py::check_vmm",
+  "test_elden_virt.py::test_four_fat_payloads_are_independent",
+  "test_elden_virt.py::test_recovery_rehearsal_is_always_dry",
+  "test_elden_virt.py::test_no_skipped_virt_stage",
+  "test_elden_virt.py::test_no_raw_read_on_writable_or_wrong_esp",
+]
+
+[[pitfalls]]
+id = 149
+workspace_ids = []
+severity = "P0"
+subsystem = "elden_vm_boot_health"
+summary = "On TB322FC vm-enabled was visible before a guard reset (0x50, CPU 3 in retention idle). No guest was running. Before launching a guest check the current healthy milestone, stable boot session, watchdog pings and progress on all eight CPUs. Report prior resets separately and never disable the guard."
+enforcement = "script_and_live"
+guards = [
+  "scripts/check_virt_live.py::pulse",
+  "scripts/check_virt_live.py::check_health",
+  "test_elden_virt.py::test_vm_health_after_guard_reset",
+]

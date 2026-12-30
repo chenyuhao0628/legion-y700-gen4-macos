@@ -600,7 +600,7 @@ func tokenValues(_ tokens: [String], prefix: String) -> [String] {
 }
 
 /// Validate BOOT.BIN against size, optional SHA-256, banned hardware hazards, boot-args, and marker pairings.
-func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
+func validateBootBin(_ path: URL, expectedSha: String?, paired: Bool = false) throws -> String {
     let resolved = path.resolvingSymlinksInPath()
     let attrs = try FileManager.default.attributesOfItem(atPath: resolved.path)
     let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
@@ -613,6 +613,9 @@ func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
     }
 
     let data = try Data(contentsOf: resolved, options: .mappedIfSafe)
+    if !paired && (containsAscii(data, "org.erhai.driver.Sm8750Gunyah") || containsAscii(data, "elden-gh-abi-")) {
+        throw OtaError.safetyCheckFailed("Gunyah requires a matched UniXNU.efi and BOOT.BIN transaction")
+    }
 
     // 1. Permanently banned OnePlus hardware-hazard modules / strings
     let banned: [String] = [
@@ -865,25 +868,42 @@ func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
     return sha
 }
 
+// A stock payload can also split an installed experiment. Check both paths
+// for each payload before a standalone update, even after a fallback boot.
+func requireStandaloneEsp(_ volume: URL) throws {
+    for name in ["EFI/BOOT/BOOTAA64.EFI", "EFI/UNIXNU/UNIXNU.EFI",
+                 "EFI/DARWIN/BOOT.BIN", "EFI/UNIXNU/BOOT.BIN"] {
+        let file = volume.appendingPathComponent(name)
+        if !FileManager.default.fileExists(atPath: file.path) { continue }
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        if containsAscii(data, "elden-gh-abi-") || containsAscii(data, "org.erhai.driver.Sm8750Gunyah") {
+            throw OtaError.safetyCheckFailed("Installed Gunyah pair requires a paired update or restore")
+        }
+    }
+}
+
 func withMountedEsp<T>(_ dev: EspDeviceInfo, writable: Bool, body: (URL) throws -> T) throws -> T {
     if writable && geteuid() != 0 { throw OtaError.rootRequired }
     _ = runCmd("/usr/sbin/diskutil", ["unmount", "force", dev.devPath])
 
     var leaseArmed = false
-    if writable {
-        try renewEspRwLease(seconds: 120)
-        leaseArmed = true
-        usleep(250_000) // Allow IOMedia::isWritable() notification to settle
-    }
     defer {
         if leaseArmed {
             try? writeSysctlInt("machdep.elden_esp_rw_lease", 0)
         }
     }
+    if writable {
+        leaseArmed = true
+        try renewEspRwLease(seconds: 120)
+        usleep(250_000) // Allow IOMedia::isWritable() notification to settle
+    }
 
-    let mnt = URL(fileURLWithPath: "/private/tmp/elden-ota-esp-\(getpid())-\(UInt32.random(in: 1000...9999))")
-    try FileManager.default.createDirectory(at: mnt, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: mnt) }
+    let mnt = URL(fileURLWithPath: "/private/tmp/elden-ota-esp-\(UUID().uuidString)")
+    guard Darwin.mkdir(mnt.path, 0o700) == 0 else {
+        throw OtaError.commandFailed("Cannot create a private ESP mount point")
+    }
+    // Never recursively delete the mount point if an unmount fails.
+    defer { _ = Darwin.rmdir(mnt.path) }
 
     let mArgs = writable
         ? ["mount", "-mountPoint", mnt.path, dev.devPath]
@@ -907,12 +927,15 @@ func withMountedEsp<T>(_ dev: EspDeviceInfo, writable: Bool, body: (URL) throws 
     }
     sync()
     let uRes = runCmd("/usr/sbin/diskutil", ["unmount", dev.devPath])
-    if uRes.code != 0 {
-        _ = runCmd("/usr/sbin/diskutil", ["unmount", "force", dev.devPath])
+    if uRes.code != 0 && runCmd("/usr/sbin/diskutil", ["unmount", "force", dev.devPath]).code != 0 {
+        throw OtaError.commandFailed("ESP unmount failed. Do not reboot.")
     }
 
     if writable {
-        try? writeSysctlInt("machdep.elden_esp_rw_lease", 0)
+        try writeSysctlInt("machdep.elden_esp_rw_lease", 0)
+        guard readSysctlInt("machdep.elden_esp_rw_lease") == 0 else {
+            throw OtaError.sysctlFailed("ESP write lease not closed. Do not reboot.")
+        }
         leaseArmed = false
         let fsck = runCmd("/sbin/fsck_msdos", ["-n", dev.rawDevPath])
         if fsck.code != 0 {
@@ -1046,6 +1069,7 @@ func cmdApply(_ bootPath: String, opts: ApplyOptions) throws {
     print("[1/4] Validated \(srcUrl.lastPathComponent) (sha256=\(newSha.prefix(12))...)")
 
     try withMountedEsp(dev, writable: true) { mnt in
+        try requireStandaloneEsp(mnt)
         let darwin = mnt.appendingPathComponent("EFI/DARWIN")
         let boot = darwin.appendingPathComponent("BOOT.BIN")
         let prev = darwin.appendingPathComponent("BOOT.PREV.BIN")
@@ -1145,6 +1169,7 @@ func cmdRollback(doReboot: Bool, forceBattery: Bool, keepScreenLock: Bool) throw
     try checkBatterySafe(forceBattery: forceBattery)
     let dev = try findEldenEspDevice()
     try withMountedEsp(dev, writable: true) { mnt in
+        try requireStandaloneEsp(mnt)
         let darwin = mnt.appendingPathComponent("EFI/DARWIN")
         let boot = darwin.appendingPathComponent("BOOT.BIN")
         let prevPrimary = darwin.appendingPathComponent("BOOT.PREV.BIN")
@@ -1187,7 +1212,7 @@ func cmdRollback(doReboot: Bool, forceBattery: Bool, keepScreenLock: Bool) throw
 
 let kBannedOplusTouchFwSha256 = "3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b"
 
-func validateUefiBinary(_ url: URL, expectedSha: String?) throws -> String {
+func validateUefiBinary(_ url: URL, expectedSha: String?, paired: Bool = false) throws -> String {
     guard FileManager.default.fileExists(atPath: url.path) else {
         throw OtaError.safetyCheckFailed("UniXNU.efi not found: \(url.path)")
     }
@@ -1197,6 +1222,9 @@ func validateUefiBinary(_ url: URL, expectedSha: String?) throws -> String {
     }
     guard data[0] == 0x4D && data[1] == 0x5A else {
         throw OtaError.safetyCheckFailed("UniXNU.efi missing PE/COFF 'MZ' header")
+    }
+    if !paired && containsAscii(data, "elden-gh-abi-") {
+        throw OtaError.safetyCheckFailed("Gunyah requires a matched UniXNU.efi and BOOT.BIN transaction")
     }
     let sha = try sha256Hex(file: url, noCache: false)
     if let exp = expectedSha?.lowercased(), sha != exp {
@@ -1236,6 +1264,7 @@ func cmdApplyUefi(_ efiPath: String, expectedSha: String?, touchFwPath: String?,
     print("[1/3] Validated UniXNU.efi (sha256=\(efiSha.prefix(12))...)" + (touchSha.map { " + touch.bin (\($0.prefix(12))...)" } ?? ""))
 
     try withMountedEsp(dev, writable: true) { mnt in
+        try requireStandaloneEsp(mnt)
         let fm = FileManager.default
         let bootDir = mnt.appendingPathComponent("EFI/BOOT")
         let uxDir = mnt.appendingPathComponent("EFI/UniXNU")
@@ -1483,4 +1512,8 @@ func main() {
     }
 }
 
+#if ELDEN_PAIR_OTA
+pairMain()
+#else
 main()
+#endif

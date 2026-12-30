@@ -564,6 +564,41 @@ def check_cdsp_shell_pin(data: bytes, fw: dict) -> list[str]:
     return []
 
 
+GUNYAH_ABI = re.compile(rb"elden-gh-abi-v1-[0-9a-f]{24}")
+GUNYAH_EFI_PATHS = ("EFI/BOOT/BOOTAA64.EFI", "EFI/UNIXNU/UNIXNU.EFI")
+GUNYAH_BOOT_PATHS = ("EFI/DARWIN/BOOT.BIN", "EFI/UNIXNU/BOOT.BIN")
+
+
+def check_gunyah_abi(prof: dict, data: bytes, name: str) -> list[str]:
+    """Both components must contain the same single, NUL-terminated wire ID."""
+    if not prof.get("gunyah_mode"):
+        return [f"Experimental Gunyah ABI in standard {name}"] if b"elden-gh-abi-" in data else []
+    abi = prof.get("gunyah_abi", "")
+    if (not isinstance(abi, str) or not GUNYAH_ABI.fullmatch(abi.encode())
+            or data.count(b"elden-gh-abi-") != data.count(abi.encode() + b"\0")
+            or abi.encode() + b"\0" not in data
+            or b"elden-gunyah-abi\0" not in data or b"gunyah-resource-manager\0" not in data):
+        return [f"{name} missing or mismatched Gunyah loader ABI (Pitfall #147)"]
+    return []
+
+
+def check_gunyah_profile(profile_name: str, prof: dict, data: bytes) -> list[str]:
+    """Prevent an experimental VM kernel from shipping as a production or probe image."""
+    bundle = "org.erhai.driver.Sm8750Gunyah"
+    mode = prof.get("gunyah_mode")
+    markers = {m for m in ("probe", "rm", "vm") if f"elden-gunyah-{m}".encode() in data}
+    present = bundle.encode() in data
+    if mode is None:
+        return (["Experimental Sm8750Gunyah in a standard profile"] if present or markers
+                else check_gunyah_abi(prof, data, "BOOT.BIN"))
+    if (mode not in ("probe", "rm", "vm") or profile_name != f"gunyah_{mode}"
+            or f"elden-gunyah-{mode}\0".encode() not in data
+            or not present or markers != {mode} or "Sm8750Gunyah" not in prof.get("modules", [])
+            or bundle not in prof.get("required_bundle_ids", [])):
+        return ["Gunyah driver or mode marker does not match experimental profile"]
+    return check_gunyah_abi(prof, data, "BOOT.BIN")
+
+
 def check_boot_bin(
     path: Path,
     cfg: dict,
@@ -585,6 +620,7 @@ def check_boot_bin(
     info = inspect_boot_bin(path)
     data = info["raw"]
     drivers_set = set(info["drivers"])
+    errors.extend(check_gunyah_profile(profile_name, prof, data))
 
     # 1. Banned modules — absolute hard fail (plus audio opt-in ban on non-AW88461 profiles)
     banned = list(cfg["modules"]["banned_bundle_ids"])
@@ -1870,23 +1906,32 @@ def _fat32_read_cluster_chain(f, fat_off: int, data_off: int, clus_sz: int, star
     return bytes(out)
 
 
-def _fat32_find_entry(dir_bytes: bytes, short_name_83: bytes) -> tuple[int, int] | None:
+def _fat32_find_entry(dir_bytes: bytes, short_name_83: bytes, *, directory: bool = False) -> tuple[int, int] | None:
+    match = None
     for off in range(0, len(dir_bytes), 32):
         ent = dir_bytes[off : off + 32]
         if len(ent) < 32 or ent[0] == 0x00:
             break
         if ent[0] == 0xE5 or ent[11] == 0x0F:
             continue
-        if ent[:11] == short_name_83:
+        if ent[:11].upper() == short_name_83:
+            if match is not None or ent[11] & 0x08 or bool(ent[11] & 0x10) != directory:
+                raise ValueError(f"Ambiguous or wrong FAT32 entry type for {short_name_83!r}")
             hi = struct.unpack("<H", ent[20:22])[0]
             lo = struct.unpack("<H", ent[26:28])[0]
             sz = struct.unpack("<I", ent[28:32])[0]
-            return (hi << 16) | lo, sz
-    return None
+            match = (hi << 16) | lo, sz
+    return match
 
 
-def check_esp_fat_boot_bin(esp_fat: Path, expected_boot_bin: Path, expected_sha256: str) -> tuple[list[str], dict]:
-    """Verify esp.fat ::/EFI/DARWIN/BOOT.BIN matches the gated BOOT.BIN byte-for-byte (pure Python FAT32)."""
+def check_esp_fat_boot_bin(esp_fat: Path, expected_boot_bin: Path, expected_sha256: str,
+                           member: str = "EFI/DARWIN/BOOT.BIN") -> tuple[list[str], dict]:
+    """Read back a specific short-name payload, streaming even the large BOOT.BIN copies."""
+    if member not in GUNYAH_EFI_PATHS + GUNYAH_BOOT_PATHS:
+        raise ValueError("unexpected ESP payload")
+    directory, filename = member.rsplit("/", 1)
+    stem, ext = filename.split(".")
+    short_name = f"{stem:8}{ext:3}".encode("ascii")
     errors: list[str] = []
     if not esp_fat.is_file():
         return [f"ESP FAT image not found: {esp_fat}"], {}
@@ -1899,40 +1944,42 @@ def check_esp_fat_boot_bin(esp_fat: Path, expected_boot_bin: Path, expected_sha2
             fat_sz16 = struct.unpack("<H", bpb[22:24])[0]
             fat_sz32 = struct.unpack("<I", bpb[36:40])[0]
             root_clus = struct.unpack("<I", bpb[44:48])[0]
-            if bps == 0 or spc == 0 or nfats == 0 or fat_sz16 != 0 or fat_sz32 == 0 or root_clus < 2:
+            if (bps not in (512, 1024, 2048, 4096) or not spc or spc & (spc - 1)
+                    or not rsvd or not nfats or fat_sz16 != 0 or fat_sz32 == 0 or root_clus < 2):
                 return [f"Unsupported or non-FAT32 BPB in {esp_fat}"], {}
             fat_off = rsvd * bps
             data_off = (rsvd + nfats * fat_sz32) * bps
             clus_sz = spc * bps
 
             clus = root_clus
-            for part in (b"EFI        ", b"DARWIN     "):
+            for folder in directory.split("/"):
+                part = folder.ljust(11).encode("ascii")
                 dir_data = _fat32_read_cluster_chain(f, fat_off, data_off, clus_sz, clus)
-                found = _fat32_find_entry(dir_data, part)
+                found = _fat32_find_entry(dir_data, part, directory=True)
                 if not found:
                     return [f"ESP FAT {esp_fat} missing directory /{part.decode().strip()}"], {}
                 clus, _ = found
 
-            darwin_dir = _fat32_read_cluster_chain(f, fat_off, data_off, clus_sz, clus)
-            boot_ent = _fat32_find_entry(darwin_dir, b"BOOT    BIN")
+            files = _fat32_read_cluster_chain(f, fat_off, data_off, clus_sz, clus)
+            boot_ent = _fat32_find_entry(files, short_name)
             if not boot_ent:
-                return [f"ESP FAT {esp_fat} missing ::/EFI/DARWIN/BOOT.BIN"], {}
+                return [f"ESP FAT {esp_fat} missing ::/{member}"], {}
             boot_clus, boot_sz = boot_ent
 
-            # Stream-hash ::/EFI/DARWIN/BOOT.BIN without holding 167 MiB twice in RAM
+            # Do not hold a second copy of the boot image in RAM.
             h = hashlib.sha256()
             remaining = boot_sz
             cur = boot_clus & 0x0FFFFFFF
             seen: set[int] = set()
             while remaining > 0 and 2 <= cur < 0x0FFFFFF8:
                 if cur in seen:
-                    return [f"FAT32 cluster loop in ::/EFI/DARWIN/BOOT.BIN at cluster {cur}"], {}
+                    return [f"FAT32 cluster loop in ::/{member} at cluster {cur}"], {}
                 seen.add(cur)
                 f.seek(data_off + (cur - 2) * clus_sz)
                 take = min(clus_sz, remaining)
                 chunk = f.read(take)
                 if len(chunk) < take:
-                    return [f"Truncated FAT32 image {esp_fat} while reading ::/EFI/DARWIN/BOOT.BIN"], {}
+                    return [f"Truncated FAT32 image {esp_fat} while reading ::/{member}"], {}
                 h.update(chunk)
                 remaining -= take
                 if remaining <= 0:
@@ -1943,17 +1990,17 @@ def check_esp_fat_boot_bin(esp_fat: Path, expected_boot_bin: Path, expected_sha2
                     break
                 cur = struct.unpack("<I", nxt_raw)[0] & 0x0FFFFFFF
             if remaining != 0:
-                return [f"FAT32 cluster chain ended early ({remaining} B unread) for ::/EFI/DARWIN/BOOT.BIN"], {}
+                return [f"FAT32 cluster chain ended early ({remaining} B unread) for ::/{member}"], {}
             emb_sha = h.hexdigest()
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return [f"Failed reading ESP FAT {esp_fat}: {e}"], {}
 
     exp_sz = expected_boot_bin.stat().st_size if expected_boot_bin.is_file() else -1
     if boot_sz != exp_sz or emb_sha != expected_sha256:
         errors.append(
-            f"STALE ESP FAT MISMATCH: {esp_fat}::/EFI/DARWIN/BOOT.BIN "
-            f"(size={boot_sz}, sha256={emb_sha[:12]}...) != gated BOOT.BIN "
-            f"(size={exp_sz}, sha256={expected_sha256[:12]}...)! Re-run stage_esp.sh before flashing."
+            f"STALE ESP FAT MISMATCH: {esp_fat}::/{member} "
+            f"(size={boot_sz}, sha256={emb_sha[:12]}...) != gated {expected_boot_bin.name} "
+            f"(size={exp_sz}, sha256={expected_sha256[:12]}...)! Rebuild the ESP before flashing."
         )
     return errors, {
         "path": str(esp_fat),
@@ -2533,14 +2580,22 @@ def check_sensor_pack(pack_path: Path) -> tuple[list[str], dict]:
     return errors, meta
 
 
-def check_unixnu_efi(efi_path: Path) -> tuple[list[str], dict]:
+def check_unixnu_efi(efi_path: Path, profile: dict | None = None) -> tuple[list[str], dict]:
     """Verify UniXNU.efi for TB322FC ramoops (Pitfall #71), 1904x3040 FB (Pitfall #75), and SDAM2 Android action (Pitfall #85)."""
     errors: list[str] = []
     if not efi_path.is_file():
         return [f"UniXNU.efi not found: {efi_path}"], {}
     data = efi_path.read_bytes()
+    errors.extend(check_gunyah_abi(profile or {}, data, "UniXNU.efi"))
     if len(data) < 64 or data[:2] != b"MZ":
         return [f"UniXNU.efi invalid PE/COFF header: {efi_path}"], {"path": str(efi_path), "size": len(data), "passed": False}
+    if (profile or {}).get("gunyah_mode"):
+        pe = struct.unpack_from("<I", data, 60)[0]
+        if (pe < 64 or pe + 24 + 70 > len(data) or data[pe:pe + 6] != b"PE\0\0\x64\xaa"
+                or not 70 <= struct.unpack_from("<H", data, pe + 20)[0] <= len(data) - pe - 24
+                or struct.unpack_from("<H", data, pe + 24)[0] != 0x20B
+                or struct.unpack_from("<H", data, pe + 24 + 68)[0] != 10):
+            errors.append("Gunyah loader must be an ARM64 PE32+ EFI application")
 
     erhai_ramoops = struct.pack("<Q", 0xAFFF00000)
     erhai_console = struct.pack("<Q", 0xAFFFA0000)
@@ -2634,6 +2689,12 @@ def main() -> int:
     all_errors: list[str] = []
     all_warnings: list[str] = []
     report: dict = {"profile": args.profile, "checks": {}}
+    profile = cfg.get("profiles", {}).get(args.profile, {})
+    experiment = args.profile.startswith("gunyah_") or "gunyah_mode" in profile
+    if experiment and not (args.boot_bin and args.unixnu_efi):
+        all_errors.append("Gunyah requires --boot-bin and --unixnu-efi together. BOOT.BIN-only OTA is unsafe.")
+    if experiment and args.xml:
+        all_errors.append("Gunyah pairs require named-volume installation. Never reuse fixed-LBA flash XML for them.")
 
     if args.boot_bin:
         errs, warns, info = check_boot_bin(
@@ -2709,9 +2770,18 @@ def main() -> int:
         report["checks"]["sensors_pack"] = sp_meta
 
     if args.unixnu_efi:
-        ue_errs, ue_meta = check_unixnu_efi(args.unixnu_efi)
+        ue_errs, ue_meta = check_unixnu_efi(args.unixnu_efi, profile)
         all_errors.extend(ue_errs)
         report["checks"]["unixnu_efi"] = ue_meta
+        if experiment and args.esp_fat and args.boot_bin and not all_errors:
+            copies = {}
+            for member in (*GUNYAH_EFI_PATHS, GUNYAH_BOOT_PATHS[1]):
+                source, sha = ((args.unixnu_efi, ue_meta["sha256"]) if member in GUNYAH_EFI_PATHS
+                               else (args.boot_bin, report["checks"]["boot_bin"]["sha256"]))
+                errors, meta = check_esp_fat_boot_bin(args.esp_fat, source, sha, member)
+                all_errors.extend(errors)
+                copies[member] = meta.get("embedded_sha256") if not errors else None
+            report["checks"]["gunyah_copies"] = copies
 
     if args.xml:
         errs, progs = check_qdl_xml(
@@ -2749,6 +2819,8 @@ def main() -> int:
             ef = report["checks"]["esp_fat"]
             status = "MATCHES BOOT.BIN ✅" if ef["matches_boot_bin"] else "MISMATCH ❌"
             print(f"[esp.fat] {ef['path']} ::/EFI/DARWIN/BOOT.BIN ({ef['embedded_size']:,} B, {ef['embedded_sha256'][:12]}...) — {status}")
+        for name, digest in report["checks"].get("gunyah_copies", {}).items():
+            print(f"[esp.fat] ::/{name} {digest[:12] if digest else 'MISMATCH'}")
         if "boot_a" in report["checks"] and report["checks"]["boot_a"]:
             ba = report["checks"]["boot_a"]
             if ba.get("unlocked_bl") and not ba.get("avb_present", True):

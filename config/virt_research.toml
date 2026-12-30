@@ -319,3 +319,29 @@ repo = "quic/gunyah-resource-manager"
 branch = "develop"
 baseline_sha = "99880210df63a632ed1dd4922827f852303d0d99"
 url = "https://github.com/quic/gunyah-resource-manager"
+
+# codeload tarball for elden.upstream_pin, before applying the elden patch series.
+[experimental_port]
+archive_sha256 = "ac06b07c2e76c954e1ebc8f2f6c29b1cfc091332f5258296e90da3c568462aab"
+kernel_release = "v1.0.0-elden"
+kernel_archive_sha256 = "d35c05e2d411ce39c5ded84bed2477c8e271b1ebc9cc58bd8acad4ed3f9dcd9f"
+guest_linux_url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.196.tar.xz"
+guest_linux_sha256 = "b344a808ebdd09b5fe3395c21f26b11db7579f3d424e2688e49b75d93d202e5c"
+guest_elf_header_url = "https://raw.githubusercontent.com/ifduyue/musl/v1.2.5/include/elf.h"
+guest_elf_header_sha256 = "ebfb1791bae850a20dbd4ede3908365d63a38c3677f89397d36ea5a706ec6f4a"
+docker_cli_url = "https://download.docker.com/mac/static/stable/aarch64/docker-cli_29.10.2.tgz"
+docker_cli_sha256 = "ea085271f99180b394de929d94f4962ee8d11c86bd18372ded0c5ae43f70ba72"
+crane_url = "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Darwin_arm64.tar.gz"
+crane_sha256 = "2231fc8df8806d20d680ff1225db44e095a55dd6ac1ae8eced4faf4b278b78fb"
+
+# GitHub codeload tar.gz for commits from the staged pins/firmware.lock.toml.
+[experimental_port.firmware_sources]
+UniXNU = "27def333251e5c964dc7d5b18775f3f37fa9ed6d40fcd86112fe4dea68a8e5ce"
+brotli = "a9ba3940267de5dd73581a47c2e81b3eb1e1df6a704138c599020d66f3677a92"
+edk2-platforms = "e262a7926179343c966fc76983393f71dca3d4ed57f09a1c81890631e94b1961"
+mu_basecore = "fddef5a195e8b947579e35726830cfb72ae562a877f77854280d6d6ce3e9d826"
+mu_oem_sample = "11cc26d961a8cedd70da1895a7c1b9b9bc7946c90bbf148cbe1756d457f9d1c4"
+mu_plus = "ea61ffca35c1464504dad5dcc54edf2234299bc84fcaa1da85b48c1af0d349e3"
+public-mipi-sys-t = "9fda3b9a78343ab2be6f06ce6396536e7e065abac29b47c8eb2e42cbb4c4f00b"
+pylibfdt = "1193910f475fde07f3cd4fe1c1a353d69b8cedb574967134838fcdc8208d224e"
+uefi-sheng = "3ba1bff564443e574ee8f505e5e7d921628b7fc2510d69349d022175dd011ab3"

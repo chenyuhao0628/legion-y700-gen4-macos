@@ -716,3 +716,8 @@ extra_boot_args = [
   "erhai-reset-cause-sdam=0x6e",
   "erhai-panic-record=0xc2200000",
 ]
+
+# Experimental-only. stage.py derives an isolated profile in its output tree.
+[gunyah_experiment]
+base_profile = "gpu_touch_wifi_usb_v017_dpuflip"
+bundle_id = "org.erhai.driver.Sm8750Gunyah"

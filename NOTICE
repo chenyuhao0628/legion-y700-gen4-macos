@@ -140,3 +140,12 @@ checks were informed by Qualcomm's optimization guide and sample code.
 https://docs.qualcomm.com/doc/80-NB295-11/80-NB295-11_REV_C_Qualcomm_Snapdragon_Mobile_Platform_Opencl_General_Programming_and_Optimization.pdf
 https://github.com/SnapdragonGameStudios/adreno-gpu-vulkan-code-sample-framework/blob/main/samples/cooperative_matrix/README.md
 https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/OPENCL.md
+
+EldenVirt includes source and integration changes adapted from William Chan
+(luckyyyyy), onepluspad-2pro-macos PR #858, revision
+490580ff615646c17072fccf57d9bae7520f336d, BSD-2-Clause-Patent.
+https://github.com/yzddmr6/onepluspad-2pro-macos/pull/858
+The shared CPU QoS header is derived from the same project's UFS driver.
+GuestTree.h is adapted upstream from TongHuaQWQ/UniXNU-Gunyah, revision
+2ee68bdc, vmm/uke_fdt.h, BSD-2-Clause-Patent.
+https://github.com/TongHuaQWQ/UniXNU-Gunyah

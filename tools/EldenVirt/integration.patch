@@ -1,0 +1,281 @@
+diff --git a/boot/darwin/DarwinLoader.c b/boot/darwin/DarwinLoader.c
+index c907d8379..ebd2e3b45 100644
+--- a/boot/darwin/DarwinLoader.c
++++ b/boot/darwin/DarwinLoader.c
+@@ -295,6 +295,9 @@ DarwinLoaderBoot(
+     // The fuel gauge the AP reads itself where OPLUS's overlay describes one (its EU boards); ErhaiPower reads it.
+     em_u32 gauge = 0;
+     const BOOLEAN hasGauge = em_find_i2c_device(mHandoff->fdt, EM_MAX_FDT_SIZE, "oplus,bq27z561-battery", &gauge);
++    // Sm8750Gunyah talks to the resource manager over these.
++    em_u8 gunyah[EM_GUNYAH_RM_BYTES];
++    const BOOLEAN hasGunyah = em_find_gunyah_rm(mHandoff->fdt, EM_MAX_FDT_SIZE, gunyah);
+     if (!darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-base",
+                                         (const UINT8 *)&memLayout.dram_base, sizeof(memLayout.dram_base)) ||
+         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-size",
+@@ -308,7 +311,11 @@ DarwinLoaderBoot(
+         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-outside",
+                                         (const UINT8 *)outside_runs, sizeof(outside_runs)) ||
+         (hasGauge && !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "erhai-battery-gauge",
+-                                                     (const UINT8 *)&gauge, sizeof(gauge)))) {
++                                                     (const UINT8 *)&gauge, sizeof(gauge))) ||
++        !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "elden-gunyah-abi",
++                                         (const UINT8 *)ELDEN_GUNYAH_ABI, sizeof(ELDEN_GUNYAH_ABI)) ||
++        (hasGunyah && !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "gunyah-resource-manager",
++                                                      gunyah, sizeof(gunyah)))) {
+         checkpoint(box, "ADT /chosen update failed\n");
+         status = EFI_COMPROMISED_DATA;
+         goto FailBeforeExit;
+diff --git a/boot/darwin/ErhaiMemoryFdt.c b/boot/darwin/ErhaiMemoryFdt.c
+index cd9a8551e..34812ab0b 100644
+--- a/boot/darwin/ErhaiMemoryFdt.c
++++ b/boot/darwin/ErhaiMemoryFdt.c
+@@ -546,6 +546,37 @@ int em_find_i2c_device(const void *fdt, em_size fdt_cap, const char *compatible,
+     return 0;
+ }
+
++int em_find_gunyah_rm(const void *fdt, em_size fdt_cap, em_u8 out[EM_GUNYAH_RM_BYTES])
++{
++    struct em_fdt h;
++    struct em_fdt_token t;
++    if (!out || !em_fdt_open(fdt, fdt_cap, &h)) return 0;
++    int hypervisor = 0, match = 0;
++    const em_u8 *reg = 0, *interrupts = 0;
++
++    while (em_fdt_next(&h, &t) && t.tag != EM_FDT_END) {
++        if (t.tag == EM_FDT_BEGIN && t.depth == 1U) hypervisor = em_streq(t.name, "hypervisor");
++        if (t.depth != 2U || !hypervisor) continue;
++        if (t.tag == EM_FDT_BEGIN) {
++            match = 0;
++            reg = interrupts = 0;
++        } else if (t.tag == EM_FDT_END_NODE) {
++            if (match && reg && interrupts) {
++                for (em_u32 i = 0U; i < 16U; ++i) out[i] = reg[i];
++                for (em_u32 i = 0U; i < 24U; ++i) out[16U + i] = interrupts[i];
++                return 1;
++            }
++        } else if (em_streq(t.name, "compatible")) {
++            match = em_list_has(t.data, t.len, "gunyah-resource-manager");
++        } else if (em_streq(t.name, "reg") && t.len == 16U) {
++            reg = t.data;
++        } else if (em_streq(t.name, "interrupts") && t.len == 24U) {
++            interrupts = t.data;
++        }
++    }
++    return 0;
++}
++
+ static int em_push_entry(
+     struct em_fd_plan *plan,
+     em_u64 start, em_u64 end,
+diff --git a/boot/darwin/ErhaiMemoryFdt.h b/boot/darwin/ErhaiMemoryFdt.h
+index d3e0b5934..c0d0ea96d 100644
+--- a/boot/darwin/ErhaiMemoryFdt.h
++++ b/boot/darwin/ErhaiMemoryFdt.h
+@@ -98,6 +98,11 @@ int em_parse_fdt(
+ // 7-bit I2C address. Returns 1 and the address when found.
+ int em_find_i2c_device(const void *fdt, em_size fdt_cap, const char *compatible, em_u32 *address);
+
++// The message queues of the Gunyah resource manager, from the node that the hypervisor adds under /hypervisor: `reg` (the transmit
++// and receive capabilities) and `interrupts` (three cells each), as they are in the tree. 0 without such a node.
++#define EM_GUNYAH_RM_BYTES 40U
++int em_find_gunyah_rm(const void *fdt, em_size fdt_cap, em_u8 out[EM_GUNYAH_RM_BYTES]);
++
+ // Apply the fd_map() policy (tests/boot/memory_oracle.py) to a base UEFI descriptor table,
+ // returning the dynamic UEFI regions and the EFI-reclaimable outside RAM runs.
+ // Returns 1 on success.
+diff --git a/tests/boot/test_dynamic_memory.c b/tests/boot/test_dynamic_memory.c
+index f353b7889..7147e309d 100644
+--- a/tests/boot/test_dynamic_memory.c
++++ b/tests/boot/test_dynamic_memory.c
+@@ -223,6 +223,25 @@ static int cmd_find_i2c(const char *dtb_path, const char *compatible)
+     return 0;
+ }
+
++static int cmd_find_gunyah(const char *dtb_path)
++{
++    size_t dtb_len = 0;
++    uint8_t *dtb = read_file(dtb_path, &dtb_len);
++    if (!dtb) {
++        fprintf(stderr, "cannot read %s\n", dtb_path);
++        return 2;
++    }
++    em_u8 queues[EM_GUNYAH_RM_BYTES];
++    if (em_find_gunyah_rm(dtb, dtb_len, queues)) {
++        for (unsigned i = 0; i < sizeof(queues); ++i) printf("%02x", queues[i]);
++        printf("\n");
++    } else {
++        printf("none\n");
++    }
++    free(dtb);
++    return 0;
++}
++
+ int main(int argc, char **argv)
+ {
+     if (argc >= 3 && strcmp(argv[1], "parse") == 0) {
+@@ -234,6 +253,9 @@ int main(int argc, char **argv)
+     if (argc == 4 && strcmp(argv[1], "find-i2c") == 0) {
+         return cmd_find_i2c(argv[2], argv[3]);
+     }
+-    fprintf(stderr, "usage: %s parse DTB [BASE_TXT] | patch-adt DTB ADT_IN ADT_OUT | find-i2c DTB COMPATIBLE\n", argv[0]);
++    if (argc == 3 && strcmp(argv[1], "find-gunyah") == 0) {
++        return cmd_find_gunyah(argv[2]);
++    }
++    fprintf(stderr, "usage: %s parse DTB [BASE_TXT] | patch-adt DTB ADT_IN ADT_OUT | find-i2c DTB COMPATIBLE | find-gunyah DTB\n", argv[0]);
+     return 2;
+ }
+diff --git a/tests/boot/test_dynamic_memory.py b/tests/boot/test_dynamic_memory.py
+index 730d9ad9c..5fdbad3aa 100644
+--- a/tests/boot/test_dynamic_memory.py
++++ b/tests/boot/test_dynamic_memory.py
+@@ -226,6 +226,27 @@ def tree(node_status=b'okay\0', compatible=b'oplus,bq27z561-battery\0', reg=0x55
+         path.write_bytes(tree()[:-24])
+         self.assertEqual(self.run_find_i2c(path), 'none')
+
++    def test_gunyah_queues_found_under_hypervisor(self):
++        reg, interrupts = bytes(range(16)), bytes(range(16, 40))
++
++        def tree(parent='hypervisor', name=b'gunyah-resource-manager\0qcom,resource-manager\0', reg=reg, extra=()):
++            node = [('reg', reg), ('compatible', name), *extra]
++            return build_fdt(('', [], [(parent, [], [('other@0', [('reg', bytes(16))], []), ('rm@1', node, [])])]))
++        path = self.root / 'gunyah.dtb'
++        irq = [('interrupts', interrupts)]
++        cases = {
++            'found': (tree(extra=irq), (reg + interrupts).hex()),
++            'elsewhere': (tree(parent='soc', extra=irq), 'none'),
++            'other_node': (tree(name=b'gunyah-message-queue\0', extra=irq), 'none'),
++            'polled_queues': (tree(), 'none'),
++            'short_reg': (tree(reg=bytes(8), extra=irq), 'none'),
++        }
++        for name, (blob, want) in cases.items():
++            with self.subTest(name):
++                path.write_bytes(blob)
++                out = subprocess.check_output([str(self.bin), 'find-gunyah', str(path)], text=True)
++                self.assertEqual(out.strip(), want)
++
+     def test_real_16gb_live_fdt_matches_python_bit_for_bit(self):
+         self.assert_matches_python_oracle(LIVE_16G)
+
+diff --git a/tools/build b/tools/build
+index 72d4504ac..8ff2ecf5b 100755
+--- a/tools/build
++++ b/tools/build
+@@ -388,6 +388,7 @@ SHARED_DRIVERS = {
+     'audio': (lambda: audio_tools()['version'](), ['ErhaiAudio', 'ErhaiAudioOutput']),
+     'power': (power_version, ['ErhaiPower']),
+     'torch': (lambda: extra_version('torch'), ['Sm8750Torch']),
++    'virt': (lambda: extra_version('virt'), ['Sm8750Gunyah']),
+     'dp': (lambda: extra_version('dp'), ['Sm8750Dp']),
+     'camera': (lambda: extra_version('camera'), ['Sm8750Camera']),
+ }
+@@ -1468,7 +1469,7 @@ def main():
+     layouts = layout_mod['LAYOUTS']
+     presets = sorted(layout_mod['DISK_PRESETS'])
+     parser = argparse.ArgumentParser(description=__doc__, parents=[selection])
+-    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle', 'prebuilt'])
++    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'virt', 'dp', 'camera', 'bundle', 'prebuilt'])
+     parser.add_argument('--output', type=Path, required=True, help='new or empty build directory')
+     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')
+     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
+@@ -1605,9 +1606,9 @@ def _dispatch(args, output, inputs, mode, data_size):
+     if args.target == 'kernel-update':
+         update_kernel(output, inputs)
+         return
+-    if args.target in ('torch', 'dp', 'camera'):
+-        ensure_driver_groups(output, inputs, ('torch', 'dp', 'camera'),
+-                             {name: extra_version(name) for name in ('torch', 'dp', 'camera')})
++    if args.target in ('torch', 'virt', 'dp', 'camera'):
++        ensure_driver_groups(output, inputs, ('torch', 'virt', 'dp', 'camera'),
++                             {name: extra_version(name) for name in ('torch', 'virt', 'dp', 'camera')})
+         return
+     if args.target in ('utilities', 'desktop'):
+         output.mkdir(parents=True, exist_ok=True)
+diff --git a/tools/build-support/audio.py b/tools/build-support/audio.py
+index 228e6a1f4..15cd15563 100644
+--- a/tools/build-support/audio.py
++++ b/tools/build-support/audio.py
+@@ -28,6 +28,7 @@
+     'sensors': ('sensors_driver',),
+     'thermal': ('thermal_driver',),
+     'torch': ('extra_driver',),
++    'virt': ('extra_driver',),
+     'dp': ('extra_driver',),
+     'camera': ('extra_driver',),
+     'wifi': (),
+diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
+index 016ebff70..405b95527 100644
+--- a/tools/build-support/desktop.py
++++ b/tools/build-support/desktop.py
+@@ -54,6 +54,7 @@
+     'Sm8750Camera': ('Applications/ErhaiCamera.app/', 'usr/local/bin/erhai-camera',
+                      'usr/local/libexec/ErhaiCameraExtension.systemextension/', 'Library/LaunchDaemons/org.erhai.camera.extension.plist'),
+     'Sm8750Torch': ('usr/local/bin/erhai-torch',),
++    'Sm8750Gunyah': ('usr/local/bin/erhai-virt',),
+     'ErhaiKeyboard': ('usr/local/libexec/erhai-cover', 'Library/LaunchAgents/org.erhai.cover.plist'),
+     'ErhaiPenCharger': ('usr/local/bin/erhai-pen', 'Applications/ErhaiPen.app/', 'Library/LaunchAgents/org.erhai.pen.plist'),
+ }
+diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
+index c346a6c35..241dd7342 100644
+--- a/tools/build-support/drivers.py
++++ b/tools/build-support/drivers.py
+@@ -344,7 +344,7 @@ def sensors_driver():
+
+
+ def extra_driver(name):
+-    if name in ('torch', 'dp'):
++    if name in ('torch', 'virt', 'dp'):
+         run(sys.executable, DRIVERS / 'soc' / name / 'compile.py')
+         return
+     camera = DRIVERS / 'soc/camera'
+@@ -402,7 +402,7 @@ def run_group(name):
+         sensors_driver()
+     elif name == 'bluetooth':
+         bluetooth_driver()
+-    elif name in ('torch', 'dp', 'camera'):
++    elif name in ('torch', 'virt', 'dp', 'camera'):
+         extra_driver(name)
+     else:
+         raise ValueError(f'Unknown driver group: {name}')
+diff --git a/tools/build-support/utilities.py b/tools/build-support/utilities.py
+index fac2e6b30..a190d2eac 100644
+--- a/tools/build-support/utilities.py
++++ b/tools/build-support/utilities.py
+@@ -15,7 +15,7 @@
+ import zipfile
+
+ PROJECT = Path(__file__).resolve().parents[2]
+-BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
++BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-virt', 'usr/local/bin/erhai-pen',
+             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
+             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', 'Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen',
+             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
+@@ -105,9 +105,10 @@ def version():
+         PROJECT / 'boot/guard/boot_guard.h',
+         PROJECT / 'tools/boot-switch/boot-switch.c',
+         PROJECT / 'tools/boot-switch/build.py',
+-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service')),
++        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'virt', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service')),
+         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
+         PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
++        PROJECT / 'drivers/soc/virt/Sm8750GunyahClient.h',
+         *pc['sources'](PROJECT / 'drivers/soc/camera', '*.h', recursive=False),
+         # The video service's Info.plist is the video driver's decoder list, built from its sources.
+         PROJECT / 'drivers/soc/video',
+@@ -128,6 +129,7 @@ def _container_compile():
+         ('gop-shot', 'gop-shot', ('gop-shot.c', 'Decompress.m'),
+          ('CoreFoundation', 'CoreGraphics', 'ImageIO', 'Foundation', 'Metal')),
+         ('erhai-torch', 'torch', ('erhai-torch.c',), ('CoreFoundation', 'IOKit')),
++        ('erhai-virt', 'virt', ('erhai-virt.c',), ('CoreFoundation', 'IOKit', 'vmnet')),
+         ('erhai-pen', 'stylus', ('erhai-pen.c',), ('CoreFoundation', 'IOKit')),
+         ('erhai-bench', 'bench', ('erhai-bench.c',), ('CoreFoundation', 'CoreGraphics', 'IOKit')),
+         ('erhai-panel-rate', 'panel-rate', ('erhai-panel-rate.c',), ('CoreFoundation', 'CoreGraphics', 'ColorSync', 'IOKit')),
+@@ -138,7 +140,8 @@ def _container_compile():
+         for src, obj in zip(src_files, objects):
+             subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
+                             *(['-fobjc-arc'] if src.endswith('.m') else []),
+-                            '-D_DARWIN_C_SOURCE', '-O2', '-I', source, '-c', source / src, '-o', obj], check=True)
++                            '-D_DARWIN_C_SOURCE', '-O2', '-I', source, *(['-I', PROJECT / 'drivers/soc/virt'] if folder == 'virt' else []),
++                            '-c', source / src, '-o', obj], check=True)
+         binary, = (root / path for path in BINARIES if path.endswith('/' + name))
+         binary.parent.mkdir(parents=True, exist_ok=True)
+         subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
