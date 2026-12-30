@@ -70,6 +70,9 @@ main(int argc, char **argv)
 	}
 	if (equal(argv[2], "probe")) {
 		blocks = (u64)1 << 40;
+	} else if (!*argv[2]) {
+		say("f2fs-resize: BLOCKS must not be empty\n");
+		return 2;
 	} else {
 		for (const char *p = argv[2]; *p; p++) {
 			if (*p < '0' || *p > '9') {
@@ -78,8 +81,7 @@ main(int argc, char **argv)
 			}
 			u64 d = (u64)(*p - '0');
 			if (blocks > (0xffffffffffffffffUL - d) / 10) {
-				say("f2fs-resize: BLOCKS overflows 64-bit\
-");
+				say("f2fs-resize: BLOCKS overflows 64-bit\n");
 				return 2;
 			}
 			blocks = blocks * 10 + d;

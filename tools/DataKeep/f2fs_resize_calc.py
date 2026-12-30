@@ -21,7 +21,8 @@ import sys
 
 
 def parse_dump(path):
-    text = open(path, encoding="utf-8", errors="ignore").read()
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        text = fh.read()
 
     def pick(name):
         m = re.search(rf"{name}\s+\[[^\]]*:\s*(\d+)\]", text)

@@ -25,7 +25,7 @@
   - `P` = `sda16` 的 4K 块数（分区字节数 ÷ 4096）
   - `B` = 当前 `block_count`；`M` = `main_blkaddr`；`S` = 当前 `segment_count_main`；每段 `K` = 512 块（2 MiB）
   - 原 slack = `B − (M + S × K)`
-  - 新 main 段数 `S'` = `⌊(P − M) / K⌋`
+  - 新 main 段数 `S'` = `⌊(P − slack − M) / K⌋`（先预留 slack 再取整，保证缩容后 `block_count ≤ P`）
   - 传给 ioctl 的目标 = `T = M + S' × K`（段对齐，是 512 的倍数）
   - 缩容后 `block_count` = `T + slack`，要求 ≤ `P`
 - **本机实测数值**：`P=29,361,752`；`B=55,418,451`；`M=171,520`；`S=107,904`；`K=512`；`slack=83`；`S'=57,012`；`T=29,361,664`；缩容后 `block_count=29,361,747`（≤ `P`，余 5 块=20 KiB）；`section_count=57,012`；`segment_count=57,346`；元数据段 ckpt/sit/nat/ssa = 2/8/112/212 不变；缩容前已用块 18,764,227（约 71.6 GiB）。
@@ -35,7 +35,7 @@
 
 ### 3.1 备份（必做）
 
-1. 备份 `/sdcard` 等重要数据到电脑或外置盘（本机备份目录 `F:\平板备份` 的 data 级备份已删除，操作前请自行重新备份）。
+1. 备份 `/sdcard` 等重要数据到电脑或外置盘（操作前请自行完整备份）。
 2. 备份 GPT（`gpt_main0.bin`/`gpt_backup0.bin`）、`boot_a`、`vbmeta_a`、`dtbo_a` 等；记录 `df -k /data`、`stat -f /data` 与超级块（见 3.2）。
 3. 确认电量 ≥50%，直连电脑 USB。
 
@@ -104,17 +104,6 @@ adb reboot   # 重启后再次验证；并确认 /sdcard 数据、应用可正�
 - 9008 QDL：`esp.fat` → `macos_esp`；`macos_nvram.img` → `macos_nvram`；`disk.sparse` + `disk-header.sparse` → `macos`（LUN0，sparse）。
 - 完成后重启；`unixnu.toml` 可设 `default = "android"`、`timeout = 10`（本机当前值）。
 
-### 3.8 提交到 GitHub（本压缩包用法）
-
-```bash
-unzip 保数据共存_可提交包_v1.zip -d <legion-y700-gen4-macos>
-cd <legion-y700-gen4-macos>
-git status
-git add docs/PRESERVE_DATA_COEXIST.zh.md tools/DataKeep
-git commit -m "docs: add data-preserving Android/macOS coexistence guide and f2fs online resize tool"
-git push
-```
-
 ## 4. 所用工具
 
 | 工具 | 位置 | 说明 |
@@ -124,7 +113,7 @@ git push
 | 计算/校验脚本 | `tools/DataKeep/f2fs_resize_calc.py` | 输入超级块字段与分区块数，输出 slack、新段数、ioctl 目标、缩容后 block_count，并校验对齐与 ≤ 分区 |
 | 设备自带 `dump.f2fs` | `/system/bin/dump.f2fs` → `fsck.f2fs` | 用 `exec -a dump.f2fs /system/bin/fsck.f2fs -d 1 /dev/block/dm-15` 读取超级块 |
 | 仓库工具 | `scripts/elden_multiboot.py`、`scripts/elden_gpt_carve.py`、`scripts/elden-sign-boot.py`、`scripts/prepare_stage2b.py` | GPT 规划/雕刻、Stage0 hook、AVB 签名与验证、Stage2B 打包 |
-| 9008 工具 | QDL v2.9.1（`qdl.exe`）、loader（`四代引导.melf`）、rawprogram XML | 刷 GPT/boot_a/macOS 分区 |
+| 9008 工具 | QDL v2.9.1（`qdl.exe`）、loader（`loader.melf` / `prog_firehose_ddr.elf`）、rawprogram XML | 刷 GPT/boot_a/macOS 分区 |
 
 ## 5. 可能后果与风险
 
