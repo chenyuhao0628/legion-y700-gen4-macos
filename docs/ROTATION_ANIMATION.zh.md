@@ -57,10 +57,18 @@ sudo tee /Library/LaunchAgents/org.elden.rotanim.plist >/dev/null <<'PLIST'
 </dict></plist>
 PLIST
 
+# launchd 需要能打开 StandardErrorPath；/var/log 默认普通用户不可写，先创建日志并交给当前 GUI 用户
+sudo touch /var/log/elden-rotanim.log
+sudo chown "$(id -u):$(id -g)" /var/log/elden-rotanim.log
+sudo chmod 644 /var/log/elden-rotanim.log
+
 launchctl enable gui/$(id -u)/org.elden.rotanim
 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/org.elden.rotanim.plist
+launchctl print gui/$(id -u)/org.elden.rotanim | grep -E 'state =|last exit code'
+# 应能看到进程状态；若出现 `last exit code = 78` 说明 launchd 打不开日志文件或 plist 有误，检查属主/权限
 ```
 > 注意：若之前执行过卸载（`launchctl disable`），重新安装时必须先 `launchctl enable gui/$(id -u)/org.elden.rotanim` 再 `bootstrap`，否则会因持久化的 disabled 状态而加载失败。
+> 日志路径 `/var/log/elden-rotanim.log` 必须在 `bootstrap` 前由安装者创建并 chown 给启动该 LaunchAgent 的 GUI 用户；否则 launchd 会以 `exit 78` 反复失败且没有日志。
 
 权限：需要 **屏幕录制（ScreenCaptureKit）** 授权（系统设置 → 隐私与安全 → 屏幕录制，勾选 `rotanim`；或给自签二进制对应的 TCC 记录）。未授权时帧缓存为空、动画会退化为无过渡或无效。
 

@@ -305,8 +305,10 @@ static CGImageRef copyDisplayImageSized(CGImageRef img, size_t cw, size_t ch) {
 - (void)seed {
     CGImageRef img = CGDisplayCreateImage(CGMainDisplayID());
     if (!img) { logmsg("framecache: seed failed (CGDisplayCreateImage NULL)"); return; }
-    [self setLastImage:img];
-    logmsg("framecache: seeded %zux%zu", CGImageGetWidth(img), CGImageGetHeight(img));
+    size_t w = CGImageGetWidth(img);
+    size_t h = CGImageGetHeight(img);
+    logmsg("framecache: seeded %zux%zu", w, h);
+    [self setLastImage:img];   // 移交唯一所有权；此后不再访问 img
 }
 
 - (void)restart {
