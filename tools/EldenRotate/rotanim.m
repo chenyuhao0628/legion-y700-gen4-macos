@@ -156,9 +156,20 @@ static CGImageRef copyDisplayImageSized(CGImageRef img, size_t cw, size_t ch) {
 @interface Recorder : NSObject <SCRecordingOutputDelegate, SCStreamDelegate>
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic, strong) SCRecordingOutput *recording;
+@property (nonatomic) BOOL finished;      // recordingOutputDidFinishRecording 已回调（影片已就绪）
+@property (nonatomic) BOOL failed;        // 录制/收尾任一环节失败
+@property (nonatomic) BOOL exited;
 @end
 
 @implementation Recorder
+
+- (void)finishAndExit {
+    if (self.exited) return;
+    self.exited = YES;
+    int code = self.failed ? 1 : 0;
+    logmsg("record: exit (%s)", self.failed ? "failure" : "ok");
+    exit(code);
+}
 
 - (void)start {
     [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
@@ -198,9 +209,14 @@ static CGImageRef copyDisplayImageSized(CGImageRef img, size_t cw, size_t ch) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gRecordSeconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [stream stopCaptureWithCompletionHandler:^(NSError *stopError) {
                     logmsg("record: stopCapture done (err=%s)", stopError ? stopError.localizedDescription.UTF8String : "none");
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        logmsg("record: exit");
-                        exit(0);
+                    if (stopError) self.failed = YES;
+                    // 等到 recordingOutputDidFinishRecording 才退出；超过 15 秒未完成按失败处理（不再把超时视为成功）
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (!self.finished) {
+                            logmsg("record: finalize timeout - movie may be incomplete");
+                            self.failed = YES;
+                            [self finishAndExit];
+                        }
                     });
                 }];
             });
@@ -214,14 +230,22 @@ static CGImageRef copyDisplayImageSized(CGImageRef img, size_t cw, size_t ch) {
 
 - (void)recordingOutputDidFinishRecording:(SCRecordingOutput *)recordingOutput {
     logmsg("record: didFinishRecording");
+    self.finished = YES;
+    [self finishAndExit];
 }
 
 - (void)recordingOutput:(SCRecordingOutput *)recordingOutput didFailWithError:(NSError *)error {
     logmsg("record: didFailWithError: %s", error ? error.localizedDescription.UTF8String : "?");
+    self.failed = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self finishAndExit]; });
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     logmsg("record: stream didStopWithError: %s", error ? error.localizedDescription.UTF8String : "?");
+    if (error) {
+        self.failed = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self finishAndExit]; });
+    }
 }
 
 @end
@@ -230,6 +254,9 @@ static CGImageRef copyDisplayImageSized(CGImageRef img, size_t cw, size_t ch) {
 @interface FrameCache : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic) CGImageRef last;
+@property (nonatomic) BOOL paused;   // YES: 过渡遮罩显示期间，暂停把屏幕帧存入 last（防止遮罩帧被当作下一轮旧帧）
+- (CGImageRef)copyLastImage;         // 返回 +1 的 retained 快照（线程安全）
+- (void)setLastImage:(CGImageRef)img; // 接管 +1 所有权（线程安全）
 @end
 
 @implementation FrameCache
@@ -278,8 +305,7 @@ static CGImageRef copyDisplayImageSized(CGImageRef img, size_t cw, size_t ch) {
 - (void)seed {
     CGImageRef img = CGDisplayCreateImage(CGMainDisplayID());
     if (!img) { logmsg("framecache: seed failed (CGDisplayCreateImage NULL)"); return; }
-    if (self.last) CGImageRelease(self.last);
-    self.last = img;
+    [self setLastImage:img];
     logmsg("framecache: seeded %zux%zu", CGImageGetWidth(img), CGImageGetHeight(img));
 }
 
@@ -296,6 +322,7 @@ static CGImageRef copyDisplayImageSized(CGImageRef img, size_t cw, size_t ch) {
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
     if (type != SCStreamOutputTypeScreen) return;
+    if (self.paused) return;      // 过渡动画/遮罩显示期间不采集，避免把模糊遮罩帧当作旧帧
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pb) return;
     CIImage *ci = [CIImage imageWithCVPixelBuffer:pb];
@@ -304,8 +331,22 @@ static CGImageRef copyDisplayImageSized(CGImageRef img, size_t cw, size_t ch) {
     if (!ctx) ctx = [CIContext contextWithOptions:nil];
     CGImageRef img = [ctx createCGImage:ci fromRect:ci.extent];
     if (!img) return;
-    if (self.last) CGImageRelease(self.last);
-    self.last = img;
+    [self setLastImage:img];
+}
+
+- (CGImageRef)copyLastImage {
+    @synchronized (self) {
+        CGImageRef cur = self.last;
+        if (cur) CFRetain(cur);
+        return cur;
+    }
+}
+
+- (void)setLastImage:(CGImageRef)img {
+    @synchronized (self) {
+        if (self.last) CGImageRelease(self.last);
+        self.last = img;
+    }
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -472,7 +513,8 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
     if (self.animating || self.precoverActive) return;
     int rot = (int)llround(CGDisplayRotation(CGMainDisplayID()));
     if (rot != self.lastRot) return;         // 方向已变，交给 tick 走正常动画
-    CGImageRef oldImg = (self.frameCache && self.frameCache.last) ? self.frameCache.last : self.cachedSmall;
+    CGImageRef oldImg = self.frameCache ? [self.frameCache copyLastImage] : NULL;
+    if (!oldImg && self.cachedSmall) oldImg = (CGImageRef)CFRetain(self.cachedSmall);
     if (!oldImg) { logmsg("precover: no cached image yet"); return; }
     NSRect frame = [NSScreen mainScreen].frame;
     if (!self.win) [self buildWindow];
@@ -498,8 +540,10 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
     [CATransaction commit];
     [self.win orderFrontRegardless];
     self.precoverActive = YES;
-    self.precoverDeadline = CFAbsoluteTimeGetCurrent() + 0.6;
+    if (self.frameCache) self.frameCache.paused = YES;
+    self.precoverDeadline = CACurrentMediaTime() + 0.6;
     if (gVerbose) logmsg("precover rot=%d frame=%.0fx%.0f window=%ld", rot, (double)cw, (double)ch, (long)self.win.windowNumber);
+    if (oldImg) CGImageRelease(oldImg);
 }
 
 - (void)demoFire:(NSTimer *)t {
@@ -523,15 +567,16 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         self.shadeLayer.opacity = 0.0f;
         [CATransaction commit];
         [self.win orderFrontRegardless];
+        if (self.frameCache) self.frameCache.paused = YES;
         self.animating = YES;
         self.animPhase = 2;
-        self.animEnd = CFAbsoluteTimeGetCurrent() + gDemo;
+        self.animEnd = CACurrentMediaTime() + gDemo;
         logmsg("red demo window=%ld kept %.1fs", (long)self.win.windowNumber, gDemo);
         return;
     }
     int rot = self.lastRot;
     [self animateFrom:rot + 90 to:rot];
-    self.animEnd = CFAbsoluteTimeGetCurrent() + gDemo;
+    self.animEnd = CACurrentMediaTime() + gDemo;
     logmsg("demo window kept %.1fs", gDemo);
 }
 
@@ -545,7 +590,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         [self animateFrom:old to:rot];
         return;
     }
-    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    CFTimeInterval now = CACurrentMediaTime();
     if (self.animating && self.kbKillPid > 0 && (now - self.kbKillTime) > 0.06) {
         if (kill(self.kbKillPid, 0) == 0) {
             logmsg("kb: pid %d still alive after 60ms, SIGKILL", (int)self.kbKillPid);
@@ -560,6 +605,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
             [self.win orderOut:nil];
             self.precoverActive = NO;
             logmsg("hidden");
+            self.frameCache.paused = NO;
             [self.frameCache seed];
             [self.frameCache restart];
             [self restoreAssistiveKeyboard];
@@ -569,6 +615,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
     if (self.precoverActive && !self.animating && now >= self.precoverDeadline) {
         self.precoverActive = NO;
         [self.win orderOut:nil];
+        if (self.frameCache) self.frameCache.paused = NO;
         logmsg("precover timeout, hidden");
     }
     // 空闲时低频刷新 Assistive Control 的 PID 缓存，供旋转瞬间的快速路径直接使用
@@ -585,7 +632,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         self.kbRestorePending = YES;
         self.kbRetries = 0;
         self.kbKillPid = p;
-        self.kbKillTime = CFAbsoluteTimeGetCurrent();
+        self.kbKillTime = CACurrentMediaTime();
         logmsg("kb: SIGTERM(cached) -> %d", (int)p);
         return;
     }
@@ -595,7 +642,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         self.kbRestorePending = YES;
         self.kbRetries = 0;
         self.kbKillPid = p;
-        self.kbKillTime = CFAbsoluteTimeGetCurrent();
+        self.kbKillTime = CACurrentMediaTime();
         logmsg("kb: hidden for rotation (%d process)", c);
     } else {
         logmsg("kb: not running at rotation");
@@ -678,12 +725,12 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
     CGFloat ch = cb.size.height > 0 ? cb.size.height : ns.size.height;
     NSRect frame = NSMakeRect(ns.origin.x, ns.origin.y, cw, ch);
 
-    // v24：FrameCache 在后台线程持续替换 last；CGImageRef 在 ARC 下不会自动 retain，必须立即 CFRetain 防悬空
-    CGImageRef oldRaw = NULL;
-    if (self.frameCache && self.frameCache.last) oldRaw = self.frameCache.last;
-    else if (self.cachedSmall) oldRaw = self.cachedSmall;
-    else oldRaw = self.cachedTiny;
-    CGImageRef oldImg = oldRaw ? (CGImageRef)CFRetain(oldRaw) : NULL;
+    // FrameCache 的 last 在后台采帧线程中替换：用加锁的 copyLastImage 取 +1 引用（避免读取/retain 之间的悬空竞态）。
+    // 另外过渡期间暂停采帧，避免把模糊遮罩帧当作下一轮旋转的“旧帧”。
+    if (self.frameCache) self.frameCache.paused = YES;
+    CGImageRef oldImg = self.frameCache ? [self.frameCache copyLastImage] : NULL;
+    if (!oldImg && self.cachedSmall) oldImg = (CGImageRef)CFRetain(self.cachedSmall);
+    if (!oldImg && self.cachedTiny) oldImg = (CGImageRef)CFRetain(self.cachedTiny);
 
     // ---- 阶段 1：立即盖屏：全屏高强度模糊（旧画面 /32，CPU 缩放）+ 45% 黑色半透明遮罩 ----
     // v21：不做旋转、不裁切旧图；整屏是一层烟色毛玻璃遮罩，随后整体轻微放大并淡出，露出新方向界面。
@@ -718,7 +765,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
     [CATransaction commit];
     [self.win orderFrontRegardless];
     [CATransaction flush];
-    CFTimeInterval tCover = CFAbsoluteTimeGetCurrent();
+    CFTimeInterval tCover = CACurrentMediaTime();
 
     // ---- 阶段 2：整体轻度缩放（1.0→1.04）+ 遮罩淡出（0.45s）→ 露出新方向界面 ----
     const CFTimeInterval dur = 0.45;
@@ -748,8 +795,8 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
     self.precoverActive = NO;
     self.animating = YES;
     self.animPhase = 1;
-    self.animEnd = CFAbsoluteTimeGetCurrent() + dur;
-    if (gVerbose) logmsg("anim(v24) %d -> %d frame=%.0fx%.0f wf=%.0fx%.0f root=%.0fx%.0f blur=%s window=%ld total_ms=%.0f", old, now, (double)cw, (double)ch, (double)self.win.frame.size.width, (double)self.win.frame.size.height, (double)self.win.contentView.layer.bounds.size.width, (double)self.win.contentView.layer.bounds.size.height, oldImg ? "yes" : "no", (long)self.win.windowNumber, (CFAbsoluteTimeGetCurrent() - tCover) * 1000.0);
+    self.animEnd = CACurrentMediaTime() + dur;
+    if (gVerbose) logmsg("anim(v25) %d -> %d frame=%.0fx%.0f wf=%.0fx%.0f root=%.0fx%.0f blur=%s window=%ld total_ms=%.0f", old, now, (double)cw, (double)ch, (double)self.win.frame.size.width, (double)self.win.frame.size.height, (double)self.win.contentView.layer.bounds.size.width, (double)self.win.contentView.layer.bounds.size.height, oldImg ? "yes" : "no", (long)self.win.windowNumber, (CACurrentMediaTime() - tCover) * 1000.0);
 }
 
 @end

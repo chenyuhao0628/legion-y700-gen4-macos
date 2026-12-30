@@ -28,7 +28,7 @@ macOS（需 Command Line Tools）：
 
 ```bash
 bash tools/EldenRotate/build_rotanim.sh
-# 产物：tools/EldenRotate/rotanim
+# 产物（仓库相对路径）：tools/EldenRotate/rotanim
 ```
 
 WSL / Linux 交叉编译（clang + lld + macOS SDK）：
@@ -40,7 +40,7 @@ SDK=/path/to/MacOSX.sdk bash tools/EldenRotate/build_rotanim.sh
 ## 3. 安装与启用（手动，可选）
 
 ```bash
-sudo cp rotanim /usr/local/libexec/rotanim
+sudo cp tools/EldenRotate/rotanim /usr/local/libexec/rotanim
 sudo chmod 755 /usr/local/libexec/rotanim
 sudo codesign -s - -f /usr/local/libexec/rotanim
 
@@ -57,14 +57,16 @@ sudo tee /Library/LaunchAgents/org.elden.rotanim.plist >/dev/null <<'PLIST'
 </dict></plist>
 PLIST
 
+launchctl enable gui/$(id -u)/org.elden.rotanim
 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/org.elden.rotanim.plist
 ```
+> 注意：若之前执行过卸载（`launchctl disable`），重新安装时必须先 `launchctl enable gui/$(id -u)/org.elden.rotanim` 再 `bootstrap`，否则会因持久化的 disabled 状态而加载失败。
 
 权限：需要 **屏幕录制（ScreenCaptureKit）** 授权（系统设置 → 隐私与安全 → 屏幕录制，勾选 `rotanim`；或给自签二进制对应的 TCC 记录）。未授权时帧缓存为空、动画会退化为无过渡或无效。
 
 ## 4. 功能关闭方式（任选其一，立即生效/重启后生效）
 
-- **临时停止（本次开机有效）**：`launchctl bootout gui/$(id -u)/org.elden.rotanim`（或 `launchctl bootout gui/501 /Library/LaunchAgents/org.elden.rotanim.plist`）；或 `sudo killall rotanim`。
+- **临时停止（本次开机有效）**：`launchctl bootout gui/$(id -u)/org.elden.rotanim`（或 `launchctl bootout gui/501 /Library/LaunchAgents/org.elden.rotanim.plist`）。不要用 `killall rotanim`：plist 的 `KeepAlive=true` 会让 launchd 立刻把它重新拉起，不算停止。
 - **卸载并禁止自启**：
   ```bash
   launchctl bootout gui/$(id -u)/org.elden.rotanim 2>/dev/null || true
