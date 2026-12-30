@@ -528,6 +528,8 @@ run_c() {
 }
 
 # --- Section A: Elden-added host regression suites ---
+python3 firmware/boot-manager/tests/test_menu_watchdog.py -v
+run_c   boot_manager -Werror firmware/boot-manager/tests/test_boot_manager.c
 run_cxx elden_haptics_host -Idrivers/soc/input/ErhaiButtons drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
 run_cxx elden_pen_host -Idrivers/board/erhai/touch -Idrivers/common/touch -Idrivers/common/include drivers/board/erhai/touch/tests/elden_pen_host.cpp
 run_cxx touch_fw_header_host -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/fw_header_host.cpp

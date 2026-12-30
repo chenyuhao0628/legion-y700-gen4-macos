@@ -205,6 +205,9 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
 ## 8. 日常系统切换与 1 分钟无损还原原厂安卓
 
 ### 8.1 怎么切换系统？
+- **插线关机充电**：配套更新 `boot_a` 中的 Stage 0 和 ESP 上的 `UniXNU.efi`。Stage 0 从 `/chosen/bootargs` 和 GKI v4 的 `#BOOTCONFIG` 识别启动模式，恢复模式优先。装有 Android 时由 Android 接管离线充电。
+  - **仅装 macOS**：用 `scripts/elden_multiboot.py hook-boot`（省略 `--android`）或上游 `tools/boot-hook.py --no-android` 将 `have_android=0` 的 Stage 0 封装到 `boot_a`，才能启用 UniXNU 的 `ChargerWait` 等待页。`elden-assemble-*.py` 直接生成的裸单系统镜像没有 Stage 0 交接记录，插线关机仍会直接启动 macOS。
+  - **等待页操作**：短按电源键启动默认系统，按音量键进入菜单。有触控时轻点可唤醒提示。拔线后仍等待按键。
 - **3K 图形化开机选单（触控 + 按键双支持）**：
   - 开机自动弹出 `3040×1904` 暗色中英双语大卡片菜单（也可在开机瞬间按住音量键强制呼出）。
   - 若打包时传入了 `--touch-fw`（本机触控固件已安装到 `/EFI/UniXNU/touch.bin`），**直接轻点卡片选中、再点一次启动**，右上角/底部胶囊支持中英文切换、重启、关机与 Fastboot；未放触控固件时自动使用 **音量加/减选择、电源键确认**。

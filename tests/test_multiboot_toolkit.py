@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import uuid
 import zlib
@@ -28,6 +29,7 @@ from multiboot.boot_hook_elden import (  # noqa: E402
     ERHAI_RAMOOPS_CONSOLE_U64,
     PARTITION_BYTES,
     STAGE0_META_MAGIC,
+    TB322FC_STAGE0_DEFAULTS,
     V4_HEADER_BYTES,
     build_multiboot_boot_a,
     inspect_elden_boot_image,
@@ -910,6 +912,37 @@ class TestBootHookAndDoctorE2E(unittest.TestCase):
             )
             insp_custom = inspect_elden_boot_image(out_custom_rec.read_bytes())
             self.assertEqual(insp_custom["stage0_meta"]["stage0_flags"], 0)
+
+    def test_stage0_boot_modes_roundtrip(self):
+        stage0 = tomllib.loads(BOARD_TOML.read_text(encoding="utf-8"))["boot"]["stage0"]
+        for key, expected in (("kernel_load", 0xA8000000), ("initrd_top", 0xB7FFF000), ("dtb_window", 0x201000)):
+            self.assertEqual(stage0[key], expected)
+            self.assertEqual(TB322FC_STAGE0_DEFAULTS[key], expected)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "boot.img"
+            report = build_multiboot_boot_a(
+                stage0_bytes=make_synthetic_stage0(),
+                bootshim_uefi_bytes=make_synthetic_bootshim(),
+                out_path=path,
+                raw_only=True,
+            )
+            image = path.read_bytes()
+            meta = image.index(STAGE0_META_MAGIC)
+            for mode, offset, tokens in (
+                ("charger", 144, ["androidboot.mode=charger", "ufsffu.boot_mode=charger"]),
+                ("recovery", 208, ["androidboot.mode=recovery", "oplusboot.mode=recovery"]),
+            ):
+                field = f"{mode}_bootargs"
+                self.assertEqual(stage0[field], tokens)
+                self.assertEqual(TB322FC_STAGE0_DEFAULTS[field], tokens)
+                value = " ".join(tokens)
+                self.assertEqual(image[meta + offset : meta + offset + 64], value.encode().ljust(64, b"\0"))
+                self.assertEqual(report["stage0_meta"][f"{mode}_args"], value)
+                for damaged in (b"x" * 64, b"wrong=mode".ljust(64, b"\0")):
+                    bad = image[: meta + offset] + damaged + image[meta + offset + 64 :]
+                    result = inspect_elden_boot_image(bad)
+                    self.assertFalse(result["passed"])
+                    self.assertIn(f"STAGE0-META-V1.{mode}_args", result["errors"][0])
 
     def test_privacy_and_spdx_compliance_on_multiboot_files(self):
         import re

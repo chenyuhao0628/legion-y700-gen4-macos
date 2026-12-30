@@ -69,7 +69,7 @@ TB322FC_STAGE0_DEFAULTS = {
     "sdam_header_offset": 0x44,
     "sdam_header_value": 0x04,
     "charger_bootargs": ["androidboot.mode=charger", "ufsffu.boot_mode=charger"],
-    "recovery_bootargs": ["androidboot.mode=recovery"],
+    "recovery_bootargs": ["androidboot.mode=recovery", "oplusboot.mode=recovery"],
     "bootconfig_require_force_normal_boot": True,
 }
 
@@ -88,12 +88,22 @@ def _u32(data: bytes, offset: int) -> int:
 
 
 def _encode_bootarg_tokens(tokens: list[str], field: str) -> bytes:
-    if not isinstance(tokens, list) or not all(isinstance(t, str) and t and not any(c.isspace() for c in t) for t in tokens):
-        raise ValueError(f"{field}: expected list of non-empty whitespace-free strings")
+    if not isinstance(tokens, list) or not all(
+        isinstance(t, str) and t and t.isascii() and t.isprintable() and not any(c.isspace() for c in t)
+        for t in tokens
+    ):
+        raise ValueError(f"{field}: expected a list of non-empty printable ASCII tokens without whitespace")
     joined = " ".join(tokens).encode("ascii")
     if len(joined) >= STAGE0_BOOTARG_CAP:
         raise ValueError(f"{field}: encoded length {len(joined)} >= {STAGE0_BOOTARG_CAP}")
     return joined.ljust(STAGE0_BOOTARG_CAP, b"\x00")
+
+
+def _decode_bootarg_tokens(raw: bytes, field: str) -> str:
+    value, sep, padding = raw.partition(b"\x00")
+    if not sep or any(padding) or not value.isascii():
+        raise ValueError(f"Invalid STAGE0-META-V1.{field}: expected NUL-padded ASCII")
+    return value.decode("ascii")
 
 
 def load_elden_stage0_board(
@@ -411,8 +421,8 @@ def try_unhook_kernel(kernel: bytes) -> dict | None:
             "pon_vol_down_bit": pon_vol_down_bit,
             "gpio_vol_up_bit": gpio_vol_up_bit,
             "gpio_vol_down_bit": gpio_vol_down_bit,
-            "charger_args": charger_args.rstrip(b"\x00").decode("ascii", "replace"),
-            "recovery_args": recovery_args.rstrip(b"\x00").decode("ascii", "replace"),
+            "charger_args": _decode_bootarg_tokens(charger_args, "charger_args"),
+            "recovery_args": _decode_bootarg_tokens(recovery_args, "recovery_args"),
         },
     }
 
@@ -693,7 +703,13 @@ def build_multiboot_boot_a(
             )
         sealing = "avb_rsa4096_locked_bl"
 
-    report = inspect_elden_boot_image(out_path.read_bytes(), board_toml=board_toml, gop_toml=gop_toml)
+    report = inspect_elden_boot_image(
+        out_path.read_bytes(),
+        board_toml=board_toml,
+        gop_toml=gop_toml,
+        charger_bootargs=charger_bootargs,
+        recovery_bootargs=recovery_bootargs,
+    )
     report["output"] = str(out_path)
     report["sealing_mode"] = sealing
     if not report["passed"]:
@@ -706,11 +722,18 @@ def inspect_elden_boot_image(
     *,
     board_toml: Path = DEFAULT_BOARD_TOML,
     gop_toml: Path | None = None,
+    charger_bootargs: list[str] | None = None,
+    recovery_bootargs: list[str] | None = None,
 ) -> dict:
     """Inspect a raw or AVB-sealed TB322FC Stage 0 boot_a image against all hardware invariants."""
     errors: list[str] = []
     warnings: list[str] = []
-    board = load_elden_stage0_board(board_toml, gop_toml)
+    board = load_elden_stage0_board(
+        board_toml,
+        gop_toml,
+        charger_bootargs=charger_bootargs,
+        recovery_bootargs=recovery_bootargs,
+    )
     stripped = strip_avb_footer_if_present(data)
     avb = stripped["avb"]
     body = stripped["body"]
@@ -796,6 +819,10 @@ def inspect_elden_boot_image(
     ):
         if m[key] != board[key]:
             errors.append(f"STAGE0-META-V1.{key}={m[key]:#x} != TB322FC board.toml {board[key]:#x}")
+
+    for key in ("charger_args", "recovery_args"):
+        if m[key] != _decode_bootarg_tokens(board[key], key):
+            errors.append(f"STAGE0-META-V1.{key} differs from the configured boot arguments")
 
     if avb is not None:
         if len(data) != PARTITION_BYTES:

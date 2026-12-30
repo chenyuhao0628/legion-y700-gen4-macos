@@ -562,11 +562,11 @@ sdam_stage_offset = 0x70
 sdam_of_suffix = "pmic@0/nvram@7100"
 sdam_header_offset = 0x44
 sdam_header_value = 0x04
-kernel_load = 0x80008000
-initrd_top = 0xa0000000
-dtb_window = 0x00400000
+kernel_load = 0xa8000000
+initrd_top = 0xb7fff000
+dtb_window = 0x201000
 charger_bootargs = ["androidboot.mode=charger", "ufsffu.boot_mode=charger"]
-recovery_bootargs = ["androidboot.mode=recovery"]
+recovery_bootargs = ["androidboot.mode=recovery", "oplusboot.mode=recovery"]
 bootconfig_require_force_normal_boot = true
 
 [sleep]
