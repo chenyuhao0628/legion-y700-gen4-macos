@@ -809,7 +809,9 @@ def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
         except OSError:
             free_b = 0
         reclaim_b = prev_dst.stat().st_size if prev_dst.is_file() else 0
-        need_b = prev_src.stat().st_size + new_boot.stat().st_size + 32 * 1024 * 1024
+        # A paired install must fit both active BOOT files before seeding the fallback.
+        active_copies = 2 if assembled.get("factory_docker") else 1
+        need_b = prev_src.stat().st_size + active_copies * new_boot.stat().st_size + 32 * 1024 * 1024
         if free_b + reclaim_b >= need_b:
             targets.append((prev_src, prev_dst))
     try:

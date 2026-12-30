@@ -574,6 +574,21 @@ class _OnDeviceE2EHarness:
 
 
 class TestPlanBOnDeviceInstaller(unittest.TestCase):
+    def test_gunyah_fallback_budget_includes_both_active_boot_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = dict(unixnu_efi=root / "loader", boot_bin=root / "boot", version_file=root / "version")
+            for key, path in inputs.items():
+                path.write_text(key)
+            size = inputs["boot_bin"].stat().st_size
+            for paired, copies, expect_prev in ((False, 2, True), (True, 2, False), (True, 3, True)):
+                esp = root / f"esp-{paired}-{copies}"
+                usage = mock.Mock(free=32 * 1024 * 1024 + copies * size)
+                with mock.patch.object(ENG.shutil, "disk_usage", return_value=usage):
+                    ENG._atomic_write_esp_payload(esp, dict(inputs, factory_docker=paired))
+                self.assertEqual((esp / "EFI/DARWIN/BOOT.PREV.BIN").exists(), expect_prev)
+                self.assertEqual((esp / "EFI/UniXNU/BOOT.BIN").exists(), paired)
+
     def test_gunyah_esp_checks_every_copy_and_rolls_back_on_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
