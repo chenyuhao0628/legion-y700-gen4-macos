@@ -212,8 +212,8 @@ struct FocusSchedulePolicy: Equatable {
     ) -> Double? {
         if sleeping || screenLocked { return nil }
         if !autoEnabled && !panelVisible { return nil }
-        if !axTrusted { return untrustedBackoff }
         if externalConnected && !panelVisible { return nil }
+        if !axTrusted { return untrustedBackoff }
         if !observerAttached { return fallbackNoObserver }
         if webPending { return observerWebPending }
         return panelVisible ? observerActiveVisible : observerActiveHidden
@@ -233,8 +233,12 @@ final class SingleInstanceLock: @unchecked Sendable {
 
     private let guardLock = NSLock()
     private var fd: Int32
+    let showRequestPath: String
 
-    private init(fd: Int32) { self.fd = fd }
+    private init(fd: Int32, path: String) {
+        self.fd = fd
+        self.showRequestPath = Self.showRequestPath(for: path)
+    }
 
     deinit { release() }
 
@@ -255,6 +259,24 @@ final class SingleInstanceLock: @unchecked Sendable {
         return "\(base)\(sep)org.elden.EldenKeyboard.\(uid).lock"
     }
 
+    static func showRequestPath(for lockPath: String = defaultPath()) -> String {
+        "\(lockPath).show"
+    }
+
+    /// Persists a pending show request so an overlapping launch that loses the lock before
+    /// the winning instance finishes registering its DistributedNotificationCenter observer
+    /// is never dropped.
+    static func recordShowRequest(lockPath: String = defaultPath()) {
+        let marker = showRequestPath(for: lockPath)
+        let mfd = open(marker, O_CREAT | O_WRONLY | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        if mfd >= 0 { close(mfd) }
+    }
+
+    /// Atomically consumes any show request recorded while the winning instance was starting up.
+    func consumeShowRequest() -> Bool {
+        unlink(showRequestPath) == 0
+    }
+
     static func acquire(
         path: String = defaultPath(),
         waitTimeout: TimeInterval = 0,
@@ -270,7 +292,7 @@ final class SingleInstanceLock: @unchecked Sendable {
                 _ = pidStr.withUTF8 { buf in
                     pwrite(fd, buf.baseAddress, buf.count, 0)
                 }
-                return .acquired(SingleInstanceLock(fd: fd))
+                return .acquired(SingleInstanceLock(fd: fd, path: path))
             }
             let err = errno
             if err == EINTR { continue }

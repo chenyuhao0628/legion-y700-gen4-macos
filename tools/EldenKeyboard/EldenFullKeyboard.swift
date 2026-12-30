@@ -2455,6 +2455,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var axObserverRetry = ObserverRetryGate()
     private var clickMonitor: Any?
     private var checking = false
+    private var pendingFocusRecheck = false
     private var epoch = 0
     private var target: NSRunningApplication?
     private var probe = FocusProbe()
@@ -2660,10 +2661,16 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     @objc private func checkFocus() {
         guard !sleeping else { return }
         refreshKeyboards()
-        guard !checking, !screenLocked, autoEnabled || panel.isVisible else {
+        guard !screenLocked, autoEnabled || panel.isVisible else {
+            pendingFocusRecheck = false
             updateFocusTimer()
             return
         }
+        if checking {
+            pendingFocusRecheck = true
+            return
+        }
+        pendingFocusRecheck = false
         let allowed = AXIsProcessTrusted()
         if trusted != allowed {
             trusted = allowed
@@ -2714,6 +2721,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             Task { @MainActor [weak self, nextProbe] in
                 guard let self else { return }
                 self.checking = false
+                let needRecheck = self.pendingFocusRecheck
+                self.pendingFocusRecheck = false
                 let front = NSWorkspace.shared.frontmostApplication
                 guard !Self.isLoginWindowOrLockedSession(),
                       FocusSampleGuard.accepts(
@@ -2731,7 +2740,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                        !Self.isLoginWindowOrLockedSession(),
                        self.autoEnabled || self.panel.isVisible,
                        front != nil,
-                       (front != sampledApp || ticket != self.epoch || self.target != front) {
+                       (needRecheck || front != sampledApp || ticket != self.epoch || self.target != front) {
                         self.scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
                     }
                     return
@@ -2742,6 +2751,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 case .unavailable:
                     if self.focus.unavailable() == .hide { self.hidePanel() }
                     self.updateFocusTimer()
+                    if needRecheck, !self.sleeping, !self.screenLocked, self.trusted,
+                       !Self.isLoginWindowOrLockedSession(), self.autoEnabled || self.panel.isVisible {
+                        self.scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+                    }
                     return
                 case .outside:
                     self.setSecure(false)
@@ -2761,6 +2774,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                     }
                 }
                 self.updateFocusTimer()
+                if needRecheck, !self.sleeping, !self.screenLocked, self.trusted,
+                   !Self.isLoginWindowOrLockedSession(), self.autoEnabled || self.panel.isVisible {
+                    self.scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+                }
             }
         }
     }
@@ -2844,6 +2861,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             instanceLock = launch.lock
         case .forwardAndExit(let show):
             if show {
+                SingleInstanceLock.recordShowRequest()
                 DistributedNotificationCenter.default().postNotificationName(
                     NSNotification.Name("org.elden.EldenKeyboard.show"), object: nil
                 )
@@ -2882,12 +2900,14 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         )
         startFocusChecks()
         if Self.isLoginWindowOrLockedSession() {
+            _ = instanceLock?.consumeShowRequest()
             screenLocked = true
             setSecure(true)
             showLockPill()
         } else {
-            if focus.launch(auto: autoEnabled, trusted: AXIsProcessTrusted(),
-                            arguments: CommandLine.arguments, external: externalConnected) == .show {
+            let forwardedShow = instanceLock?.consumeShowRequest() == true
+            if forwardedShow || focus.launch(auto: autoEnabled, trusted: AXIsProcessTrusted(),
+                                             arguments: CommandLine.arguments, external: externalConnected) == .show {
                 showPanel()
             }
             checkFocus()
@@ -3361,6 +3381,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     @objc private func menuToggle() { togglePanel() }
     @objc private func menuShow() {
+        _ = instanceLock?.consumeShowRequest()
         if !screenLocked && !panel.isVisible {
             showPanel()
             if AXIsProcessTrusted() { scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce) }

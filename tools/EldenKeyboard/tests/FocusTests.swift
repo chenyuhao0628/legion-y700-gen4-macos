@@ -227,6 +227,10 @@ extension TypingTests {
         precondition(FocusSchedulePolicy.sweepInterval(
             sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
             axTrusted: true, externalConnected: true, observerAttached: true, webPending: false) == nil)
+        // External keyboard suppression stays 0 Hz even when AX trust is denied.
+        precondition(FocusSchedulePolicy.sweepInterval(
+            sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
+            axTrusted: false, externalConnected: true, observerAttached: false, webPending: false) == nil)
         // Untrusted AX backs off to 1.5 s instead of 150 ms polling.
         precondition(FocusSchedulePolicy.sweepInterval(
             sleeping: false, screenLocked: false, autoEnabled: true, panelVisible: false,
@@ -260,7 +264,10 @@ extension TypingTests {
         // double-exit races, isolates --preview-t9, and supports --replace-pid takeover.
         let lockPath = FileManager.default.temporaryDirectory
             .appendingPathComponent("elden-kbd-lock-\(UUID().uuidString).lock").path
-        defer { try? FileManager.default.removeItem(atPath: lockPath) }
+        defer {
+            try? FileManager.default.removeItem(atPath: lockPath)
+            try? FileManager.default.removeItem(atPath: SingleInstanceLock.showRequestPath(for: lockPath))
+        }
 
         // 1. Concurrent overlapping launches: exactly 1 wins, all others forward and exit.
         final class LaunchResults: @unchecked Sendable {
@@ -311,9 +318,15 @@ extension TypingTests {
         precondition(takeover.action == .run && takeover.lock != nil)
         takeover.lock?.release()
 
-        // 6. Once released, a fresh normal launch acquires immediately.
-        let fresh = SingleInstancePolicy.acquireOrForward(arguments: [], lockPath: lockPath)
+        // 6. Once released, a fresh normal launch acquires immediately and consumes any
+        // show request recorded while the winner was starting up before observer registration.
+        let fresh = SingleInstancePolicy.acquireOrForward(arguments: ["--background"], lockPath: lockPath)
         precondition(fresh.action == .run && fresh.lock != nil)
+        let overlappingShow = SingleInstancePolicy.acquireOrForward(arguments: ["--show"], lockPath: lockPath)
+        precondition(overlappingShow.action == .forwardAndExit(show: true) && overlappingShow.lock == nil)
+        SingleInstanceLock.recordShowRequest(lockPath: lockPath)
+        precondition(fresh.lock?.consumeShowRequest() == true)
+        precondition(fresh.lock?.consumeShowRequest() == false)
         fresh.lock?.release()
 
         // ObserverRetryGate throttles repeated blocking AXObserver attachment on the same PID.
