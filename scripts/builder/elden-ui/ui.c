@@ -60,7 +60,7 @@ enum {
     S_HEADER, S_FOOTER, S_ROTATE, S_LANG_BTN, S_REBOOT_BTN, S_POWEROFF_BTN,
     S_OFFLINE, S_WIFI_CONNECTED,
     S_HERO_FRESH, S_HERO_MAINTAIN, S_SUB_FRESH, S_SUB_MAINTAIN,
-    S_BTN_START, S_BTN_WIFI, S_BTN_WIFI_OK,
+    S_BTN_WIFI, S_BTN_WIFI_OK,
     S_DEV_TITLE, S_MODEL, S_HARDWARE, S_SYSTEMS, S_FIRMWARE, S_BATTERY, S_BOOT_MODE,
     S_PRODUCT_VAL, S_NONE, S_CHARGING, S_FW_OK, S_FW_MISSING, S_BL_GREEN, S_BL_UNLOCKED,
     S_LAYOUT_TITLE, S_LAYOUT_SUB, S_LAYOUT_SAFE_TITLE, S_LAYOUT_SAFE_BODY, S_REGION, S_BACK, S_CONTINUE, S_SKIP_CONT, S_WIFI_DONE,
@@ -87,7 +87,6 @@ static const char *const STR[S_COUNT][2] = {
     [S_HERO_MAINTAIN] = { "管理与更新 macOS", "Manage macOS" },
     [S_SUB_FRESH]     = { "macOS %s · 版本 %s · 下一步可选双/三系统保留安卓", "macOS %s · %s · Choose Dual/Triple-OS next (keeps Android)" },
     [S_SUB_MAINTAIN]  = { "已检测到本机 macOS · 目标 macOS %s (%s)", "Existing macOS detected · Target macOS %s (%s)" },
-    [S_BTN_START]     = { "开始安装（双/三/单系统）", "Start Setup (Multi-OS)" },
     [S_BTN_WIFI]      = { "Wi-Fi 网络设置", "Wi-Fi Setup" },
     [S_BTN_WIFI_OK]   = { "Wi-Fi 已连接 (%s)", "Wi-Fi Connected (%s)" },
     [S_DEV_TITLE]     = { "本机硬件与环境自检", "Device Diagnostics" },
@@ -172,13 +171,17 @@ static const struct name_entry SYSTEM_NAMES[] = {
     { NULL, NULL, NULL },
 };
 static const struct name_entry DATA_NAMES[] = {
+    { "deep_clean_reset", "将清空安卓用户数据，删除 macOS、Linux、共享分区和其他残留分区。请先备份资料。",
+      "Erases Android user data and removes macOS, Linux, shared storage and all other extra partitions. Back up your files first." },
+    { "overlap_reset", "分区重叠。全新安装将清除安卓用户数据、macOS、Linux 和共享分区。要保留资料，请返回。",
+      "Partitions overlap. A clean install erases Android user data, macOS, Linux and shared storage. Go back to keep your files." },
     { "android_system", "原厂 sda1..sda15 与 Android 系统", "Stock sda1..sda15 & Android OS" },
     { "android_data", "Android 用户数据", "Android user data" },
     { "android_resize", "请先备份安卓个人数据。缩容后首次进入安卓前，在 Recovery 执行 Format data 清空数据。",
       "Back up Android data first. After shrinking, run Format data in Recovery before starting Android." },
     { "linux_data", "Mainline Linux 系统分区 (linux_rootfs)", "Mainline Linux rootfs partition" },
     { "macos_data", "macOS 现有系统与用户数据", "Existing macOS data" },
-    { "macos_boot", "macOS 引导分区 (macos_esp) 与 boot_a", "macOS ESP & signed boot_a" },
+    { "macos_boot", "macOS 引导分区与当前槽引导", "macOS ESP and active slot boot image" },
     { NULL, NULL, NULL },
 };
 static const struct name_entry STEP_NAMES[] = {
@@ -187,19 +190,21 @@ static const struct name_entry STEP_NAMES[] = {
     { "download", "下载并校验预构建产物", "Download & verify" },
     { "linux", "部署 Linux 系统并注入本机固件", "Install Linux & inject stock FW" },
     { "assemble", "本地组装 APFS 与 BOOT.BIN", "Assemble APFS & BOOT.BIN" },
-    { "boot", "绿锁签包并写入 boot_a", "Sign & write boot_a" },
+    { "boot", "写入当前槽引导", "Write active slot boot image" },
     { NULL, NULL, NULL },
 };
 static const struct name_entry MODE_TITLES[] = {
     { "update", "更新 macOS 引导与内核", "Update macOS Boot & Kernel" },
     { "reinstall-macos", "重装 macOS 系统", "Reinstall macOS" },
     { "install", "全新安装 / 调整分区", "Clean Install / Partition" },
+    { "deep-clean-install", "深度清理并全新安装", "Deep Clean and Install" },
     { NULL, NULL, NULL },
 };
 static const struct name_entry MODE_NOTES[] = {
     { "update", "保留全部个人数据，仅更新预构建内核、驱动与 BOOT.BIN", "Keeps all data; updates kernel, drivers & BOOT.BIN" },
     { "reinstall-macos", "重建 macOS 系统盘，原厂 Android 分区与数据保持不动", "Rebuilds macOS disk; Android stays untouched" },
     { "install", "重新选择 Android / macOS 空间分配（严格保护 sda1..sda15）", "Choose Android / macOS split (sda1..sda15 protected)" },
+    { "deep-clean-install", "清空安卓用户数据，删除所有额外分区后重新安装", "Erase Android data and all extra partitions before installing" },
     { NULL, NULL, NULL },
 };
 static const struct name_entry REGION_NAMES[] = {
@@ -444,47 +449,37 @@ static void build_welcome(const cJSON *m)
     lv_obj_set_width(left, 1520);
     lv_obj_align(left, LV_ALIGN_LEFT_MID, M, 20);
 
-    if (!cJSON_IsObject(installed)) {
-        text(left, T(S_HERO_FRESH), F_HERO_B, C_FG, 1500);
-        snprintf(a, sizeof a, T(S_SUB_FRESH), macos, ver);
-        text(left, a, F_BODY, C_MUTED, 1500);
-        box(left, 0, 0, 1, 36, -1, -1, 0, 0);
-        lv_obj_t *row = stack(left, LV_FLEX_FLOW_ROW, 28);
-        button(row, 620, 132, T(S_BTN_START), 1, on_mode, "install");
-        if (wssid && *wssid) {
-            snprintf(a, sizeof a, T(S_BTN_WIFI_OK), wssid);
-            button(row, LV_SIZE_CONTENT, 132, a, 2, on_action, "open_wifi");
-        } else {
-            button(row, 440, 132, T(S_BTN_WIFI), 0, on_action, "open_wifi");
-        }
+    int maintenance = cJSON_IsObject(installed);
+    text(left, T(maintenance ? S_HERO_MAINTAIN : S_HERO_FRESH), F_HERO_B, C_FG, 1500);
+    snprintf(a, sizeof a, T(maintenance ? S_SUB_MAINTAIN : S_SUB_FRESH), macos, ver);
+    text(left, a, F_BODY, C_MUTED, 1500);
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "overlap")))
+        text(left, name_of(DATA_NAMES, "overlap_reset"), F_BODY, C_AMBER, 1500);
+    else if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dev, "deep_only")))
+        text(left, lang ? "Unrecognized layout. Go back to keep your data." :
+             "分区布局异常。要保留资料，请先退出并备份。", F_BODY, C_AMBER, 1500);
+
+    const cJSON *it;
+    cJSON_ArrayForEach(it, modes) {
+        if (!cJSON_IsString(it)) continue;
+        int deep = !strcmp(it->valuestring, "deep-clean-install");
+        int primary = it == modes->child && !deep;
+        lv_obj_t *option = box(left, 0, 0, 1480, LV_SIZE_CONTENT, C_CARD, primary ? C_BDR_HI : C_BDR, primary ? 3 : 2, 24);
+        lv_obj_set_style_pad_hor(option, 40, 0);
+        lv_obj_set_style_pad_ver(option, 26, 0);
+        lv_obj_set_flex_flow(option, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(option, 10, 0);
+        lv_obj_set_clickable(option, true);
+        lv_obj_set_style_bg_color(option, lv_color_hex(C_SEL), LV_STATE_PRESSED);
+        lv_obj_add_event_cb(option, on_mode, LV_EVENT_CLICKED, it->valuestring);
+        text(option, name_of(MODE_TITLES, it->valuestring), F_LG_B, deep ? C_AMBER : C_FG, 1400);
+        text(option, name_of(MODE_NOTES, it->valuestring), F_BODY, C_MUTED, 1400);
+    }
+    if (wssid && *wssid) {
+        snprintf(a, sizeof a, T(S_BTN_WIFI_OK), wssid);
+        button(left, LV_SIZE_CONTENT, 104, a, 2, on_action, "open_wifi");
     } else {
-        text(left, T(S_HERO_MAINTAIN), F_HERO_B, C_FG, 1500);
-        snprintf(a, sizeof a, T(S_SUB_MAINTAIN), macos, ver);
-        text(left, a, F_BODY, C_MUTED, 1500);
-        box(left, 0, 0, 1, 12, -1, -1, 0, 0);
-        const cJSON *it;
-        int idx = 0;
-        cJSON_ArrayForEach(it, modes) {
-            if (!cJSON_IsString(it)) continue;
-            int is_first = (idx++ == 0);
-            lv_obj_t *card = box(left, 0, 0, 1480, LV_SIZE_CONTENT, C_CARD, is_first ? C_BDR_HI : C_BDR, is_first ? 3 : 2, 24);
-            lv_obj_set_style_pad_hor(card, 40, 0);
-            lv_obj_set_style_pad_ver(card, 26, 0);
-            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-            lv_obj_set_style_pad_row(card, 10, 0);
-            lv_obj_set_clickable(card, true);
-            lv_obj_set_style_bg_color(card, lv_color_hex(C_SEL), LV_STATE_PRESSED);
-            lv_obj_add_event_cb(card, on_mode, LV_EVENT_CLICKED, it->valuestring);
-            text(card, name_of(MODE_TITLES, it->valuestring), F_LG_B, C_FG, 1400);
-            text(card, name_of(MODE_NOTES, it->valuestring), F_BODY, C_MUTED, 1400);
-        }
-        box(left, 0, 0, 1, 8, -1, -1, 0, 0);
-        if (wssid && *wssid) {
-            snprintf(a, sizeof a, T(S_BTN_WIFI_OK), wssid);
-            button(left, LV_SIZE_CONTENT, 104, a, 2, on_action, "open_wifi");
-        } else {
-            button(left, 440, 104, T(S_BTN_WIFI), 0, on_action, "open_wifi");
-        }
+        button(left, 440, 104, T(S_BTN_WIFI), 0, on_action, "open_wifi");
     }
 
     /* Right-hand live hardware telemetry card */
@@ -1181,7 +1176,9 @@ static void build_confirm(const cJSON *m)
     lv_obj_set_style_pad_row(card, 20, 0);
     lv_obj_align(card, LV_ALIGN_CENTER, 0, 24);
 
-    text(card, T(S_CONFIRM_TITLE), F_TITLE_B, C_FG, 0);
+    const char *mode = jstr(m, "mode");
+    int deep = mode && !strcmp(mode, "deep-clean-install");
+    text(card, deep ? name_of(MODE_TITLES, mode) : T(S_CONFIRM_TITLE), F_TITLE_B, deep ? C_AMBER : C_FG, 0);
     const cJSON *erase = cJSON_GetObjectItemCaseSensitive(m, "erase");
     if (cJSON_IsArray(erase) && cJSON_GetArraySize(erase) > 0) {
         text(card, T(S_ERASE), F_SM, C_AMBER, 0);
@@ -1219,7 +1216,8 @@ static void build_confirm(const cJSON *m)
     lv_obj_set_clickable(hold, true);
     hold_fill = box(hold, 0, 0, 0, 128, C_AMBER, -1, 0, 0);
     lv_obj_set_clickable(hold_fill, false);
-    hold_label = text(hold, T(hold_fired ? S_STARTING : S_HOLD), F_MD_B, C_FG, 0);
+    const char *prompt = deep ? (lang ? "Hold 2 s to Erase" : "按住 2 秒清空并安装") : T(S_HOLD);
+    hold_label = text(hold, hold_fired ? T(S_STARTING) : prompt, F_MD_B, C_FG, 0);
     lv_obj_center(hold_label);
     lv_obj_add_event_cb(hold, on_hold, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(hold, on_hold, LV_EVENT_RELEASED, NULL);
@@ -1284,7 +1282,10 @@ static void build_progress(const cJSON *m)
     int is_upd = (jstr(m, "mode") && !strcmp(jstr(m, "mode"), "update"));
     lv_obj_t *left = stack(root, LV_FLEX_FLOW_COLUMN, 22);
     lv_obj_align(left, LV_ALIGN_LEFT_MID, M, 20);
-    text(left, T(is_upd ? S_UPDATING : S_INSTALLING), F_LG_B, C_MUTED, 0);
+    const char *mode = jstr(m, "mode");
+    const char *title = mode && !strcmp(mode, "deep-clean-install")
+        ? name_of(MODE_TITLES, mode) : T(is_upd ? S_UPDATING : S_INSTALLING);
+    text(left, title, F_LG_B, C_MUTED, 0);
     pg_pct = text(left, "0%", F_BIG_B, C_FG, 0);
     pg_eta = text(left, "", F_MD, C_MUTED, 0);
     pg_bar = lv_bar_create(left);

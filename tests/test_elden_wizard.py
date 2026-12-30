@@ -13,7 +13,7 @@ import re
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 from firehose_fixture import make_loader
@@ -114,10 +114,28 @@ class TestEldenWizardCore(unittest.TestCase):
             self.assertEqual(reloaded.last_os_preset, "android-linux-macos")
             self.assertEqual(reloaded.completed_steps, ["backup_done", "assemble_done"])
 
-            # Corrupt JSON falls back cleanly without crashing
+            # Corrupt JSON falls back cleanly AND emits a stderr warning instead of failing silently
             (wd / "wizard_state.json").write_text("{corrupt", encoding="utf-8")
-            recovered = wiz.WizardState.load(wd)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                recovered = wiz.WizardState.load(wd)
             self.assertEqual(recovered.slot, "a")
+            self.assertIn("wizard_state.json", err_buf.getvalue())
+
+            # Dirty field types (null / non-str paths) must also warn & reset cleanly instead of raising TypeError
+            for bad_payload in (
+                {"slot": "b", "disk_img": "/tmp/x/volumes/disk.img", "root_inventory": None},
+                {"slot": "b", "disk_img": 123},
+                {"slot": "b", "unlocked_bl": "yes"},
+                {"slot": "b", "completed_steps": ["ok", 42]},
+            ):
+                (wd / "wizard_state.json").write_text(json.dumps(bad_payload), encoding="utf-8")
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    recovered = wiz.WizardState.load(wd)
+                self.assertEqual(recovered.slot, "a")
+                self.assertFalse(recovered.unlocked_bl)
+                self.assertIn("wizard_state.json", err_buf.getvalue())
 
     def test_sync_status_locates_packaged_or_local_build(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(toolkit, "REPO_ROOT", Path(td)):
@@ -162,6 +180,56 @@ class TestEldenWizardCore(unittest.TestCase):
         self.assertEqual(r259["route"], "oem_key_259_or_358")
         self.assertTrue(r259["needs_oem_resign"])
 
+    def test_cli_tablet_installer_blocks_unsigned_corrupt_stock_boot_in_locked_bl(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bad_boot = root / "corrupt_boot_a.img"
+            bad_boot.write_bytes(b"NOT_AN_AVB_BOOT")
+            st = wiz.WizardState(work_dir=td, slot="a", stock_boot=str(bad_boot))
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(wiz, "ask_choice", return_value="a"),
+                mock.patch.object(wiz, "ask_firehose", return_value=None),
+                mock.patch.object(wiz, "ask_yes_no", side_effect=[True, True]),
+                mock.patch.object(wiz, "ask_path", return_value=bad_boot),
+                mock.patch.object(wiz, "run_cmd") as run_cmd,
+                redirect_stdout(out_buf),
+            ):
+                rc = wiz.flow_tablet_installer(st, {"os": "Darwin", "tools": {}}, dry_run=False)
+            self.assertEqual(rc, 1)
+            self.assertIn("缺少可识别的 AVB 签名路线", out_buf.getvalue())
+            run_cmd.assert_not_called()
+
+            # PC first-install CLI flow must also block unsigned/corrupt stock_boot before firmware/20GB assembly
+            from _gpt_fixtures import make_gpt4, make_synthetic_stock_lun0_gpt
+
+            gpt0 = root / "gpt_main0.bin"
+            gpt0.write_bytes(make_synthetic_stock_lun0_gpt())
+            gpt4 = root / "gpt_main4.bin"
+            make_gpt4(gpt4, "a")
+            st_pc = wiz.WizardState(
+                work_dir=td, slot="a", gpt_main0=str(gpt0), gpt_main4=str(gpt4), stock_boot=str(bad_boot),
+            )
+            out_pc = io.StringIO()
+            with (
+                mock.patch.object(wiz, "ask_choice", side_effect=["android-macos", "a"]),
+                mock.patch.object(wiz, "ask_firehose", return_value=None),
+                mock.patch.object(wiz, "ask_yes_no", side_effect=[True, True]),
+                mock.patch.object(wiz, "ask_path", side_effect=[gpt0, bad_boot, gpt4]),
+                mock.patch.object(wiz, "ensure_prebuilt_archives") as fetch_pb,
+                mock.patch.object(wiz, "run_cmd") as run_cmd_pc,
+                redirect_stdout(out_pc),
+            ):
+                rc_pc = wiz.flow_first_install(
+                    st_pc,
+                    {"os": "Darwin", "supported_host": True, "missing_pack": [], "missing_assemble": [], "tools": {}},
+                    dry_run=False,
+                )
+            self.assertEqual(rc_pc, 1)
+            self.assertIn("缺少可识别的 AVB 签名路线", out_pc.getvalue())
+            fetch_pb.assert_not_called()
+            run_cmd_pc.assert_not_called()
+
     def test_select_prebuilt_release_assets(self):
         rel = {
             "tag_name": "v1.0.0-elden",
@@ -176,6 +244,27 @@ class TestEldenWizardCore(unittest.TestCase):
         rel_bad = {"tag_name": "v1.0.0-elden", "assets": [{"name": "PREBUILT-SHA256SUMS", "browser_download_url": "x"}]}
         with self.assertRaises(RuntimeError):
             wiz.select_prebuilt_release_assets(rel_bad)
+
+        # Incomplete GitHub Latest Release payload must propagate RuntimeError rather than silently falling back to "latest"
+        from elden_wizard import releases as wiz_releases
+        with tempfile.TemporaryDirectory() as td:
+            st = wiz.WizardState(work_dir=td, mirror_mode="direct")
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self):
+                    return json.dumps(rel_bad).encode("utf-8")
+
+            fake_opener = mock.Mock()
+            fake_opener.open.return_value = _FakeResp()
+            with mock.patch.object(wiz_releases, "_build_url_opener", return_value=fake_opener):
+                with self.assertRaisesRegex(RuntimeError, "缺少预编译包文件"):
+                    wiz.ensure_prebuilt_archives(st, dry_run=False)
 
     def test_mirror_url_rewriting_proxy_env_and_sku_helper(self):
         raw_url = "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.0-elden/PREBUILT-SHA256SUMS"
@@ -494,7 +583,7 @@ class TestEldenWizardCore(unittest.TestCase):
                 self.assertEqual(calibrate(out, Path(td) / "unused", live), out)
 
     def test_single_os_bundle_uses_carved_disk_geometry_and_actual_payloads(self):
-        from test_multiboot_toolkit import make_synthetic_stock_lun0_gpt
+        from _gpt_fixtures import make_synthetic_stock_lun0_gpt
         from multiboot.gpt_planner import carve_multiboot_gpt
 
         with tempfile.TemporaryDirectory() as td:
@@ -525,7 +614,8 @@ class TestEldenWizardCore(unittest.TestCase):
                              (part["macos_disk_size_mib"], part["num_sectors"]))
 
     def test_relocated_boot_a_matches_verified_xml_and_corrupt_lun4_fails(self):
-        from test_on_device_installer import make_gpt4, PREP, CFG
+        from _gpt_fixtures import make_gpt4
+        from test_on_device_installer import PREP, CFG
         import elden_gpt_carve as gpt
 
         with tempfile.TemporaryDirectory() as td:
@@ -549,8 +639,7 @@ class TestEldenWizardCore(unittest.TestCase):
 
     def test_bootloop_backup_keeps_diagnostics_without_picking_standby(self):
         import elden_gpt_carve as gpt
-        from test_multiboot_toolkit import make_synthetic_stock_lun0_gpt
-        from test_on_device_installer import make_gpt4
+        from _gpt_fixtures import make_gpt4, make_synthetic_stock_lun0_gpt
 
         with tempfile.TemporaryDirectory() as td:
             state = wiz.WizardState(work_dir=td)
@@ -578,8 +667,7 @@ class TestEldenWizardCore(unittest.TestCase):
     def test_slot_b_backup_and_restore_share_verified_geometry(self):
         import elden_gpt_carve as gpt
         import elden_restore
-        from test_multiboot_toolkit import make_synthetic_android_v4_boot, make_synthetic_stock_lun0_gpt
-        from test_on_device_installer import make_gpt4
+        from _gpt_fixtures import make_gpt4, make_synthetic_android_v4_boot, make_synthetic_stock_lun0_gpt
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -838,6 +926,27 @@ class TestEldenWizardCore(unittest.TestCase):
                 self.assertEqual((target / "original").read_text(), "patched\n")
                 self.assertEqual(wiz.WizardState.load(root).upstream_dir, str(target))
 
+    def test_bundled_installer_uses_only_the_verified_companion_image(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st = wiz.WizardState.load(root / "work")
+            directory = root / "bundled-installer"
+            directory.mkdir()
+            image = directory / wiz.INSTALLER_IMG_NAME
+            image.write_bytes(b"matched installer")
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            (directory / wiz.INSTALLER_SHA_NAME).write_text(f"{digest}  {image.name}\n")
+            with mock.patch.object(releases, "SCRIPTS_DIR", root / "scripts"), \
+                    mock.patch.object(releases, "_download_github_with_fallback") as download:
+                self.assertEqual(wiz.ensure_on_device_installer_image(st), image)
+                self.assertEqual(st.installer_img_path, "")
+                image.write_bytes(b"stale")
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    wiz.ensure_on_device_installer_image(st)
+                download.assert_not_called()
+
     def test_installer_image_cache_auto_refreshes_on_remote_sha256_change(self) -> None:
         """Online ensure_on_device_installer_image() must re-download a stale cached image when
         the remote .sha256 changes, reuse an up-to-date cache without re-downloading, and
@@ -863,7 +972,7 @@ class TestEldenWizardCore(unittest.TestCase):
 
             downloaded: list[str] = []
 
-            def fake_dl(url: str, dst: Path, *, state=None):
+            def fake_dl(url: str, dst: Path, *, state=None, progress_cb=None):
                 self.assertIn("/releases/latest/download/", url)
                 downloaded.append(dst.name)
                 if dst.name == wiz.INSTALLER_SHA_NAME:
@@ -943,7 +1052,7 @@ class TestEldenWizardCore(unittest.TestCase):
 
             seen_urls: list[tuple[str, str]] = []
 
-            def fake_dl(url: str, dst: Path, *, state=None):
+            def fake_dl(url: str, dst: Path, *, state=None, progress_cb=None):
                 seen_urls.append((dst.name, url))
                 is_direct = not url.startswith("https://gh-proxy.org/") and not url.startswith("https://wget.la/")
                 if dst.name == "PREBUILT-SHA256SUMS":

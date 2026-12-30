@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from typing import Any
 
 import elden_gpt_carve as gpt
@@ -59,6 +60,45 @@ def classify_boot_avb_route(inspect_report: dict[str, Any]) -> dict[str, Any]:
         "rollback_index": rb,
         "summary": "未检测到标准 AVB 签名（可能已是未签名镜像或已解锁 BL 环境）。",
     }
+
+
+def format_unsigned_boot_error(inspect_report: dict[str, Any], *, slot: str) -> str:
+    """Format a clear locked-BL fail-closed message when stock boot lacks a valid AVB route."""
+    issues = "; ".join(
+        str(item.get("message") or item.get("code") or "")
+        for item in (inspect_report.get("issues") or [])[:2]
+        if isinstance(item, dict)
+    )
+    detail = f"（{issues}）" if issues else ""
+    return (
+        f"原厂 boot_{slot}.img 缺少可识别的 AVB 签名路线{detail}（已阻断以防绿锁 AVB 校验失败），"
+        f"请重新通过 9008 完整备份 96 MiB 原厂 boot_{slot}.img。"
+    )
+
+
+def require_locked_bl_stock_boot_route(
+    stock_boot: Path,
+    *,
+    slot: str,
+    allow_oem_resign: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed AVB route validation for locked-BL installs before heavy assembly or flashing."""
+    try:
+        report = inspect_stock_boot(stock_boot)
+        route = classify_boot_avb_route(report)
+    except Exception as exc:
+        raise RuntimeError(
+            f"无法解析原厂 boot_{slot}.img 的 AVB 签名路线（已阻断以防绿锁 AVB 校验失败）：{exc}"
+        ) from exc
+    if route.get("route") == "unsigned_or_unknown":
+        raise RuntimeError(format_unsigned_boot_error(report, slot=slot))
+    if not allow_oem_resign and route.get("needs_oem_resign"):
+        raise RuntimeError(
+            f"检测到 boot_{slot}.img 为联想 .259/.358 OEM 签名（{route['summary']}）。"
+            f"电脑端全量组装绿锁模式需先完成免降级 LUN4 三分区 testkey 重签（或改用「平板 3K 触控安装器」自动处理），"
+            f"已提前阻断以避免耗时组装后失败。"
+        )
+    return route
 
 
 def classify_boot_image_content(boot_path: Path) -> dict[str, Any]:
@@ -161,14 +201,66 @@ def sku_gb_from_gpt_info(ginfo: dict[str, Any]) -> int:
     return 256
 
 
+OVERLAP_NOTICE = (
+    "已备份当前槽引导。安卓数据区与 macOS 引导分区重叠，主表和尾表仅供诊断。"
+    "要保留资料请停止安装。确认可清空数据后，只在平板显示分区重叠提示时选择全新安装。"
+)
+
+
+def new_backup_dir(work_dir: Path) -> Path:
+    backups = work_dir / "backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(dir=backups, prefix=time.strftime("%Y%m%d-%H%M%S-")))
+
+
+def read_lun0_pair(directory: Path, firehose: Path, qdl: str, run) -> tuple[bytes, bytes]:
+    """Ask the programmer for the physical end, independent of the primary's backup LBA."""
+    return _read_lun_gpt_pair(directory, 0, "gpt_main0.bin", "gpt_backup0.bin", "read_lun0.xml", firehose, qdl, run)
+
+
+def read_lun4_pair(directory: Path, firehose: Path, qdl: str, run) -> tuple[bytes, bytes]:
+    """Read both primary (LBA 0..5) and physical tail (5 sectors) GPT blobs from LUN4."""
+    return _read_lun_gpt_pair(directory, 4, "gpt_main4.bin", "gpt_backup4.bin", "read_lun4.xml", firehose, qdl, run)
+
+
+def _read_lun_gpt_pair(
+    directory: Path,
+    lun: int,
+    main_name: str,
+    backup_name: str,
+    xml_name: str,
+    firehose: Path,
+    qdl: str,
+    run,
+) -> tuple[bytes, bytes]:
+    root = ET.Element("data")
+    for label, name, start, count in (
+        ("PrimaryGPT", main_name, "0", 6),
+        ("BackupGPT", backup_name, "NUM_DISK_SECTORS-5.", 5),
+    ):
+        ET.SubElement(root, "read", label=label, filename=name, file_sector_offset="0",
+                      SECTOR_SIZE_IN_BYTES=str(gpt.SECTOR_SIZE), physical_partition_number=str(lun),
+                      start_sector=start, num_partition_sectors=str(count))
+    xml = directory / xml_name
+    ET.ElementTree(root).write(xml, encoding="utf-8", xml_declaration=True)
+    loader = stage_firehose_for_qdl(firehose, directory, dry_run=False)
+    try:
+        run([qdl, "-R", "-s", "ufs", loader, xml.name], cwd=directory)
+    finally:
+        (directory / loader).unlink(missing_ok=True)
+    main = (directory / main_name).read_bytes()
+    tail = (directory / backup_name).read_bytes()
+    if len(main) != gpt.PRIMARY_GPT_BYTES or len(tail) != gpt.BACKUP_GPT_BYTES:
+        raise ValueError(f"未能完整读取本机 LUN{lun} 主表和尾表，请重新备份。")
+    return main, tail
+
+
 def read_9008_backup(state: WizardState, firehose: Path, *, slot: str, qdl: str, dry_run: bool,
                      run, progress) -> Path:
-    backups = Path(state.work_dir) / "backups"
     if dry_run:
-        bdir = backups / "preview"
+        bdir = Path(state.work_dir) / "backups" / "preview"
     else:
-        backups.mkdir(parents=True, exist_ok=True)
-        bdir = Path(tempfile.mkdtemp(dir=backups, prefix=time.strftime("%Y%m%d-%H%M%S-")))
+        bdir = new_backup_dir(Path(state.work_dir))
     loader = stage_firehose_for_qdl(firehose, bdir, dry_run=dry_run)
     base = [qdl, "-R", "-s", "ufs", loader]
     gpt0 = bdir / "gpt_main0.bin"
@@ -182,14 +274,16 @@ def read_9008_backup(state: WizardState, firehose: Path, *, slot: str, qdl: str,
                  f"boot_{slot}.img"], cwd=bdir, dry_run=True)
             return bdir
         primary = gpt0.read_bytes()
-        info = gpt.inspect_lun0_gpt(primary)
-        entries = gpt.read_lun4_entries(gpt4)
+        info = gpt.read_lun0_metadata(primary)
+        entries = {}
         try:
+            entries = gpt.read_lun4_entries(gpt4)
+            overlap = gpt.clean_install_input(primary, info) != primary
             slot = gpt.active_boot_slot(entries)
         except ValueError as exc:
             run([*base, "read", f"0/{info['last_usable_lba'] + 1}+5", tail.name], cwd=bdir)
-            report = {"slots": gpt.boot_slot_status(entries), "error": str(exc)}
-            (bdir / "diagnosis.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+            report = {"slots": gpt.boot_slot_status(entries) if entries else {}, "error": str(exc)}
+            (bdir / "diagnosis.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             gpt.validate_backup_gpt(primary, tail.read_bytes(), info)
             raise ValueError(f"{exc} 已保留本机分区表和槽位诊断：{bdir}") from exc
         other = "b" if slot == "a" else "a"
@@ -219,11 +313,12 @@ def read_9008_backup(state: WizardState, firehose: Path, *, slot: str, qdl: str,
         raise IOError(f"boot_{slot} 备份不完整")
     shared = next((p for p in info["partitions"] if p["name"] == "shared_data"), None)
     repair_path = None
-    if shared and uuid.UUID(shared["type_guid"]) == gpt.GUID_MS_BASIC_DATA:
+    if not overlap and shared and uuid.UUID(shared["type_guid"]) == gpt.GUID_MS_BASIC_DATA:
         repair_path = bdir / "shared-data-repair"
         gpt.export_shared_data_repair(primary, tail.read_bytes(), repair_path)
     gpt.installed_partitions(info, allow_legacy_shared=True, allow_unknown_tail=True)
     metadata = {
+        "partition_overlap": overlap,
         "active_slot": slot, "other_slot": other, "slots": gpt.boot_slot_status(entries),
         "inactive_boot_empty": head.is_file() and head.read_bytes() == bytes(gpt.SECTOR_SIZE),
         "stock_vbmeta": str(vbmeta) if vbmeta.is_file() else "",
@@ -233,8 +328,8 @@ def read_9008_backup(state: WizardState, firehose: Path, *, slot: str, qdl: str,
     }
     (bdir / "backup_meta.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     state.backup_dir = str(bdir)
-    state.gpt_main0 = str(gpt0)
-    state.gpt_backup0 = str(tail)
+    state.gpt_main0 = "" if overlap else str(gpt0)
+    state.gpt_backup0 = "" if overlap else str(tail)
     state.gpt_main4 = str(gpt4)
     state.stock_boot = str(boot)
     state.stock_vbmeta = metadata["stock_vbmeta"]

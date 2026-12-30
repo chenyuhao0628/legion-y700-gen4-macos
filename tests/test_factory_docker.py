@@ -100,7 +100,7 @@ class FactoryDockerTests(unittest.TestCase):
             esp = root / 'selected/esp_root/EFI'
             for path in ('BOOT/BOOTAA64.EFI', 'UniXNU/UniXNU.efi'):
                 self.assertEqual((esp / path).read_bytes(), archive['factory-docker/UniXNU.efi'])
-            for path in ('DARWIN/BOOT.BIN', 'UniXNU/BOOT.BIN'):
+            for path in ('DARWIN/BOOT.BIN', 'UniXNU/BOOT.BIN', 'DARWIN/BOOT.PREV.BIN'):
                 self.assertEqual((esp / path).read_bytes(), boot.read_bytes())
 
     def test_fresh_default_does_not_apply_to_updates_or_legacy_releases(self):

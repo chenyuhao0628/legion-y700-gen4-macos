@@ -100,10 +100,12 @@ if [ "$TARGET_USER" = root ] && [ "$(uname -s)" = Darwin ]; then
   fi
 fi
 TARGET_UID="$(id -u "$TARGET_USER")"
+TARGET_GROUP="$(id -gn "$TARGET_USER")"
 TARGET_HOME="$HOME"
 if [ "$TARGET_USER" != "$(id -un)" ]; then
   TARGET_HOME="$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory | cut -d ' ' -f 2-)"
 fi
+APPS_DIR="${ELDEN_APPS_DIR:-/Applications}"
 RECEIPTS="/Library/Application Support/org.elden.Toolbox/Receipts"
 USER_AGENTS_DIR="$TARGET_HOME/Library/LaunchAgents"
 
@@ -143,6 +145,16 @@ run_as_user() {
   else
     "$@"
   fi
+}
+
+install_user_app_bundle() {
+  local src="$1"
+  local dst="$2"
+  # Strip foreign builder UID/GID from prebuilt archives and assign ownership to TARGET_USER.
+  run_root mkdir -p "$dst"
+  run_root rsync -ac --no-owner --no-group --delete "$src/" "$dst/"
+  run_root chown -R "${TARGET_USER}:${TARGET_GROUP}" "$dst"
+  run_root chmod -R u+rwX,go+rX,go-w "$dst"
 }
 
 find_artifact() {
@@ -256,10 +268,9 @@ install_tool() {
           return 1
         }
       fi
-      if [ "$tb_src" = /Applications/EldenToolbox.app ]; then return 0; fi
-      run_root mkdir -p /Applications/EldenToolbox.app
-      run_root rsync -ac --delete "$tb_src/" /Applications/EldenToolbox.app/
-      echo "    [提示] EldenToolbox.app 已装到 /Applications/EldenToolbox.app（可随时从启动台打开检查权限与组件）"
+      if [ "$tb_src" = "$APPS_DIR/EldenToolbox.app" ]; then return 0; fi
+      install_user_app_bundle "$tb_src" "$APPS_DIR/EldenToolbox.app"
+      echo "    [提示] EldenToolbox.app 已装到 $APPS_DIR/EldenToolbox.app（可随时从启动台打开检查权限与组件）"
       ;;
 
     status)
@@ -279,8 +290,7 @@ install_tool() {
       }
       plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
 
-      run_root mkdir -p /Applications/EldenStatus.app
-      run_root rsync -ac --delete "$app_src/" /Applications/EldenStatus.app/
+      install_user_app_bundle "$app_src" "$APPS_DIR/EldenStatus.app"
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
       local warmup_src
@@ -301,12 +311,11 @@ install_tool() {
         echo "ERROR: 找不到预编译的 EldenKeyboard.app，请先下载 Releases toolkit 包或运行 tools/EldenKeyboard/build_elden_keyboard.sh" >&2
         return 1
       }
-      run_root mkdir -p /Applications/EldenKeyboard.app
-      run_root rsync -ac --delete "$kbd_src/" /Applications/EldenKeyboard.app/
+      install_user_app_bundle "$kbd_src" "$APPS_DIR/EldenKeyboard.app"
       if [ "$AUTOSTART_MODE" = "on" ]; then
-        write_user_app_agent "org.elden.EldenKeyboard" "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
+        write_user_app_agent "org.elden.EldenKeyboard" "$APPS_DIR/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
       else
-        echo "    [提示] EldenKeyboard.app 已装到 /Applications/EldenKeyboard.app（默认不自启，可随时在程序坞或 EldenStatus 菜单中打开）"
+        echo "    [提示] EldenKeyboard.app 已装到 $APPS_DIR/EldenKeyboard.app（默认不自启，可随时在程序坞或 EldenStatus 菜单中打开）"
       fi
       ;;
 
@@ -458,7 +467,7 @@ uninstall_tool() {
   case "$item" in
     toolbox)
       echo "==> [toolbox] 卸载 EldenToolbox.app..."
-      run_root rm -rf /Applications/EldenToolbox.app
+      run_root rm -rf "$APPS_DIR/EldenToolbox.app"
       ;;
     status)
       echo "==> [status] 卸载 EldenStatus.app 与 elden-refreshd（BTM 安全禁用自启）..."
@@ -468,13 +477,13 @@ uninstall_tool() {
       run_root rm -f /usr/local/bin/elden-npud
       # Restore default CPU frequency ceilings in case daemon termination bypassed its exit handler.
       run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
-      run_root rm -rf /Applications/EldenStatus.app
+      run_root rm -rf "$APPS_DIR/EldenStatus.app"
       run_root rm -f /usr/local/bin/elden-refreshd /usr/local/bin/elden-shader-warmup
       ;;
     keyboard)
       echo "==> [keyboard] 卸载 EldenKeyboard.app..."
       disable_user_app_agent "org.elden.EldenKeyboard"
-      run_root rm -rf /Applications/EldenKeyboard.app
+      run_root rm -rf "$APPS_DIR/EldenKeyboard.app"
       ;;
     powerkey)
       echo "==> [powerkey] 卸载 elden-powerkey-sleep..."
@@ -577,7 +586,7 @@ set_autostart() {
       ;;
     status)
       if [ "$mode" = "on" ]; then
-        write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
+        write_user_app_agent "org.elden.EldenStatus" "$APPS_DIR/EldenStatus.app/Contents/MacOS/EldenStatus"
         AUTOSTART_MODE="on"
         install_system_daemon_btm_safe "org.elden.refreshd" "$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
         if [ -x /usr/local/bin/elden-npud ]; then
@@ -592,7 +601,7 @@ set_autostart() {
       ;;
     keyboard)
       if [ "$mode" = "on" ]; then
-        write_user_app_agent "org.elden.EldenKeyboard" "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
+        write_user_app_agent "org.elden.EldenKeyboard" "$APPS_DIR/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
       else
         disable_user_app_agent "org.elden.EldenKeyboard"
       fi
@@ -643,19 +652,19 @@ show_status() {
   printf "%-10s %-14s %-12s %-18s %s\n" "----" "----" "------" "-------------" "--------"
 
   local tb_app="否"
-  [ -d /Applications/EldenToolbox.app ] && tb_app="是"
-  printf "%-10s %-14s %-12s %-18s %s\n" "toolbox" "应用级" "$tb_app" "无(按需打开)" "/Applications/EldenToolbox.app"
+  [ -d "$APPS_DIR/EldenToolbox.app" ] && tb_app="是"
+  printf "%-10s %-14s %-12s %-18s %s\n" "toolbox" "应用级" "$tb_app" "无(按需打开)" "$APPS_DIR/EldenToolbox.app"
 
   local st_app="否" st_auto="App:关"
-  [ -d /Applications/EldenStatus.app ] && st_app="是"
+  [ -d "$APPS_DIR/EldenStatus.app" ] && st_app="是"
   [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] && st_auto="App:开"
   [ -f /Library/LaunchDaemons/org.elden.refreshd.plist ] && st_auto="${st_auto}/Daemon:开" || st_auto="${st_auto}/Daemon:关"
-  printf "%-10s %-14s %-12s %-18s %s\n" "status" "应用+系统级" "$st_app" "$st_auto" "/Applications/EldenStatus.app + elden-refreshd + elden-npud"
+  printf "%-10s %-14s %-12s %-18s %s\n" "status" "应用+系统级" "$st_app" "$st_auto" "$APPS_DIR/EldenStatus.app + elden-refreshd + elden-npud"
 
   local kb_app="否" kb_auto="关"
-  [ -d /Applications/EldenKeyboard.app ] && kb_app="是"
+  [ -d "$APPS_DIR/EldenKeyboard.app" ] && kb_app="是"
   [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ] && kb_auto="开"
-  printf "%-10s %-14s %-12s %-18s %s\n" "keyboard" "应用级" "$kb_app" "$kb_auto" "/Applications/EldenKeyboard.app"
+  printf "%-10s %-14s %-12s %-18s %s\n" "keyboard" "应用级" "$kb_app" "$kb_auto" "$APPS_DIR/EldenKeyboard.app"
 
   local pk_bin="否" pk_auto="关"
   [ -x /usr/local/libexec/elden-powerkey-sleep ] && pk_bin="是"
@@ -840,11 +849,11 @@ done
 if [ "$ACTION" = install ] && { [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; }; then
   if [ "$AUTOSTART_MODE" = "off" ]; then
     echo "    [提示] 已跳过 EldenStatus 登录自启设置。"
-  elif [ "$STATUS_INSTALLED_IN_RUN" -eq 0 ] && [ ! -d /Applications/EldenStatus.app ]; then
+  elif [ "$STATUS_INSTALLED_IN_RUN" -eq 0 ] && [ ! -d "$APPS_DIR/EldenStatus.app" ]; then
     echo "    [提示] 安装 EldenStatus 后可在自动息屏唤醒时切回触控锁屏。"
   elif [ "$AUTOSTART_MODE" = "on" ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ] ||
        [ -d /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle ]; then
-    write_user_app_agent "org.elden.EldenStatus" "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
+    write_user_app_agent "org.elden.EldenStatus" "$APPS_DIR/EldenStatus.app/Contents/MacOS/EldenStatus"
     echo "    [提示] 已为 EldenStatus 开启登录自启。"
   else
     echo "    [提示] 如需登录时显示菜单栏，请运行 --autostart-on status。"

@@ -103,7 +103,7 @@ def install_steps(mode: str, layout: str) -> list[str]:
     steps = ["check", "download"]
     if mode != "update":
         steps.append("partition")
-    if mode == "install" and layout == "android-linux-macos":
+    if mode in ("install", "deep-clean-install") and layout == "android-linux-macos":
         steps.append("linux")
     return [*steps, "assemble", "boot"]
 

@@ -109,16 +109,468 @@ def _make_synthetic_boot_v2(path: Path, kernel_bytes: int = 8192, ramdisk_bytes:
     path.write_bytes(blob)
 
 
-def make_gpt4(path: Path, active: str, *, boot_a_start: int = 113318, unbootable: bool = False) -> None:
-    from test_user_dehardcoding_and_release_notes import _build_synthetic_lun4_gpt
-    buf = bytearray(_build_synthetic_lun4_gpt(boot_a_start, 213318))
-    for idx, slot in enumerate(("a", "b")):
-        flags = (0xb7 if unbootable else 0x7f) if active == slot else 0x3b
-        struct.pack_into("<Q", buf, 8192 + idx * 128 + 48, flags << 48)
-    struct.pack_into("<I", buf, 4096 + 88, zlib.crc32(buf[8192:]))
-    struct.pack_into("<I", buf, 4096 + 16, 0)
-    struct.pack_into("<I", buf, 4096 + 16, zlib.crc32(buf[4096 : 4096 + 92]))
-    path.write_bytes(buf)
+from _gpt_fixtures import (
+    make_gpt4,
+    make_synthetic_android_v4_boot,
+    make_synthetic_bootshim,
+    make_synthetic_stage0,
+    make_synthetic_stock_lun0_gpt,
+    overlapping_pair,
+)
+
+
+_E2E_CRYPTO_CACHE: dict | None = None
+
+
+def _get_e2e_rsa_keys() -> dict:
+    global _E2E_CRYPTO_CACHE
+    if _E2E_CRYPTO_CACHE is None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        priv_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+        pem_bytes = priv_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        test_pk_sha1 = hashlib.sha1(SIGN.encode_avb_pubkey(priv_key.public_key())).hexdigest()
+        oem_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+        _E2E_CRYPTO_CACHE = {
+            "priv_key": priv_key,
+            "pem_bytes": pem_bytes,
+            "test_pk_sha1": test_pk_sha1,
+            "oem_key": oem_key,
+        }
+    return _E2E_CRYPTO_CACHE
+
+
+def _build_e2e_lun0_gpt(total_sectors: int = 123_500_000) -> tuple[bytes, int]:
+    """Create valid TB322FC 512 GB LUN0 primary GPT (24 KiB) matching boards/elden/board.toml."""
+    prot = CARVE.load_protected_contract(BOARD_PATH)
+    last_usable = total_sectors - 6
+    backup_lba = total_sectors - 1
+    num_entries = 128
+    entries = bytearray(4 * 4096)
+    disk_guid = uuid.UUID("11223344-5566-4777-8888-99AABBCCDDEE")
+    for idx, p in enumerate(prot):
+        entries[idx * 128 : (idx + 1) * 128] = CARVE._pack_entry(
+            CARVE.GUID_BASIC_DATA,
+            CARVE._deterministic_part_guid(disk_guid, p["name"], p["first"]),
+            p["first"],
+            p["last"],
+            0,
+            p["name"],
+        )
+    entries[15 * 128 : 16 * 128] = CARVE._pack_entry(
+        CARVE.GUID_BASIC_DATA,
+        CARVE._deterministic_part_guid(disk_guid, "userdata", CARVE.USERDATA_FIRST_LBA),
+        CARVE.USERDATA_FIRST_LBA,
+        last_usable,
+        0,
+        "userdata",
+    )
+    ecrc = zlib.crc32(bytes(entries[: num_entries * 128])) & 0xFFFFFFFF
+    hdr_wo = struct.pack(
+        CARVE.GPT_HEADER_FMT,
+        b"EFI PART", 0x00010000, 92, 0, 0,
+        1, backup_lba, 6, last_usable, disk_guid.bytes_le,
+        2, num_entries, 128, ecrc,
+    )
+    hcrc = zlib.crc32(hdr_wo) & 0xFFFFFFFF
+    hdr_sec = (hdr_wo[:16] + struct.pack("<I", hcrc) + hdr_wo[20:]).ljust(4096, b"\x00")
+    mbr = bytearray(4096)
+    mbr[510:512] = b"\x55\xaa"
+    return bytes(mbr) + hdr_sec + bytes(entries), backup_lba - 4
+
+
+def _make_e2e_raw_esp_boot(*, elden_ramoops: bool = True) -> bytes:
+    """Create a valid Android v2 raw boot image containing UEFI shim + ramoops constant."""
+    shim = bytearray(4096)
+    shim[:15] = b"UEFI SHIM armed"
+    shim[64:72] = SIGN.ELDEN_RAMOOPS_BASE_U64 if elden_ramoops else SIGN.ERHAI_RAMOOPS_BASE_U64
+    fv = b"_FVH" + b"\x00" * 4092
+    kernel = bytes(shim) + fv
+    hdr = bytearray(4096)
+    hdr[0:8] = b"ANDROID!"
+    struct.pack_into("<9I", hdr, 8, len(kernel), 0x8000, 0, 0x1000000, 0, 0xF00000, 0x100, 4096, 2)
+    struct.pack_into("<I", hdr, 1644, 1660)
+    return bytes(hdr) + kernel
+
+
+def _make_e2e_signed_stock_boot(path: Path, signing_key, rollback_index: int) -> None:
+    """Build a valid 96 MiB AVB-signed GKI v4 reference boot_{slot} with chosen key & rollback_index."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    raw = path.with_suffix(".raw")
+    kernel = bytearray(8192)
+    struct.pack_into("<IIQQQ", kernel, 0, 0xFA405A4D, 0x14000040, 0, len(kernel), 0xA)
+    kernel[56:60] = b"ARMd"
+    raw.write_bytes(BLD.write_gki_v4_boot(bytes(kernel)))
+    payload = raw.read_bytes()
+    orig_size = len(payload)
+    vb_off = SIGN.round_up(orig_size, 4096)
+    salt = b"\x11" * 32
+    desc_blob = (
+        SIGN.make_hash_desc("boot", payload, salt)
+        + SIGN.make_prop_desc("com.android.build.boot.os_version", "15")
+        + SIGN.make_prop_desc("com.android.build.boot.security_patch", "2025-12-01")
+    )
+    pk_blob = SIGN.encode_avb_pubkey(signing_key.public_key())
+    aux_raw = desc_blob + pk_blob
+    aux_sz = SIGN.round_up(len(aux_raw), 64)
+    aux = aux_raw.ljust(aux_sz, b"\0")
+    auth_sz = SIGN.round_up(32 + 512, 64)
+    header = struct.pack(
+        ">4sIIQQIQQQQQQQQQQQII48s80s",
+        b"AVB0", 1, 0, auth_sz, aux_sz, 2,
+        0, 32, 32, 512,
+        len(desc_blob), len(pk_blob), 0, 0,
+        0, len(desc_blob),
+        rollback_index, 0, 0,
+        b"avbtool 1.3.0".ljust(48, b"\0"), b"\0" * 80,
+    )
+    signed_payload = header + aux
+    auth = (
+        hashlib.sha256(signed_payload).digest()
+        + signing_key.sign(signed_payload, padding.PKCS1v15(), hashes.SHA256())
+    ).ljust(auth_sz, b"\0")
+    vbmeta = header + auth + aux
+    footer = struct.pack(">4sIIQQQ28s", b"AVBf", 1, 0, orig_size, vb_off, len(vbmeta), b"\0" * 28)
+    out = bytearray(SIGN.PARTITION_BYTES)
+    out[:orig_size] = payload
+    out[vb_off : vb_off + len(vbmeta)] = vbmeta
+    out[-64:] = footer
+    path.write_bytes(out)
+    raw.unlink()
+
+
+class _SyntheticE2EOps(ENG.DeviceOps):
+    def __init__(self, cfg, esp_root: Path, *, bad_shim: bool = False):
+        super().__init__(cfg)
+        self.esp_root = esp_root
+        self.bad_shim = bad_shim
+        self.formatted_esp = 0
+        self.zeroed_nvram = 0
+        self.ro_calls: list[bool] = []
+        self.last_verified_fw: dict[str, Path] = {}
+
+    def check_assembly(self) -> None:
+        pass
+
+    def set_lun0_ro(self, readonly: bool) -> None:
+        self.ro_calls.append(readonly)
+
+    def refresh_partlabels(self) -> None:
+        pass
+
+    def format_esp_fat32(self) -> None:
+        self.formatted_esp += 1
+        if self.esp_root.exists():
+            shutil.rmtree(self.esp_root)
+        self.esp_root.mkdir(parents=True)
+
+    def zero_nvram(self) -> None:
+        self.zeroed_nvram += 1
+        super().zero_nvram()
+
+    @contextmanager
+    def mount_esp(self, *, writable: bool = False):
+        self.esp_root.mkdir(parents=True, exist_ok=True)
+        yield self.esp_root
+
+    def build_project_and_system(
+        self,
+        *,
+        mode,
+        hydrated_out,
+        verified_fw,
+        recipe_toml,
+        downloads_dir,
+        work_dir,
+        esp_scan_dir,
+        progress_cb,
+    ):
+        assert (hydrated_out / "UniXNU.efi").is_file()
+        assert (hydrated_out / "erhai-esp.fd").is_file()
+        assert len(verified_fw) == 13
+        assert "Library/Firmware/Adreno830/gen80000_sqe.fw" in verified_fw
+        assert "Library/Firmware/Adreno830/gen80000_aqe.fw" in verified_fw
+        self.last_verified_fw = dict(verified_fw)
+        out_d = work_dir / "assembled"
+        out_d.mkdir(parents=True, exist_ok=True)
+        raw_boot = out_d / "boot-elden-esp-raw.img"
+        raw_boot.write_bytes(_make_e2e_raw_esp_boot(elden_ramoops=not self.bad_shim))
+        boot_bin = out_d / "BOOT.BIN"
+        boot_bin.write_bytes(f"BOOTBIN-{mode}".encode())
+        ver_f = out_d / "VERSION"
+        ver_f.write_text(json.dumps({"disk_bytes": 1 << 30, "mode": mode}) + "\n")
+        scan_disk = out_d / "disk.json"
+        scan_disk.write_text('{"main":{"volumes":[{"role":1,"uuid":"AAA"}]}}\n')
+        scan_inv = out_d / "root-inventory.json"
+        scan_inv.write_text('{"records":[]}\n')
+        scan_tc = out_d / "apple.trustcache"
+        scan_tc.write_bytes(b"TC")
+        if mode == "update":
+            assert esp_scan_dir is not None and (esp_scan_dir / "disk.json").is_file()
+        progress_cb(3, 85, 20, 100, "assembled")
+        return {
+            "boot_bin": boot_bin,
+            "raw_esp_boot": raw_boot,
+            "unixnu_efi": hydrated_out / "UniXNU.efi",
+            "version_file": ver_f,
+            "scan_files": {
+                "disk.json": scan_disk,
+                "root-inventory.json": scan_inv,
+                "apple.trustcache": scan_tc,
+                "recipe.toml": recipe_toml,
+            },
+        }
+
+
+class _OnDeviceE2EHarness:
+    """Shared self-contained HTTP + GPT + firmware + AVB fixture for split on-device E2E tests."""
+
+    def __enter__(self) -> "_OnDeviceE2EHarness":
+        from contextlib import ExitStack
+
+        self._stack = ExitStack()
+        keys = _get_e2e_rsa_keys()
+        self.priv_key = keys["priv_key"]
+        self.oem_key = keys["oem_key"]
+        self.test_pk_sha1 = keys["test_pk_sha1"]
+
+        self.root = Path(self._stack.enter_context(tempfile.TemporaryDirectory()))
+        self.key_path = self.root / "test_aosp_key.pem"
+        self.key_path.write_bytes(keys["pem_bytes"])
+
+        http_dir = self.root / "http-release"
+        http_dir.mkdir()
+        (http_dir / "adreno").mkdir()
+        self.src_stage = self.root / "prebuilt-src"
+        for sub in ("boot", "kernel", "userland"):
+            (self.src_stage / sub).mkdir(parents=True)
+        (self.src_stage / "boot/UniXNU.efi").write_bytes(b"MZ-UNIXNU-TEST")
+        (self.src_stage / "boot/erhai-esp.fd").write_bytes(b"FD-TEST")
+        (self.src_stage / "kernel/placeholder.o").write_bytes(b"OBJ-TEST")
+        (self.src_stage / "userland/helper.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        PACK._pack_tar_zst(
+            [("UniXNU.efi", self.src_stage / "boot/UniXNU.efi", 0o644),
+             ("erhai-esp.fd", self.src_stage / "boot/erhai-esp.fd", 0o644)],
+            http_dir / "elden-prebuilt-boot.tar.zst",
+        )
+        PACK._pack_tar_zst([("native-kexts/placeholder.o", self.src_stage / "kernel/placeholder.o", 0o644)],
+                           http_dir / "elden-prebuilt-kernel.tar.zst")
+        PACK._pack_tar_zst([("utilities/install/helper.sh", self.src_stage / "userland/helper.sh", 0o755)],
+                           http_dir / "elden-prebuilt-userland.tar.zst")
+        manifest = {
+            "format": 1,
+            "board": "elden",
+            "profile": "gpu_touch_wifi_usb_s4b6b_dpuflip",
+            "upstream_commit": "deadbeef1234",
+            "archives": {
+                k: {"filename": fn, "bytes": (http_dir / fn).stat().st_size, "sha256": PACK.sha256_file(http_dir / fn)}
+                for k, fn in PACK.ARCHIVE_NAMES.items()
+            },
+        }
+        (http_dir / "prebuilt-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        sums_lines = [
+            f"{PACK.sha256_file(http_dir / fn)}  {fn}"
+            for fn in ("prebuilt-manifest.json", *PACK.ARCHIVE_NAMES.values())
+        ]
+        (http_dir / "PREBUILT-SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+        self.stale_sums_path = self.root / "STALE-PREBUILT-SHA256SUMS"
+        self.stale_sums_path.write_text(
+            "\n".join(f"{'0' * 64}  {fn}" for fn in ("prebuilt-manifest.json", *PACK.ARCHIVE_NAMES.values())) + "\n",
+            encoding="utf-8",
+        )
+
+        self.fw_dir = self.root / "elden_fw"
+        for sub in ("elden_gpu_fw", "elden_video_fw", "elden_audio_fw", "elden_touch_fw", "elden_wifi_fw"):
+            (self.fw_dir / sub).mkdir(parents=True)
+        fw_blobs = {
+            "elden_gpu_fw/gen80000_zap.mbn": b"Z" * 12088,
+            "elden_gpu_fw/gen80000_gmu.bin": b"G" * 8192,
+            "elden_video_fw/vpu35_4v.mbn": b"V" * 2392776,
+            "elden_audio_fw/aw882xx_acf.bin": b"A" * 1792,
+            "elden_touch_fw/novatek_ts_csot_3k_fw.bin": b"T" * 20000,
+            "elden_wifi_fw/amss20.bin": b"M" * 1_050_000,
+            "elden_wifi_fw/phy_ucode20.elf": b"P" * 5000,
+            "elden_wifi_fw/aux_ucode20.elf": b"X" * 5000,
+            "elden_wifi_fw/bdwlan.elf": b"B" * 20000,
+            "elden_wifi_fw/regdb.bin": b"R" * 2000,
+            "elden_wifi_fw/qdss_trace_config_v2.cfg": b"Q" * 200,
+        }
+        for rel, data in fw_blobs.items():
+            (self.fw_dir / rel).write_bytes(data)
+        sqe_blob = b"S" * 111892
+        aqe_blob = b"E" * 25340
+        (http_dir / "adreno/gen80000_sqe.fw").write_bytes(sqe_blob)
+        (http_dir / "adreno/gen80000_aqe.fw").write_bytes(aqe_blob)
+
+        def _h(b: bytes) -> str:
+            return hashlib.sha256(b).hexdigest()
+
+        self.test_repo = self.root / "test-elden-repo"
+        (self.test_repo / "config").mkdir(parents=True)
+        (self.test_repo / "boards").symlink_to(REPO_ROOT / "boards")
+        (self.test_repo / "scripts").symlink_to(REPO_ROOT / "scripts")
+        cfg_text = CONFIG_PATH.read_text(encoding="utf-8")
+        repls = {
+            CFG["firmware"]["zap_mbn_sha256"]: _h(fw_blobs["elden_gpu_fw/gen80000_zap.mbn"]),
+            CFG["firmware"]["vpu35_mbn_sha256"]: _h(fw_blobs["elden_video_fw/vpu35_4v.mbn"]),
+            CFG["firmware"]["aw88461_acf_sha256"]: _h(fw_blobs["elden_audio_fw/aw882xx_acf.bin"]),
+            CFG["firmware"]["gmu_bin_sha256"]: _h(fw_blobs["elden_gpu_fw/gen80000_gmu.bin"]),
+            CFG["firmware"]["sqe_fw_sha256"]: _h(sqe_blob),
+            CFG["firmware"]["aqe_fw_sha256"]: _h(aqe_blob),
+            CFG["firmware"]["touch_fw_sha256"]: _h(fw_blobs["elden_touch_fw/novatek_ts_csot_3k_fw.bin"]),
+            CFG["firmware"]["wifi_amss_sha256"]: _h(fw_blobs["elden_wifi_fw/amss20.bin"]),
+            CFG["firmware"]["wifi_phy_ucode_sha256"]: _h(fw_blobs["elden_wifi_fw/phy_ucode20.elf"]),
+            CFG["firmware"]["wifi_aux_ucode_sha256"]: _h(fw_blobs["elden_wifi_fw/aux_ucode20.elf"]),
+            CFG["firmware"]["wifi_bdwlan_sha256"]: _h(fw_blobs["elden_wifi_fw/bdwlan.elf"]),
+            CFG["firmware"]["wifi_regdb_sha256"]: _h(fw_blobs["elden_wifi_fw/regdb.bin"]),
+            CFG["firmware"]["wifi_qdss_sha256"]: _h(fw_blobs["elden_wifi_fw/qdss_trace_config_v2.cfg"]),
+        }
+        for old_h, new_h in repls.items():
+            cfg_text = cfg_text.replace(old_h, new_h)
+        (self.test_repo / "config/elden_config.toml").write_text(cfg_text, encoding="utf-8")
+
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, directory=str(http_dir), **kw)
+
+            def log_message(self, fmt, *a):
+                pass
+
+        self.httpd = socketserver.TCPServer(("127.0.0.1", 0), QuietHandler)
+        self.port = self.httpd.server_address[1]
+        self._http_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._http_thread.start()
+        self._stack.callback(self.httpd.server_close)
+        self._stack.callback(self.httpd.shutdown)
+
+        self.lun0_img = self.root / "lun0.img"
+        self.pri_gpt, self.bak_start_lba = _build_e2e_lun0_gpt()
+        with self.lun0_img.open("wb") as f:
+            f.write(self.pri_gpt)
+            f.seek(self.bak_start_lba * 4096)
+            f.write(self.pri_gpt[8192:])
+            tail = bytearray(self.pri_gpt[4096:8192])
+            struct.pack_into("<QQ", tail, 24, self.bak_start_lba + 4, 1)
+            struct.pack_into("<Q", tail, 72, self.bak_start_lba)
+            struct.pack_into("<I", tail, 16, 0)
+            struct.pack_into("<I", tail, 16, zlib.crc32(tail[:92]))
+            f.write(tail)
+        self.orig_protected_bytes = self.pri_gpt[2 * 4096 : 2 * 4096 + 15 * 128]
+
+        self.pl_dir = self.root / "partlabels"
+        self.pl_dir.mkdir()
+        self.boot_a_img = self.pl_dir / "boot_a"
+        self.boot_b_img = self.pl_dir / "boot_b"
+        _make_e2e_signed_stock_boot(self.boot_a_img, self.priv_key, rollback_index=0)
+        _make_e2e_signed_stock_boot(self.boot_b_img, self.priv_key, rollback_index=0)
+        self.cmdline_a = self.root / "abl-cmdline-a"
+        self.cmdline_a.write_text("androidboot.slot_suffix=_a androidboot.verifiedbootstate=green\n")
+        self.cmdline_b = self.root / "abl-cmdline-b"
+        self.cmdline_b.write_text("androidboot.slot_suffix=_b androidboot.verifiedbootstate=green\n")
+        self.cmdline_orange = self.root / "abl-cmdline-orange"
+        self.cmdline_orange.write_text(
+            "androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.flash.locked=0\n"
+        )
+
+        self.nvram_img = self.root / "nvram.img"
+        self.nvram_img.write_bytes(b"\xAA" * (8 * 1024 * 1024))
+        self.esp_dir = self.root / "esp_fs"
+        self.esp_dir.mkdir()
+        self.ps_dir = self.root / "power_supply"
+        (self.ps_dir / "bat").mkdir(parents=True)
+        (self.ps_dir / "bat/type").write_text("Battery\n")
+        (self.ps_dir / "bat/capacity").write_text("88\n")
+        (self.ps_dir / "usb").mkdir(parents=True)
+        (self.ps_dir / "usb/type").write_text("USB_PD\n")
+        (self.ps_dir / "usb/online").write_text("1\n")
+        self.fw_report = self.root / "fw-extract.json"
+        self.fw_report.write_text(json.dumps({"ok": True, "files": [{"found": True}] * 14}) + "\n")
+
+        slot_tool = self.root / "fake-up/tools/installer/boot_slot.py"
+        slot_tool.parent.mkdir(parents=True)
+        slot_tool.write_text(
+            "from pathlib import Path\n"
+            "root = Path(__file__).resolve().parents[3]\n"
+            "assert not (root / 'installer-hold').exists()\n"
+            "assert (root / 'elden-installer-busy').is_file()\n"
+            "print('boot_a marked as started successfully in both copies of the GPT')\n"
+        )
+
+        self._stack.enter_context(mock.patch.object(SIGN, "EXPECTED_PUBKEY_SHA1", self.test_pk_sha1))
+        self._stack.enter_context(mock.patch.object(PACK, "verify_prebuilt_dist", return_value=[]))
+        self._stack.enter_context(mock.patch.object(
+            ENG,
+            "_load_mod",
+            side_effect=lambda name, path: (
+                PACK if name == "elden_pack_prebuilt" else _load(name, str(path.resolve().relative_to(REPO_ROOT)))
+            ),
+        ))
+        self._stack.enter_context(mock.patch.object(
+            TAB,
+            "_load_module",
+            side_effect=lambda name, path: (
+                SIGN if name == "elden_sign_boot" else (CARVE if name == "elden_gpt_carve" else PACK)
+            ),
+        ))
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._stack.close()
+
+    def make_cfg(
+        self,
+        mode: str,
+        work_sub: str,
+        *,
+        cmdline: Path | None = None,
+        unlocked: bool | None = None,
+    ) -> ENG.EngineConfig:
+        return ENG.EngineConfig(
+            mode=mode,
+            layout="macos",
+            region="zh_CN",
+            account={"user": "alice", "password": "secret"},
+            release_source=f"http://127.0.0.1:{self.port}",
+            upstream_adreno_source=f"http://127.0.0.1:{self.port}/adreno",
+            unlocked=unlocked,
+            lun0_dev=self.lun0_img,
+            lun4_dev=self.root / "lun4.img",
+            userdata_dev=self.root / "userdata.img",
+            partlabel_dir=self.pl_dir,
+            cmdline_path=cmdline or self.cmdline_a,
+            esp_dev=self.esp_dir,
+            nvram_dev=self.nvram_img,
+            macos_dev=self.root / "macos.img",
+            power_sysfs=self.ps_dir,
+            fw_dir=self.fw_dir,
+            fw_report=self.fw_report,
+            prebuilt_sums=self.stale_sums_path,
+            aosp_testkey=self.key_path,
+            elden_repo=self.test_repo,
+            upstream_repo=self.root / "fake-up",
+            work_root=self.root / work_sub,
+            installer_hold_path=self.root / ENG.DEFAULT_INSTALLER_HOLD.name,
+            installer_active_path=self.root / ENG.DEFAULT_INSTALLER_ACTIVE.name,
+        )
+
+    def make_ops(self, cfg: ENG.EngineConfig, *, bad_shim: bool = False) -> _SyntheticE2EOps:
+        return _SyntheticE2EOps(cfg, self.esp_dir, bad_shim=bad_shim)
+
+    @staticmethod
+    def read_head(path: Path, n: int) -> bytes:
+        with path.open("rb") as fh:
+            return fh.read(n)
+
+    def seed_installed_macos(self) -> dict:
+        cfg = self.make_cfg("install", "w-seed-install")
+        return ENG.run_on_device_install(cfg, ops=self.make_ops(cfg))
 
 
 class TestPlanBOnDeviceInstaller(unittest.TestCase):
@@ -379,8 +831,8 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         done_flag = []
 
         def fake_install(srv, progress_cb):
-            progress_cb(0, 15, 300)
-            progress_cb(4, 95, 10)
+            progress_cb(0, 15, 300, -1, "")
+            progress_cb(4, 95, 10, 100, "")
             done_flag.append((srv.layout, srv.region, srv.account))
 
         srv = SRV.EldenSetupServer(
@@ -441,6 +893,266 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         srv.worker.join(timeout=5)
         self.assertEqual(msgs[-1]["screen"], "done")
         self.assertEqual(done_flag, [("android-macos", "zh_CN", {})])
+
+        # Linux host power_supply isolation: custom device_probe_fn must NOT leak host sysfs battery,
+        # while explicit power_sysfs injection refreshes live battery as expected.
+        with tempfile.TemporaryDirectory() as td:
+            host_ps = Path(td) / "power_supply"
+            (host_ps / "BAT0").mkdir(parents=True)
+            (host_ps / "BAT0/type").write_text("Battery\n")
+            (host_ps / "BAT0/capacity").write_text("99\n")
+            (host_ps / "AC").mkdir(parents=True)
+            (host_ps / "AC/type").write_text("Mains\n")
+            (host_ps / "AC/online").write_text("1\n")
+
+            def synth_probe():
+                return {
+                    "model": "TB322FC",
+                    "ram_gb": 16,
+                    "disk_gb": 512,
+                    "systems": ["android"],
+                    "battery": 18,
+                    "charging": False,
+                    "unlocked": False,
+                    "fw_ok": True,
+                    "fw_count": 14,
+                    "installed": None,
+                }
+
+            with mock.patch.object(SRV, "DEFAULT_POWER_SYSFS", host_ps):
+                iso_msgs: list[dict] = []
+                iso_srv = SRV.EldenSetupServer(
+                    lambda line: iso_msgs.append(json.loads(line)),
+                    net_bin="/nonexistent-test-net",
+                    mark_bin="/nonexistent-test-mark",
+                    async_net=False,
+                    device_probe_fn=synth_probe,
+                )
+                self.assertIsNone(iso_srv.power_sysfs)
+                iso_srv.start()
+                iso_srv.handle({"action": "mode", "value": "install"})
+                self.assertEqual(iso_srv.device["battery"], 18)
+                self.assertFalse(iso_srv.device["charging"])
+
+                live_srv = SRV.EldenSetupServer(
+                    lambda line: None,
+                    net_bin="/nonexistent-test-net",
+                    mark_bin="/nonexistent-test-mark",
+                    async_net=False,
+                    device_probe_fn=synth_probe,
+                    power_sysfs=host_ps,
+                )
+                live_srv.start()
+                live_srv.handle({"action": "mode", "value": "install"})
+                self.assertEqual(live_srv.device["battery"], 99)
+                self.assertTrue(live_srv.device["charging"])
+
+    def test_overlap_requires_confirmed_clean_install_and_matching_disk(self):
+        server = _load("elden_overlap_setup", "scripts/installer/elden_setup_server.py")
+        carved = CARVE.carve_lun0_gpt(make_synthetic_stock_lun0_gpt(), userdata_gib=64)
+        primary, tail = overlapping_pair(carved)
+        end = carved["layout"]["backup_gpt_start_lba"] * TAB.SECTOR_BYTES
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            disk = root / "lun0"
+            cmd = root / "cmdline"
+            cmd.write_text("androidboot.slot_suffix=_a")
+
+            def write_pair(main, backup):
+                with disk.open("wb") as f:
+                    f.write(main)
+                    f.seek(end)
+                    f.write(backup)
+
+            def probe():
+                return server.probe_tb322fc_device(
+                    partlabel_dir=root / "labels", cmdline_path=cmd, lun0_dev=disk,
+                    sda_size=root / "size", power_sysfs=root, fw_report_path=root / "report",
+                )
+
+            write_pair(primary, tail)
+            with self.assertRaisesRegex(ValueError, "重叠"):
+                TAB.plan_lun0_carve_from_device(disk)
+            srv = server.EldenSetupServer(lambda line: None, device_probe_fn=probe, async_net=False)
+            srv.start()
+            self.assertEqual(srv.current()["modes"], ["install", "deep-clean-install"])
+            self.assertTrue(srv.current()["overlap"])
+            for mode in ("update", "reinstall-macos"):
+                srv.handle({"action": "mode", "value": mode})
+                self.assertEqual(srv.current()["screen"], "welcome")
+            srv.handle({"action": "mode", "value": "install"})
+            srv.handle({"action": "layout", "id": "android-macos"})
+            with mock.patch.object(srv, "_online", return_value=True):
+                srv.handle({"action": "default_account"})
+            self.assertIn("overlap_reset", srv.current()["erase"])
+            with mock.patch.object(server.engine, "run_on_device_install", return_value={"slot": "b"}) as run:
+                srv.handle({"action": "confirm"})
+                srv.worker.join(5)
+            self.assertEqual(run.call_args.args[0].confirmed_gpt_digest, hashlib.sha256(primary + tail).hexdigest())
+
+            device = TAB.inspect_lun0_device(disk, clean_install=True)
+            self.assertEqual(device["planning_primary"], carved["primary_blob"])
+            plan = TAB.plan_lun0_carve(device, board_toml=BOARD_PATH, android_userdata_gib=96)
+            wrong = bytearray(tail)
+            wrong[-4096 + 16] ^= 1
+            write_pair(primary, wrong)
+            with self.assertRaisesRegex(ValueError, "已变化"):
+                TAB.apply_carved_gpt(disk, plan)
+            self.assertIsNotNone(probe()["layout_error"])
+            with self.assertRaisesRegex(ValueError, "Backup GPT"):
+                TAB.inspect_lun0_device(disk, clean_install=True)
+            write_pair(primary, tail)
+            with self.assertRaisesRegex(ValueError, "Backup GPT"):
+                TAB.apply_carved_gpt(disk, {**plan, "backup_gpt_bytes": tail})
+            with disk.open("rb") as f:
+                self.assertEqual(f.read(len(primary)), primary)
+                f.seek(end)
+                self.assertEqual(f.read(), tail)
+            TAB.apply_carved_gpt(disk, plan)
+            result = TAB.inspect_lun0_device(disk)
+            self.assertEqual(result["original_primary_gpt_bytes"][8192:10112], primary[8192:10112])
+            self.assertEqual(result["existing_partitions"]["userdata"]["num_sectors"] * 4096, 96 << 30)
+            self.assertIsNone(result["overlap_digest"])
+            with disk.open("ab") as f:
+                f.write(bytes(4096))
+            with self.assertRaisesRegex(ValueError, "容量"):
+                TAB.inspect_lun0_device(disk, clean_install=True)
+
+    def test_deep_clean_unknown_tail_requires_explicit_mode_and_matched_gpt(self):
+        server = _load("elden_deep_clean_setup", "scripts/installer/elden_setup_server.py")
+        for sectors in (61_000_000, 123_871_232, 247_800_000):
+            stock = make_synthetic_stock_lun0_gpt(sectors)
+            carved = CARVE.carve_lun0_gpt(stock, userdata_gib=64)
+            primary, tail = overlapping_pair(carved, edit=lambda buf: struct.pack_into(
+                "<72s", buf, 18 * 128 + 56, "other".encode("utf-16-le")))
+            clean, clean_tail = CARVE.clean_stock_gpt_pair(primary, tail)
+            self.assertEqual(clean, stock)
+            info = CARVE.inspect_lun0_gpt(clean)
+            CARVE.validate_backup_gpt(clean, clean_tail, info)
+            self.assertEqual(len(info["partitions"]), 16)
+            self.assertEqual(info["partitions"][-1]["last_lba"], sectors - 6)
+
+        missing = overlapping_pair(carved, edit=lambda buf: struct.pack_into("128x", buf, 15 * 128))
+        with self.assertRaisesRegex(ValueError, "sda16"):
+            CARVE.inspect_lun0_gpt(missing[0])
+        rebuilt = CARVE.inspect_lun0_gpt(CARVE.clean_stock_gpt_pair(*missing)[0])
+        self.assertEqual(rebuilt["partitions"][-1]["type_guid"], info["partitions"][-1]["type_guid"])
+        self.assertEqual(rebuilt["partitions"][-1]["name"], "userdata")
+        damaged = overlapping_pair(carved, edit=lambda buf: struct.pack_into("<Q", buf, 32, 9))
+        with self.assertRaisesRegex(ValueError, "REDLINE"):
+            CARVE.clean_stock_gpt_pair(*damaged)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            disk = root / "lun0"
+            cmd = root / "cmdline"
+            cmd.write_text("androidboot.slot_suffix=_a")
+            with disk.open("wb") as stream:
+                stream.write(primary)
+                stream.seek(sectors * TAB.SECTOR_BYTES - len(tail))
+                stream.write(tail)
+
+            def probe():
+                return server.probe_tb322fc_device(
+                    partlabel_dir=root / "labels", cmdline_path=cmd, lun0_dev=disk,
+                    sda_size=root / "size", power_sysfs=root, fw_report_path=root / "report",
+                )
+
+            srv = server.EldenSetupServer(lambda line: None, device_probe_fn=probe, async_net=False)
+            srv.start()
+            self.assertEqual(srv.current()["modes"], ["deep-clean-install"])
+            self.assertNotIn("gpt_digest", srv.current()["device"])
+            for mode in ("install", "update", "reinstall-macos"):
+                srv.handle({"action": "mode", "value": mode})
+                self.assertEqual(srv.current()["screen"], "welcome")
+            srv.handle({"action": "mode", "value": "deep-clean-install"})
+            srv.handle({"action": "layout", "id": "android-linux-macos"})
+            with mock.patch.object(srv, "_online", return_value=True):
+                srv.handle({"action": "default_account"})
+            self.assertEqual(srv.current()["erase"], ["deep_clean_reset", "macos_boot"])
+            with mock.patch.object(server.engine, "run_on_device_install", return_value={"slot": "a", "slot_marked": True}) as run:
+                srv.handle({"action": "confirm"})
+                srv.worker.join(5)
+            self.assertEqual(srv.current()["screen"], "done")
+            cfg = run.call_args.args[0]
+            self.assertEqual(cfg.mode, "deep-clean-install")
+            self.assertEqual(cfg.confirmed_gpt_digest, hashlib.sha256(primary + tail).hexdigest())
+            device = TAB.inspect_lun0_device(disk, deep_clean=True)
+            self.assertEqual(device["planning_primary"], stock)
+            plan = TAB.plan_lun0_carve(device, board_toml=BOARD_PATH, android_userdata_gib=64)
+            TAB.apply_carved_gpt(disk, plan)
+            self.assertEqual(probe()["installed"]["layout"], "android-macos")
+            with disk.open("r+b") as stream:
+                stream.seek(-4096, 2)
+                stream.write(b"BAD")
+            srv.start()
+            self.assertEqual(srv.current()["screen"], "error")
+            srv.handle({"action": "mode", "value": "deep-clean-install"})
+            self.assertEqual(srv.current()["screen"], "error")
+
+    def test_overlap_blocks_unrecognized_or_corrupt_tail(self):
+        carved = CARVE.carve_lun0_gpt(make_synthetic_stock_lun0_gpt(), userdata_gib=64)
+        esp_start = carved["layout"]["macos_esp"]["start_sector"]
+        for edit, error in (
+            (lambda buf: struct.pack_into("<72s", buf, 18 * 128 + 56, "other".encode("utf-16-le")), "other"),
+            (lambda buf: struct.pack_into("<Q", buf, 17 * 128 + 32, esp_start + 1), "重叠"),
+            (lambda buf: struct.pack_into("<Q", buf, 15 * 128 + 40, 1 << 40), "超出"),
+            (lambda buf: struct.pack_into("<16s", buf, 16 * 128, CARVE.GUID_LINUX_FS.bytes_le), "类型"),
+            (lambda buf: struct.pack_into("<Q", buf, 32, 9), "REDLINE"),
+        ):
+            primary, _ = overlapping_pair(carved, edit=edit)
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                CARVE.clean_install_input(primary, CARVE.read_lun0_metadata(primary))
+
+    def test_inspect_lun0_and_probe_with_shared_data_partition(self) -> None:
+        from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt
+
+        server = _load("elden_shared_data_setup", "scripts/installer/elden_setup_server.py")
+        carved = carve_multiboot_gpt(
+            make_synthetic_stock_lun0_gpt(),
+            ["android", "macos"],
+            sizing=MultiBootSizing(android_gib=64, shared_gib=16),
+        )
+        total_sectors = carved["inspected"]["total_sectors"]
+        tail_off = total_sectors * TAB.SECTOR_BYTES - len(carved["backup_blob"])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            disk = root / "lun0"
+            cmd = root / "cmdline"
+            cmd.write_text("androidboot.slot_suffix=_a")
+
+            def write_pair(main: bytes, backup: bytes) -> None:
+                with disk.open("wb") as stream:
+                    stream.write(main)
+                    stream.seek(tail_off)
+                    stream.write(backup)
+
+            # 1. Modern shared_data (GUID_LINUX_FS): must not raise NameError and legacy_shared_data is False.
+            write_pair(carved["primary_blob"], carved["backup_blob"])
+            dev = TAB.inspect_lun0_device(disk)
+            self.assertFalse(dev["legacy_shared_data"])
+            self.assertTrue(dev["already_carved"])
+            probed = server.probe_tb322fc_device(
+                partlabel_dir=root / "labels", cmdline_path=cmd, lun0_dev=disk,
+                sda_size=root / "size", power_sysfs=root, fw_report_path=root / "report",
+            )
+            self.assertIsNone(probed["layout_error"])
+            self.assertFalse(probed["deep_only"])
+            self.assertEqual(probed["installed"]["layout"], "android-macos")
+
+            # 2. Legacy shared_data (GUID_MS_BASIC_DATA): must report legacy_shared_data=True cleanly.
+            shared = next(p for p in carved["inspected"]["partitions"] if p["name"] == "shared_data")
+            idx0 = shared["number"] - 1
+            legacy_main, legacy_tail = overlapping_pair(
+                carved,
+                extend_to=carved["inspected"]["partitions"][15]["last_lba"],
+                edit=lambda entries: entries.__setitem__(
+                    slice(idx0 * 128, idx0 * 128 + 16), CARVE.GUID_MS_BASIC_DATA.bytes_le
+                ),
+            )
+            write_pair(legacy_main, legacy_tail)
+            dev_legacy = TAB.inspect_lun0_device(disk)
+            self.assertTrue(dev_legacy["legacy_shared_data"])
 
     def test_android_data_confirmation_matches_partition_operation(self) -> None:
         server = _load("elden_setup_server", "scripts/installer/elden_setup_server.py")
@@ -602,626 +1314,304 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
-    def test_on_device_engine_e2e_install_update_reinstall_and_redlines(self) -> None:
-        """Full end-to-end test of elden_on_device_engine across install, update (rb=1738713600),
-        reinstall-macos, dynamic remote PREBUILT-SHA256SUMS refresh, real firmware resolution (zero mock),
-        active slot _b, Route 2 unlocked BL OEM-key stock boot, real LUN0 GPT carving, real GKI v4 AVB
-        signing, 96 MiB boot_{slot} readback, atomic ESP rollback, and fail-closed redline guards."""
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric import rsa
+    def test_on_device_engine_e2e_install_preflight_and_carve(self) -> None:
+        """E2E install mode: preflight failures abort before touching GPT/ESP, remote sums refresh,
+        real firmware resolution, LUN0 carve preserving sda1..sda15, GKI v4 AVB sign, and 5-arg progress_cb."""
+        eng_src = (REPO_ROOT / "scripts/installer/elden_on_device_engine.py").read_text(encoding="utf-8")
+        self.assertIn("mount_scratch", eng_src)
+        self.assertIn("up_tablet.SCRATCH", eng_src)
 
-        # Generate a real RSA-4096 test key and bind it to SIGN.EXPECTED_PUBKEY_SHA1 for synthetic test
-        priv_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
-        pem_bytes = priv_key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-        test_pk_sha1 = hashlib.sha1(SIGN.encode_avb_pubkey(priv_key.public_key())).hexdigest()
-        # Separate OEM key (simulating Lenovo .259/.358 stock boot != AOSP testkey)
-        oem_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+        with _OnDeviceE2EHarness() as h:
+            cfg_inst = h.make_cfg("install", "w-install")
+            ops_inst = h.make_ops(cfg_inst)
 
-        def build_synthetic_lun0_gpt(total_sectors: int = 123_500_000) -> tuple[bytes, int]:
-            """Create valid TB322FC 512 GB LUN0 primary GPT (24 KiB) matching boards/elden/board.toml."""
-            prot = CARVE.load_protected_contract(BOARD_PATH)
-            last_usable = total_sectors - 6
-            backup_lba = total_sectors - 1
-            num_entries = 128
-            entries = bytearray(4 * 4096)
-            disk_guid = uuid.UUID("11223344-5566-4777-8888-99AABBCCDDEE")
-            for idx, p in enumerate(prot):
-                entries[idx * 128 : (idx + 1) * 128] = CARVE._pack_entry(
-                    CARVE.GUID_BASIC_DATA,
-                    CARVE._deterministic_part_guid(disk_guid, p["name"], p["first"]),
-                    p["first"],
-                    p["last"],
-                    0,
-                    p["name"],
+            # Assembly preflight failure must leave GPT & ESP untouched
+            with mock.patch.object(ops_inst, "check_assembly", side_effect=FileNotFoundError("board.py")):
+                with self.assertRaisesRegex(FileNotFoundError, "board.py"):
+                    ENG.run_on_device_install(cfg_inst, ops=ops_inst)
+                self.assertEqual(ops_inst.formatted_esp, 0)
+                self.assertEqual(h.read_head(h.lun0_img, len(h.pri_gpt)), h.pri_gpt)
+
+            # Multiboot preflight failures (missing Android kernel / download error / missing stage0) must abort before GPT write
+            cfg_inst.layout = "android-macos"
+            with (
+                mock.patch.object(ENG, "resolve_android_boot_source", return_value=(None, "missing")),
+                self.assertRaisesRegex(RuntimeError, "未找到原厂安卓内核"),
+            ):
+                ENG.run_on_device_install(cfg_inst, ops=ops_inst)
+            with (
+                mock.patch.object(TAB, "download_and_verify_prebuilt", side_effect=OSError("download failed")),
+                self.assertRaisesRegex(OSError, "download failed"),
+            ):
+                ENG.run_on_device_install(cfg_inst, ops=ops_inst)
+            with self.assertRaisesRegex(FileNotFoundError, "stage0.bin"):
+                ENG.run_on_device_install(cfg_inst, ops=ops_inst)
+            self.assertEqual(ops_inst.formatted_esp, 0)
+            self.assertEqual(ops_inst.zeroed_nvram, 0)
+            self.assertEqual(h.read_head(h.lun0_img, len(h.pri_gpt)), h.pri_gpt)
+
+            # A TypeError raised INSIDE progress_cb must propagate immediately without silent retry
+            cb_calls = 0
+
+            def broken_progress_cb(step_idx: int, pct: int, eta_s: int, stage_pct: int, detail: str) -> None:
+                nonlocal cb_calls
+                cb_calls += 1
+                raise TypeError("internal callback bug")
+
+            cfg_inst.layout = "macos"
+            with self.assertRaisesRegex(TypeError, "internal callback bug"):
+                ENG.run_on_device_install(cfg_inst, progress_cb=broken_progress_cb, ops=ops_inst)
+            self.assertEqual(cb_calls, 1)
+
+            # Full E2E install with unified 5-argument progress_cb
+            prog_events: list[tuple[int, int, int, int, str]] = []
+            res_inst = ENG.run_on_device_install(
+                cfg_inst,
+                progress_cb=lambda s, p, e, sp, det: prog_events.append((s, p, e, sp, det)),
+                ops=ops_inst,
+            )
+            self.assertTrue(prog_events)
+            self.assertTrue(res_inst["ok"])
+            self.assertEqual(res_inst["slot"], "a")
+            self.assertTrue(res_inst["slot_marked"])
+            saved = TAB.load_resumable_state(h.esp_dir)
+            self.assertTrue(saved["slot_marked"])
+            self.assertEqual(saved["android_boot_source"], res_inst["android_boot_source"])
+            self.assertTrue(res_inst["boot_signed"])
+            self.assertEqual(res_inst["boot_header_version"], 4)
+            self.assertEqual(res_inst["rollback_index"], 0)
+            self.assertEqual(ops_inst.formatted_esp, 1)
+            self.assertEqual(ops_inst.zeroed_nvram, 1)
+            self.assertEqual(ops_inst.ro_calls[-1], True)
+            self.assertEqual(h.nvram_img.read_bytes()[:4096], b"\x00" * 4096)
+
+            # Verify sda1..sda15 100% byte-identical and sda17..sda19 carved cleanly
+            after_gpt = h.read_head(h.lun0_img, 6 * 4096)
+            self.assertEqual(after_gpt[2 * 4096 : 2 * 4096 + 15 * 128], h.orig_protected_bytes)
+            inspected = CARVE.inspect_lun0_gpt(after_gpt, board_toml=BOARD_PATH)
+            self.assertEqual(
+                [p["name"] for p in inspected["partitions"][15:19]],
+                ["userdata", "macos_esp", "macos_nvram", "macos"],
+            )
+            self.assertEqual((h.esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOTBIN-install")
+            self.assertTrue((h.esp_dir / "EFI/elden-installer/backup/boot_a_ref.img").is_file())
+            self.assertTrue((h.esp_dir / "EFI/elden-installer/backup/gpt_primary_orig.bin").is_file())
+            self.assertEqual(TAB.sha256_file(h.boot_a_img), res_inst["boot_a_sha256"])
+            self.assertTrue(SIGN.inspect_avb_boot(h.boot_a_img, expected_rollback_index=0)["passed"])
+
+    def test_on_device_engine_e2e_update_slot_b_and_unlocked_bl(self) -> None:
+        """E2E update mode: non-zero rollback inheritance, active slot _b isolation, and Route 2 unlocked BL."""
+        with _OnDeviceE2EHarness() as h:
+            h.seed_installed_macos()
+
+            # 1. Update with ZUXOS .073 / Android 16 rollback_index=1738713600
+            _make_e2e_signed_stock_boot(h.boot_a_img, h.priv_key, rollback_index=1738713600)
+            shutil.copyfile(h.boot_a_img, h.esp_dir / "EFI/elden-installer/backup/boot_a_ref.img")
+            gpt_before_upd = h.read_head(h.lun0_img, 6 * 4096)
+            cfg_upd = h.make_cfg("update", "w-update")
+            ops_upd = h.make_ops(cfg_upd)
+            res_upd = ENG.run_on_device_install(cfg_upd, ops=ops_upd)
+            self.assertTrue(res_upd["ok"])
+            self.assertEqual(res_upd["rollback_index"], 1738713600)
+            self.assertEqual(ops_upd.formatted_esp, 0)
+            self.assertEqual(h.read_head(h.lun0_img, 6 * 4096), gpt_before_upd)
+            self.assertEqual((h.esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOTBIN-update")
+            self.assertTrue(SIGN.inspect_avb_boot(h.boot_a_img, expected_rollback_index=1738713600)["passed"])
+
+            # 2. Active slot _b update must target boot_b only without touching boot_a
+            boot_a_before_b = TAB.sha256_file(h.boot_a_img)
+            _make_e2e_signed_stock_boot(h.boot_b_img, h.priv_key, rollback_index=0)
+            (h.esp_dir / "EFI/elden-installer/backup/boot_a_ref.img").unlink()
+            cfg_slot_b = h.make_cfg("update", "w-slot-b", cmdline=h.cmdline_b)
+            res_slot_b = ENG.run_on_device_install(cfg_slot_b, ops=h.make_ops(cfg_slot_b))
+            self.assertTrue(res_slot_b["ok"])
+            self.assertEqual(res_slot_b["slot"], "b")
+            self.assertFalse(res_slot_b["slot_marked"])
+            self.assertEqual(TAB.sha256_file(h.boot_a_img), boot_a_before_b)
+            self.assertEqual(TAB.sha256_file(h.boot_b_img), res_slot_b["boot_a_sha256"])
+            self.assertTrue(SIGN.inspect_avb_boot(h.boot_b_img, expected_rollback_index=0)["passed"])
+
+            # 3. OEM-key boot_a: locked BL must refuse, Route 2 unlocked BL succeeds with padded GKI v4
+            _make_e2e_signed_stock_boot(h.boot_a_img, h.oem_key, rollback_index=0)
+            (h.esp_dir / "EFI/elden-installer/backup/boot_a_ref.img").unlink(missing_ok=True)
+            cfg_oem_locked = h.make_cfg("update", "w-oem-locked", cmdline=h.cmdline_a)
+            with self.assertRaises(ValueError):
+                ENG.run_on_device_install(cfg_oem_locked, ops=h.make_ops(cfg_oem_locked))
+            cfg_oem_unlocked = h.make_cfg("update", "w-oem-unlocked", cmdline=h.cmdline_orange)
+            res_oem_u = ENG.run_on_device_install(cfg_oem_unlocked, ops=h.make_ops(cfg_oem_unlocked))
+            self.assertTrue(res_oem_u["ok"])
+            self.assertTrue(res_oem_u["unlocked"])
+            self.assertFalse(res_oem_u["boot_signed"])
+            self.assertEqual(res_oem_u["boot_header_version"], 4)
+            self.assertEqual(h.boot_a_img.stat().st_size, SIGN.PARTITION_BYTES)
+            self.assertTrue((cfg_oem_unlocked.work_root / "ram-backup/boot_oem_orig.img").is_file())
+
+    def test_on_device_engine_e2e_reinstall_and_redlines(self) -> None:
+        """E2E reinstall-macos & fail-closed redlines: metadata error, OnePlus ramoops, low battery, ESP rollback."""
+        with _OnDeviceE2EHarness() as h:
+            h.seed_installed_macos()
+            gpt_before = h.read_head(h.lun0_img, 6 * 4096)
+
+            # 1. Assembly metadata failure stops before publishing ESP or modifying boot_a
+            cfg_fail = h.make_cfg("reinstall-macos", "w-metadata-fail")
+            ops_fail = h.make_ops(cfg_fail)
+            boot_before = TAB.sha256_file(h.boot_a_img)
+            with (
+                mock.patch.object(ops_fail, "build_project_and_system", side_effect=OSError("metadata readback")),
+                mock.patch.object(ENG, "_atomic_write_esp_payload") as publish,
+                self.assertRaisesRegex(OSError, "metadata readback"),
+            ):
+                ENG.run_on_device_install(cfg_fail, ops=ops_fail)
+            publish.assert_not_called()
+            self.assertEqual(ops_fail.formatted_esp, 0)
+            self.assertEqual(ops_fail.zeroed_nvram, 0)
+            self.assertEqual(TAB.sha256_file(h.boot_a_img), boot_before)
+            self.assertTrue(ops_fail.ro_calls[-1])
+
+            # 2. Normal reinstall-macos preserves GPT and backup/boot_a_ref.img across ESP reformat
+            shutil.copyfile(h.boot_a_img, h.esp_dir / "EFI/elden-installer/backup/boot_a_ref.img")
+            cfg_re = h.make_cfg("reinstall-macos", "w-reinstall")
+            ops_re = h.make_ops(cfg_re)
+            res_re = ENG.run_on_device_install(cfg_re, ops=ops_re)
+            self.assertTrue(res_re["ok"])
+            self.assertEqual(ops_re.formatted_esp, 1)
+            self.assertEqual(h.read_head(h.lun0_img, 6 * 4096), gpt_before)
+            self.assertEqual((h.esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOTBIN-reinstall-macos")
+            self.assertTrue((h.esp_dir / "EFI/elden-installer/backup/boot_a_ref.img").is_file())
+
+            # 3. Pitfall #71 OnePlus ramoops (0xAFFF00000) aborts BEFORE writing boot_a
+            boot_before_fail = TAB.sha256_file(h.boot_a_img)
+            cfg_bad_shim = h.make_cfg("update", "w-bad-shim")
+            with self.assertRaises(ValueError):
+                ENG.run_on_device_install(cfg_bad_shim, ops=h.make_ops(cfg_bad_shim, bad_shim=True))
+            self.assertEqual(TAB.sha256_file(h.boot_a_img), boot_before_fail)
+
+            # 4. Low battery unplugged aborts at check stage before any write
+            (h.ps_dir / "usb/online").write_text("0\n")
+            (h.ps_dir / "bat/capacity").write_text("25\n")
+            cfg_low = h.make_cfg("update", "w-lowbat")
+            with self.assertRaises(RuntimeError):
+                ENG.run_on_device_install(cfg_low, ops=h.make_ops(cfg_low))
+
+            # 5. Atomic ESP rollback restores previous BOOT.BIN on mid-write failure
+            prev_boot_bin = (h.esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes()
+            with self.assertRaises(FileNotFoundError):
+                ENG._atomic_write_esp_payload(
+                    h.esp_dir,
+                    {
+                        "unixnu_efi": h.src_stage / "boot/UniXNU.efi",
+                        "boot_bin": h.root / "nonexistent-BOOT.BIN",
+                        "version_file": h.root / "nonexistent-VERSION",
+                        "scan_files": {},
+                    },
                 )
-            # sda16 userdata occupies remaining disk up to last_usable
-            entries[15 * 128 : 16 * 128] = CARVE._pack_entry(
-                CARVE.GUID_BASIC_DATA,
-                CARVE._deterministic_part_guid(disk_guid, "userdata", CARVE.USERDATA_FIRST_LBA),
-                CARVE.USERDATA_FIRST_LBA,
-                last_usable,
-                0,
-                "userdata",
-            )
-            ecrc = zlib.crc32(bytes(entries[: num_entries * 128])) & 0xFFFFFFFF
-            hdr_wo = struct.pack(
-                CARVE.GPT_HEADER_FMT,
-                b"EFI PART", 0x00010000, 92, 0, 0,
-                1, backup_lba, 6, last_usable, disk_guid.bytes_le,
-                2, num_entries, 128, ecrc,
-            )
-            hcrc = zlib.crc32(hdr_wo) & 0xFFFFFFFF
-            hdr_sec = (hdr_wo[:16] + struct.pack("<I", hcrc) + hdr_wo[20:]).ljust(4096, b"\x00")
-            mbr = bytearray(4096)
-            mbr[510:512] = b"\x55\xaa"
-            return bytes(mbr) + hdr_sec + bytes(entries), backup_lba - 4
-
-        def make_synthetic_raw_esp_boot(*, elden_ramoops: bool = True) -> bytes:
-            """Create a valid Android v2 raw boot image containing UEFI shim + ramoops constant."""
-            shim = bytearray(4096)
-            shim[:15] = b"UEFI SHIM armed"
-            shim[64:72] = SIGN.ELDEN_RAMOOPS_BASE_U64 if elden_ramoops else SIGN.ERHAI_RAMOOPS_BASE_U64
-            fv = b"_FVH" + b"\x00" * 4092
-            kernel = bytes(shim) + fv
-            hdr = bytearray(4096)
-            hdr[0:8] = b"ANDROID!"
-            struct.pack_into("<9I", hdr, 8, len(kernel), 0x8000, 0, 0x1000000, 0, 0xF00000, 0x100, 4096, 2)
-            struct.pack_into("<I", hdr, 1644, 1660)
-            return bytes(hdr) + kernel
-
-        def make_signed_stock_boot(path: Path, signing_key, rollback_index: int) -> None:
-            """Build a valid 96 MiB AVB-signed GKI v4 reference boot_{slot} with chosen key & rollback_index."""
-            raw = path.with_suffix(".raw")
-            kernel = bytearray(8192)
-            struct.pack_into("<IIQQQ", kernel, 0, 0xFA405A4D, 0x14000040, 0, len(kernel), 0xA)
-            kernel[56:60] = b"ARMd"
-            raw.write_bytes(BLD.write_gki_v4_boot(bytes(kernel)))
-            # Create minimal stock AVB image manually matching sign_boot's expected format
-            payload = raw.read_bytes()
-            orig_size = len(payload)
-            vb_off = SIGN.round_up(orig_size, 4096)
-            salt = b"\x11" * 32
-            desc_blob = (
-                SIGN.make_hash_desc("boot", payload, salt)
-                + SIGN.make_prop_desc("com.android.build.boot.os_version", "15")
-                + SIGN.make_prop_desc("com.android.build.boot.security_patch", "2025-12-01")
-            )
-            pk_blob = SIGN.encode_avb_pubkey(signing_key.public_key())
-            aux_raw = desc_blob + pk_blob
-            aux_sz = SIGN.round_up(len(aux_raw), 64)
-            aux = aux_raw.ljust(aux_sz, b"\0")
-            auth_sz = SIGN.round_up(32 + 512, 64)
-            header = struct.pack(
-                ">4sIIQQIQQQQQQQQQQQII48s80s",
-                b"AVB0", 1, 0, auth_sz, aux_sz, 2,
-                0, 32, 32, 512,
-                len(desc_blob), len(pk_blob), 0, 0,
-                0, len(desc_blob),
-                rollback_index, 0, 0,
-                b"avbtool 1.3.0".ljust(48, b"\0"), b"\0" * 80,
-            )
-            from cryptography.hazmat.primitives import hashes
-            from cryptography.hazmat.primitives.asymmetric import padding
-            signed_payload = header + aux
-            auth = (hashlib.sha256(signed_payload).digest() + signing_key.sign(signed_payload, padding.PKCS1v15(), hashes.SHA256())).ljust(auth_sz, b"\0")
-            vbmeta = header + auth + aux
-            footer = struct.pack(">4sIIQQQ28s", b"AVBf", 1, 0, orig_size, vb_off, len(vbmeta), b"\0" * 28)
-            out = bytearray(SIGN.PARTITION_BYTES)
-            out[:orig_size] = payload
-            out[vb_off : vb_off + len(vbmeta)] = vbmeta
-            out[-64:] = footer
-            path.write_bytes(out)
-            raw.unlink()
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            key_path = root / "test_aosp_key.pem"
-            key_path.write_bytes(pem_bytes)
-
-            # 1. Build compliant Plan A prebuilt dist served over a real local HTTP server
-            http_dir = root / "http-release"
-            http_dir.mkdir()
-            (http_dir / "adreno").mkdir()
-            src_stage = root / "prebuilt-src"
-            (src_stage / "boot").mkdir(parents=True)
-            (src_stage / "kernel").mkdir(parents=True)
-            (src_stage / "userland").mkdir(parents=True)
-            (src_stage / "boot/UniXNU.efi").write_bytes(b"MZ-UNIXNU-TEST")
-            (src_stage / "boot/erhai-esp.fd").write_bytes(b"FD-TEST")
-            (src_stage / "kernel/placeholder.o").write_bytes(b"OBJ-TEST")
-            (src_stage / "userland/helper.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-            PACK._pack_tar_zst([("UniXNU.efi", src_stage / "boot/UniXNU.efi", 0o644), ("erhai-esp.fd", src_stage / "boot/erhai-esp.fd", 0o644)], http_dir / "elden-prebuilt-boot.tar.zst")
-            PACK._pack_tar_zst([("native-kexts/placeholder.o", src_stage / "kernel/placeholder.o", 0o644)], http_dir / "elden-prebuilt-kernel.tar.zst")
-            PACK._pack_tar_zst([("utilities/install/helper.sh", src_stage / "userland/helper.sh", 0o755)], http_dir / "elden-prebuilt-userland.tar.zst")
-            manifest = {
-                "format": 1,
-                "board": "elden",
-                "profile": "gpu_touch_wifi_usb_s4b6b_dpuflip",
-                "upstream_commit": "deadbeef1234",
-                "archives": {
-                    k: {
-                        "filename": fn,
-                        "bytes": (http_dir / fn).stat().st_size,
-                        "sha256": PACK.sha256_file(http_dir / fn),
-                    }
-                    for k, fn in PACK.ARCHIVE_NAMES.items()
-                },
-            }
-            (http_dir / "prebuilt-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-            sums_lines = [
-                f"{PACK.sha256_file(http_dir / fn)}  {fn}"
-                for fn in ("prebuilt-manifest.json", *PACK.ARCHIVE_NAMES.values())
-            ]
-            # Live PREBUILT-SHA256SUMS is served on HTTP while embedded sums_path is STALE (tests Blocker #1 fix!)
-            (http_dir / "PREBUILT-SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
-            stale_sums_path = root / "STALE-PREBUILT-SHA256SUMS"
-            stale_sums_path.write_text(
-                "\n".join(f"{'0' * 64}  {fn}" for fn in ("prebuilt-manifest.json", *PACK.ARCHIVE_NAMES.values())) + "\n",
-                encoding="utf-8",
-            )
-
-            # 1b. Stage real synthetic TB322FC firmware + test elden_repo (ZERO firmware mocking!)
-            fw_dir = root / "elden_fw"
-            for sub in ("elden_gpu_fw", "elden_video_fw", "elden_audio_fw", "elden_touch_fw", "elden_wifi_fw"):
-                (fw_dir / sub).mkdir(parents=True)
-            fw_blobs = {
-                "elden_gpu_fw/gen80000_zap.mbn": b"Z" * 12088,
-                "elden_gpu_fw/gen80000_gmu.bin": b"G" * 8192,
-                "elden_video_fw/vpu35_4v.mbn": b"V" * 2392776,
-                "elden_audio_fw/aw882xx_acf.bin": b"A" * 1792,
-                "elden_touch_fw/novatek_ts_csot_3k_fw.bin": b"T" * 20000,
-                "elden_wifi_fw/amss20.bin": b"M" * 1_050_000,
-                "elden_wifi_fw/phy_ucode20.elf": b"P" * 5000,
-                "elden_wifi_fw/aux_ucode20.elf": b"X" * 5000,
-                "elden_wifi_fw/bdwlan.elf": b"B" * 20000,
-                "elden_wifi_fw/regdb.bin": b"R" * 2000,
-                "elden_wifi_fw/qdss_trace_config_v2.cfg": b"Q" * 200,
-            }
-            for rel, data in fw_blobs.items():
-                (fw_dir / rel).write_bytes(data)
-            sqe_blob = b"S" * 111892
-            aqe_blob = b"E" * 25340
-            (http_dir / "adreno/gen80000_sqe.fw").write_bytes(sqe_blob)
-            (http_dir / "adreno/gen80000_aqe.fw").write_bytes(aqe_blob)
-
-            def _h(b: bytes) -> str:
-                return hashlib.sha256(b).hexdigest()
-
-            test_repo = root / "test-elden-repo"
-            (test_repo / "config").mkdir(parents=True)
-            (test_repo / "boards").symlink_to(REPO_ROOT / "boards")
-            (test_repo / "scripts").symlink_to(REPO_ROOT / "scripts")
-            # Patch firmware digests in synthetic elden_config.toml to match synthetic blobs
-            cfg_text = CONFIG_PATH.read_text(encoding="utf-8")
-            repls = {
-                CFG["firmware"]["zap_mbn_sha256"]: _h(fw_blobs["elden_gpu_fw/gen80000_zap.mbn"]),
-                CFG["firmware"]["vpu35_mbn_sha256"]: _h(fw_blobs["elden_video_fw/vpu35_4v.mbn"]),
-                CFG["firmware"]["aw88461_acf_sha256"]: _h(fw_blobs["elden_audio_fw/aw882xx_acf.bin"]),
-                CFG["firmware"]["gmu_bin_sha256"]: _h(fw_blobs["elden_gpu_fw/gen80000_gmu.bin"]),
-                CFG["firmware"]["sqe_fw_sha256"]: _h(sqe_blob),
-                CFG["firmware"]["aqe_fw_sha256"]: _h(aqe_blob),
-                CFG["firmware"]["touch_fw_sha256"]: _h(fw_blobs["elden_touch_fw/novatek_ts_csot_3k_fw.bin"]),
-                CFG["firmware"]["wifi_amss_sha256"]: _h(fw_blobs["elden_wifi_fw/amss20.bin"]),
-                CFG["firmware"]["wifi_phy_ucode_sha256"]: _h(fw_blobs["elden_wifi_fw/phy_ucode20.elf"]),
-                CFG["firmware"]["wifi_aux_ucode_sha256"]: _h(fw_blobs["elden_wifi_fw/aux_ucode20.elf"]),
-                CFG["firmware"]["wifi_bdwlan_sha256"]: _h(fw_blobs["elden_wifi_fw/bdwlan.elf"]),
-                CFG["firmware"]["wifi_regdb_sha256"]: _h(fw_blobs["elden_wifi_fw/regdb.bin"]),
-                CFG["firmware"]["wifi_qdss_sha256"]: _h(fw_blobs["elden_wifi_fw/qdss_trace_config_v2.cfg"]),
-            }
-            for old_h, new_h in repls.items():
-                cfg_text = cfg_text.replace(old_h, new_h)
-            (test_repo / "config/elden_config.toml").write_text(cfg_text, encoding="utf-8")
-
-            # Verify ext4 scratch-on-macos-tail is wired in DeviceOps.build_project_and_system (Blocker #3)
-            eng_src = (REPO_ROOT / "scripts/installer/elden_on_device_engine.py").read_text(encoding="utf-8")
-            self.assertIn("mount_scratch", eng_src)
-            self.assertIn("up_tablet.SCRATCH", eng_src)
-
-            class QuietHandler(http.server.SimpleHTTPRequestHandler):
-                def __init__(self, *a, **kw):
-                    super().__init__(*a, directory=str(http_dir), **kw)
-
-                def log_message(self, fmt, *a):
-                    pass
-
-            httpd = socketserver.TCPServer(("127.0.0.1", 0), QuietHandler)
-            port = httpd.server_address[1]
-            http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-            http_thread.start()
-
-            try:
-                # 2. Synthetic LUN0 sparse disk file (exact 512 GB GPT geometry at LBA 0..5 + backup LBA)
-                lun0_img = root / "lun0.img"
-                pri_gpt, bak_start_lba = build_synthetic_lun0_gpt()
-                with lun0_img.open("wb") as f:
-                    f.write(pri_gpt)
-                    f.seek(bak_start_lba * 4096)
-                    f.write(pri_gpt[8192:])
-                    tail = bytearray(pri_gpt[4096:8192])
-                    struct.pack_into("<QQ", tail, 24, bak_start_lba + 4, 1)
-                    struct.pack_into("<Q", tail, 72, bak_start_lba)
-                    struct.pack_into("<I", tail, 16, 0)
-                    struct.pack_into("<I", tail, 16, zlib.crc32(tail[:92]))
-                    f.write(tail)
-                orig_protected_bytes = pri_gpt[2 * 4096 : 2 * 4096 + 15 * 128]
-
-                # 3. Synthetic partlabel_dir (boot_a, boot_b), nvram (8 MiB), ESP, power sysfs, fw report
-                pl_dir = root / "partlabels"
-                pl_dir.mkdir()
-                boot_a_img = pl_dir / "boot_a"
-                boot_b_img = pl_dir / "boot_b"
-                make_signed_stock_boot(boot_a_img, priv_key, rollback_index=0)
-                make_signed_stock_boot(boot_b_img, priv_key, rollback_index=0)
-                cmdline_a = root / "abl-cmdline-a"
-                cmdline_a.write_text("androidboot.slot_suffix=_a androidboot.verifiedbootstate=green\n")
-                cmdline_b = root / "abl-cmdline-b"
-                cmdline_b.write_text("androidboot.slot_suffix=_b androidboot.verifiedbootstate=green\n")
-                cmdline_orange = root / "abl-cmdline-orange"
-                cmdline_orange.write_text("androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.flash.locked=0\n")
-
-                nvram_img = root / "nvram.img"
-                nvram_img.write_bytes(b"\xAA" * (8 * 1024 * 1024))
-                esp_dir = root / "esp_fs"
-                esp_dir.mkdir()
-                ps_dir = root / "power_supply"
-                (ps_dir / "bat").mkdir(parents=True)
-                (ps_dir / "bat/type").write_text("Battery\n")
-                (ps_dir / "bat/capacity").write_text("88\n")
-                (ps_dir / "usb").mkdir(parents=True)
-                (ps_dir / "usb/type").write_text("USB_PD\n")
-                (ps_dir / "usb/online").write_text("1\n")
-                fw_report = root / "fw-extract.json"
-                fw_report.write_text(json.dumps({"ok": True, "files": [{"found": True}] * 14}) + "\n")
-
-                class SyntheticOps(ENG.DeviceOps):
-                    def __init__(self, cfg, esp_root: Path, *, bad_shim: bool = False):
-                        super().__init__(cfg)
-                        self.esp_root = esp_root
-                        self.bad_shim = bad_shim
-                        self.formatted_esp = 0
-                        self.zeroed_nvram = 0
-                        self.ro_calls: list[bool] = []
-                        self.last_verified_fw: dict[str, Path] = {}
-
-                    def check_assembly(self) -> None:
-                        pass
-
-                    def set_lun0_ro(self, readonly: bool) -> None:
-                        self.ro_calls.append(readonly)
-
-                    def refresh_partlabels(self) -> None:
-                        pass
-
-                    def format_esp_fat32(self) -> None:
-                        self.formatted_esp += 1
-                        if self.esp_root.exists():
-                            shutil.rmtree(self.esp_root)
-                        self.esp_root.mkdir(parents=True)
-
-                    def zero_nvram(self) -> None:
-                        self.zeroed_nvram += 1
-                        super().zero_nvram()
-
-                    @contextmanager
-                    def mount_esp(self, *, writable: bool = False):
-                        self.esp_root.mkdir(parents=True, exist_ok=True)
-                        yield self.esp_root
-
-                    def build_project_and_system(self, *, mode, hydrated_out, verified_fw, recipe_toml, downloads_dir, work_dir, esp_scan_dir, progress_cb):
-                        # Verify prebuilt archives were hydrated from HTTP AND real firmware resolver delivered all 13 blobs!
-                        assert (hydrated_out / "UniXNU.efi").is_file()
-                        assert (hydrated_out / "erhai-esp.fd").is_file()
-                        assert len(verified_fw) == 13
-                        assert "Library/Firmware/Adreno830/gen80000_sqe.fw" in verified_fw
-                        assert "Library/Firmware/Adreno830/gen80000_aqe.fw" in verified_fw
-                        self.last_verified_fw = dict(verified_fw)
-                        out_d = work_dir / "assembled"
-                        out_d.mkdir(parents=True, exist_ok=True)
-                        raw_boot = out_d / "boot-elden-esp-raw.img"
-                        raw_boot.write_bytes(make_synthetic_raw_esp_boot(elden_ramoops=not self.bad_shim))
-                        boot_bin = out_d / "BOOT.BIN"
-                        boot_bin.write_bytes(f"BOOTBIN-{mode}".encode())
-                        ver_f = out_d / "VERSION"
-                        ver_f.write_text(json.dumps({"disk_bytes": 1 << 30, "mode": mode}) + "\n")
-                        scan_disk = out_d / "disk.json"
-                        scan_disk.write_text('{"main":{"volumes":[{"role":1,"uuid":"AAA"}]}}\n')
-                        scan_inv = out_d / "root-inventory.json"
-                        scan_inv.write_text('{"records":[]}\n')
-                        scan_tc = out_d / "apple.trustcache"
-                        scan_tc.write_bytes(b"TC")
-                        if mode == "update":
-                            assert esp_scan_dir is not None and (esp_scan_dir / "disk.json").is_file()
-                        progress_cb(3, 85, 20)
-                        return {
-                            "boot_bin": boot_bin,
-                            "raw_esp_boot": raw_boot,
-                            "unixnu_efi": hydrated_out / "UniXNU.efi",
-                            "version_file": ver_f,
-                            "scan_files": {
-                                "disk.json": scan_disk,
-                                "root-inventory.json": scan_inv,
-                                "apple.trustcache": scan_tc,
-                                "recipe.toml": recipe_toml,
-                            },
-                        }
-
-                # The upstream helper reserves installer-hold for a damaged GPT.
-                slot_tool = root / "fake-up/tools/installer/boot_slot.py"
-                slot_tool.parent.mkdir(parents=True)
-                slot_tool.write_text(
-                    "from pathlib import Path\n"
-                    "root = Path(__file__).resolve().parents[3]\n"
-                    "assert not (root / 'installer-hold').exists()\n"
-                    "assert (root / 'elden-installer-busy').is_file()\n"
-                    "print('boot_a marked as started successfully in both copies of the GPT')\n"
+            self.assertEqual((h.esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes(), prev_boot_bin)
+            fresh = h.root / "empty-esp"
+            with self.assertRaises(FileNotFoundError):
+                ENG._atomic_write_esp_payload(
+                    fresh,
+                    {
+                        "unixnu_efi": h.src_stage / "boot/UniXNU.efi",
+                        "boot_bin": h.root / "missing-BOOT.BIN",
+                        "version_file": h.root / "missing-VERSION",
+                    },
                 )
+            self.assertFalse(any(p.is_file() for p in fresh.rglob("*")))
 
-                def make_cfg(mode: str, work_sub: str, *, cmdline: Path = cmdline_a, unlocked: bool | None = None) -> ENG.EngineConfig:
-                    return ENG.EngineConfig(
-                        mode=mode,
-                        layout="macos",
-                        region="zh_CN",
-                        account={"user": "alice", "password": "secret"},
-                        release_source=f"http://127.0.0.1:{port}",
-                        upstream_adreno_source=f"http://127.0.0.1:{port}/adreno",
-                        unlocked=unlocked,
-                        lun0_dev=lun0_img,
-                        lun4_dev=root / "lun4.img",
-                        userdata_dev=root / "userdata.img",
-                        partlabel_dir=pl_dir,
-                        cmdline_path=cmdline,
-                        esp_dev=esp_dir,
-                        nvram_dev=nvram_img,
-                        macos_dev=root / "macos.img",
-                        power_sysfs=ps_dir,
-                        fw_dir=fw_dir,
-                        fw_report=fw_report,
-                        prebuilt_sums=stale_sums_path,  # Intentionally stale to prove remote sums refresh!
-                        aosp_testkey=key_path,
-                        elden_repo=test_repo,
-                        upstream_repo=root / "fake-up",
-                        work_root=root / work_sub,
-                        installer_hold_path=root / ENG.DEFAULT_INSTALLER_HOLD.name,
-                        installer_active_path=root / ENG.DEFAULT_INSTALLER_ACTIVE.name,
+    def test_on_device_engine_e2e_multiboot_triple_and_overlap_guard(self) -> None:
+        """E2E Stage 0 triple-boot on slot B: unconfirmed overlap blocked, confirmed clean/update/reinstall preserve menu."""
+        from multiboot import boot_hook_elden, menu_builder
+
+        with _OnDeviceE2EHarness() as h:
+            make_gpt4(h.root / "lun4.img", "b")
+            _make_e2e_signed_stock_boot(h.boot_b_img, h.priv_key, rollback_index=1738713600)
+            hydrate = PACK.hydrate_prebuilt
+
+            def hydrate_triple(src, dest, config):
+                hydrate(src, dest, config)
+                shim = make_synthetic_bootshim()
+                (dest / "boot-inputs").mkdir(exist_ok=True)
+                (dest / "boot-inputs/esp-shim.bin").write_bytes(shim[:4096])
+                (dest / "erhai-esp.fd").write_bytes(shim[4096:])
+                (dest / "stage0.bin").write_bytes(make_synthetic_stage0())
+                (dest / "Ext4Dxe.efi").write_bytes(b"EXT4")
+
+            menu = h.esp_dir / "EFI/UniXNU/unixnu.toml"
+            custom = menu_builder.generate_multiboot_unixnu_toml(
+                ("macos", "linux", "android"), default="linux", timeout=7, lang="zh",
+            )
+            boot_a_before = TAB.sha256_file(h.boot_a_img)
+            overlap_main, overlap_tail = overlapping_pair(
+                CARVE.carve_lun0_gpt(h.pri_gpt), extend_to=CARVE.USERDATA_FIRST_LBA + (1 << 18),
+            )
+            with h.lun0_img.open("r+b") as f:
+                f.write(overlap_main)
+                f.seek(h.bak_start_lba * 4096)
+                f.write(overlap_tail)
+
+            for mode in ("install", "update", "reinstall-macos", "deep-clean-install"):
+                stale = h.make_cfg(mode, "w-unconfirmed", cmdline=h.cmdline_b)
+                if mode == "deep-clean-install":
+                    stale.confirmed_gpt_digest = "0" * 64
+                with self.assertRaisesRegex(ValueError, "重叠"):
+                    ENG.run_on_device_install(stale, ops=h.make_ops(stale))
+
+            with (
+                mock.patch.object(PACK, "hydrate_prebuilt", side_effect=hydrate_triple),
+                mock.patch.object(boot_hook_elden, "_load_sign_module", return_value=SIGN),
+                mock.patch.object(_SyntheticE2EOps, "install_linux", return_value={"ok": True}) as install_linux,
+            ):
+                for mode in ("deep-clean-install", "install", "update", "reinstall-macos"):
+                    cfg = h.make_cfg(mode, "w-triple", cmdline=h.cmdline_b)
+                    fresh = mode in ("install", "deep-clean-install")
+                    cfg.layout = "android-linux-macos" if fresh else "android-macos"
+                    cfg.android_gib = 240
+                    cfg.linux_gib = 40
+                    if fresh:
+                        source = (overlap_main, overlap_tail)
+                        if mode == "deep-clean-install":
+                            source = overlapping_pair(
+                                CARVE.carve_lun0_gpt(h.pri_gpt),
+                                edit=lambda buf: struct.pack_into(
+                                    "<72s", buf, 18 * 128 + 56, "other".encode("utf-16-le")
+                                ),
+                            )
+                        with h.lun0_img.open("r+b") as f:
+                            f.write(source[0])
+                            f.seek(h.bak_start_lba * 4096)
+                            f.write(source[1])
+                        cfg.userdata_dev.write_bytes(b"old data")
+                        cfg.confirmed_gpt_digest = hashlib.sha256(b"".join(source)).hexdigest()
+                    result = ENG.run_on_device_install(cfg, ops=h.make_ops(cfg))
+                    if fresh:
+                        self.assertTrue(result["linux_installed"])
+                        folder = "overlap-diagnosis" if mode == "install" else "deep-clean-diagnosis"
+                        saved_pair = h.esp_dir / ENG.BACKUP_REL / folder
+                        self.assertEqual((saved_pair / "gpt_primary_orig.bin").read_bytes(), source[0])
+                        self.assertEqual((saved_pair / "gpt_backup_orig.bin").read_bytes(), source[1])
+                        self.assertEqual(cfg.userdata_dev.read_bytes(), bytes(8))
+                    self.assertTrue(result["multiboot_stage0_used"])
+                    slot_b_ref = h.esp_dir / "EFI/elden-installer/backup/boot_b_ref.img"
+                    self.assertEqual(
+                        TAB.load_resumable_state(h.esp_dir)["android_ref_sha256"],
+                        TAB.sha256_file(slot_b_ref),
                     )
+                    self.assertEqual(result["slot"], "b")
+                    self.assertEqual(result["rollback_index"], 1738713600)
+                    self.assertEqual(result["layout"], "android-linux-macos")
+                    self.assertEqual(TAB.sha256_file(h.boot_a_img), boot_a_before)
+                    self.assertEqual((menu.parent / "Ext4Dxe.efi").read_bytes(), b"EXT4")
+                    if fresh:
+                        self.assertIn("linux", menu_builder.validate_unixnu_toml(menu.read_text())["summary"]["os_ids"])
+                        menu.write_text(custom)
+                    else:
+                        self.assertEqual(menu.read_text(), custom)
+                        self.assertEqual(result["android_boot_source"], "esp_backup")
+                self.assertEqual(install_linux.call_count, 2)
 
-                with (
-                    mock.patch.object(SIGN, "EXPECTED_PUBKEY_SHA1", test_pk_sha1),
-                    mock.patch.object(PACK, "verify_prebuilt_dist", return_value=[]),
-                    mock.patch.object(ENG, "_load_mod", side_effect=lambda name, path: (
-                        PACK if name == "elden_pack_prebuilt" else _load(name, str(path.resolve().relative_to(REPO_ROOT)))
-                    )),
-                    mock.patch.object(TAB, "_load_module", side_effect=lambda name, path: (
-                        SIGN if name == "elden_sign_boot"
-                        else (CARVE if name == "elden_gpt_carve" else PACK)
-                    )),
-                ):
-                    # A. E2E `install` mode: dynamic remote sums refresh + real firmware resolver + GPT carve + GKI v4 sign
-                    prog_events: list[tuple[int, int, int]] = []
-                    cfg_inst = make_cfg("install", "w-install")
-                    ops_inst = SyntheticOps(cfg_inst, esp_dir)
-                    with mock.patch.object(ops_inst, "check_assembly", side_effect=FileNotFoundError("board.py")):
-                        with self.assertRaisesRegex(FileNotFoundError, "board.py"):
-                            ENG.run_on_device_install(cfg_inst, ops=ops_inst)
-                        self.assertEqual(ops_inst.formatted_esp, 0)
-                        with lun0_img.open("rb") as disk:
-                            self.assertEqual(disk.read(len(pri_gpt)), pri_gpt)
-                    cfg_inst.layout = "android-macos"
-                    with (
-                        mock.patch.object(ENG, "resolve_android_boot_source", return_value=(None, "missing")),
-                        self.assertRaisesRegex(RuntimeError, "未找到原厂安卓内核"),
-                    ):
-                        ENG.run_on_device_install(cfg_inst, ops=ops_inst)
-                    with (
-                        mock.patch.object(TAB, "download_and_verify_prebuilt", side_effect=OSError("download failed")),
-                        self.assertRaisesRegex(OSError, "download failed"),
-                    ):
-                        ENG.run_on_device_install(cfg_inst, ops=ops_inst)
-                    with self.assertRaisesRegex(FileNotFoundError, "stage0.bin"):
-                        ENG.run_on_device_install(cfg_inst, ops=ops_inst)
-                    self.assertEqual(ops_inst.formatted_esp, 0)
-                    self.assertEqual(ops_inst.zeroed_nvram, 0)
-                    with lun0_img.open("rb") as disk:
-                        self.assertEqual(disk.read(len(pri_gpt)), pri_gpt)
-                    cfg_inst.layout = "macos"
-                    res_inst = ENG.run_on_device_install(cfg_inst, progress_cb=lambda s, p, e: prog_events.append((s, p, e)), ops=ops_inst)
-                    self.assertTrue(res_inst["ok"])
-                    self.assertEqual(res_inst["slot"], "a")
-                    self.assertTrue(res_inst["slot_marked"])
-                    saved = TAB.load_resumable_state(esp_dir)
-                    self.assertTrue(saved["slot_marked"])
-                    self.assertEqual(saved["android_boot_source"], res_inst["android_boot_source"])
-                    self.assertTrue(res_inst["boot_signed"])
-                    self.assertEqual(res_inst["boot_header_version"], 4)  # Pitfall #70 auto-repacked v2 -> GKI v4!
-                    self.assertEqual(res_inst["rollback_index"], 0)
-                    self.assertEqual(ops_inst.formatted_esp, 1)
-                    self.assertEqual(ops_inst.zeroed_nvram, 1)
-                    self.assertEqual(ops_inst.ro_calls[-1], True)  # LUN0 re-locked RO on exit
-                    self.assertEqual(nvram_img.read_bytes()[:4096], b"\x00" * 4096)
-                    def read_head(path: Path, n: int) -> bytes:
-                        with path.open("rb") as fh:
-                            return fh.read(n)
-
-                    # Verify sda1..sda15 100% byte-identical and sda17..sda19 carved cleanly!
-                    after_gpt = read_head(lun0_img, 6 * 4096)
-                    self.assertEqual(after_gpt[2 * 4096 : 2 * 4096 + 15 * 128], orig_protected_bytes)
-                    inspected = CARVE.inspect_lun0_gpt(after_gpt, board_toml=BOARD_PATH)
-                    self.assertEqual([p["name"] for p in inspected["partitions"][15:19]], ["userdata", "macos_esp", "macos_nvram", "macos"])
-                    # Verify ESP files & backups & boot_a AVB integrity
-                    self.assertEqual((esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOTBIN-install")
-                    self.assertTrue((esp_dir / "EFI/elden-installer/backup/boot_a_ref.img").is_file())
-                    self.assertTrue((esp_dir / "EFI/elden-installer/backup/gpt_primary_orig.bin").is_file())
-                    self.assertEqual(TAB.sha256_file(boot_a_img), res_inst["boot_a_sha256"])
-                    self.assertTrue(SIGN.inspect_avb_boot(boot_a_img, expected_rollback_index=0)["passed"])
-
-                    # B. E2E `update` mode simulating ZUXOS .073 / Android 16 rollback_index=1738713600!
-                    make_signed_stock_boot(boot_a_img, priv_key, rollback_index=1738713600)
-                    shutil.copyfile(boot_a_img, esp_dir / "EFI/elden-installer/backup/boot_a_ref.img")
-                    gpt_before_upd = read_head(lun0_img, 6 * 4096)
-                    cfg_upd = make_cfg("update", "w-update")
-                    ops_upd = SyntheticOps(cfg_upd, esp_dir)
-                    res_upd = ENG.run_on_device_install(cfg_upd, ops=ops_upd)
-                    self.assertTrue(res_upd["ok"])
-                    self.assertEqual(res_upd["rollback_index"], 1738713600)
-                    self.assertEqual(ops_upd.formatted_esp, 0)  # update NEVER formats ESP
-                    self.assertEqual(read_head(lun0_img, 6 * 4096), gpt_before_upd)  # update NEVER touches GPT
-                    self.assertEqual((esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOTBIN-update")
-                    self.assertTrue(SIGN.inspect_avb_boot(boot_a_img, expected_rollback_index=1738713600)["passed"])
-
-                    # B2. Active slot `_b` test (Blocker #5): OTA-updated tablet booted on slot _b flashes boot_b!
-                    boot_a_before_b = TAB.sha256_file(boot_a_img)
-                    make_signed_stock_boot(boot_b_img, priv_key, rollback_index=0)
-                    (esp_dir / "EFI/elden-installer/backup/boot_a_ref.img").unlink()
-                    cfg_slot_b = make_cfg("update", "w-slot-b", cmdline=cmdline_b)
-                    res_slot_b = ENG.run_on_device_install(cfg_slot_b, ops=SyntheticOps(cfg_slot_b, esp_dir))
-                    self.assertTrue(res_slot_b["ok"])
-                    self.assertEqual(res_slot_b["slot"], "b")
-                    self.assertFalse(res_slot_b["slot_marked"])
-                    self.assertEqual(TAB.sha256_file(boot_a_img), boot_a_before_b)  # boot_a untouched
-                    self.assertEqual(TAB.sha256_file(boot_b_img), res_slot_b["boot_a_sha256"])
-                    self.assertTrue(SIGN.inspect_avb_boot(boot_b_img, expected_rollback_index=0)["passed"])
-
-                    # B3. Route 2 Unlocked BL with OEM-key stock boot_a (Blocker #6):
-                    # Locked BL MUST refuse OEM-key boot_a; Unlocked BL MUST succeed with padded GKI v4 boot_a!
-                    make_signed_stock_boot(boot_a_img, oem_key, rollback_index=0)
-                    (esp_dir / "EFI/elden-installer/backup/boot_a_ref.img").unlink(missing_ok=True)
-                    cfg_oem_locked = make_cfg("update", "w-oem-locked", cmdline=cmdline_a)
-                    with self.assertRaises(ValueError):
-                        ENG.run_on_device_install(cfg_oem_locked, ops=SyntheticOps(cfg_oem_locked, esp_dir))
-                    cfg_oem_unlocked = make_cfg("update", "w-oem-unlocked", cmdline=cmdline_orange)
-                    res_oem_u = ENG.run_on_device_install(cfg_oem_unlocked, ops=SyntheticOps(cfg_oem_unlocked, esp_dir))
-                    self.assertTrue(res_oem_u["ok"])
-                    self.assertTrue(res_oem_u["unlocked"])
-                    self.assertFalse(res_oem_u["boot_signed"])
-                    self.assertEqual(res_oem_u["boot_header_version"], 4)
-                    self.assertEqual(boot_a_img.stat().st_size, SIGN.PARTITION_BYTES)
-                    self.assertTrue((cfg_oem_unlocked.work_root / "ram-backup/boot_oem_orig.img").is_file())
-                    # Restore testkey-signed boot_a for remaining tests
-                    make_signed_stock_boot(boot_a_img, priv_key, rollback_index=0)
-
-                    # A metadata failure during assembly must stop before publishing the new ESP or boot image.
-                    cfg_fail = make_cfg("reinstall-macos", "w-metadata-fail")
-                    ops_fail = SyntheticOps(cfg_fail, esp_dir)
-                    boot_before = TAB.sha256_file(boot_a_img)
-                    with (
-                        mock.patch.object(ops_fail, "build_project_and_system", side_effect=OSError("metadata readback")),
-                        mock.patch.object(ENG, "_atomic_write_esp_payload") as publish,
-                        self.assertRaisesRegex(OSError, "metadata readback"),
-                    ):
-                        ENG.run_on_device_install(cfg_fail, ops=ops_fail)
-                    publish.assert_not_called()
-                    self.assertEqual(ops_fail.formatted_esp, 0)
-                    self.assertEqual(ops_fail.zeroed_nvram, 0)
-                    self.assertEqual(TAB.sha256_file(boot_a_img), boot_before)
-                    self.assertTrue(ops_fail.ro_calls[-1])
-
-                    # C. E2E `reinstall-macos` mode: preserves GPT & backup/boot_a_ref.img across ESP reformat
-                    shutil.copyfile(boot_a_img, esp_dir / "EFI/elden-installer/backup/boot_a_ref.img")
-                    cfg_re = make_cfg("reinstall-macos", "w-reinstall")
-                    ops_re = SyntheticOps(cfg_re, esp_dir)
-                    res_re = ENG.run_on_device_install(cfg_re, ops=ops_re)
-                    self.assertTrue(res_re["ok"])
-                    self.assertEqual(ops_re.formatted_esp, 1)
-                    self.assertEqual(read_head(lun0_img, 6 * 4096), gpt_before_upd)
-                    self.assertEqual((esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOTBIN-reinstall-macos")
-                    self.assertTrue((esp_dir / "EFI/elden-installer/backup/boot_a_ref.img").is_file())
-
-                    # D. Fail-closed redline 1: Pitfall #71 OnePlus ramoops (0xAFFF00000) MUST abort BEFORE writing boot_a!
-                    boot_before_fail = TAB.sha256_file(boot_a_img)
-                    cfg_bad_shim = make_cfg("update", "w-bad-shim")
-                    with self.assertRaises(ValueError):
-                        ENG.run_on_device_install(cfg_bad_shim, ops=SyntheticOps(cfg_bad_shim, esp_dir, bad_shim=True))
-                    self.assertEqual(TAB.sha256_file(boot_a_img), boot_before_fail)
-
-                    # A real Stage 0 image for slot B, followed by updates and reinstallation.
-                    from test_multiboot_toolkit import make_synthetic_bootshim, make_synthetic_stage0
-                    from multiboot import boot_hook_elden, menu_builder
-
-                    make_gpt4(root / "lun4.img", "b")
-                    make_signed_stock_boot(boot_b_img, priv_key, rollback_index=1738713600)
-                    hydrate = PACK.hydrate_prebuilt
-
-                    def hydrate_triple(src, dest, config):
-                        hydrate(src, dest, config)
-                        shim = make_synthetic_bootshim()
-                        (dest / "boot-inputs").mkdir(exist_ok=True)
-                        (dest / "boot-inputs/esp-shim.bin").write_bytes(shim[:4096])
-                        (dest / "erhai-esp.fd").write_bytes(shim[4096:])
-                        (dest / "stage0.bin").write_bytes(make_synthetic_stage0())
-                        (dest / "Ext4Dxe.efi").write_bytes(b"EXT4")
-
-                    menu = esp_dir / "EFI/UniXNU/unixnu.toml"
-                    custom = menu_builder.generate_multiboot_unixnu_toml(
-                        ("macos", "linux", "android"), default="linux", timeout=7, lang="zh",
-                    )
-                    boot_a_before = TAB.sha256_file(boot_a_img)
-                    with (
-                        mock.patch.object(PACK, "hydrate_prebuilt", side_effect=hydrate_triple),
-                        mock.patch.object(boot_hook_elden, "_load_sign_module", return_value=SIGN),
-                        mock.patch.object(SyntheticOps, "install_linux", return_value={"ok": True}) as install_linux,
-                    ):
-                        for mode in ("install", "update", "reinstall-macos"):
-                            cfg = make_cfg(mode, "w-triple", cmdline=cmdline_b)
-                            cfg.layout = "android-linux-macos" if mode == "install" else "android-macos"
-                            cfg.android_gib = 240
-                            cfg.linux_gib = 40
-                            result = ENG.run_on_device_install(cfg, ops=SyntheticOps(cfg, esp_dir))
-                            self.assertTrue(result["multiboot_stage0_used"])
-                            slot_b_ref = esp_dir / "EFI/elden-installer/backup/boot_b_ref.img"
-                            self.assertEqual(TAB.load_resumable_state(esp_dir)["android_ref_sha256"],
-                                             TAB.sha256_file(slot_b_ref))
-                            self.assertEqual(result["slot"], "b")
-                            self.assertEqual(result["rollback_index"], 1738713600)
-                            self.assertEqual(result["layout"], "android-linux-macos")
-                            self.assertEqual(TAB.sha256_file(boot_a_img), boot_a_before)
-                            self.assertEqual((menu.parent / "Ext4Dxe.efi").read_bytes(), b"EXT4")
-                            if mode == "install":
-                                self.assertIn("linux", menu_builder.validate_unixnu_toml(menu.read_text())["summary"]["os_ids"])
-                                menu.write_text(custom)
-                            else:
-                                self.assertEqual(menu.read_text(), custom)
-                                self.assertEqual(result["android_boot_source"], "esp_backup")
-                        install_linux.assert_called_once()
-
-                    # An earlier update may have saved a dual menu on a triple disk.
-                    menu.write_text(menu_builder.generate_multiboot_unixnu_toml(("macos", "android")))
-                    existing = TAB.plan_lun0_carve_from_device(lun0_img)["existing_partitions"]
-                    self.assertEqual(ENG.installed_layout(existing, esp_dir), ("android-linux-macos", None))
-
-                    # E. Fail-closed redline 2: low battery unplugged aborts at check stage before any write
-                    (ps_dir / "usb/online").write_text("0\n")
-                    (ps_dir / "bat/capacity").write_text("25\n")
-                    with self.assertRaises(RuntimeError):
-                        ENG.run_on_device_install(make_cfg("update", "w-lowbat"), ops=SyntheticOps(make_cfg("update", "w-lowbat"), esp_dir))
-
-                    # F. Fail-closed redline 3: atomic ESP rollback restores previous BOOT.BIN on mid-write failure
-                    prev_boot_bin = (esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes()
-                    with self.assertRaises(FileNotFoundError):
-                        ENG._atomic_write_esp_payload(
-                            esp_dir,
-                            {
-                                "unixnu_efi": src_stage / "boot/UniXNU.efi",
-                                "boot_bin": root / "nonexistent-BOOT.BIN",
-                                "version_file": root / "nonexistent-VERSION",
-                                "scan_files": {},
-                            },
-                        )
-                    self.assertEqual((esp_dir / "EFI/DARWIN/BOOT.BIN").read_bytes(), prev_boot_bin)
-                    fresh = root / "empty-esp"
-                    with self.assertRaises(FileNotFoundError):
-                        ENG._atomic_write_esp_payload(fresh, {
-                            "unixnu_efi": src_stage / "boot/UniXNU.efi",
-                            "boot_bin": root / "missing-BOOT.BIN",
-                            "version_file": root / "missing-VERSION",
-                        })
-                    self.assertFalse(any(p.is_file() for p in fresh.rglob("*")))
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
+            menu.write_text(menu_builder.generate_multiboot_unixnu_toml(("macos", "android")))
+            existing = TAB.plan_lun0_carve_from_device(h.lun0_img)["existing_partitions"]
+            self.assertEqual(ENG.installed_layout(existing, h.esp_dir), ("android-linux-macos", None))
 
     def test_planb_v52_release_closure_touch_ban_1tb_and_gki_v4_writer(self) -> None:
         # 1. 1TB SKU layout split allocates 256 GiB to macOS (remaining to Android userdata)
@@ -1229,7 +1619,7 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         self.assertEqual(ENG.userdata_gib_for_layout("macos", 1024), 1)
 
         # 2. DEFAULT_RELEASE_URL targets latest release & write_gki_v4_boot passes PREP inspector
-        self.assertIn("v1.0.3-elden", BLD.DEFAULT_RELEASE_URL)
+        self.assertIn("v1.0.5-elden", BLD.DEFAULT_RELEASE_URL)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_img = bytearray(8192)
@@ -1835,7 +2225,6 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                     self.assertIn("SELF_TEST_OK", result.stdout)
 
     def test_android_reference_is_bound_to_slot_and_live_rom(self):
-        from test_multiboot_toolkit import make_synthetic_android_v4_boot
         from elden_boot_source import save_android_reference, saved_android_reference
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2115,6 +2504,227 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             items = PACK._collect_dir_items(hyd, "")
             arcnames = {a for a, _, _ in items}
             self.assertIn("toolbox/EldenToolbox.app/Contents/MacOS/EldenToolbox", arcnames)
+
+    def test_pitfall149_installer_builder_defaults_and_requires_public_aosp_testkey(self) -> None:
+        """Pitfall #149: elden-installer-build.py must default --aosp-testkey to bundled keys/aosp_testkey_rsa4096.pem
+        and fail closed in both audit_initramfs_compliance(require_public_aosp_testkey=True) and PYTHON_SMOKE if absent."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Default resolution points to bundled repo public AOSP testkey
+            resolved = BLD.resolve_aosp_testkey_path(None, REPO_ROOT)
+            self.assertEqual(resolved, REPO_ROOT / "keys/aosp_testkey_rsa4096.pem")
+            self.assertTrue(resolved.is_file())
+
+            # 2. Missing key fails closed when require_public_aosp_testkey=True
+            missing_errs = BLD.audit_initramfs_compliance(root, require_public_aosp_testkey=True)
+            self.assertTrue(any("MISSING_KEY" in e and BLD.ALLOWED_PUBLIC_KEY_REL in e for e in missing_errs), missing_errs)
+
+            # 3. Staging with default (None) copies verified public AOSP testkey and passes compliance audit
+            staged = BLD.stage_public_aosp_testkey(root, REPO_ROOT, None)
+            self.assertEqual(staged, root / BLD.ALLOWED_PUBLIC_KEY_REL)
+            self.assertTrue(BLD.verify_public_aosp_testkey_pem(staged))
+            self.assertEqual(BLD.audit_initramfs_compliance(root, require_public_aosp_testkey=True), [])
+
+            # 4. Wrong/corrupt key is rejected by both staging and strict compliance audit
+            bad_key = root / "bad_testkey.pem"
+            bad_key.write_text("-----BEGIN RSA PRIVATE KEY-----\nnot-a-valid-key\n-----END RSA PRIVATE KEY-----\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                BLD.stage_public_aosp_testkey(root, REPO_ROOT, bad_key)
+            staged.write_bytes(bad_key.read_bytes())
+            bad_errs = BLD.audit_initramfs_compliance(root, require_public_aosp_testkey=True)
+            self.assertTrue(any("MISSING_KEY" in e for e in bad_errs), bad_errs)
+
+        # 5. Source-level contract: build_in_container unconditionally stages + requires key, and PYTHON_SMOKE asserts it
+        bld_src = (REPO_ROOT / "scripts/builder/elden-installer-build.py").read_text(encoding="utf-8")
+        self.assertIn('stage_public_aosp_testkey(root, elden_repo, options.get("aosp_testkey"))', bld_src)
+        self.assertIn("audit_initramfs_compliance(root, require_public_aosp_testkey=True)", bld_src)
+        self.assertIn("/opt/erhai/keys/aosp_testkey_rsa4096.pem", BLD.PYTHON_SMOKE)
+        compile(BLD.PYTHON_SMOKE, "installer-smoke", "exec")
+
+    def test_pitfall150_embedded_android_seed_end_to_end_and_fail_closed(self) -> None:
+        """Pitfall #150: Active-slot ELDENSD1 embedded Android kernel seed works on unbootable standby slots
+        across Route 1 locked-BL, Route 2 unlocked-9008, and .259/.358 testkey-chain resign, and fails closed
+        on slot mismatch, tamper, or 96 MiB overflow without touching the inactive boot slot."""
+        import elden_boot_image as BI
+
+        cfg = tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text(encoding="utf-8"))
+        testkey_pem = REPO_ROOT / "keys/aosp_testkey_rsa4096.pem"
+        self.assertTrue(testkey_pem.is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Build synthetic GKI v4 installer image (tagged with erhai.installer=1)
+            inst_kern = bytearray(65536)
+            inst_kern[56:60] = b"ARMd"
+            inst_kern[128:150] = b"Linux 7.4-elden-inst\x00\x00"
+            inst_raw_ba = bytearray(BLD.write_gki_v4_boot(bytes(inst_kern)))
+            inst_raw_ba[44:61] = b"erhai.installer=1"
+            inst_raw_bytes = bytes(inst_raw_ba)
+            inst_img = root / "elden-installer-gki-v4.img"
+            inst_img.write_bytes(inst_raw_bytes)
+
+            # Build signed synthetic stock Android GKI v4 boot_b image
+            stock_raw, _ = make_synthetic_android_v4_boot()
+            stock_raw_p = root / "stock_raw.img"
+            stock_raw_p.write_bytes(stock_raw)
+            stock_boot = root / "boot_b.img"
+            SIGN.sign_boot(stock_raw_p, stock_boot, testkey_pem, None, allow_unlocked=True)
+            expected_stock_payload = BI.extract_stock_android_gki_v4_payload(stock_boot)
+            self.assertIsNotNone(expected_stock_payload)
+            assert expected_stock_payload is not None
+            expected_stock_sha = hashlib.sha256(expected_stock_payload).hexdigest()
+
+            gpt4 = root / "gpt_main4.bin"
+            make_gpt4(gpt4, "b", unbootable=False)
+
+            # 1. Route 1 locked-BL prep embeds ELDENSD1 seed inside active slot boot_b (zero writes to boot_a)
+            out_r1 = root / "prep-r1"
+            res_r1 = PREP.prepare_locked_bl_installer(
+                inst_img, stock_boot, out_r1, cfg=cfg, key_path=testkey_pem, slot="b", gpt4=gpt4,
+            )
+            self.assertIsNone(res_r1["seeded_inactive_boot"])
+            self.assertIsNotNone(res_r1["embedded_android_seed"])
+            self.assertEqual(res_r1["embedded_android_seed"]["slot"], "b")
+            self.assertEqual(res_r1["embedded_android_seed"]["uncompressed_sha256"], expected_stock_sha)
+            signed_r1 = Path(res_r1["signed_image"])
+            self.assertEqual(BI.boot_image_kind(signed_r1), "elden_installer")
+            avb_r1 = SIGN.inspect_avb_boot(signed_r1, expected_rollback_index=0, check_shim_payload=False)
+            self.assertTrue(avb_r1["passed"], avb_r1["issues"])
+
+            # resolve_android_boot_source succeeds EVEN WHEN standby boot_a is unbootable and ESP is absent!
+            part_dir = root / "parts"
+            part_dir.mkdir()
+            (part_dir / "boot_a").write_bytes(bytes(4096))
+            resolved, src = ENG.resolve_android_boot_source(
+                active_slot="b",
+                active_boot_ref=signed_r1,
+                active_boot_dev=signed_r1,
+                partlabel_dir=part_dir,
+                ram_backup_dir=root / "ram1",
+                esp_backup_ref=None,
+                saved_state={},
+                standby_bootable=False,
+            )
+            self.assertEqual(src, "installer_embedded_boot_b")
+            self.assertIsNotNone(resolved)
+            assert resolved is not None
+            self.assertEqual(hashlib.sha256(resolved.read_bytes()).hexdigest(), expected_stock_sha)
+            self.assertEqual(BI.boot_image_kind(resolved), "stock_android")
+
+            # 2. Route 2 unlocked-9008 prep with stock_boot ALSO embeds verified seed cleanly
+            out_r2 = root / "prep-r2"
+            res_r2 = PREP.prepare_unlocked_bl_installer(
+                inst_img, out_r2, cfg=cfg, stock_boot=stock_boot, key_path=testkey_pem, slot="b", gpt4=gpt4,
+            )
+            self.assertIsNotNone(res_r2["embedded_android_seed"])
+            signed_r2 = Path(res_r2["signed_image"])
+            resolved2, src2 = ENG.resolve_android_boot_source(
+                active_slot="b",
+                active_boot_ref=None,
+                active_boot_dev=signed_r2,
+                partlabel_dir=part_dir,
+                ram_backup_dir=root / "ram2",
+                esp_backup_ref=None,
+                saved_state={},
+                standby_bootable=False,
+            )
+            self.assertEqual(src2, "installer_embedded_boot_b")
+            assert resolved2 is not None
+            self.assertEqual(hashlib.sha256(resolved2.read_bytes()).hexdigest(), expected_stock_sha)
+
+            # 3. Fail-closed: cross-slot mismatch (slot B seed booted on slot A) must raise ValueError
+            with self.assertRaisesRegex(ValueError, "不匹配"):
+                ENG.resolve_android_boot_source(
+                    active_slot="a",
+                    active_boot_ref=signed_r1,
+                    active_boot_dev=signed_r1,
+                    partlabel_dir=part_dir,
+                    ram_backup_dir=root / "ram3",
+                    esp_backup_ref=None,
+                    saved_state={},
+                    standby_bootable=False,
+                )
+
+            # 4. Fail-closed: tampered byte in ELDENSD1 container must raise ValueError
+            tampered = root / "tampered.img"
+            raw_t = bytearray(signed_r1.read_bytes())
+            seed_off = int(res_r1["embedded_android_seed"]["offset"])
+            raw_t[seed_off + 70] ^= 0xFF
+            tampered.write_bytes(raw_t)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                ENG.resolve_android_boot_source(
+                    active_slot="b",
+                    active_boot_ref=tampered,
+                    active_boot_dev=tampered,
+                    partlabel_dir=part_dir,
+                    ram_backup_dir=root / "ram4",
+                    esp_backup_ref=None,
+                    saved_state={},
+                    standby_bootable=False,
+                )
+
+            # 5. Fail-closed: 96 MiB budget overflow is rejected on PC prep before flashing
+            huge_inst = bytearray(BI.BOOT_PARTITION_BYTES - 64 * 1024)
+            huge_inst[: len(inst_raw_bytes)] = inst_raw_bytes
+            with self.assertRaisesRegex(ValueError, "96 MiB"):
+                BI.prepare_installer_with_embedded_android_seed(bytes(huge_inst), stock_boot, "b")
+
+            # 6. .259/.358 testkey-chain builder embeds seed when raw_esp_boot is an elden_installer
+            resign_mod = _load("elden_resign_testkey_chain_p150", "scripts/elden_resign_testkey_chain.py")
+            stock_boot_info = SIGN.inspect_avb_boot(stock_boot, expected_rollback_index=None, check_shim_payload=False)
+            payload_b, seed_meta = BI.prepare_installer_with_embedded_android_seed(inst_raw_bytes, stock_boot, "b")
+            out_chain_boot = root / "boot_b_testkey.img"
+            resign_mod._sign_boot_inheriting_stock(
+                payload_bytes=payload_b,
+                out_boot_path=out_chain_boot,
+                avb_key_path=testkey_pem,
+                stock_boot_info=stock_boot_info,
+            )
+            BI.embed_android_seed_into_signed_boot(out_chain_boot, seed_meta)
+            verified_chain = SIGN.parse_avb_boot(out_chain_boot, expected_rollback_index=0)
+            self.assertTrue(verified_chain["signature_valid"])
+            self.assertTrue(verified_chain["payload_hash_valid"])
+            extracted_chain = BI.extract_embedded_android_seed(out_chain_boot, "b", root / "chain_seed.img")
+            assert extracted_chain is not None
+            self.assertEqual(hashlib.sha256(extracted_chain.read_bytes()).hexdigest(), expected_stock_sha)
+
+    def test_pitfall151_on_device_esp_boot_prev_bin_and_update_zeros_nvram(self) -> None:
+        """Pitfall #151: fresh on-device ESP write seeds EFI/DARWIN/BOOT.PREV.BIN, update preserves
+        previous BOOT.BIN as BOOT.PREV.BIN, and mode='update' clears macos_nvram Boot Guard counters."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            esp_root = root / "esp"
+            esp_root.mkdir()
+            efi = root / "UniXNU.efi"
+            boot_v1 = root / "BOOT_v1.BIN"
+            boot_v2 = root / "BOOT_v2.BIN"
+            ver = root / "VERSION"
+            efi.write_bytes(b"EFI-V1")
+            boot_v1.write_bytes(b"BOOT-V1-PAYLOAD")
+            boot_v2.write_bytes(b"BOOT-V2-PAYLOAD")
+            ver.write_text('{"v":1}\n', encoding="utf-8")
+
+            # 1. Fresh install: BOOT.BIN and BOOT.PREV.BIN are both seeded with v1
+            ENG._atomic_write_esp_payload(
+                esp_root,
+                {"unixnu_efi": efi, "boot_bin": boot_v1, "version_file": ver, "scan_files": {}},
+            )
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOT-V1-PAYLOAD")
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.PREV.BIN").read_bytes(), b"BOOT-V1-PAYLOAD")
+
+            # 2. Update: BOOT.BIN becomes v2 while previous v1 is preserved in BOOT.PREV.BIN
+            ENG._atomic_write_esp_payload(
+                esp_root,
+                {"unixnu_efi": efi, "boot_bin": boot_v2, "version_file": ver, "scan_files": {}},
+            )
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOT-V2-PAYLOAD")
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.PREV.BIN").read_bytes(), b"BOOT-V1-PAYLOAD")
+
+            # 3. Verify run_on_device_install source clears macos_nvram right after ESP commit in mode == "update"
+            eng_src = (REPO_ROOT / "scripts/installer/elden_on_device_engine.py").read_text(encoding="utf-8")
+            anchor = eng_src.index("_atomic_write_esp_payload(esp_rw, assembled)")
+            self.assertIn('if cfg.mode == "update":', eng_src[anchor : anchor + 220])
+            self.assertIn("ops.zero_nvram()", eng_src[anchor : anchor + 320])
 
 
 if __name__ == "__main__":

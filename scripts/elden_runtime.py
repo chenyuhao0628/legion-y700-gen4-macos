@@ -31,7 +31,7 @@ import tarfile
 import tempfile
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 # Pinned official Astral / PSF python-build-standalone release (verified live against GitHub Release SHA256SUMS)
 PBS_RELEASE_TAG = "20261215"
@@ -263,6 +263,7 @@ def ensure_runtime_archive(
     proxy_url: str = "",
     local_archive: Optional[Path] = None,
     arch: Optional[str] = None,
+    confirm_fallback: Optional[Callable[[str, str, Exception], bool]] = None,
 ) -> Path:
     """Return a SHA-256-verified local python-build-standalone .tar.gz (downloading via mirror if needed)."""
     spec = current_arch_spec(arch)
@@ -299,7 +300,7 @@ def ensure_runtime_archive(
         modes_to_try = [mirror_mode] + [m for m in DEFAULT_FALLBACK_ORDER if m != mirror_mode]
 
     last_err: Optional[Exception] = None
-    for mode in modes_to_try:
+    for index, mode in enumerate(modes_to_try):
         url = rewrite_url(base_url, mode, custom_mirror_prefix)
         sys.stderr.write("==> 首次自动安装内置 Python %s 运行时（免 Homebrew / 免 zstd，源：%s）...\n" % (spec["version"], mode))
         try:
@@ -315,6 +316,12 @@ def ensure_runtime_archive(
             return cached
         except Exception as exc:
             last_err = exc
+            if index + 1 == len(modes_to_try):
+                break
+            if confirm_fallback:
+                if not confirm_fallback(mode, modes_to_try[index + 1], exc):
+                    break
+                continue
             sys.stderr.write("    [回退] 源 %s 拉取失败（%s），尝试下一个源...\n" % (mode, exc))
             continue
 
@@ -331,6 +338,7 @@ def install_builtin_python(
     local_archive: Optional[Path] = None,
     cache_dir: Path = RUNTIME_CACHE_DIR,
     force: bool = False,
+    confirm_fallback: Optional[Callable[[str, str, Exception], bool]] = None,
 ) -> Path:
     """Ensure built-in standalone Python 3.14 is unpacked & verified at `dest_dir` and return bin/python3."""
     target = Path(dest_dir).expanduser().resolve() if dest_dir else (SYSTEM_RUNTIME_ROOT if system else USER_RUNTIME_ROOT)
@@ -345,6 +353,7 @@ def install_builtin_python(
         mirror_mode=mirror_mode,
         custom_mirror_prefix=custom_mirror_prefix,
         proxy_url=proxy_url,
+        confirm_fallback=confirm_fallback,
         local_archive=local_archive,
     )
     py_bin = _safe_extract_runtime_tarball(archive, target)
@@ -359,6 +368,7 @@ def ensure_builtin_python_for_exec(
     proxy_url: str = "",
     local_archive: Optional[Path] = None,
     require_zstd: bool = True,
+    confirm_fallback: Optional[Callable[[str, str, Exception], bool]] = None,
 ) -> Path:
     """Return a ready Python 3.11+/3.14+ executable, auto-bootstrapping built-in Python 3.14 if absent."""
     has_zstd_cli = shutil.which("zstd") is not None
@@ -377,6 +387,7 @@ def ensure_builtin_python_for_exec(
         mirror_mode=mirror_mode,
         custom_mirror_prefix=custom_mirror_prefix,
         proxy_url=proxy_url,
+        confirm_fallback=confirm_fallback,
         local_archive=local_archive,
     )
 

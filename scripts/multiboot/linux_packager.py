@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -101,7 +102,7 @@ def parse_linux_prebuilt_sums(sums_path: Path) -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) != 2 or len(parts[0]) != 64:
+        if len(parts) != 2 or not re.fullmatch(r"[a-fA-F0-9]{64}", parts[0]) or parts[1].lstrip("*") in out:
             raise ValueError(f"Malformed {LINUX_SUMS_NAME} line: {line!r}")
         out[parts[1].lstrip("*")] = parts[0].lower()
     for req in (LINUX_MANIFEST_NAME, LINUX_ARCHIVE_NAME):
@@ -150,6 +151,7 @@ def _download_verified(
     *,
     progress_cb=None,
     timeout_s: float = 120.0,
+    wizard_state=None,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     want = expected_sha256.lower().strip()
@@ -160,6 +162,16 @@ def _download_verified(
         return dest
 
     src_s = str(url_or_path)
+    # The RAM installer has its own clock and transport. Desktop downloads share
+    # the wizard's selected mirror, proxy, verified staging and failover order.
+    if wizard_state is not None and src_s.startswith(("http://", "https://")):
+        from elden_wizard.network import _download_github_with_fallback
+
+        return _download_github_with_fallback(
+            src_s, dest, state=wizard_state, expected_sha256=want or None,
+            validator=parse_linux_prebuilt_sums if dest.name == LINUX_SUMS_NAME else None,
+            progress_cb=progress_cb,
+        )
     part = dest.with_name(dest.name + ".part")
     part.unlink(missing_ok=True)
     h = hashlib.sha256()
@@ -167,15 +179,12 @@ def _download_verified(
     total = 0
     try:
         if src_s.startswith(("http://", "https://")):
-            _ti_mod = None
-            try:
-                _inst_dir = str(Path(__file__).resolve().parents[1] / "installer")
-                if _inst_dir not in sys.path:
-                    sys.path.insert(0, _inst_dir)
-                import elden_tablet_install as _ti_mod  # type: ignore
-            except Exception:
-                _ti_mod = None
-            if _ti_mod is not None and src_s.startswith("https://") and time.time() < _ti_mod.MIN_VALID_CLOCK_EPOCH:
+            _inst_dir = str(Path(__file__).resolve().parents[1] / "installer")
+            if _inst_dir not in sys.path:
+                sys.path.insert(0, _inst_dir)
+            import elden_tablet_install as _ti_mod  # type: ignore
+
+            if src_s.startswith("https://") and time.time() < _ti_mod.MIN_VALID_CLOCK_EPOCH:
                 _ti_mod.sync_system_clock()
             urls = _candidate_github_urls(src_s)
             last_err: Exception | None = None
@@ -204,13 +213,15 @@ def _download_verified(
                         got = h.hexdigest()
                         if want and got != want:
                             raise ValueError(f"SHA-256 mismatch for {dest.name}: got {got}, expected {want}")
+                        if dest.name == LINUX_SUMS_NAME:
+                            parse_linux_prebuilt_sums(part)
                         _remember_github_mirror(src_s, cand_url)
                         os.replace(part, dest)
                         return dest
                     except Exception as exc:
                         last_err = exc
                         part.unlink(missing_ok=True)
-                        if _ti_mod is not None and _ti_mod.is_cert_time_error(exc) and not clock_retried:
+                        if _ti_mod.is_cert_time_error(exc) and not clock_retried:
                             clock_retried = True
                             if _ti_mod.sync_system_clock(force=True).get("ok"):
                                 continue
@@ -250,6 +261,7 @@ def download_and_verify_linux_prebuilt(
     *,
     mirror_rewrite=None,
     progress_cb=None,
+    wizard_state=None,
 ) -> dict[str, Path]:
     """Download & SHA-256-verify LINUX-PREBUILT-SHA256SUMS + manifest + elden-linux-rootfs-fwfree.tar.zst."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -263,10 +275,11 @@ def download_and_verify_linux_prebuilt(
         return raw
 
     sums_path = dest_dir / LINUX_SUMS_NAME
-    _download_verified(_url_for(LINUX_SUMS_NAME), sums_path, "")
+    _download_verified(_url_for(LINUX_SUMS_NAME), sums_path, wizard_state=wizard_state)
     sums = parse_linux_prebuilt_sums(sums_path)
 
-    man_path = _download_verified(_url_for(LINUX_MANIFEST_NAME), dest_dir / LINUX_MANIFEST_NAME, sums[LINUX_MANIFEST_NAME])
+    man_path = _download_verified(_url_for(LINUX_MANIFEST_NAME), dest_dir / LINUX_MANIFEST_NAME,
+                                  sums[LINUX_MANIFEST_NAME], wizard_state=wizard_state)
     man = json.loads(man_path.read_text(encoding="utf-8"))
     if not man.get("zero_proprietary_firmware"):
         raise ValueError(f"{LINUX_MANIFEST_NAME} missing zero_proprietary_firmware=true compliance flag")
@@ -279,6 +292,7 @@ def download_and_verify_linux_prebuilt(
         sums[LINUX_ARCHIVE_NAME],
         progress_cb=progress_cb,
         timeout_s=600.0,
+        wizard_state=wizard_state,
     )
     return {
         LINUX_SUMS_NAME: sums_path,
@@ -349,6 +363,7 @@ def inject_tb322fc_linux_firmware(
     config_path: Path = DEFAULT_CONFIG,
     allow_public_fallback: bool = True,
     mirror_rewrite=None,
+    wizard_state=None,
 ) -> dict:
     """Populate `rootfs_dir/lib/firmware` from user's own TB322FC firmware sources + verified fallbacks."""
     banned = _load_banned_hashes(config_path)
@@ -441,7 +456,7 @@ def inject_tb322fc_linux_firmware(
                 if mirror_rewrite is not None:
                     url = str(mirror_rewrite(url))
                 try:
-                    got_p = _download_verified(url, cache / fname, fw_cfg[key], timeout_s=45.0)
+                    got_p = _download_verified(url, cache / fname, fw_cfg[key], timeout_s=45.0, wizard_state=wizard_state)
                     _copy_fw_checked(got_p, target, banned)
                     _record(f"qcom/sm8750/{fname}")
                 except Exception as exc:
@@ -453,7 +468,7 @@ def inject_tb322fc_linux_firmware(
                 continue
             url = str(mirror_rewrite(raw_url)) if mirror_rewrite is not None else raw_url
             try:
-                got_p = _download_verified(url, cache / Path(rel).name, want_sha, timeout_s=45.0)
+                got_p = _download_verified(url, cache / Path(rel).name, want_sha, timeout_s=45.0, wizard_state=wizard_state)
                 _copy_fw_checked(got_p, target, banned)
                 _record(rel)
             except Exception as exc:
@@ -756,6 +771,7 @@ def build_linux_ext4_sparse(
     config_path: Path = DEFAULT_CONFIG,
     allow_public_fallback: bool = True,
     mirror_rewrite=None,
+    wizard_state=None,
 ) -> dict:
     """Build a 4K-aligned Android sparse ext4 `linux_rootfs.sparse` on macOS or Linux (zero-sudo)."""
     mke2fs = find_mke2fs_binary()
@@ -780,6 +796,7 @@ def build_linux_ext4_sparse(
         config_path=config_path,
         allow_public_fallback=allow_public_fallback,
         mirror_rewrite=mirror_rewrite,
+        wizard_state=wizard_state,
     )
     ver = verify_linux_rootfs_boot_ready(stage_dir, partlabel=partlabel)
     if not ver["ok"]:

@@ -189,7 +189,7 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
 - **补充场景（`NativeRamBlock` 显示 `resumed`，但随后 APFS checkpoint / OMAP 校验失败并报 `rootvnode is not set`，Pitfall #118）**：
   - 若你在 Windows 上使用 QFIL / `fh_loader` 刷写了旧版未拆段的大容量 `disk.sparse`，部分 `fh_loader` 在计算超过 `4 GiB` 的单个 `DONT_CARE` 空洞字节数时会发生 32 位整数溢出，导致镜像尾部的 APFS Object Map 与备份 GPT 被写到提前数十/上百 GiB 的错误偏移。
   - 对照刷写日志中的 `needed at location` 和镜像分段表。先减去本机 macOS 分区起点，再比较每段的相对位置。若某个大空洞之后的几段都提前了相同的整倍数 4 GiB，可据此定位错位。
-  - 用本机原来的 `disk.img` 重新运行新版 `scripts/prepare_stage2b.py`，同时替换两个 sparse 文件。多系统包执行 `python3 scripts/elden_multiboot.py doctor --bundle <刷机包目录> --require-user-payloads`，单系统包按[首次安装指南](FIRST_INSTALL.md)校验。检查通过后用 `qdl` 刷写。
+  - 用本机原来的 `disk.img` 重新运行新版 `scripts/prepare_stage2b.py`，同时替换两个 sparse 文件。多系统包执行 `python3 scripts/elden_multiboot.py doctor --bundle <刷机包目录> --require-user-payloads`，单系统包按[首次安装指南](FIRST_INSTALL.md)校验。检查通过后用 `qdl` 刷写；**若此前已连续失败启动 ≥ 2 次，还需顺带刷回全零 `macos_nvram.img` 或使用向导一键「重置 macOS 启动保护」**（见下方 §7.7，避免卡在 `'macOS' returned: Not Found`）。
 
 ### 7.2 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75）
 - **症状**：开机过绿锁后没有正常清晰文字或菜单，而是竖屏出现数条水平白灰噪点带，或全屏密布横向条纹在滚动（类似花屏滚代码）。
@@ -247,6 +247,15 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
   3. 旧版多系统工具为 `--shared-gib` 切出的 LUN0 `shared_data`（以及研发占位 `all-5os-lab` 的 `windows`）分配了 `0700`，导致全盘同时存在 2 个 `0700` 分区，UEFI 阶段 `SPSSDxe` 加载失败，进入安卓内核后 `188101c.remoteproc-spss` 触发 CrashDump。
 - **免重刷系统盘的快速修复**：
   - 更新到最新版仓库（`gpt_planner.py` 已将 `shared_data` 改为 `0FC63DAF-8483-4772-8E79-3D69D8477DE4`，`doctor` 硬拦截非研究 LUN0 `0700` 分区），用原有相同的 `--android-gib` / `--shared-gib` 参数重新运行 `scripts/elden_multiboot.py plan`（或去掉 `--shared-gib` / 避免 `all-5os-lab`），**仅通过 9008 刷写新的 44 KiB `flash_gpt0_multiboot.xml`**（不动 `macos` 系统盘与 `userdata`）即可恢复原厂安卓正常启动。
+
+### 7.7 开机菜单点 macOS 立即提示 `'macOS' returned: Not Found`（Boot Guard 触发 `BOOT.PREV.BIN` 缺失，Pitfall #151） {#boot-guard-not-found}
+- **症状**：开机菜单能正常显示 macOS / Android 卡片，安卓也能正常进入，但点 macOS 后**没有白色进度条**，顶部立即弹出 `'macOS' returned: Not Found`（即使底层故障已经修好也反复如此）。
+- **根因**：`macos_nvram` 分区前 8 KiB 保存着 Boot Guard 失败次数计数器。若新装机在首次成功进入 macOS 登录界面打卡之前连续启动失败或被强行断电 2 次（`boot_bin >= 2`），`DarwinLoader` 会触发防砖回退，改为加载 `\EFI\DARWIN\BOOT.PREV.BIN`。旧版首次装机 ESP 里只有 `BOOT.BIN` 没有 `BOOT.PREV.BIN`，因此直接返回 `EFI_NOT_FOUND` 并锁死在该提示。
+- **小白一键无损修复（推荐，约 5 秒，绝不丢失任何系统与个人数据）**：
+  1. 打开电脑端 **Elden 一键向导**（Windows 双击 `EldenWizard.exe` / macOS 双击 `EldenWizard.app`），在首页直接点 **「进不去 macOS / 提示 Not Found？一键修复」** 卡片；
+  2. 跟着页面上的 2 步大白话提示操作：确认已选好 `prog_firehose_ddr.elf`（装过会自动填好）→ 平板彻底关机后只按住「音量加」插长边口连电脑 → 亮绿灯后点一次 **「一键自动检测并修复」**；向导会自动读取本机分区表定位 `macos_nvram`（适配 256G / 512G / 1TB 及任意多系统布局）、无损清零 8 MiB 启动保护分区、逐字节回读校验并**自动重启进入系统**。
+  3. 命令行等价入口：`python3 elden.py reset-boot-guard`（或 `python3 scripts/elden_restore.py --reset-boot-guard --firehose <prog_firehose_ddr.elf>`）。
+- **源头防护**：最新版打包脚本（`prepare_stage2b.py`、`multiboot/esp_packager.py`）与平板机内安装器（`elden_on_device_engine.py`）已在首次装机时自动预置 `EFI/DARWIN/BOOT.PREV.BIN`（首次 OTA 时自动替换为旧版），并在机内「更新 macOS」后自动清零 `macos_nvram`，新装机用户不再触发此锁死。
 
 ---
 

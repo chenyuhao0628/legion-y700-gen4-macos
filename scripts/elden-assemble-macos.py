@@ -62,6 +62,8 @@ import uuid
 import zlib
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
 DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"

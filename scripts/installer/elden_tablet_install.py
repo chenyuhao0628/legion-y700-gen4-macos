@@ -34,6 +34,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 INSTALLER_DIR = Path(__file__).resolve().parent
 if str(INSTALLER_DIR) not in sys.path:
@@ -178,26 +179,43 @@ def parse_prebuilt_sums(sums_path: Path) -> dict[str, str]:
     return result
 
 
-def inspect_lun0_device(lun0_dev: Path, *, board_toml: Path = DEFAULT_BOARD) -> dict:
+def inspect_lun0_device(lun0_dev: Path, *, board_toml: Path = DEFAULT_BOARD,
+                        clean_install: bool = False,
+                        deep_clean: bool = False) -> dict:
     """Read both GPTs from the actual ends of the disk before planning or updating."""
     gpt = _load_module("elden_gpt_carve", REPO_ROOT / "scripts/elden_gpt_carve.py")
     with lun0_dev.open("rb") as disk:
         primary = disk.read(PRIMARY_GPT_BYTES)
-        info = gpt.inspect_lun0_gpt(primary, board_toml)
+        info = gpt.read_lun0_metadata(primary, board_toml, rebuild_userdata=deep_clean)
         if disk.seek(0, os.SEEK_END) != info["total_sectors"] * SECTOR_BYTES:
             raise ValueError("LUN0 实际容量与分区表不符，请检查主表和尾表。")
         disk.seek(-BACKUP_GPT_BYTES, os.SEEK_END)
-        gpt.validate_backup_gpt(primary, disk.read(BACKUP_GPT_BYTES), info)
+        backup = disk.read(BACKUP_GPT_BYTES)
+    if deep_clean:
+        planning_primary, _ = gpt.clean_stock_gpt_pair(primary, backup, board_toml=board_toml)
+        info = gpt.inspect_lun0_gpt(planning_primary, board_toml)
+    else:
+        gpt.validate_backup_gpt(primary, backup, info)
+        if clean_install:
+            planning_primary = gpt.clean_install_input(primary, info, board_toml)
+        else:
+            gpt.validate_lun0_ranges(info)
+            planning_primary = primary
     parts = gpt.installed_partitions(info, allow_legacy_shared=True, allow_unknown_tail=True)
+    digest = hashlib.sha256(primary + backup).hexdigest()
     return {
         "unknown_partitions": gpt.check_known_tail(info),
         "legacy_shared_data": "shared_data" in parts
             and uuid.UUID(parts["shared_data"]["type_guid"]) == gpt.GUID_MS_BASIC_DATA,
         "disk_sectors": info["total_sectors"],
         "disk_gib": info["approx_decimal_gb"],
-        "already_carved": "macos" in parts,
+        "already_carved": {"macos", "macos_esp", "macos_nvram"} <= parts.keys(),
         "existing_partitions": parts,
         "original_primary_gpt_bytes": primary,
+        "original_backup_gpt_bytes": backup,
+        "planning_primary": planning_primary,
+        "gpt_digest": digest,
+        "overlap_digest": digest if clean_install and planning_primary != primary else None,
     }
 
 
@@ -209,12 +227,20 @@ def plan_lun0_carve_from_device(
 ) -> dict:
     """Only explicit repartitioning needs a new layout."""
     device = inspect_lun0_device(lun0_dev, board_toml=board_toml)
+    return plan_lun0_carve(device, board_toml=board_toml, android_userdata_gib=android_userdata_gib)
+
+
+def plan_lun0_carve(device: dict, *, board_toml: Path, android_userdata_gib: float) -> dict:
     gpt = _load_module("elden_gpt_carve", REPO_ROOT / "scripts/elden_gpt_carve.py")
     carved = gpt.carve_lun0_gpt(
-        device["original_primary_gpt_bytes"],
+        device["planning_primary"],
         board_toml=board_toml,
         userdata_gib=max(1, round(android_userdata_gib)),
     )
+    return carve_plan(device, carved)
+
+
+def carve_plan(device: dict, carved: dict) -> dict:
     return {
         **device,
         "primary_gpt_bytes": carved["primary_blob"],
@@ -349,38 +375,45 @@ def download_and_verify_prebuilt(
         sync_system_clock()
     if allow_remote_sums:
         remote_sums_dst = dest_dir / "PREBUILT-SHA256SUMS.remote"
-        try:
-            if is_http:
-                sums_raw_url = f"{src_str}/PREBUILT-SHA256SUMS"
-                sums_clock_retried = False
-                for cand_url in candidate_download_urls(sums_raw_url):
-                    while True:
-                        try:
-                            req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
-                            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                                raw_sums = resp.read()
-                            if 0 < len(raw_sums) < 65536:
-                                remote_sums_dst.write_bytes(raw_sums)
-                                parse_prebuilt_sums(remote_sums_dst)
-                                _remember_github_mirror(sums_raw_url, cand_url)
-                                active_sums_path = remote_sums_dst
-                                break
-                        except Exception as exc:
-                            remote_sums_dst.unlink(missing_ok=True)
-                            if is_cert_time_error(exc) and not sums_clock_retried:
-                                sums_clock_retried = True
-                                if sync_system_clock(force=True).get("ok"):
-                                    continue
+        if is_http:
+            sums_raw_url = f"{src_str}/PREBUILT-SHA256SUMS"
+            sums_clock_retried = False
+            last_sums_err: Exception | None = None
+            for cand_url in candidate_download_urls(sums_raw_url):
+                while True:
+                    try:
+                        req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
+                        with urllib.request.urlopen(req, timeout=10.0) as resp:
+                            raw_sums = resp.read()
+                        if not (0 < len(raw_sums) < 65536):
+                            raise ValueError(f"Unexpected remote PREBUILT-SHA256SUMS size: {len(raw_sums)} bytes")
+                        remote_sums_dst.write_bytes(raw_sums)
+                        parse_prebuilt_sums(remote_sums_dst)
+                        _remember_github_mirror(sums_raw_url, cand_url)
+                        active_sums_path = remote_sums_dst
                         break
-                    if active_sums_path == remote_sums_dst:
-                        break
-            else:
-                local_sums = Path(src_str) / "PREBUILT-SHA256SUMS"
-                if local_sums.is_file():
-                    parse_prebuilt_sums(local_sums)
-                    active_sums_path = local_sums
-        except Exception:
-            remote_sums_dst.unlink(missing_ok=True)
+                    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+                        last_sums_err = exc
+                        remote_sums_dst.unlink(missing_ok=True)
+                        if is_cert_time_error(exc) and not sums_clock_retried:
+                            sums_clock_retried = True
+                            if sync_system_clock(force=True).get("ok"):
+                                continue
+                    break
+                if active_sums_path == remote_sums_dst:
+                    break
+            if active_sums_path != remote_sums_dst:
+                remote_sums_dst.unlink(missing_ok=True)
+                print(
+                    f"[elden-tablet-install] WARN 刷新远端 PREBUILT-SHA256SUMS 失败（{last_sums_err}），"
+                    f"回退到内置校验表：{sums_path}",
+                    file=sys.stderr,
+                )
+        else:
+            local_sums = Path(src_str) / "PREBUILT-SHA256SUMS"
+            if local_sums.is_file():
+                parse_prebuilt_sums(local_sums)
+                active_sums_path = local_sums
 
     sums = parse_prebuilt_sums(active_sums_path)
     order = (
@@ -483,7 +516,8 @@ def mark_boot_slot_a_successful(esp_dev: Path, upstream_root: Path) -> bool:
     return True
 
 
-def apply_carved_gpt(lun0_dev: Path, plan: dict, *, dry_run: bool = False) -> None:
+def apply_carved_gpt(lun0_dev: Path, plan: dict, *, dry_run: bool = False,
+                     board_toml: Path = DEFAULT_BOARD) -> None:
     """Write ONLY LBA 0..5 (24,576 B) primary GPT and 5-sector backup GPT to LUN0 with readback check."""
     pri = plan["primary_gpt_bytes"]
     bak = plan["backup_gpt_bytes"]
@@ -494,15 +528,29 @@ def apply_carved_gpt(lun0_dev: Path, plan: dict, *, dry_run: bool = False) -> No
         raise ValueError(f"REFUSING backup GPT write of {len(bak)} B (must be exact {BACKUP_GPT_BYTES} B)")
     if bak_lba < 6_000_000:
         raise ValueError(f"REFUSING suspicious backup GPT LBA {bak_lba} (< 6,000,000)")
-    if dry_run:
-        return
+    gpt = _load_module("elden_gpt_carve", REPO_ROOT / "scripts/elden_gpt_carve.py")
+    info = gpt.inspect_lun0_gpt(pri, board_toml)
+    gpt.validate_backup_gpt(pri, bak, info)
+    original = plan["original_primary_gpt_bytes"]
+    protected = slice(2 * SECTOR_BYTES, 2 * SECTOR_BYTES + 15 * gpt.GPT_ENTRY_SIZE)
+    if pri[protected] != original[protected]:
+        raise ValueError("新分区表改变了受保护的原厂分区，已停止安装。")
+    if bak_lba != info["last_usable_lba"] + 1:
+        raise ValueError("计划写入的尾表位置错误。")
 
-    if lun0_dev.is_block_device():
-        subprocess.run(["blockdev", "--setrw", str(lun0_dev)], check=False)
-    fd = os.open(str(lun0_dev), os.O_RDWR)
+    if not dry_run and lun0_dev.is_block_device():
+        subprocess.run(["blockdev", "--setrw", str(lun0_dev)], check=True)
+    fd = os.open(str(lun0_dev), os.O_RDONLY if dry_run else os.O_RDWR)
     try:
+        if (os.lseek(fd, 0, os.SEEK_END) != info["total_sectors"] * SECTOR_BYTES
+                or os.pread(fd, PRIMARY_GPT_BYTES, 0) != original
+                or os.pread(fd, BACKUP_GPT_BYTES, bak_lba * SECTOR_BYTES) != plan["original_backup_gpt_bytes"]):
+            raise ValueError("自检后磁盘容量或分区表已变化，请重新检查。")
+        if dry_run:
+            return
         if os.pwrite(fd, bak, bak_lba * SECTOR_BYTES) != BACKUP_GPT_BYTES:
             raise IOError("Short write to backup GPT")
+        os.fsync(fd)
         if os.pwrite(fd, pri, 0) != PRIMARY_GPT_BYTES:
             raise IOError("Short write to primary GPT")
         os.fsync(fd)
@@ -513,7 +561,7 @@ def apply_carved_gpt(lun0_dev: Path, plan: dict, *, dry_run: bool = False) -> No
     finally:
         os.close(fd)
     if lun0_dev.is_block_device():
-        subprocess.run(["blockdev", "--rereadpt", str(lun0_dev)], check=False)
+        subprocess.run(["blockdev", "--rereadpt", str(lun0_dev)], check=True)
 
 
 def sign_and_verify_final_boot_a(

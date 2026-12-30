@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v1.0.3-elden) to upload built apps to"
+        description: "Optional existing GitHub Release tag (e.g. v1.0.5-elden) to upload built apps to"
         required: false
         default: ""
   push:
@@ -41,6 +41,9 @@ jobs:
           # 1. Stage standalone wizard scripts + bundled public AOSP testkey
           cp elden.py elden_gui.py "$REPO_DST/"
           cp -R keys config boards scripts templates "$REPO_DST/"
+          mkdir -p "$REPO_DST/.agents/skills" "$REPO_DST/docs"
+          cp -R .agents/skills/elden-installer "$REPO_DST/.agents/skills/"
+          cp docs/AI_AGENT_PLAYBOOK.md docs/THIRD_PARTY_ANDROID_PORTS.md docs/FIRST_INSTALL.md docs/MULTI_OS_GUIDE.zh.md docs/TROUBLESHOOTING.md "$REPO_DST/docs/"
           mkdir -p "$REPO_DST/patches" "$REPO_DST/tools/EldenOta"
           cp -R patches/v1.0.0-elden "$REPO_DST/patches/"
           cp tools/EldenOta/elden-self-update.py "$REPO_DST/tools/EldenOta/"
@@ -143,16 +146,35 @@ jobs:
           Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$env:WIN_PY_VERSION/python-$env:WIN_PY_VERSION-embed-amd64.zip" -OutFile $pyZip
           Expand-Archive -Path $pyZip -DestinationPath $pyDir -Force
 
-          # Enable site-packages in python312._pth so bundled cryptography loads cleanly
+          # Enable site-packages and bundled app paths in python312._pth so embedded
+          # Python loads bundled cryptography and sibling wizard scripts reliably
+          # (python*._pth puts embeddable Python in isolated sys.path mode).
           $pth = Get-ChildItem -Path $pyDir -Filter "python*._pth" | Select-Object -First 1
           $content = Get-Content $pth.FullName -Raw
           $content = $content -replace '#import site', 'import site'
-          if ($content -notmatch 'Lib\\site-packages') { $content = $content + "`r`nLib\site-packages`r`n" }
+          foreach ($entry in @('Lib\site-packages', '..\app', '..\app\scripts')) {
+            if ($content -notmatch [regex]::Escape($entry)) {
+              $content = $content.TrimEnd() + "`r`n$entry`r`n"
+            }
+          }
           Set-Content -Path $pth.FullName -Value $content -Encoding ASCII
 
           # Install cryptography wheel (needed for Route 1 AVB RSA-4096 signing) into embedded site-packages
           python -m pip install --only-binary=:all: --platform win_amd64 --python-version 312 `
             --target "$pyDir\Lib\site-packages" cryptography
+
+          # Force UTF-8 stdio in embedded Python (python*._pth ignores PYTHONUTF8=1 on Windows,
+          # which otherwise crashes CLI scripts printing Unicode/Chinese on cp1252/cp936 consoles).
+          $siteCustomize = @'
+          import sys
+          for _s in (sys.stdout, sys.stderr):
+              if _s is not None and hasattr(_s, "reconfigure"):
+                  try:
+                      _s.reconfigure(encoding="utf-8", errors="replace")
+                  except Exception:
+                      pass
+          '@
+          Set-Content -Path "$pyDir\Lib\site-packages\sitecustomize.py" -Value $siteCustomize -Encoding ASCII
 
           # 2. Official qualcomm/qdl v2.9.1 Windows x64 binary (BSD-3-Clause)
           $qdlZip = "$env:RUNNER_TEMP\qdl-win.zip"
@@ -179,15 +201,21 @@ jobs:
 
           # 3. Stage standalone wizard scripts + bundled public AOSP testkey
           Copy-Item elden.py, elden_gui.py -Destination $appDir -Force
+          $skillDir = Join-Path $appDir ".agents/skills"
+          $docDir = Join-Path $appDir "docs"
+          New-Item -ItemType Directory -Force -Path $skillDir, $docDir | Out-Null
+          Copy-Item .agents/skills/elden-installer -Destination $skillDir -Recurse -Force
+          Copy-Item docs/AI_AGENT_PLAYBOOK.md, docs/THIRD_PARTY_ANDROID_PORTS.md, docs/FIRST_INSTALL.md, docs/MULTI_OS_GUIDE.zh.md, docs/TROUBLESHOOTING.md -Destination $docDir -Force
           foreach ($d in @('keys', 'config', 'boards', 'scripts', 'templates')) {
             Copy-Item $d -Destination (Join-Path $appDir $d) -Recurse -Force
           }
           Get-ChildItem -Path $appDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 
-          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + Win32 SetupAPI 9008 probe + bundled WHQL driver direct extract + qdl)
+          # 4. Automated smoke check inside the portable bundle (embedded Python + cryptography + bundled key + Win32 SetupAPI 9008 probe + bundled WHQL driver direct extract + isolated child script imports + qdl)
           $smoke = @'
-          import cryptography, pathlib, sys, tempfile, time
-          sys.path.insert(0, sys.argv[1])
+          import cryptography, pathlib, subprocess, sys, tempfile, time
+          app_dir = pathlib.Path(sys.argv[1])
+          sys.path.insert(0, str(app_dir))
           import elden_gui as g
           from elden_wizard import edl
 
@@ -203,6 +231,29 @@ jobs:
               out = pathlib.Path(work)
               inf = edl._extract_qcserlib_from_qcom_exe(pathlib.Path(driver['bundled_installer']), out)
               assert inf and inf.is_file() and (out / 'qcserlib.cat').is_file(), (inf, out)
+              # Verify child CLI scripts run under embedded Python without ModuleNotFoundError
+              # (regression guard for python*._pth isolated sys.path omitting script dir).
+              subprocess.run(
+                  [
+                      sys.executable, '-B', str(app_dir / 'scripts/verify_release.py'),
+                      '--config', str(app_dir / 'config/elden_config.toml'),
+                      '--xml', str(app_dir / 'templates/qdl/flash_esp.xml'),
+                  ],
+                  check=True,
+              )
+              dummy_gpt4 = out / 'gpt_main4.bin'
+              dummy_gpt4.write_bytes(b'\x00' * 24576)
+              gpt4_res = subprocess.run(
+                  [
+                      sys.executable, '-B', str(app_dir / 'scripts/verify_release.py'),
+                      '--config', str(app_dir / 'config/elden_config.toml'),
+                      '--xml', str(app_dir / 'templates/qdl/flash_esp.xml'),
+                      '--gpt4', str(dummy_gpt4),
+                  ],
+                  capture_output=True, text=True, encoding='utf-8', errors='replace',
+              )
+              assert gpt4_res.returncode != 0, gpt4_res
+              assert 'ModuleNotFoundError' not in gpt4_res.stderr and 'Traceback' not in gpt4_res.stderr, gpt4_res.stderr
               print(f'WIN_BUNDLE_SMOKE_OK setupapi={elapsed_ms:.1f}ms inf={inf.name}', key, device, driver)
           '@
           & "$pyDir\python.exe" -B -c $smoke $appDir

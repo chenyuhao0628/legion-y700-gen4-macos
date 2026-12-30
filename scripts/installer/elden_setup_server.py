@@ -40,6 +40,8 @@ from elden_install_layout import (
 RELEASE_PATH = Path("/opt/erhai/release.json")
 FW_REPORT_PATH = Path("/run/erhai/fw-extract.json")
 ABL_CMDLINE_PATH = Path("/run/erhai/abl-cmdline")
+DEFAULT_POWER_SYSFS = Path("/sys/class/power_supply")
+_DEFAULT_POWER_SYSFS = object()
 UI_BIN = "/opt/erhai/ui/erhai-installer-ui"
 FONT_PATH = "/opt/erhai/ui/NotoSansCJKsc-Regular.otf"
 NET_BIN = "/bin/erhai-net"
@@ -47,6 +49,10 @@ MARK_BIN = "/bin/installer-mark"
 
 PROXY_RE = re.compile(r"^(?:http://)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})$")
 REGIONS = ["zh_CN", "zh_TW", "en_US", "en_GB", "ja_JP", "ko_KR"]
+
+
+def _log_warn(context: str, exc: BaseException) -> None:
+    print(f"[elden-setup-server] WARN {context}: {exc}", file=sys.stderr)
 
 
 def _round_storage_gb(raw_gb: float) -> int:
@@ -116,12 +122,25 @@ def probe_tb322fc_device(
             rep = json.loads(fw_report_path.read_text(encoding="utf-8"))
             fw_ok = bool(rep.get("ok"))
             fw_count = len([f for f in rep.get("files", []) if f.get("found")])
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, AttributeError, TypeError) as exc:
+            _log_warn(f"read fw_report {fw_report_path}", exc)
 
     installed = None
-    if "macos" in systems:
-        plan = ti.inspect_lun0_device(lun0_dev)
+    plan = {}
+    deep_only = False
+    layout_error = None
+    try:
+        try:
+            plan = ti.inspect_lun0_device(lun0_dev, clean_install=True)
+            deep_only = len(plan["existing_partitions"]) > 16 and not plan["already_carved"]
+        except ValueError:
+            # Only a verified pair with intact protected entries can offer this fallback.
+            plan = ti.inspect_lun0_device(lun0_dev, deep_clean=True)
+            deep_only = True
+        disk_gb = _round_storage_gb(plan["disk_gib"])
+    except (OSError, ValueError) as exc:
+        layout_error = f"无法安全识别分区，请先用电脑向导做只读备份。{exc}"
+    if not layout_error and not plan["overlap_digest"] and plan["already_carved"]:
         parts = plan["existing_partitions"]
         layout, _ = installed_layout(parts)
         systems = list(systems_for_layout(layout))
@@ -142,6 +161,11 @@ def probe_tb322fc_device(
         "fw_ok": fw_ok,
         "fw_count": fw_count,
         "installed": installed,
+        "overlap_digest": plan.get("overlap_digest"),
+        "gpt_digest": plan.get("gpt_digest"),
+        "deep_only": deep_only,
+        "unknown_tail": bool(plan.get("unknown_partitions")),
+        "layout_error": layout_error,
     }
 
 
@@ -154,6 +178,7 @@ class EldenSetupServer:
         *,
         release: dict | None = None,
         device_probe_fn=probe_tb322fc_device,
+        power_sysfs: Path | None | object = _DEFAULT_POWER_SYSFS,
         net_bin: str = NET_BIN,
         mark_bin: str = MARK_BIN,
         reboot_fn=None,
@@ -164,6 +189,10 @@ class EldenSetupServer:
         self.send_line = send_fn
         self.release = release or {"version": "v0.17.0", "macos": "27.3 (26C62)", "assets": ""}
         self.probe_fn = device_probe_fn
+        if power_sysfs is _DEFAULT_POWER_SYSFS:
+            self.power_sysfs = DEFAULT_POWER_SYSFS if device_probe_fn is probe_tb322fc_device else None
+        else:
+            self.power_sysfs = Path(power_sysfs) if power_sysfs is not None else None
         self.net_bin = net_bin
         self.mark_bin = mark_bin
         self.reboot_fn = reboot_fn or (lambda act: subprocess.run(["sh", "-c", f"sync; {act} -f"], check=False))
@@ -198,16 +227,16 @@ class EldenSetupServer:
             pass
 
     def _refresh_power_quick(self) -> None:
-        """Fast sysfs-only battery refresh (skipped during synthetic self-tests)."""
-        if self.probe_fn is not probe_tb322fc_device:
+        """Fast sysfs-only battery refresh when a power_supply sysfs directory is configured."""
+        if self.power_sysfs is None or not self.power_sysfs.is_dir():
             return
         try:
-            pwr = ti.read_linux_power_status()
+            pwr = ti.read_linux_power_status(self.power_sysfs)
             if pwr.battery_pct is not None:
                 self.device["battery"] = pwr.battery_pct
             self.device["charging"] = pwr.charger_online
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            _log_warn(f"refresh power sysfs {self.power_sysfs}", exc)
 
     def _status_bar(self) -> dict:
         return {
@@ -237,13 +266,20 @@ class EldenSetupServer:
         return v.split("-")[0] if "-" in v else v
 
     def _welcome_msg(self) -> dict:
+        if self.device.get("layout_error"):
+            return {"screen": "error", "step": "check", "detail": self.device["layout_error"][:300]}
         installed = self.device.get("installed")
-        modes = ["update", "reinstall-macos", "install"] if installed else ["install"]
+        modes = ["update", "reinstall-macos"] if installed else []
+        if not self.device.get("deep_only") and not self.device.get("unknown_tail"):
+            modes.append("install")
+        if self.device.get("gpt_digest"):
+            modes.append("deep-clean-install")
         return {
             "screen": "welcome",
             "version": self._short_version(),
             "macos": self.release.get("macos", "27.3 (26C62)"),
-            "device": {k: v for k, v in self.device.items() if k != "installed"},
+            "device": {k: v for k, v in self.device.items() if k not in ("installed", "overlap_digest", "gpt_digest")},
+            "overlap": bool(self.device.get("overlap_digest")),
             "installed": installed,
             "modes": modes,
         }
@@ -256,7 +292,7 @@ class EldenSetupServer:
             threading.Thread(target=self._prewarm_wifi, daemon=True).start()
         # ADSP qcom-battmgr takes ~2-4s after remoteproc start to expose /sys/class/power_supply;
         # poll briefly in background and push a live battery refresh onto the Welcome screen.
-        if self.probe_fn is probe_tb322fc_device and int(self.device.get("battery", -1)) < 0:
+        if self.power_sysfs is not None and self.power_sysfs.is_dir() and int(self.device.get("battery", -1)) < 0:
             threading.Thread(target=self._await_power_ready, daemon=True).start()
 
     def _await_power_ready(self) -> None:
@@ -276,8 +312,8 @@ class EldenSetupServer:
         if self.wifi_ip:
             try:
                 self.clock_sync_fn(force=False)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                _log_warn("prewarm clock sync", exc)
         self._do_scan()
         cur = self.current()
         if cur and cur.get("screen") == "welcome" and self.wifi_ip:
@@ -314,8 +350,8 @@ class EldenSetupServer:
                 self.wifi_ssid = st.get("ssid", "")
                 self.wifi_ip = st.get("ip", "")
                 return True
-        except Exception:
-            pass
+        except (OSError, RuntimeError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+            _log_warn("erhai-net status", exc)
         return False
 
     def _online(self) -> bool:
@@ -352,8 +388,8 @@ class EldenSetupServer:
                         "signal": item.get("signal", 0),
                         "secure": item.get("secure", True),
                     })
-        except Exception:
-            pass
+        except (OSError, RuntimeError, KeyError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+            _log_warn("erhai-net scan", exc)
         self.wifi_networks = nets
         cur = self.current()
         if cur and cur.get("screen") == "wifi" and not cur.get("connecting"):
@@ -388,8 +424,8 @@ class EldenSetupServer:
             self._erhai_net(*args, timeout=45.0)
             try:
                 self.clock_sync_fn(force=True)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                _log_warn("post-connect clock sync", exc)
             self._refresh_net_status_quick()
             if not self.wifi_ssid:
                 self.wifi_ssid = ssid
@@ -439,6 +475,10 @@ class EldenSetupServer:
             if layout_id == "android-linux-macos":
                 erase.insert(1, "linux_data")
                 mins = 16
+            if self.device.get("overlap_digest"):
+                erase = ["overlap_reset", "macos_boot"]
+            if self.mode == "deep-clean-install":
+                erase = ["deep_clean_reset", "macos_boot"]
         return {
             "screen": "confirm",
             "mode": self.mode or "install",
@@ -496,6 +536,7 @@ class EldenSetupServer:
                 linux_release_source=str(self.release.get("linux_assets", "") or self.release.get("assets", "")),
                 dry_run=dry_run,
                 slot=self.device.get("slot"),
+                confirmed_gpt_digest=self.device.get("gpt_digest"),
                 unlocked=bool(self.device.get("unlocked", False)),
             )
             res = engine.run_on_device_install(cfg, progress_cb=report_progress)
@@ -535,9 +576,14 @@ class EldenSetupServer:
         elif kind == "open_wifi":
             self._open_wifi_screen(standalone=True)
         elif kind == "mode":
-            self.mode = action.get("value", "install")
+            welcome = self._welcome_msg()
+            mode = action.get("value", "install")
+            if mode not in welcome.get("modes", ()):
+                self.send(welcome)
+                return
+            self.mode = mode
             self.layout = (self.device.get("installed") or {}).get("layout", "android-macos")
-            if self.mode == "install":
+            if self.mode in ("install", "deep-clean-install"):
                 self.send(self._layouts_msg())
             elif self.mode == "reinstall-macos":
                 self.send({"screen": "account", "error": None})
@@ -579,7 +625,7 @@ class EldenSetupServer:
             self._start_scan_async()
         elif kind == "wifi_connect":
             self._start_connect_async(action.get("ssid", ""), action.get("psk", ""), action.get("proxy", ""))
-        elif kind == "wifi_continue" and screen == "wifi":
+        elif kind == "wifi_continue" and screen == "wifi" and not self.wifi_standalone:
             self.send(self._confirm_msg())
         elif kind == "confirm" and screen == "confirm":
             self.worker = threading.Thread(target=self._run_install, daemon=True)
@@ -609,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
         msgs: list[dict] = []
         srv = EldenSetupServer(
             lambda line: msgs.append(json.loads(line)),
+            power_sysfs=None,
             mark_bin="/nonexistent-selftest-mark",
             net_bin="/nonexistent-selftest-net",
             async_net=False,

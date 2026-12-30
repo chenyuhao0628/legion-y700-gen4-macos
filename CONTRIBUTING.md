@@ -56,6 +56,7 @@ When opening a PR for a claimed task, include `Closes #<issue_number>` in the PR
 2. **Preserve Safety Gates / 保持门禁同步**：Any new boot-arg, firmware pin, or profile must be updated in `config/elden_config.toml` and covered by `scripts/verify_release.py` and `tests/`.
 3. **Hardware Evidence & Privacy / 实机证据与隐私脱敏**：Hardware claims should append one sanitized JSON line to `config/experiments.jsonl` and register new pitfalls + automated guards in `config/pitfall_registry.toml` (zero personal paths, serials, SSIDs, or LAN IPs).
 4. **License / 协议与归属**：Add `SPDX-License-Identifier: BSD-2-Clause-Patent` (or matching upstream SPDX header) to new files and update `NOTICE` when referencing third-party work.
+5. **Zero-Experience UX & Immutable Releases / 零门槛体验与不可变版本发布**：Default to one-click GUI wizard, on-device touch installer, or `EldenToolbox` flows so non-technical users without local CLI tools rarely need to write code or run shell commands. Never overwrite online/mirrored Release artifacts (`EldenToolbox`, toolkit archives, `elden-installer-gki-v4.img`, `PREBUILT-*`) under an existing tag—always bump the version tag.
 
 ---
 

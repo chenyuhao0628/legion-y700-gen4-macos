@@ -23,7 +23,13 @@ import tomllib
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from elden_boot_image import BOOT_PARTITION_BYTES, boot_image_kind
+from elden_boot_image import (
+    BOOT_PARTITION_BYTES,
+    boot_image_kind,
+    embed_android_seed_into_signed_boot,
+    extract_embedded_android_seed,
+    prepare_installer_with_embedded_android_seed,
+)
 from elden_gpt_carve import detect_active_boot_slot_from_gpt4, resolve_lun4_boot_geometry
 
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
@@ -265,19 +271,24 @@ def prepare_locked_bl_installer(
         raise ValueError(f"Stock reference boot_a failed inspection: {stock_report.get('issues')}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Strip any trailing AVB padding from installer_img so elden-sign-boot.py signs only the v2 payload
+    # Strip any trailing AVB padding from installer_img so elden-sign-boot.py signs only the GKI v4 payload
     raw_payload = out_dir / ".elden-installer-payload.raw"
     signed_img = out_dir / "elden-installer-signed.img"
     xml_path = out_dir / f"flash_installer_boot_{slot}.xml"
+    embedded_seed_summary: dict | None = None
     try:
-        with installer_img.open("rb") as src, raw_payload.open("wb") as dst:
-            remaining = v2["payload_size"]
-            while remaining > 0:
-                chunk = src.read(min(1 << 20, remaining))
-                if not chunk:
-                    raise ValueError("unexpected EOF copying installer payload")
-                dst.write(chunk)
-                remaining -= len(chunk)
+        with installer_img.open("rb") as src:
+            payload_bytes = src.read(v2["payload_size"])
+        if len(payload_bytes) != v2["payload_size"]:
+            raise ValueError("unexpected EOF copying installer payload")
+
+        seed_prepared = prepare_installer_with_embedded_android_seed(
+            payload_bytes, stock_boot, slot, partition_bytes=BOOT_PARTITION_BYTES
+        )
+        seed_meta: dict | None = None
+        if seed_prepared is not None:
+            payload_bytes, seed_meta = seed_prepared
+        raw_payload.write_bytes(payload_bytes)
 
         pem = key_path
         if pem is None:
@@ -295,6 +306,15 @@ def prepare_locked_bl_installer(
             ref_path=stock_boot,
             match_reference_rollback=True,
         )
+        if seed_meta is not None:
+            embed_android_seed_into_signed_boot(signed_img, seed_meta, partition_bytes=BOOT_PARTITION_BYTES)
+            with tempfile.TemporaryDirectory(dir=out_dir) as check_td:
+                extracted = extract_embedded_android_seed(
+                    signed_img, slot, Path(check_td) / "seed.img", partition_bytes=BOOT_PARTITION_BYTES
+                )
+                if extracted is None or sha256_file(extracted) != seed_meta["uncompressed_sha256"]:
+                    raise ValueError("Embedded Android seed failed round-trip verification")
+            embedded_seed_summary = {k: v for k, v in seed_meta.items() if k != "container"}
     finally:
         raw_payload.unlink(missing_ok=True)
 
@@ -323,6 +343,7 @@ def prepare_locked_bl_installer(
         "route": "locked_bl_green_boot" if stock_report.get("pubkey_matches_aosp_testkey") else "unlocked_bl_signed",
         "slot": slot,
         "seeded_inactive_boot": seed_name,
+        "embedded_android_seed": embedded_seed_summary,
         "installer_v2": v2,
         "stock_rollback_index": int(stock_report["rollback_index"]),
         "stock_props": stock_report.get("props", {}),
@@ -384,15 +405,21 @@ def prepare_unlocked_bl_installer(
             "AOSP testkey PEM not found (pass --key <path/to/testkey_rsa4096.pem>)"
         )
 
+    embedded_seed_summary: dict | None = None
     try:
-        with installer_img.open("rb") as src, raw_payload.open("wb") as dst:
-            remaining = v4["payload_size"]
-            while remaining > 0:
-                chunk = src.read(min(1 << 20, remaining))
-                if not chunk:
-                    raise ValueError("unexpected EOF copying installer payload")
-                dst.write(chunk)
-                remaining -= len(chunk)
+        with installer_img.open("rb") as src:
+            payload_bytes = src.read(v4["payload_size"])
+        if len(payload_bytes) != v4["payload_size"]:
+            raise ValueError("unexpected EOF copying installer payload")
+
+        seed_meta: dict | None = None
+        if stock_boot is not None and stock_boot.is_file():
+            seed_prepared = prepare_installer_with_embedded_android_seed(
+                payload_bytes, stock_boot, slot, partition_bytes=BOOT_PARTITION_BYTES
+            )
+            if seed_prepared is not None:
+                payload_bytes, seed_meta = seed_prepared
+        raw_payload.write_bytes(payload_bytes)
 
         sign_report = sign_mod.sign_boot(
             raw_path=raw_payload,
@@ -402,6 +429,15 @@ def prepare_unlocked_bl_installer(
             match_reference_rollback=True,
             allow_unlocked=True,
         )
+        if seed_meta is not None:
+            embed_android_seed_into_signed_boot(out_img, seed_meta, partition_bytes=BOOT_PARTITION_BYTES)
+            with tempfile.TemporaryDirectory(dir=out_dir) as check_td:
+                extracted = extract_embedded_android_seed(
+                    out_img, slot, Path(check_td) / "seed.img", partition_bytes=BOOT_PARTITION_BYTES
+                )
+                if extracted is None or sha256_file(extracted) != seed_meta["uncompressed_sha256"]:
+                    raise ValueError("Embedded Android seed failed round-trip verification")
+            embedded_seed_summary = {k: v for k, v in seed_meta.items() if k != "container"}
     finally:
         raw_payload.unlink(missing_ok=True)
 
@@ -430,6 +466,7 @@ def prepare_unlocked_bl_installer(
         "route": "unlocked_bl_fastboot" if image_only else "unlocked_bl_9008",
         "slot": slot,
         "seeded_inactive_boot": seed_name,
+        "embedded_android_seed": embedded_seed_summary,
         "installer_v2": v4,
         "avb_signed": True,
         "rollback_index": target_rb,
@@ -445,6 +482,12 @@ def prepare_unlocked_bl_installer(
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Prepare TB322FC Plan B on-device installer (elden-installer.img)")
     ap.add_argument("--installer", type=Path, required=True, help="Path to downloaded elden-installer.img")
     ap.add_argument("--stock-boot", type=Path, default=None, help="Path to backed-up stock boot_a.img (required for Route 1 locked BL)")

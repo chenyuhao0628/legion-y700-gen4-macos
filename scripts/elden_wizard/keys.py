@@ -6,8 +6,6 @@ import base64
 import hashlib
 import importlib.util
 from pathlib import Path
-import shutil
-import subprocess
 import urllib.request
 
 from .console import c_cyan, c_green
@@ -32,26 +30,23 @@ def verify_aosp_testkey_pem(pem_bytes: bytes) -> bool:
         return False
     try:
         from cryptography.hazmat.primitives import serialization
+    except ImportError as exc:
+        raise RuntimeError(
+            "缺少 cryptography 依赖，无法对 AOSP testkey 执行公钥 SHA-1 密码学校验。"
+        ) from exc
 
-        spec = importlib.util.spec_from_file_location("elden_sign_boot_chk", SCRIPTS_DIR / "elden-sign-boot.py")
-        if spec and spec.loader:
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            key = serialization.load_pem_private_key(pem_bytes, password=None)
-            pub_avb = mod.encode_avb_pubkey(key.public_key())
-            return hashlib.sha1(pub_avb).hexdigest().lower() == AOSP_TESTKEY_PUB_SHA1
-    except Exception:
-        pass
-    # Fallback when cryptography is absent: require valid PEM + verify modulus via openssl if available
-    if shutil.which("openssl"):
-        res = subprocess.run(
-            ["openssl", "rsa", "-pubout", "-outform", "DER"],
-            input=pem_bytes,
-            capture_output=True,
-        )
-        if res.returncode != 0 or len(res.stdout) < 500:
-            return False
-    return True
+    spec = importlib.util.spec_from_file_location("elden_sign_boot_chk", SCRIPTS_DIR / "elden-sign-boot.py")
+    if not (spec and spec.loader):
+        raise RuntimeError(f"无法加载 AVB 签名模块：{SCRIPTS_DIR / 'elden-sign-boot.py'}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    try:
+        key = serialization.load_pem_private_key(pem_bytes, password=None)
+        pub_avb = mod.encode_avb_pubkey(key.public_key())
+    except (ValueError, TypeError):
+        return False
+    return hashlib.sha1(pub_avb).hexdigest().lower() == AOSP_TESTKEY_PUB_SHA1
 
 
 def ensure_aosp_testkey(state: WizardState, *, dry_run: bool = False) -> Path:

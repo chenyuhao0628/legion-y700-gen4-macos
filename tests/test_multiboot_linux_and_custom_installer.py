@@ -79,6 +79,46 @@ def _make_minimal_linux_rootfs(root: Path, *, include_boot_guard: bool = True) -
 
 
 class TestZeroFwLinuxPackerAndInjector(unittest.TestCase):
+    def test_linux_mirror_failover_and_custom_isolation(self):
+        from elden_wizard import network
+
+        archive = b"fixture linux"
+        digest = hashlib.sha256(archive).hexdigest()
+        manifest = json.dumps({"zero_proprietary_firmware": True, "archive": {"sha256": digest}}).encode()
+        sums = (f"{hashlib.sha256(manifest).hexdigest()}  {lp.LINUX_MANIFEST_NAME}\n"
+                f"{digest}  {lp.LINUX_ARCHIVE_NAME}\n").encode()
+        calls = []
+
+        def download(url, dest, *, state, progress_cb):
+            calls.append(state.mirror_mode)
+            if state.mirror_mode == "custom":
+                raise TimeoutError("custom unavailable")
+            if dest.name == lp.LINUX_SUMS_NAME:
+                data = b"<html>" if state.mirror_mode == "ghproxy_org" else sums
+            elif dest.name == lp.LINUX_MANIFEST_NAME:
+                data = manifest
+            else:
+                data = b"truncated" if state.mirror_mode == "wget_la" else archive
+                progress_cb(len(data), len(data))
+            dest.write_bytes(data)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(network, "_download_with_progress", download):
+            state = wiz.WizardState(work_dir=td, mirror_mode="ghproxy_org")
+            saved = wiz.ensure_linux_prebuilt_archive(state)
+            self.assertEqual(saved.read_bytes(), archive)
+            self.assertEqual(calls[:3], ["ghproxy_org", "wget_la", "wget_la"])
+            self.assertEqual(wiz.WizardState.load(Path(td)).mirror_mode, calls[-1])
+            calls.clear()
+            state.mirror_mode = "custom"
+            state.custom_mirror_prefix = "https://mirror.example/"
+            with self.assertRaises(TimeoutError):
+                wiz.ensure_linux_prebuilt_archive(state)
+            self.assertEqual(calls, ["custom"])
+            self.assertEqual(saved.read_bytes(), archive)
+            state.mirror_mode = "offline"
+            self.assertEqual(wiz.ensure_linux_prebuilt_archive(state), saved)
+            self.assertEqual(calls, ["custom"])
+
     def test_strip_compliance_audit_and_pack_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "rootfs"

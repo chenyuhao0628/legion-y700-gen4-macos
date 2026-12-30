@@ -137,6 +137,7 @@ struct TypingTests {
     }
 
     @MainActor static func main() async throws {
+        setbuf(stdout, nil)
         try await checkShortcuts()
         checkCandidateInsertion()
         checkPanelSizes()

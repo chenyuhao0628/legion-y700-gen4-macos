@@ -30,6 +30,11 @@ highlights = [
   { summary = "引入实验性 Hexagon NPU 加速、HVX 量化矩阵计算与 GPU/HVX/HMX 异构调度", ref = "#23" },
   { summary = "同步上游 v1.0.1 TurnipMetal 并修复纹理缓冲崩溃、顶点偏移与大型着色器编译内存问题", ref = "#33" },
   { summary = "修复触控键盘自动显隐、连续管理员授权卡死及息屏唤醒重复锁屏/黑屏问题", ref = "#20" },
+  { summary = "完善平板交互体验，增强输入法、状态面板、虚拟触控板与快捷解锁", ref = "#15" },
+  { summary = "新增 HVX 量化矩阵向量计算与基于实际耗时的 GPU/HVX/HMX 自适应调度", ref = "#25" },
+  { summary = "防止休眠唤醒后重复切换登录会话，修复锁屏接管失败与黑屏问题", ref = "#30" },
+  { summary = "支持 TinyASR 离线语音输入、多语言模型下载及中英文自动识别", ref = "#66" },
+  { summary = "feat(updates): 支持公益站镜像下载、失败换源确认及客户端并发限制", ref = "#68" },
 ]
 
 [[contributors]]
@@ -39,6 +44,7 @@ highlights = [
   { summary = "适配 iDroid 着色器预热/预加载、EldenPad 速度调节与软键盘加固", ref = "#26" },
   { summary = "修复 250% HiDPI UBWC 5.0 缺口、WindowServer/DPU 刷新率同步与着色器崩溃隔离", ref = "#18" },
   { summary = "对齐 AW86937/AP501U/AW88461/NT36536 原厂固件参数及 macOS 4K FAT32 ESP 组装修复", ref = "#12" },
+  { summary = "修复系统盘种子配置收集、macOS 4K FAT32 ESP 格式化及 qdl XML 注释问题", ref = "#14" },
 ]
 
 [[contributors]]
@@ -54,4 +60,33 @@ github = "NANYUA"
 roles = ["code"]
 highlights = [
   { summary = "移植 SDCC2 内置 microSD 卡槽读写与介质恢复补丁至 Elden v1.0.0", ref = "#19" },
+]
+
+[[contributors]]
+github = "LolveyRuby"
+roles = ["code"]
+highlights = [
+  { summary = "外接实体键盘时暂停触控键盘自动弹出", ref = "#22" },
+]
+
+[[contributors]]
+github = "shuohaowang"
+roles = ["code"]
+highlights = [
+  { summary = "新增九宫格拼音、触控快捷键及独立语音浮窗 EldenVoice", ref = "#43" },
+]
+
+[[contributors]]
+github = "Aragamiz"
+roles = ["docs"]
+highlights = [
+  { summary = "编写面向 AI Agent 的端到端刷机与排障执行手册", ref = "#60" },
+]
+
+[[contributors]]
+github = "znc15"
+roles = ["code"]
+highlights = [
+  { summary = "安装应用包时剥离构建机遗留的属主信息，并将属主设为目标用户", ref = "#56" },
+  { summary = "perf(status,bench): admit eco touch boost floors, add Liquid Glass warmup stage, and fluidity benchmark", ref = "#73" },
 ]

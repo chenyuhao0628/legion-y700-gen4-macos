@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+from typing import Callable
 
 from .console import c_cyan, c_green, run_cmd
 from .network import _download_github_with_fallback, build_network_env, mirror_status_label, rewrite_github_url
@@ -32,7 +33,8 @@ def _has_working_git() -> bool:
         return False
 
 
-def _prepare_upstream_via_tarball(state: WizardState, target: Path, series: list[str]) -> None:
+def _prepare_upstream_via_tarball(state: WizardState, target: Path, series: list[str],
+                                  download: Callable[..., Path] = _download_github_with_fallback) -> None:
     """Zero-git upstream fetcher + stock `/usr/bin/patch` applier (works without Xcode CLT)."""
     patch_bin = shutil.which("patch") or "/usr/bin/patch"
     if not Path(patch_bin).is_file():
@@ -42,7 +44,7 @@ def _prepare_upstream_via_tarball(state: WizardState, target: Path, series: list
         if state.mirror_mode == "offline":
             raise RuntimeError(f"纯离线模式需要本地上游仓库或源码压缩包 {tar_cache}")
         print(f"  [免 git 模式] 正在通过 {mirror_status_label(state)} 下载上游源码压缩包...")
-        _download_github_with_fallback(
+        download(
             UPSTREAM_TARBALL_URL,
             tar_cache,
             state=state,
@@ -107,7 +109,8 @@ def _source_stamp(board: Path, series: list[str]) -> str:
     return digest.hexdigest()
 
 
-def ensure_patched_upstream(state: WizardState, *, dry_run: bool = False, prefer_tarball: bool = False) -> Path:
+def ensure_patched_upstream(state: WizardState, *, dry_run: bool = False, prefer_tarball: bool = False,
+                            download: Callable[..., Path] = _download_github_with_fallback) -> Path:
     """Apply the pinned series in a private tree and publish it only after all patches succeed."""
     cache = Path(state.work_dir) / "upstream"
     source = Path(state.upstream_dir) if state.upstream_dir else cache / "onepluspad-2pro-macos"
@@ -140,7 +143,7 @@ def ensure_patched_upstream(state: WizardState, *, dry_run: bool = False, prefer
             if use_git:
                 _prepare_upstream_via_git(state, staged, series, local_git)
             else:
-                _prepare_upstream_via_tarball(state, staged, series)
+                _prepare_upstream_via_tarball(state, staged, series, download)
             dst_board = staged / "boards/elden"
             if dst_board.exists():
                 shutil.rmtree(dst_board)

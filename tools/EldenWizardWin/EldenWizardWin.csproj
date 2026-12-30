@@ -9,7 +9,7 @@
     <RootNamespace>EldenWizardWin</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon Condition="Exists('EldenWizard.ico')">EldenWizard.ico</ApplicationIcon>
-    <Version>1.0.3</Version>
+    <Version>1.0.5</Version>
     <Product>Y700 四代安装向导</Product>
   </PropertyGroup>
   <ItemGroup>

@@ -35,6 +35,7 @@ from pathlib import Path
 import shutil
 import struct
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -53,6 +54,7 @@ def _load_sibling(name: str, filename: str):
 
 sign_mod = _load_sibling("elden_sign_boot", "elden-sign-boot.py")
 diag_mod = _load_sibling("elden_avb_downgrade_diag", "elden_avb_downgrade_diag.py")
+boot_img_mod = _load_sibling("elden_boot_image", "elden_boot_image.py")
 
 AOSP_TESTKEY_SHA1 = sign_mod.EXPECTED_PUBKEY_SHA1
 SECTOR_SIZE = 4096
@@ -479,11 +481,19 @@ def build_testkey_chain_bundle(
     if stock_boot_info["rollback_index"] is None or stock_boot_info["original_image_size"] is None:
         raise ValueError(f"Stock {boot_part} is missing valid AVB footer: {stock_boot_info['issues']}")
 
-    # 3. Sign boot_{slot} payload (Stage A: stock Android payload; Stage B: macOS raw ESP boot)
+    # 3. Sign boot_{slot} payload (Stage A: stock Android payload; Stage B: macOS raw ESP boot / installer)
     out_boot = out_dir / f"{boot_part}_testkey.img"
     mode = "macos-esp" if raw_esp_boot is not None else "android-smoke"
+    seed_meta: dict | None = None
+    embedded_seed_summary: dict | None = None
     if raw_esp_boot is not None:
         payload_bytes, _ = sign_mod.repack_v2_to_gki_v4(raw_esp_boot.read_bytes())
+        if boot_img_mod.boot_image_kind(raw_esp_boot) == "elden_installer":
+            seed_prepared = boot_img_mod.prepare_installer_with_embedded_android_seed(
+                payload_bytes, stock_boot, slot
+            )
+            if seed_prepared is not None:
+                payload_bytes, seed_meta = seed_prepared
     else:
         orig_sz = int(stock_boot_info["original_image_size"])
         payload_bytes = stock_boot.read_bytes()[:orig_sz]
@@ -494,6 +504,16 @@ def build_testkey_chain_bundle(
         avb_key_path=avb_key,
         stock_boot_info=stock_boot_info,
     )
+    if seed_meta is not None:
+        boot_img_mod.embed_android_seed_into_signed_boot(out_boot, seed_meta)
+        with tempfile.TemporaryDirectory(dir=out_dir) as check_td:
+            extracted = boot_img_mod.extract_embedded_android_seed(out_boot, slot, Path(check_td) / "seed.img")
+            if extracted is None or hashlib.sha256(extracted.read_bytes()).hexdigest() != seed_meta["uncompressed_sha256"]:
+                raise ValueError("Embedded Android seed failed round-trip verification")
+        boot_verify = sign_mod.parse_avb_boot(
+            out_boot, expected_rollback_index=int(stock_boot_info["rollback_index"])
+        )
+        embedded_seed_summary = {k: v for k, v in seed_meta.items() if k != "container"}
 
     # 4. Rebuild vbmeta_{slot}: top-level AOSP testkey, ONLY `boot` chain -> AOSP testkey;
     #    `vbmeta_system` and `recovery` keep stock OEM chain keys untouched!
@@ -576,6 +596,7 @@ def build_testkey_chain_bundle(
             "pubkey_sha1": boot_verify["pubkey_sha1"],
             "signature_valid": boot_verify["signature_valid"],
             "payload_hash_valid": boot_verify["payload_hash_valid"],
+            "embedded_android_seed": embedded_seed_summary,
         },
         "vbmeta_a": vbmeta_summary,
         "abl_a": {

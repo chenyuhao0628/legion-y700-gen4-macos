@@ -36,6 +36,10 @@ import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
 SECTOR_SIZE = 4096
 GPT_HEADER_FMT = "<8sIIIIQQQQ16sQIII"
 GPT_HEADER_SIZE = 92
@@ -172,6 +176,14 @@ def load_protected_contract(board_toml: Path) -> list[dict]:
 
 def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOML) -> dict:
     """Validate a LUN0 primary GPT binary and verify sda1..sda15 match board.toml."""
+    info = read_lun0_metadata(gpt_main_bytes, board_toml)
+    validate_lun0_ranges(info)
+    return info
+
+
+def read_lun0_metadata(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOML, *,
+                       rebuild_userdata: bool = False) -> dict:
+    """Read checked headers, entries and board geometry. Ranges still need validation."""
     if len(gpt_main_bytes) < PRIMARY_GPT_BYTES or len(gpt_main_bytes) % SECTOR_SIZE != 0:
         raise ValueError(
             f"GPT image size {len(gpt_main_bytes)} must be >= {PRIMARY_GPT_BYTES} B (6x4K sectors) "
@@ -237,8 +249,8 @@ def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOM
             partitions.append(ent)
 
     expected_prot = load_protected_contract(board_toml)
-    if len(partitions) < 16:
-        raise ValueError(f"Expected at least 16 partitions (sda1..sda16) on TB322FC LUN0, found {len(partitions)}")
+    if len(partitions) < len(expected_prot):
+        raise ValueError("REDLINE MISMATCH: missing protected LUN0 partitions")
 
     for exp, got in zip(expected_prot, partitions[:15]):
         if (
@@ -253,19 +265,21 @@ def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOM
                 f"expected ({exp['name']!r}, {exp['first']}..{exp['last']})"
             )
 
-    p16 = partitions[15]
-    if p16["number"] != 16 or p16["name"] != "userdata" or p16["first_lba"] != USERDATA_FIRST_LBA:
-        raise ValueError(
-            f"Unexpected sda16 entry: got ({p16['name']!r}, {p16['first_lba']}..{p16['last_lba']}), "
-            f"expected ('userdata', {USERDATA_FIRST_LBA}..)"
-        )
+    if not rebuild_userdata:
+        if len(partitions) < 16:
+            raise ValueError("Missing sda16 userdata entry")
+        p16 = partitions[15]
+        if p16["number"] != 16 or p16["name"] != "userdata" or p16["first_lba"] != USERDATA_FIRST_LBA:
+            raise ValueError(
+                f"Unexpected sda16 entry: got ({p16['name']!r}, {p16['first_lba']}..{p16['last_lba']}), "
+                f"expected ('userdata', {USERDATA_FIRST_LBA}..)"
+            )
 
     if backup_lba != last_usable + 5:
         raise ValueError(
             f"Unexpected backup_lba={backup_lba} vs last_usable_lba={last_usable} (expected last_usable + 5)"
         )
 
-    _validate_ranges(partitions, first_usable, last_usable)
     total_sectors = backup_lba + 1
     approx_gb = round((total_sectors * SECTOR_SIZE) / 1_000_000_000)
     if total_sectors > 180_000_000:
@@ -291,6 +305,14 @@ def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOM
     }
 
 
+class PartitionOverlap(ValueError):
+    pass
+
+
+def validate_lun0_ranges(info: dict) -> None:
+    _validate_ranges(info["partitions"], info["first_usable_lba"], info["last_usable_lba"])
+
+
 def _validate_ranges(partitions: list[dict], first: int, last: int) -> None:
     seen = set()
     previous = None
@@ -302,7 +324,7 @@ def _validate_ranges(partitions: list[dict], first: int, last: int) -> None:
         if not first <= part["first_lba"] <= part["last_lba"] <= last:
             raise ValueError(f"{name} 分区范围超出可用空间")
         if previous and part["first_lba"] <= previous["last_lba"]:
-            raise ValueError(f"{previous['name']} 与 {name} 分区重叠")
+            raise PartitionOverlap(f"{previous['name']} 与 {name} 分区重叠")
         previous = part
 
 
@@ -328,8 +350,7 @@ def installed_partitions(info: dict, *, allow_legacy_shared: bool = False,
         if allow_unknown_tail:
             return parts
         raise ValueError(f"已有分区布局缺少 {', '.join(sorted(missing))}，请核对本机备份。")
-    if "linux_data" in parts and "linux_rootfs" not in parts:
-        raise ValueError("找到 linux_data，缺少 linux_rootfs，请核对原有 Linux 布局。")
+    # A separately retained data partition can outlive its system partition.
     for name in ("shared_data", "linux_rootfs", "linux_data"):
         if name in parts:
             required[name] = GUID_LINUX_FS
@@ -368,6 +389,98 @@ def validate_backup_gpt(primary: bytes, backup: bytes, info: dict) -> None:
         raise ValueError("Backup GPT header, geometry or CRC32 does not match the primary GPT")
 
 
+def _refresh_gpt_crc(buf: bytearray, entries: int, header: int, size: int) -> None:
+    struct.pack_into("<I", buf, header + 88, _crc32(buf[entries : entries + size]))
+    struct.pack_into("<I", buf, header + 16, 0)
+    struct.pack_into("<I", buf, header + 16, _crc32(buf[header : header + GPT_HEADER_SIZE]))
+
+
+def clean_install_input(primary: bytes, info: dict, board_toml: Path = DEFAULT_BOARD_TOML) -> bytes:
+    """After mirror verification, normalize only userdata crossing a known Elden ESP in memory."""
+    try:
+        validate_lun0_ranges(info)
+        return primary
+    except PartitionOverlap:
+        parts = info["partitions"]
+        tail = sorted(parts[16:], key=lambda p: p["first_lba"])
+        userdata = parts[15]
+        if not tail or tail[0]["name"] != "macos_esp" or userdata["last_lba"] < tail[0]["first_lba"]:
+            raise
+    _validate_ranges(parts[:16], info["first_usable_lba"], info["last_usable_lba"])
+    supported = {"macos_esp", "macos_nvram", "macos", "linux_rootfs", "linux_data", "shared_data"}
+    extra = {p["name"] for p in tail} - supported
+    if extra:
+        raise ValueError(f"重叠布局中有无法自动处理的分区 {', '.join(sorted(extra))}，请先备份。")
+
+    # Feed the normal planners a strict copy. Preserve the actual pair for diagnosis and readback.
+    buf = bytearray(primary)
+    entries = 2 * SECTOR_SIZE
+    struct.pack_into("<Q", buf, entries + 15 * GPT_ENTRY_SIZE + 40, tail[0]["first_lba"] - 1)
+    _refresh_gpt_crc(buf, entries, SECTOR_SIZE, info["num_entries"] * GPT_ENTRY_SIZE)
+    normalized = bytes(buf)
+    checked = inspect_lun0_gpt(normalized, board_toml)
+    installed_partitions(checked, allow_legacy_shared=True)
+    return normalized
+
+
+def clean_stock_gpt_pair(
+    primary: bytes,
+    backup: bytes,
+    *,
+    board_toml: Path = DEFAULT_BOARD_TOML,
+) -> tuple[bytes, bytes]:
+    """Rebuild only the mutable entries of a verified pair for explicit deep cleaning."""
+    from multiboot.os_catalog import GUID_ANDROID_USERDATA
+
+    info = read_lun0_metadata(primary, board_toml, rebuild_userdata=True)
+    validate_backup_gpt(primary, backup, info)
+    start = 2 * SECTOR_SIZE
+    offset = 15 * GPT_ENTRY_SIZE
+    entries = bytearray(4 * SECTOR_SIZE)
+    entries[:offset] = primary[start : start + offset]
+    original = _unpack_entry(primary[start + offset : start + offset + GPT_ENTRY_SIZE], 16)
+    if original and original["name"] == "userdata" and uuid.UUID(original["unique_guid"]).int:
+        unique = uuid.UUID(original["unique_guid"])
+        attrs = original["attrs"]
+    else:
+        unique = _deterministic_part_guid(uuid.UUID(info["disk_guid"]), "userdata", USERDATA_FIRST_LBA)
+        attrs = 0
+    entries[offset : offset + GPT_ENTRY_SIZE] = _pack_entry(
+        uuid.UUID(GUID_ANDROID_USERDATA), unique, USERDATA_FIRST_LBA, info["last_usable_lba"], attrs, "userdata",
+    )
+
+    size = info["num_entries"] * GPT_ENTRY_SIZE
+    main = bytearray(primary[:start]) + entries
+    tail = entries + backup[-SECTOR_SIZE:]
+    _refresh_gpt_crc(main, start, SECTOR_SIZE, size)
+    _refresh_gpt_crc(tail, 0, len(entries), size)
+    primary_out, backup_out = bytes(main), bytes(tail)
+    checked = inspect_lun0_gpt(primary_out, board_toml)
+    validate_backup_gpt(primary_out, backup_out, checked)
+    if checked["partitions"][15]["last_lba"] != checked["last_usable_lba"]:
+        raise AssertionError("clean stock GPT did not restore userdata to last usable LBA")
+    return primary_out, backup_out
+
+
+def remove_extra_partitions(primary: bytes, backup: bytes, numbers: set[int]) -> tuple[bytes, bytes]:
+    """Clear selected GPT entries in place, keeping numbering, gaps and userdata intact."""
+    info = inspect_lun0_gpt(primary)
+    validate_backup_gpt(primary, backup, info)
+    if not numbers or not numbers.issubset(p["number"] for p in info["partitions"][16:]):
+        raise ValueError("只能移除已确认的额外分区。")
+    main = bytearray(primary)
+    tail = bytearray(backup)
+    size = info["num_entries"] * GPT_ENTRY_SIZE
+    for buf, entries, header in ((main, 2 * SECTOR_SIZE, SECTOR_SIZE), (tail, 0, len(tail) - SECTOR_SIZE)):
+        for number in numbers:
+            start = entries + (number - 1) * GPT_ENTRY_SIZE
+            buf[start:start + GPT_ENTRY_SIZE] = bytes(GPT_ENTRY_SIZE)
+        _refresh_gpt_crc(buf, entries, header, size)
+    result = bytes(main), bytes(tail)
+    validate_backup_gpt(*result, inspect_lun0_gpt(result[0]))
+    return result
+
+
 def export_shared_data_repair(primary: bytes, backup: bytes, output: Path, *,
                               board_toml: Path = DEFAULT_BOARD_TOML) -> None:
     """Issue #31. Export corrected copies of a matched GPT pair without regenerating the layout."""
@@ -383,9 +496,7 @@ def export_shared_data_repair(primary: bytes, backup: bytes, output: Path, *,
     def corrected(data: bytes, entries: int, header: int) -> bytes:
         buf = bytearray(data)
         buf[entries + offset : entries + offset + 16] = GUID_LINUX_FS.bytes_le
-        struct.pack_into("<I", buf, header + 88, _crc32(buf[entries : entries + size]))
-        struct.pack_into("<I", buf, header + 16, 0)
-        struct.pack_into("<I", buf, header + 16, _crc32(buf[header : header + GPT_HEADER_SIZE]))
+        _refresh_gpt_crc(buf, entries, header, size)
         return bytes(buf)
 
     main = corrected(primary[:PRIMARY_GPT_BYTES], 2 * SECTOR_SIZE, SECTOR_SIZE)
@@ -408,17 +519,24 @@ def read_lun4_entries(path: Path) -> dict[str, tuple[int, int, int]]:
     """Read only the primary GPT, including when path is a live block device."""
     with path.open("rb") as stream:
         data = stream.read(PRIMARY_GPT_BYTES)
+    return inspect_lun4_gpt(data, label=str(path))["entries"]
+
+
+def inspect_lun4_gpt(data: bytes, *, label: str = "LUN4 GPT") -> dict:
+    """Parse and CRC-verify a 6-sector LUN4 primary GPT."""
+    if len(data) < PRIMARY_GPT_BYTES:
+        raise ValueError(f"Invalid LUN4 GPT size in {label}")
     header = bytearray(data[SECTOR_SIZE : SECTOR_SIZE + GPT_HEADER_SIZE])
     if len(header) != GPT_HEADER_SIZE or header[:8] != b"EFI PART":
-        raise ValueError(f"Invalid LUN4 GPT header in {path}")
+        raise ValueError(f"Invalid LUN4 GPT header in {label}")
     _, _, length, crc, _, current, backup, first, last, _, lba, count, size, table_crc = struct.unpack(GPT_HEADER_FMT, header)
     struct.pack_into("<I", header, 16, 0)
     if length != GPT_HEADER_SIZE or crc != _crc32(header):
         raise ValueError("LUN4 GPT header CRC32 mismatch")
     start = lba * SECTOR_SIZE
     if (current != 1 or first < 6 or not first <= last < backup or lba != 2 or not count
-            or size != GPT_ENTRY_SIZE or start + count * size > len(data)):
-        raise ValueError(f"Invalid or incomplete LUN4 partition table in {path}")
+            or size != GPT_ENTRY_SIZE or start + count * size > PRIMARY_GPT_BYTES):
+        raise ValueError(f"Invalid or incomplete LUN4 partition table in {label}")
     if _crc32(data[start : start + count * size]) != table_crc:
         raise ValueError("LUN4 GPT partition array CRC32 mismatch")
     parts = []
@@ -428,7 +546,72 @@ def read_lun4_entries(path: Path) -> dict[str, tuple[int, int, int]]:
         if part is not None:
             parts.append(part)
     _validate_ranges(parts, first, last)
-    return {p["name"]: (p["first_lba"], p["last_lba"], p["attrs"]) for p in parts}
+    return {
+        "current_lba": current,
+        "backup_lba": backup,
+        "first_usable_lba": first,
+        "last_usable_lba": last,
+        "num_entries": count,
+        "entry_size": size,
+        "partitions": parts,
+        "entries": {p["name"]: (p["first_lba"], p["last_lba"], p["attrs"]) for p in parts},
+    }
+
+
+def validate_lun4_backup_gpt(primary: bytes, backup: bytes, info: dict | None = None) -> dict:
+    """Verify the LUN4 backup GPT entry array and reciprocal header match primary."""
+    if info is None:
+        info = inspect_lun4_gpt(primary)
+    if len(backup) != BACKUP_GPT_BYTES:
+        raise ValueError(f"Incorrect LUN4 backup GPT size {len(backup)} (expected {BACKUP_GPT_BYTES})")
+    if info["backup_lba"] < 5 or info["last_usable_lba"] + 1 != info["backup_lba"] - 4:
+        raise ValueError("LUN4 backup GPT geometry is not contiguous with last_usable_lba")
+    validate_backup_gpt(primary[:PRIMARY_GPT_BYTES], backup, info)
+    return info
+
+
+def mark_lun4_slot_unbootable(primary: bytes, backup: bytes, slot: str) -> tuple[bytes, bytes, dict]:
+    """Mark an inactive LUN4 boot_{slot} unbootable (0x80) in both primary and backup GPTs.
+
+    Preserves every other partition entry byte-for-byte. Refuses to alter the active slot.
+    """
+    if slot not in ("a", "b"):
+        raise ValueError(f"Unsupported Android slot {slot!r}")
+    info = validate_lun4_backup_gpt(primary, backup)
+    target_name = f"boot_{slot}"
+    entries = info["entries"]
+    if target_name not in entries:
+        raise ValueError(f"LUN4 GPT missing {target_name}")
+    active = active_boot_slot(entries)
+    if active == slot:
+        raise ValueError(f"拒绝将当前激活槽 {target_name} 标记为不可启动。")
+    target_part = next(p for p in info["partitions"] if p["name"] == target_name)
+    idx0 = target_part["number"] - 1
+    size = info["num_entries"] * info["entry_size"]
+
+    main = bytearray(primary[:PRIMARY_GPT_BYTES])
+    tail = bytearray(backup)
+    old_attrs = struct.unpack_from("<Q", main, 2 * SECTOR_SIZE + idx0 * GPT_ENTRY_SIZE + 48)[0]
+    new_attrs = (old_attrs & ~(0xFF << 48)) | (0x80 << 48)
+    for buf, entries_off, header_off in ((main, 2 * SECTOR_SIZE, SECTOR_SIZE), (tail, 0, len(tail) - SECTOR_SIZE)):
+        struct.pack_into("<Q", buf, entries_off + idx0 * GPT_ENTRY_SIZE + 48, new_attrs)
+        _refresh_gpt_crc(buf, entries_off, header_off, size)
+
+    out_primary, out_backup = bytes(main), bytes(tail)
+    checked = validate_lun4_backup_gpt(out_primary, out_backup)
+    st = boot_slot_status(checked["entries"])
+    if not st[target_name]["unbootable"] or st[target_name]["active"] or st[target_name]["successful"]:
+        raise AssertionError(f"Failed to mark {target_name} unbootable in LUN4 GPT")
+    if active_boot_slot(checked["entries"]) != active:
+        raise AssertionError("Active LUN4 slot changed unexpectedly")
+    meta = {
+        "sector_size": SECTOR_SIZE,
+        "backup_gpt4_start_lba": info["backup_lba"] - 4,
+        "backup_gpt4_num_sectors": 5,
+        "backup_gpt4_header_lba": info["backup_lba"],
+        "unbootable_slot": slot,
+    }
+    return out_primary, out_backup, meta
 
 
 def boot_slot_status(entries: dict[str, tuple[int, int, int]]) -> dict[str, dict]:
@@ -826,6 +1009,12 @@ def update_elden_config_targets(config_path: Path, layout: dict) -> None:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gpt-main", type=Path, required=True, help="Backed-up LUN0 primary GPT binary (gpt_main0.bin)")
     ap.add_argument("--board-toml", type=Path, default=DEFAULT_BOARD_TOML, help="Path to boards/elden/board.toml")

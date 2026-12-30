@@ -317,7 +317,7 @@ enforcement = "automated_guard"
 guards = [
   "test_verify_release.py::test_quiet_graphics_boot_args_pass_gate_and_pack_script_defaults_quiet",
   "test_verify_release.py::test_patch_contains_no_binary_diff_placeholders",
-  "test_verify_release.py::test_docs_and_pitfall_registry_gate_passes",
+  "scripts/check_docs_and_pitfalls.py::run_checks",
   "tablet_selfcheck.py::chunk:ISC",
   "tablet_selfcheck.py::chunk:SIP",
 ]
@@ -431,7 +431,6 @@ summary = "TB322FC 2-LM display (LM0 + LM1 with LM1.OP_MODE bit 31 = 0x80000000)
 enforcement = "automated_guard"
 guards = [
   "verify_release.py::check_boot_bin",
-  "test_elden_ota.py::test_dpu_2lm_singlepair_cursor_and_portrait_axes_invariants",
   "test_verify_release.py::test_dpu_portrait_hidpi_pack_and_axes_redline",
   "tablet_selfcheck.py::chunk:DPU_FLIP",
 ]
@@ -615,7 +614,6 @@ summary = "USB disconnects during --dbg3 --reboot must be tolerated only after t
 enforcement = "automated_guard"
 guards = [
   "scripts/ota_push.sh::token:except OSError",
-  "test_elden_ota.py::test_ota_push_dbg3_reboot_handles_enxio_cleanly",
   "test_elden_ota.py::test_dbg3_applies_before_reboot",
 ]
 
@@ -1163,7 +1161,7 @@ enforcement = "automated_guard"
 guards = [
   "scripts/builder/elden-installer-build.py::stage_assembly_sources",
   "scripts/installer/elden_on_device_engine.py::check_assembly",
-  "test_on_device_installer.py::test_on_device_engine_e2e_install_update_reinstall_and_redlines",
+  "test_on_device_installer.py::test_on_device_engine_e2e_install_preflight_and_carve",
   "tests/installer_assembly_smoke.py::test_real_assembly_entry",
 ]
 
@@ -1579,6 +1577,9 @@ guards = [
   "tools/EldenOta/elden-self-update.py::init_self_update_state",
   "scripts/elden_wizard/network.py::_download_github_with_fallback",
   "test_elden_wizard.py::test_pitfall119_self_update_default_mirror_and_download_fallback",
+  "test_elden_wizard.py::test_bundled_installer_uses_only_the_verified_companion_image",
+  "test_multiboot_linux_and_custom_installer.py::test_linux_mirror_failover_and_custom_isolation",
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:Accepted unverified mirror metadata",
 ]
 
 [[pitfalls]]
@@ -1702,7 +1703,7 @@ summary = "Issue #52 investigation. Upstream boot_slot.py stops on /run/installe
 enforcement = "automated_guard"
 guards = [
   "test_on_device_installer.py::test_pitfall78_on_device_engine_holds_session_during_install",
-  "test_on_device_installer.py::test_on_device_engine_e2e_install_update_reinstall_and_redlines",
+  "test_on_device_installer.py::test_on_device_engine_e2e_install_preflight_and_carve",
   "test_on_device_installer.py::test_boot_slot_warning_pauses_automatic_restart",
   "test_on_device_installer.py::test_bootloop_does_not_redirect_active_slot_to_standby",
   "test_on_device_installer.py::test_staged_installer_modules_are_self_contained",
@@ -1758,7 +1759,7 @@ subsystem = "installer_multiboot_preflight"
 summary = "A missing Android source or incomplete picker payload could surface after repartitioning. Resolve the slot and build the checked final multiboot image before writing GPT or formatting ESP. Recover the installed layout and preserve a matching menu on update and reinstall."
 enforcement = "automated_guard"
 guards = [
-  "test_on_device_installer.py::test_on_device_engine_e2e_install_update_reinstall_and_redlines",
+  "test_on_device_installer.py::test_on_device_engine_e2e_multiboot_triple_and_overlap_guard",
   "test_on_device_installer.py::test_android_data_confirmation_matches_partition_operation",
   "test_on_device_installer.py::test_detect_active_slot_and_unlocked_bl_without_bootconfig",
 ]
@@ -1868,6 +1869,7 @@ guards = [
   "test_elden_wizard.py::test_firehose_checks_elf_and_protocol_before_staging",
   "test_elden_wizard.py::test_firehose_rechecks_replaced_file_before_qdl",
   "test_elden_wizard.py::test_firehose_prompt_retries_after_invalid_cached_choice",
+  "test_elden_gui_and_bundled_key.py::test_sahara_error_hints_are_specific",
 ]
 
 [[pitfalls]]
@@ -1912,7 +1914,7 @@ guards = [
   "test_update_paths.py::test_staged_face_runtime_preserves_offsets_and_rechecks_models",
   "test_elden_wizard.py::test_full_toolkit_sync_is_independent_of_status_app",
   "test_prebuilt_and_macos_assembly.py::test_verify_rejects_incomplete_factory_toolbox",
-  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:try testComponentUpdates()",
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:try await testComponentUpdates()",
   "scripts/builder/elden-pack-prebuilt.py::check_toolbox_payload",
 ]
 
@@ -1944,6 +1946,10 @@ guards = [
   "test_elden_wizard.py::test_relocated_boot_a_matches_verified_xml_and_corrupt_lun4_fails",
   "test_elden_gui_and_bundled_key.py::test_layout_inspection_reports_broken_slot_and_mismatched_tail",
   "test_elden_wizard.py::test_bootloop_backup_keeps_diagnostics_without_picking_standby",
+  "test_on_device_installer.py::test_overlap_requires_confirmed_clean_install_and_matching_disk",
+  "test_on_device_installer.py::test_overlap_blocks_unrecognized_or_corrupt_tail",
+  "test_on_device_installer.py::test_deep_clean_unknown_tail_requires_explicit_mode_and_matched_gpt",
+  "test_elden_gui_and_bundled_key.py::test_clean_gpt_preview_confirmation_and_verified_metadata_only",
 ]
 
 [[pitfalls]]
@@ -1978,6 +1984,79 @@ guards = [
 [[pitfalls]]
 id = 147
 workspace_ids = []
+severity = "P0"
+subsystem = "wizard_slot_cleanup"
+summary = "A/B boot selection cannot establish storage ownership. Allow independent partition selection with a shared boot. Protect the current boot, userdata and shared partitions, then recheck both boot images and GPTs before writing."
+enforcement = "automated_guard"
+guards = [
+  "test_elden_gui_and_bundled_key.py::test_single_slot_cleanup_rechecks_both_boot_images_and_preserves_userdata",
+  "test_elden_gui_and_bundled_key.py::test_triple_boot_cleanup_without_erasing_a_slot",
+  "scripts/elden_wizard/slot_cleanup.py::inspect_backup",
+]
+
+[[pitfalls]]
+id = 148
+workspace_ids = []
+severity = "P0"
+subsystem = "windows_embed_sys_path"
+summary = "Windows embeddable Python (python*._pth) runs in isolated sys.path mode and omits the script directory, crashing subprocess CLI scripts like verify_release.py with ModuleNotFoundError for sibling modules (elden_gpt_carve/multiboot). Every standalone script importing siblings must insert Path(__file__).resolve().parent into sys.path and python*._pth must include ..\\app\\scripts."
+enforcement = "automated_guard"
+guards = [
+  "verify_release.py::token:_SCRIPT_DIR = Path(__file__).resolve().parent",
+  "scripts/elden_gpt_carve.py::token:_SCRIPT_DIR = Path(__file__).resolve().parent",
+  "test_elden_gui_and_bundled_key.py::test_isolated_python_subprocess_cli_imports_for_windows_embed",
+]
+
+[[pitfalls]]
+id = 149
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_aosp_testkey"
+summary = "elden-installer-build.py previously defaulted --aosp-testkey to None and did not require opt/erhai/keys/aosp_testkey_rsa4096.pem in compliance or QEMU smoke gates, allowing v1.0.4-elden installer builds invoked without --aosp-testkey to ship missing the public AOSP testkey and abort locked-BL Route 1 on-device installs during preflight. Fix: default to <elden-repo>/keys/aosp_testkey_rsa4096.pem via stage_public_aosp_testkey(), enforce require_public_aosp_testkey=True in audit_initramfs_compliance(), and assert the staged key in PYTHON_SMOKE."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-installer-build.py::stage_public_aosp_testkey",
+  "scripts/builder/elden-installer-build.py::token:audit_initramfs_compliance(root, require_public_aosp_testkey=True)",
+  "scripts/builder/elden-installer-build.py::token:assert Path('/opt/erhai/keys/aosp_testkey_rsa4096.pem').is_file()",
+  "test_on_device_installer.py::test_pitfall149_installer_builder_defaults_and_requires_public_aosp_testkey",
+]
+
+[[pitfalls]]
+id = 150
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_embedded_android_seed"
+summary = "Flashing elden-installer onto the active LUN4 boot_{a,b} slot via 9008 overwrites the active Android kernel; when the inactive standby slot is marked unbootable (0x80, typical on never-OTA'd tablets, stock 9008 flashes, or post-slot-cleanup devices) and no verified ESP backup exists (e.g. Clean Install), resolve_android_boot_source() aborted preflight with '当前槽位缺少可核验的安卓内核'. Fix: pack the compressed current-slot stock Android GKI v4 kernel into an ELDENSD1 container inside [vbmeta_end .. EOF - 64] of the active-slot 96 MiB installer image (zero writes to the inactive slot or LUN4 GPT), bind its slot/offset/length/SHA-256 into the AVB-signed GKI v4 header cmdline across elden-installer-prep.py and elden_resign_testkey_chain.py, and verify/extract it fail-closed in elden_boot_source.py."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden_boot_image.py::prepare_installer_with_embedded_android_seed",
+  "scripts/elden_boot_image.py::embed_android_seed_into_signed_boot",
+  "scripts/elden_boot_image.py::extract_embedded_android_seed",
+  "scripts/installer/elden_boot_source.py::token:extract_embedded_android_seed(",
+  "test_on_device_installer.py::test_pitfall150_embedded_android_seed_end_to_end_and_fail_closed",
+]
+
+[[pitfalls]]
+id = 151
+workspace_ids = []
+severity = "P0"
+subsystem = "boot_guard_prev_bin_lockout"
+summary = "Fresh ESP images staged only EFI/DARWIN/BOOT.BIN without EFI/DARWIN/BOOT.PREV.BIN, and on-device installer update mode did not zero macos_nvram. After any 2 failed or interrupted boots before first LoginWindow health-check (e.g. accidental power-off or pre-Pitfall-#118 sparse repair), macos_nvram Boot Guard reaches boot_bin>=2 and DarwinLoader falls back to missing BOOT.PREV.BIN, permanently locking users onto \"'macOS' returned: Not Found\" even after the underlying cause is resolved. Fix: seed EFI/DARWIN/BOOT.PREV.BIN on fresh installs (and back up prior BOOT.BIN + zero macos_nvram on on-device updates) across prepare_stage2b.py, multiboot/esp_packager.py, and elden_on_device_engine.py, and provide a 1-click lossless Boot Guard reset flow (preview_reset_boot_guard / reset_boot_guard) across elden_restore.py, elden_gui.py, scripts/gui_assets.py, elden.py, and docs/TROUBLESHOOTING.md."
+enforcement = "automated_guard"
+guards = [
+  "scripts/prepare_stage2b.py::token:BOOT.PREV.BIN",
+  "scripts/multiboot/esp_packager.py::token:BOOT.PREV.BIN",
+  "scripts/installer/elden_on_device_engine.py::token:EFI/DARWIN/BOOT.PREV.BIN",
+  "scripts/elden_restore.py::stage_reset_boot_guard",
+  "docs/TROUBLESHOOTING.md::token:'macOS' returned: Not Found",
+  "test_elden_gui_and_bundled_key.py::test_pitfall151_reset_boot_guard_preview_confirmation_and_nvram_only",
+  "test_on_device_installer.py::test_pitfall151_on_device_esp_boot_prev_bin_and_update_zeros_nvram",
+  "test_multiboot_toolkit.py::test_pitfall151_multiboot_esp_seeds_boot_prev_bin",
+]
+
+[[pitfalls]]
+id = 152
+workspace_ids = []
 severity = "P1"
 subsystem = "elden_gunyah_handoff"
 summary = "TB322FC v1.0.0 loads Virtualization.framework but isSupported is false. IOUserEthernet alone does not provide a VM. An enumerated USB port can precede the diagnostic shell by tens of seconds. Verify both ABI markers, the 40-byte RM property, closed write lease and exact driver state after boot. Keep the base profile intact. Only derive the paired VM variant for fresh installs with a checked Docker bundle. Never auto-start the guest."
@@ -1993,7 +2072,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 148
+id = 153
 workspace_ids = []
 severity = "P0"
 subsystem = "elden_esp_gunyah_pair"
@@ -2016,7 +2095,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 149
+id = 154
 workspace_ids = []
 severity = "P0"
 subsystem = "elden_vm_boot_health"
@@ -2029,7 +2108,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 150
+id = 155
 workspace_ids = []
 severity = "P1"
 subsystem = "elden_factory_release_privacy"
@@ -2042,7 +2121,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 151
+id = 156
 workspace_ids = []
 severity = "P1"
 subsystem = "elden_gunyah_guest_memory"

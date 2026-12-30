@@ -36,8 +36,18 @@ import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG = _ROOT / "config/elden_config.toml" if (_ROOT / "config/elden_config.toml").is_file() else _ROOT / "elden_config.toml"
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+_CALLER_ROOT = Path(__file__).absolute().parent.parent
+_ROOT = _SCRIPT_DIR.parent
+if (_CALLER_ROOT / "config/elden_config.toml").is_file():
+    DEFAULT_CONFIG = _CALLER_ROOT / "config/elden_config.toml"
+elif (_CALLER_ROOT / "elden_config.toml").is_file():
+    DEFAULT_CONFIG = _CALLER_ROOT / "elden_config.toml"
+else:
+    DEFAULT_CONFIG = _ROOT / "config/elden_config.toml" if (_ROOT / "config/elden_config.toml").is_file() else _ROOT / "elden_config.toml"
 DRIVER_RE = re.compile(rb"org\.erhai\.driver\.[A-Za-z0-9_]+")
 
 # User-tunable profile boot-arg keys: matched by key presence + dedicated format/safety range
@@ -605,7 +615,7 @@ def check_gunyah_abi(prof: dict, data: bytes, name: str) -> list[str]:
             or data.count(b"elden-gh-abi-") != data.count(abi.encode() + b"\0")
             or abi.encode() + b"\0" not in data
             or b"elden-gunyah-abi\0" not in data or b"gunyah-resource-manager\0" not in data):
-        return [f"{name} missing or mismatched Gunyah loader ABI (Pitfall #147)"]
+        return [f"{name} missing or mismatched Gunyah loader ABI (Pitfall #152)"]
     return []
 
 
@@ -1742,10 +1752,15 @@ def check_qdl_xml(
     prot_e = part_cfg["lun0_protected_end_inclusive"]
     allowed = part_cfg["allowed_targets"]
     slots = None
+    gpt4_primary_bytes: bytes | None = None
+    gpt4_info: dict | None = None
     if gpt4 is not None:
-        from elden_gpt_carve import read_lun4_entries
+        from elden_gpt_carve import PRIMARY_GPT_BYTES, inspect_lun4_gpt
         try:
-            slots = read_lun4_entries(gpt4)
+            with gpt4.open("rb") as stream:
+                gpt4_primary_bytes = stream.read(PRIMARY_GPT_BYTES)
+            gpt4_info = inspect_lun4_gpt(gpt4_primary_bytes, label=str(gpt4))
+            slots = gpt4_info["entries"]
         except (OSError, ValueError) as exc:
             return [str(exc)], programs
     lun0_ranges: list[tuple[int, int, str, str]] = []
@@ -1753,6 +1768,8 @@ def check_qdl_xml(
     gpt_meta_loaded = False
     gpt_meta_specs: dict[str, tuple[int, int, int]] | None = None
     gpt_meta_err: str | None = None
+    lun4_gpt_staged: dict[str, tuple[int, int, int, str]] = {}
+    boot_targets_in_xml: set[str] = set()
 
     root = tree.getroot()
     for idx, elem in enumerate(root.findall("program"), 1):
@@ -1818,11 +1835,31 @@ def check_qdl_xml(
             lun0_ranges.append((start, end_incl, label, filename))
             continue
 
+        if label in ("PrimaryGPT4", "BackupGPT4"):
+            if not (custom_gpt and allow_boot_a and gpt4_info is not None and gpt4_primary_bytes is not None):
+                errors.append(
+                    f"XML <program #{idx}> LUN4 metadata target '{label}' requires --custom-gpt, --allow-boot-a, and --gpt4"
+                )
+                continue
+            exp = (4, 0, 6) if label == "PrimaryGPT4" else (4, gpt4_info["backup_lba"] - 4, 5)
+            if (lun, start, count) != exp:
+                errors.append(
+                    f"XML <program #{idx} {label}> LUN4 GPT geometry mismatch: "
+                    f"got LUN{lun} {start}+{count}, expected LUN{exp[0]} {exp[1]}+{exp[2]}"
+                )
+                continue
+            if label in lun4_gpt_staged:
+                errors.append(f"XML <program #{idx} {label}> duplicate LUN4 GPT metadata target")
+                continue
+            lun4_gpt_staged[label] = (lun, start, count, filename)
+            continue
+
         if slots is not None and label in ("boot_a", "boot_b"):
             if not allow_boot_a:
                 errors.append(f"XML <program #{idx}> writes '{label}' without --allow-boot-a flag!")
             if lun != 4 or count != 24576 or slots.get(label, ())[:2] != (start, end_incl):
                 errors.append(f"XML <program #{idx} {label}> does not match device LUN4 GPT")
+            boot_targets_in_xml.add(label)
             continue
         if label == "boot_b":
             if not allow_boot_a:
@@ -1898,6 +1935,41 @@ def check_qdl_xml(
                     f"XML <program #{idx} {label}> mismatch: got LUN{lun} {start}+{count}, "
                     f"expected LUN{spec['lun']} {spec['start_sector']}+{spec['num_sectors']}"
                 )
+
+    if lun4_gpt_staged:
+        if set(lun4_gpt_staged.keys()) != {"PrimaryGPT4", "BackupGPT4"}:
+            errors.append("XML LUN4 GPT update must include both BackupGPT4 and PrimaryGPT4")
+        elif len(boot_targets_in_xml) != 1:
+            errors.append("XML LUN4 GPT update must pair with exactly one inactive boot_{a,b} target")
+        elif gpt4_info is not None and gpt4_primary_bytes is not None:
+            from elden_gpt_carve import (
+                GPT_ENTRY_SIZE,
+                SECTOR_SIZE,
+                _refresh_gpt_crc,
+                active_boot_slot,
+                validate_lun4_backup_gpt,
+            )
+            target_boot = next(iter(boot_targets_in_xml))
+            target_slot = target_boot[-1]
+            p4_path = xml_path.parent / lun4_gpt_staged["PrimaryGPT4"][3]
+            b4_path = xml_path.parent / lun4_gpt_staged["BackupGPT4"][3]
+            try:
+                if active_boot_slot(gpt4_info["entries"]) == target_slot:
+                    raise ValueError(f"Refusing to mark active LUN4 slot {target_boot} unbootable")
+                staged_p4 = p4_path.read_bytes()
+                staged_b4 = b4_path.read_bytes()
+                validate_lun4_backup_gpt(staged_p4, staged_b4)
+                part = next(p for p in gpt4_info["partitions"] if p["name"] == target_boot)
+                idx0 = part["number"] - 1
+                expected_p4 = bytearray(gpt4_primary_bytes)
+                old_attrs = struct.unpack_from("<Q", expected_p4, 2 * SECTOR_SIZE + idx0 * GPT_ENTRY_SIZE + 48)[0]
+                new_attrs = (old_attrs & ~(0xFF << 48)) | (0x80 << 48)
+                struct.pack_into("<Q", expected_p4, 2 * SECTOR_SIZE + idx0 * GPT_ENTRY_SIZE + 48, new_attrs)
+                _refresh_gpt_crc(expected_p4, 2 * SECTOR_SIZE, SECTOR_SIZE, gpt4_info["num_entries"] * GPT_ENTRY_SIZE)
+                if staged_p4 != bytes(expected_p4):
+                    raise ValueError("Staged PrimaryGPT4 differs outside target slot unbootable attribute")
+            except (OSError, ValueError, StopIteration) as exc:
+                errors.append(f"XML LUN4 GPT verification failed: {exc}")
 
     if not programs:
         errors.append(f"XML {xml_path} contains no <program> elements")
@@ -2682,6 +2754,12 @@ def check_unixnu_efi(efi_path: Path, profile: dict | None = None) -> tuple[list[
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Hard pre-flash safety gate for Lenovo Legion Y700 Gen 4 (elden) macOS 27.3")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to elden_config.toml")
     ap.add_argument("--boot-bin", type=Path, help="Path to BOOT.BIN (or kernelcollection) to verify")

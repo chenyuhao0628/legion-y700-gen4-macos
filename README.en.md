@@ -27,7 +27,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="macOS About This Mac screenshot on Lenovo Legion Y700 Gen 4" width="88%" /><br/>
-  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Latest release <code>v1.0.3-elden</code> (baseline <code>b80c3c3f</code>)</sub>
+  <sub><b>System Settings → About (real device capture)</b>: Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · Latest release <code>v1.0.5-elden</code> (baseline <code>b80c3c3f</code>)</sub>
 </p>
 
 </div>
@@ -108,11 +108,13 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 On existing installations, download **EldenToolbox** from the [latest release](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest). Open **组件与自启** → **一键对齐** to update installed tools, then check for system updates. Fresh installs include the toolbox.
 
-- **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for 60–165Hz refresh rate, separate battery/AC display & sleep policies, touchpad mode, 80%/bypass charging, firmware charge-limit unlock, 4-level flashlight, rotation lock, live dual-port wattage & temperature, and a default-off experimental NPU toggle.
-- **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens (auto-hides when a physical keyboard is attached; Chromium/Electron/Spotlight focus support).
-- **EldenOta** ([tools/EldenOta](tools/EldenOta)): Safe on-device updater & automatic rollback — no 9008 cable needed for daily updates.
-- **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)): Keeps physical power-button screen-off and instant lock working even while docked or with system sleep disabled.
-- **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)) & **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)): Touch-friendly PIN/pattern lockscreen and dual linear-motor haptics utility.
+Choose the [official mirror](https://elden.0v0.live/download) or GitHub under **更新下载源** in the toolbox or EldenStatus.
+
+- **[EldenStatus](tools/EldenStatus)**: Menu bar control center for 60–165Hz refresh rate, separate battery/AC display & sleep policies, touchpad mode, 80%/bypass charging, firmware charge-limit unlock, 4-level flashlight, rotation lock, live dual-port wattage & temperature, and a default-off experimental NPU toggle.
+- **[EldenKeyboard](tools/EldenKeyboard) `v3.4`**: 6-row liquid-glass keyboard tuned for 8.8-inch screens (auto-hides when a physical keyboard is attached; Chromium/Electron/Spotlight focus support).
+- **[EldenOta](tools/EldenOta)**: Safe on-device updater & automatic rollback — no 9008 cable needed for daily updates.
+- **[EldenPowerKeySleep](tools/EldenPowerKeySleep)**: Keeps physical power-button screen-off and instant lock working even while docked or with system sleep disabled.
+- **[EldenUnlock](tools/EldenUnlock)** & **[EldenHaptics](tools/EldenHaptics)**: Touch-friendly PIN/pattern lockscreen and dual linear-motor haptics utility.
 
 Source builds of EldenKeyboard and [EldenVoice](tools/EldenVoice) support [TinyASR offline dictation](tools/TinyASR), with Chinese and English recommended.
 
@@ -141,7 +143,7 @@ Source builds of EldenKeyboard and [EldenVoice](tools/EldenVoice) support [TinyA
 Using **Claude Code / Cursor / Codex / Antigravity / Gemini CLI**? Point it to [`docs/AI_AGENT_PLAYBOOK.md`](docs/AI_AGENT_PLAYBOOK.md) with this prompt:
 
 ```text
-Help me install or update native macOS (v1.0.3-elden / b80c3c3f) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) following https://github.com/chenyuhao0628/legion-y700-gen4-macos/blob/main/docs/AI_AGENT_PLAYBOOK.md.
+Help me install or update native macOS (v1.0.5-elden / b80c3c3f) on my Lenovo Legion Y700 Gen 4 (TB322FC / elden) following https://github.com/chenyuhao0628/legion-y700-gen4-macos/blob/main/docs/AI_AGENT_PLAYBOOK.md.
 Run read-only checks and 9008 backup first; confirm my SKU, A/B slot, Bootloader state (Locked BL / .259-.358 LUN4 re-sign / Unlocked BL), and single vs multi-OS choice, then guide me through `python3 elden.py` while strictly protecting LUN0 sda1..sda15.
 ```
 
@@ -158,7 +160,7 @@ Run read-only checks and 9008 backup first; confirm my SKU, A/B slot, Bootloader
    python3 scripts/check_firmware_pins.py --fw-root <local-fw-dir> --require-video --require-audio
    ```
 2. **Build / Assemble `BOOT.BIN` (choose one)**:
-   - **Path A1 (macOS · Zero-Linux native assembly using Releases `v1.0.3-elden` prebuilt archives)**:
+   - **Path A1 (macOS · Zero-Linux native assembly using Releases `v1.0.5-elden` prebuilt archives)**:
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3 && git apply <this-repo>/patches/v1.0.0-elden/*.patch && cp -r <this-repo>/boards/elden boards/
@@ -166,7 +168,7 @@ Run read-only checks and 9008 backup first; confirm my SKU, A/B slot, Bootloader
      sudo python3 <this-repo>/scripts/elden-assemble-macos.py \
        --prebuilt <prebuilt-dir> --upstream . --fw-dir <local-fw-dir> --work /tmp/elden-work --disk-size-mib 458472
      ```
-   - **Path A2 (Linux / WSL2-KVM · Zero-Docker / Zero-Xcode / Zero-KDK `v1.0.3-elden` prebuilt assembly)**:
+   - **Path A2 (Linux / WSL2-KVM · Zero-Docker / Zero-Xcode / Zero-KDK `v1.0.5-elden` prebuilt assembly)**:
      ```bash
      sudo apt install -y qemu-system-x86 busybox-static cpio build-essential git zstd liblzfse1 python3-cryptography mtools dosfstools
      python3 <this-repo>/scripts/elden-assemble-linux.py \

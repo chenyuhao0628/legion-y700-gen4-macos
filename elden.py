@@ -32,8 +32,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from elden_wizard import toolkit, updates
 from elden_wizard.backup import (
-    check_install_backups, classify_boot_avb_route, classify_boot_image_content, inactive_slot_is_blank,
-    inspect_gpt_sku, inspect_stock_boot, read_9008_backup, sku_gb_from_gpt_info,
+    check_install_backups, classify_boot_avb_route, classify_boot_image_content, format_unsigned_boot_error,
+    inactive_slot_is_blank, inspect_gpt_sku, inspect_stock_boot, read_9008_backup, sku_gb_from_gpt_info,
 )
 from elden_wizard.commands import (
     build_assemble_cmd, build_installer_prep_cmd, build_multiboot_stage_cmd, build_restore_cmd,
@@ -295,6 +295,9 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
             unlocked_bl = True
         else:
             unlocked_bl = not ask_yes_no("是否保持原厂绿锁（免解 Bootloader，推荐选 Y）？", default=True)
+            if not unlocked_bl and route.get("route") == "unsigned_or_unknown":
+                print(c_red("\nERROR: " + format_unsigned_boot_error(avb_rep, slot=slot)))
+                return 1
     state.unlocked_bl = unlocked_bl
 
     # Step 4: Firmware & sensors pack
@@ -500,7 +503,8 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
                     fw_dir=fw_dir,
                     downloads_dir=Path(state.work_dir) / "downloads",
                     config_path=DEFAULT_CONFIG,
-                    mirror_rewrite=lambda u: rewrite_github_url(u, state.mirror_mode, state.custom_mirror_prefix),
+                    wizard_state=state,
+                    allow_public_fallback=state.mirror_mode != "offline",
                 )
             flash_xmls.append("flash_linux_rootfs.xml")
         run_cmd(
@@ -604,6 +608,9 @@ def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_r
             unlocked_bl = True
         else:
             unlocked_bl = not ask_yes_no("是否保持原厂绿锁（免解 BL，推荐选 Y）？", default=True)
+            if not unlocked_bl and route.get("route") == "unsigned_or_unknown":
+                print(c_red("\nERROR: " + format_unsigned_boot_error(avb_rep, slot=slot)))
+                return 1
     state.unlocked_bl = unlocked_bl
     use_9008 = firehose is not None and bool(env_info["tools"].get("qdl"))
     gpt_main4 = Path(state.gpt_main4) if state.gpt_main4 else None
@@ -620,7 +627,6 @@ def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_r
     installer_img = ensure_on_device_installer_image(state, dry_run=dry_run)
     avb_key = ensure_aosp_testkey(state, dry_run=dry_run)
     prep_dir = Path(state.work_dir) / f"installer-prep-{slot}"
-    seed_inactive = not dry_run and use_9008 and inactive_slot_is_blank(stock_boot, gpt_main4, slot)
     prep_cmd = build_installer_prep_cmd(
         installer_img=installer_img,
         out_dir=prep_dir,
@@ -630,7 +636,7 @@ def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_r
         flash_via_9008=use_9008,
         slot=slot,
         gpt4=gpt_main4,
-        seed_inactive_boot=seed_inactive,
+        seed_inactive_boot=False,
     )
     run_cmd(prep_cmd, dry_run=dry_run)
 
@@ -814,6 +820,28 @@ def flow_restore_android(state: WizardState, *, dry_run: bool = False) -> int:
     return 0
 
 
+def flow_reset_boot_guard(state: WizardState, *, dry_run: bool = False) -> int:
+    print_banner("一键重置 macOS 启动保护（修复 'macOS' returned: Not Found）")
+    print("  说明：仅清零 8 MiB macos_nvram 启动保护计数分区，绝不触碰系统盘、安卓数据或个人文件。")
+    firehose = ask_firehose("指定 Firehose 引导文件", state, dry_run=dry_run)
+    cmd_base = [
+        sys.executable,
+        str(SCRIPTS_DIR / "elden_restore.py"),
+        "--reset-boot-guard",
+        "--workdir", str(state.work_dir),
+        "--firehose", str(firehose),
+    ]
+    if dry_run:
+        run_cmd([*cmd_base, "--dry-run"], dry_run=True)
+        return 0
+    if input("\n请让平板进入 9008 后输入 YES 开始无损重置启动保护（完成后自动重启）: ").strip() != "YES":
+        print(c_yellow("已取消操作，未对平板进行任何写入。"))
+        return 0
+    run_cmd(cmd_base, dry_run=False)
+    print(c_green("PASS macOS 启动保护已重置并通过 SHA-256 回读校验，平板正在自动重启！"))
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Flow 5: Read-Only Doctor & Troubleshooting Toolbox
 # ---------------------------------------------------------------------------
@@ -960,9 +988,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "action",
         nargs="?",
-        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "doctor", "mirror"),
+        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "reset-boot-guard", "doctor", "mirror", "monitor", "mcp"),
         default="menu",
-        help="可选直接进入指定流程（默认 menu 打开交互菜单）",
+        help="默认 menu 打开交互菜单，monitor 输出只读 JSON，mcp 启动只读 stdio 服务",
     )
     ap.add_argument("--work-dir", type=Path, default=Path(os.environ.get("ELDEN_WIZARD_WORK", str(DEFAULT_WORK_ROOT))), help="向导工作与缓存目录")
     ap.add_argument("--dry-run", action="store_true", help="仅预演命令，不下载、不写盘、不刷机")
@@ -971,7 +999,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mirror", choices=tuple(MIRROR_PRESETS), default=None, help="直接切换并保存镜像源模式")
     ap.add_argument("--custom-mirror", default=None, help="自定义 GitHub 加速前缀（配合 --mirror custom）")
     ap.add_argument("--proxy", default=None, help="本地 HTTP/SOCKS5 代理地址（配合 --mirror proxy）")
+    ap.add_argument("--watch", action="store_true", help="配合 monitor 持续输出 JSON Lines")
     args = ap.parse_args(argv)
+    if args.watch and args.action != "monitor":
+        ap.error("--watch 仅适用于 monitor")
+    if args.action in ("monitor", "mcp"):
+        from elden_wizard import monitor
+
+        work = args.work_dir.expanduser().resolve()
+        if args.action == "mcp":
+            return monitor.serve(work)
+        return monitor.run(work, watch=args.watch)
 
     env_info = detect_host_environment()
     if args.check_env:
@@ -1001,6 +1039,8 @@ def main(argv: list[str] | None = None) -> int:
         return flow_toolkit_sync(state, env_info, dry_run=args.dry_run)
     if args.action == "restore":
         return flow_restore_android(state, dry_run=args.dry_run)
+    if args.action == "reset-boot-guard":
+        return flow_reset_boot_guard(state, dry_run=args.dry_run)
     if args.action == "doctor":
         return flow_doctor(state, env_info, dry_run=args.dry_run)
     if args.action == "mirror":
@@ -1020,6 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
                 ("update", "一键无损更新 macOS（免 9008 · 1 分钟增量重拼 · 机内自动回滚）"),
                 ("toolkit", "安装 / 更新平板配套小工具（EldenStatus 一键切系统、软键盘等）"),
                 ("restore", "1 分钟无损恢复原厂单系统安卓"),
+                ("reset-boot-guard", "一键重置 macOS 启动保护（修复开机菜单 'macOS' returned: Not Found）"),
                 ("doctor", "只读体检与排错工具箱（备份/固件体检、拉黑匣子日志）"),
                 ("mirror", "网络与镜像源设置（国内 GitHub 加速 / 本地代理 / 一键测速 / 离线模式）"),
                 ("quit", "退出向导"),
@@ -1040,6 +1081,8 @@ def main(argv: list[str] | None = None) -> int:
                 flow_toolkit_sync(state, env_info, dry_run=args.dry_run)
             elif choice == "restore":
                 flow_restore_android(state, dry_run=args.dry_run)
+            elif choice == "reset-boot-guard":
+                flow_reset_boot_guard(state, dry_run=args.dry_run)
             elif choice == "doctor":
                 flow_doctor(state, env_info, dry_run=args.dry_run)
             elif choice == "mirror":

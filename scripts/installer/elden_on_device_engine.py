@@ -132,7 +132,7 @@ def installer_session_hold(
 
 @dataclass
 class EngineConfig:
-    mode: str = "update"  # "update" | "reinstall-macos" | "install"
+    mode: str = "update"
     layout: str = "android-macos"
     android_gib: int | None = None
     linux_gib: int | None = None
@@ -172,6 +172,7 @@ class EngineConfig:
     work_root: Path = Path("/run/elden-install-work")
     installer_hold_path: Path = DEFAULT_INSTALLER_HOLD
     installer_active_path: Path = DEFAULT_INSTALLER_ACTIVE
+    confirmed_gpt_digest: str | None = None
 
     def resolved_slot(self) -> str:
         if self.slot in ("a", "b"):
@@ -372,10 +373,7 @@ class DeviceOps:
 
         def _emit(pct: int, eta_s: int, stage_pct: int = -1, detail: str = "") -> None:
             if progress_cb is not None:
-                try:
-                    progress_cb(3, pct, eta_s, stage_pct, detail)
-                except TypeError:
-                    progress_cb(3, pct, eta_s)
+                progress_cb(3, pct, eta_s, stage_pct, detail)
 
         def _make_rate_cb(label: str, pct_lo: int, pct_hi: int, total_hint: int):
             t0 = time.monotonic()
@@ -770,11 +768,14 @@ def _file_sha(path: Path) -> bytes:
 
 
 def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
-    """Install UniXNU.efi, BOOT.BIN, VERSION, optional touch.bin/unixnu.toml/Ext4Dxe.efi/erhai-sensors.pack, and scan/* onto macos_esp with backup & rollback on failure."""
+    """Install UniXNU.efi, BOOT.BIN, BOOT.PREV.BIN, VERSION, optional touch.bin/unixnu.toml/Ext4Dxe.efi/erhai-sensors.pack, and scan/* onto macos_esp with backup & rollback on failure."""
+    new_boot = Path(assembled["boot_bin"])
+    boot_dst = esp_root / "EFI/DARWIN/BOOT.BIN"
+    prev_dst = esp_root / "EFI/DARWIN/BOOT.PREV.BIN"
     targets = [
         (assembled["unixnu_efi"], esp_root / "EFI/BOOT/BOOTAA64.EFI"),
         (assembled["unixnu_efi"], esp_root / "EFI/UniXNU/UniXNU.efi"),
-        (assembled["boot_bin"], esp_root / "EFI/DARWIN/BOOT.BIN"),
+        (new_boot, boot_dst),
         (assembled["version_file"], esp_root / "EFI/DARWIN/VERSION"),
     ]
     if assembled.get("factory_docker"):
@@ -793,6 +794,24 @@ def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
     backups: list[tuple[Path, Path | None]] = []
     bak_dir = esp_root / BACKUP_REL / "esp-prev"
     bak_dir.mkdir(parents=True, exist_ok=True)
+    # Pitfall #151: preserve prior BOOT.BIN as BOOT.PREV.BIN on updates, or seed BOOT.PREV.BIN on
+    # fresh installs when ESP has sufficient headroom so 2 interrupted boots never lock onto Not Found.
+    prev_src: Path | None = None
+    if boot_dst.is_file():
+        staged_prev = bak_dir / "boot-prev-source.bin"
+        shutil.copyfile(boot_dst, staged_prev)
+        prev_src = staged_prev
+    elif not prev_dst.is_file():
+        prev_src = new_boot
+    if prev_src is not None and prev_src.is_file():
+        try:
+            free_b = shutil.disk_usage(esp_root).free
+        except OSError:
+            free_b = 0
+        reclaim_b = prev_dst.stat().st_size if prev_dst.is_file() else 0
+        need_b = prev_src.stat().st_size + new_boot.stat().st_size + 32 * 1024 * 1024
+        if free_b + reclaim_b >= need_b:
+            targets.append((prev_src, prev_dst))
     try:
         for src, dst in targets:
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -869,8 +888,10 @@ def run_on_device_install(
 
     Returns a structured JSON-serializable summary dict with SHA-256 digests and rollback_index.
     """
-    if cfg.mode not in ("update", "reinstall-macos", "install"):
+    if cfg.mode not in ("update", "reinstall-macos", "install", "deep-clean-install"):
         raise ValueError(f"Unsupported install mode: {cfg.mode!r}")
+    deep_clean = cfg.mode == "deep-clean-install"
+    repartition = cfg.mode == "install" or deep_clean
 
     cfg = replace(cfg, slot=cfg.resolved_slot())
     ops = ops or DeviceOps(cfg)
@@ -886,11 +907,8 @@ def run_on_device_install(
     def emit(step_idx: int, pct: int, eta_s: int, stage_pct: int = -1, detail: str = "") -> None:
         nonlocal last_pct
         pct = last_pct = max(pct, last_pct)
-        if progress_cb:
-            try:
-                progress_cb(step_idx, pct, eta_s, stage_pct, detail)
-            except TypeError:
-                progress_cb(step_idx, pct, eta_s)
+        if progress_cb is not None:
+            progress_cb(step_idx, pct, eta_s, stage_pct, detail)
 
     steps_map = {step: i for i, step in enumerate(install_steps(cfg.mode, cfg.layout))}
 
@@ -939,7 +957,15 @@ def run_on_device_install(
         ops.check_assembly()
 
         # Verify LUN0 GPT sda1..sda15 redlines and back up verified 96 MiB reference boot_{slot} into RAM first
-        plan_check = ti.inspect_lun0_device(cfg.lun0_dev, board_toml=board_toml)
+        plan_check = ti.inspect_lun0_device(
+            cfg.lun0_dev,
+            board_toml=board_toml,
+            clean_install=cfg.mode == "install",
+            deep_clean=deep_clean,
+        )
+        overlap = bool(plan_check["overlap_digest"])
+        if (deep_clean or overlap or cfg.confirmed_gpt_digest) and cfg.confirmed_gpt_digest != plan_check["gpt_digest"]:
+            raise ValueError("分区表与确认页不符，请重启安装器，重新核对分区重叠和数据清除提示。")
         standby_bootable = True
         if cfg.lun4_dev.exists():
             entries = read_lun4_entries(cfg.lun4_dev)
@@ -957,7 +983,7 @@ def run_on_device_install(
         saved_bak = cfg.work_root / "saved-esp-backup"
         saved_sensors_pack = cfg.work_root / "saved-erhai-sensors.pack"
         partitions = plan_check["existing_partitions"]
-        if cfg.mode != "install":
+        if not repartition:
             if not plan_check["already_carved"]:
                 raise RuntimeError("No existing macOS partition layout found on LUN0; choose Clean Install instead.")
             with ops.mount_esp(writable=False) as esp_ro:
@@ -1080,7 +1106,7 @@ def run_on_device_install(
 
         # ---- STAGE 3: PARTITION (install / reinstall-macos only) ----
         carve_layout = partitions
-        if cfg.mode == "install":
+        if repartition:
             emit(steps_map["partition"], 42, 240)
             if cfg.android_gib is not None:
                 ud_gib = 1 if cfg.layout == "macos" else max(16, int(cfg.android_gib))
@@ -1093,43 +1119,46 @@ def run_on_device_install(
                 from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt  # noqa: E402
 
                 mb_carved = carve_multiboot_gpt(
-                    plan_check["original_primary_gpt_bytes"],
+                    plan_check["planning_primary"],
                     target_systems,
                     board_toml=board_toml,
                     sizing=MultiBootSizing(android_gib=ud_gib, linux_gib=cfg.linux_gib),
                     boot_slot=active_slot,
                     gpt4_path=cfg.lun4_dev,
                 )
-                plan = {
-                    "primary_gpt_bytes": mb_carved["primary_blob"],
-                    "backup_gpt_bytes": mb_carved["backup_blob"],
-                    "backup_start_lba": mb_carved["layout"]["backup_gpt_start_lba"],
-                    "original_primary_gpt_bytes": plan_check["original_primary_gpt_bytes"],
-                    "layout": mb_carved["layout"],
-                }
+                plan = ti.carve_plan(plan_check, mb_carved)
             else:
-                plan = ti.plan_lun0_carve_from_device(
-                    cfg.lun0_dev, board_toml=board_toml, android_userdata_gib=ud_gib
+                plan = ti.plan_lun0_carve(
+                    plan_check, board_toml=board_toml, android_userdata_gib=ud_gib
                 )
             carve_layout = plan["layout"]
-            gpt_orig_backup = ram_backup_dir / "gpt_primary_orig.bin"
-            if not gpt_orig_backup.is_file():
-                gpt_orig_backup.write_bytes(plan["original_primary_gpt_bytes"])
+            original_dir = ram_backup_dir
+            if deep_clean or overlap:
+                original_dir /= "deep-clean-diagnosis" if deep_clean else "overlap-diagnosis"
+            original_dir.mkdir(exist_ok=True)
+            originals = {"gpt_primary_orig.bin": plan["original_primary_gpt_bytes"],
+                         "gpt_backup_orig.bin": plan["original_backup_gpt_bytes"]}
+            for filename, data in originals.items():
+                (original_dir / filename).write_bytes(data)
             old_ud_sectors = partitions["userdata"]["num_sectors"]
             new_ud_sectors = carve_layout.get("by_name", carve_layout)["userdata"]["num_sectors"]
-            ti.apply_carved_gpt(cfg.lun0_dev, plan, dry_run=cfg.dry_run)
+            ti.apply_carved_gpt(cfg.lun0_dev, plan, dry_run=cfg.dry_run, board_toml=board_toml)
             if not cfg.dry_run:
                 ops.refresh_partlabels()
-                if old_ud_sectors > 0 and 0 < new_ud_sectors < old_ud_sectors:
-                    emit(steps_map["partition"], 46, 225, 60, "检测到安卓分区缩容，正在清零旧数据头以触发首次原生格式化…")
-                    ops.wipe_userdata_header()
+                if deep_clean or overlap or 0 < new_ud_sectors < old_ud_sectors:
+                    emit(steps_map["partition"], 46, 225, 60, "正在清理旧安卓数据区，准备首次格式化…")
+                    if not ops.wipe_userdata_header() and cfg.lun0_dev.is_block_device():
+                        raise RuntimeError("无法清理安卓数据区，请检查分区是否已刷新。")
                 ops.set_lun0_ro(False)
                 ops.format_esp_fat32()
                 ops.zero_nvram()
                 with ops.mount_esp(writable=True) as esp_root:
                     bdir = esp_root / BACKUP_REL
                     bdir.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(ram_backup_dir / "gpt_primary_orig.bin", bdir / "gpt_primary_orig.bin")
+                    gpt_dir = bdir / original_dir.relative_to(ram_backup_dir)
+                    gpt_dir.mkdir(exist_ok=True)
+                    for filename in originals:
+                        shutil.copyfile(original_dir / filename, gpt_dir / filename)
                     if best_ref is not None:
                         shutil.copyfile(best_ref, bdir / "boot_a_ref.img")
                     ti.save_resumable_state(
@@ -1145,7 +1174,7 @@ def run_on_device_install(
 
         # ---- STAGE 3.5: MAINLINE LINUX DEPLOYMENT (triple-boot install only) ----
         linux_result: dict | None = None
-        if cfg.mode == "install" and "linux" in target_systems:
+        if repartition and "linux" in target_systems:
             emit(steps_map["linux"], 50, 150, 0, "正在格式化 linux_rootfs 并下载 Mainline Linux…")
             lin_t0 = time.monotonic()
             lin_last_emit = [0.0]
@@ -1239,6 +1268,9 @@ def run_on_device_install(
                 bdir.mkdir(parents=True, exist_ok=True)
                 ref_sha = save_android_reference(bdir, active_slot, best_ref) if best_ref else None
                 _atomic_write_esp_payload(esp_rw, assembled)
+            if cfg.mode == "update":
+                # Pitfall #151: clear stale Boot Guard counters after committing updated BOOT.BIN/BOOT.PREV.BIN.
+                ops.zero_nvram()
 
         boot_sha = ti.flash_boot_a_with_readback(boot_dev, final_boot, dry_run=cfg.dry_run)
         slot_marked = False

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -20,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -39,7 +41,7 @@ if str(REPO_ROOT) not in sys.path:
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from elden_wizard import backup, commands, console, host as host_tools, keys, network, releases, toolkit, updates, upstream
+from elden_wizard import backup, commands, console, host as host_tools, keys, monitor, network, releases, toolkit, updates, upstream
 from elden_wizard.edl import (
     detect_9008_device, detect_windows_qcom_driver, install_windows_qcom_driver, revert_windows_qcom_driver,
 )
@@ -287,10 +289,7 @@ def _load_script_mod(name: str, filename: str):
 
 def _find_local_testkey_abl(search_dirs: list[Path]) -> Path | None:
     """Locate a verified AOSP-testkey abl (pubkey 2597c218...) in common user folders, regardless of filename."""
-    try:
-        diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
-    except Exception:
-        return None
+    diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
     seen: set[Path] = set()
     skip_tokens = ("firehose", "devprg", "xbl", "vbmeta", "dtbo", "boot", "recovery", "persist", "gpt_")
 
@@ -369,8 +368,8 @@ def inspect_files_oem_resign_helper(
                 cand = Path(m.get("stock_vbmeta", ""))
                 if cand.is_file():
                     vb_path = cand
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                print(f"[WARN] 读取 {meta_p} 失败（已回退目录搜索 vbmeta）：{exc}", file=sys.stderr)
         if not (vb_path and vb_path.is_file()):
             for nm in (f"vbmeta_{slot}.img", "vbmeta_a.img", "vbmeta.img"):
                 c = stock_boot.parent / nm
@@ -576,6 +575,17 @@ def open_folder_in_os(path_str: str) -> bool:
 # Background Job Runner (streams real CLI output cleanly to the GUI)
 # ---------------------------------------------------------------------------
 
+def _sahara_hint(line: str) -> str:
+    match = re.search(r"\bsahara\b.*?\b0x0*(1|25)\b", line, re.IGNORECASE)
+    if not match:
+        return ""
+    if match[1] == "1":
+        return ("9008 握手状态异常（Sahara 0x1），连接可能已超时。请拔掉数据线，长按电源键和音量减键强制关机，"
+                "重新进入 9008。等向导显示已连接后，立即重试刚才的操作。")
+    return ("9008 拒绝了引导文件（Sahara 0x25）。请在第 2 步检查 Firehose，选择本机线刷包里的 "
+            "prog_firehose_ddr.elf，避免误选 ABL 或 LinuxLoader。重新进入 9008 后再试。")
+
+
 def _decode_subproc_line(raw: bytes) -> str:
     """Decode subprocess output line safely across UTF-8 and Windows GBK/GB18030 locales."""
     try:
@@ -609,8 +619,10 @@ def macos_assembly_command(cmd: list[str], env: dict[str, str]) -> list[str]:
 
 
 class JobRecord:
-    def __init__(self, job_id: str, action: str) -> None:
+    def __init__(self, job_id: str, action: str, *, dry_run: bool = False) -> None:
         self.job_id = job_id
+        self.dry_run = dry_run
+        self.log_offset = 0
         self.action = action
         self.status = "running"  # running | done | error | cancelled
         self.step_label = "正在初始化…"
@@ -619,6 +631,8 @@ class JobRecord:
         self.summary = ""
         self.error = ""
         self.out_dir = ""
+        self.gpt_digest = ""
+        self.slot_scan = None
         self.cancelled = False
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
@@ -627,6 +641,7 @@ class JobRecord:
         with self.lock:
             self.lines.append(line.rstrip("\r\n"))
             if len(self.lines) > 4000:
+                self.log_offset += len(self.lines) - 3000
                 self.lines = self.lines[-3000:]
 
     def set_progress(self, percent: int, label: str) -> None:
@@ -662,9 +677,18 @@ class JobRecord:
         with self.lock:
             self.proc = proc
         assert proc.stdout is not None
+        is_qdl = "qdl" in Path(str(cmd[0])).name.lower()
+        sahara_hint = ""
+        usb_error = False
         try:
             for raw_line in iter(proc.stdout.readline, b""):
-                self.log(_decode_subproc_line(raw_line))
+                line = _decode_subproc_line(raw_line)
+                self.log(line)
+                if is_qdl:
+                    sahara_hint = _sahara_hint(line) or sahara_hint
+                    usb_error |= any(msg in line.lower() for msg in (
+                        "unable to open usb device", "failed to claim usb interface", "cannot open usb",
+                    ))
         finally:
             try:
                 proc.stdout.close()
@@ -676,18 +700,13 @@ class JobRecord:
         if self.cancelled:
             raise InterruptedError("任务已中止")
         if rc != 0:
-            if platform.system() == "Windows" and "qdl" in Path(str(cmd[0])).name.lower():
-                with self.lock:
-                    recent = "\n".join(self.lines[-30:]).lower()
-                if (
-                    "unable to open usb device" in recent
-                    or "failed to claim usb interface" in recent
-                    or "cannot open usb" in recent
-                ):
-                    raise RuntimeError(
-                        "Windows 无法通过 WinUSB 打开高通 9008 设备（通常是因为电脑装过刷机匣/QFIL 等传统 9008 串口 COM 驱动，或被其它刷机软件占用）。"
-                        "请先关闭刷机匣/QFIL 等软件，直接点上方「一键切换 WinUSB 驱动」（单次授权自动切到高通官方 WinUSB，不删原驱动、免 Zadig）后再点刷入！"
-                    )
+            if sahara_hint:
+                raise RuntimeError(sahara_hint)
+            if usb_error and platform.system() == "Windows":
+                raise RuntimeError(
+                    "Windows 无法通过 WinUSB 打开高通 9008 设备（通常是因为电脑装过刷机匣/QFIL 等传统 9008 串口 COM 驱动，或被其它刷机软件占用）。"
+                    "请先关闭刷机匣/QFIL 等软件，直接点上方「一键切换 WinUSB 驱动」（单次授权自动切到高通官方 WinUSB，不删原驱动、免 Zadig）后再点刷入！"
+                )
             raise RuntimeError(f"命令执行失败（退出码 {rc}）：{cmd[0]}")
 
     def cancel(self) -> None:
@@ -829,7 +848,9 @@ class WizardController:
         return out
 
     def start_job(self, action: str, cfg: dict[str, Any]) -> str:
-        uses_loader = action in ("backup_9008", "tablet_installer", "pc_install", "restore_android")
+        uses_loader = action in ("backup_9008", "tablet_installer", "pc_install", "restore_android",
+                                 "preview_clean_gpt", "clean_gpt", "preview_clean_slot", "clean_slot",
+                                 "preview_reset_boot_guard", "reset_boot_guard")
         if uses_loader and "firehose_path" in cfg:
             loader = str(cfg.get("firehose_path") or "").strip()
             if loader:
@@ -839,7 +860,7 @@ class WizardController:
             if self.active_job_id and self.jobs[self.active_job_id].status == "running":
                 raise RuntimeError("当前已有任务正在执行，请等待完成或先点击中止。")
             job_id = uuid.uuid4().hex[:12]
-            job = JobRecord(job_id, action)
+            job = JobRecord(job_id, action, dry_run=bool(cfg.get("dry_run")))
             self.jobs[job_id] = job
             self.active_job_id = job_id
 
@@ -868,6 +889,12 @@ class WizardController:
         try:
             if job.action == "backup_9008":
                 self._exec_backup_9008(job, cfg, dry_run=dry_run)
+            elif job.action in ("preview_clean_slot", "clean_slot"):
+                self._exec_clean_slot(job, cfg, dry_run=dry_run)
+            elif job.action in ("preview_clean_gpt", "clean_gpt"):
+                self._exec_clean_gpt(job, cfg, dry_run=dry_run)
+            elif job.action in ("preview_reset_boot_guard", "reset_boot_guard"):
+                self._exec_reset_boot_guard(job, cfg, dry_run=dry_run)
             elif job.action == "tablet_installer":
                 self._exec_tablet_installer(job, cfg, dry_run=dry_run)
             elif job.action == "pc_install":
@@ -914,10 +941,157 @@ class WizardController:
         job.out_dir = str(bdir)
         meta_path = bdir / "backup_meta.json"
         meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
-        if not dry_run and meta.get("shared_data_repair"):
+        if not dry_run and meta.get("partition_overlap"):
+            job.summary = backup.OVERLAP_NOTICE
+            job.log(job.summary)
+        elif not dry_run and meta.get("shared_data_repair"):
             job.summary = f"已备份当前 {self.state.slot.upper()} 槽和 GPT。检测到旧共享分区类型，修复副本位于 {meta['shared_data_repair']}，原备份未改动。"
         else:
             job.summary = "已预览只读备份步骤。" if dry_run else f"已备份当前 {self.state.slot.upper()} 槽引导和分区表，文件已填入表单。{bdir}"
+
+    def _exec_clean_slot(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        from elden_wizard import slot_cleanup
+
+        if dry_run:
+            job.summary = "预演流程：备份两槽引导和分区表，选择目标，复核设备后清理并回读。"
+            job.log(job.summary)
+            return
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=False)
+        qdl = _resolve_qdl_executable()
+        if job.action == "preview_clean_slot":
+            folder = backup.new_backup_dir(self.work_dir)
+            job.out_dir = str(folder)
+            job.set_progress(20, "正在只读备份分区表和 A、B 两槽完整引导…")
+            slot_cleanup.read_device(folder, fh, qdl, job.run_subproc)
+            job.set_progress(80, "正在识别槽位和引导指向的分区…")
+            job.slot_scan = slot_cleanup.inspect_backup(folder)
+            job.summary = "已备份两槽引导和分区表。请选择要移除的分区表项或要清空的引导。"
+            return
+
+        preview = self.jobs.get(cfg.get("preview_id"))
+        if (not preview or preview.action != "preview_clean_slot" or preview.status != "done"
+                or not preview.slot_scan or cfg.get("confirm_flash") is not True
+                or cfg.get("confirm_erase") is not True):
+            raise ValueError("请先检测分区和引导并确认清理范围。")
+        numbers = cfg.get("partition_numbers", [])
+        if not isinstance(numbers, list) or any(type(number) is not int for number in numbers):
+            raise ValueError("分区选择无效，请重新检测。")
+        if numbers and cfg.get("confirm_root") is not True:
+            raise ValueError("请确认要移除的分区表项。")
+        job.out_dir = preview.out_dir
+        job.log(f"原始双槽引导和分区表备份：{job.out_dir}")
+        job.set_progress(35, "正在核对两槽引导、分区表和写入范围…")
+        job.summary = slot_cleanup.execute(
+            Path(job.out_dir), preview.slot_scan, cfg.get("target_slot"), numbers,
+            config=DEFAULT_CONFIG, qdl=qdl, firehose=fh, run=job.run_subproc,
+        )
+        if numbers:
+            self.update_state({"gpt_main0": "", "gpt_backup0": ""})
+
+    def _exec_clean_gpt(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        import elden_gpt_carve as gpt
+        import elden_restore
+
+        if dry_run:
+            job.summary = "预演流程：只读备份主表和尾表，核对清理范围，校验写入清单，执行 qdl -n 和回读校验。"
+            job.log(job.summary)
+            return
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=False)
+        qdl = _resolve_qdl_executable()
+        if job.action == "preview_clean_gpt":
+            folder = backup.new_backup_dir(self.work_dir)
+            job.out_dir = str(folder)
+            job.log(f"原始分区表诊断备份：{folder}")
+            job.set_progress(25, "正在只读备份本机主表和磁盘末尾的尾表…")
+            primary, tail = backup.read_lun0_pair(folder, fh, qdl, job.run_subproc)
+            job.set_progress(70, "正在核对主尾表、原厂保护区和清理范围…")
+            clean = gpt.clean_stock_gpt_pair(primary, tail)
+            if clean == (primary, tail):
+                raise ValueError("已是完整的原厂 16 分区布局，无需清理。")
+            info = gpt.read_lun0_metadata(primary, rebuild_userdata=True)
+            extra = sum(p["number"] > 16 for p in info["partitions"])
+            job.gpt_digest = hashlib.sha256(primary + tail).hexdigest()
+            job.summary = f"本机 {info['sku_guess']}，将重建安卓数据区并移除 {extra} 个额外分区。"
+            return
+
+        preview = self.jobs.get(cfg.get("preview_id"))
+        if (cfg.get("confirm_flash") is not True or cfg.get("confirm_erase") is not True
+                or not preview or preview.action != "preview_clean_gpt" or preview.status != "done"
+                or not preview.gpt_digest):
+            raise ValueError("请先读取本机分区表，并确认清空数据。")
+        folder = Path(preview.out_dir)
+        job.out_dir = str(folder)
+        primary = (folder / "gpt_main0.bin").read_bytes()
+        tail = (folder / "gpt_backup0.bin").read_bytes()
+        if hashlib.sha256(primary + tail).hexdigest() != preview.gpt_digest:
+            raise ValueError("原始分区表备份已变化，请返回重新读取。")
+        job.log(f"原始分区表诊断备份：{folder}")
+        job.set_progress(30, "正在重建原厂 16 分区布局并校验写入清单…")
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix="clean-gpt-") as tmp:
+            xml = elden_restore.stage_clean_gpt(Path(tmp), primary, tail)
+            job.set_progress(60, "正在预演、重新核对本机分区表并写入回读…")
+            elden_restore.execute_plan(
+                xml, config=DEFAULT_CONFIG, qdl=qdl, firehose=fh, serial="", flash=True,
+                run=job.run_subproc, clean_source=(primary, tail),
+            )
+        self.update_state({"gpt_main0": "", "gpt_backup0": ""})
+        job.summary = (
+            "已恢复原厂 16 分区布局，主表和尾表回读一致。平板保留在 9008 模式。"
+            "若原为单系统 macOS 引导，请接着走「恢复原厂安卓系统」写回原厂 boot，或直接刷入触控安装器。原始分区表已备份。"
+        )
+
+    def _exec_reset_boot_guard(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        import elden_restore
+
+        if dry_run:
+            job.summary = "预演流程：只读读取分区表并定位 8 MiB macos_nvram，复核红线，写零重置、SHA-256 回读并自动重启。"
+            job.log(job.summary)
+            return
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=False)
+        qdl = _resolve_qdl_executable()
+        if job.action == "preview_reset_boot_guard":
+            folder = backup.new_backup_dir(self.work_dir)
+            job.out_dir = str(folder)
+            job.log(f"启动保护诊断备份：{folder}")
+            job.set_progress(25, "正在只读读取本机分区表…")
+            primary, tail = backup.read_lun0_pair(folder, fh, qdl, job.run_subproc)
+            job.set_progress(55, "正在定位并核验 8 MiB macos_nvram 启动保护分区…")
+            meta = elden_restore.inspect_nvram_for_boot_guard_reset(primary, tail)
+            job.set_progress(80, "正在只读备份启动保护前 8 KiB 状态槽位…")
+            head = elden_restore.read_nvram_head(folder, fh, qdl, meta["start_sector"], job.run_subproc)
+            has_records = any(head)
+            job.gpt_digest = meta["gpt_digest"]
+            state_desc = "检测到启动保护状态记录" if has_records else "前 8 KiB 当前为空（仍可安全全分区清零）"
+            job.summary = (
+                f"本机 {meta['sku_guess']}，已定位 macos_nvram（LBA {meta['start_sector']}，8 MiB），{state_desc}。"
+                "重置仅清零该 8 MiB 计数分区，不触碰原厂保护区、系统盘与个人文件。"
+            )
+            return
+
+        preview = self.jobs.get(cfg.get("preview_id"))
+        if (cfg.get("confirm_flash") is not True
+                or not preview or preview.action != "preview_reset_boot_guard" or preview.status != "done"
+                or not preview.gpt_digest):
+            raise ValueError("请先读取本机分区表并核验启动保护分区。")
+        folder = Path(preview.out_dir)
+        job.out_dir = str(folder)
+        primary = (folder / "gpt_main0.bin").read_bytes()
+        tail = (folder / "gpt_backup0.bin").read_bytes()
+        if hashlib.sha256(primary + tail).hexdigest() != preview.gpt_digest:
+            raise ValueError("原始分区表备份已变化，请返回重新读取。")
+        job.log(f"启动保护诊断备份：{folder}")
+        job.set_progress(30, "正在生成 8 MiB 全零启动保护重置镜像并校验红线…")
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix="reset-nvram-") as tmp:
+            xml, meta = elden_restore.stage_reset_boot_guard(Path(tmp), primary, tail)
+            job.set_progress(60, f"正在复核分区表、清零 macos_nvram（LBA {meta['start_sector']}）并回读校验…")
+            elden_restore.execute_plan(
+                xml, config=DEFAULT_CONFIG, qdl=qdl, firehose=fh, serial="", flash=True,
+                run=job.run_subproc, nvram_source=(primary, tail),
+            )
+        job.summary = (
+            "已完成 macOS 启动保护重置并通过 8 MiB 全零回读校验，平板正在自动重启！"
+            "现在开机菜单可直接点选 macOS 进入系统（所有系统与个人文件均完好保留）。"
+        )
 
     def _exec_tablet_installer(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         slot = cfg.get("slot", "a")
@@ -935,12 +1109,10 @@ class WizardController:
 
         if not dry_run and (not unlocked or use_9008_unlocked):
             backup.check_install_backups(slot, gpt4)
-        seed_inactive = (
-            not dry_run and fh is not None
-            and backup.inactive_slot_is_blank(stock_boot, gpt4, slot)
-        )
-        if seed_inactive:
-            job.log("已核实备用槽位为空，将同时把原厂安卓内核写入备用槽位。")
+        if not dry_run and stock_boot is not None and stock_boot.is_file():
+            boot_kind = backup.classify_boot_image_content(stock_boot)["kind"]
+            if boot_kind in ("stock_android", "multiboot_with_android"):
+                job.log(f"将把已核验的当前 {slot.upper()} 槽安卓内核压缩随身打包进活动槽安装器镜像（不写入备用槽）。")
 
         job.set_progress(20, "步骤 1/4：获取并校验平板 3K 触控安装器镜像…")
         installer_img = releases.ensure_on_device_installer_image(self.state, dry_run=dry_run)
@@ -960,11 +1132,10 @@ class WizardController:
         prep_dir = self.work_dir / f"installer-prep-{slot}"
         needs_oem_resign = False
         if not dry_run and not unlocked and stock_boot is not None and stock_boot.is_file():
-            try:
-                boot_route = backup.classify_boot_avb_route(backup.inspect_stock_boot(stock_boot))
-                needs_oem_resign = bool(boot_route.get("needs_oem_resign"))
-            except Exception:
-                needs_oem_resign = False
+            boot_route = backup.require_locked_bl_stock_boot_route(
+                stock_boot, slot=slot, allow_oem_resign=True,
+            )
+            needs_oem_resign = bool(boot_route.get("needs_oem_resign"))
 
         if needs_oem_resign:
             assert stock_boot is not None
@@ -999,34 +1170,27 @@ class WizardController:
             shutil.copyfile(stock_boot, prep_dir / f"stock_boot_{slot}.img")
             shutil.copyfile(Path(oem_info["stock_vbmeta"]), prep_dir / f"stock_vbmeta_{slot}.img")
             meta_p = stock_boot.parent / "backup_meta.json"
+            staged_stock_abl = False
             if meta_p.is_file():
                 try:
-                    s_abl = Path(json.loads(meta_p.read_text(encoding="utf-8")).get("stock_abl", ""))
-                    if s_abl.is_file():
-                        shutil.copyfile(s_abl, prep_dir / f"stock_abl_{slot}.elf")
-                except Exception:
-                    pass
+                    raw_abl = json.loads(meta_p.read_text(encoding="utf-8")).get("stock_abl", "")
+                except (OSError, json.JSONDecodeError, AttributeError) as exc:
+                    raise RuntimeError(
+                        f"读取回滚元数据 {meta_p} 失败，无法准备原厂 stock_abl_{slot}.elf：{exc}"
+                    ) from exc
+                if raw_abl:
+                    s_abl = Path(raw_abl)
+                    if not s_abl.is_file():
+                        raise FileNotFoundError(
+                            f"backup_meta.json 指向的原厂 abl 备份不存在：{s_abl}，无法生成完整的一键回滚目录。"
+                        )
+                    shutil.copyfile(s_abl, prep_dir / f"stock_abl_{slot}.elf")
+                    staged_stock_abl = True
+            if not staged_stock_abl:
+                job.log(
+                    f"[警告] 未在备份目录找到原厂 stock_abl_{slot}.elf，如需通过 restore_stock_lun4.xml 回滚请确保另行留存原厂 abl。"
+                )
             xml_name = manifest["qdl_xml"]["flash_xml"]
-            # If inactive slot was blank, also seed stock Android kernel into inactive slot before abl_{slot}
-            if seed_inactive:
-                other_slot = "b" if slot == "a" else "a"
-                from elden_gpt_carve import resolve_lun4_boot_geometry
-                other = resolve_lun4_boot_geometry(slot=other_slot, gpt4_path=gpt4)
-                other_start = other["start_sector"]
-                if other["num_sectors"] == 24576:
-                    seed_fn = f"stock_boot_{other_slot}_seed.img"
-                    shutil.copyfile(stock_boot, prep_dir / seed_fn)
-                    xml_p = prep_dir / xml_name
-                    seed_line = (
-                        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" '
-                        f'filename="{seed_fn}" label="boot_{other_slot}" num_partition_sectors="24576" '
-                        f'physical_partition_number="4" sparse="false" start_sector="{other_start}"/>\n'
-                    )
-                    txt = xml_p.read_text(encoding="utf-8")
-                    idx = txt.find(f'label="abl_{slot}"')
-                    if idx > 0:
-                        line_start = txt.rfind("\n", 0, idx) + 1
-                        xml_p.write_text(txt[:line_start] + seed_line + txt[line_start:], encoding="utf-8")
             job.log(f"免降级三分区绿锁替换链生成并通过核验（含回退清单 restore_stock_lun4.xml）：{prep_dir}")
             job.out_dir = str(prep_dir)
         else:
@@ -1045,7 +1209,7 @@ class WizardController:
                 flash_via_9008=use_9008_unlocked,
                 slot=slot,
                 gpt4=gpt4,
-                seed_inactive_boot=seed_inactive,
+                seed_inactive_boot=False,
             )
             job.run_subproc(prep_cmd, dry_run=dry_run)
 
@@ -1107,6 +1271,10 @@ class WizardController:
         if not dry_run:
             tail = Path(cfg["gpt_backup0"]).expanduser() if cfg.get("gpt_backup0") else None
             backup.check_install_backups(slot, gpt4, gpt_main0, tail)
+            if not unlocked and stock_boot is not None and stock_boot.is_file():
+                backup.require_locked_bl_stock_boot_route(
+                    stock_boot, slot=slot, allow_oem_resign=False,
+                )
         job.set_progress(10, "步骤 1/6：校验固件与准备预构建包/内置密钥…")
         if not dry_run:
             job.run_subproc([
@@ -1243,7 +1411,8 @@ class WizardController:
                         fw_dir=fw_dir,
                         downloads_dir=self.work_dir / "downloads",
                         config_path=DEFAULT_CONFIG,
-                        mirror_rewrite=lambda u: network.rewrite_github_url(u, self.state.mirror_mode, self.state.custom_mirror_prefix),
+                        wizard_state=self.state,
+                        allow_public_fallback=self.state.mirror_mode != "offline",
                     )
                 flash_xmls.append("flash_linux_rootfs.xml")
             job.run_subproc(
@@ -1447,6 +1616,25 @@ def create_gui_server(
             if parsed.path == "/api/edl":
                 self._send_json(detect_9008_device())
                 return
+            if parsed.path == "/api/monitor":
+                if self.headers.get("X-Elden-Monitor") != "1" or self.headers.get("Origin"):
+                    self._send_json({"error": "Local monitor only"}, HTTPStatus.FORBIDDEN)
+                    return
+                with ctrl.lock:
+                    job = ctrl.jobs.get(ctrl.active_job_id)
+                if job is None:
+                    self._send_json({"source": "wizard", "status": "idle"})
+                    return
+                qs = parse_qs(parsed.query)
+                try:
+                    since = max(0, int(qs.get("since", ["0"])[0]))
+                except ValueError:
+                    self._send_json({"error": "invalid cursor"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if qs.get("id", [""])[0] != job.job_id:
+                    since = 0
+                self._send_json(monitor.job_snapshot(job, since))
+                return
             if parsed.path == "/api/job/status":
                 qs = parse_qs(parsed.query)
                 jid = (qs.get("id") or [""])[0]
@@ -1456,8 +1644,8 @@ def create_gui_server(
                     self._send_json({"error": "Job not found"}, HTTPStatus.NOT_FOUND)
                     return
                 with job.lock:
-                    slice_lines = job.lines[since:]
-                    next_idx = len(job.lines)
+                    slice_lines = job.lines[max(0, since - job.log_offset):]
+                    next_idx = job.log_offset + len(job.lines)
                     payload = {
                         "job_id": job.job_id,
                         "status": job.status,
@@ -1466,6 +1654,7 @@ def create_gui_server(
                         "lines": slice_lines,
                         "next_idx": next_idx,
                         "summary": job.summary,
+                        "slot_scan": job.slot_scan,
                         "error": job.error,
                         "out_dir": job.out_dir,
                     }
@@ -1614,6 +1803,11 @@ def main(argv: list[str] | None = None) -> int:
     httpd, _token, _ctrl = create_gui_server(work_dir=args.work_dir, port=args.port)
     actual_port = httpd.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
+    with monitor.advertise(_ctrl.work_dir, actual_port):
+        return _serve_gui(httpd, args, url)
+
+
+def _serve_gui(httpd: ThreadingHTTPServer, args: argparse.Namespace, url: str) -> int:
     if args.ready_line:
         parent_pid = os.getppid()
         def _watch_parent() -> None:

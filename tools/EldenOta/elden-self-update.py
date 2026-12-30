@@ -6,17 +6,27 @@
   1. 自动从本机已挂载的 /Library/Firmware/ 读取 10 个 TB322FC 专有固件（零重新提取）；
   2. 自动从 macos_esp 只读导出 EFI/DARWIN/scan/{disk.json,root-inventory.json,apple.trustcache}
      （或复用本地缓存 ~/Library/Caches/EldenSelfUpdate/scan/）；
-  3. 自动通过国内镜像源 / 代理 / 直连拉取最新 Release 预编译包并校验；
+  3. 通过官网镜像 / 加速源 / 代理 / 直连拉取最新 Release 预编译包并校验；
   4. 调用 scripts/elden-assemble-macos.py --existing-disk-json 无盘本地重拼新 BOOT.BIN（约 30 秒）；
   5. 调用 sudo elden-ota apply（及可选 apply-uefi 同步升级 3K 触控选单）原子写入并保留
      BOOT.PREV.BIN 自动回滚槽位。
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import os
-import shutil
-import sys
 from pathlib import Path
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import urllib.request
 
 # Auto-add built-in / Homebrew bin paths and transparently re-exec with built-in Python 3.14
 # (bundles stdlib tomllib + compression.zstd, ZERO Homebrew / ZERO zstd CLI / ZERO Xcode CLT!).
@@ -28,72 +38,6 @@ for _b in reversed(_EXTRA_BINS):
 os.environ["PATH"] = ":".join(_CUR_PATH)
 
 
-DEFAULT_SELF_UPDATE_MIRROR = "ghproxy_org"
-
-
-def _peek_cli_opt(argv: list, flag: str, default: str = "") -> str:
-    for i, tok in enumerate(argv):
-        if tok == flag and i + 1 < len(argv):
-            return argv[i + 1]
-        if tok.startswith(flag + "="):
-            return tok.split("=", 1)[1]
-    return default
-
-
-def _bootstrap_builtin_python_if_needed() -> None:
-    if os.environ.get("ELDEN_SKIP_RUNTIME_BOOTSTRAP") == "1":
-        return
-    need_tomllib = sys.version_info < (3, 11)
-    has_zstd_cli = shutil.which("zstd") is not None
-    has_stdlib_zstd = False
-    if not has_zstd_cli:
-        try:
-            import compression.zstd  # type: ignore[import-not-found]  # noqa: F401
-            has_stdlib_zstd = True
-        except Exception:
-            has_stdlib_zstd = False
-    if not need_tomllib and (has_zstd_cli or has_stdlib_zstd):
-        return
-
-    env_repo = os.environ.get("ELDEN_REPO_ROOT")
-    repo_root = Path(env_repo).resolve() if env_repo else Path(__file__).resolve().parents[2]
-    scripts_dir = str(repo_root / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import elden_runtime  # noqa: E402
-
-    mirror_mode = _peek_cli_opt(sys.argv[1:], "--mirror", DEFAULT_SELF_UPDATE_MIRROR)
-    custom_mirror = _peek_cli_opt(sys.argv[1:], "--custom-mirror", "")
-    proxy_url = _peek_cli_opt(sys.argv[1:], "--proxy", "")
-    rt_archive_raw = _peek_cli_opt(sys.argv[1:], "--runtime-archive", "")
-    rt_archive = Path(rt_archive_raw) if rt_archive_raw else None
-
-    target_py = elden_runtime.ensure_builtin_python_for_exec(
-        mirror_mode=mirror_mode,
-        custom_mirror_prefix=custom_mirror,
-        proxy_url=proxy_url,
-        local_archive=rt_archive,
-        require_zstd=True,
-    )
-    if os.path.realpath(str(target_py)) != os.path.realpath(sys.executable):
-        os.environ["ELDEN_SKIP_RUNTIME_BOOTSTRAP"] = "1"
-        os.execv(str(target_py), [str(target_py), *sys.argv])
-
-
-if "--check-only" not in sys.argv and "--probe-mirrors" not in sys.argv:
-    _bootstrap_builtin_python_if_needed()
-
-import argparse
-import hashlib
-import json
-import plistlib
-import re
-import struct
-import subprocess
-import tempfile
-import urllib.request
-from typing import Any
-
 SCRIPT_PATH = Path(__file__).resolve()
 _ENV_REPO = os.environ.get("ELDEN_REPO_ROOT")
 REPO_ROOT = Path(_ENV_REPO).resolve() if _ENV_REPO else SCRIPT_PATH.parents[2]
@@ -101,9 +45,10 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from elden_wizard import console, network, releases, upstream  # noqa: E402
+from elden_wizard import console, network, releases, tablet_downloads, upstream  # noqa: E402
 from elden_wizard.state import DEFAULT_PROFILE, WizardState  # noqa: E402
 
+DEFAULT_SELF_UPDATE_MIRROR = "ghproxy_org"
 DEFAULT_CACHE_ROOT = Path.home() / "Library/Caches/EldenSelfUpdate"
 TABLET_FIRMWARE_ROOT = Path("/Library/Firmware")
 ELDEN_OTA_BIN = Path("/usr/local/bin/elden-ota")
@@ -383,8 +328,8 @@ def migration_blocker(remote: dict, live_disk: dict | None) -> str | None:
     return None
 
 
-def check_remote_release(state: WizardState, *, tag: str | None = None) -> dict[str, Any]:
-    """Query available release tag & PREBUILT-SHA256SUMS digest with automatic mirror failover."""
+def check_remote_release(state: WizardState, *, tag: str | None = None, ask: bool = False) -> dict[str, Any]:
+    """Query available release tag & PREBUILT-SHA256SUMS digest from the selected source."""
     if state.mirror_mode == "offline":
         raise RuntimeError("当前为离线模式，请切换在线源后检查系统更新。")
     rel_tag = tag or "latest"
@@ -402,42 +347,10 @@ def check_remote_release(state: WizardState, *, tag: str | None = None) -> dict[
         except Exception:
             pass
 
-    raw_sums_url = network._release_download_url(rel_tag, "PREBUILT-SHA256SUMS")
-    body = ""
-    used_mode = state.mirror_mode
-    used_url = ""
-    last_err: Exception | None = None
-    for mode in network.candidate_mirror_modes(state):
-        sums_url = network.rewrite_github_url(raw_sums_url, mode, state.custom_mirror_prefix)
-        eff_state = WizardState(
-            work_dir=state.work_dir,
-            mirror_mode=mode,
-            custom_mirror_prefix=state.custom_mirror_prefix,
-            proxy_url=state.proxy_url,
-        )
-        opener = network._build_url_opener(eff_state)
-        req = urllib.request.Request(sums_url, headers={"User-Agent": "elden-self-update/1.0"})
-        try:
-            with opener.open(req, timeout=15) as resp:
-                cand_body = resp.read(32768).decode("utf-8")
-            expected = releases.parse_prebuilt_sums(cand_body)
-            url = sums_url.rsplit("/", 1)[0] + "/prebuilt-manifest.json"
-            with opener.open(url, timeout=15) as response:
-                data = response.read(65536)
-            if hashlib.sha256(data).hexdigest() != expected["prebuilt-manifest.json"]:
-                raise ValueError("系统更新清单与下载源不一致，请重试。")
-            remote = json.loads(data)
-            body = cand_body
-            used_mode = mode
-            used_url = sums_url
-            break
-        except Exception as exc:
-            last_err = exc
-            continue
-    if not body:
-        assert last_err is not None
-        raise last_err
-    sums_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    def fetch():
+        return tablet_downloads.TabletDownloads(rel_tag).metadata(state)
+
+    used_url, sums_sha, expected, remote = tablet_downloads.with_consent(state, fetch) if ask else fetch()
     # Project is mounted from the running BOOT.BIN, even after automatic rollback.
     local_sums_sha = sha256_file(RUNNING_SUMS) if RUNNING_SUMS.is_file() else None
     pending = Path(state.work_dir) / "pending-restart"
@@ -450,7 +363,7 @@ def check_remote_release(state: WizardState, *, tag: str | None = None) -> dict[
         "release_tag": release_tag,
         "ota_revision": remote.get("ota_revision"),
         "update_blocker": blocker,
-        "mirror_mode": used_mode,
+        "mirror_mode": state.mirror_mode,
         "sums_url": used_url,
         "sums_sha256": sums_sha,
         "installed_tag": release_tag if local_sums_sha == sums_sha and release_tag != "latest" else None,
@@ -503,22 +416,23 @@ def init_self_update_state(
     custom_mirror: str | None = None,
     proxy: str | None = None,
     persist: bool = True,
+    preserve_mirror: bool = False,
 ) -> WizardState:
     """Load/initialize WizardState for on-tablet self-update, aligning fresh runs with DEFAULT_SELF_UPDATE_MIRROR."""
     had_saved_state = (work_root / "wizard_state.json").is_file()
     state = WizardState.load(work_root)
+    if not had_saved_state:
+        state.mirror_mode = DEFAULT_SELF_UPDATE_MIRROR
+    if preserve_mirror:
+        state.preserve_mirror()
     if mirror:
         state.mirror_mode = mirror
         if custom_mirror:
             state.custom_mirror_prefix = network.normalize_mirror_prefix(custom_mirror)
         if proxy:
             state.proxy_url = proxy.strip()
-        if persist:
-            state.save()
-    elif not had_saved_state:
-        state.mirror_mode = DEFAULT_SELF_UPDATE_MIRROR
-        if persist:
-            state.save()
+    if persist and (mirror or not had_saved_state):
+        state.save()
     return state
 
 
@@ -526,6 +440,7 @@ def verified_prebuilt(state: WizardState, args: argparse.Namespace, live_disk: d
     prebuilt_dir = releases.ensure_prebuilt_archives(
         state,
         tag=args.release_tag,
+        download=tablet_downloads.TabletDownloads(args.release_tag).download,
         local_dir=args.prebuilt_dir.expanduser().resolve() if args.prebuilt_dir else None,
         expected_sums_sha256=args.expected_sums_sha256,
         dry_run=args.dry_run,
@@ -580,6 +495,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         custom_mirror=args.custom_mirror,
         proxy=args.proxy,
         persist=not (args.dry_run or args.check_only or args.probe_mirrors),
+        preserve_mirror=args.no_save_mirror,
     )
 
     if args.probe_mirrors:
@@ -588,7 +504,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         return 0 if any(r["ok"] for r in res) else 1
 
     if args.check_only:
-        info = check_remote_release(state, tag=args.release_tag)
+        info = check_remote_release(state, tag=args.release_tag, ask=True)
         print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
 
@@ -643,7 +559,9 @@ def run_self_update(args: argparse.Namespace) -> int:
         state.save()
         upstream_dir = args.upstream_dir.expanduser().resolve()
     else:
-        upstream_dir = upstream.ensure_patched_upstream(state, dry_run=args.dry_run, prefer_tarball=True)
+        upstream_dir = upstream.ensure_patched_upstream(
+            state, dry_run=args.dry_run, prefer_tarball=True, download=tablet_downloads.download_dependency,
+        )
     print(console.c_green("  [3/5] 预编译包与上游驱动补丁校验通过"))
 
     # 4. Diskless native macOS BOOT.BIN assembly (~30 s, zero 21 GiB disk.img!)
@@ -722,12 +640,39 @@ def run_self_update(args: argparse.Namespace) -> int:
     return 0
 
 
+def bootstrap_runtime(args: argparse.Namespace) -> None:
+    if os.environ.get("ELDEN_SKIP_RUNTIME_BOOTSTRAP") == "1":
+        return
+    if sys.version_info >= (3, 11):
+        if shutil.which("zstd"):
+            return
+        try:
+            import compression.zstd  # noqa: F401
+            return
+        except ImportError:
+            pass
+    import elden_runtime
+
+    state = init_self_update_state(args.work_dir.expanduser(), mirror=args.mirror, custom_mirror=args.custom_mirror,
+                                   proxy=args.proxy, persist=False)
+    target = elden_runtime.ensure_builtin_python_for_exec(
+        mirror_mode="direct" if state.mirror_mode == "official" else state.mirror_mode,
+        custom_mirror_prefix=state.custom_mirror_prefix, proxy_url=state.proxy_url,
+        local_archive=args.runtime_archive, require_zstd=True,
+        confirm_fallback=tablet_downloads.confirm_switch,
+    )
+    if os.path.realpath(str(target)) != os.path.realpath(sys.executable):
+        os.environ["ELDEN_SKIP_RUNTIME_BOOTSTRAP"] = "1"
+        os.execv(str(target), [str(target), *sys.argv])
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work-dir", type=Path, default=DEFAULT_CACHE_ROOT, help="本地缓存与组装目录")
     ap.add_argument("--profile", default=DEFAULT_PROFILE)
     ap.add_argument("--release-tag", default=None, help="指定 Release 标签（默认最新）")
-    ap.add_argument("--mirror", choices=tuple(network.MIRROR_PRESETS), default=None, help="切换镜像源模式")
+    ap.add_argument("--mirror", choices=(*network.MIRROR_PRESETS, "official"), default=None, help="切换镜像源模式（official 为官网镜像）")
+    ap.add_argument("--no-save-mirror", action="store_true", help="仅本次使用所选下载源，保留已保存的镜像设置")
     ap.add_argument("--custom-mirror", default=None, help="自定义 GitHub 加速前缀")
     ap.add_argument("--proxy", default=None, help="本地代理地址")
     ap.add_argument("--probe-mirrors", action="store_true", help="并发测速所有镜像源并退出")
@@ -749,18 +694,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.repair_menu and (args.update_uefi or args.reboot):
         ap.error("--repair-menu 只修复菜单，请单独使用。")
     try:
-        if args.check_only or args.probe_mirrors or args.dry_run:
-            return run_self_update(args)
-        # Both GUI entry points share this assembly tree through Terminal.
         import fcntl
-        work = args.work_dir.expanduser()
-        work.mkdir(parents=True, exist_ok=True)
-        with (work / ".update.lock").open("a") as lock:
+        # A fixed per-user lock is shared with both Swift apps, even for --work-dir overrides.
+        DEFAULT_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+        with (DEFAULT_CACHE_ROOT / ".download.lock").open("a") as slot:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise RuntimeError("已有系统更新正在进行，请等待完成。") from None
-            return run_self_update(args)
+                raise RuntimeError("已有系统或组件更新正在进行，请等待完成。") from None
+            if args.check_only or args.probe_mirrors:
+                return run_self_update(args)
+            if argv is None:
+                bootstrap_runtime(args)
+            if args.dry_run:
+                return run_self_update(args)
+            work = args.work_dir.expanduser()
+            work.mkdir(parents=True, exist_ok=True)
+            with (work / ".update.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError("已有系统更新正在进行，请等待完成。") from None
+                return run_self_update(args)
+    except tablet_downloads.DownloadFailure as exc:
+        print(f"{exc.mode}: {exc}", file=sys.stderr)
+        return 69  # SystemUpdate.swift offers a switch only for transfer failures.
     except Exception as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1

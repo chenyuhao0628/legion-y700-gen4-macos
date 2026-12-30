@@ -3,6 +3,14 @@ name: Credit Contributor Hall of Fame
 on:
   issue_comment:
     types: [created]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Optional merged PR number to backfill (leave empty to scan recent 20 merged PRs)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -12,7 +20,7 @@ permissions:
 jobs:
   credit:
     runs-on: ubuntu-latest
-    if: github.event.sender.type != 'Bot' && contains(github.event.comment.body, '/credit')
+    if: github.event_name == 'issue_comment' && github.event.sender.type != 'Bot' && contains(github.event.comment.body, '/credit')
     steps:
       - name: Parse /credit command and verify maintainer permission
         id: parse
@@ -197,3 +205,260 @@ jobs:
               issue_number: issueNumber,
               body: `🏆 感谢 @${targetUser} 的贡献！已自动发起荣誉墙更新 PR：${prUrl}（合并后即展示在 \`CONTRIBUTORS.md\`）。`,
             });
+
+  credit-merged-pr:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'push' &&
+        github.ref == 'refs/heads/main' &&
+        github.actor != 'github-actions[bot]' &&
+        !endsWith(github.actor, '[bot]') &&
+        !contains(github.event.head_commit.message, '[skip ci]')
+      )
+    permissions:
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: credit-contributors-main
+      cancel-in-progress: false
+    steps:
+      - name: Discover newly merged contributor PRs
+        id: discover
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const isEligiblePr = (pr) => {
+              if (!pr || !pr.merged_at) return false;
+              if (!pr.base || pr.base.ref !== 'main') return false;
+              const user = pr.user;
+              if (!user || !user.login) return false;
+              if (user.type === 'Bot' || user.login.endsWith('[bot]')) return false;
+              if (user.login === context.repo.owner || user.login === 'chenyuhao0628') return false;
+              return true;
+            };
+
+            const byNumber = new Map();
+            const collect = (pr) => {
+              if (isEligiblePr(pr)) {
+                byNumber.set(pr.number, pr);
+              }
+            };
+
+            if (context.eventName === 'workflow_dispatch') {
+              const rawPr = String((context.payload.inputs && context.payload.inputs.pr_number) || '').trim();
+              if (rawPr) {
+                if (!/^[1-9][0-9]*$/.test(rawPr)) {
+                  core.setFailed(`Invalid pr_number input: ${rawPr}`);
+                  return;
+                }
+                const { data: pr } = await github.rest.pulls.get({
+                  ...context.repo,
+                  pull_number: Number(rawPr),
+                });
+                collect(pr);
+              } else {
+                const { data: closedPrs } = await github.rest.pulls.list({
+                  ...context.repo,
+                  state: 'closed',
+                  base: 'main',
+                  sort: 'updated',
+                  direction: 'desc',
+                  per_page: 20,
+                });
+                for (const pr of closedPrs) {
+                  collect(pr);
+                }
+              }
+            } else {
+              const shaSet = new Set();
+              const commits = Array.isArray(context.payload.commits) ? context.payload.commits.slice(-20) : [];
+              for (const c of commits) {
+                if (c && c.id) shaSet.add(c.id);
+              }
+              if (context.sha) shaSet.add(context.sha);
+
+              const fetchAssociated = async (sha) => {
+                const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                  ...context.repo,
+                  commit_sha: sha,
+                  per_page: 20,
+                });
+                for (const pr of prs) {
+                  collect(pr);
+                }
+              };
+
+              for (const sha of shaSet) {
+                await fetchAssociated(sha);
+              }
+
+              // Guard against brief GitHub commit->PR indexing lag immediately after merge.
+              const headMsg = String((context.payload.head_commit && context.payload.head_commit.message) || '');
+              const match = headMsg.match(/^Merge pull request #([1-9][0-9]*)\b/m) || headMsg.match(/\(#([1-9][0-9]*)\)(?:\s|$)/);
+              if (byNumber.size === 0 && match && context.sha) {
+                await new Promise((resolve) => setTimeout(resolve, 3000));
+                await fetchAssociated(context.sha);
+                if (byNumber.size === 0) {
+                  try {
+                    const { data: pr } = await github.rest.pulls.get({
+                      ...context.repo,
+                      pull_number: Number(match[1]),
+                    });
+                    if (pr.merge_commit_sha === context.sha) {
+                      collect(pr);
+                    }
+                  } catch (err) {
+                    core.info(`Fallback pulls.get(#${match[1]}) skipped: ${err.message}`);
+                  }
+                }
+              }
+            }
+
+            const ordered = Array.from(byNumber.values()).sort((a, b) => a.number - b.number);
+            if (ordered.length === 0) {
+              core.info('No eligible merged external PRs to credit.');
+              core.setOutput('has_candidates', 'false');
+              return;
+            }
+
+            const records = [];
+            for (const pr of ordered) {
+              const { data: details } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: pr.number,
+              });
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                ...context.repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              records.push({
+                number: pr.number,
+                user: pr.user.login,
+                title: details.title || pr.title || '',
+                changed_files: details.changed_files,
+                files: files.map((f) => ({
+                  filename: f.filename,
+                  previous_filename: f.previous_filename || null,
+                })),
+              });
+            }
+
+            const outPath = path.join(process.env.RUNNER_TEMP, 'credit-merged-prs.json');
+            fs.writeFileSync(outPath, JSON.stringify(records));
+            core.info(`Discovered ${records.length} candidate merged PR(s): ${records.map((r) => '#' + r.number).join(', ')}`);
+            core.setOutput('has_candidates', 'true');
+
+      - name: Checkout trusted main branch
+        if: steps.discover.outputs.has_candidates == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python 3.12
+        if: steps.discover.outputs.has_candidates == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Commit contributor credit to main
+        if: steps.discover.outputs.has_candidates == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          fetch_main() {
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          }
+
+          prepare_credit() {
+            python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          from update_contributors import role_for_changed_files
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          records = json.loads((tmp / "credit-merged-prs.json").read_text(encoding="utf-8"))
+          credited = []
+
+          for rec in records:
+              files_path = tmp / f"credit-pr-{rec['number']}-files.json"
+              files_path.write_text(json.dumps(rec["files"]), encoding="utf-8")
+              res = subprocess.run(
+                  [
+                      sys.executable,
+                      "scripts/update_contributors.py",
+                      "--merged-pr",
+                      f"--github={rec['user']}",
+                      f"--summary={rec['title']}",
+                      f"--ref={rec['number']}",
+                      f"--changed-files={files_path}",
+                      f"--changed-files-count={rec['changed_files']}",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              if res.stdout:
+                  print(res.stdout, end="")
+              if "OK: updated " in res.stdout:
+                  role = role_for_changed_files(rec["files"], int(rec["changed_files"]))
+                  credited.append((rec["user"], role, rec["number"]))
+
+          if len(credited) == 1:
+              user, role, num = credited[0]
+              msg = f"docs(contributors): credit @{user} ({role}, #{num}) [skip ci]\n"
+          elif len(credited) > 1:
+              refs = ", ".join(f"#{num}" for _, _, num in credited)
+              msg = f"docs(contributors): credit merged PRs ({refs}) [skip ci]\n"
+          else:
+              msg = ""
+          (tmp / "credit-commit-msg.txt").write_text(msg, encoding="utf-8")
+          PY
+            python3 scripts/update_contributors.py --check
+            if ! git diff --quiet HEAD -- config/contributors.toml CONTRIBUTORS.md; then
+              git add -- config/contributors.toml CONTRIBUTORS.md
+              git commit -F "$RUNNER_TEMP/credit-commit-msg.txt"
+            fi
+          }
+
+          fetch_main
+          git checkout -B main origin/main
+          git reset --hard origin/main
+          prepare_credit
+
+          for attempt in 1 2 3 4 5; do
+            if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
+              echo "No contributor changes to push."
+              exit 0
+            fi
+
+            if git push origin HEAD:refs/heads/main; then
+              echo "Pushed contributor credit update."
+              exit 0
+            fi
+
+            if [ "$attempt" -eq 5 ]; then
+              break
+            fi
+            echo "Push failed; fetching latest main and retrying (attempt $attempt/5)." >&2
+            sleep $((attempt * 2))
+            fetch_main
+            # Reapply on the latest main to keep generated files consistent.
+            git reset --hard origin/main
+            prepare_credit
+          done
+
+          echo "[ERROR] Failed to push contributor credit after 5 attempts." >&2
+          exit 1

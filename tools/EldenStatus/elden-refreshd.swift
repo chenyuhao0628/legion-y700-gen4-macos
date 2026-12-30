@@ -120,14 +120,6 @@ func writeSysctlInt32(_ name: String, _ newVal: Int32) -> Bool {
     return sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) == 0
 }
 
-private func readSysctlString(_ name: String) -> String? {
-    var sz = 0
-    guard sysctlbyname(name, nil, &sz, nil, 0) == 0, sz > 0 else { return nil }
-    var buf = [CChar](repeating: 0, count: sz)
-    guard sysctlbyname(name, &buf, &sz, nil, 0) == 0 else { return nil }
-    return String(cString: buf)
-}
-
 /// Reusable IOKit service handle cache to avoid repeated IOServiceGetMatchingService IPC on hot ticks.
 private final class CachedIOService {
     private let className: String
@@ -491,9 +483,18 @@ private func syncLockscreenDisplayConfigIfNeeded() -> Bool {
 }
 
 struct BatteryReading {
-    var externalConnected: Bool = true
-    var percent: Int = 100
-    var isLow: Bool { !externalConnected && percent <= 20 }
+    private(set) var externalConnected = true
+    private(set) var percent = 100
+    private(set) var isLow = false
+    private(set) var isMidLow = false
+
+    // A one-point gauge bounce must not toggle both the clocks and WindowServer.
+    mutating func update(external: Bool?, capacity: Int?) {
+        if let external { externalConnected = external }
+        if let capacity, (0...100).contains(capacity) { percent = capacity }
+        isLow = !externalConnected && percent <= (isLow ? 21 : 20)
+        isMidLow = !externalConnected && percent <= (isMidLow ? 41 : 40)
+    }
 }
 
 struct ThermalReading {
@@ -519,6 +520,10 @@ enum PowerPreset: String {
         case .performance: return [(76,45),(82,48)]
         }
     }
+
+    // Admit the kernel's 200 ms CPU and 300 ms GPU touch floors before the first
+    // event. DVFS still idles freely; no userspace timer or per-gesture writes.
+    static let ecoDisplayLimits = ClockLimits(2400000,2649600,734)
 
     func limits(_ stage: Int) -> ClockLimits {
         let table: [ClockLimits]
@@ -604,7 +609,8 @@ struct PowerCurve {
         return recoveredSamples >= 3
     }
 
-    mutating func evaluate(_ request:PowerPreset, _ r:ThermalReading, low:Bool, now:Double) -> (ClockLimits,String) {
+    mutating func evaluate(_ request: PowerPreset, _ r: ThermalReading, low: Bool,
+                           now: Double, displayOn: Bool = true) -> (ClockLimits, String) {
         guard let cpu = r.cpuC, let gpu = r.gpuC, r.validState,
               [cpu,gpu,r.skinC].allSatisfy({ $0.isFinite && $0 > 0 && $0 < 150 }) else {
             stage = 2
@@ -640,6 +646,9 @@ struct PowerCurve {
         previous = preset
         if r.thermalState >= 2 { return (PowerPreset.eco.limits(2),"过热保护") }
         let label = low && request != .eco ? "低电量" : ["常温","温热","高温"][stage]
+        if preset == .eco && stage == 0 && displayOn && !low {
+            return (PowerPreset.ecoDisplayLimits,label)
+        }
         return (preset.limits(stage),label)
     }
 }
@@ -665,6 +674,9 @@ struct ThermalVrrTracker {
             return tier
         }
 
+        // Missing ADC properties are decoded as zero. Never count those ticks
+        // towards a cool exit, but keep acting on positive pressure readings.
+        let canCool = r.validState && r.xoC > 0 && r.skinC > 0
         switch tier {
         case .normal:
             if warmEnter {
@@ -672,7 +684,7 @@ struct ThermalVrrTracker {
                 coolSince = nil
             }
         case .warm:
-            let warmExitOk = r.thermalState == 0 && r.xoC <= 41.0 && r.skinC <= 41.0
+            let warmExitOk = canCool && r.thermalState == 0 && r.xoC <= 41.0 && r.skinC <= 41.0
             if warmExitOk {
                 if let start = coolSince, now >= start {
                     if now - start >= Self.exitDwellSec {
@@ -686,7 +698,7 @@ struct ThermalVrrTracker {
                 coolSince = nil
             }
         case .hot:
-            let hotExitOk = r.thermalState <= 1 && r.xoC <= 47.0 && r.skinC <= 45.0
+            let hotExitOk = canCool && r.thermalState <= 1 && r.xoC <= 47.0 && r.skinC <= 45.0
             if hotExitOk {
                 if let start = coolSince, now >= start {
                     if now - start >= Self.exitDwellSec {
@@ -742,7 +754,7 @@ private func resolveRefreshDecision(
         }
 
         let unpluggedSmart = cfg.battery_smart && !battery.externalConnected
-        let midLowBattery = unpluggedSmart && battery.percent <= 40
+        let midLowBattery = unpluggedSmart && battery.isMidLow
 
         if isGame {
             var hz = (cfg.game_hz == 144) ? 144 : 165
@@ -798,16 +810,10 @@ private func resolveRefreshDecision(
     }
 }
 
-private func readBatteryReading() -> BatteryReading {
-    var out = BatteryReading()
-    if let extProp = gBattService.property("ExternalConnected" as CFString) {
-        if let b = extProp as? Bool { out.externalConnected = b }
-        else if let n = extProp as? NSNumber { out.externalConnected = n.intValue != 0 }
-    }
-    if let pctProp = gBattService.property("CurrentCapacity" as CFString) as? NSNumber {
-        out.percent = pctProp.intValue
-    }
-    return out
+private func sampleBattery(_ battery: inout BatteryReading) {
+    let external = gBattService.property("ExternalConnected" as CFString) as? NSNumber
+    let capacity = gBattService.property("CurrentCapacity" as CFString) as? NSNumber
+    battery.update(external: external?.boolValue, capacity: capacity?.intValue)
 }
 
 private func readThermalReading() -> ThermalReading {
@@ -826,11 +832,8 @@ private func readThermalReading() -> ThermalReading {
     return out
 }
 
-private func isKernelLowPowerMode() -> Bool {
-    if let policy = readSysctlString("machdep.sm8750_policy"), policy.contains("Low Power Mode 1") {
-        return true
-    }
-    return false
+private func lowPowerMode(hint: Bool, read: (String) -> Int32? = readSysctlInt32) -> Bool {
+    hint || read("machdep.sm8750_policy_lpm") == 1
 }
 
 private func fileMtime(_ path: String) -> TimeInterval {
@@ -876,6 +879,35 @@ private func nextPollIntervalUs(displayOn: Bool, mode: String, idleDropped: Bool
     return 250_000                           // 250 ms while active at daily Hz awaiting idle_sec
 }
 
+struct RefreshController {
+    private(set) var mode: Int32
+    private var lastSync = -Double.infinity
+
+    init(initialMode: Int32) { mode = initialMode }
+
+    // One HID snapshot per tick, even if refresh and sleep are both due.
+    static func idleTimes(cfg: RefreshConfig, displayOn: Bool, low: Bool, game: Bool,
+                          tier: ThermalVrrTier, sleepDue: Bool, read: () -> Double) -> (panel: Double, sleep: Double) {
+        let panelDue = displayOn && cfg.mode == "auto" && cfg.idle_drop && !low && !game &&
+            !(cfg.thermal_cap && tier == .hot)
+        let idle = (panelDue || sleepDue) ? read() : 0
+        return (panelDue ? idle : 0, idle)
+    }
+
+    // WindowServer can set a mode independently (including at panel wake).
+    mutating func sync(hz: Int, uptime: Double, woke: Bool,
+                       read: (String) -> Int32? = readSysctlInt32,
+                       write: (String, Int32) -> Bool = writeSysctlInt32) {
+        let target = modeIndex(forHz: hz)
+        guard target != mode || woke || uptime - lastSync >= 2 else { return }
+        let key = "machdep.sm8750_dpu_mode"
+        guard let current = read(key) else { return }
+        lastSync = uptime
+        mode = current
+        if current != target && write(key, target) { mode = target }
+    }
+}
+
 // MARK: - Main Loop
 
 private var gTerminateRequested: sig_atomic_t = 0
@@ -915,11 +947,10 @@ var wsPlistMtime: TimeInterval = -1   // force initial check on daemon startup
 var lastWsSyncCheck: TimeInterval = 0
 var wsConvergedChecks: Int = 0
 
-var lastAppliedMode: Int32 = readSysctlInt32("machdep.sm8750_dpu_mode") ?? 1
+var refresh = RefreshController(initialMode: readSysctlInt32("machdep.sm8750_dpu_mode") ?? 1)
 var lastWrittenKey: RefreshStateKey? = nil
 var lastMetaCheck: TimeInterval = 0
 var lastPowerCheck: TimeInterval = 0
-var lastModeSync: TimeInterval = 0
 var cachedLowPower = false
 var cachedBattery = BatteryReading()
 var cachedDisplayOn = true
@@ -939,11 +970,16 @@ cachedIsGame = recomputeIsGame(cfg, hint)
 
 while gTerminateRequested == 0 {
     let now = Date().timeIntervalSince1970
+    let uptime = ProcessInfo.processInfo.systemUptime
+    let sleepDue = uptime - lastSleepCheck >= 0.5
 
-    // Throttle filesystem stat() and display-power checks: 1 Hz while dark/idle-dropped, 2 Hz while active.
+    // Share the display probe with sleep policy; stat files at 1 Hz dark/idle, 2 Hz active.
     let metaPeriod = (cachedDisplayOn && !cachedIdleDropped) ? 0.5 : 1.0
-    if now - lastMetaCheck >= metaPeriod || lastWrittenKey == nil {
-        lastMetaCheck = now
+    let metaDue = uptime - lastMetaCheck >= metaPeriod || lastWrittenKey == nil
+    let wasOn = cachedDisplayOn
+    if metaDue || sleepDue { cachedDisplayOn = isDisplayOn() }
+    if metaDue {
+        lastMetaCheck = uptime
         let cm = fileMtime(kConfigPath)
         if cm != cfgMtime {
             if let loaded = loadJSON(RefreshConfig.self, path: kConfigPath) {
@@ -956,14 +992,13 @@ while gTerminateRequested == 0 {
 
         let hm = fileMtime(kHintPath)
         if hm != hintMtime {
-            hintMtime = hm
             if let loaded = loadJSON(RefreshHint.self, path: kHintPath) {
+                hintMtime = hm
+                if hint.low_power != loaded.low_power { lastPowerCheck = 0 }
                 hint = loaded
                 cachedIsGame = recomputeIsGame(cfg, hint)
             }
         }
-
-        cachedDisplayOn = isDisplayOn()
 
         // Pitfall #42: fast 2.0 s cfprefsd convergence after startup or plist change; once 3 clean
         // checks pass, relax steady-state re-check to 30 s while display is on (0 XPC wakeups while dark).
@@ -987,43 +1022,31 @@ while gTerminateRequested == 0 {
         }
     }
 
-    let uptime = ProcessInfo.processInfo.systemUptime
-    if uptime - lastPowerCheck >= 2.0 || lastWrittenKey == nil || lastPowerCheck == 0 {
+    if uptime - lastPowerCheck >= 2.0 || lastPowerCheck == 0 || wasOn != cachedDisplayOn {
         lastPowerCheck = uptime
-        cachedLowPower = isKernelLowPowerMode() || hint.low_power
-        cachedBattery = readBatteryReading()
+        cachedLowPower = lowPowerMode(hint: hint.low_power)
+        sampleBattery(&cachedBattery)
         let reading = readThermalReading()
         let preset = PowerPreset(rawValue:cfg.power_profile) ?? .balanced
-        let (limits,reason) = powerCurve.evaluate(preset,reading,low:cachedLowPower || cachedBattery.isLow,now:uptime)
+        let (limits, reason) = powerCurve.evaluate(preset, reading, low: cachedLowPower || cachedBattery.isLow,
+                                                   now: uptime, displayOn: cachedDisplayOn)
         powerNote = limits.apply() ? reason + " · " + limits.summary : "频率上限未生效，正在重试"
         if cfg.thermal_cap {
-            cachedThermalTier = thermalTracker.update(reading, now: now)
+            cachedThermalTier = thermalTracker.update(reading, now: uptime)
         } else {
             thermalTracker = ThermalVrrTracker()
             cachedThermalTier = .normal
         }
     }
 
-    if uptime - lastSleepCheck >= 0.5 {
-        lastSleepCheck = uptime
-        let pending = policyService.property("sm8750-policy-power-sleep-pending" as CFString, optional: true) as? NSNumber
-        let sample = SleepSample(time: now, uptime: uptime, displayOn: isDisplayOn(),
-            plugged: cachedBattery.externalConnected, percent: cachedBattery.percent,
-            idle: hidIdleSeconds(), docked: dockActive(),
-            keyPending: pending?.uint32Value ?? 0 != 0)
-        autoreleasepool {
-            sleepService.tick(sample, configVersion: fileMtime(SleepSettings.url.path))
-        }
-    }
-
+    let lowPwrFlag = cachedLowPower || cachedBattery.isLow
+    let idleTimes = RefreshController.idleTimes(cfg: cfg, displayOn: cachedDisplayOn, low: lowPwrFlag,
+                                                game: cachedIsGame, tier: cachedThermalTier,
+                                                sleepDue: sleepDue, read: hidIdleSeconds)
     var sleepUs: useconds_t = 1_000_000
 
     if cachedDisplayOn {
-        let lowPwrFlag = cachedLowPower || cachedBattery.isLow
-        let needIdle = (cfg.mode == "auto" && cfg.idle_drop && !lowPwrFlag && !cachedIsGame &&
-                        !(cfg.thermal_cap && cachedThermalTier == .hot))
-        let idle = needIdle ? hidIdleSeconds() : 0.0
-
+        let idle = idleTimes.panel
         let decision = resolveRefreshDecision(
             cfg: cfg,
             idle: idle,
@@ -1034,25 +1057,11 @@ while gTerminateRequested == 0 {
         )
         cachedIdleDropped = decision.idleDropped
 
-        let targetIdx = modeIndex(forHz: decision.targetHz)
-        // Re-read kernel sysctl only when switching or periodically (every 2 s) to detect external changes.
-        if targetIdx != lastAppliedMode || (now - lastModeSync) >= 2.0 {
-            lastModeSync = now
-            let curIdx = readSysctlInt32("machdep.sm8750_dpu_mode") ?? lastAppliedMode
-            if curIdx != targetIdx {
-                if writeSysctlInt32("machdep.sm8750_dpu_mode", targetIdx) {
-                    lastAppliedMode = targetIdx
-                } else {
-                    lastAppliedMode = curIdx
-                }
-            } else {
-                lastAppliedMode = curIdx
-            }
-        }
+        refresh.sync(hz: decision.targetHz, uptime: uptime, woke: !wasOn)
 
         let key = RefreshStateKey(
-            active_hz: hz(forModeIndex: lastAppliedMode),
-            mode_index: Int(lastAppliedMode),
+            active_hz: hz(forModeIndex: refresh.mode),
+            mode_index: Int(refresh.mode),
             config_mode: cfg.mode,
             reason: decision.reason,
             idle_dropped: decision.idleDropped,
@@ -1087,10 +1096,9 @@ while gTerminateRequested == 0 {
         )
     } else {
         cachedIdleDropped = false
-        let lowPwrFlag = cachedLowPower || cachedBattery.isLow
         let key = RefreshStateKey(
-            active_hz: hz(forModeIndex: lastAppliedMode),
-            mode_index: Int(lastAppliedMode),
+            active_hz: hz(forModeIndex: refresh.mode),
+            mode_index: Int(refresh.mode),
             config_mode: cfg.mode,
             reason: "息屏休眠",
             idle_dropped: false,
@@ -1116,6 +1124,19 @@ while gTerminateRequested == 0 {
             lastWrittenKey = key
         }
         sleepUs = 1_000_000
+    }
+
+    // Apply the panel decision before slower audio, transfer and dock probes.
+    if sleepDue {
+        lastSleepCheck = uptime
+        let pending = policyService.property("sm8750-policy-power-sleep-pending" as CFString, optional: true) as? NSNumber
+        let sample = SleepSample(time: now, uptime: uptime, displayOn: cachedDisplayOn,
+            plugged: cachedBattery.externalConnected, percent: cachedBattery.percent,
+            idle: idleTimes.sleep, docked: dockActive(),
+            keyPending: pending?.uint32Value ?? 0 != 0)
+        autoreleasepool {
+            sleepService.tick(sample, configVersion: fileMtime(SleepSettings.url.path))
+        }
     }
 
     usleep(sleepUs)

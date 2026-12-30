@@ -17,7 +17,8 @@ for p in [PowerPreset.eco,.balanced,.performance] {
     var c=PowerCurve()
     func run(_ s:ThermalReading,_ t:Double) -> ClockLimits { c.evaluate(p,s,low:false,now:t).0 }
     let w=p.thresholds[0], h=p.thresholds[1]
-    assert(run(sample(),0)==p.limits(0))
+    let normal = p == .eco ? ClockLimits(2400000,2649600,734) : p.limits(0)
+    assert(run(sample(),0)==normal)
     assert(run(sample(w.chip),1)==p.limits(1))
     assert(run(sample(50,h.skin),2)==p.limits(2))
     assert(run(sample(),4)==p.limits(2))
@@ -26,7 +27,7 @@ for p in [PowerPreset.eco,.balanced,.performance] {
     assert(run(sample(),15)==p.limits(2))
     assert(run(sample(),25)==p.limits(1))
     assert(run(sample(),26)==p.limits(1))
-    assert(run(sample(),36)==p.limits(0))
+    assert(run(sample(),36)==normal)
     assert(run(sample(50,36,h.chip),37)==p.limits(2))
     assert(run(sample(50,36,50,2),38)==PowerPreset.eco.limits(2))
     assert(run(ThermalReading(),39)==PowerPreset.eco.limits(2))
@@ -34,6 +35,38 @@ for p in [PowerPreset.eco,.balanced,.performance] {
     var lp=PowerCurve()
     assert(lp.evaluate(p,sample(),low:true,now:41).0==PowerPreset.eco.limits(0))
     print(p, "PASS thresholds, cooldown, GPU, pressure, sensor loss, low power")
+}
+do {
+    let cold = sample(29.7,30,28.9)
+    let saver = ClockLimits(2227200,2649600,660)
+    let interactive = ClockLimits(2400000,2649600,734)
+    var c = PowerCurve()
+    var caps = Dictionary(uniqueKeysWithValues: zip(ClockLimits.sysctlKeys, [saver.cpu0,saver.cpu1,saver.gpu]))
+    var writes = 0
+    for i in 0...10 {
+        let limits = c.evaluate(.eco,cold,low:false,now:Double(i*2),displayOn:true).0
+        assert(limits == interactive)
+        assert(limits.apply(read: { caps[$0] }, write: { key, value in
+            caps[key] = value
+            writes += 1
+            return true
+        }))
+        assert(writes == 2)
+    }
+    assert(c.evaluate(.eco,cold,low:false,now:22,displayOn:false).0 == saver)
+    assert(c.evaluate(.eco,cold,low:true,now:24).0 == saver)
+    assert(c.evaluate(.eco,cold,low:false,now:26).0 == interactive)
+    assert(c.evaluate(.eco,sample(64),low:false,now:28).0 == ClockLimits(1996800,2246400,525))
+    assert(c.evaluate(.eco,cold,low:false,now:30).0 == PowerPreset.eco.limits(1))
+    assert(c.evaluate(.eco,cold,low:false,now:40).0 == interactive)
+    assert(c.evaluate(.balanced,cold,low:false,now:42).0 == ClockLimits(3072000,3801600,967))
+    assert(lowPowerMode(hint:true, read:{ _ in fatalError() }))
+    assert(lowPowerMode(hint:false, read:{ name in
+        assert(name == "machdep.sm8750_policy_lpm")
+        return 1
+    }))
+    assert(!lowPowerMode(hint:false, read:{ _ in 0 }))
+    print("PASS input floors, sustained no-op, display transitions and LPM")
 }
 func recoverySample() -> ThermalReading {
     var r=sample(54,43.8,51)

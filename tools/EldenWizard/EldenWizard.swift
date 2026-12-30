@@ -80,7 +80,7 @@ final class WizardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func showAboutPanel() {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "Y700 四代安装向导",
-            .applicationVersion: "1.0.3",
+            .applicationVersion: "1.0.5",
             .credits: NSAttributedString(
                 string: "联想拯救者 Y700 四代（TB322FC / elden）原生 macOS 与多系统图形安装向导\n开源协议：BSD-2-Clause-Patent",
                 attributes: [

@@ -61,88 +61,15 @@ from multiboot.os_catalog import (  # noqa: E402
     normalize_systems,
 )
 
-BOARD_TOML = REPO_ROOT / "boards/elden/board.toml"
-
-
-def _crc32(data: bytes) -> int:
-    return zlib.crc32(data) & 0xFFFFFFFF
-
-
-def make_synthetic_stock_lun0_gpt(total_sectors: int = 123_871_232, num_entries: int = 32) -> bytes:
-    """Build a valid TB322FC stock LUN0 primary GPT (24 KiB) matching boards/elden/board.toml."""
-    prot = load_protected_contract(BOARD_TOML)
-    last_usable = total_sectors - 6
-    backup_lba = total_sectors - 1
-    disk_guid = uuid.UUID("11223344-5566-7788-99aa-bbccddeeff00")
-
-    entries = bytearray(4 * SECTOR_SIZE)
-    for item in prot:
-        idx0 = item["number"] - 1
-        tguid = uuid.uuid5(uuid.NAMESPACE_DNS, f"elden.type.{item['name']}")
-        uguid = uuid.uuid5(uuid.NAMESPACE_DNS, f"elden.uniq.{item['name']}")
-        name_raw = item["name"].encode("utf-16-le").ljust(72, b"\x00")
-        entries[idx0 * GPT_ENTRY_SIZE : (idx0 + 1) * GPT_ENTRY_SIZE] = struct.pack(
-            "<16s16sQQQ72s", tguid.bytes_le, uguid.bytes_le, item["first"], item["last"], 0, name_raw
-        )
-
-    # sda16 userdata
-    ud_type = uuid.UUID(GUID_ANDROID_USERDATA)
-    ud_uniq = uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-    ud_name = "userdata".encode("utf-16-le").ljust(72, b"\x00")
-    entries[15 * GPT_ENTRY_SIZE : 16 * GPT_ENTRY_SIZE] = struct.pack(
-        "<16s16sQQQ72s", ud_type.bytes_le, ud_uniq.bytes_le, USERDATA_FIRST_LBA, last_usable, 0, ud_name
-    )
-
-    entries_crc = _crc32(bytes(entries[: num_entries * GPT_ENTRY_SIZE]))
-    hdr_wo_crc = struct.pack(
-        GPT_HEADER_FMT,
-        b"EFI PART", 0x00010000, GPT_HEADER_SIZE, 0, 0,
-        1, backup_lba, 6, last_usable, disk_guid.bytes_le, 2, num_entries, GPT_ENTRY_SIZE, entries_crc,
-    )
-    hdr_crc = _crc32(hdr_wo_crc)
-    hdr = (hdr_wo_crc[:16] + struct.pack("<I", hdr_crc) + hdr_wo_crc[20:]).ljust(SECTOR_SIZE, b"\x00")
-
-    mbr = bytearray(SECTOR_SIZE)
-    mbr[510:512] = b"\x55\xaa"
-    return bytes(mbr) + hdr + bytes(entries)
-
-
-def make_synthetic_stage0() -> bytes:
-    """Build a structurally valid Stage 0 template binary (aligned STAGE0-META-V1 + 8 KiB stack)."""
-    code = bytearray(144)
-    # 16-byte aligned STAGE0-META-V1 marker + 256 zero bytes + 8192 zero stack bytes + padding
-    return bytes(code) + STAGE0_META_MAGIC + (b"\x00" * (256 + 8192 + 128))
-
-
-def make_synthetic_bootshim(*, poison_erhai: bool = False) -> bytes:
-    """Build a synthetic ARM64 BootShim + UEFI FD blob."""
-    shim_head = bytearray(4096)
-    shim_head[128:143] = b"UEFI SHIM armed"
-    if poison_erhai:
-        shim_head[256:264] = ERHAI_RAMOOPS_CONSOLE_U64
-    else:
-        shim_head[256:264] = ELDEN_RAMOOPS_BASE_U64
-    fd = bytearray(65536)
-    fd[40:44] = b"_FVH"
-    total = len(shim_head) + len(fd)
-    struct.pack_into("<IIQQQ", shim_head, 0, 0xD503201F, 0x14000010, 0, total, 0x8)
-    shim_head[56:60] = b"ARMd"
-    return bytes(shim_head) + bytes(fd)
-
-
-def make_synthetic_android_v4_boot() -> tuple[bytes, bytes]:
-    """Build a synthetic stock Android GKI v4 boot_a image and return (boot_v4_bytes, orig_kernel)."""
-    klen = 256 * 1024
-    kern = bytearray(klen)
-    orig_code1 = 0x14000040  # b +0x100
-    struct.pack_into("<IIQQQ", kern, 0, 0xFA405A4D, orig_code1, 0, klen, 0xA)
-    kern[56:60] = b"ARMd"
-    # Deterministic payload body so byte-exact unhooking is verified
-    for off in range(64, klen, 64):
-        kern[off : off + 4] = struct.pack("<I", off)
-    hdr = bytearray(4096)
-    struct.pack_into("<8sIIII16sI", hdr, 0, b"ANDROID!", klen, 0, 0, V4_HEADER_BYTES, b"\x00" * 16, 4)
-    return bytes(hdr) + bytes(kern), bytes(kern)
+from _gpt_fixtures import (  # noqa: E402
+    BOARD_TOML,
+    _crc32,
+    make_synthetic_android_v4_boot,
+    make_synthetic_bootshim,
+    make_synthetic_stage0,
+    make_synthetic_stock_lun0_gpt,
+    overlapping_pair,
+)
 
 
 class TestOsCatalogAndTiers(unittest.TestCase):
@@ -786,6 +713,30 @@ class TestBootHookAndDoctorE2E(unittest.TestCase):
                 any("gpt_no_0700_spss_conflict" in e and "PITFALL #115" in e for e in doc_bad["errors"]),
                 doc_bad["errors"],
             )
+
+    def test_pitfall151_multiboot_esp_seeds_boot_prev_bin(self):
+        """Pitfall #151: multiboot ESP staging must seed EFI/DARWIN/BOOT.PREV.BIN alongside BOOT.BIN."""
+        from multiboot.esp_packager import stage_multiboot_esp_and_kits
+
+        stock = make_synthetic_stock_lun0_gpt()
+        plan = carve_multiboot_gpt(stock, ["android", "macos"], sizing=MultiBootSizing(android_gib=128))
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            boot_bin = out_dir / "BOOT.BIN"
+            boot_bin.write_bytes(b"ELDEN-BOOT-BIN-TEST-PAYLOAD")
+            unixnu = out_dir / "UniXNU.efi"
+            unixnu.write_bytes(b"MZ" + b"\x00" * 128)
+            manifest = stage_multiboot_esp_and_kits(
+                out_dir=out_dir / "stage",
+                layout=plan["layout"],
+                unixnu_efi_path=unixnu,
+                boot_bin_path=boot_bin,
+                build_esp_fat=False,
+            )
+            esp_root = Path(manifest["esp_root"])
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.BIN").read_bytes(), boot_bin.read_bytes())
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.PREV.BIN").read_bytes(), boot_bin.read_bytes())
+            self.assertIn("/EFI/DARWIN/BOOT.PREV.BIN", manifest["esp_files"])
 
     def test_privacy_and_spdx_compliance_on_multiboot_files(self):
         import re

@@ -54,6 +54,9 @@ STORE_SYSTEM = 4
 PLAIN_HASH_LIMIT = 2 * 1024**3
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
+if not __package__ and str(_SCRIPT_DIR) not in sys.path:
+    # Windows embedded Python runs the standalone packager with an isolated path.
+    sys.path.insert(0, str(_SCRIPT_DIR))
 _REPO_ROOT = _SCRIPT_DIR.parent
 DEFAULT_CONFIG = _REPO_ROOT / "config/elden_config.toml"
 
@@ -474,6 +477,14 @@ def build_esp_fat(
     subprocess.run([mcopy, "-o", "-i", str(esp_path), str(unixnu_efi), "::/EFI/UNIXNU/UniXNU.efi"], check=True)
     subprocess.run([mcopy, "-o", "-i", str(esp_path), str(toml_tmp), "::/EFI/UNIXNU/unixnu.toml"], check=True)
     subprocess.run([mcopy, "-o", "-i", str(esp_path), str(boot_bin), "::/EFI/DARWIN/BOOT.BIN"], check=True)
+    # Seed BOOT.PREV.BIN alongside BOOT.BIN when ESP has sufficient headroom so 2 interrupted first boots
+    # never lock users onto "'macOS' returned: Not Found" (Pitfall #151); first OTA atomically replaces it.
+    boot_size = boot_bin.stat().st_size
+    esp_bytes = esp_mib * MIB
+    if (esp_mib >= 512 and boot_size * 3 + 64 * MIB <= esp_bytes) or (
+        esp_mib < 512 and boot_size * 2 + 16 * MIB <= esp_bytes
+    ):
+        subprocess.run([mcopy, "-o", "-i", str(esp_path), str(boot_bin), "::/EFI/DARWIN/BOOT.PREV.BIN"], check=True)
     if esp_mib >= 512:
         subprocess.run([mcopy, "-o", "-i", str(esp_path), str(boot_bin), "::/EFI/UNIXNU/BOOT.BIN"], check=True)
     if sensors_pack:
@@ -492,6 +503,12 @@ def build_esp_fat(
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work-dir", type=Path, required=True, help="Output directory for Stage 2B flash artifacts")
     ap.add_argument("--boot-bin", type=Path, required=True, help="Path to built BOOT.BIN")

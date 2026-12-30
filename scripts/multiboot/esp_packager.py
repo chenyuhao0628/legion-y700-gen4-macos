@@ -424,6 +424,12 @@ def stage_multiboot_esp_and_kits(
         shutil.copy2(boot_bin_path, esp_root / "EFI/DARWIN/BOOT.BIN")
         if paired:
             shutil.copy2(boot_bin_path, esp_root / "EFI/UniXNU/BOOT.BIN")
+        # Seed BOOT.PREV.BIN alongside BOOT.BIN so 2 interrupted first boots never lock onto
+        # "'macOS' returned: Not Found" (Pitfall #151); first OTA atomically replaces it.
+        esp_mib = int(layout.get("by_name", {}).get("macos_esp", {}).get("size_mib", 1024))
+        boot_copies = 3 if paired else 2
+        if boot_bin_path.stat().st_size * boot_copies + 64 * 1024 * 1024 <= esp_mib * 1024 * 1024:
+            shutil.copy2(boot_bin_path, esp_root / "EFI/DARWIN/BOOT.PREV.BIN")
     if identity_bin_path is not None:
         shutil.copy2(identity_bin_path, esp_root / "EFI/DARWIN/IDENTITY.BIN")
     if touch_fw_path is not None:

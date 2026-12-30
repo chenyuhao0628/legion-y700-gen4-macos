@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives import serialization
 from elden_wizard.backup import classify_boot_image_content
 from multiboot import boot_hook_elden as hook
 from test_diagnostics import _build_avb_image
-from test_multiboot_toolkit import make_synthetic_android_v4_boot, make_synthetic_bootshim, make_synthetic_stage0
+from _gpt_fixtures import make_gpt4, make_synthetic_android_v4_boot, make_synthetic_bootshim, make_synthetic_stage0
 
 
 def _load_mod(name: str, path: Path):
@@ -336,8 +336,6 @@ class TestErhaiShimAvbRefDecoupling(unittest.TestCase):
             self.assertEqual(res["props"], self.props)
 
     def prepare_installer(self, stock: Path, *, unlocked: bool, seed: bool, out_dir: Path) -> dict:
-        from test_on_device_installer import make_gpt4
-
         installer = self.td / "installer.img"
         kernel = bytearray(4096)
         kernel[56:60] = b"ARMd"

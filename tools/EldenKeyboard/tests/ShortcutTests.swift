@@ -56,6 +56,14 @@ private func checkToolbarVisibility() throws {
 }
 
 @MainActor
+private func waitUntil(timeoutMs: Int = 3000, _ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+    while !condition() && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+}
+
+@MainActor
 func checkShortcuts() async throws {
     try checkToolbarVisibility()
     var old = Preferences()
@@ -93,35 +101,35 @@ func checkShortcuts() async throws {
         }, message: { events.append($0) })
     }
     start(existing)
-    try await Task.sleep(for: .milliseconds(100))
+    try await waitUntil { events == ["down", "up"] && runner.id == nil }
     precondition(events == ["down", "up"] && runner.id == nil && source == "ABC")
     events = []
     start(.voice)
     runner.stop()
-    try await Task.sleep(for: .milliseconds(200))
+    try await Task.sleep(for: .milliseconds(220))
     precondition(events.isEmpty)
     start(voice)
-    try await Task.sleep(for: .milliseconds(350))
+    try await waitUntil { events == ["select", "down", "up"] }
     precondition(events == ["select", "down", "up"])
     events = []
     start(.voice)
-    try await Task.sleep(for: .milliseconds(1300))
+    try await waitUntil { events == ["down", "refresh"] }
     runner.stop()
     runner.stop()
     precondition(events == ["down", "refresh", "up"])
     events = []
     start(custom)
-    try await Task.sleep(for: .milliseconds(240))
+    try await waitUntil { events == ["down"] }
     valid = false
-    try await Task.sleep(for: .milliseconds(180))
+    try await waitUntil { events == ["down", "up"] && runner.id == nil }
     precondition(events == ["down", "up"] && runner.id == nil)
     valid = true
     events = []
     source = "ABC"
     start(voice)
-    try await Task.sleep(for: .milliseconds(100))
+    try await waitUntil { events == ["select"] }
     source = "other"
-    try await Task.sleep(for: .milliseconds(200))
+    try await waitUntil { events == ["select", DoubaoVoice.Failure.cancelled.rawValue] }
     precondition(events == ["select", DoubaoVoice.Failure.cancelled.rawValue])
     do {
         try await DoubaoVoice.prepare(current: { "ABC" }, select: { throw DoubaoVoice.Failure.missing }, valid: { true })
@@ -134,7 +142,7 @@ func checkShortcuts() async throws {
     source = DoubaoVoice.sourceID
     events = []
     model.handleHold(.voice, button: mic, event: .activate)
-    try await Task.sleep(for: .milliseconds(240))
+    try await waitUntil { events == ["down"] }
     precondition(runner.owner == .accessibility(mic) && events == ["down"])
     model.handleHold(.voice, button: mic, event: .gesture(true))
     model.handleHold(.voice, button: mic, event: .gesture(false))
@@ -150,14 +158,14 @@ func checkShortcuts() async throws {
     model.handleHold(custom, button: pinned, event: .gesture(false))
     model.handleHold(custom, button: grid, event: .activate)
     model.handleHold(custom, button: pinned, event: .disappear)
-    try await Task.sleep(for: .milliseconds(240))
+    try await waitUntil { events == ["down"] }
     precondition(runner.owner == .gesture(grid) && events == ["down"])
     model.handleHold(custom, button: grid, event: .gesture(false))
     precondition(runner.owner == nil && events == ["down", "up"])
 
     events = []
     model.handleHold(custom, button: pinned, event: .activate)
-    try await Task.sleep(for: .milliseconds(240))
+    try await waitUntil { events == ["down"] }
     model.handleHold(custom, button: grid, event: .disappear)
     precondition(runner.owner == .accessibility(pinned) && events == ["down"])
     model.handleHold(custom, button: pinned, event: .disappear)
@@ -167,12 +175,12 @@ func checkShortcuts() async throws {
     events = []
     model.handleHold(.voice, button: mic, event: .activate)
     model.handleHold(.voice, button: mic, event: .activate)
-    try await Task.sleep(for: .milliseconds(200))
+    try await Task.sleep(for: .milliseconds(220))
     precondition(events.isEmpty && runner.owner == nil)
     model.handleHold(.voice, button: mic, event: .activate)
-    try await Task.sleep(for: .milliseconds(240))
+    try await waitUntil { events == ["down"] }
     valid = false
-    try await Task.sleep(for: .milliseconds(180))
+    try await waitUntil { runner.owner == nil && events == ["down", "up"] }
     precondition(runner.owner == nil && events == ["down", "up"])
     print("PASS accessibility hold toggle, gesture isolation, early release, duplicate views, disappearance and focus loss")
 }

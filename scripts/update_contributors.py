@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import tomllib
@@ -149,7 +150,7 @@ def render_markdown(data: dict) -> str:
         "",
         "> 💡 **如何上墙留名 / How to Get Listed**  ",
         f"> 无论是提交代码 PR、在 [Spec 任务看板]({board_url}) 认领并完成实机验证（如 TF 卡压测、DP 音频测试、安装器实测），还是提交 12+256 / 16+1TB / 跨代只读体检报告与文档改进，都可以留名！  ",
-        "> 维护者在对应 Issue / PR 评论 `/credit @用户名 <角色> <贡献简述>` 即可自动更新本页；也欢迎直接提 PR 编辑 [`config/contributors.toml`](config/contributors.toml) 并运行 `python3 scripts/update_contributors.py`。",
+        "> 维护者在对应 Issue / PR 评论 `/credit @用户名 <角色> <贡献简述>` 即可自动更新本页。其他贡献者的 PR 合并到 main 后，也会自动登记作者。此外，也欢迎直接提 PR 编辑 [`config/contributors.toml`](config/contributors.toml) 并运行 `python3 scripts/update_contributors.py`。",
         "",
         "### 贡献徽章说明 / Role Legend",
         "",
@@ -243,6 +244,45 @@ def add_credit(data: dict, github_user: str, role: str, summary: str, ref: str) 
     return changed
 
 
+def role_for_changed_files(files: list[dict], changed_files: int | None = None) -> str:
+    """Classify a PR as docs only when every changed path is documentation."""
+    if not files or (changed_files is not None and changed_files != len(files)):
+        return "code"
+    for item in files:
+        paths = [item["filename"]]
+        if item.get("previous_filename"):
+            paths.append(item["previous_filename"])
+        for path in paths:
+            if not (path.startswith("docs/") or path.endswith(".md")):
+                return "code"
+    return "docs"
+
+
+def add_merged_pr_credit(
+    data: dict,
+    github_user: str,
+    title: str,
+    ref: str,
+    files: list[dict],
+    changed_files: int | None = None,
+) -> bool:
+    user = github_user.strip().lstrip("@")
+    ref = ref.strip().lstrip("#")
+    if not ref.isdigit() or int(ref) < 1:
+        raise ValueError(f"Invalid pull request number: {ref!r}")
+    ref = f"#{int(ref)}"
+    existing = next((c for c in data["contributors"] if c["github"].lower() == user.lower()), None)
+    if existing and any(str(h.get("ref", "")).strip() == ref for h in existing["highlights"]):
+        return False
+
+    # TOML does not allow unescaped control characters.
+    summary = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in title)
+    summary = re.sub(r"\s+", " ", summary).strip() or f"PR {ref}"
+    if len(summary) > 240:
+        summary = summary[:239].rstrip() + "…"
+    return add_credit(data, user, role_for_changed_files(files, changed_files), summary, ref)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Render or update CONTRIBUTORS.md from config/contributors.toml")
     parser.add_argument("--toml", type=Path, default=DEFAULT_TOML, help="Path to contributors.toml")
@@ -253,7 +293,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--role", default="", help=f"Role: {', '.join(ROLE_ORDER)} (with --add)")
     parser.add_argument("--summary", default="", help="Short highlight summary (with --add)")
     parser.add_argument("--ref", default="", help="Optional issue/PR ref like '#34' (with --add)")
+    parser.add_argument(
+        "--merged-pr",
+        action="store_true",
+        help="Credit a merged PR unless this contributor already has its ref",
+    )
+    parser.add_argument("--changed-files", type=Path, help="JSON list of PR files (with --merged-pr)")
+    parser.add_argument("--changed-files-count", type=int, help="Expected number of PR files (with --merged-pr)")
     args = parser.parse_args(argv)
+    if args.add and args.merged_pr:
+        parser.error("--add and --merged-pr are mutually exclusive")
 
     data = tomllib.loads(args.toml.read_text(encoding="utf-8"))
     errs = validate_data(data)
@@ -275,6 +324,28 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         args.toml.write_text(serialize_toml(data), encoding="utf-8")
         args.md.write_text(render_markdown(data), encoding="utf-8")
+        print(f"OK: {'updated' if changed else 'unchanged'} @{args.github.lstrip('@')} -> {args.md.name}")
+        return 0
+
+    if args.merged_pr:
+        try:
+            if args.changed_files is None:
+                raise ValueError("--merged-pr requires --changed-files")
+            files = json.loads(args.changed_files.read_text(encoding="utf-8"))
+            changed = add_merged_pr_credit(
+                data, args.github, args.summary, args.ref, files, args.changed_files_count
+            )
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
+        errs = validate_data(data)
+        if errs:
+            for e in errs:
+                print(f"[ERROR] {e}", file=sys.stderr)
+            return 1
+        if changed:
+            args.toml.write_text(serialize_toml(data), encoding="utf-8")
+            args.md.write_text(render_markdown(data), encoding="utf-8")
         print(f"OK: {'updated' if changed else 'unchanged'} @{args.github.lstrip('@')} -> {args.md.name}")
         return 0
 

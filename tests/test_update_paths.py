@@ -34,6 +34,7 @@ class UpdatePaths(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.su = load("self_update_paths", "tools/EldenOta/elden-self-update.py")
+        self.su.DEFAULT_CACHE_ROOT = self.root / "cache"
         self.su.RUNNING_SUMS = self.root / "boot/PREBUILT-SHA256SUMS"
         self.su.RUNNING_SUMS.parent.mkdir()
         self.su.boot_session = lambda: "boot-1"
@@ -94,6 +95,201 @@ class UpdatePaths(unittest.TestCase):
         for bad in (self.sums.splitlines()[1], self.sums + self.sums, "<html>elden-prebuilt-boot.tar.zst</html>"):
             with self.assertRaises(ValueError):
                 su.releases.parse_prebuilt_sums(bad)
+
+    def test_official_index_is_pinned_and_uses_per_asset_paths(self):
+        su = self.su
+        dl = su.tablet_downloads
+        tag = "v1.2.3-elden"
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+        files = {"prebuilt-manifest.json": self.manifest}
+        files.update({name: name.encode() for name in su.releases.PREBUILT_REQUIRED_FILES[2:]})
+        files["PREBUILT-SHA256SUMS"] = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
+        ).encode()
+        assets = []
+        for name, data in files.items():
+            sha = hashlib.sha256(data).hexdigest()
+            assets.append(dict(name=name, sha256=sha, path=f"/downloads/{tag}/{sha}/{name}"))
+        def remote(req, **kwargs):
+            url = getattr(req, "full_url", req)
+            if url == su.network.OFFICIAL_INDEX:
+                return io.BytesIO(json.dumps({"releases": [{"tag": tag, "assets": assets}]}).encode())
+            return io.BytesIO(next(files[a["name"]] for a in assets if a["path"] and url == su.network.OFFICIAL_SITE + a["path"]))
+        opener = mock.Mock()
+        opener.open.side_effect = remote
+        def download(url, dst, **kwargs):
+            dst.write_bytes(remote(url).read())
+        with (mock.patch.object(su.network, "_build_url_opener", return_value=opener),
+              mock.patch.object(su.network, "_download_with_progress", side_effect=download),
+              mock.patch.object(su.releases, "run_cmd"), contextlib.redirect_stdout(io.StringIO())):
+            info = su.check_remote_release(state)
+            self.assertEqual(info["mirror_mode"], "official")
+            dist = su.releases.ensure_prebuilt_archives(
+                state, tag=tag, expected_sums_sha256=info["sums_sha256"], download=dl.TabletDownloads(tag).download)
+            self.assertEqual({p.name: p.read_bytes() for p in dist.iterdir()}, files)
+            with self.assertRaises(ValueError):
+                dl.TabletDownloads("v1.0.0-elden").resolve(state, assets[0]["name"])
+            with self.assertRaises(ValueError):
+                dl.TabletDownloads(tag).resolve(state, assets[0]["name"], "0" * 64)
+            for path in (None, "https://example.org/file", "/downloads/other"):
+                assets[0]["path"] = path
+                with self.assertRaises(ValueError):
+                    su.check_remote_release(state)
+
+    def test_tablet_download_only_switches_with_consent_and_preserves_digest(self):
+        su = self.su
+        dl = su.tablet_downloads
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+        dest = self.root / "elden-prebuilt-boot.tar.zst"
+        dest.write_bytes(b"old")
+        url = su.network._release_download_url("v1.0.0-elden", dest.name)
+        data = b"verified"
+        sha = hashlib.sha256(data).hexdigest()
+        def transfer(target, dst, **kwargs):
+            dst.write_bytes(data if target == url else b"broken")
+        client = dl.TabletDownloads("v1.0.0-elden")
+        with (mock.patch.object(client, "resolve", return_value=(su.network.OFFICIAL_SITE + "/fixture", sha)),
+              mock.patch.object(su.network, "_download_with_progress", side_effect=transfer) as get,
+              mock.patch.object(dl, "confirm_switch", return_value=False) as ask):
+            with self.assertRaises(dl.DownloadFailure):
+                client.download(url, dest, state=state, expected_sha256=sha)
+            self.assertEqual(get.call_count, 1)
+            self.assertEqual(dest.read_bytes(), b"old")
+            self.assertEqual(state.mirror_mode, "official")
+            ask.return_value = True
+            client.download(url, dest, state=state, expected_sha256=sha)
+            self.assertEqual(get.call_count, 3)
+            self.assertEqual(dest.read_bytes(), data)
+            self.assertEqual(state.mirror_mode, "direct")
+            self.assertEqual(ask.call_count, 2)
+
+    def test_direct_retry_keeps_official_checksum_digest(self):
+        su = self.su
+        dl = su.tablet_downloads
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+        dest = self.root / "PREBUILT-SHA256SUMS"
+        dest.write_bytes(b"old")
+        url = su.network._release_download_url("latest", dest.name)
+        digest = hashlib.sha256(self.sums.encode()).hexdigest()
+        client = dl.TabletDownloads(None)
+
+        def transfer(target, dst, **kwargs):
+            if target != url:
+                raise TimeoutError()
+            dst.write_text(self.sums + "\n")  # Valid list, different bytes.
+
+        with (mock.patch.object(client, "resolve", return_value=("https://example.org/file", digest)),
+              mock.patch.object(su.network, "_download_with_progress", side_effect=transfer),
+              mock.patch.object(dl, "confirm_switch", return_value=True)):
+            with self.assertRaisesRegex(dl.DownloadFailure, "SHA-256"):
+                client.download(url, dest, state=state)
+        self.assertEqual(dest.read_bytes(), b"old")
+
+    def test_api_selected_tag_survives_switch_to_official(self):
+        su = self.su
+        dl = su.tablet_downloads
+        dest = self.root / "PREBUILT-SHA256SUMS"
+        tag = "v1.2.3-elden"
+        sha = hashlib.sha256(self.sums.encode()).hexdigest()
+        asset = dict(name=dest.name, sha256=sha, path=f"/downloads/{tag}/{sha}/{dest.name}")
+        index = json.dumps({"releases": [{"tag": tag, "assets": [asset]}]}).encode()
+        opener = mock.Mock()
+        opener.open.side_effect = lambda *a, **kw: io.BytesIO(index)
+
+        def transfer(url, dst, **kwargs):
+            if url.startswith("https://github.com/"):
+                raise TimeoutError()
+            dst.write_text(self.sums)
+
+        with (mock.patch.object(su.network, "_build_url_opener", return_value=opener),
+              mock.patch.object(su.network, "_download_with_progress", side_effect=transfer),
+              mock.patch.object(dl, "confirm_switch", return_value=True)):
+            for target in ("v1.0.0-elden", "latest", tag):
+                state = su.WizardState(work_dir=str(self.work), mirror_mode="direct")
+                url = su.network._release_download_url(target, dest.name)
+                client = dl.TabletDownloads(None)
+                if target == "v1.0.0-elden":
+                    with self.assertRaisesRegex(dl.DownloadFailure, "指定版本"):
+                        client.download(url, dest, state=state)
+                    self.assertFalse(dest.exists())
+                else:
+                    client.download(url, dest, state=state)
+                    self.assertEqual(client.tag, tag)
+                    self.assertEqual(dest.read_text(), self.sums)
+
+    def test_gui_mirror_override_survives_saves_without_changing_default(self):
+        su = self.su
+        dist = self.root / "dist"
+        dist.mkdir()
+        for name in su.releases.PREBUILT_REQUIRED_FILES:
+            (dist / name).touch()
+        args = ["--work-dir", str(self.work), "--mirror", "official", "--no-save-mirror", "--repair-menu"]
+        for previous in (None, "wget_la"):
+            if previous:
+                su.init_self_update_state(self.work, mirror=previous)
+            saved = previous or su.DEFAULT_SELF_UPDATE_MIRROR
+            with mock.patch.object(su, "repair_menu", return_value=0) as repair:
+                self.assertEqual(su.main(args), 0)
+            state = repair.call_args.args[0]
+            self.assertEqual(state.mirror_mode, "official")
+            self.assertEqual(su.WizardState.load(self.work).mirror_mode, saved)
+            with mock.patch.object(su.releases, "run_cmd"), contextlib.redirect_stdout(io.StringIO()):
+                su.releases.ensure_prebuilt_archives(state, local_dir=dist)
+            self.assertEqual(su.WizardState.load(self.work).mirror_mode, saved)
+            state.mirror_mode = "direct"  # An accepted switch in the same run.
+            state.mark_step("verified")
+            restored = su.init_self_update_state(self.work)
+            self.assertEqual(restored.mirror_mode, saved)
+            self.assertEqual(restored.prebuilt_dir, str(dist.resolve()))
+            self.assertIn("verified", restored.completed_steps)
+
+    def test_serial_ranges_reject_wrong_offsets_before_replacing_cache(self):
+        net = self.su.network
+        block = 4 << 20
+        body = b"x" * block + b"end"
+        dest = self.root / "package.zip"
+        dest.write_bytes(b"previous")
+        ranges = []
+        def get(req, **kwargs):
+            ranges.append(req.get_header("Range"))
+            start, end = map(int, ranges[-1].split("=")[1].split("-"))
+            response = io.BytesIO(body[start:end + 1])
+            response.status = 206
+            response.headers = {"Content-Range": f"bytes {start}-{end}/{len(body)}"}
+            if len(ranges) == 2:
+                response.headers["Content-Range"] = "bytes 0-2/3"
+            return response
+        opener = mock.Mock()
+        opener.open.side_effect = get
+        with mock.patch.object(net, "_build_url_opener", return_value=opener):
+            def run():
+                net.download_verified("https://example.org/package", dest, state=self.su.WizardState(),
+                                      expected_sha256=hashlib.sha256(body).hexdigest(), mirrored_size=len(body))
+            with self.assertRaises(ValueError):
+                run()
+            self.assertEqual(dest.read_bytes(), b"previous")
+            run()
+        self.assertEqual(dest.read_bytes(), body)
+        self.assertEqual(ranges, ["bytes=0-4194303", "bytes=4194304-4194306"] * 2)
+
+    def test_check_busy_or_unattended_never_silently_falls_back(self):
+        import fcntl
+        su = self.su
+        su.DEFAULT_CACHE_ROOT.mkdir()
+        args = ["--work-dir", str(self.work), "--check-only", "--mirror", "official"]
+        opener = mock.Mock()
+        opener.open.side_effect = TimeoutError("timeout")
+        errors = io.StringIO()
+        with (mock.patch.object(su.network, "_build_url_opener", return_value=opener),
+              mock.patch("sys.stdin", io.StringIO()), contextlib.redirect_stderr(errors)):
+            with (su.DEFAULT_CACHE_ROOT / ".download.lock").open("a") as slot:
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(su.main(args), 1)
+                opener.open.assert_not_called()
+            self.assertEqual(su.main(args), 69)
+            opener.open.assert_called_once()
+            self.assertIn("official: timeout", errors.getvalue())
+            self.assertFalse(self.work.exists())
 
     def test_only_successful_apply_marks_pending(self):
         su = self.su

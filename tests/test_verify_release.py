@@ -3509,16 +3509,6 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         ):
             self.assertIn(tok, p06, f"06-dp.patch missing Pitfall #112 guard: {tok}")
 
-    def test_docs_and_pitfall_registry_gate_passes(self) -> None:
-        """Docs-as-Code gate: verify pitfall_registry.toml, executable guard refs, README counts, links & privacy."""
-        checker_path = REPO_ROOT / "scripts/check_docs_and_pitfalls.py"
-        cspec = importlib.util.spec_from_file_location("check_docs_and_pitfalls", checker_path)
-        assert cspec and cspec.loader
-        checker = importlib.util.module_from_spec(cspec)
-        cspec.loader.exec_module(checker)
-        errs, _ = checker.run_checks(REPO_ROOT)
-        self.assertEqual(errs, [], f"Docs & pitfall registry gate failed:\n" + "\n".join(errs))
-
 
 if __name__ == "__main__":
     unittest.main()

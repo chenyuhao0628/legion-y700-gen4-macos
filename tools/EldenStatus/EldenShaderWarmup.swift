@@ -21,12 +21,22 @@
 
 import AppKit
 import CoreImage
+import CoreImage.CIFilterBuiltins
 import CryptoKit
 import Darwin
 import Foundation
 import Metal
 
 // MARK: - Narrow Cache Key & Crash-Quarantine Ledger (Unit-Testable Core)
+
+enum DesktopWarmup {
+    static let stage = "coreimage.rounded-p3"
+    // Admit at most one small offscreen pass after the standard stages. An
+    // in-flight driver compile is synchronous and must run to completion.
+    static func allowed(elapsed: Double, lowPower: Bool, thermal: ProcessInfo.ThermalState) -> Bool {
+        elapsed < 5.0 && !lowPower && (thermal == .nominal || thermal == .fair)
+    }
+}
 
 struct WarmupState: Codable, Equatable {
     var cacheKey: String
@@ -97,9 +107,7 @@ struct ShaderWarmupLedger {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(state)
-        let tmp = stateURL.appendingPathExtension("tmp")
-        try data.write(to: tmp, options: .atomic)
-        _ = try? FileManager.default.replaceItemAt(stateURL, withItemAt: tmp)
+        try data.write(to: stateURL, options: .atomic)
     }
 
     func loadQuarantine() -> Set<String> {
@@ -112,9 +120,7 @@ struct ShaderWarmupLedger {
         var set = loadQuarantine()
         set.insert(stage)
         let body = set.sorted().joined(separator: "\n") + "\n"
-        let tmp = quarantineURL.appendingPathExtension("tmp")
-        try body.write(to: tmp, atomically: true, encoding: .utf8)
-        _ = try? FileManager.default.replaceItemAt(quarantineURL, withItemAt: tmp)
+        try body.write(to: quarantineURL, atomically: true, encoding: .utf8)
     }
 
     func loadAttemptedKey() -> String? {
@@ -275,7 +281,9 @@ struct ShaderWarmupLedger {
         let recovery = try recoverCrashMarker()
         let newlyQuarantined = recovery?.quarantined == true ? recovery?.stage : nil
         guard shouldRun(cacheKey: cacheKey, forceFlag: force) else {
-            writeProgress(WarmupProgress(state: "idle", done: stages.count, total: stages.count, skipped: 0))
+            let done = prev?.completedStages.count ?? 0
+            let skipped = prev?.skippedStages.count ?? 0
+            writeProgress(WarmupProgress(state: "idle", done: done, total: done + skipped, skipped: skipped))
             return (false, prev?.completedStages ?? [], prev?.skippedStages ?? [], newlyQuarantined, recovery)
         }
 
@@ -706,6 +714,29 @@ private func warmCoreImage(device: MTLDevice) -> Bool {
     return ctx.createCGImage(composited, from: composited.extent) != nil
 }
 
+private func warmDesktopComposition(device: MTLDevice) -> Bool {
+    guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+          let p3 = CGColorSpace(name: CGColorSpace.displayP3) else { return false }
+    // Non-uniform BGRA rows exercise texture sampling during fractional scaling.
+    let bounds = CGRect(x: 0, y: 0, width: 64, height: 64)
+    var bytes = Data(capacity: 96 * 96 * 4)
+    let blue = Data(Array(repeating: [UInt8(180), 90, 40, 255], count: 96).joined())
+    let amber = Data(Array(repeating: [UInt8(60), 130, 210, 255], count: 96).joined())
+    for row in 0..<96 { bytes.append(row % 12 < 6 ? blue : amber) }
+    let source = CIImage(bitmapData: bytes, bytesPerRow: 96 * 4, size: CGSize(width: 96, height: 96),
+                         format: .BGRA8, colorSpace: srgb)
+    let background = source.transformed(by: CGAffineTransform(scaleX: 2.0/3.0, y: 2.0/3.0))
+        .clampedToExtent().applyingGaussianBlur(sigma: 4).cropped(to: bounds)
+    let overlay = CIFilter.roundedRectangleGenerator()
+    overlay.extent = bounds.insetBy(dx: 4, dy: 4)
+    overlay.radius = 10
+    overlay.color = CIColor(red: 1, green: 1, blue: 1, alpha: 0.35)
+    guard let glass = overlay.outputImage else { return false }
+    let ctx = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+    return ctx.createCGImage(glass.composited(over: background), from: bounds,
+                             format: .BGRA8, colorSpace: p3, deferred: false) != nil
+}
+
 @MainActor
 private func warmWindowServerMaterials() -> Bool {
     guard isOnConsoleAquaSession() else { return false }
@@ -844,6 +875,7 @@ struct EldenShaderWarmupMain {
             "metal.compute-blur",
             "coreimage.blur-chain",
             "windowserver.glass-materials",
+            DesktopWarmup.stage,
         ]
         if dryRun {
             let needed = ledger.shouldRun(cacheKey: cacheKey, forceFlag: force)
@@ -856,7 +888,8 @@ struct EldenShaderWarmupMain {
             exit(0)
         }
 
-        let t0 = Date().timeIntervalSince1970
+        let process = ProcessInfo.processInfo
+        let t0 = process.systemUptime
         do {
             let res = try ledger.runAll(cacheKey: cacheKey, stages: stages, force: force) { stage in
                 // Yield briefly between stages so interactive frames never queue behind warmup.
@@ -869,10 +902,15 @@ struct EldenShaderWarmupMain {
                 case "metal.compute-blur": return warmMetalCompute(device: device)
                 case "coreimage.blur-chain": return warmCoreImage(device: device)
                 case "windowserver.glass-materials": return warmWindowServerMaterials()
+                case DesktopWarmup.stage:
+                    guard DesktopWarmup.allowed(elapsed: process.systemUptime - t0,
+                                               lowPower: process.isLowPowerModeEnabled,
+                                               thermal: process.thermalState) else { return false }
+                    return warmDesktopComposition(device: device)
                 default: return false
                 }
             }
-            let elapsed = Date().timeIntervalSince1970 - t0
+            let elapsed = process.systemUptime - t0
             if let rec = res.recovery {
                 if rec.quarantined {
                     print("quarantined prior crashed stage (strike \(rec.strikes)): \(rec.stage)")

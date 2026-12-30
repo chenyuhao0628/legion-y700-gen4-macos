@@ -181,6 +181,7 @@ def detect_9008_device() -> dict[str, Any]:
                 text=True,
                 timeout=3,
             )
+            res.check_returncode()
             for block in res.stdout.split("+-o "):
                 bl = block.lower()
                 is_qcom_vid = ('"idvendor" = 1478' in bl) or ("0x5c6" in bl)
@@ -193,17 +194,16 @@ def detect_9008_device() -> dict[str, Any]:
 
         if sys_name == "Linux":
             usb_root = Path("/sys/bus/usb/devices")
-            if usb_root.is_dir():
-                for dev in usb_root.iterdir():
-                    vid_f = dev / "idVendor"
-                    pid_f = dev / "idProduct"
-                    if vid_f.is_file() and pid_f.is_file():
-                        vid = vid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
-                        pid = pid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
-                        if vid == "05c6" and pid == "9008":
-                            return {"connected": True, "details": f"Qualcomm EDL 05c6:9008 ({dev.name})", "lenovo_normal": False}
-                        if vid == "17ef":
-                            lenovo_normal = True
+            for dev in usb_root.iterdir():
+                vid_f = dev / "idVendor"
+                pid_f = dev / "idProduct"
+                if vid_f.is_file() and pid_f.is_file():
+                    vid = vid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                    pid = pid_f.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                    if vid == "05c6" and pid == "9008":
+                        return {"connected": True, "details": f"Qualcomm EDL 05c6:9008 ({dev.name})", "lenovo_normal": False}
+                    if vid == "17ef":
+                        lenovo_normal = True
             return {"connected": False, "details": "", "lenovo_normal": lenovo_normal}
 
         if sys_name == "Windows":
@@ -249,6 +249,7 @@ def detect_9008_device() -> dict[str, Any]:
                 timeout=8,
                 creationflags=no_win,
             )
+            res.check_returncode()
             out = res.stdout.strip()
             if out.startswith("EDL:"):
                 details = out[4:].strip() or "Qualcomm EDL 05c6:9008"
@@ -266,9 +267,9 @@ def detect_9008_device() -> dict[str, Any]:
             if out == "LENOVO":
                 lenovo_normal = True
             return {"connected": False, "details": "", "lenovo_normal": lenovo_normal}
-    except Exception:
-        pass
-    return {"connected": False, "details": "", "lenovo_normal": False}
+    except Exception as exc:
+        return {"connected": False, "details": "", "lenovo_normal": False, "probe_error": type(exc).__name__}
+    return {"connected": False, "details": "", "lenovo_normal": False, "probe_error": "unsupported_platform"}
 
 
 def _find_bundled_windows_qcom_driver() -> Path | None:

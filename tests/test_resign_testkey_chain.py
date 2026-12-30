@@ -280,7 +280,7 @@ class TestResignTestkeyChain(unittest.TestCase):
                 self.assertTrue(all(p.attrib["file_sector_offset"] == "0" for p in progs))
 
                 # Reusing a faulty shim as the output must fail before writing an image.
-                from test_multiboot_toolkit import make_synthetic_bootshim
+                from _gpt_fixtures import make_synthetic_bootshim
                 from multiboot.boot_hook_elden import _write_gki_v4
 
                 old_payload = _write_gki_v4(make_synthetic_bootshim(poison_erhai=True))

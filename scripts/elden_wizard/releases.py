@@ -7,12 +7,13 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Callable
+import urllib.error
 import urllib.request
 
 from .console import c_cyan, c_green, c_yellow, run_cmd
 from .network import (
-    DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, _build_url_opener,
+    DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, OFFICIAL_INDEX, _build_url_opener,
     _download_github_with_fallback, _release_download_url, _sha256_file,
     mirror_status_label, rewrite_github_url,
 )
@@ -62,7 +63,8 @@ def select_prebuilt_release_assets(release_json: dict[str, Any]) -> dict[str, st
 
 
 def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, local_dir: Path | None = None,
-                             expected_sums_sha256: str | None = None, dry_run: bool = False) -> Path:
+                             expected_sums_sha256: str | None = None, dry_run: bool = False,
+                             download: Callable[..., Path] = _download_github_with_fallback) -> Path:
     """Download (or verify local) Plan A prebuilt archives via active mirror/proxy and run compliance audit."""
     if local_dir is None and state.mirror_mode == "offline" and state.prebuilt_dir:
         local_dir = Path(state.prebuilt_dir)
@@ -87,13 +89,15 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
     print(f"  正在准备预编译包（版本 {rel_tag}，源：{mirror_status_label(state)}）...")
     if dry_run:
         mock_dir = Path(state.work_dir) / "prebuilt" / rel_tag
-        sample_url = rewrite_github_url(_release_download_url(rel_tag, "PREBUILT-SHA256SUMS"), state.mirror_mode, state.custom_mirror_prefix)
+        sample_url = OFFICIAL_INDEX if state.mirror_mode == "official" else rewrite_github_url(
+            _release_download_url(rel_tag, "PREBUILT-SHA256SUMS"), state.mirror_mode, state.custom_mirror_prefix)
         print(c_cyan(f"  [DRY-RUN] 将拉取并校验 {sample_url} -> {mock_dir}"))
         return mock_dir
 
-    # When direct or proxy without explicit tag, try GitHub API latest first (with graceful fallback to /releases/latest/download/)
+    # When direct or proxy without explicit tag, try GitHub API latest first (network errors fall back to /releases/latest/download/)
     raw_urls: dict[str, str] | None = None
     if tag is None and state.mirror_mode in ("direct", "proxy"):
+        rel: dict[str, Any] | None = None
         try:
             opener = _build_url_opener(state)
             req = urllib.request.Request(
@@ -102,10 +106,12 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
             )
             with opener.open(req, timeout=12) as resp:
                 rel = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+            print(f"[WARN] 查询 GitHub Latest Release API 失败（{exc}），将回退到 /releases/latest/download/。", file=sys.stderr)
+            rel_tag = "latest"
+        if rel is not None:
             rel_tag = rel.get("tag_name") or "latest"
             raw_urls = select_prebuilt_release_assets(rel)
-        except Exception:
-            rel_tag = "latest"
 
     if raw_urls is None:
         raw_urls = {name: _release_download_url(rel_tag, name) for name in PREBUILT_REQUIRED_FILES}
@@ -114,7 +120,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     # Download PREBUILT-SHA256SUMS first (with automatic mirror failover) to skip verified cached archives
-    sums_path = _download_github_with_fallback(
+    sums_path = download(
         raw_urls["PREBUILT-SHA256SUMS"],
         dest_dir / "PREBUILT-SHA256SUMS",
         state=state,
@@ -130,7 +136,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         if fpath.is_file() and _sha256_file(fpath) == expected[name]:
             print(c_green(f"  [缓存命中] {name} SHA-256 校验通过"))
             continue
-        _download_github_with_fallback(
+        download(
             raw_urls[name],
             fpath,
             state=state,
@@ -153,7 +159,6 @@ def ensure_linux_prebuilt_archive(state: WizardState, *, dry_run: bool = False) 
     tag = state.prebuilt_tag or "latest"
     dest_dir = Path(state.linux_prebuilt_dir) if state.linux_prebuilt_dir else (Path(state.work_dir) / "linux-prebuilt" / (tag if tag != "latest" else DEFAULT_RELEASE_TAG))
     arc_dst = dest_dir / "elden-linux-rootfs-fwfree.tar.zst"
-    sums_dst = dest_dir / "LINUX-PREBUILT-SHA256SUMS"
     if dry_run:
         print(c_cyan(f"  [DRY-RUN] 将通过 {mirror_status_label(state)} 获取并核验零固件 Linux 预构建包 -> {arc_dst}"))
         return arc_dst
@@ -186,7 +191,7 @@ def ensure_linux_prebuilt_archive(state: WizardState, *, dry_run: bool = False) 
     got = download_and_verify_linux_prebuilt(
         base_url,
         dest_dir,
-        mirror_rewrite=lambda u: rewrite_github_url(u, state.mirror_mode, state.custom_mirror_prefix),
+        wizard_state=state,
         progress_cb=_prog,
     )
     print()
@@ -212,6 +217,14 @@ def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = Fals
     sha_dst = dest_dir / INSTALLER_SHA_NAME
 
     saved_path = Path(state.installer_img_path).resolve() if state.installer_img_path else None
+    # A self-contained test bundle must use the matching UI and engine from that build.
+    bundled = SCRIPTS_DIR.parent / "bundled-installer"
+    if bundled.is_dir():
+        image = bundled / INSTALLER_IMG_NAME
+        sums = (bundled / INSTALLER_SHA_NAME).read_text(encoding="utf-8").split()
+        if sums != [_sha256_file(image), image.name]:
+            raise ValueError("随包触控安装器 SHA-256 校验失败，请重新解压测试包。")
+        return image
     if dry_run:
         print(c_cyan(f"  [DRY-RUN] 将通过 {mirror_status_label(state)} 获取并校验机内触控安装器 {INSTALLER_IMG_NAME} -> {img_dst}"))
         return img_dst

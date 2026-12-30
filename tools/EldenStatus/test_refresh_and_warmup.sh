@@ -127,8 +127,125 @@ assert(!wakeGate.shouldTrigger(now: 119.9, lowPowerMode: false, thermalState: .f
 assert(wakeGate.shouldTrigger(now: 120.0, lowPowerMode: false, thermalState: .fair))
 print("PASS DisplayRefreshSync targetWsHz, daemonTargetWsHz, Debouncer, and ShaderCacheWakePreloader.Gate")
 TEST
-swiftc "$tmp/sync_core.swift" -framework CoreGraphics -framework Foundation -o "$tmp/test_sync"
-"$tmp/test_sync"
+
+# Compile the daemon policy and GUI decision code together, without either entrypoint.
+grep -q '^// MARK: - Main Loop$' elden-refreshd.swift
+sed '/^\/\/ MARK: - Main Loop$/,$d' elden-refreshd.swift > "$tmp/main.swift"
+cat "$tmp/sync_core.swift" >> "$tmp/main.swift"
+cat >> "$tmp/main.swift" <<'TEST'
+do {
+    var cfg = RefreshConfig()
+    var b = BatteryReading()
+    func decide(_ idle: Double, game: Bool = false, tier: ThermalVrrTier = .normal) -> RefreshDecision {
+        resolveRefreshDecision(cfg: cfg, idle: idle, lowPowerMode: false, battery: b,
+                               isGame: game, thermalTier: tier)
+    }
+    assert(decide(3.99).targetHz == 120 && decide(4).idleDropped)
+    b.update(external: false, capacity: 80)
+    assert(decide(2.49).targetHz == 120 && decide(2.5).idleDropped)
+    assert(decide(0, game: true).targetHz == 165)
+    for (pct, hz) in [(41,120),(40,90),(41,90),(42,120),(20,60),(21,60),(22,90)] {
+        b.update(external: false, capacity: pct)
+        assert(decide(0).targetHz == hz && b.percent == pct)
+    }
+    assert(decide(0, game: true).targetHz == 120)
+    b.update(external: false, capacity: 20)
+    b.update(external: nil, capacity: nil)
+    assert(b.isLow && decide(0).fixedOverride)
+    b.update(external: true, capacity: 20)
+    assert(!b.isLow && !b.isMidLow && decide(0).targetHz == 120)
+    assert(decide(0, tier: .warm).targetHz == 90)
+    assert(decide(0, tier: .hot).targetHz == 60)
+    assert(decide(0, game: true, tier: .hot).targetHz == 90)
+    cfg.mode = "144"
+    assert(decide(30).targetHz == 144 && decide(30).fixedOverride)
+    cfg.mode = "auto"
+    var probes = 0
+    func idleTimes(on: Bool = true, low: Bool = false, game: Bool = false,
+                   tier: ThermalVrrTier = .normal, sleep: Bool = false) -> (Double, Double) {
+        RefreshController.idleTimes(cfg: cfg, displayOn: on, low: low, game: game,
+                                    tier: tier, sleepDue: sleep) {
+            probes += 1
+            return 5
+        }
+    }
+    assert(idleTimes(sleep: true) == (5,5) && probes == 1)
+    assert(idleTimes(on: false, sleep: true) == (0,5) && probes == 2)
+    assert(idleTimes(on: false) == (0,0) && idleTimes(game: true) == (0,0))
+    assert(idleTimes(low: true) == (0,0) && idleTimes(tier: .hot) == (0,0) && probes == 2)
+    cfg.idle_drop = false
+    assert(idleTimes() == (0,0) && probes == 2)
+    cfg.idle_drop = true
+    assert(idleTimes().0 == 5 && probes == 3)
+    var controller = RefreshController(initialMode: 0)
+    var panel: Int32 = 0
+    var reads = 0
+    var writes: [Int32] = []
+    func tick(_ idle: Double, _ t: Double, wake: Bool = false, fail: Bool = false) {
+        let d = decide(idle)
+        controller.sync(hz: d.targetHz, uptime: t, woke: wake, read: { key in
+            assert(key == "machdep.sm8750_dpu_mode")
+            reads += 1
+            return panel
+        }, write: { _, value in
+            if fail { return false }
+            writes.append(value)
+            panel = value
+            return true
+        })
+        assert(controller.mode == panel)
+        if !fail {
+            assert(DisplayRefreshSync.daemonTargetWsHz(configMode: cfg.mode, dailyHz: 120,
+                daemonHz: hz(forModeIndex: panel), daemonConfigMode: cfg.mode, daemonReason: d.reason,
+                idleDropped: d.idleDropped, displayOn: true, currentWsHz: 120) == nil)
+        }
+    }
+    tick(4, 0)
+    tick(5, 1)
+    tick(0, 1.1)
+    tick(0.2, 1.3)
+    assert(reads == 2 && writes == [4,0])
+    panel = 4
+    tick(0, 1.4, wake: true)
+    assert(writes == [4,0,0])
+    panel = 3
+    tick(0, 3.5, fail: true)
+    assert(controller.mode == 3)
+    tick(0, 3.75)
+    tick(0, 6)
+    assert(reads == 6 && writes == [4,0,0,0])
+    for (on, mode, dropped, fixed, delay) in [
+        (true,"auto",true,false,100000), (true,"auto",false,false,250000),
+        (true,"auto",false,true,500000), (true,"90",false,false,500000),
+        (false,"auto",false,false,1000000)
+    ] {
+        assert(nextPollIntervalUs(displayOn: on, mode: mode, idleDropped: dropped,
+                                  fixedOverride: fixed) == useconds_t(delay))
+    }
+}
+do {
+    var tracker = ThermalVrrTracker()
+    var r = ThermalReading()
+    r.validState = true
+    r.skinC = 36
+    r.xoC = 50
+    assert(tracker.update(r, now: 0) == .hot)
+    r.xoC = 40
+    assert(tracker.update(r, now: 2) == .hot)
+    assert(tracker.update(ThermalReading(), now: 12) == .hot)
+    assert(tracker.update(r, now: 14) == .hot)
+    assert(tracker.update(r, now: 24) == .warm)
+    assert(tracker.update(r, now: 26) == .warm)
+    r.skinC = 0
+    assert(tracker.update(r, now: 36) == .warm)
+    r.skinC = 40
+    assert(tracker.update(r, now: 38) == .warm)
+    assert(tracker.update(r, now: 48) == .normal)
+}
+print("PASS battery hysteresis, thermal dwell, idle touch, DPU retries and wake convergence")
+TEST
+swiftc "$tmp/main.swift" -framework CoreGraphics -framework Foundation -framework IOKit -o "$tmp/test_refresh"
+"$tmp/test_refresh"
 
 # 2. Test ShaderWarmupLedger (narrow key, warm skip, crash quarantine, compiler-key reset, force)
 grep -q '^// MARK: - Main Entrypoint$' EldenShaderWarmup.swift
@@ -158,7 +275,41 @@ let r2 = try! ledger.runAll(cacheKey: keyA, stages: stages, force: false) { st i
     executed.append(st); return true
 }
 assert(!r2.ran && executed.isEmpty)
-assert((try! String(contentsOf: ledger.progressURL, encoding: .utf8)) == "idle 3 3 0\n")
+assert((try! String(contentsOf: ledger.progressURL, encoding: .utf8)) == "idle 2 3 1\n")
+
+// An already warm installation keeps its narrow key; only a forced or cold
+// run may enter the new stage. A failure there cannot disable the blur chain.
+do {
+    let extra = DesktopWarmup.stage
+    let plan = ["coreimage.blur-chain", extra]
+    let desktop = ShaderWarmupLedger(dir: root.appendingPathComponent("desktop"))
+    assert(DesktopWarmup.allowed(elapsed: 4.99, lowPower: false, thermal: .nominal))
+    assert(DesktopWarmup.allowed(elapsed: 2.0, lowPower: false, thermal: .fair))
+    assert(!DesktopWarmup.allowed(elapsed: 5.0, lowPower: false, thermal: .nominal))
+    assert(!DesktopWarmup.allowed(elapsed: 0, lowPower: true, thermal: .nominal))
+    for pressure in [ProcessInfo.ThermalState.serious, .critical] {
+        assert(!DesktopWarmup.allowed(elapsed: 0, lowPower: false, thermal: pressure))
+    }
+    _ = try! desktop.runAll(cacheKey: keyA, stages: [plan[0]], force: false) { _ in true }
+    let warm = try! desktop.runAll(cacheKey: keyA, stages: plan, force: false) { _ in fatalError() }
+    assert(!warm.ran && warm.completed == [plan[0]])
+    assert((try! String(contentsOf: desktop.progressURL, encoding: .utf8)) == "idle 1 1 0\n")
+    let cold = try! desktop.runAll(cacheKey: keyA, stages: plan, force: true) { stage in
+        let marker = try String(contentsOf: desktop.currentURL, encoding: .utf8)
+        assert(marker == stage + "\n")
+        return true
+    }
+    assert(cold.completed == plan)
+    try! desktop.beginStage(extra)
+    _ = try! desktop.recoverCrashMarker()
+    try! desktop.beginStage(extra)
+    let replay = try! desktop.runAll(cacheKey: keyA, stages: plan, force: true) { stage in
+        assert(stage == plan[0])
+        return true
+    }
+    assert(replay.completed == [plan[0]] && replay.skipped == [extra])
+    assert(desktop.loadQuarantine() == [extra])
+}
 
 // 2-strike crash recovery (iDroid #3853):
 // Strike 1 inside s2 (`current` left behind) + force replay -> records strike 1, retries s2;

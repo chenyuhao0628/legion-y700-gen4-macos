@@ -13,7 +13,7 @@ using namespace gunyah;
 static IOLock rpc, stateLock;
 static vm_page pages[1024];
 static unsigned allocated, freed;
-static constexpr uint64_t partialLimit = 899ull << 20;  // #212, before any RPC
+static constexpr uint64_t partialLimit = 899ull << 20;  // #213, before any RPC
 static uint64_t allocatedBytes;
 static IOBufferMemoryDescriptor dma;
 static Assembler requests;

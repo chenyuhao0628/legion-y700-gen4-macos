@@ -5,6 +5,8 @@ Chinese multi-OS guide alignment, and black-box crash log collection."""
 from __future__ import annotations
 
 import importlib.util
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -206,6 +208,140 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
         self.assertEqual(res_on.returncode, 0, res_on.stderr)
         self.assertIn("org.elden.EldenStatus.plist", res_on.stdout)
         self.assertIn("org.elden.EldenKeyboard.plist", res_on.stdout)
+
+    def test_toolkit_installer_strips_foreign_app_ownership(self) -> None:
+        inst = TOOLS_DIR / "install_elden_toolkit.sh"
+
+        def make_bundle_fixture(root: Path) -> Path:
+            fake_tools = root / "tools"
+            (fake_tools / "EldenToolbox/EldenToolbox.app/Contents").mkdir(parents=True)
+            (fake_tools / "EldenStatus/EldenStatus.app/Contents").mkdir(parents=True)
+            (fake_tools / "EldenStatus/elden-refreshd").write_text("", encoding="utf-8")
+            (fake_tools / "EldenStatus/elden-npud").write_text("", encoding="utf-8")
+            (fake_tools / "EldenStatus/org.elden.refreshd.plist").write_text("", encoding="utf-8")
+            (fake_tools / "EldenStatus/org.elden.npud.plist").write_text("", encoding="utf-8")
+            (fake_tools / "EldenKeyboard/EldenKeyboard.app/Contents").mkdir(parents=True)
+            fake_inst = fake_tools / "install_elden_toolkit.sh"
+            fake_inst.write_bytes(inst.read_bytes())
+            return fake_inst
+
+        # Case 1: Default destination strips foreign UID/GID, preserves checksum (-c),
+        # assigns target user:group ownership, and normalizes permissions for all 3 user apps.
+        with tempfile.TemporaryDirectory() as td:
+            fake_inst = make_bundle_fixture(Path(td))
+            env_default = dict(os.environ)
+            env_default.pop("ELDEN_APPS_DIR", None)
+            res = subprocess.run(
+                ["bash", str(fake_inst), "--dry-run", "--yes", "--no-autostart", "--install", "toolbox,status,keyboard"],
+                capture_output=True,
+                text=True,
+                env=env_default,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("rsync -ac --no-owner --no-group --delete", res.stdout)
+            for app in ("EldenToolbox.app", "EldenStatus.app", "EldenKeyboard.app"):
+                self.assertIn(f"/Applications/{app}/", res.stdout)
+                self.assertRegex(
+                    res.stdout,
+                    rf"\[DRY-RUN\]\[root\] chown -R [^ ]+:[^ ]+ /Applications/{re.escape(app)}",
+                )
+                self.assertRegex(
+                    res.stdout,
+                    rf"chmod -R u\+rwX\\?,go\+rX\\?,go-w /Applications/{re.escape(app)}",
+                )
+
+        # Case 2: Simulated sudo/root invocation resolves SUDO_USER and chowns all 3 user apps to alice:staff.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_inst = make_bundle_fixture(root)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_id = fake_bin / "id"
+            fake_id.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "$1" = "-u" ] && [ $# -eq 1 ]; then echo 0; exit 0; fi\n'
+                'if [ "$1" = "-u" ] && [ "${2:-}" = "alice" ]; then echo 502; exit 0; fi\n'
+                'if [ "$1" = "-gn" ] && [ "${2:-}" = "alice" ]; then echo staff; exit 0; fi\n'
+                'if [ "$1" = "-un" ]; then echo root; exit 0; fi\n'
+                'exec /usr/bin/id "$@"\n',
+                encoding="utf-8",
+            )
+            fake_id.chmod(0o755)
+            fake_dscl = fake_bin / "dscl"
+            fake_dscl.write_text(
+                f"#!/usr/bin/env bash\necho 'NFSHomeDirectory: {root / 'alice-home'}'\n",
+                encoding="utf-8",
+            )
+            fake_dscl.chmod(0o755)
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "SUDO_USER": "alice"}
+            env.pop("ELDEN_APPS_DIR", None)
+            res_root = subprocess.run(
+                ["bash", str(fake_inst), "--dry-run", "--yes", "--no-autostart", "--install", "toolbox,status,keyboard"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res_root.returncode, 0, res_root.stderr)
+            for app in ("EldenToolbox.app", "EldenStatus.app", "EldenKeyboard.app"):
+                self.assertIn(f"[DRY-RUN][root] chown -R alice:staff /Applications/{app}", res_root.stdout)
+
+        # Case 3: Custom ELDEN_APPS_DIR governs install, --update, LaunchAgents, --status, and --uninstall.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_inst = make_bundle_fixture(root)
+            apps_dir = root / "Apps"
+            tb_dst = apps_dir / "EldenToolbox.app"
+            status_dst = apps_dir / "EldenStatus.app"
+            kbd_dst = apps_dir / "EldenKeyboard.app"
+            for dst in (tb_dst, status_dst, kbd_dst):
+                (dst / "Contents").mkdir(parents=True)
+            env = {**os.environ, "ELDEN_APPS_DIR": str(apps_dir)}
+            env.pop("SUDO_USER", None)
+
+            res_upd = subprocess.run(
+                ["bash", str(fake_inst), "--dry-run", "--yes", "--update", "toolbox,status,keyboard"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res_upd.returncode, 0, res_upd.stderr)
+            for dst in (tb_dst, status_dst, kbd_dst):
+                self.assertIn(f"rsync -ac --no-owner --no-group --delete", res_upd.stdout)
+                self.assertIn(f"{dst}/", res_upd.stdout)
+            self.assertNotIn("/Applications/Elden", res_upd.stdout)
+
+            res_auto = subprocess.run(
+                ["bash", str(fake_inst), "--dry-run", "--yes", "--autostart-on", "status,keyboard"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+            self.assertIn(f"{status_dst}/Contents/MacOS/EldenStatus", res_auto.stdout)
+            self.assertIn(f"{kbd_dst}/Contents/MacOS/EldenKeyboard", res_auto.stdout)
+            self.assertNotIn("/Applications/Elden", res_auto.stdout)
+
+            res_uninst = subprocess.run(
+                ["bash", str(fake_inst), "--dry-run", "--yes", "--uninstall", "toolbox,status,keyboard"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res_uninst.returncode, 0, res_uninst.stderr)
+            for dst in (tb_dst, status_dst, kbd_dst):
+                self.assertIn(f"rm -rf {dst}", res_uninst.stdout)
+            self.assertNotIn("/Applications/Elden", res_uninst.stdout)
+
+            res_status = subprocess.run(
+                ["bash", str(fake_inst), "--status"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res_status.returncode, 0, res_status.stderr)
+            for dst in (tb_dst, status_dst, kbd_dst):
+                self.assertIn(str(dst), res_status.stdout)
+            self.assertNotIn("/Applications/Elden", res_status.stdout)
 
     def test_blackbox_collector_dry_run_and_sanitizer(self) -> None:
         collector = SCRIPTS_DIR / "collect_blackbox_logs.sh"

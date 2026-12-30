@@ -1109,12 +1109,25 @@ final class StatusPopoverController: NSViewController {
         let menu = NSMenu()
         menu.addItem(withTitle: "EldenStatus 设置…", action: #selector(preferences), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "显示与休眠…", action: #selector(showSleepSettings), keyEquivalent: "").target = self
+        let sourceMenu = NSMenu()
+        for source in UpdateSource.allCases {
+            let item = sourceMenu.addItem(withTitle: source.title, action: #selector(selectSource(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = source.rawValue
+            item.state = source == UpdateSource.selected ? .on : .off
+        }
+        menu.addItem(withTitle: "更新下载源", action: nil, keyEquivalent: "").submenu = sourceMenu
         let updateTitle = SystemUpdate.checking ? "正在检查系统更新…" : "检查系统更新…"
         menu.addItem(withTitle: updateTitle, action: SystemUpdate.checking ? nil : #selector(openSelfUpdate), keyEquivalent: "").target = self
         menu.addItem(withTitle: "系统设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 EldenStatus", action: #selector(quitApp), keyEquivalent: "").target = self
         menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.maxX - menu.size.width, y: sender.bounds.maxY), in: sender)
+    }
+
+    @objc private func selectSource(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let source = UpdateSource(rawValue: raw) else { return }
+        UpdateSource.selected = source
     }
 
     @objc private func openSelfUpdate() {

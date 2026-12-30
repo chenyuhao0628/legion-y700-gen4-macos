@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 
-from elden_boot_image import boot_image_kind
+from elden_boot_image import boot_image_kind, extract_embedded_android_seed
 from elden_gpt_carve import detect_active_boot_slot_from_gpt4
 import elden_tablet_install as ti
 
@@ -88,10 +88,15 @@ def resolve_android_boot_source(
     saved_state: dict | None = None,
     standby_bootable: bool = True,
 ) -> tuple[Path | None, str]:
-    """Prefer the current ROM. Reuse a saved kernel for the same Stage 0 or a temporary installer."""
+    """Prefer the current ROM. Reuse an AVB-bound embedded seed, a saved kernel, or a bootable standby."""
     current = active_boot_ref or active_boot_dev
     kind = _boot_kind(current)
     state = saved_state or {}
+    if kind == "elden_installer":
+        embedded_dst = ram_backup_dir / f"embedded_android_boot_{active_slot}.img"
+        embedded = extract_embedded_android_seed(current, active_slot, embedded_dst)
+        if embedded is not None:
+            return embedded, f"installer_embedded_boot_{active_slot}"
     if esp_backup_ref and state.get("slot") == active_slot and _is_valid_android_gki_boot(esp_backup_ref):
         if kind in ("elden_installer", "macos_single_uefi"):
             return esp_backup_ref, "esp_backup"
