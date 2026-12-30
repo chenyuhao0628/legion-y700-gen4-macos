@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# EldenDocker CLI launcher. The VM lifecycle stays with the paired installation.
+set -eu
+base=/Library/EldenDocker
+if [ "$#" = 1 ]; then
+    case "$1" in
+        --version|-v) exec "$base/bin/docker" --version ;;
+        --help|-h)
+            printf '%s\n' 'Y700 · docker vm-start | docker vm-status | docker vm-stop' ''
+            exec "$base/bin/docker" --help
+            ;;
+    esac
+fi
+exec "$base/docker" "$@"

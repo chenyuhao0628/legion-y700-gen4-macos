@@ -1,0 +1,14 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<html lang="zh-CN"><head><meta charset="utf-8">
+<style>body{font:14px -apple-system,sans-serif;line-height:1.45}h2{font-size:19px}pre,code{font:13px Menlo,monospace}</style>
+</head><body>
+<h2>打开一个新终端</h2>
+<p>使用原部署账户检查命令和虚拟机状态。</p>
+<pre>docker --version
+docker vm-status</pre>
+<p>开机约五分钟，启动守卫就绪后，可手动启动引擎。</p>
+<pre>docker vm-start
+docker info</pre>
+<p>完成工作后，运行 <code>docker vm-stop</code> 释放约 2 GiB 内存并恢复自动空闲睡眠。</p>
+</body></html>

@@ -26,7 +26,7 @@ docker vm-stop
 
 容器应输出 `aarch64`。离线模板自带 Alpine。要试 `hello-world`，先按下文导入镜像。
 
-**此前分阶段手动部署的机器**。使用部署时指定的账户和完整路径。已验证的测试盘另导入了 `hello-world`。
+**此前分阶段手动部署的机器**。使用部署时指定的账户和完整路径，或安装[全局命令包](pkg/README.md)。已验证的测试盘另导入了 `hello-world`。
 
 ```sh
 D=/Library/EldenDocker/docker
@@ -37,7 +37,7 @@ D=/Library/EldenDocker/docker
 ```
 
 预期看到 `Hello from Docker!` 与 `aarch64`。这两个镜像已保存在已验收的来宾盘中。
-手动部署没有添加全局命令。要在当前终端简写，可执行 `alias docker=/Library/EldenDocker/docker`。
+尚未安装命令包时，要在当前终端简写，可执行 `alias docker=/Library/EldenDocker/docker`。
 
 - **停机与省电**。运行时占用 4 个虚拟 CPU、2 GiB 来宾内存和 4 MiB 共享内存，`caffeinate -i` 阻止自动空闲睡眠。
   先用 `"$D" ps` 检查并停止需要保存的工作，再用 `"$D" vm-stop` 关闭来宾。确认 `"$D" vm-status` 显示已停止。
