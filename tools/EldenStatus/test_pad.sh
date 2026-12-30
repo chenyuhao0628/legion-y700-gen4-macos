@@ -81,6 +81,59 @@ if case let (.scroll(fs), .scroll(ns)) = (fastScroll.first, normScroll.first) {
     assertionFailure("expected scroll events")
 }
 print("gestures and speed scaling passed")
+// External display resolution: direct UUID match, WindowServer DisplayUUIDMappings_v3
+// remap fallback (EDID vendor/model match even with virtual display online, plus sole
+// external fallback), and all-zero disconnected guard.
+if let vm = padExternalUUIDVendorModel("10ACA1D0-3055-4842-0707-E60002580154") {
+    assert(vm.vendor == 0x10AC && vm.model == 0xA1D0)
+} else {
+    assertionFailure("expected vendor/model")
+}
+assert(padExternalUUIDVendorModel("00000000-0000-0000-0000-000000000000") == nil)
+assert(padExternalUUIDVendorModel("not-a-uuid") == nil)
+
+let builtIn = PadDisplayCandidate(id: 1, isBuiltin: true, isOnline: true, isAsleep: false, vendor: 0x0610, model: 0x8750)
+let dellExt = PadDisplayCandidate(id: 2, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0x10AC, model: 0xA1D0)
+let virtExt = PadDisplayCandidate(id: 3, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0xFFFF, model: 0x0001)
+let asleepExt = PadDisplayCandidate(id: 4, isBuiltin: false, isOnline: true, isAsleep: true, vendor: 0x10AC, model: 0xA1D0)
+
+// Disconnected physical DP (all-zero IOMFBUUID) must never match a virtual display.
+assert(padResolveExternalDisplay(
+    iomfbUUID: "00000000-0000-0000-0000-000000000000",
+    directLookup: { _ in 3 },
+    candidates: { [builtIn, virtExt] }
+) == nil)
+// Direct CGDisplayGetDisplayIDFromUUID hit takes precedence.
+assert(padResolveExternalDisplay(
+    iomfbUUID: "10ACA1D0-3055-4842-0707-E60002580154",
+    directLookup: { _ in 2 },
+    candidates: { fatalError("should not enumerate when direct lookup succeeds") }
+) == 2)
+// Remapped UUID (direct lookup returns nil) matches physical DP by EDID vendor/model even with a virtual display online.
+assert(padResolveExternalDisplay(
+    iomfbUUID: "10ACA1D0-3055-4842-0707-E60002580154",
+    directLookup: { _ in nil },
+    candidates: { [builtIn, virtExt, dellExt] }
+) == 2)
+// Asleep external display must be ignored.
+assert(padResolveExternalDisplay(
+    iomfbUUID: "10ACA1D0-3055-4842-0707-E60002580154",
+    directLookup: { _ in nil },
+    candidates: { [builtIn, asleepExt] }
+) == nil)
+// Sole online awake external display fallback when IOMFBUUID vendor/model does not match.
+assert(padResolveExternalDisplay(
+    iomfbUUID: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+    directLookup: { _ in nil },
+    candidates: { [builtIn, dellExt] }
+) == 2)
+// Multiple unmatched external displays remain ambiguous and return nil.
+assert(padResolveExternalDisplay(
+    iomfbUUID: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+    directLookup: { _ in nil },
+    candidates: { [builtIn, dellExt, virtExt] }
+) == nil)
+print("external display resolution checks passed")
 TESTS
 swiftc "$tmp/main.swift" -o "$tmp/test"
 "$tmp/test"

@@ -181,6 +181,46 @@ func padCanPostEvents(requestIfNeeded: Bool,
     return requestIfNeeded && (request() || check())
 }
 
+// Parse EDID vendor/model encoded in the NativeGopDisplay external IOMFBUUID prefix
+// (e.g. "10ACA1D0-3055-4842-0707-E60002580154" -> vendor 0x10AC, model 0xA1D0).
+func padExternalUUIDVendorModel(_ uuidString: String) -> (vendor: UInt32, model: UInt32)? {
+    let prefix = uuidString.prefix(8)
+    guard prefix.count == 8, let packed = UInt32(prefix, radix: 16) else { return nil }
+    let vendor = (packed >> 16) & 0xffff
+    let model = packed & 0xffff
+    guard vendor != 0 && model != 0 else { return nil }
+    return (vendor, model)
+}
+
+struct PadDisplayCandidate {
+    let id: CGDirectDisplayID
+    let isBuiltin: Bool
+    let isOnline: Bool
+    let isAsleep: Bool
+    let vendor: UInt32
+    let model: UInt32
+}
+
+// Resolve the physical DP external display ID.
+// WindowServer may remap external monitors via DisplayUUIDMappings_v3 instead of
+// adopting IOMFBUUID directly, making CGDisplayGetDisplayIDFromUUID return 0.
+// Fall back to matching EDID vendor/model from IOMFBUUID among awake online
+// non-builtin displays, then to the sole awake online external display.
+func padResolveExternalDisplay(iomfbUUID: String,
+                               directLookup: (String) -> CGDirectDisplayID?,
+                               candidates: () -> [PadDisplayCandidate]) -> CGDirectDisplayID? {
+    guard iomfbUUID != "00000000-0000-0000-0000-000000000000" else { return nil }
+    if let display = directLookup(iomfbUUID), display != 0 {
+        return display
+    }
+    let externals = candidates().filter { !$0.isBuiltin && $0.isOnline && !$0.isAsleep }
+    if let expected = padExternalUUIDVendorModel(iomfbUUID),
+       let matched = externals.first(where: { $0.vendor == expected.vendor && $0.model == expected.model }) {
+        return matched.id
+    }
+    return externals.count == 1 ? externals[0].id : nil
+}
+
 final class PadDriver: NSObject, NSApplicationDelegate {
     private let externalOnly = CommandLine.arguments.contains("--external-only")
     private let externalPad = CommandLine.arguments.contains("--external-pad")
@@ -192,7 +232,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     private var desktopActivity: NSObjectProtocol?
 
     // The DP framebuffer also exists while disconnected, with an all-zero UUID.
-    // Match the physical output even when a virtual display is already online.
+    // Match the physical output even when a virtual display is already online or
+    // WindowServer remapped the external display UUID in DisplayUUIDMappings_v3.
     private func externalDisplay() -> CGDirectDisplayID? {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"),
@@ -205,12 +246,36 @@ final class PadDriver: NSObject, NSApplicationDelegate {
                     .takeRetainedValue() as? String
             }
             guard property("NativeGopDisplayRole") == "external",
-                  let id = property("IOMFBUUID"), id != "00000000-0000-0000-0000-000000000000",
-                  let uuid = CFUUIDCreateFromString(nil, id as CFString) else { continue }
-            let display = CGDisplayGetDisplayIDFromUUID(uuid)
-            if display != 0 && CGDisplayIsOnline(display) != 0 && CGDisplayIsAsleep(display) == 0 {
-                return display
-            }
+                  let id = property("IOMFBUUID") else { continue }
+            let resolved = padResolveExternalDisplay(
+                iomfbUUID: id,
+                directLookup: { raw in
+                    guard let uuid = CFUUIDCreateFromString(nil, raw as CFString) else { return nil }
+                    let display = CGDisplayGetDisplayIDFromUUID(uuid)
+                    guard display != 0 && CGDisplayIsOnline(display) != 0 && CGDisplayIsAsleep(display) == 0 else {
+                        return nil
+                    }
+                    return display
+                },
+                candidates: {
+                    var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+                    var count: UInt32 = 0
+                    guard CGGetOnlineDisplayList(16, &displays, &count) == .success else { return [] }
+                    return displays.prefix(Int(count)).map { d in
+                        let isBuiltin = CGDisplayIsBuiltin(d) != 0 ||
+                            (CGDisplayVendorNumber(d) == 0x0610 && CGDisplayModelNumber(d) == 0x8750)
+                        return PadDisplayCandidate(
+                            id: d,
+                            isBuiltin: isBuiltin,
+                            isOnline: CGDisplayIsOnline(d) != 0,
+                            isAsleep: CGDisplayIsAsleep(d) != 0,
+                            vendor: CGDisplayVendorNumber(d),
+                            model: CGDisplayModelNumber(d)
+                        )
+                    }
+                }
+            )
+            if let resolved { return resolved }
         }
         return nil
     }
