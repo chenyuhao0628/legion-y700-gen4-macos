@@ -12,12 +12,12 @@ using ppnum_t = uint32_t;
 using boolean_t = bool;
 using IOOptionBits = uint32_t;
 using event_t = void *;
-struct vm_page { ppnum_t page; bool released; };
+struct vm_page { ppnum_t page; bool last, released; };
 struct IOAddressRange { uint64_t base, bytes; };
 struct IOLock { bool held; };
 enum { KERN_SUCCESS = 0, kIOReturnSuccess = 0, kIOReturnNoResources, kIOReturnNotReady, kIOReturnIPCError,
        kIOReturnNoMemory, kIOReturnBadArgument, kIOReturnMessageTooLarge, kIOReturnIOError, kIOReturnOverrun,
-       kIOReturnNoInterrupt, kIOReturnUnsupported };
+       kIOReturnNoInterrupt, kIOReturnUnsupported, kIOReturnBusy };
 enum { kIODirectionInOut = 1, kIOMemoryPhysicallyContiguous = 2, kIOMemoryMapperNone = 4,
        kIOMemoryKernelUserShared = 8, kIOMemoryIncoherentIOFlush = 16, page_shift = 14, page_size = 1 << page_shift,
        kernel_task = 1, THREAD_UNINT = 1, kSecondScale = 1 };

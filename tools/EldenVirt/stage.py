@@ -20,12 +20,13 @@ MODES = {'probe': 0, 'rm': 1, 'vm': 2}
 
 
 def handoff_id():
-    """One loader for all three modes, tied to the board, patches and RM wire format."""
+    """One loader for all three modes, tied to board, patches, RM wire format and user client."""
     series = ROOT / BOARD['macos_patch_series']
     digest = hashlib.sha256(BOARD['upstream_pin'].encode())
     files = [series / p for p in (series / 'series').read_text().splitlines() if p and not p.startswith('#')]
     for path in [*files, HERE / 'integration.patch', ROOT / 'boards/elden/board.toml', ROOT / 'boards/elden/uefi.patch',
-                 HERE / 'native/drivers/soc/virt/GunyahAbi.h', HERE / 'native/drivers/soc/virt/EldenPolicy.h']:
+                 HERE / 'native/drivers/soc/virt/GunyahAbi.h', HERE / 'native/drivers/soc/virt/EldenPolicy.h',
+                 HERE / 'native/drivers/soc/virt/Sm8750GunyahClient.h']:
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return 'elden-gh-abi-v1-' + digest.hexdigest()[:24]
 

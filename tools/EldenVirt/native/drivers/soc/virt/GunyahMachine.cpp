@@ -17,7 +17,11 @@ static IOReturn vmCall(uint32_t message, uint16_t vmid)
   return rm.transact(message, &request, sizeof request);
 }
 
-static uint64_t reservedBytes;   // by all machines
+// Protected by rm.state. Only pristine pages can be parked. Once consumed,
+// they go through normal teardown, never back into the reservation.
+static uint64_t reservedBytes;   // includes the parked allocation and quarantined pages
+static Machine parked;
+static bool changing;
 
 // The RM refused a shared region of about 1000 runs, and a tablet that has been in use may not have 4 MiB in one piece: the driver
 // keeps one region from its start on. Another machine, or one that starts while a process still maps it, gets its own.
@@ -45,16 +49,67 @@ static IOBufferMemoryDescriptor *takeShared(uint64_t bytes)
   return own;
 }
 
+// Called with rm.state held. No allocation, freeing or RM calls under this lock.
+static IOReturn charge(Machine &m, uint64_t bytes, uint64_t sharedBytes)
+{
+  // Wired without the system's limits: at most half of memory for all machines together.
+  const uint64_t limit = max_mem / 2;
+  if (bytes > limit || sharedBytes > limit - bytes || reservedBytes > limit - bytes - sharedBytes)
+    return kIOReturnNoResources;
+  m.reserved[0] = bytes;
+  m.reserved[1] = sharedBytes;
+  reservedBytes += bytes + sharedBytes;
+  return kIOReturnSuccess;
+}
+
+IOReturn reservation(uint64_t action, uint64_t *bytes)
+{
+  if (action > kSm8750ReserveOff) return kIOReturnBadArgument;
+  if (!rm.available()) return kIOReturnNotReady;
+  IOLockLock(rm.state);
+  IOReturn rc = kIOReturnSuccess;
+  const bool enable = action == kSm8750ReserveOn;
+  if (changing) rc = kIOReturnBusy;
+  else if (action == kSm8750ReserveStatus || enable == (parked.guest != nullptr)) {
+    *bytes = parked.reserved[0];
+  } else if (enable && reservedBytes) rc = kIOReturnBusy;
+  else {
+    changing = true;
+    if (enable) rc = charge(parked, SM8750_GUNYAH_DEFAULT, SM8750_GUNYAH_SHARED);
+    IOLockUnlock(rm.state);
+    if (enable && rc == kIOReturnSuccess) rc = parked.allocatePages();
+    if (!enable || rc != kIOReturnSuccess) parked.takeDown();
+    IOLockLock(rm.state);
+    changing = false;
+    *bytes = parked.reserved[0];
+  }
+  IOLockUnlock(rm.state);
+  return rc;
+}
+
 IOReturn Machine::allocate(uint64_t bytes, uint64_t sharedBytes)
 {
   if (!rm.available()) return kIOReturnNotReady;
   const uint64_t chunk = SM8750_GUNYAH_CHUNK;
   if (!bytes || bytes % chunk || !sharedBytes || sharedBytes % chunk) return kIOReturnBadArgument;
-  // The pages are wired without the system's limits: at most half of memory, for all machines together.
-  if (bytes > max_mem / 2 || sharedBytes > max_mem / 2 - bytes) return kIOReturnNoResources;
-  reserved[0] = bytes;
-  reserved[1] = sharedBytes;
-  if (__atomic_add_fetch(&reservedBytes, bytes + sharedBytes, __ATOMIC_RELAXED) > max_mem / 2) return kIOReturnNoResources;
+  IOLockLock(rm.state);
+  IOReturn rc = kIOReturnBusy;
+  if (!changing) {
+    if (!parked.guest) rc = charge(*this, bytes, sharedBytes);
+    else if (parked.reserved[0] == bytes && parked.reserved[1] == sharedBytes) {
+      // Transfer ownership and the existing charge together, before any VMID or mapping.
+      *this = parked;
+      bzero(&parked, sizeof parked);
+      rc = kIOReturnSuccess;
+    }
+  }
+  IOLockUnlock(rm.state);
+  return rc == kIOReturnSuccess && !guest ? allocatePages() : rc;
+}
+
+IOReturn Machine::allocatePages()
+{
+  const uint64_t bytes = reserved[0], sharedBytes = reserved[1], chunk = SM8750_GUNYAH_CHUNK;
   constexpr uint64_t kSmallest = 64 << 10;
   const IOOptionBits options = kIODirectionInOut | kIOMemoryMapperNone;
   if (!runs[0].make(bytes / kSmallest) || !runs[1].make(1)) return kIOReturnNoMemory;
@@ -247,8 +302,10 @@ bool Machine::takeDown()
   if (blocks) IODelete(blocks, struct vm_page *, runs[0].room);
   for (Runs &r : runs)
     if (r.list) IODelete(r.list, MemEntry, r.room);
+  IOLockLock(rm.state);
   for (unsigned i = 0; i < 2; ++i)
-    if (!handed[i]) __atomic_sub_fetch(&reservedBytes, reserved[i], __ATOMIC_RELAXED);
+    if (!handed[i]) reservedBytes -= reserved[i];
+  IOLockUnlock(rm.state);
   if (!back) IOLog("Sm8750Gunyah: the RM kept memory: guest %u, shared %u\n", handed[0], handed[1]);
   bzero(this, sizeof *this);
   return back;

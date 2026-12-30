@@ -8,6 +8,12 @@
 #define SM8750_GUNYAH_CHUNK (2ull << 20)       // guest memory and the shared region are multiples of this
 #define SM8750_GUNYAH_SHARED (4ull << 20)      // the size of the shared region that the driver keeps ready
 #define SM8750_GUNYAH_SHARED_LABEL 0x53484d31u // its qcom,label in the guest's device tree: "SHM1", as UniXNU-Gunyah
+#define SM8750_GUNYAH_DEFAULT (1024ull << 20)
+
+static inline int sm8750GuestMemory(uint64_t bytes)
+{
+  return bytes == (512ull << 20) || bytes == SM8750_GUNYAH_DEFAULT || bytes == (2048ull << 20);
+}
 
 enum {
   // in: guest memory bytes, shared region bytes
@@ -22,8 +28,12 @@ enum {
   kSm8750GunyahRing,
   // Wakes every vCPU thread with kSm8750GunyahEventExit, waits for them, and takes the machine down.
   kSm8750GunyahStop,
+  // in: reservation action. out: unused guest bytes held for the next launch.
+  kSm8750GunyahReservation,
   kSm8750GunyahMethods,
 };
+
+enum { kSm8750ReserveStatus, kSm8750ReserveOn, kSm8750ReserveOff };
 
 enum {
   kSm8750GunyahEventNone,   // run again, with the value of this one: an answer that the hypervisor has not taken yet

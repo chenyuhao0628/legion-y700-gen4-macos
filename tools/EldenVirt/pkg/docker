@@ -3,10 +3,19 @@
 # EldenDocker CLI launcher. The VM lifecycle stays with the paired installation.
 set -eu
 base=/Library/EldenDocker
+supports_memory() { /usr/bin/grep -Fq vm-reserve "$base/docker"; }
+if [ "${1-}" = vm-reserve ] || { [ "${1-}" = vm-start ] && [ "$#" -gt 1 ]; }; then
+    # The old launcher silently ignores extra arguments and requests 2 GiB.
+    supports_memory || {
+        echo 'Memory selection needs the paired Y700 driver and runtime update.' >&2
+        exit 1
+    }
+fi
 if [ "$#" = 1 ]; then
     case "$1" in
         --version|-v) exec "$base/bin/docker" --version ;;
         --help|-h)
+            if supports_memory; then exec "$base/docker" --help; fi
             printf '%s\n' 'Y700 · docker vm-start | docker vm-status | docker vm-stop' ''
             exec "$base/bin/docker" --help
             ;;

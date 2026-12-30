@@ -10,5 +10,5 @@ docker vm-status</pre>
 <p>开机约五分钟，启动守卫就绪后，可手动启动引擎。</p>
 <pre>docker vm-start
 docker info</pre>
-<p>完成工作后，运行 <code>docker vm-stop</code> 释放约 2 GiB 内存并恢复自动空闲睡眠。</p>
+<p>新版配套默认按需申请 1 GiB，旧版仍使用原有容量。单独安装命令不会更新驱动。运行 <code>docker vm-stop</code> 释放来宾内存并恢复自动空闲睡眠。</p>
 </body></html>

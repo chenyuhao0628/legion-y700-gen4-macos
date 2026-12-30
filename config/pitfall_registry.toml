@@ -2125,10 +2125,14 @@ id = 156
 workspace_ids = []
 severity = "P1"
 subsystem = "elden_gunyah_guest_memory"
-summary = "A healthy TB322FC and a working Docker CLI can still fail to start a 2 GiB VM. Distinguish depleted contiguous blocks before VMID allocation from a refused MEM_APPEND after MEM_LEND. Check reclamation of the first parcel and VMID for an explicit refusal. Neither case establishes that VM_INIT ran. Do not retry automatically."
+summary = "A healthy TB322FC can exhaust contiguous blocks before VMID allocation (490 and 899 MiB in #214 and #213). A root-only console is a separate permission boundary. Request 1 GiB on demand, keep 2 GiB explicit and preallocation opt-in. Do not retry automatically. On explicit MEM_APPEND refusal after MEM_LEND check reclamation of the first parcel and VMID. Never reuse pages with uncertain ownership."
 enforcement = "script_and_live"
 guards = [
   "tools/EldenVirt/host-check.sh::token:--memory-only",
   "tools/EldenVirt/native/drivers/soc/virt/tests/machine_host.cpp::token:restart(0, Fragmented)",
   "tools/EldenVirt/native/drivers/soc/virt/tests/machine_host.cpp::token:restart(kMemAppend, Refuse)",
+  "tools/EldenVirt/native/drivers/soc/virt/tests/machine_host.cpp::token:{490, 899}",
+  "tools/EldenVirt/guest/tablet-docker.sh::token:memory=1024",
+  "tools/EldenVirt/guest/tablet-docker.sh::token:ELDEN_GUEST_MEMORY_UNAVAILABLE",
+  "tests/test_elden_virt.py::token:test_docker_start_sizes_and_failure_advice",
 ]

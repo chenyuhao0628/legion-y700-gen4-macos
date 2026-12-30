@@ -53,9 +53,9 @@ def check_log(text, mode):
 
 
 @contextmanager
-def launch(binary, mode, image, disk, log):
+def launch(binary, mode, image, disk, log, mib):
     with log.open('wb') as output:
-        guest = subprocess.Popen([binary, mode, image, disk], stdin=subprocess.DEVNULL,
+        guest = subprocess.Popen([binary, mode, image, disk, str(mib)], stdin=subprocess.DEVNULL,
                                  stdout=output, stderr=subprocess.STDOUT)
         try:
             if mode == 'vsock':
@@ -132,14 +132,14 @@ def run(image, first, disk, key, client, hello_world=False):
         # APFS copy-on-write. Never pass the master Docker disk to the VMM.
         subprocess.run(['cp', '-c', disk / 'docker.img', scratch], check=True)
         log = root / 'console.log'
-        with launch(binary, 'first', image, first, log):
+        with launch(binary, 'first', image, first, log, 512):
             pass
-        with launch(binary, 'docker', image, scratch, log):
+        with launch(binary, 'docker', image, scratch, log, 1024):
             pass
-        with launch(binary, 'link', image, scratch, log):
+        with launch(binary, 'link', image, scratch, log, 1024):
             pass
-        for cycle in range(2):
-            with launch(binary, 'vsock', image, scratch, log) as socket:
+        for cycle, mib in enumerate((1024, 2048, 1024)):
+            with launch(binary, 'vsock', image, scratch, log, mib) as socket:
                 env = dict(os.environ, ELDEN_KEY=str(key.resolve()), ELDEN_HOSTS=str((disk / 'known_hosts').resolve()))
 
                 def cli(*args, data=None):
@@ -160,6 +160,10 @@ def run(image, first, disk, key, client, hello_world=False):
                         raise RuntimeError('wrong Docker engine architecture')
                     if cli('info', '--format', '{{.NCPU}}').strip() != b'4':
                         raise RuntimeError('expected four CPUs')
+                    usable = int(cli('info', '--format', '{{.MemTotal}}')) >> 20
+                    if not mib - 160 <= usable <= mib:
+                        raise RuntimeError(f'expected a {mib} MiB guest, Docker sees {usable} MiB')
+                    print(f'PASS {mib} MiB guest, Docker reports {usable} MiB usable', flush=True)
                     volume = ('run', '--rm', '--pull=never', '-v', 'elden-test:/persist',
                               'elden/alpine:local', '/bin/sh', '-ec')
                     if not cycle:

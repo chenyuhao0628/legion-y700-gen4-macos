@@ -330,7 +330,8 @@ IOReturn Sm8750GunyahClient::externalMethod(uint32_t selector, IOExternalMethodA
   static constexpr struct {
     uint8_t in, out;
     bool structure;
-  } shape[kSm8750GunyahMethods] = {{2, 0, false}, {1, 0, true}, {2, 1, false}, {2, 4, false}, {1, 0, false}, {0, 0, false}};
+  } shape[kSm8750GunyahMethods] = {
+      {2, 0, false}, {1, 0, true}, {2, 1, false}, {2, 4, false}, {1, 0, false}, {0, 0, false}, {1, 1, false}};
   if (selector >= kSm8750GunyahMethods || args->scalarInputCount != shape[selector].in || args->scalarOutputCount != shape[selector].out ||
       (args->structureInputSize || args->structureInputDescriptor) != shape[selector].structure || args->structureOutputSize ||
       args->structureOutputDescriptor)
@@ -344,6 +345,7 @@ IOReturn Sm8750GunyahClient::externalMethod(uint32_t selector, IOExternalMethodA
   IOLockLock(lock);
   if (!stopping) {
     if (selector == kSm8750GunyahCreate) rc = create(in[0], in[1]);
+    else if (selector == kSm8750GunyahReservation) rc = machine.guest ? kIOReturnBusy : reservation(in[0], out);
     else if (selector == kSm8750GunyahLoad) rc = load(in[0], args);
     else if (selector == kSm8750GunyahStart) rc = begin(in[0], in[1], out);
     else rc = ring(in[0]);

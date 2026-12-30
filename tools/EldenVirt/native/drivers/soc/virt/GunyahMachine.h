@@ -51,6 +51,7 @@ struct Machine {
   unsigned vcpuCount, bellCount;
 
   IOReturn allocate(uint64_t bytes, uint64_t sharedBytes);
+  IOReturn allocatePages();
   IOReturn give(unsigned which);
   IOReturn boot(uint64_t dtbOffset, uint64_t dtbBytes);
   IOReturn resources();
@@ -58,6 +59,8 @@ struct Machine {
   bool waitFor(uint8_t value);
   bool takeDown();
 };
+
+IOReturn reservation(uint64_t action, uint64_t *bytes);
 
 // Kept from the driver's start on: see GunyahMachine.cpp.
 extern IOBufferMemoryDescriptor *keptShared;

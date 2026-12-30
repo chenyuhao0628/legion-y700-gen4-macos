@@ -27,16 +27,19 @@ if [[ $1 == --memory-only ]]; then exit 0; fi
 for test in virtio devices vsock; do
     cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -pthread "${flags[@]}" -I"$v" "$v/tests/${test}_host.c" -o "$out/$test"
 done
-"$out/virtio" "$out/guest.dtb" "$out/first.dtb"
+"$out/virtio" "$out/guest.dtb" "$out/first.dtb" "$out/default.dtb"
 "$out/devices"
 "$out/vsock"
-for file in guest first; do
+for file in guest first default; do
     dtc -q -I dtb -O dts -o /dev/null "$out/$file.dtb"
     [[ $(fdtget -t bx "$out/$file.dtb" /chosen rng-seed | wc -w) -eq 32 ]]
 done
 [[ $(fdtget -l "$out/first.dtb" / | grep -c '^virtio_mmio@') == 2 ]]
 [[ $(fdtget -l "$out/guest.dtb" / | grep -c '^virtio_mmio@') == 3 ]]
 [[ $(fdtget -tx "$out/first.dtb" /memory reg) == '0 80000000 0 20400000' ]]
+[[ $(fdtget -tx "$out/default.dtb" /memory reg) == '0 80000000 0 40400000' ]]
+[[ $(fdtget -tx "$out/default.dtb" /gunyah-vm-config/memory size-max) == '0 40000000' ]]
+[[ $(fdtget -tx "$out/default.dtb" /reserved-memory/shm@c0000000 reg) == '0 c0000000 0 400000' ]]
 [[ $(fdtget -tx "$out/guest.dtb" /memory reg) == '0 80000000 0 80400000' ]]
 [[ $(fdtget -tx "$out/guest.dtb" /gunyah-vm-config/memory size-max) == '0 80000000' ]]
 [[ $(fdtget -tx "$out/guest.dtb" /reserved-memory/shm@100000000 reg) == '1 0 0 400000' ]]

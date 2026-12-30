@@ -11,30 +11,46 @@
 
 using namespace gunyah;
 static IOLock rpc, stateLock;
-static vm_page pages[1024];
+static vm_page pages[(2048ull << 20) / page_size];
 static unsigned allocated, freed;
-static constexpr uint64_t partialLimit = 899ull << 20;  // #213, before any RPC
+static uint64_t partialLimit;
+static bool checkInterleave;
 static uint64_t allocatedBytes;
 static IOBufferMemoryDescriptor dma;
 static Assembler requests;
 static std::vector<uint32_t> calls;
-enum Fault { None, Refuse, NoReply, WrongSeq, SendFailure, TxStall, NoNotice, ShortReply, Fragmented };
+enum Fault { None, Refuse, NoReply, WrongSeq, SendFailure, TxStall, NoNotice, ShortReply, Fragmented, SmallBlocks };
 static Fault fault;
 static uint32_t failAt;
 
-extern "C" kern_return_t cpm_allocate(vm_size_t size, vm_page **p, ppnum_t, ppnum_t, boolean_t, int)
+extern "C" kern_return_t cpm_allocate(vm_size_t size, vm_page **p, ppnum_t max, ppnum_t mask, boolean_t wire, int flags)
 {
+  assert(!stateLock.held);
+  assert(!max && wire && flags == 0x80 && size >= (64u << 10) && size <= SM8750_GUNYAH_CHUNK);
+  const unsigned count = unsigned(size / page_size);
+  assert((count & (count - 1)) == 0 && mask == count - 1);
+  if (checkInterleave) {
+    checkInterleave = false;
+    Machine other{};
+    uint64_t spare;
+    assert(reservation(kSm8750ReserveOff, &spare) == kIOReturnBusy);
+    assert(other.allocate(SM8750_GUNYAH_DEFAULT, SM8750_GUNYAH_SHARED) == kIOReturnBusy);
+    assert(other.takeDown());
+  }
   if (fault == Fragmented && size > partialLimit - allocatedBytes) return 1;
-  assert((size == SM8750_GUNYAH_CHUNK || (fault == Fragmented && size == (1u << 20))) && allocated < 1024);
+  if (fault == SmallBlocks && size > (64u << 10)) return 1;
+  assert(allocated + count <= sizeof pages / sizeof *pages);
   allocatedBytes += size;
   *p = &pages[allocated];
-  // Discontiguous pages force MEM_APPEND for the 2 GiB case.
-  **p = {0x40000u + 256 * allocated++, false};
+  // Real CPM returns a list of contiguous pages. Gaps between lists force MEM_APPEND.
+  const unsigned base = 0x40000u + 2 * allocated;
+  assert(!(base & mask));
+  for (unsigned i = 0; i < count; ++i) pages[allocated++] = {base + i, i + 1 == count, false};
   return 0;
 }
-extern "C" vm_page *vm_page_get_next(vm_page *) { return nullptr; }
+extern "C" vm_page *vm_page_get_next(vm_page *p) { assert(!p->released); return p->last ? nullptr : p + 1; }
 extern "C" ppnum_t vm_page_get_phys_page(vm_page *p) { return p->page; }
-extern "C" void vm_page_free_unlocked(vm_page *p) { assert(!p->released); p->released = true; ++freed; }
+extern "C" void vm_page_free_unlocked(vm_page *p) { assert(!stateLock.held && !p->released); p->released = true; ++freed; }
 IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(int, int, uint64_t bytes, uint64_t)
 {
   assert(!dma.refs);
@@ -159,9 +175,66 @@ int main()
   assert((calls == std::vector<uint32_t>{kVmAllocVmid, kMemLend, kMemAppend, kMemShare, kVmConfigImage,
           kVmInit, kVmGetHypResources, kVmGetHypResources, kVmStart, kVmStop, kVmReset,
           kMemReclaim, kMemReclaim, kVmDeallocVmid}));
+  constexpr uint64_t small = 1024ull << 20;
+  uint64_t spare;
+  restart(0, None);
+  reservedBytes = max_mem / 2 - small;
+  assert(vm.allocate(small, shared) == kIOReturnNoResources && vm.takeDown());
+  assert(reservedBytes == max_mem / 2 - small && !allocated && calls.empty());
+  for (unsigned limit : {490, 899}) {  // #214 and #213, before any RPC
+    partialLimit = uint64_t(limit) << 20;
+    for (uint64_t size : {small, ram}) {
+      restart(0, Fragmented);
+      assert(vm.allocate(size, shared) == kIOReturnNoMemory && allocatedBytes == partialLimit);
+      assert(vm.takeDown() && !reservedBytes && freed == allocated && !dma.refs && calls.empty());
+    }
+    restart(0, Fragmented);
+    assert(reservation(kSm8750ReserveOn, &spare) == kIOReturnNoMemory);
+    assert(reservation(kSm8750ReserveStatus, &spare) == kIOReturnSuccess && !spare);
+    assert(!reservedBytes && freed == allocated && !dma.refs && calls.empty());
+  }
   restart(0, Fragmented);
-  assert(vm.allocate(ram, shared) == kIOReturnNoMemory && allocatedBytes == partialLimit);
-  assert(vm.takeDown() && !reservedBytes && freed == allocated && !dma.refs && calls.empty());
+  partialLimit = small;
+  assert(vm.allocate(small, shared) == kIOReturnSuccess && reservedBytes == small + shared);
+  assert(reservation(kSm8750ReserveOn, &spare) == kIOReturnBusy);
+  assert(vm.boot(32 << 20, 65536) == kIOReturnSuccess);
+  assert(std::count(calls.begin(), calls.end(), kMemAppend) == 0);
+  assert(vm.takeDown() && !reservedBytes && freed == allocated && !dma.refs);
+  restart(0, SmallBlocks);
+  assert(vm.allocate(small, shared) == kIOReturnSuccess && vm.runs[0].count == 16384);
+  assert(vm.boot(32 << 20, 65536) == kIOReturnSuccess);
+  assert(std::count(calls.begin(), calls.end(), kMemAppend) == 31);
+  assert(vm.takeDown() && !reservedBytes && freed == small / page_size && !dma.refs);
+
+  // A reservation never gets a VMID. Only the matching launch can consume it, exactly once.
+  restart(0, None);
+  assert(reservation(99, &spare) == kIOReturnBadArgument);
+  assert(reservation(kSm8750ReserveStatus, &spare) == kIOReturnSuccess && !spare && !allocated);
+  checkInterleave = true;
+  assert(reservation(kSm8750ReserveOn, &spare) == kIOReturnSuccess && spare == small && !checkInterleave);
+  assert(reservation(kSm8750ReserveOn, &spare) == kIOReturnSuccess && spare == small);
+  assert(allocatedBytes == small && reservedBytes == small + shared && calls.empty());
+  assert(vm.allocate(ram, shared) == kIOReturnBusy && vm.takeDown());
+  assert(reservation(kSm8750ReserveStatus, &spare) == kIOReturnSuccess && spare == small);
+  assert(reservation(kSm8750ReserveOff, &spare) == kIOReturnSuccess && !spare);
+  assert(reservation(kSm8750ReserveOff, &spare) == kIOReturnSuccess && !spare);
+  assert(!reservedBytes && freed == allocated && !dma.refs && calls.empty());
+  for (auto error : {None, NoReply}) {
+    restart(kMemLend, error);
+    assert(reservation(kSm8750ReserveOn, &spare) == kIOReturnSuccess && spare == small);
+    assert(vm.allocate(small, shared) == kIOReturnSuccess);
+    assert(allocatedBytes == small && reservedBytes == small + shared && calls.empty());
+    assert(reservation(kSm8750ReserveStatus, &spare) == kIOReturnSuccess && !spare);
+    if (error == None) {
+      assert(vm.boot(32 << 20, 65536) == kIOReturnSuccess);
+      assert(vm.takeDown() && !reservedBytes && freed == allocated && !dma.refs);
+    } else {
+      assert(vm.boot(32 << 20, 65536) == kIOReturnIPCError);
+      assert(!vm.takeDown() && reservedBytes == small && !freed && !dma.refs);
+      assert(reservation(kSm8750ReserveOn, &spare) == kIOReturnNotReady);
+    }
+  }
+  puts("PASS 490/899 MiB failures, 1 GiB on demand, opt-in reservation, consumption, release and quarantine");
   // An explicit MEM_APPEND refusal leaves the first parcel to reclaim.
   restart(kMemAppend, Refuse);
   assert(launch() == kIOReturnIOError && rm.available());

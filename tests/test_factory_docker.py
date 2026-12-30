@@ -2,6 +2,7 @@
 """Fresh installs, in-place updates and the Docker release contract."""
 import io
 import json
+import plistlib
 from pathlib import Path
 import tarfile
 import tempfile
@@ -136,6 +137,22 @@ class FactoryDockerTests(unittest.TestCase):
         for path in ('usr/local/bin/docker', 'Library/EldenDocker/instance/account', 'Library/EldenDocker'):
             with self.assertRaisesRegex(ValueError, 'collision'):
                 factory.append_data([dict(path=path, volume='Data')], Path('out'))
+
+    def test_optional_reservation_is_one_shot_and_never_starts_a_guest(self):
+        path = stage.HERE / 'guest/local.elden.docker.reserve.plist'
+        self.assertEqual(plistlib.loads(path.read_bytes()), {
+            'Label': path.stem, 'RunAtLoad': True,
+            'ProgramArguments': ['/Library/EldenDocker/bin/erhai-virt', '--reserve', 'on'],
+        })
+        self.assertNotIn(path.name, factory.FILE_MODES)
+
+    def test_reject_legacy_memory_launchers(self):
+        vm = verify_release.factory_config(CFG, BASE)['profiles']['gunyah_vm']
+        factory._check_member('install/docker', (stage.HERE / 'guest/tablet-docker.sh').read_bytes(), vm)
+        with self.assertRaisesRegex(ValueError, 'Docker wrapper'):
+            factory._check_member('install/docker', b'#!/bin/sh\n# vm-start\n', vm)
+        with self.assertRaisesRegex(ValueError, 'spawn-guest'):
+            factory._check_member('install/bin/spawn-guest', b'\xcf\xfa\xed\xfe\x0c\x00\x00\x01' + bytes(32), vm)
 
     def test_factory_pair_is_pinned_and_separate_from_other_profiles(self):
         cfg = verify_release.factory_config(CFG, BASE)

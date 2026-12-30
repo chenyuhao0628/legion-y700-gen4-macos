@@ -31,8 +31,7 @@ inline bool eldenApi(uint64_t id)
 
 inline bool eldenGuestSize(uint64_t memory, uint64_t shared)
 {
-  // Limit initial bring-up to the 512 MiB probe and the 2 GiB Docker guest.
-  return (memory == (512ull << 20) || memory == (2048ull << 20)) && shared == SM8750_GUNYAH_SHARED;
+  return sm8750GuestMemory(memory) && shared == SM8750_GUNYAH_SHARED;
 }
 
 inline bool eldenTreeRange(uint64_t memory, uint64_t offset, uint64_t bytes)

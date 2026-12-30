@@ -160,7 +160,7 @@ static void *run_core(void *arg)
 }
 int main(int argc, char **argv)
 {
-    if (argc != 4 ||
+    if (argc != 5 ||
         (strcmp(argv[1], "first") && strcmp(argv[1], "docker") && strcmp(argv[1], "ssh") &&
          strcmp(argv[1], "link") && strcmp(argv[1], "vsock")))
         return 2;
@@ -168,7 +168,9 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     bool first = !strcmp(argv[1], "first");
     cpus = first ? 1 : 4;
-    uint64_t memory = first ? 512ull << 20 : 2048ull << 20;
+    if (first ? strcmp(argv[4], "512") : (strcmp(argv[4], "1024") && strcmp(argv[4], "2048")))
+        return 2;
+    uint64_t memory = (uint64_t)atoi(argv[4]) << 20;
     uint64_t total = memory + SHARED;
     const uint64_t image_limit = 32ull << 20;
     uint8_t *space = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);

@@ -14,8 +14,10 @@
 
 int main(int argc, char **argv)
 {
-    if (getuid() || geteuid() || argc != 2)
+    if (getuid() || geteuid() || argc != 3 || (strcmp(argv[2], "1024") && strcmp(argv[2], "2048"))) {
+        fputs("usage: spawn-guest owner-uid 1024|2048\n", stderr);
         return 2;
+    }
     const char *uid = argv[1];
     if (!*uid || strlen(uid) > 5 || strspn(uid, "0123456789") != strlen(uid) ||
         atoi(uid) < 500 || atoi(uid) >= 65534)
@@ -44,7 +46,7 @@ int main(int argc, char **argv)
     close(fd);
     // Keep automatic idle sleep from interrupting disk I/O only while this VM is up.
     execle("/usr/bin/caffeinate", "caffeinate", "-i", BASE "/bin/erhai-virt", "-s", "-c", "4",
-           "-m", "2048", "Image", "docker.img", (char *)NULL, env);
+           "-m", argv[2], "Image", "docker.img", (char *)NULL, env);
     dprintf(STDERR_FILENO, "caffeinate: %s\n", strerror(errno));
     _exit(127);
 }

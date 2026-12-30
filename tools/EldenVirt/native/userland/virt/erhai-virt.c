@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
@@ -331,7 +332,8 @@ static void raw_terminal(void)
 static void usage(void)
 {
     fprintf(stderr, "usage: erhai-virt [-m MiB] [-c vCPUs] [-n|-s] [-r] [-a kernel arguments] Image disk.img\n"
-                    "  -m  memory, 512 or 2048 (2048)\n  -c  vCPUs, 1 to 8 (4)\n  -n  no network (first boot)\n"
+                    "       erhai-virt --reserve on|off|status  (one 1024 MiB launch, no guest)\n"
+                    "  -m  memory, 512, 1024 or 2048 (1024)\n  -c  vCPUs, 1 to 8 (4)\n  -n  no network (first boot)\n"
                     "  -s  private SSH socket over virtio-vsock, no Ethernet\n  -r  the disk is read only\n");
     exit(2);
 }
@@ -364,10 +366,51 @@ static void setup_devices(bool readonly, void (*ring)(struct device *))
     }
 }
 
+static void open_driver(void)
+{
+    const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(SM8750_GUNYAH_SERVICE));
+    if (!service) {
+        fprintf(stderr, "erhai-virt: no " SM8750_GUNYAH_SERVICE " service: the driver did not start\n");
+        exit(1);
+    }
+    if (!service_matches(service, CFSTR("EldenGunyahABI"), CFSTR(ELDEN_GUNYAH_ABI)) ||
+        !service_matches(service, CFSTR("EldenGunyahMode"), CFSTR("elden-gunyah-vm")) ||
+        !service_matches(service, CFSTR("EldenGunyahState"), CFSTR("vm-enabled"))) {
+        IOObjectRelease(service);
+        fprintf(stderr, "erhai-virt: expected the matching VM pair and a ready RM\n");
+        exit(1);
+    }
+    kern_return_t rc = IOServiceOpen(service, mach_task_self(), 0, &machine);
+    IOObjectRelease(service);
+    if (rc)
+        fail("open (root only)", rc);
+}
+
+static int reserve_memory(const char *option)
+{
+    uint64_t action = kSm8750ReserveStatus, bytes = 0;
+    if (!strcmp(option, "on")) action = kSm8750ReserveOn;
+    else if (!strcmp(option, "off")) action = kSm8750ReserveOff;
+    else if (strcmp(option, "status")) usage();
+    open_driver();
+    uint32_t count = 1;
+    kern_return_t rc = IOConnectCallScalarMethod(machine, kSm8750GunyahReservation, &action, 1, &bytes, &count);
+    IOServiceClose(machine);
+    if (rc)
+        fail("guest memory reservation", rc);
+    if (count != 1 || (bytes && bytes != SM8750_GUNYAH_DEFAULT))
+        fail("guest memory reservation reply", kIOReturnBadArgument);
+    puts(bytes ? "1024 MiB reserved for one launch. Use docker vm-reserve off to release it."
+               : "No unused guest memory reserved.");
+    return 0;
+}
+
 API_AVAILABLE(macos(15.4))
 int main(int argc, char **argv)
 {
-    uint64_t memory = 2048, cpus = 4;
+    if (argc == 3 && !strcmp(argv[1], "--reserve"))
+        return reserve_memory(argv[2]);
+    uint64_t memory = SM8750_GUNYAH_DEFAULT >> 20, cpus = 4;
     const char *extra = "";
     bool readonly = false;
     for (int c; (c = getopt(argc, argv, "m:c:a:rns")) != -1;) {
@@ -379,28 +422,16 @@ int main(int argc, char **argv)
         else if (c == 'r') readonly = true;
         else usage();
     }
-    if (argc - optind != 2 || (memory != 512 && memory != 2048) || (socket_mode && device_count == NET))
+    if (argc - optind != 2 || !sm8750GuestMemory(memory << 20) || (socket_mode && device_count == NET))
         usage();
     memory <<= 20;
     open_disk(argv[optind + 1], readonly);
-
-    const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(SM8750_GUNYAH_SERVICE));
-    if (!service) {
-        fprintf(stderr, "erhai-virt: no " SM8750_GUNYAH_SERVICE " service: the driver did not start\n");
-        return 1;
-    }
-    if (!service_matches(service, CFSTR("EldenGunyahABI"), CFSTR(ELDEN_GUNYAH_ABI)) ||
-        !service_matches(service, CFSTR("EldenGunyahMode"), CFSTR("elden-gunyah-vm")) ||
-        !service_matches(service, CFSTR("EldenGunyahState"), CFSTR("vm-enabled"))) {
-        IOObjectRelease(service);
-        fprintf(stderr, "erhai-virt: expected the matching VM pair and a ready RM\n");
-        return 1;
-    }
-    kern_return_t rc = IOServiceOpen(service, mach_task_self(), 0, &machine);
-    IOObjectRelease(service);
-    if (rc)
-        fail("open (root only)", rc);
-    rc = IOConnectCallScalarMethod(machine, kSm8750GunyahCreate, (const uint64_t[]){memory, SHARED}, 2, NULL, NULL);
+    open_driver();
+    kern_return_t rc = IOConnectCallScalarMethod(machine, kSm8750GunyahCreate, (const uint64_t[]){memory, SHARED}, 2, NULL, NULL);
+    if (rc == kIOReturnNoMemory)
+        fprintf(stderr, "ELDEN_GUEST_MEMORY_UNAVAILABLE\n");
+    if (rc == kIOReturnBusy)
+        fprintf(stderr, "ELDEN_GUEST_RESERVATION_BUSY\n");
     if (rc)
         fail("guest memory", rc);
     mach_vm_address_t at = 0;

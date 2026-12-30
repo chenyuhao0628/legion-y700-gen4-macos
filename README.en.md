@@ -51,7 +51,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 ### System & Performance
 
-> Experimental [Docker Engine](tools/EldenVirt) builds preinstall the driver. Guests start manually. One boot triggered a guard reset.
+> [Docker Engine](tools/EldenVirt) is experimental. Manual start, 1 or 2 GiB. One boot triggered a guard reset.
 
 | Status | Module | Details |
 | :---: | --- | --- |

@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -311,6 +312,9 @@ sysctl() {
             executable = root / 'bin/spawn-guest'
             executable.write_text('#!/bin/sh\ntouch ../unexpected-start; exit 1\n')
             executable.chmod(0o700)
+            cli = root / 'bin/docker'
+            cli.write_text('#!/bin/sh\necho "docker-cli $*"\n')
+            cli.chmod(0o755)
 
             def launch(*args, uid='501', **values):
                 env = dict(TEST_ROOT=tmp, TEST_UID=uid, GUARD='healthy', CPUS='8', LEASE='0')
@@ -318,9 +322,36 @@ sysctl() {
                                       text=True, capture_output=True, env={**env, **values})
 
             self.assertEqual(launch().stdout.strip(), 'Docker VM is stopped.')
+            self.assertEqual(launch('--version').stdout.strip(), 'docker-cli --version')
+            self.assertIn('vm-reserve', launch('--help').stdout)
+            self.assertIn('--memory', launch('-h').stdout)
             self.assertIn('Start Docker', launch('ps').stderr)
             self.assertIn('different local account', launch('vm-status', uid='502').stderr)
             self.assertIn('fake-sudo -- ' + tmp + '/docker vm-start', launch('vm-start').stdout)
+            self.assertIn('/docker vm-start --memory 2048', launch('vm-start', '--memory', '2048').stdout)
+            vmm = root / 'bin/erhai-virt'
+            vmm.write_text('#!/bin/sh\n[ "$#" -eq 2 ] && echo "reserve-test $*"\n')
+            vmm.chmod(0o700)
+            for args in [(), ('on', 'again'), ('1024',), ('--help',)]:
+                result = launch('vm-reserve', *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('vm-reserve', result.stderr)
+                self.assertNotIn('fake-sudo', result.stdout)
+            for action in ['on', 'off', 'status']:
+                self.assertIn('/docker vm-reserve ' + action, launch('vm-reserve', action).stdout)
+                self.assertEqual(launch('vm-reserve', action, uid='0').stdout, f'reserve-test --reserve {action}\n')
+            self.assertIn('different local account', launch('vm-reserve', 'on', uid='502').stderr)
+            self.assertIn('active CPUs', launch('vm-reserve', 'on', uid='0', LEASE='1').stderr)
+            self.assertFalse((root / 'unexpected-start').exists())
+            for args in [('--memory',), ('--memory', '512'), ('--memory', '1024', 'more'),
+                         ('--memory', '001024'), ('--memory', '2048;exit'), ('2048',), ('--memory', '')]:
+                with self.subTest(args=args):
+                    for actor in ('0', '501'):
+                        result = launch('vm-start', *args, uid=actor)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn('fake-sudo', result.stdout)
+                        self.assertIn('--memory', result.stderr)
+                        self.assertFalse((root / 'unexpected-start').exists())
             for values in (dict(GUARD='armed'), dict(CPUS='7'), dict(LEASE='1')):
                 result = launch('vm-start', uid='0', **values)
                 self.assertNotEqual(result.returncode, 0)
@@ -340,15 +371,103 @@ sysctl() {
             init.write_text('#!/bin/sh\necho "unexpected setup" >&2\nexit 1\n')
             init.chmod(0o755)
             self.assertIn('stopped', launch('vm-status').stdout)
+            self.assertIn('docker-cli --version', launch('-v').stdout)
+            self.assertIn('1024', launch('--help').stdout)
             self.assertIn('Start Docker', launch('ps').stderr)
             self.assertIn('fake-sudo -- ' + tmp + '/docker vm-start', launch('vm-start').stdout)
+            self.assertIn('/docker vm-start --memory 2048', launch('vm-start', '--memory', '2048').stdout)
             self.assertIn('boot guard', launch('vm-start', uid='0', GUARD='armed', SUDO_UID='501').stderr)
             self.assertIn('administrator', launch('vm-start', uid='0', SUDO_UID='0').stderr)
+            self.assertIn('reserve-test --reserve on', launch('vm-reserve', 'on', uid='0', SUDO_UID='501').stdout)
+            self.assertNotIn('unexpected setup', launch('vm-reserve', 'off', uid='0', SUDO_UID='501').stderr)
             self.assertFalse((root / 'instance').exists())
             (root / 'instance').mkdir()
             (root / 'instance/account').write_text('502\n')
             self.assertIn('different local account', launch('vm-status').stderr)
             self.assertIn('stopped', launch('vm-status', uid='502').stdout)
+
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('cc'), 'POSIX and C compiler required')
+    def test_spawn_guest_only_passes_validated_memory_to_vmm(self):
+        # Only substitute the privileged environment and executable paths in a disposable copy.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            machine = root / 'machine'
+            machine.mkdir()
+            stub = root / 'caffeinate'
+            stub.write_text('#!/bin/sh\nprintf "%s\\n" "$SUDO_UID" "$TEST_SECRET" "$@" >result.new\n'
+                            'mv result.new result\n')
+            stub.chmod(0o700)
+            binary = root / 'spawn-guest'
+            source = (stage.HERE / 'guest/spawn-guest.c').read_text()
+            source = source.replace('getuid() || geteuid()', '0').replace('/Library/EldenDocker', str(root))
+            source = source.replace('/usr/bin/caffeinate', str(stub))
+            self.assertNotIn('/Library/', source)
+            self.assertNotIn('/usr/bin/caffeinate', source)
+            subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', binary],
+                           text=True, input=source, check=True)
+            def run(*args):
+                return subprocess.run([binary, *args], env={'TEST_SECRET': 'must-stay-private'},
+                                      capture_output=True, text=True, timeout=10)
+            for args in [('501',), ('0', '1024'), ('501', '512'), ('501', '01024'),
+                         ('501', '1024', 'extra'), ('501', '2048 -n')]:
+                self.assertEqual(run(*args).returncode, 2)
+                self.assertFalse((machine / 'console.log').exists())
+            for mib in ('1024', '2048'):
+                self.assertEqual(run('501', mib).returncode, 0)
+                result = machine / 'result'
+                deadline = time.monotonic() + 10
+                while not result.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(result.read_text().splitlines(), [
+                    '501', '', '-i', str(root / 'bin/erhai-virt'), '-s', '-c', '4', '-m', mib, 'Image', 'docker.img'])
+                self.assertEqual((machine / 'console.log').stat().st_mode & 0o777, 0o600)
+                result.unlink()
+
+    @unittest.skipUnless(shutil.which('sh'), 'POSIX shell required')
+    def test_docker_start_sizes_and_failure_advice(self):
+        source = (stage.HERE / 'guest/tablet-docker.sh').read_text()
+        stub = """pgrep() { return 1; }
+kill() { return 1; }
+sysctl() {
+    case "$2" in
+        machdep.erhai_boot_guard) echo 'healthy; pings' ;;
+        hw.activecpu) echo 8 ;;
+        machdep.elden_esp_rw_lease) echo 0 ;;
+        *) return 1 ;;
+    esac
+}
+"""
+        script = stub + source.replace('base=/Library/EldenDocker', 'base="$TEST_ROOT"').replace('/usr/bin/id -u', 'echo 0')
+        self.assertNotIn('base=/Library', script)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'account').write_text('501\n')
+            (root / 'machine').mkdir()
+            (root / 'bin').mkdir()
+            helper = root / 'bin/spawn-guest'
+            helper.write_text('#!/bin/sh\necho "$*" >>../requests\ncat ../message >console.log\necho 99999999\n')
+            helper.chmod(0o700)
+            for args, message, hint in [
+                ([], "erhai-virt: guest memory: (iokit/common) can't allocate memory", 'contiguous'),
+                (['--memory', '1024'], 'ELDEN_GUEST_MEMORY_UNAVAILABLE', 'contiguous'),
+                (['--memory', '2048'], 'ELDEN_GUEST_MEMORY_UNAVAILABLE', '--memory 1024'),
+                (['--memory', '2048'], 'ELDEN_GUEST_RESERVATION_BUSY', 'vm-reserve off'),
+                ([], 'erhai-virt: start: I/O error', None),
+            ]:
+                (root / 'message').write_text(message + '\nprivate guest contents\n')
+                result = subprocess.run(['sh', '-s', '--', 'vm-start', *args], input=script, cwd=root,
+                                        timeout=5, text=True, capture_output=True, env=dict(TEST_ROOT=tmp))
+                self.assertNotEqual(result.returncode, 0)
+                if hint:
+                    self.assertIn(hint, result.stderr)
+                else:
+                    self.assertNotIn('contiguous', result.stderr)
+                self.assertNotIn('private guest contents', result.stderr)
+                self.assertIn('sudo', result.stderr)
+                self.assertFalse((root / '.starting').exists())
+                self.assertFalse((root / 'endpoint').exists())
+            self.assertEqual((root / 'requests').read_text().splitlines(),
+                             ['501 1024', '501 1024', '501 2048', '501 2048', '501 1024'])
 
     @unittest.skipUnless(shutil.which('go') and shutil.which('ssh-keygen'), 'Go and OpenSSH required')
     def test_factory_first_start(self):
@@ -376,8 +495,8 @@ sysctl() {
             subprocess.run(['cc', '-std=c11', '-D_DEFAULT_SOURCE', '-D_DARWIN_C_SOURCE',
                             '-Werror', '-Wall', '-Wextra', stage.HERE / 'guest/spawn-guest.c',
                             '-o', binary], check=True)
-            for argv in ([], [''], ['0'], ['499'], ['501x'], ['65534'], ['100000'], ['501', 'extra']):
-                self.assertEqual(subprocess.run([binary, *argv], timeout=10).returncode, 2)
+            for uid in ('', '0', '499', '501x', '65534', '100000'):
+                self.assertEqual(subprocess.run([binary, uid, '1024'], capture_output=True, timeout=10).returncode, 2)
 
     def test_docker_kernel_must_have_builtins(self):
         config = ''.join(f'CONFIG_{flag}=y\n' for flag in kernel.REQUIRED + kernel.MAC_TEST)

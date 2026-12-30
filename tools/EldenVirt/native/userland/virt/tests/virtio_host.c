@@ -196,11 +196,14 @@ int main(int argc, char **argv)
         FILE *f = fopen(argv[2], "wb");
         assert(f && fwrite(tree, 1, offline, f) == offline && !fclose(f));
     }
-    const uint32_t n = guest_tree(tree, sizeof tree, 2048ull << 20, 4 << 20, 0x53484d31, 4, 3, "console=hvc0", seed);
-    assert(n && n < sizeof tree);
-    if (argc > 1) {
-        FILE *f = fopen(argv[1], "wb");
-        assert(f && fwrite(tree, 1, n, f) == n && !fclose(f));
+    for (int i = 1; i <= 3; i += 2) {
+        uint64_t ram = (i == 1 ? 2048ull : 1024ull) << 20;
+        const uint32_t n = guest_tree(tree, sizeof tree, ram, 4 << 20, 0x53484d31, 4, 3, "console=hvc0", seed);
+        assert(n && n < sizeof tree);
+        if (argc > i) {
+            FILE *f = fopen(argv[i], "wb");
+            assert(f && fwrite(tree, 1, n, f) == n && !fclose(f));
+        }
     }
     free(memory);
     return 0;

@@ -144,11 +144,14 @@ def _check_member(name, data, vm):
         raise ValueError("Expected arm64 Linux Image")
     elif name == "install/guest.ext4.gz" and not data.startswith(b"\x1f\x8b"):
         raise ValueError("Expected gzip Docker seed")
-    elif name == "install/docker" and (not data.startswith(b"#!/bin/sh") or b"vm-start" not in data):
-        raise ValueError("Invalid Docker wrapper")
+    elif name == "install/docker":
+        if not data.startswith(b"#!/bin/sh") or any(flag not in data for flag in (b"vm-start", b"--memory", b"vm-reserve")):
+            raise ValueError("Invalid or outdated Docker wrapper")
     elif _mode(name) == 0o755 and name.startswith("install/bin/"):
         if len(data) < 32 or struct.unpack_from("<II", data) != (0xfeedfacf, 0x0100000c):
             raise ValueError("Expected ARM64 Docker executable")
+        if name == "install/bin/spawn-guest" and b"spawn-guest owner-uid 1024|2048" not in data:
+            raise ValueError("Outdated spawn-guest helper with fixed memory")
 
 
 def check_archive(cfg, manifest, role, archive):

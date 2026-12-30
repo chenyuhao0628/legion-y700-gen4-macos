@@ -51,7 +51,7 @@
 
 ### 系统与性能
 
-> [Docker 实验](tools/EldenVirt) 手动启动，曾保护复位。
+> [Docker 实验](tools/EldenVirt) 手动启动，默认 1 GiB，可选 2 GiB。旧版曾保护复位。
 
 | 状态 | 模块 | 实际体验与说明 |
 | :---: | --- | --- |

@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 from scripts import elden_docker
 
 IDENTIFIER = 'org.elden.docker.cli'
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 
 
 def run(*cmd):

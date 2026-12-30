@@ -722,5 +722,5 @@ extra_boot_args = [
 base_profile = "gpu_touch_wifi_usb_v017_dpuflip"
 bundle_id = "org.erhai.driver.Sm8750Gunyah"
 factory_default = true
-factory_abi = "elden-gh-abi-v1-f07056c9e994479d54846c7f"
+factory_abi = "elden-gh-abi-v1-358b04b21a2d755573071200"
 docker_engine = "29.10.2"

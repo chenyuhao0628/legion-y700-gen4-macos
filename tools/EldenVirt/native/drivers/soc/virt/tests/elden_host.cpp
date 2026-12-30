@@ -37,7 +37,9 @@ int main()
   assert(eldenApi(0x5100000000008001ull));
   assert(!eldenApi(0x5100000000008002ull) && !eldenApi(1) && !eldenApi(~0ull));
   constexpr uint64_t ram = 512ull << 20, mb = 1ull << 20;
-  assert(eldenGuestSize(ram, 4 * mb) && eldenGuestSize(4 * ram, 4 * mb));
+  assert(eldenGuestSize(ram, 4 * mb) && eldenGuestSize(2 * ram, 4 * mb) && eldenGuestSize(4 * ram, 4 * mb));
+  assert(!eldenGuestSize(2 * ram - mb, 4 * mb) && !eldenGuestSize(2 * ram + mb, 4 * mb));
+  assert(!eldenGuestSize(3 * ram, 4 * mb) && !eldenGuestSize(2 * ram, 8 * mb));
   assert(!eldenGuestSize(0, 4 * mb) && !eldenGuestSize(ram, 2 * mb));
   assert(eldenTreeRange(ram, 32 * mb, 65536));
   assert(!eldenTreeRange(ram, 0, 65536) && !eldenTreeRange(ram, 31 * mb, 65536));

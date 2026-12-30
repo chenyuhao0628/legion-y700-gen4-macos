@@ -123,6 +123,15 @@ ioreg() {
         self.assertIn('vm-start', run('--help'))
         self.assertEqual(run('vm-start'), '[vm-start]\n')
         self.assertEqual(run('run', '-v', 'a b', '*'), '[run]\n[-v]\n[a b]\n[*]\n')
+        for args in [('vm-start', '--memory', '1024'), ('vm-reserve', 'on')]:
+            result = subprocess.run([self.command, *args], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('paired', result.stderr)
+            self.assertFalse(result.stdout)
+        write(self.base / 'docker', '#!/bin/sh\n# vm-reserve\nprintf "[%s]\\n" "$@"\n')
+        self.assertEqual(run('--help'), '[--help]\n')
+        self.assertEqual(run('vm-start', '--memory', '2048'), '[vm-start]\n[--memory]\n[2048]\n')
+        self.assertEqual(run('vm-reserve', 'status'), '[vm-reserve]\n[status]\n')
 
     def test_clean_install_then_reinstall_preserves_new_instance(self):
         self.run_hook()

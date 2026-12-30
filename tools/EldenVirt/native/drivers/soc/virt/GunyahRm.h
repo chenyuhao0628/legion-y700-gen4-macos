@@ -109,7 +109,7 @@ struct Rm {
   uint8_t request[kMaxRequest];
   uint8_t out[kMessageBytes] __attribute__((aligned(256)));
   uint8_t in[kMessageBytes] __attribute__((aligned(256)));
-  Line lines[32];   // four machines with a vCPU for each CPU; memory for more than three of the default 2 GiB there is not
+  Line lines[32];   // Enough for four machines with a vCPU for each CPU.
 
   bool start(const uint8_t *property, size_t bytes);
   void quiesce();

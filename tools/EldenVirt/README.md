@@ -5,8 +5,8 @@
 此方案不使用 QEMU，不提供 Docker Desktop 所依赖的 Apple 虚拟化接口。
 
 **草稿评审中。** 实机曾在首次启用 VM 驱动后、启动来宾前保护复位。即便不开 Docker，驱动也随内核加载。
-2 GiB 来宾曾两次运行容器，后续两次复测均在启动阶段失败，详见[验证结论](#验证结论与边界)。
-基于 v1.0.3-elden 重新制作的预装包做过离线链接、ESP 配套检查和开发 Mac 来宾测试，尚未完成整机新装和冷启动验收。
+旧版 2 GiB 来宾曾两次运行容器，后来三次在启动阶段失败。新版默认按需分配 1 GiB，保留显式的 2 GiB 模式。
+开发 Mac 的容器测试不能代替 Y700 的物理内存分配和借出验证。新版尚未完成整机新装和冷启动验收，详见[验证结论](#验证结论与边界)。
 已发布的旧包没有这份预装内容。与任务 #41 的关系见[研究记录](../../docs/VIRT_GUNYAH_RESEARCH.md)。
 
 ## 已安装的 Y700 怎么用
@@ -14,10 +14,12 @@
 **使用本分支制作的普通版新装包**。VM 驱动已编入内核。Docker 入口是 `/usr/local/bin/docker`，指向
 `/Library/EldenDocker/docker`。使用包含 `/usr/local/bin` 的终端，或直接执行绝对路径。没有开机服务。
 第一次 `vm-start` 通过 sudo 验证本地管理员，准备 8 GiB 上限的稀疏盘，生成设备独有的 SSH 身份并绑定该账户。
-初次启动会在来宾内离线安装 Docker Engine。查询状态不会初始化磁盘。无需连接开发 Mac。
+初次启动会在来宾内离线安装 Docker Engine。查询状态、版本和帮助不会初始化磁盘。无需连接开发 Mac。
 如果刚启动 macOS，等约 5 分钟，让启动守卫进入 `healthy`。发现意外重启时先按[真机验收步骤](#第四步已授权且-vm-模式通过后的验收)重新检查。
 
 ```sh
+docker --version
+docker --help
 docker vm-status
 docker vm-start
 docker info
@@ -26,6 +28,40 @@ docker vm-stop
 ```
 
 容器应输出 `aarch64`。离线模板自带 Alpine。要试 `hello-world`，先按下文导入镜像。
+
+### 内存选择和故障处理
+
+以下命令需要同一版的 `UniXNU.efi`、`BOOT.BIN`、`erhai-virt`、`spawn-guest` 和 `docker` 启动脚本。
+早期实机驱动只接受 512 MiB 测试来宾和 2 GiB 来宾。只安装命令包不会改变原来的容量。
+新版本保持 4 个虚拟 CPU 和 4 MiB 共享区。停机后再选择容量，切换时继续使用原盘和账户。
+
+| 命令 | 作用 |
+| --- | --- |
+| `docker vm-start` 或 `docker vm-start --memory 1024` | 按需分配 1 GiB。普通安装没有预留和开机启动任务。 |
+| `docker vm-start --memory 2048` | 本次申请 2 GiB。失败后不会自动降级或重试。 |
+| `docker vm-reserve on` | 空闲时向驱动预留 1 GiB，供下一次 1 GiB 启动使用。尚未初始化也可操作，不建盘、不分配 VMID。 |
+| `docker vm-reserve status` | 查询未使用的预留。与查询来宾是否运行的 `docker vm-status` 分开。 |
+| `docker vm-reserve off` | 释放未使用的预留。改用 2 GiB 或只读测试来宾前先释放。 |
+
+预留需要管理员权限。分配成功后，这部分内存不能供 macOS 使用，直到手动释放、来宾使用后正常退出或主机重启。
+重复预留不叠加。启动取走预留后即使失败也不会重新预留。借出结果不明时，驱动隔离可能仍由 RM 持有的页并拒绝继续启动。
+
+要在每次开机时提前预留，管理员可以单独安装[一次性任务示例](guest/local.elden.docker.reserve.plist)。
+先确认配套驱动正常冷启动，手动预留和释放都成功。常规安装和两个 pkg 都不会安装此文件。
+任务只执行一次 `erhai-virt --reserve on`，不启动 Linux 或 Docker，不创建客户盘或密钥。驱动未就绪时不重试。
+在 Y700 上从经过核对的源码目录执行下面的命令，下次启动生效。
+
+```sh
+sudo install -o root -g wheel -m 0644 tools/EldenVirt/guest/local.elden.docker.reserve.plist /Library/LaunchDaemons/
+```
+
+要恢复默认行为，移除 `/Library/LaunchDaemons/local.elden.docker.reserve.plist`，再用 `docker vm-reserve off` 释放本次尚未使用的预留。
+
+遇到 `Cannot allocate` 时，先用 `docker vm-status` 确认来宾已停。若正在申请 2 GiB，可手动改用 1 GiB。
+1 GiB 仍失败时，保存工作、退出占用大量内存的应用，或在下次正常重启且守卫健康后尽早尝试。
+控制台日志仅允许管理员读取。启动器会给出正确的 `sudo tail` 路径。不要修改磁盘目录权限，也不要连续重复启动。
+
+### 早期部署和日常使用
 
 **此前分阶段手动部署的机器**。使用部署时指定的账户和完整路径，或安装[全局命令包](pkg/README.md)。已验证的测试盘另导入了 `hello-world`。
 
@@ -40,7 +76,7 @@ D=/Library/EldenDocker/docker
 预期看到 `Hello from Docker!` 与 `aarch64`。这两个镜像已保存在已验收的来宾盘中。
 尚未安装命令包时，要在当前终端简写，可执行 `alias docker=/Library/EldenDocker/docker`。
 
-- **停机与省电**。运行时占用 4 个虚拟 CPU、2 GiB 来宾内存和 4 MiB 共享内存，`caffeinate -i` 阻止自动空闲睡眠。
+- **停机与省电**。来宾运行时 `caffeinate -i` 阻止自动空闲睡眠。
   先用 `"$D" ps` 检查并停止需要保存的工作，再用 `"$D" vm-stop` 关闭来宾。确认 `"$D" vm-status` 显示已停止。
   这不会重启 macOS。关机后镜像和数据卷保留，建议在平板睡眠、升级或备份前执行。
 - **镜像和端口**。来宾没有外部网卡。可用 `"$D" load -i ./image.tar` 导入 ARM64 镜像。
@@ -53,11 +89,12 @@ D=/Library/EldenDocker/docker
 
 ## 验证结论与边界
 
-[实测 #212、#213](../../config/experiments.jsonl) 在同一台平板的新终端中确认了命令、版本和停机状态。
-随后核对了 2 GiB 来宾的两次启动失败。一次是 RM 拒绝 `MEM_APPEND`，已借出的内存和 VMID 都成功归还。
-另一次在分配到 899 MiB 后无法再取得所需的连续内存块，尚未申请 VMID。两次都没有进入 `VM_INIT`。
+[实测 #212 至 #214](../../config/experiments.jsonl) 在同一台平板的新终端中确认了命令、版本和停机状态。
+旧版 2 GiB 来宾一次被 RM 拒绝 `MEM_APPEND`，已借出的内存和 VMID 都成功归还。
+另两次分别在分配到 899 MiB 和 490 MiB 后无法再取得所需的连续内存块，尚未申请 VMID。三次都没有进入 `VM_INIT`。
+以 2 MiB 块分配 1 GiB 只需 512 个块，单次 `MEM_LEND` 可容纳 512 个区间。碎片多时仍可能需要追加区间，或在借出前耗尽可用块。
 不能由客户端版本推断引擎可用，也不能仅根据系统总空闲内存判断能否启动。可在开发机执行
-`bash tools/EldenVirt/host-check.sh --memory-only` 验证这两条清理路径，无需连接平板。
+`bash tools/EldenVirt/host-check.sh --memory-only` 验证以上清理路径、预留、消费和所有权不明时的隔离，无需连接平板。
 
 | 层次 | 目前的证据 |
 |---|---|
@@ -175,7 +212,7 @@ done
 |---|---|---|---|
 | probe | 272 / 0 | 0 | `handoff-ready`。校验 ABI、40 字节 RM 描述和 SPI 960/961 |
 | rm | 272 / 0 | 3 | `rm-ready`。确认 API 与 GET_VMID，随后屏蔽队列中断 |
-| vm | 272 / 306 | 5 | `vm-enabled`。允许有权限的 VMM 申请 512 MiB 或 2 GiB 和 4 MiB 共享区 |
+| vm | 272 / 306 | 5 | `vm-enabled`。允许有权限的 VMM 申请 512 MiB、1 GiB 或 2 GiB，另有 4 MiB 共享区 |
 
 每组 `pair.json` 包含源内核和组内文件摘要。EFI 与 BOOT 共享交接版本，只有 vm 组包含 `erhai-virt`。
 `probe` 没有可启动来宾的客户端。没有交接属性、出现模式错配或中断不符时应停在当前阶段。禁止复用前一次开机的队列 ID。
@@ -260,8 +297,9 @@ python3 "$V/guest/check_mmio.py" --image "$G/Image" --first "$G/first.img" --dis
 输出摘要会随密钥和文件系统标识变化。
 
 `check_mmio.py` 需要支持 GIC 的 Apple silicon 开发 Mac、APFS、Homebrew dtc 和上一步生成的客户端。
-它仅使用来宾盘的写时复制副本，不访问平板。测试包括 1 核只读启动、4 核容器、隔离以太网回环、容器 HTTP 端口和两次 vsock 启动。
-默认离线。可追加 `--hello-world`，由开发 Mac 从 Docker Hub 拉取官方 ARM64 镜像，导入后在两个启动周期中断网运行。
+它仅使用来宾盘的写时复制副本，不访问平板。测试包括 1 核只读启动、4 核容器、隔离以太网回环和容器 HTTP 端口。
+vsock 测试依次以 1 GiB、2 GiB、1 GiB 启动，检查 Docker 报告的可用内存、数据卷和每次关机后的文件系统。
+默认离线。可追加 `--hello-world`，由开发 Mac 从 Docker Hub 拉取官方 ARM64 镜像，导入后在每个启动周期中断网运行。
 4 MiB 共享 DMA 区在来宾线性映射内单独保留，私有内存借出长度不变。检查 SWIOTLB 耗尽、内核 panic 和磁盘错误。
 另可用 `guest/mac-smoke.sh` 的 `first`、`docker`、`ssh` 模式配合一次性盘副本独立对照 Apple VZ 的 PCI 和 NAT。
 开发 Mac 的普通账户直接打开 vmnet 曾返回 1001，此路径与 Y700 真机联网仍需分别验证。
@@ -286,8 +324,8 @@ python3 scripts/check_virt_live.py --expect-mode vm --esp-backup "$VM_READBACK" 
 
 ```bash
 ./erhai-virt -n -r -c 1 -m 512 Image first.img
-./erhai-virt -n -c 4 -m 2048 -a elden.test=docker Image docker.img
-./erhai-virt -s -c 4 -m 2048 Image docker.img
+./erhai-virt -n -c 4 -m 1024 -a elden.test=docker Image docker.img
+./erhai-virt -s -c 4 -m 1024 Image docker.img
 ```
 
 客户端目录由 `build_client.py` 生成，内含 [Docker 官方 macOS ARM64 CLI](https://docs.docker.com/engine/install/binaries/)、
