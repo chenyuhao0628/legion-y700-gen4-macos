@@ -2027,3 +2027,16 @@ guards = [
   "scripts/check_virt_live.py::check_health",
   "test_elden_virt.py::test_vm_health_after_guard_reset",
 ]
+
+[[pitfalls]]
+id = 150
+workspace_ids = []
+severity = "P1"
+subsystem = "elden_factory_release_privacy"
+summary = "GOPATH pseudo-import names and Mach-O debug maps for the static TinyASR library can disclose the builder's home directory in the userland archive. Build each single-file Go entry by filename with trimpath, strip the keyboard debug map before signing, and reject host paths without echoing them in shared logs."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-pack-prebuilt.py::_scan_stream_for_host_paths",
+  "test_prebuilt_and_macos_assembly.py::test_factory_debug_paths_are_blocked_across_read_boundaries",
+  "test_prebuilt_and_macos_assembly.py::test_rejects_personal_host_path_leak",
+]

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import lzma
 from pathlib import Path
@@ -299,6 +300,17 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             (out / "utilities/install/usr/local/bin/gop-shot").write_bytes(b"path=" + fake_home)
             with self.assertRaisesRegex(ValueError, "personal path"):
                 PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+    def test_factory_debug_paths_are_blocked_across_read_boundaries(self) -> None:
+        home = b"/" + b"Users/" + b"sample-build-account/"
+        for executable, tail in (("EldenKeyboard", b"libtinyasr.a(std.o)"), ("elden-init", b"provision/main.go")):
+            with self.subTest(executable=executable):
+                data = b"\x00" * ((1 << 20) - 4) + home + tail + b"\x00"
+                issues = []
+                PREBUILT._scan_stream_for_host_paths("userland", executable, io.BytesIO(data), issues)
+                self.assertEqual(len(issues), 1)
+                self.assertIn(executable, issues[0])
+                self.assertNotIn("sample-build-account", issues[0])
 
     def test_rejects_oneplus_wcn7860_firmware_pitfall46(self) -> None:
         with tempfile.TemporaryDirectory() as td:

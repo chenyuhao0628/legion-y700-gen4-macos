@@ -308,10 +308,8 @@ def _scan_stream_for_host_paths(archive_name: str, member_name: str, stream, vio
         if not chunk:
             break
         window = tail + chunk
-        m = HOST_PATH_RE.search(window)
-        if m:
-            sample = window[m.start() : m.start() + 80].split(b"\0", 1)[0].decode("utf-8", "replace")
-            violations.append(f"{archive_name}:{member_name}: embeds build-host personal path {sample!r}")
+        if HOST_PATH_RE.search(window):
+            violations.append(f"{archive_name}:{member_name}: embeds build-host personal path")
             return
         tail = window[-128:]
 

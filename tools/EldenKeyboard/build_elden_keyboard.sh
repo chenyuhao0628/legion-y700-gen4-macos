@@ -39,6 +39,9 @@ swiftc "${tiny_flags[@]}" -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
   "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/FocusPolicy.swift" "$SCRIPT_DIR/FocusProbe.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" "$SCRIPT_DIR/DoubaoVoice.swift" "$SCRIPT_DIR/ShortcutPad.swift" "$SCRIPT_DIR/NumberPad.swift" \
   -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices -framework AVFoundation -framework IOKit \
   -o "$APP/Contents/MacOS/EldenKeyboard"
+# TinyASR's static archive leaves absolute build paths in Mach-O OSO entries.
+# Remove the debug map before signing the app for the factory Toolbox.
+xcrun strip -S "$APP/Contents/MacOS/EldenKeyboard"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
