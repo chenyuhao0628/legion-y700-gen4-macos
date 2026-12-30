@@ -318,13 +318,15 @@ extension TypingTests {
         precondition(takeover.action == .run && takeover.lock != nil)
         takeover.lock?.release()
 
-        // 6. Once released, a fresh normal launch acquires immediately and consumes any
-        // show request recorded while the winner was starting up before observer registration.
+        // 6. A stale show marker left behind by an earlier exited owner must be rejected by
+        // a later --background launch, whereas an overlapping --show for the active owner
+        // is preserved and consumed once.
+        SingleInstanceLock.recordShowRequest(lockPath: lockPath, ownerToken: "99999:stale-owner")
         let fresh = SingleInstancePolicy.acquireOrForward(arguments: ["--background"], lockPath: lockPath)
         precondition(fresh.action == .run && fresh.lock != nil)
+        precondition(fresh.lock?.consumeShowRequest() == false)
         let overlappingShow = SingleInstancePolicy.acquireOrForward(arguments: ["--show"], lockPath: lockPath)
         precondition(overlappingShow.action == .forwardAndExit(show: true) && overlappingShow.lock == nil)
-        SingleInstanceLock.recordShowRequest(lockPath: lockPath)
         precondition(fresh.lock?.consumeShowRequest() == true)
         precondition(fresh.lock?.consumeShowRequest() == false)
         fresh.lock?.release()

@@ -2861,7 +2861,6 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             instanceLock = launch.lock
         case .forwardAndExit(let show):
             if show {
-                SingleInstanceLock.recordShowRequest()
                 DistributedNotificationCenter.default().postNotificationName(
                     NSNotification.Name("org.elden.EldenKeyboard.show"), object: nil
                 )

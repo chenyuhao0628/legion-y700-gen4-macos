@@ -227,16 +227,18 @@ struct FocusSchedulePolicy: Equatable {
 final class SingleInstanceLock: @unchecked Sendable {
     enum AcquireResult {
         case acquired(SingleInstanceLock)
-        case alreadyHeld
+        case alreadyHeld(ownerToken: String?)
         case unavailable
     }
 
     private let guardLock = NSLock()
     private var fd: Int32
+    let ownerToken: String
     let showRequestPath: String
 
-    private init(fd: Int32, path: String) {
+    private init(fd: Int32, path: String, ownerToken: String) {
         self.fd = fd
+        self.ownerToken = ownerToken
         self.showRequestPath = Self.showRequestPath(for: path)
     }
 
@@ -248,6 +250,9 @@ final class SingleInstanceLock: @unchecked Sendable {
         fd = -1
         guardLock.unlock()
         if cur >= 0 {
+            if Self.readTokenFile(path: showRequestPath) == ownerToken {
+                _ = unlink(showRequestPath)
+            }
             _ = flock(cur, LOCK_UN)
             close(cur)
         }
@@ -263,18 +268,54 @@ final class SingleInstanceLock: @unchecked Sendable {
         "\(lockPath).show"
     }
 
-    /// Persists a pending show request so an overlapping launch that loses the lock before
-    /// the winning instance finishes registering its DistributedNotificationCenter observer
-    /// is never dropped.
-    static func recordShowRequest(lockPath: String = defaultPath()) {
-        let marker = showRequestPath(for: lockPath)
-        let mfd = open(marker, O_CREAT | O_WRONLY | O_CLOEXEC, S_IRUSR | S_IWUSR)
-        if mfd >= 0 { close(mfd) }
+    private static func readToken(fd: Int32) -> String? {
+        var buf = [UInt8](repeating: 0, count: 128)
+        let n = pread(fd, &buf, buf.count, 0)
+        guard n > 0 else { return nil }
+        guard let raw = String(bytes: buf[0..<Int(n)], encoding: .utf8),
+              let nl = raw.firstIndex(of: "\n") else { return nil }
+        let token = String(raw[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
     }
 
-    /// Atomically consumes any show request recorded while the winning instance was starting up.
+    private static func readTokenFile(path: String) -> String? {
+        let rfd = open(path, O_RDONLY | O_CLOEXEC)
+        guard rfd >= 0 else { return nil }
+        defer { close(rfd) }
+        return readToken(fd: rfd)
+    }
+
+    /// Persists a pending show request scoped to `ownerToken` so an overlapping launch that
+    /// loses the lock before the winning instance finishes registering its observer is never
+    /// dropped, while stale markers from exited owners are rejected by later instances.
+    static func recordShowRequest(lockPath: String = defaultPath(), ownerToken: String) {
+        guard !ownerToken.isEmpty else { return }
+        let marker = showRequestPath(for: lockPath)
+        let tmp = "\(marker).\(getpid()).\(UUID().uuidString)"
+        let mfd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard mfd >= 0 else { return }
+        var payload = "\(ownerToken)\n"
+        let written = payload.withUTF8 { buf in
+            pwrite(mfd, buf.baseAddress, buf.count, 0)
+        }
+        close(mfd)
+        if written == payload.utf8.count {
+            if rename(tmp, marker) != 0 {
+                _ = unlink(tmp)
+            }
+        } else {
+            _ = unlink(tmp)
+        }
+    }
+
+    /// Atomically consumes a pending show request only if it targets this lock owner.
+    /// Any stale marker belonging to an earlier exited owner is cleaned up and ignored.
     func consumeShowRequest() -> Bool {
-        unlink(showRequestPath) == 0
+        guard let markerToken = Self.readTokenFile(path: showRequestPath) else {
+            return false
+        }
+        _ = unlink(showRequestPath)
+        return markerToken == ownerToken
     }
 
     static func acquire(
@@ -287,12 +328,13 @@ final class SingleInstanceLock: @unchecked Sendable {
         let deadline = waitTimeout > 0 ? (Date().timeIntervalSinceReferenceDate + waitTimeout) : 0
         while true {
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                let token = "\(getpid()):\(UUID().uuidString)"
                 _ = ftruncate(fd, 0)
-                var pidStr = "\(getpid())\n"
-                _ = pidStr.withUTF8 { buf in
+                var payload = "\(token)\n"
+                _ = payload.withUTF8 { buf in
                     pwrite(fd, buf.baseAddress, buf.count, 0)
                 }
-                return .acquired(SingleInstanceLock(fd: fd, path: path))
+                return .acquired(SingleInstanceLock(fd: fd, path: path, ownerToken: token))
             }
             let err = errno
             if err == EINTR { continue }
@@ -301,8 +343,18 @@ final class SingleInstanceLock: @unchecked Sendable {
                 return .unavailable
             }
             if waitTimeout <= 0 || Date().timeIntervalSinceReferenceDate >= deadline {
+                var ownerToken = readToken(fd: fd)
+                if ownerToken == nil {
+                    for _ in 0..<50 {
+                        usleep(1_000)
+                        if let t = readToken(fd: fd) {
+                            ownerToken = t
+                            break
+                        }
+                    }
+                }
                 close(fd)
-                return .alreadyHeld
+                return .alreadyHeld(ownerToken: ownerToken)
             }
             usleep(pollIntervalUs)
         }
@@ -354,8 +406,12 @@ struct SingleInstancePolicy: Equatable {
         switch SingleInstanceLock.acquire(path: lockPath, waitTimeout: wait) {
         case .acquired(let lock):
             return (.run, lock)
-        case .alreadyHeld:
-            return (.forwardAndExit(show: wantsShow(arguments: arguments)), nil)
+        case .alreadyHeld(let ownerToken):
+            let show = wantsShow(arguments: arguments)
+            if show, let ownerToken {
+                SingleInstanceLock.recordShowRequest(lockPath: lockPath, ownerToken: ownerToken)
+            }
+            return (.forwardAndExit(show: show), nil)
         case .unavailable:
             return (.run, nil)
         }
