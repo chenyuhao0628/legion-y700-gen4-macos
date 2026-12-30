@@ -18,6 +18,18 @@
 //   - ScreenCaptureKit is used only by the optional --record/--record-only
 //     debug paths, which require macOS 15+ (SCRecordingOutput).
 //
+// v27 (on-device fix after v26 was invisible on TB322FC):
+//   - The sm8750-rotated path on TB322FC emits neither CGDisplay reconfiguration
+//     callbacks nor NSApplicationDidChangeScreenParametersNotification (v26 log
+//     showed none after rotating), so pure event-driven detection never fired.
+//     v27 keeps those callbacks but adds a light 20 Hz watchdog that only reads
+//     CGDisplayRotation; it is stopped while the display/session is asleep.
+//   - The async single-shot snapshot taken *after* the rotation is already the
+//     new orientation, so the mask was nearly invisible. v27 keeps a cached
+//     blurred old frame (tiny bitmap) refreshed once at startup, once after each
+//     fade, and when the foreground app changes (never while an overlay is
+//     visible). Rotation shows that cached old-orientation mask immediately.
+//
 // The rotation itself is done by sm8750-rotated (MonitorPanel setOrientation).
 //
 // Usage: rotanim                         (resident; logs to stderr)
@@ -187,8 +199,12 @@ static CGImageRef createTinyImage(CGImageRef src, size_t sw, size_t sh) {
 @property (nonatomic) CGImageRef lastTiny;  // +1; last blurred mask bitmap (tiny, CPU-downscaled), fallback for the fade
 @property (nonatomic) NSUInteger generation; // invalidates pending hide blocks when a new event supersedes them
 @property (nonatomic, strong) SCDisplay *captureDisplay; // one-time SCScreenshotManager setup; nil until ready
+@property (nonatomic, strong) NSTimer *watchdog; // 20 Hz CGDisplayRotation watchdog; stopped during display sleep
 - (void)precoverForRotation;
 - (void)rotationDidChangeIfNeeded;
+- (void)startWatchdog;
+- (void)stopWatchdog;
+- (void)refreshTinyCache;
 @end
 
 static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
@@ -222,6 +238,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 }
 
 - (void)dealloc {
+    [_watchdog invalidate];
     if (_lastTiny) CGImageRelease(_lastTiny);
 }
 
@@ -248,6 +265,13 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
                                              selector:@selector(screenParametersChanged:)
                                                  name:NSApplicationDidChangeScreenParametersNotification
                                                object:nil];
+    NSNotificationCenter *wsc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [wsc addObserver:self selector:@selector(workspaceWillSleep:) name:NSWorkspaceWillSleepNotification object:nil];
+    [wsc addObserver:self selector:@selector(screensDidSleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [wsc addObserver:self selector:@selector(workspaceDidWake:) name:NSWorkspaceDidWakeNotification object:nil];
+    [wsc addObserver:self selector:@selector(screensDidWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    [wsc addObserver:self selector:@selector(appDidActivate:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+    [self startWatchdog];
     if (gDemo > 0.0) {
         // One-shot debug timer only (never armed in the normal resident path).
         [NSTimer scheduledTimerWithTimeInterval:0.6 target:self selector:@selector(demoFire:) userInfo:nil repeats:NO];
@@ -256,7 +280,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         self.recorder = [[Recorder alloc] init];
         [self.recorder start];
     }
-    logmsg("start: event-driven run loop (rot=%d)", self.lastRot);
+    logmsg("start: callbacks+watchdog(20Hz) run loop (rot=%d)", self.lastRot);
     [[NSRunLoop mainRunLoop] run];
     logmsg("start: run loop returned");
 }
@@ -286,6 +310,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
             if (d) {
                 s.captureDisplay = d;
                 logmsg("capture: ready display=%u %ux%u", (unsigned)d.displayID, (unsigned)d.width, (unsigned)d.height);
+                [s refreshTinyCache];
                 return;
             }
             logmsg("capture: shareableContent error: %s (retry in 5s)", error ? error.localizedDescription.UTF8String : "no display");
@@ -319,6 +344,61 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         }
         CGImageRef retained = CGImageRetain(image);
         dispatch_async(dispatch_get_main_queue(), ^{ completion(retained); });
+    }];
+}
+
+// ---- rotation watchdog + cached old-frame mask -------------------------------
+
+// 50 ms (20 Hz) single CGDisplayRotation read. Nothing else runs on this timer
+// and it is stopped while the display/session is asleep. A cheap poll is needed
+// on TB322FC because the sm8750-rotated driver emits neither CG reconfiguration
+// callbacks nor screen-parameter notifications (verified on device: v26 logged
+// no reconfig/rotate lines while v25's polling detected every rotation).
+- (void)startWatchdog {
+    if (self.watchdog) return;
+    self.watchdog = [NSTimer scheduledTimerWithTimeInterval:0.05 target:self selector:@selector(watchdogTick:) userInfo:nil repeats:YES];
+    self.watchdog.tolerance = 0.01;
+}
+
+- (void)stopWatchdog {
+    [self.watchdog invalidate];
+    self.watchdog = nil;
+}
+
+- (void)watchdogTick:(NSTimer *)t {
+    [self rotationDidChangeIfNeeded];
+}
+
+- (void)onMain:(dispatch_block_t)block {
+    if ([NSThread isMainThread]) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
+}
+
+- (void)workspaceWillSleep:(NSNotification *)n { __weak typeof(self) w = self; [self onMain:^{ [w stopWatchdog]; }]; }
+- (void)screensDidSleep:(NSNotification *)n { __weak typeof(self) w = self; [self onMain:^{ [w stopWatchdog]; }]; }
+- (void)workspaceDidWake:(NSNotification *)n { __weak typeof(self) w = self; [self onMain:^{ [w startWatchdog]; [w rotationDidChangeIfNeeded]; [w refreshTinyCache]; }]; }
+- (void)screensDidWake:(NSNotification *)n { __weak typeof(self) w = self; [self onMain:^{ [w startWatchdog]; [w rotationDidChangeIfNeeded]; [w refreshTinyCache]; }]; }
+- (void)appDidActivate:(NSNotification *)n { __weak typeof(self) w = self; [self onMain:^{ [w refreshTinyCache]; }]; }
+
+// Refresh the cached blurred old-frame (1/32 tiny bitmap) with one screenshot.
+// Called once when the capture display becomes ready, once after each fade, and
+// when the foreground app changes — never while our own overlay is visible
+// (an overlay's screenshot would contain the mask itself).
+- (void)refreshTinyCache {
+    if (!self.captureDisplay) return;
+    if (self.precoverActive || self.animating) return;
+    __weak typeof(self) weakSelf = self;
+    [self captureSnapshotWithCompletion:^(CGImageRef img) {
+        RotAnimator *s = weakSelf;
+        if (!s) { if (img) CGImageRelease(img); return; }
+        if (!img) return;
+        if (s.precoverActive || s.animating) { CGImageRelease(img); return; }
+        size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+        CGImageRef tiny = createTinyImage(img, w, h);
+        CGImageRelease(img);
+        if (!tiny) return;
+        [s storeLastTiny:tiny];
+        if (gVerbose) logmsg("cache: seeded %zux%zu", w, h);
     }];
 }
 
@@ -393,6 +473,21 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         return;
     }
     NSUInteger gen = ++self.generation;
+    if (self.lastTiny) {                 // cached old-orientation frame is available: show it at once
+        [self showMaskWithTiny:self.lastTiny];
+        self.precoverActive = YES;
+        self.animating = NO;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            RotAnimator *s2 = weakSelf;
+            if (!s2 || s2.generation != gen || !s2.precoverActive || s2.animating) return;
+            s2.precoverActive = NO;
+            [s2.win orderOut:nil];
+            if (gVerbose) logmsg("precover timeout, hidden");
+        });
+        if (gVerbose) logmsg("precover(cached) rot=%d", rot);
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     [self captureSnapshotWithCompletion:^(CGImageRef img) {
         RotAnimator *s = weakSelf;
@@ -439,6 +534,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         s.precoverActive = NO;
         [s.win orderOut:nil];
         if (gVerbose) logmsg("hidden (%s, animating=%d)", reason, (int)wasAnimating);
+        if (wasAnimating) [s refreshTinyCache];   // next rotation can use the new-orientation frame as its old mask
     });
 }
 
@@ -447,7 +543,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 // No rotation, crop, or distortion of the old image: only blur mask + 1.04 scale + fade.
 - (void)animateFrom:(int)old to:(int)now {
     if (!self.win) [self buildWindow];
-    CGImageRef tinyUse = (self.precoverActive && self.lastTiny) ? (CGImageRef)CFRetain(self.lastTiny) : NULL;
+    CGImageRef tinyUse = self.lastTiny ? (CGImageRef)CFRetain(self.lastTiny) : NULL;
     if (tinyUse) {
         [self startFadeWithTiny:tinyUse old:old now:now];   // takes ownership of tinyUse
         return;

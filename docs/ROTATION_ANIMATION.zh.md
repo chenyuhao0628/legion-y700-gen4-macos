@@ -3,14 +3,14 @@
 
 > **⚠️ 状态声明：本功能尚未经过大量测试。** 早期版本仅在 Y700 四代（TB322FC / `elden`）的 macOS 27.3 上做过有限的实机方向切换观察（0→90、90→180、180→0、270→0 等若干次），**不保证**在其它系统版本、多显示器、睡眠唤醒或上游内核/驱动更新后仍正常。可能出现动画不生效或短暂硬切；如遇问题请直接按下方“功能关闭方式”停用并反馈。请自行评估风险后使用。
 >
-> **本次（v26）为响应评审的重构**：改为事件驱动并去掉常驻采集流/死代码（见第 1 节）；已完成交叉编译与静态检查，**尚未在 TB322FC 真机上复测动画效果与空载功耗对比**（待设备可用后补测）。
+> **v26 重构 + v27 真机修正**：v26 按评审去掉常驻采集流/死代码并改为事件驱动；真机验证发现 TB322FC 的 `sm8750-rotated` 不触发 CG 重配回调与屏幕参数通知（v26 日志中没有任何 rotate 记录），且旋转后才抓到的单帧已是新方向画面，导致几乎看不到动画。v27 因此加入 **20 Hz 轻量 watchdog**（只读 `CGDisplayRotation`，息屏暂停）与**旧画面模糊帧缓存**（启动/每次淡出后/前台应用切换时用 `SCScreenshotManager` 单帧刷新）以确保动画可见。真机转屏观感与电池功耗对比仍待复测。
 
 ## 1. 功能说明
 
 `rotanim` 是一个常驻 LaunchAgent：屏幕方向切换（`CGDisplayRotation` 变化，0/90/180/270 任意变化）时，用最高层级的**透明**全屏 `NSWindow` 做一次“全屏模糊遮罩”过渡。当前实现（v26）：
 
-1. **事件驱动，无空闲轮询**：只通过 `CGDisplayRegisterReconfigurationCallback`（`BeginConfiguration` 时开始遮罩、结束时比较方向）和 `NSApplicationDidChangeScreenParametersNotification`（兜底）感知变化；没有 250 Hz 之类的周期定时器，窗口隐藏用 `dispatch_after`（带 generation 编号防止旧事件误隐藏新遮罩）。
-2. **按需单帧抓取，无 ScreenCaptureKit 常驻流、无 CoreImage/CIContext**：方向切换开始时调用一次 `SCScreenshotManager`（macOS 14+ 的单帧截图 API）抓当前画面，由 CPU 把画面缩到 1/32（`CGBitmapContext`，`CGContextDrawImage`）作为模糊位图，再让 `CALayer` 拉伸铺满整屏；
+1. **回调 + 20 Hz 轻量 watchdog**：通过 `CGDisplayRegisterReconfigurationCallback` 与 `NSApplicationDidChangeScreenParametersNotification` 感知变化；由于 TB322FC 的 `sm8750-rotated` 两者都不触发（v26 实测日志无任何 rotate 记录），另有 20 Hz `NSTimer` 仅调用一次 `CGDisplayRotation()`（无采集、无进程扫描），息屏/休眠由 `NSWorkspace` 通知暂停；窗口隐藏用 `dispatch_after`（带 generation 编号防止旧事件误隐藏新遮罩）。没有 250 Hz 轮询与 4 Hz 进程扫描。
+2. **按需单帧抓取 + 缓存旧画面，无 ScreenCaptureKit 常驻流、无 CoreImage/CIContext**：启动就绪、每次淡出结束、前台应用切换时用 `SCScreenshotManager`（macOS 14+ 单帧截图 API）抓一帧，由 CPU 把画面缩到 1/32（`CGBitmapContext`，`CGContextDrawImage`）缓存为模糊位图；旋转发生时立即用缓存的旧方向画面作遮罩，再让 `CALayer` 拉伸铺满整屏；无缓存时才异步补抓一帧兜底（此时可能已是新方向画面）；
 3. **淡出**：0.45 s 内遮罩整体轻微放大（1.0 → 1.04）并淡出（ease `[0.30,0,0.20,1]`），随后 `orderOut`，露出新方向界面；
 4. **不旋转、不裁切、不变形、不放大旧图**：只有“模糊位图 + 微微放大 + 淡出”，动画窗口透明（`opaque=NO`），没有黑罩；
 5. **不触碰 Assistive Control / 键盘进程**：旧版中杀进程、扫描 PID、重新拉起键盘等逻辑已全部删除；
@@ -90,7 +90,7 @@ launchctl print gui/$(id -u)/org.elden.rotanim | grep -E 'state =|last exit code
 
 ## 5. 已知限制 / 注意
 
-- **尚未经过大量测试**（见顶部声明）；v26 重构后**尚未真机复测**，也未提供 TB322FC 上的开启/关闭空载功耗对比数据（待设备可用后补测；验证时建议 `sudo powermetrics` / 电池电流采样对比 `launchctl bootout` 与 `bootstrap` 两种状态）。
+- **尚未经过大量测试**（见顶部声明）；v27 已部署到 TB322FC 并确认 watchdog/缓存启动（日志 `callbacks+watchdog(20Hz)`、`cache: seeded`），真机转屏观感与开启/关闭电池功耗对比仍待复测。v27 空闲实测（`top -l 4 -s 2`）：**CPU 约 0.9–1.1%**（20 Hz `CGDisplayRotation` 读取）、top 内存约 6.2 MB（`ps` RSS 约 20 MB）；每次旋转额外抓 1 帧并做一次 0.45 s 图层淡出；没有 30 FPS 采集流。
 - 仅有 **Aqua 图形会话**登录后才会运行；无屏幕录制权限或截图失败时无动画（回退原生切换）。
 - 主屏：以 `CGMainDisplayID()` 为准，多显示器/外接显示场景未验证。
 - 快速连续旋转、睡眠/唤醒临界状态刷新方向时，异步抓帧可能来自新方向画面；请勿依赖其作为高精度过渡。
