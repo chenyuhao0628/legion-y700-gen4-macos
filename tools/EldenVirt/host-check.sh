@@ -3,19 +3,27 @@
 # Test a tree prepared by stage.py. No USB, signing, loading or firmware access.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-cd "${1:?staged source tree}"
-export PYTHONDONTWRITEBYTECODE=1 ERHAI_BOARD=elden
-python3 "$here/../../scripts/check_virt_port.py" --tree . --strict
-python3 tests/boot/test_dynamic_memory.py -k gunyah
+if [[ ${1:-} == --memory-only ]]; then
+    # Exercise partial allocations and refused loans without a tablet or staged firmware.
+    cd "$here/native"
+    suites=(machine_host)
+else
+    cd "${1:?staged source tree}"
+    export PYTHONDONTWRITEBYTECODE=1 ERHAI_BOARD=elden
+    python3 "$here/../../scripts/check_virt_port.py" --tree . --strict
+    python3 tests/boot/test_dynamic_memory.py -k gunyah
+    suites=(abi_host elden_host machine_host)
+fi
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 d=drivers/soc/virt
 v=userland/virt
 flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
-for test in abi_host elden_host machine_host; do
+for test in "${suites[@]}"; do
     c++ -std=c++17 "${flags[@]}" -I"$d" "$d/tests/$test.cpp" -o "$out/$test"
     "$out/$test"
 done
+if [[ $1 == --memory-only ]]; then exit 0; fi
 for test in virtio devices vsock; do
     cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -pthread "${flags[@]}" -I"$v" "$v/tests/${test}_host.c" -o "$out/$test"
 done

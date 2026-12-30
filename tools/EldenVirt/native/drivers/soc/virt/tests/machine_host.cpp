@@ -13,16 +13,20 @@ using namespace gunyah;
 static IOLock rpc, stateLock;
 static vm_page pages[1024];
 static unsigned allocated, freed;
+static constexpr uint64_t partialLimit = 899ull << 20;  // #212, before any RPC
+static uint64_t allocatedBytes;
 static IOBufferMemoryDescriptor dma;
 static Assembler requests;
 static std::vector<uint32_t> calls;
-enum Fault { None, Refuse, NoReply, WrongSeq, SendFailure, TxStall, NoNotice, ShortReply };
+enum Fault { None, Refuse, NoReply, WrongSeq, SendFailure, TxStall, NoNotice, ShortReply, Fragmented };
 static Fault fault;
 static uint32_t failAt;
 
 extern "C" kern_return_t cpm_allocate(vm_size_t size, vm_page **p, ppnum_t, ppnum_t, boolean_t, int)
 {
-  assert(size == SM8750_GUNYAH_CHUNK && allocated < 1024);
+  if (fault == Fragmented && size > partialLimit - allocatedBytes) return 1;
+  assert((size == SM8750_GUNYAH_CHUNK || (fault == Fragmented && size == (1u << 20))) && allocated < 1024);
+  allocatedBytes += size;
   *p = &pages[allocated];
   // Discontiguous pages force MEM_APPEND for the 2 GiB case.
   **p = {0x40000u + 256 * allocated++, false};
@@ -104,11 +108,19 @@ Registers gunyah::hvc(uint64_t call, uint64_t, uint64_t n, uint64_t data, uint64
         break;
       case kMemReclaim: {
         uint32_t handle;
+        assert(requests.bytes == 2 * sizeof handle);
         memcpy(&handle, requests.payload, sizeof handle);
-        assert(handle == 10 || handle == 20);
+        assert(handle == 10 || (handle == 20 && failAt != kMemAppend));
         break;
       }
-      case kMemAppend: case kVmInit: case kVmStart: case kVmDeallocVmid: break;
+      case kVmDeallocVmid: {
+        uint32_t vmid;
+        assert(requests.bytes == sizeof vmid);
+        memcpy(&vmid, requests.payload, sizeof vmid);
+        assert(vmid == 7);
+        break;
+      }
+      case kMemAppend: case kVmInit: case kVmStart: break;
       default: assert(false);
     }
   }
@@ -125,6 +137,7 @@ static void restart(uint32_t operation, Fault error)
   rm.self = 3;
   dma = {};
   allocated = freed = 0;
+  allocatedBytes = 0;
   requests = {};
   calls.clear();
   ticks = reservedBytes = 0;
@@ -146,6 +159,15 @@ int main()
   assert((calls == std::vector<uint32_t>{kVmAllocVmid, kMemLend, kMemAppend, kMemShare, kVmConfigImage,
           kVmInit, kVmGetHypResources, kVmGetHypResources, kVmStart, kVmStop, kVmReset,
           kMemReclaim, kMemReclaim, kVmDeallocVmid}));
+  restart(0, Fragmented);
+  assert(vm.allocate(ram, shared) == kIOReturnNoMemory && allocatedBytes == partialLimit);
+  assert(vm.takeDown() && !reservedBytes && freed == allocated && !dma.refs && calls.empty());
+  // An explicit MEM_APPEND refusal leaves the first parcel to reclaim.
+  restart(kMemAppend, Refuse);
+  assert(launch() == kIOReturnIOError && rm.available());
+  assert(vm.takeDown() && !reservedBytes && freed == allocated && !dma.refs);
+  assert((calls == std::vector<uint32_t>{kVmAllocVmid, kMemLend, kMemAppend, kMemReclaim, kVmDeallocVmid}));
+  puts("PASS partial allocation and MEM_APPEND refusal reclaim only the resources acquired");
   restart(kVmInit, Refuse);
   assert(launch() == kIOReturnIOError && vm.status == kInitFailed && rm.available());
   assert(vm.takeDown() && !reservedBytes && freed == allocated && !dma.refs);

@@ -288,27 +288,29 @@ class EldenVirtTests(unittest.TestCase):
         template = (stage.HERE / 'guest/tablet-docker.sh').read_text()
         script = (template.replace('base=/Library/EldenDocker', 'base="$TEST_ROOT"')
                   .replace('/usr/bin/id -u', 'echo "$TEST_UID"')
-                  .replace('/usr/bin/sudo', '/bin/echo fake-sudo')
-                  .replace('PATH=/usr/bin:', 'PATH="$base/bin":/usr/bin:'))
+                  .replace('/usr/bin/sudo', '/bin/echo fake-sudo'))
         self.assertIn('base="$TEST_ROOT"', script)
         self.assertNotIn('/usr/bin/sudo', script)
+        # First execution of two temporary scripts can consume the entire
+        # timeout on macOS. Keep the guard queries local to this test shell.
+        script = """pgrep() { return 1; }
+sysctl() {
+    case "$2" in
+        machdep.erhai_boot_guard) echo "$GUARD; pings" ;;
+        hw.activecpu) echo "$CPUS" ;;
+        machdep.elden_esp_rw_lease) echo "$LEASE" ;;
+        *) return 1 ;;
+    esac
+}
+""" + script
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'account').write_text('501\n')
             (root / 'machine').mkdir()
             (root / 'bin').mkdir()
-            for name, body in {
-                'pgrep': 'exit 1',
-                'sysctl': ('case "$2" in\n'
-                           'machdep.erhai_boot_guard) echo "$GUARD; pings" ;;\n'
-                           'hw.activecpu) echo "$CPUS" ;;\n'
-                           'machdep.elden_esp_rw_lease) echo "$LEASE" ;;\n'
-                           '*) exit 1 ;; esac'),
-                'spawn-guest': 'touch ../unexpected-start; exit 1',
-            }.items():
-                executable = root / 'bin' / name
-                executable.write_text('#!/bin/sh\n' + body + '\n')
-                executable.chmod(0o700)
+            executable = root / 'bin/spawn-guest'
+            executable.write_text('#!/bin/sh\ntouch ../unexpected-start; exit 1\n')
+            executable.chmod(0o700)
 
             def launch(*args, uid='501', **values):
                 env = dict(TEST_ROOT=tmp, TEST_UID=uid, GUARD='healthy', CPUS='8', LEASE='0')

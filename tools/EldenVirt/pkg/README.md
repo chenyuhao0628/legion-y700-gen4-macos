@@ -21,7 +21,7 @@ docker --version
 docker vm-status
 ```
 
-要单独验证引擎，请逐条执行下列命令。
+要单独验证引擎，请逐条执行下列命令。[实测 #212](../../../config/experiments.jsonl) 中两次启动 2 GiB 来宾均失败，具体阶段和回收检查见[验证结论](../README.md#验证结论与边界)。如果启动失败，先用 `docker vm-status` 确认状态，避免反复启动。
 
 ```sh
 docker vm-start

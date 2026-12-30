@@ -22,8 +22,11 @@
   交接版本和中断检查通过，状态为 `handoff-ready`。随后 `rm` 内核确认 Gunyah API，成功取回非零 VMID 并发布 `rm-ready`。
 - **真机运行结果**。2026-12-30 在 TB322FC 上先运行 1 核、512 MiB 的只读 Linux，再运行 4 核、2 GiB 的 Docker Engine 29.10.2。
   两次独立启动来宾均能通过私有 vsock 使用官方 hello-world，验证了数据卷持久性、本机 HTTP 端口转发和关机后的资源回收。
-  旧版 elden Linux 曾在 `VM_INIT` 收到 `0xA MEM_INVALID`，本次使用的内核、引导器与内存布局未复现该错误。
   初次启动宿主发生过一次保护复位。长期稳定性、带来宾休眠和来宾直接联网仍未验证。
+- **后续复测**。同一台平板安装[全局命令包](../tools/EldenVirt/pkg/README.md)后，新开的终端能查询版本和停机状态。
+  随后两次启动 2 GiB 来宾均在 `VM_INIT` 之前失败。第一次 RM 在 `MEM_APPEND` 返回 10，已借内存和 VMID 均已归还。
+  第二次只分配到 899 MiB 就无法再取得连续内存块，尚未申请 VMID。旧版 elden Linux 的 `0xA MEM_INVALID`
+  出现在 `VM_INIT`，与这次 RM 拒绝发生在不同阶段。现有证据无法确认拒绝原因或证明启动稳定。
 
 ### 与 [任务 #41](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/41) 的对应关系
 
@@ -33,7 +36,7 @@ macOS 作为 Primary VM，经驱动与 RM 通信，由原厂 Gunyah 在 EL2 调�
 | 提案 | 已有证据与剩余问题 |
 |---|---|
 | Phase 0 可行性 | 实机支持本次普通 ARM64 来宾所需的 VMID、内存借还和 vCPU 执行。没有枚举全部 RM 权限。Apple 接口差异见第 5 节。 |
-| Phase 1 最小验证 | #206 至 #210 覆盖交接、RM、来宾执行、退出与资源回收。#208 的保护复位发生在创建来宾前，原因未定，稳定性验收仍开放。 |
+| Phase 1 最小验证 | #206 至 #210 覆盖交接、RM、来宾执行、退出与资源回收。#208 曾在创建来宾前保护复位，#212 又出现启动失败，稳定性仍待验收。 |
 | Phase 2 运行环境 | 使用原生 VMM 和 virtio 运行 Linux 与 Docker Engine。未移植 QEMU 或接入 UTM。容器可经 vsock 转发本机端口，来宾直接出网待验。 |
 | Phase 3 应用兼容 | Y700 上没有实现 Hypervisor.framework 或 Virtualization.framework 兼容层。开发 Mac 仅用前者测试设备模型。 |
 
@@ -46,6 +49,7 @@ macOS 作为 Primary VM，经驱动与 RM 通信，由原厂 Gunyah 在 EL2 调�
 - [实验记录](../config/experiments.jsonl) #204、#205 是 TB322FC 原版只读基线，#206 是真机被动交接实测，#207 是 RM 查询实测。
   #208 首次启动 vm 模式时，CPU 3 曾未退出空闲状态，触发启动守卫复位。当时没有来宾，不能确定触发原因。
   #209 记录同一次恢复开机后的小来宾启动和内存归还，#210 记录 Docker、卷、端口转发和正常停机。
+  #211 验证命令安装和终端查找，#212 记录两次启动失败与资源回收。复测期间未更换引导文件、VMM 或来宾配置。
   开发 Mac 上的来宾、合成 RM 回包、真实 ADT 与 ESP 副本测试均单独标注。
 
 ## 3. 开源项目最新状态（2026-12-29）
