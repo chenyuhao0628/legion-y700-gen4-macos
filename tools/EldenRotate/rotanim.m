@@ -303,6 +303,7 @@ static CGImageRef copyDisplayImageSized(CGImageRef img, size_t cw, size_t ch) {
 }
 
 - (void)seed {
+    if (self.paused) { logmsg("framecache: seed skipped (paused)"); return; }   // 过渡遮罩显示期间不截帧，避免把遮罩存入 last
     CGImageRef img = CGDisplayCreateImage(CGMainDisplayID());
     if (!img) { logmsg("framecache: seed failed (CGDisplayCreateImage NULL)"); return; }
     size_t w = CGImageGetWidth(img);

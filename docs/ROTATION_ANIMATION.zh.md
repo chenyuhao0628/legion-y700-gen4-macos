@@ -40,6 +40,7 @@ SDK=/path/to/MacOSX.sdk bash tools/EldenRotate/build_rotanim.sh
 ## 3. 安装与启用（手动，可选）
 
 ```bash
+sudo mkdir -p /usr/local/libexec
 sudo cp tools/EldenRotate/rotanim /usr/local/libexec/rotanim
 sudo chmod 755 /usr/local/libexec/rotanim
 sudo codesign -s - -f /usr/local/libexec/rotanim
