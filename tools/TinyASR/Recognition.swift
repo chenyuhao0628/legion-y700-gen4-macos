@@ -50,7 +50,7 @@ enum TinyRecognizer {
         let pcm = try audio.mono16k()
         let vad = try SpeechPack.vad.read(root)
         let code = language == "auto" ? try detect(pcm, vad: vad, root: root) : language
-        guard let pack = SpeechPack.model(code) else { throw SpeechFailure.missing }
+        guard let pack = SpeechPack.model(code) else { throw SpeechFailure.missing([]) }
         try Task.checkCancellation()
         let model = try pack.read(root)
         var error = [CChar](repeating: 0, count: 512)

@@ -3,17 +3,34 @@ import Foundation
 import CryptoKit
 import SwiftUI
 
-enum SpeechFailure: String, LocalizedError {
-    case missing = "请先下载语音包"
-    case corrupt = "校验失败，请重新下载"
-    case microphone = "请允许麦克风访问"
-    case capture = "麦克风不可用"
-    case silence = "未听清，请重试"
-    case model = "无法加载语音包"
-    case focus = "请重新点选输入框"
-    case timeout = "录音已超时"
-    case access = "请开启辅助功能"
-    var errorDescription: String? { rawValue }
+enum SpeechFailure: LocalizedError, Equatable {
+    case missing([String])
+    case corrupt
+    case microphone
+    case microphonePending
+    case capture
+    case silence
+    case model
+    case focus
+    case timeout
+    case access
+
+    var errorDescription: String? {
+        switch self {
+        case .missing(let files):
+            if files.isEmpty { return "请先在设置中下载语音包或切换识别语言" }
+            return "缺少语音包：\(files.joined(separator: "、"))，请在设置中下载或切换识别语言"
+        case .corrupt: return "校验失败，请重新下载"
+        case .microphone: return "请先在系统设置中开启麦克风权限"
+        case .microphonePending: return "请在弹窗中允许麦克风权限后重试"
+        case .capture: return "麦克风不可用"
+        case .silence: return "未听清，请重试"
+        case .model: return "无法加载语音包"
+        case .focus: return "请重新点选输入框"
+        case .timeout: return "录音已超时"
+        case .access: return "请开启辅助功能"
+        }
+    }
 }
 
 struct SpeechPack: Identifiable {
@@ -33,6 +50,15 @@ struct SpeechPack: Identifiable {
         if code == "auto" { return recommended }
         guard let model = model(code) else { return [] }
         return [vad, model]
+    }
+    static func missing(for language: String, in directory: URL = SpeechPack.directory) -> [SpeechPack] {
+        required(language).filter { !$0.installed(directory) }
+    }
+    static func validate(for language: String, in directory: URL = SpeechPack.directory) throws {
+        let packs = required(language)
+        guard !packs.isEmpty else { throw SpeechFailure.missing([]) }
+        let absent = missing(for: language, in: directory)
+        guard absent.isEmpty else { throw SpeechFailure.missing(absent.map(\.file)) }
     }
     static func name(_ code: String) -> String {
         switch code {
@@ -61,7 +87,7 @@ struct SpeechPack: Identifiable {
         else { throw SpeechFailure.corrupt }
     }
     func read(_ root: URL) throws -> Data {
-        guard installed(root) else { throw SpeechFailure.missing }
+        guard installed(root) else { throw SpeechFailure.missing([file]) }
         let data = try Data(contentsOf: url(root))
         try verify(data)
         return data
@@ -109,6 +135,9 @@ struct SpeechPack: Identifiable {
     func ready(_ code: String) -> Bool {
         let packs = SpeechPack.required(code)
         return !packs.isEmpty && packs.allSatisfy { installed.contains($0.id) }
+    }
+    func missing(_ code: String) -> [SpeechPack] {
+        SpeechPack.required(code).filter { !installed.contains($0.id) }
     }
     func cancel() { job?.cancel() }
     func download(_ packs: [SpeechPack], repair: Bool = false) {
@@ -174,7 +203,11 @@ struct SpeechPackPicker: View {
                 }
             }
             if !store.ready(language) {
-                Text("请下载所需语音包，或选择已下载的语言。").font(.caption).foregroundStyle(.secondary)
+                let files = store.missing(language).map(\.file)
+                let hint = files.isEmpty
+                    ? "请下载所需语音包，或选择已下载的语言。"
+                    : "缺少：\(files.joined(separator: "、"))，请下载所需语音包或切换识别语言。"
+                Text(hint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }.onAppear { store.refresh() }
     }

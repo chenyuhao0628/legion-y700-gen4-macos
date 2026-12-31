@@ -2242,11 +2242,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var shortcutPress: ShortcutPress { model.shortcutPress }
     private var noticeTask: Task<Void, Never>?
 
-    private func shortcutNotice(_ text: String) {
+    private func shortcutNotice(_ text: String, duration: Duration = .seconds(2)) {
         noticeTask?.cancel()
         model.shortcutNotice = text
         noticeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: duration)
             if !Task.isCancelled { self?.model.shortcutNotice = nil }
         }
     }
@@ -2259,22 +2259,21 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
         if item.isVoice && model.prefs.localVoice == true, let owner {
-            shortcutPress.speech.changed = { [weak self] state in
+            shortcutPress.beginSpeech(owner: owner, language: model.prefs.speechLanguage ?? "auto", valid: { [weak self] in
+                guard let self else { return false }
+                return panel.isVisible && !sleeping && !screenLocked && !model.secure && model.raw.isEmpty
+                    && model.prefs.localVoice == true && NSWorkspace.shared.frontmostApplication == app
+            }, stateChanged: { [weak self] state in
                 guard let self else { return }
                 noticeTask?.cancel()
                 switch state {
                 case .idle: model.shortcutNotice = nil
                 case .waiting: model.shortcutNotice = "请按住"
-                case .listening: model.shortcutNotice = "正在录音 · 松开识别"
+                case .listening: model.shortcutNotice = "本机录音中，松开识别"
                 case .recognizing: model.shortcutNotice = "本机识别中…"
-                case .failed(let text): shortcutNotice(text)
+                case .failed(let text): shortcutNotice(text, duration: .seconds(4))
                 }
-            }
-            shortcutPress.beginSpeech(owner: owner, language: model.prefs.speechLanguage ?? "auto") { [weak self] in
-                guard let self else { return false }
-                return panel.isVisible && !sleeping && !screenLocked && !model.secure && model.raw.isEmpty
-                    && model.prefs.localVoice == true && NSWorkspace.shared.frontmostApplication == app
-            }
+            })
             return
         }
         let voiceTarget = item.isVoice ? SpeechTarget() : nil
@@ -2289,7 +2288,19 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                   NSWorkspace.shared.frontmostApplication == app else { return false }
             return voiceTarget?.valid() != false
         }, current: { InputSourceHelper.current().id }, select: DoubaoVoice.select,
-           press: { KeyInjector.shortcut(code, flags: item.flags, hold: item.isHold) },
+           press: { [weak self] in
+               guard let out = KeyInjector.shortcut(code, flags: item.flags, hold: item.isHold) else { return nil }
+               guard item.isVoice && item.isHold, let self else { return out }
+               let label = "豆包语音（按住 \(item.description)）"
+               noticeTask?.cancel()
+               model.shortcutNotice = label
+               return ShortcutPress.Output(refresh: out.refresh, release: { [weak self] in
+                   out.release()
+                   if self?.model.shortcutNotice == label {
+                       self?.model.shortcutNotice = nil
+                   }
+               })
+           },
            message: { [weak self] in self?.shortcutNotice($0) })
     }
 

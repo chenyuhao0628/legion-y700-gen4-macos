@@ -75,6 +75,17 @@ PLIST
 
 cp "$SCRIPT_DIR/Pinyin.txt" "$SCRIPT_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
 
+plutil -lint -s "$APP/Contents/Info.plist"
+MIC_DESC="$(/usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP/Contents/Info.plist" 2>/dev/null || true)"
+if [[ -z "$MIC_DESC" ]]; then
+  echo "ERROR: $APP/Contents/Info.plist missing NSMicrophoneUsageDescription" >&2
+  exit 1
+fi
+if [[ ! -s "$APP/Contents/Resources/TinyASR-LICENSE.txt" ]]; then
+  echo "ERROR: $APP/Contents/Resources/TinyASR-LICENSE.txt missing or empty" >&2
+  exit 1
+fi
+
 SIGN_ID="${ELDEN_CODESIGN_ID:--}"
 echo "[2/2] Signing EldenKeyboard.app ($SIGN_ID)..."
 ICON_DIR="$(mktemp -d)"

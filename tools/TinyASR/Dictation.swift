@@ -112,13 +112,16 @@ private final class Microphone: SpeechCapture {
 }
 
 @MainActor final class Dictation {
-    enum State { case idle, waiting, listening, recognizing, failed(String) }
+    enum State: Equatable { case idle, waiting, listening, recognizing, failed(String) }
     var changed: (State) -> Void = { _ in }
     private(set) var state: State = .idle { didSet { changed(state) } }
     private let prepare: (String) throws -> Void
+    private let authorization: () -> AVAuthorizationStatus
+    private let requestAccess: (@escaping @Sendable () -> Void) -> Void
     private let capture: () -> SpeechCapture?
     private let recognize: @Sendable (SpeechAudio, String) throws -> String
     private var stillValid: () -> Bool = { false }
+    private var requestingAccess = false
     private var mic: SpeechCapture?
     private var task: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
@@ -128,27 +131,51 @@ private final class Microphone: SpeechCapture {
 
     init(prepare: @escaping (String) throws -> Void = { language in
         guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { throw SpeechFailure.access }
-        let packs = SpeechPack.required(language)
-        guard !packs.isEmpty, packs.allSatisfy({ $0.installed(SpeechPack.directory) }) else { throw SpeechFailure.missing }
+        try SpeechPack.validate(for: language)
+    }, authorization: @escaping () -> AVAuthorizationStatus = {
+        AVCaptureDevice.authorizationStatus(for: .audio)
+    }, requestAccess: @escaping (@escaping @Sendable () -> Void) -> Void = { done in
+        AVCaptureDevice.requestAccess(for: .audio) { _ in done() }
     }, capture: @escaping () -> SpeechCapture? = {
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            // The authorization dialog can steal focus and swallow the release.
-            AVCaptureDevice.requestAccess(for: .audio) { _ in }
-            return nil
-        }
-        return AVCaptureDevice.authorizationStatus(for: .audio) == .authorized ? Microphone() : nil
+        Microphone()
     }, recognize: @escaping @Sendable (SpeechAudio, String) throws -> String = {
         try TinyRecognizer.transcribe($0, language: $1)
     }) {
         self.prepare = prepare
+        self.authorization = authorization
+        self.requestAccess = requestAccess
         self.capture = capture
         self.recognize = recognize
     }
 
+    private func checkMicrophoneAuthorization() throws {
+        switch authorization() {
+        case .authorized:
+            return
+        case .notDetermined:
+            // The authorization dialog can steal focus and swallow the release.
+            if !requestingAccess {
+                requestingAccess = true
+                requestAccess { [weak self] in
+                    guard let self else { return }
+                    Task { @MainActor in
+                        self.requestingAccess = false
+                    }
+                }
+            }
+            throw SpeechFailure.microphonePending
+        case .denied, .restricted:
+            throw SpeechFailure.microphone
+        @unknown default:
+            throw SpeechFailure.microphone
+        }
+    }
+
     func begin(language: String, target: DictationTarget, valid: @escaping () -> Bool) {
-        cancel()
+        reset()
         do { try prepare(language) } catch { fail(error); return }
         guard valid(), target.valid() else { fail(SpeechFailure.focus); return }
+        do { try checkMicrophoneAuthorization() } catch { fail(error); return }
         stillValid = valid
         self.target = target
         self.language = language
@@ -156,20 +183,23 @@ private final class Microphone: SpeechCapture {
         task = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(160))
-                guard let self, valid(), target.valid() else { throw SpeechFailure.focus }
+                try Task.checkCancellation()
+                guard let self, self.target === target else { return }
+                guard valid(), target.valid() else { throw SpeechFailure.focus }
+                try checkMicrophoneAuthorization()
                 guard let capture = capture() else { throw SpeechFailure.microphone }
                 try capture.start()
                 mic = capture
                 state = .listening
             } catch {
-                if !Task.isCancelled { self?.fail(error) }
+                if !Task.isCancelled, let self, self.target === target { self.fail(error) }
             }
         }
         watchdog = Task { [weak self] in
             let start = ProcessInfo.processInfo.systemUptime
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-                guard let self else { return }
+                guard !Task.isCancelled, let self, self.target === target else { return }
                 if !valid() || !target.valid() { fail(SpeechFailure.focus); return }
                 if ProcessInfo.processInfo.systemUptime - start >= 120 { fail(SpeechFailure.timeout); return }
             }
@@ -195,15 +225,11 @@ private final class Microphone: SpeechCapture {
                 try target.insert(text)
                 cancel()
             } catch {
-                if !Task.isCancelled { self?.fail(error) }
+                if !Task.isCancelled, let self, self.target === target { self.fail(error) }
             }
         }
     }
-    private func fail(_ error: Error) {
-        cancel()
-        state = .failed(error.localizedDescription)
-    }
-    func cancel() {
+    private func reset() {
         task?.cancel()
         task = nil
         watchdog?.cancel()
@@ -212,6 +238,13 @@ private final class Microphone: SpeechCapture {
         mic = nil
         target = nil
         stillValid = { false }
+    }
+    private func fail(_ error: Error) {
+        reset()
+        state = .failed(error.localizedDescription)
+    }
+    func cancel() {
+        reset()
         state = .idle
     }
 }

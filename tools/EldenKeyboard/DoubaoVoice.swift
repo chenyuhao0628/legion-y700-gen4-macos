@@ -62,16 +62,42 @@ final class ShortcutPress {
     }
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var output: Output?
+    @ObservationIgnored private var speechSession: UUID?
     private(set) var id: String?
     private(set) var owner: Owner?
 
-    @ObservationIgnored let speech = Dictation()
+    @ObservationIgnored let speech: Dictation
 
-    func beginSpeech(owner: Owner, language: String, valid: @escaping () -> Bool) {
+    init(speech: Dictation? = nil) {
+        self.speech = speech ?? Dictation()
+    }
+
+    func beginSpeech(
+        owner: Owner,
+        language: String,
+        target: DictationTarget? = nil,
+        valid: @escaping () -> Bool,
+        stateChanged: ((Dictation.State) -> Void)? = nil
+    ) {
         stop()
+        let session = UUID()
+        speechSession = session
         id = Shortcut.voice.id
         self.owner = owner
-        speech.begin(language: language, target: SpeechTarget(), valid: valid)
+        speech.changed = { [weak self] state in
+            guard let self, self.speechSession == session else { return }
+            switch state {
+            case .idle, .failed:
+                self.speechSession = nil
+                self.owner = nil
+                self.id = nil
+                self.speech.changed = { _ in }
+            case .waiting, .listening, .recognizing:
+                break
+            }
+            stateChanged?(state)
+        }
+        speech.begin(language: language, target: target ?? SpeechTarget(), valid: valid)
     }
 
     // Only a confirmed end or second accessibility action may commit audio.
@@ -84,13 +110,21 @@ final class ShortcutPress {
     }
 
     func stop() {
-        if speech.active { speech.cancel() }
-        task?.cancel()
+        let currentSession = speechSession
+        let cancelSpeech = speech.active
+        let currentTask = task
+        let currentOutput = output
         task = nil
-        output?.release()
         output = nil
         id = nil
         owner = nil
+        currentTask?.cancel()
+        if cancelSpeech { speech.cancel() }
+        if speechSession == currentSession || speechSession == nil {
+            speechSession = nil
+            speech.changed = { _ in }
+        }
+        currentOutput?.release()
     }
 
     func begin(_ shortcut: Shortcut, owner: Owner? = nil, valid: @escaping () -> Bool, current: @escaping () -> String,
