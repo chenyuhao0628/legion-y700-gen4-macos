@@ -24,6 +24,64 @@ enum Board: String, Codable, CaseIterable {
     case digits = "数字"
     case symbols = "符号"
 }
+enum VoiceEngine: String, CaseIterable, Codable, Sendable {
+    case doubao = "doubao"
+    case tinyASR = "tiny"
+    case systemDictation = "system"
+}
+
+// Forward-compatible decoding for optional string-backed enums: unknown future
+// values fall back to nil instead of rejecting the entire Typing.v2 payload.
+@propertyWrapper
+struct LossyEnum<Value: RawRepresentable & Equatable & Sendable>: Codable, Equatable, Sendable
+where Value.RawValue == String {
+    var wrappedValue: Value?
+
+    init(wrappedValue: Value? = nil) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            wrappedValue = nil
+        } else if let raw = try? container.decode(String.self) {
+            wrappedValue = Value(rawValue: raw)
+        } else {
+            wrappedValue = nil
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        if let wrappedValue {
+            try container.encode(wrappedValue.rawValue)
+        } else {
+            try container.encodeNil()
+        }
+    }
+}
+
+extension KeyedDecodingContainer {
+    func decode(
+        _ type: LossyEnum<VoiceEngine>.Type,
+        forKey key: Self.Key
+    ) throws -> LossyEnum<VoiceEngine> {
+        try decodeIfPresent(type, forKey: key) ?? LossyEnum(wrappedValue: nil)
+    }
+}
+
+extension KeyedEncodingContainer {
+    mutating func encode(
+        _ value: LossyEnum<VoiceEngine>,
+        forKey key: Self.Key
+    ) throws {
+        if let wrapped = value.wrappedValue {
+            try encode(wrapped.rawValue, forKey: key)
+        }
+    }
+}
+
 struct Shortcut: Codable, Identifiable, Equatable {
     var id = UUID().uuidString
     var name = ""
@@ -33,6 +91,7 @@ struct Shortcut: Codable, Identifiable, Equatable {
     var isHold: Bool { hold == true }
     var isVoice: Bool { id == Self.voice.id }
     static let voice = Shortcut(id: "豆包语音", name: "语音", key: "Z", command: false, control: true, hold: true)
+    static let systemDictation = Shortcut(id: voice.id, name: "听写", key: "", command: false, hold: false)
     static let starters = [
         Shortcut(name: "复制", key: "C"), Shortcut(name: "粘贴", key: "V"), Shortcut(name: "剪切", key: "X"),
         Shortcut(name: "全选", key: "A"), Shortcut(name: "撤销", key: "Z"), Shortcut(name: "重做", key: "Z", shift: true),
@@ -62,9 +121,32 @@ struct Preferences: Codable, Equatable {
     var shortcuts = [Shortcut]()
     var voice: Shortcut?
     var localVoice: Bool?
+    @LossyEnum var voiceEngine: VoiceEngine? = nil
     var speechLanguage: String?
-    var voiceShortcut: Shortcut { localVoice == true ? .voice : voice ?? .voice }
-    var voiceButtonTitle: String { voiceShortcut.isHold ? "按住说" : "语音" }
+    var resolvedVoiceEngine: VoiceEngine {
+        get {
+            if let voiceEngine { return voiceEngine }
+            return localVoice == true ? .tinyASR : .doubao
+        }
+        set {
+            voiceEngine = newValue
+            localVoice = newValue == .tinyASR
+        }
+    }
+    var voiceShortcut: Shortcut {
+        switch resolvedVoiceEngine {
+        case .doubao: return voice ?? .voice
+        case .tinyASR: return .voice
+        case .systemDictation: return .systemDictation
+        }
+    }
+    var voiceButtonTitle: String {
+        switch resolvedVoiceEngine {
+        case .doubao: return voiceShortcut.isHold ? "按住说" : "语音"
+        case .tinyASR: return "按住说"
+        case .systemDictation: return "听写"
+        }
+    }
     private var addedStarters: Bool?
 
     // Fixed entries share the existing hidden set but never enter the scrollable
@@ -148,6 +230,7 @@ struct Preferences: Codable, Equatable {
     // A preview has its own output and does not persist layout changes.
     @Published var previewText: String?
     @Published var shortcutNotice: String?
+    @Published var systemDictationActive = false
     @Published var settingsTab = 0
     @Published var editing: Shortcut?
     let shortcutPress = ShortcutPress()
@@ -345,13 +428,25 @@ struct TopStrip: View {
                 let layouts = model.prefs.toolbarLayouts(compact: model.pageSize == 2 && model.previewText == nil)
                 if !layouts.isEmpty { layoutSwitch(layouts) }
                 if model.prefs[showsTool: Shortcut.voice.id] {
+                    let dictating = model.prefs.resolvedVoiceEngine == .systemDictation && model.systemDictationActive
+                    let voiceTitle = dictating ? "结束听写" : model.prefs.voiceButtonTitle
                     ShortcutButton(model: model, shortcut: model.prefs.voiceShortcut) {
                         HStack(spacing: 3) {
-                            if !model.usesNineSize { Image(systemName: "mic.fill") }
-                            Text(model.prefs.voiceButtonTitle)
-                        }.font(.system(size: 13, weight: .medium))
-                            .frame(width: 62, height: 32)
-                            .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
+                            if !model.usesNineSize {
+                                Image(systemName: dictating ? "stop.circle.fill" : "mic.fill")
+                            }
+                            Text(voiceTitle).lineLimit(1)
+                        }.font(.system(size: 13, weight: dictating ? .semibold : .medium))
+                            .padding(.horizontal, dictating ? 8 : 5)
+                            .frame(minWidth: 62).frame(height: 32)
+                            .foregroundStyle(dictating ? Color.accentColor : ink)
+                            .background(dictating ? Color.accentColor.opacity(0.18) : toolBackground,
+                                        in: RoundedRectangle(cornerRadius: 9))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .stroke(dictating ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 0.5)
+                            )
+                            .fixedSize()
                     }
                 }
                 Button { model.action?("快捷键") } label: {

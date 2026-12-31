@@ -33,9 +33,28 @@ struct ShortcutButton<Content: View>: View {
     @State private var buttonID = UUID()
     @GestureState private var holding = false
 
+    private var isSystemDictation: Bool {
+        shortcut.isVoice && model.prefs.resolvedVoiceEngine == .systemDictation
+    }
+
     private var helpText: String {
-        if shortcut.isVoice && model.prefs.localVoice == true { return "按住使用 TinyASR 本机识别" }
-        return (shortcut.isVoice ? "豆包语音" : shortcut.name) + " · " + (shortcut.isHold ? "按住 " : "点按 ") + shortcut.description
+        if shortcut.isVoice {
+            switch model.prefs.resolvedVoiceEngine {
+            case .tinyASR: return "按住使用 TinyASR 本机识别"
+            case .systemDictation:
+                return model.systemDictationActive ? "点按结束系统听写" : "点按开始系统听写"
+            case .doubao:
+                return "豆包语音 " + (shortcut.isHold ? "按住 " : "点按 ") + shortcut.description
+            }
+        }
+        return shortcut.name + " " + (shortcut.isHold ? "按住 " : "点按 ") + shortcut.description
+    }
+
+    private var accessibilityTitle: String {
+        if isSystemDictation {
+            return model.systemDictationActive ? "结束听写" : "听写"
+        }
+        return (shortcut.isHold ? "按住" : "") + shortcut.name
     }
 
     private var holdButton: some View {
@@ -70,13 +89,18 @@ struct ShortcutButton<Content: View>: View {
         Group {
             if shortcut.isHold {
                 holdButton
+            } else if isSystemDictation {
+                Button { model.shortcutDown?(shortcut, nil) } label: { content().contentShape(Rectangle()) }
+                    .help(helpText)
+                    .accessibilityValue(Text(model.systemDictationActive ? "听写进行中" : "空闲"))
+                    .accessibilityHint(Text(model.systemDictationActive ? "点按结束 macOS 系统听写" : "点按开始 macOS 系统听写"))
             } else {
                 Button { model.shortcutDown?(shortcut, nil) } label: { content().contentShape(Rectangle()) }
                     .help(helpText)
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel((shortcut.isHold ? "按住" : "") + shortcut.name)
+        .accessibilityLabel(accessibilityTitle)
     }
 }
 
@@ -115,15 +139,24 @@ struct ShortcutConfiguration: View {
     @ObservedObject var model: KeyboardState
     var body: some View {
         Section("语音输入") {
-            Picker("语音引擎", selection: Binding(get: { model.prefs.localVoice == true },
-                                              set: { model.prefs.localVoice = $0 })) {
-                Text("豆包输入法").tag(false)
-                Text("TinyASR · 本机").tag(true)
+            Picker("语音引擎", selection: Binding(get: { model.prefs.resolvedVoiceEngine },
+                                              set: { model.prefs.resolvedVoiceEngine = $0 })) {
+                Text("豆包").tag(VoiceEngine.doubao)
+                Text("本机识别").tag(VoiceEngine.tinyASR)
+                Text("系统听写").tag(VoiceEngine.systemDictation)
             }.pickerStyle(.segmented)
-            if model.prefs.localVoice == true {
+            switch model.prefs.resolvedVoiceEngine {
+            case .tinyASR:
                 SpeechPackPicker(language: Binding(get: { model.prefs.speechLanguage ?? "auto" },
                                                   set: { model.prefs.speechLanguage = $0 }))
-            } else {
+            case .systemDictation:
+                HStack {
+                    Text("点按开始或结束，沿用 macOS 听写设置且不切换输入法。")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("打开系统听写设置…") { model.action?("听写设置") }
+                }
+            case .doubao:
                 let voice = model.prefs.voiceShortcut
                 HStack {
                     Text((voice.isHold ? "按住说话" : "点按触发") + "   " + voice.description)
