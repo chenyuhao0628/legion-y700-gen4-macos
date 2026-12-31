@@ -142,6 +142,7 @@ struct TypingTests {
         checkCandidateInsertion()
         checkPanelSizes()
         checkNumberPad()
+        try await checkTopStripLayout()
         let panel = KeyboardState()
         panel.previewText = ""
         panel.prefs = Preferences()

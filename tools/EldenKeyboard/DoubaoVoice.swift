@@ -62,10 +62,17 @@ final class ShortcutPress {
     }
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var output: Output?
+    @ObservationIgnored private var holdEngaged = false
     private(set) var id: String?
     private(set) var owner: Owner?
 
     @ObservationIgnored let speech = Dictation()
+
+    var isEngaged: Bool {
+        guard owner != nil else { return false }
+        if case .listening = speech.state { return true }
+        return holdEngaged
+    }
 
     func beginSpeech(owner: Owner, language: String, valid: @escaping () -> Bool) {
         stop()
@@ -77,6 +84,7 @@ final class ShortcutPress {
     // Only a confirmed end or second accessibility action may commit audio.
     // Gesture cancellation, focus loss and view teardown call stop instead.
     func finish() {
+        holdEngaged = false
         guard speech.active else { stop(); return }
         owner = nil
         id = nil
@@ -84,6 +92,7 @@ final class ShortcutPress {
     }
 
     func stop() {
+        holdEngaged = false
         if speech.active { speech.cancel() }
         task?.cancel()
         task = nil
@@ -103,7 +112,11 @@ final class ShortcutPress {
             defer { if !Task.isCancelled { self?.stop() } }
             do {
                 // Ignore quick taps and swipes on hold-only toolbar buttons.
-                if shortcut.isHold { try await Task.sleep(for: .milliseconds(160)) }
+                if shortcut.isHold {
+                    try await Task.sleep(for: .milliseconds(160))
+                    guard !Task.isCancelled else { return }
+                    self?.holdEngaged = true
+                }
                 if shortcut.isVoice {
                     try await DoubaoVoice.prepare(current: current, select: select, valid: valid)
                 }
