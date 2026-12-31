@@ -153,11 +153,18 @@ struct Preferences: Codable, Equatable {
     let shortcutPress = ShortcutPress()
     var shortcutDown: ((Shortcut, ShortcutPress.Owner?) -> Void)?
     var showPad: ((Bool) -> Void)?
+    var showMore: (@MainActor (Bool) -> Void)?
     @Published var spellings = [String]()
     @Published var spelling: String?
     var filterSpelling: ((String?) -> Void)?
     enum Strip { case normal, layouts, more }
-    @Published var strip = Strip.normal
+    @Published var strip = Strip.normal {
+        didSet {
+            if oldValue != strip, (oldValue == .more) != (strip == .more) {
+                showMore?(strip == .more)
+            }
+        }
+    }
     @Published var prefs = KeyboardState.loadPreferences() {
         didSet {
             defer { changed?(oldValue) }
@@ -198,7 +205,10 @@ struct Preferences: Codable, Equatable {
     var usesNineSize: Bool { !secure && prefs.usesNineSize }
     var showsNumberPad: Bool { board == .digits && prefs.letters == .nine && panel.isEmpty }
     var showsLayoutSwitch: Bool {
-        !secure && strip == .normal && raw.isEmpty && panel.isEmpty
+        !secure && strip != .layouts && raw.isEmpty && panel.isEmpty
+    }
+    var showsMoreButton: Bool {
+        !secure && panel != "快捷键" && previewText == nil && !(usesNineSize && !raw.isEmpty)
     }
     var canGlide: Bool { mode != .system && prefs.supportsGlide }
     var badge: String {
@@ -211,12 +221,48 @@ struct Preferences: Codable, Equatable {
     }
     var board: Board { secure ? .full : prefs.board }
     @Published private(set) var pageSize = 5
+    @Published private(set) var toolbarWidth: CGFloat = 0
     func updatePageSize(for width: CGFloat) {
         let count = width < 420 ? 2 : width < 610 ? 3 : width < 710 ? 4 : 5
         if count != pageSize {
             page = page * pageSize / count
             pageSize = count
         }
+        updateToolbarWidth(max(0, width - 40))
+    }
+    func updateToolbarWidth(_ width: CGFloat) {
+        let clamped = max(0, width.rounded())
+        if toolbarWidth != clamped {
+            toolbarWidth = clamped
+        }
+    }
+    func toolbarLayouts(for stripWidth: CGFloat? = nil) -> [Board] {
+        guard showsLayoutSwitch else { return [] }
+        let width = stripWidth ?? toolbarWidth
+        let compact = TopStripLayout.shouldUseCompactLayouts(
+            stripWidth: width, pageSize: pageSize, needsAccess: needsAccess, isPreview: previewText != nil
+        )
+        return prefs.toolbarLayouts(compact: compact)
+    }
+    func topStripLayout(for stripWidth: CGFloat? = nil) -> TopStripLayout {
+        let width = stripWidth ?? toolbarWidth
+        let layouts = toolbarLayouts(for: width)
+        return TopStripLayout.compute(
+            availableWidth: width,
+            prefs: prefs,
+            badge: badge,
+            sizeTitle: size,
+            showsMoreButton: showsMoreButton,
+            showsLayoutSwitch: showsLayoutSwitch,
+            layoutCount: layouts.count,
+            showsVoice: showsLayoutSwitch && prefs[showsTool: Shortcut.voice.id],
+            needsAccess: needsAccess,
+            isPreview: previewText != nil
+        )
+    }
+    func moreMenuSections(for stripWidth: CGFloat? = nil) -> MoreMenuSections {
+        let layout = topStripLayout(for: stripWidth)
+        return MoreMenuSections.build(overflowTools: layout.overflowTools, usesNineSize: usesNineSize)
     }
     // A key-up can arrive before the asynchronous focus probe sees the new app.
     func appendDigit(_ digit: Int, owner: pid_t?, lexicon: Lexicon?) {
@@ -267,13 +313,6 @@ struct TopStrip: View {
         return Color(white: colorScheme == .dark ? 0.95 : 0.10)
     }
     private var toolBackground: Color { model.usesNineSize ? .clear : .primary.opacity(0.055) }
-    let icons = [
-        "键盘": "keyboard", "表情": "face.smiling", "选择": "selection.pin.in.out", "复制": "doc.on.doc",
-        "粘贴": "doc.on.clipboard", "全选": "text.badge.checkmark", "撤销": "arrow.uturn.backward",
-        "重做": "arrow.uturn.forward", "关闭标签": "xmark.rectangle", "剪切": "scissors", "滑行": "scribble", "设置": "gearshape",
-        "收起": "keyboard.chevron.compact.down", "授权": "lock.open", "取消": "xmark.circle", "声音": "speaker.wave.2",
-        "振动": "waveform",
-    ]
     @ViewBuilder func tool(_ id: String) -> some View {
         let p = model.prefs
         let title = (id == "模式"
@@ -284,25 +323,26 @@ struct TopStrip: View {
             || (id == "声音" && p.sounds) || (id == "振动" && p.haptics)
         if let item = p.shortcuts.first(where: { $0.id == id }) {
             ShortcutButton(model: model, shortcut: item) {
-                Text(item.name).font(.system(size: 14, weight: .medium)).padding(.horizontal, 5)
-                    .frame(minWidth: 36, minHeight: 32)
+                Text(item.name).font(.system(size: 14, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                    .padding(.horizontal, 5)
+                    .frame(minWidth: TopStripLayout.minToolWidth, minHeight: 32)
             }
         } else {
             Button {
                 model.action?(id)
             } label: {
                 Group {
-                    if let symbol = icons[id] {
+                    if let symbol = TopStripLayout.icons[id] {
                         Image(systemName: symbol).font(.system(size: 16, weight: .medium))
                     } else {
                         Text(title).font(.system(size: 14, weight: .medium)).lineLimit(1).padding(.horizontal, 5)
                     }
                 }
-                .frame(minWidth: 36, minHeight: 32)
+                .frame(minWidth: TopStripLayout.minToolWidth, minHeight: 32)
                 .foregroundStyle(active || id == "授权" ? Color.accentColor : ink)
                 .background(active ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 9))
                 .contentShape(Rectangle())
-            }.help(id == "模式" ? "切换系统输入源 · " + model.sourceName : id).accessibilityLabel(title)
+            }.help(id == "模式" ? "切换系统输入源 " + model.sourceName : id).accessibilityLabel(title)
                 .disabled(
                     (id == "滑行" && !model.canGlide) || (id == "简繁" && model.mode != .pinyin)
                         || (id == "Fn" && model.board != .full))
@@ -330,163 +370,169 @@ struct TopStrip: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
-            if !model.secure && model.panel != "快捷键" && model.previewText == nil && !(model.usesNineSize && !model.raw.isEmpty) {
-                Button {
-                    model.strip = model.strip == .normal ? .more : .normal
-                } label: {
-                    Image(systemName: model.strip == .normal ? "ellipsis" : "chevron.backward")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 36, height: 34).contentShape(Rectangle())
-                }.help(model.strip == .normal ? "更多" : "返回")
-                Divider().frame(height: 18)
-            }
-            if model.showsLayoutSwitch {
-                let layouts = model.prefs.toolbarLayouts(compact: model.pageSize == 2 && model.previewText == nil)
-                if !layouts.isEmpty { layoutSwitch(layouts) }
-                if model.prefs[showsTool: Shortcut.voice.id] {
-                    ShortcutButton(model: model, shortcut: model.prefs.voiceShortcut) {
-                        HStack(spacing: 3) {
-                            if !model.usesNineSize { Image(systemName: "mic.fill") }
-                            Text(model.prefs.voiceButtonTitle)
-                        }.font(.system(size: 13, weight: .medium))
-                            .frame(width: 62, height: 32)
-                            .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
-                    }
-                }
-                Button { model.action?("快捷键") } label: {
-                    Text("快捷键").font(.system(size: 13, weight: .medium))
-                        .frame(width: 50, height: 32)
-                        .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
-                        .contentShape(Rectangle())
-                }.help("打开组合快捷键")
-            }
-            if model.secure {
-                Image(systemName: "lock.fill").foregroundStyle(.secondary)
-                Text("安全输入")
-                Spacer()
-                tool("尺寸")
-            } else if model.panel == "快捷键" {
-                Button { model.action?("返回") } label: {
-                    Label("返回", systemImage: "chevron.backward").frame(minHeight: 34)
-                }
-                Spacer(minLength: 2)
-                Text(model.shortcutNotice ?? "快捷键").font(.headline).lineLimit(1).minimumScaleFactor(0.75)
-                Spacer(minLength: 2)
-                Button("添加") { model.action?("添加快捷键") }.frame(minWidth: 42, minHeight: 34)
-                Button("配置") { model.action?("配置快捷键") }.frame(minWidth: 42, minHeight: 34)
-            } else if model.strip == .layouts {
-                ForEach(Board.allCases, id: \.self) { layout in
+        GeometryReader { geo in
+            let stripWidth = geo.size.width > 0 ? geo.size.width : model.toolbarWidth
+            let layouts = model.toolbarLayouts(for: stripWidth)
+            let layout = model.topStripLayout(for: stripWidth)
+            HStack(spacing: TopStripLayout.itemSpacing) {
+                if model.showsMoreButton {
                     Button {
-                        model.action?(layout.rawValue)
+                        model.strip = model.strip == .normal ? .more : .normal
                     } label: {
-                        Text(model.usesNineSize && layout == .touch ? "全拼" :
-                             model.usesNineSize && layout == .full ? "完整" : layout.rawValue)
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                            .frame(maxWidth: .infinity, minHeight: 34)
-                            .foregroundStyle(layout == model.board ? Color.accentColor : ink)
-                            .background(layout == model.board ? Color.accentColor.opacity(0.15) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 10))
+                        Image(systemName: model.strip == .layouts ? "chevron.backward" : "ellipsis")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: TopStripLayout.moreButtonWidth, height: 34)
+                            .foregroundStyle(model.strip == .more ? Color.accentColor : ink)
+                            .background(model.strip == .more ? Color.accentColor.opacity(0.14) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 9))
                             .contentShape(Rectangle())
                     }
+                    .help(model.strip == .layouts ? "返回" : (model.strip == .more ? "收起更多" : "更多"))
+                    .accessibilityLabel(model.strip == .layouts ? "返回" : "更多")
+                    Divider().frame(height: 18)
                 }
-            } else if model.strip == .more {
-                Button { model.action?("设置") } label: {
-                    Label("设置", systemImage: "gearshape").frame(height: 34).padding(.horizontal, 8)
-                        .contentShape(Rectangle())
-                }
-                Divider().frame(height: 18)
-                tool("尺寸")
-                tool("声音")
-                tool("振动")
-                if !model.usesNineSize { tool("Fn") }
-                tool("键盘")
-                Spacer(minLength: 0)
-            } else if !model.raw.isEmpty {
-                if let hint = model.commitHint {
-                    Text(hint).font(.caption).lineLimit(2).frame(width: 80)
-                } else if model.board == .nine {
-                    Menu(model.spelling ?? model.spellings.first ?? "拼音") {
-                        Button("全部读音") { model.filterSpelling?(nil) }
-                        ForEach(model.spellings, id: \.self) { reading in
-                            Button(reading) { model.filterSpelling?(reading) }
-                        }
-                        Divider()
-                        Button("输入原始数字") { model.action?("原文") }
-                    }.menuStyle(.borderlessButton).frame(width: 80, height: 34).help("按读音选字")
-                } else {
-                    Button(model.raw) { model.action?("原文") }.foregroundStyle(Color.accentColor)
-                        .lineLimit(1).truncationMode(.head).frame(maxWidth: 120).help("输入原文")
-                }
-                Divider().frame(height: 20)
-                if model.loading {
-                    ProgressView().controlSize(.small)
-                } else if model.choices.isEmpty {
-                    Text(model.restartDigits ? "请重输或退格" : "继续拼写").foregroundStyle(.secondary)
-                }
-                ForEach(0..<model.pageSize, id: \.self) { n in
-                    let i = model.page * model.pageSize + n
-                    if model.choices.indices.contains(i) {
-                        Button {
-                            model.pick?(i)
-                        } label: {
+                if model.showsLayoutSwitch {
+                    if !layouts.isEmpty { layoutSwitch(layouts) }
+                    if model.prefs[showsTool: Shortcut.voice.id] {
+                        ShortcutButton(model: model, shortcut: model.prefs.voiceShortcut) {
                             HStack(spacing: 3) {
-                                if model.board != .nine {
-                                    Text(String(n + 1)).font(.caption2).foregroundStyle(.secondary)
-                                }
-                                Text(model.choices[i].text).truncationMode(.middle).font(
-                                    .system(size: 17, weight: n == 0 ? .semibold : .regular)
-                                ).lineLimit(1).minimumScaleFactor(0.65)
-                            }.padding(.horizontal, 5).frame(minWidth: 38, minHeight: 32)
-                                .background(
-                                    n == 0 ? Color.accentColor.opacity(0.14) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 9)
-                                )
+                                if !model.usesNineSize { Image(systemName: "mic.fill") }
+                                Text(model.prefs.voiceButtonTitle)
+                            }.font(.system(size: 13, weight: .medium))
+                                .frame(width: TopStripLayout.voiceButtonWidth, height: 32)
+                                .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
+                        }
+                    }
+                    Button { model.action?("快捷键") } label: {
+                        Text("快捷键").font(.system(size: 13, weight: .medium))
+                            .frame(width: TopStripLayout.shortcutButtonWidth, height: 32)
+                            .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
+                            .contentShape(Rectangle())
+                    }.help("打开组合快捷键")
+                }
+                if model.secure {
+                    Image(systemName: "lock.fill").foregroundStyle(.secondary)
+                    Text("安全输入")
+                    Spacer(minLength: 0)
+                    tool("尺寸")
+                } else if model.panel == "快捷键" {
+                    Button { model.action?("返回") } label: {
+                        Label("返回", systemImage: "chevron.backward").frame(minHeight: 34)
+                    }
+                    Spacer(minLength: 2)
+                    Text(model.shortcutNotice ?? "快捷键").font(.headline).lineLimit(1).minimumScaleFactor(0.75)
+                    Spacer(minLength: 2)
+                    Button("添加") { model.action?("添加快捷键") }.frame(minWidth: 42, minHeight: 34)
+                    Button("配置") { model.action?("配置快捷键") }.frame(minWidth: 42, minHeight: 34)
+                } else if model.strip == .layouts {
+                    ForEach(Board.allCases, id: \.self) { layout in
+                        Button {
+                            model.action?(layout.rawValue)
+                        } label: {
+                            Text(model.usesNineSize && layout == .touch ? "全拼" :
+                                 model.usesNineSize && layout == .full ? "完整" : layout.rawValue)
+                                .lineLimit(1).minimumScaleFactor(0.8)
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .foregroundStyle(layout == model.board ? Color.accentColor : ink)
+                                .background(layout == model.board ? Color.accentColor.opacity(0.15) : .clear,
+                                            in: RoundedRectangle(cornerRadius: 10))
                                 .contentShape(Rectangle())
                         }
                     }
-                }
-                Spacer(minLength: 0)
-                Button {
-                    model.page -= 1
-                } label: {
-                    Image(systemName: "chevron.left").frame(width: 30, height: 32)
-                }.disabled(model.page == 0)
-                Button {
-                    model.page += 1
-                } label: {
-                    Image(systemName: "chevron.right").frame(width: 30, height: 32)
-                }.disabled((model.page + 1) * model.pageSize >= model.choices.count)
-                // The nine-key pad already has a dedicated cancel key.
-                if model.board != .nine { tool("取消") }
-            } else if model.showsLayoutSwitch, let notice = model.shortcutNotice {
-                Text(notice).font(.system(size: 12)).foregroundStyle(.secondary)
-                    .lineLimit(2).minimumScaleFactor(0.8).frame(maxWidth: .infinity)
-            } else if model.previewText != nil {
-                Spacer()
-                Text(previewHint)
-                    .foregroundStyle(model.usesNineSize ? ink : Color.secondary).lineLimit(1).minimumScaleFactor(0.8)
-            } else {
-                if model.needsAccess { tool("授权") }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(model.prefs.order.filter { model.prefs[showsTool: $0] }, id: \.self) { id in
-                            tool(id)
+                } else if !model.raw.isEmpty {
+                    if let hint = model.commitHint {
+                        Text(hint).font(.caption).lineLimit(2).frame(width: 80)
+                    } else if model.board == .nine {
+                        Menu(model.spelling ?? model.spellings.first ?? "拼音") {
+                            Button("全部读音") { model.filterSpelling?(nil) }
+                            ForEach(model.spellings, id: \.self) { reading in
+                                Button(reading) { model.filterSpelling?(reading) }
+                            }
+                            Divider()
+                            Button("输入原始数字") { model.action?("原文") }
+                        }.menuStyle(.borderlessButton).frame(width: 80, height: 34).help("按读音选字")
+                    } else {
+                        Button(model.raw) { model.action?("原文") }.foregroundStyle(Color.accentColor)
+                            .lineLimit(1).truncationMode(.head).frame(maxWidth: 120).help("输入原文")
+                    }
+                    Divider().frame(height: 20)
+                    if model.loading {
+                        ProgressView().controlSize(.small)
+                    } else if model.choices.isEmpty {
+                        Text(model.restartDigits ? "请重输或退格" : "继续拼写").foregroundStyle(.secondary)
+                    }
+                    ForEach(0..<model.pageSize, id: \.self) { n in
+                        let i = model.page * model.pageSize + n
+                        if model.choices.indices.contains(i) {
+                            Button {
+                                model.pick?(i)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    if model.board != .nine {
+                                        Text(String(n + 1)).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    Text(model.choices[i].text).truncationMode(.middle).font(
+                                        .system(size: 17, weight: n == 0 ? .semibold : .regular)
+                                    ).lineLimit(1).minimumScaleFactor(0.65)
+                                }.padding(.horizontal, 5).frame(minWidth: 38, minHeight: 32)
+                                    .background(
+                                        n == 0 ? Color.accentColor.opacity(0.14) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 9)
+                                    )
+                                    .contentShape(Rectangle())
+                            }
                         }
-                    }.fixedSize()
-                }.frame(height: 34)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        model.page -= 1
+                    } label: {
+                        Image(systemName: "chevron.left").frame(width: 30, height: 32)
+                    }.disabled(model.page == 0)
+                    Button {
+                        model.page += 1
+                    } label: {
+                        Image(systemName: "chevron.right").frame(width: 30, height: 32)
+                    }.disabled((model.page + 1) * model.pageSize >= model.choices.count)
+                    // The nine-key pad already has a dedicated cancel key.
+                    if model.board != .nine { tool("取消") }
+                } else if model.showsLayoutSwitch, let notice = model.shortcutNotice {
+                    Text(notice).font(.system(size: 12)).foregroundStyle(.secondary)
+                        .lineLimit(2).minimumScaleFactor(0.8).frame(maxWidth: .infinity)
+                } else if model.previewText != nil {
+                    Spacer(minLength: 0)
+                    Text(previewHint)
+                        .foregroundStyle(model.usesNineSize ? ink : Color.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                } else {
+                    if model.needsAccess { tool("授权") }
+                    if layout.visibleTools.isEmpty {
+                        Spacer(minLength: 0)
+                    } else {
+                        HStack(spacing: TopStripLayout.toolSpacing) {
+                            ForEach(layout.visibleTools, id: \.self) { id in
+                                tool(id)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: 34)
+                    }
+                }
+                Divider().frame(height: 18)
+                if model.previewText == nil {
+                    tool("收起")
+                } else {
+                    Button { model.action?("退出试打") } label: {
+                        Text("退出").frame(width: TopStripLayout.exitPreviewWidth, height: 32).contentShape(Rectangle())
+                    }.help("退出试打").accessibilityLabel("退出试打")
+                }
             }
-            Divider().frame(height: 18)
-            if model.previewText == nil {
-                tool("收起")
-            } else {
-                Button { model.action?("退出试打") } label: {
-                    Text("退出").frame(width: 40, height: 32).contentShape(Rectangle())
-                }.help("退出试打").accessibilityLabel("退出试打")
-            }
-        }.buttonStyle(.plain).foregroundStyle(ink).padding(.horizontal, 6)
+            .buttonStyle(.plain)
+            .foregroundStyle(ink)
+            .padding(.horizontal, TopStripLayout.horizontalPadding)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
             .animation(reduce ? nil : .easeOut(duration: 0.13), value: model.raw.isEmpty)
             .animation(reduce ? nil : .easeOut(duration: 0.13), value: model.strip)
+        }
     }
 
     private var previewHint: String {
@@ -538,7 +584,7 @@ struct KeyboardSettings: View {
                             .disabled(model.restarting)
                             .help("重新启动触控键盘并检查辅助功能权限，保留当前设置")
                         }
-                        Text("拖动键盘四角调节宽高，拖动键盘外侧的横条移动。内置文字和表情上屏需辅助功能权限，外接键盘始终使用系统输入源。").foregroundStyle(.secondary)
+                        Text("拖动顶栏或键盘外侧横条移动位置，拖动四角调节宽高。内置文字和表情上屏需辅助功能权限，外接键盘始终使用系统输入源。").foregroundStyle(.secondary)
                     }
                     Section("按键反馈") {
                         Toggle("按键音", isOn: $model.prefs.sounds)
@@ -592,7 +638,7 @@ struct KeyboardSettings: View {
                     }
                     Section {
                         Button("添加组合快捷键…", systemImage: "plus") { model.editing = Shortcut() }
-                        Text("按以下顺序显示，超出宽度时可横向滚动。也可从菜单栏右键打开设置。").foregroundStyle(.secondary)
+                        Text("按以下顺序在顶栏显示，放不下的按钮自动收进「更多」菜单。也可从菜单栏右键打开设置。").foregroundStyle(.secondary)
                     }
                     Section {
                         ForEach(model.prefs.order, id: \.self) { id in
@@ -786,6 +832,27 @@ enum KeyboardGeometry {
             width: min(available.width, max(nine ? 384 : 530, size.width.rounded())),
             height: min(max(1, available.height - 2 * gripSize.height),
                         max((nine ? 300 : 240) + previewHeight, size.height.rounded())))
+    }
+
+    static func moved(_ frame: CGRect, delta: CGPoint, in limit: CGRect) -> CGPoint {
+        let maxX = max(limit.minX, limit.maxX - frame.width)
+        let maxY = max(limit.minY, limit.maxY - frame.height)
+        return CGPoint(
+            x: max(limit.minX, min(frame.minX + delta.x, maxX)),
+            y: max(limit.minY, min(frame.minY + delta.y, maxY))
+        )
+    }
+
+    static func morePanelFrame(size: CGSize, anchor: CGRect, keyboard: CGRect, in limit: CGRect) -> CGRect {
+        let width = min(max(1, size.width), max(1, limit.width))
+        let height = min(max(1, size.height), max(1, limit.height))
+        let maxX = max(limit.minX, limit.maxX - width)
+        let maxY = max(limit.minY, limit.maxY - height)
+        let x = max(limit.minX, min(anchor.minX, maxX))
+        let aboveY = keyboard.maxY + 8
+        let preferredY = (aboveY + height <= limit.maxY) ? aboveY : (anchor.minY - 6 - height)
+        let y = max(limit.minY, min(preferredY, maxY))
+        return CGRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
     }
 
     static func frame(size: CGSize, bottomCenter: CGPoint, in limit: CGRect) -> CGRect {

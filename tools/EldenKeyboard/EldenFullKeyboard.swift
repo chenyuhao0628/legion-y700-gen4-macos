@@ -752,8 +752,24 @@ private enum FullMacLayout {
 // MARK: - Non-Activating Floating Panel & Vector Callout Overlay
 
 private final class FloatingKeyboardPanel: NSPanel {
+    var onSendEvent: (@MainActor (NSEvent) -> Bool)?
+    private var forwardingSynthetic = false
+
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    func sendSyntheticEvent(_ event: NSEvent) {
+        forwardingSynthetic = true
+        defer { forwardingSynthetic = false }
+        super.sendEvent(event)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if !forwardingSynthetic, onSendEvent?(event) == true {
+            return
+        }
+        super.sendEvent(event)
+    }
 }
 
 @MainActor
@@ -850,6 +866,9 @@ private final class DirectMultiTouchGR: NSGestureRecognizer {
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
+
+    override func canPrevent(_ preventedGestureRecognizer: NSGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by preventingGestureRecognizer: NSGestureRecognizer) -> Bool { false }
 
     override func touchesBegan(with event: NSEvent) {
         guard let v = view else { return }
@@ -1697,8 +1716,8 @@ private extension FullKeyboardCanvasView {
         }
     }
 
-    func switchPage() {
-        if model.strip != .normal { model.strip = .normal }
+    func switchPage(keepMore: Bool = false) {
+        if model.strip != .normal && !(keepMore && model.strip == .more) { model.strip = .normal }
         for slot in activeSlots.values { slot.stopRepeat() }
         activeSlots.removeAll()
         contacts.removeAll()
@@ -1991,17 +2010,71 @@ private final class KeyboardContentView: NSView {
 @MainActor
 private final class HeaderBarView: NSView {
     let model: KeyboardState
+    private let strip: NSHostingView<TopStrip>
+    private var directTouchID: NSObjectProtocol?
+    var onDirectTouchBegan: (@MainActor (NSPoint, CGPoint) -> Bool)?
+    var onDirectTouchMoved: (@MainActor (CGPoint) -> Void)?
+    var onDirectTouchEnded: (@MainActor (Bool) -> Void)?
+
     init(frame: NSRect, model: KeyboardState) {
         self.model = model
+        self.strip = NSHostingView(rootView: TopStrip(model: model))
         super.init(frame: frame)
-        let strip = NSHostingView(rootView: TopStrip(model: model))
+        allowedTouchTypes = [.direct]
         strip.frame = bounds.insetBy(dx: 20, dy: 1)
         strip.autoresizingMask = [.width, .height]
         strip.sizingOptions = []
         addSubview(strip)
+        model.updatePageSize(for: frame.width)
+
+        let gr = DirectMultiTouchGR()
+        gr.onTouchesBegan = { [weak self] touches, view in
+            guard let self, self.directTouchID == nil, let touch = touches.first else { return }
+            let local = touch.location(in: view)
+            guard self.bounds.contains(local) else { return }
+            let winPoint = self.convert(local, to: nil)
+            guard let screenPoint = self.window?.convertPoint(toScreen: winPoint) else { return }
+            if self.onDirectTouchBegan?(winPoint, screenPoint) == true {
+                self.directTouchID = touch.identity
+            }
+        }
+        gr.onTouchesMoved = { [weak self] touches, view in
+            guard let self, let touch = touches.first(where: {
+                self.directTouchID?.isEqual($0.identity) == true
+            }) else { return }
+            let winPoint = self.convert(touch.location(in: view), to: nil)
+            guard let screenPoint = self.window?.convertPoint(toScreen: winPoint) else { return }
+            self.onDirectTouchMoved?(screenPoint)
+        }
+        gr.onTouchesEnded = { [weak self] touches, _, cancelled in
+            guard let self, touches.contains(where: {
+                self.directTouchID?.isEqual($0.identity) == true
+            }) else { return }
+            self.directTouchID = nil
+            self.onDirectTouchEnded?(cancelled)
+        }
+        addGestureRecognizer(gr)
     }
     required init?(coder: NSCoder) { fatalError() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    func resetDirectTouch() { directTouchID = nil }
+    func isInMoreButton(_ windowPoint: NSPoint) -> Bool {
+        guard model.showsMoreButton else { return false }
+        let local = convert(windowPoint, from: nil)
+        let left = strip.frame.minX + TopStripLayout.horizontalPadding
+        let right = left + TopStripLayout.moreButtonWidth
+        return bounds.contains(local) && local.x >= left && local.x <= right
+    }
+    func moreButtonScreenRect() -> CGRect {
+        guard let window else { return .zero }
+        let local = NSRect(
+            x: strip.frame.minX + TopStripLayout.horizontalPadding,
+            y: 0,
+            width: TopStripLayout.moreButtonWidth,
+            height: bounds.height
+        )
+        return window.convertToScreen(convert(local, to: nil))
+    }
     func refreshTrustState() {
         model.needsAccess = !CGPreflightPostEventAccess() || (model.prefs.auto && !AXIsProcessTrusted())
     }
@@ -2022,6 +2095,7 @@ private final class KeyboardGrip: NSView {
     var corner: KeyboardGeometry.Corner?
     var nine = false
     var previewHeight: CGFloat = 0
+    var onBegin: (@MainActor () -> Void)?
     var onResize: ((CGSize) -> Void)?
     var onRelease: (() -> Void)?
     var dragging: Bool { drag != nil }
@@ -2073,6 +2147,7 @@ private final class KeyboardGrip: NSView {
 
     private func begin(_ location: CGPoint) {
         guard let window, let keyboard = keyboardWindow, let screen = keyboard.screen else { return }
+        onBegin?()
         drag = (window.convertPoint(toScreen: convert(location, to: nil)), keyboard.frame,
                 screen.visibleFrame.insetBy(dx: 8, dy: 8))
         needsDisplay = true
@@ -2088,11 +2163,8 @@ private final class KeyboardGrip: NSView {
             if keyboard.frame != frame { keyboard.setFrame(frame, display: false) }
             return
         }
-        let x = drag.frame.minX + point.x - drag.point.x
-        let y = drag.frame.minY + point.y - drag.point.y
-        keyboard.setFrameOrigin(CGPoint(
-            x: max(drag.limit.minX, min(x, drag.limit.maxX - drag.frame.width)),
-            y: max(drag.limit.minY, min(y, drag.limit.maxY - drag.frame.height))))
+        let delta = CGPoint(x: point.x - drag.point.x, y: point.y - drag.point.y)
+        keyboard.setFrameOrigin(KeyboardGeometry.moved(drag.frame, delta: delta, in: drag.limit))
     }
 
     func end() {
@@ -2230,6 +2302,11 @@ private func loadLexicon(for cv: FullKeyboardCanvasView) {
 final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: FloatingKeyboardPanel!
     private var gripPanel: FloatingKeyboardPanel!
+    private var morePanel: FloatingKeyboardPanel!
+    private var moreGlobalMonitor: Any?
+    private var moreLocalMonitor: Any?
+    private var headerDrag = HeaderDragCoordinator()
+    private var lastMouseEventNumber = 0
     private var corners = [KeyboardGrip]()
     private let grip = KeyboardGrip(frame: CGRect(origin: .zero, size: KeyboardGeometry.gripSize))
     private var headerBar: HeaderBarView!
@@ -2481,6 +2558,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     private func resetFocus() {
+        cancelHeaderDrag()
+        if model.strip != .normal { model.strip = .normal }
         shortcutPress.stop()
         epoch &+= 1
         cancelClickFollowUp(clearRetap: true)
@@ -2814,6 +2893,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        removeMoreMonitors()
         shortcutPress.stop()
         if model.previewText != nil { return }
         cancelClickFollowUp(clearRetap: true)
@@ -2939,14 +3019,20 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 self.updateIcon()
             }
             if prefs.board != previous.board { self.model.panel = "" }
-            if prefs.board != previous.board || prefs.numberRow != previous.numberRow
+            let pageChanged = prefs.board != previous.board || prefs.numberRow != previous.numberRow
                 || prefs.alternate != previous.alternate || prefs.traditional != previous.traditional
                 || prefs.fuzzy != previous.fuzzy || prefs.glide != previous.glide
-            {
-                cv.switchPage()
+            if pageChanged {
+                let onlyMoreToggle = prefs.board == previous.board && prefs.numberRow == previous.numberRow
+                    && prefs.alternate == previous.alternate && prefs.fuzzy == previous.fuzzy
+                    && (prefs.traditional != previous.traditional || prefs.glide != previous.glide)
+                cv.switchPage(keepMore: onlyMoreToggle)
             }
             if !self.model.secure && prefs.usesNineSize != previous.usesNineSize {
                 self.fitPanel(animate: true)
+            }
+            if self.morePanel?.isVisible == true {
+                self.positionMorePanel()
             }
         }
         loadLexicon(for: cv)
@@ -2963,10 +3049,14 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         pad.isHidden = true
         content.addSubview(pad)
         model.showPad = { [weak self, weak pad, weak cv] visible in
+            if visible, self?.model.strip == .more { self?.model.strip = .normal }
             self?.shortcutPress.stop()
             self?.model.shortcutNotice = nil
             cv?.isHidden = visible
             pad?.isHidden = !visible
+        }
+        model.showMore = { [weak self] visible in
+            self?.setMoreMenuVisible(visible)
         }
         model.shortcutDown = { [weak self] in self?.runShortcut($0, owner: $1) }
         if preview {
@@ -2984,6 +3074,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             view.toolTip = "拖动调整键盘大小"
             view.autoresizingMask = [corner.left ? .maxXMargin : .minXMargin,
                                      corner.top ? .minYMargin : .maxYMargin]
+            view.onBegin = { [weak self] in self?.cancelHeaderDrag() }
             view.onResize = saveSize
             corners.append(view)
             content.addSubview(view)
@@ -2999,6 +3090,41 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         self.headerBar = hb
         self.canvas = cv
 
+        p.onSendEvent = { [weak self] event in
+            self?.handlePanelEvent(event) ?? false
+        }
+        hb.onDirectTouchBegan = { [weak self] winPoint, screenPoint in
+            self?.handleHeaderDirectTouchBegan(windowPoint: winPoint, screenPoint: screenPoint) ?? false
+        }
+        hb.onDirectTouchMoved = { [weak self] screenPoint in
+            self?.handleHeaderDirectTouchMoved(screenPoint: screenPoint)
+        }
+        hb.onDirectTouchEnded = { [weak self] cancelled in
+            self?.handleHeaderDirectTouchEnded(cancelled: cancelled)
+        }
+
+        let more = FloatingKeyboardPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 288, height: 140),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false
+        )
+        more.isOpaque = false
+        more.backgroundColor = .clear
+        more.hasShadow = true
+        more.isFloatingPanel = true
+        more.hidesOnDeactivate = false
+        more.canBecomeVisibleWithoutLogin = !preview
+        more.level = NSWindow.Level(rawValue: p.level.rawValue + 1)
+        more.collectionBehavior = p.collectionBehavior
+        let moreHost = NSHostingView(rootView: MoreToolsPopoverView(model: model) { [weak self] in
+            self?.closeMoreMenu()
+        })
+        moreHost.sizingOptions = []
+        moreHost.frame = more.contentRect(forFrameRect: more.frame)
+        moreHost.autoresizingMask = [.width, .height]
+        more.contentView = moreHost
+        morePanel = more
+
         let handle = FloatingKeyboardPanel(contentRect: grip.bounds, styleMask: [.borderless, .nonactivatingPanel],
                                            backing: .buffered, defer: false)
         handle.isOpaque = false
@@ -3011,6 +3137,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         handle.collectionBehavior = p.collectionBehavior
         handle.contentView = grip
         gripPanel = handle
+        grip.onBegin = { [weak self] in self?.cancelHeaderDrag() }
         grip.onRelease = { [weak self] in
             self?.layoutAnchor = nil
             self?.positionGrip()
@@ -3018,8 +3145,215 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         NotificationCenter.default.addObserver(self, selector: #selector(refit),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(positionGrip), name: name, object: p)
+            NotificationCenter.default.addObserver(self, selector: #selector(panelGeometryChanged), name: name, object: p)
         }
+    }
+
+    private func headerDragLimit() -> CGRect? {
+        guard let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first else { return nil }
+        return screen.visibleFrame.insetBy(dx: 8, dy: 8)
+    }
+
+    private func isPointInHeader(_ windowPoint: NSPoint) -> Bool {
+        guard let hit = panel.contentView?.hitTest(windowPoint) else { return false }
+        return hit.isDescendant(of: headerBar)
+    }
+
+    private func cancelHostedHeaderPointer() {
+        let offscreen = NSPoint(x: -10_000, y: -10_000)
+        let now = ProcessInfo.processInfo.systemUptime
+        let number = panel.windowNumber
+        if let drag = NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: offscreen, modifierFlags: [],
+            timestamp: now, windowNumber: number, context: nil,
+            eventNumber: lastMouseEventNumber, clickCount: 1, pressure: 1
+        ) {
+            panel.sendSyntheticEvent(drag)
+        }
+        if let up = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: offscreen, modifierFlags: [],
+            timestamp: now, windowNumber: number, context: nil,
+            eventNumber: lastMouseEventNumber, clickCount: 1, pressure: 0
+        ) {
+            panel.sendSyntheticEvent(up)
+        }
+    }
+
+    private func beginHeaderDragEffects(cancelHostedPointer: Bool) {
+        shortcutPress.stop()
+        if model.strip == .more { model.strip = .normal }
+        if cancelHostedPointer {
+            cancelHostedHeaderPointer()
+        }
+    }
+
+    private func applyHeaderDragOrigin(_ origin: CGPoint) {
+        if panel.frame.origin != origin {
+            panel.setFrameOrigin(origin)
+        }
+    }
+
+    private func finishHeaderDragEffects() {
+        layoutAnchor = nil
+        positionGrip()
+    }
+
+    private func cancelHeaderDrag() {
+        headerDrag.reset()
+        headerBar?.resetDirectTouch()
+    }
+
+    private func handleHeaderDirectTouchBegan(windowPoint: NSPoint, screenPoint: CGPoint) -> Bool {
+        guard !grip.dragging, !corners.contains(where: { $0.dragging }),
+              isPointInHeader(windowPoint), let limit = headerDragLimit() else { return false }
+        return headerDrag.directTouchBegan(
+            at: screenPoint,
+            frame: panel.frame,
+            limit: limit,
+            now: CACurrentMediaTime(),
+            mouseButtonPressed: (NSEvent.pressedMouseButtons & 1) != 0
+        )
+    }
+
+    private func handleHeaderDirectTouchMoved(screenPoint: CGPoint) {
+        switch headerDrag.directTouchMoved(
+            to: screenPoint, now: CACurrentMediaTime(), holdEngaged: shortcutPress.isEngaged
+        ) {
+        case .none:
+            break
+        case .beginDrag(let origin, let cancelSyntheticMouse):
+            beginHeaderDragEffects(cancelHostedPointer: cancelSyntheticMouse)
+            applyHeaderDragOrigin(origin)
+        case .moveDrag(let origin):
+            applyHeaderDragOrigin(origin)
+        }
+    }
+
+    private func handleHeaderDirectTouchEnded(cancelled: Bool) {
+        if headerDrag.directTouchEnded(cancelled: cancelled, now: CACurrentMediaTime()) == .dragged {
+            finishHeaderDragEffects()
+        }
+    }
+
+    private func handlePanelEvent(_ event: NSEvent) -> Bool {
+        guard !grip.dragging, !corners.contains(where: { $0.dragging }) else { return false }
+        let now = CACurrentMediaTime()
+        switch event.type {
+        case .leftMouseDown:
+            lastMouseEventNumber = event.eventNumber
+            let limit = headerDragLimit()
+            let inHeader = limit != nil && isPointInHeader(event.locationInWindow)
+            let action = headerDrag.mouseDown(
+                inHeader: inHeader,
+                at: NSEvent.mouseLocation,
+                frame: panel.frame,
+                limit: limit ?? .zero,
+                now: now
+            )
+            return action == .consume
+        case .leftMouseDragged:
+            switch headerDrag.mouseDragged(
+                to: NSEvent.mouseLocation, now: now, holdEngaged: shortcutPress.isEngaged
+            ) {
+            case .forward:
+                return false
+            case .consume:
+                return true
+            case .beginDrag(let origin):
+                beginHeaderDragEffects(cancelHostedPointer: true)
+                applyHeaderDragOrigin(origin)
+                return true
+            case .moveDrag(let origin):
+                applyHeaderDragOrigin(origin)
+                return true
+            }
+        case .leftMouseUp:
+            switch headerDrag.mouseUp(now: now) {
+            case .forward:
+                return false
+            case .consume:
+                return true
+            case .endDrag:
+                finishHeaderDragEffects()
+                return true
+            }
+        default:
+            return false
+        }
+    }
+
+    private func closeMoreMenu() {
+        if model.strip == .more { model.strip = .normal }
+    }
+
+    private func removeMoreMonitors() {
+        if let m = moreGlobalMonitor {
+            NSEvent.removeMonitor(m)
+            moreGlobalMonitor = nil
+        }
+        if let m = moreLocalMonitor {
+            NSEvent.removeMonitor(m)
+            moreLocalMonitor = nil
+        }
+    }
+
+    private func positionMorePanel() {
+        guard let morePanel, let screen = panel.screen ?? NSScreen.main else { return }
+        let limit = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+        let sections = model.moreMenuSections()
+        let size = MoreMenuSections.panelSize(
+            for: sections, keyboardWidth: panel.frame.width, availableSize: limit.size
+        )
+        let anchor = headerBar.moreButtonScreenRect()
+        let frame = KeyboardGeometry.morePanelFrame(
+            size: size, anchor: anchor, keyboard: panel.frame, in: limit
+        )
+        if morePanel.frame != frame {
+            morePanel.setFrame(frame, display: true)
+        }
+    }
+
+    private func setMoreMenuVisible(_ visible: Bool) {
+        guard let morePanel else { return }
+        if !visible {
+            let wasShown = morePanel.isVisible || morePanel.parent != nil
+            removeMoreMonitors()
+            if morePanel.parent != nil { panel.removeChildWindow(morePanel) }
+            morePanel.orderOut(nil)
+            if wasShown { shortcutPress.stop() }
+            return
+        }
+        guard panel.isVisible, model.showsMoreButton, !headerDrag.isDragging else {
+            if model.strip == .more { model.strip = .normal }
+            return
+        }
+        positionMorePanel()
+        if morePanel.parent == nil { panel.addChildWindow(morePanel, ordered: .above) }
+        morePanel.orderFrontRegardless()
+        removeMoreMonitors()
+        moreGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.closeMoreMenu()
+            }
+        }
+        moreLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self else { return event }
+            if event.window === self.morePanel {
+                return event
+            }
+            if event.window === self.panel,
+               self.isPointInHeader(event.locationInWindow),
+               self.headerBar.isInMoreButton(event.locationInWindow) {
+                return event
+            }
+            self.closeMoreMenu()
+            return event
+        }
+    }
+
+    @objc private func panelGeometryChanged() {
+        positionGrip()
+        if morePanel?.isVisible == true { positionMorePanel() }
     }
 
     @objc private func positionGrip() {
@@ -3060,6 +3394,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func refit() {
+        cancelHeaderDrag()
         layoutAnchor = nil
         fitPanel(animate: false)
     }
@@ -3080,6 +3415,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             panel.setFrame(frame, display: true, animate: motion)
         }
         positionGrip()
+        if morePanel?.isVisible == true { positionMorePanel() }
         if screenLocked { showLockPill() }
     }
 
@@ -3110,6 +3446,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     private func hidePanel() {
+        cancelHeaderDrag()
+        if model.strip != .normal { model.strip = .normal }
+        setMoreMenuVisible(false)
         shortcutPress.stop()
         lockPanel.hide()
         trustPollTimer?.invalidate()
