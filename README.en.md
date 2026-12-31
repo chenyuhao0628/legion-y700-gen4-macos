@@ -109,6 +109,7 @@ On existing installations, download **EldenToolbox** from the [latest release](h
 Choose the [official mirror](https://elden.0v0.live/download) or GitHub under **更新下载源** in the toolbox or EldenStatus.
 
 - **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for 60–165Hz refresh rate, separate battery/AC display & sleep policies, touchpad mode, 80%/bypass charging, firmware charge-limit unlock, 4-level flashlight, rotation lock, live dual-port wattage & temperature, and a default-off experimental NPU toggle.
+- **EldenPower** ([tools/EldenPower](tools/EldenPower)): Standalone power and frequency tuner — custom CPU cluster caps/fixed clocks, GPU ceiling and boost policy, optionally taking over power control from `elden-refreshd`.
 - **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens (auto-hides when a physical keyboard is attached; Chromium/Electron/Spotlight focus support).
 - **EldenOta** ([tools/EldenOta](tools/EldenOta)): Safe on-device updater & automatic rollback — no 9008 cable needed for daily updates.
 - **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)): Keeps physical power-button screen-off and instant lock working even while docked or with system sleep disabled.
