@@ -38,6 +38,7 @@ highlights = [
   { summary = "test(tinyasr): 修复 macos-tools 中听写生命周期测试偶发失败", ref = "#89" },
   { summary = "feat(device): 增加安装诊断、硬件标识与 Elden 设备管理", ref = "#75" },
   { summary = "fix(keyboard): 修复 EldenKeyboard 按键音引擎持续占用音频输出导致息屏无法自动休眠", ref = "#84" },
+  { summary = "按渠道和版本标签匹配官网镜像与配套工具（#105）", ref = "#105" },
 ]
 
 [[contributors]]
