@@ -109,6 +109,7 @@
 「更新下载源」可选官网镜像或 GitHub。
 
 - **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心——一键切 60–165Hz 刷新率、电池/插电独立息屏与休眠策略、触控板模式、80%/旁路充电保护、解除固件限充、四档手电筒、旋转锁、双口功率温控及默认关闭的实验性 NPU 开关。
+- **EldenPower**（[tools/EldenPower](tools/EldenPower)）：独立功耗与频率调校工具——自定义 CPU 两簇上限/定频、GPU 上限与 Boost 策略，可接管并替代 `elden-refreshd` 的功耗控制。
 - **EldenKeyboard `v3.4`**（[tools/EldenKeyboard](tools/EldenKeyboard)）：专为 8.8 寸屏设计的 6 行液态玻璃软键盘，连实体键盘自动隐藏，兼容 Chrome/Edge/Electron/Spotlight。
 - **EldenOta**（[tools/EldenOta](tools/EldenOta)）：机内一键安全更新与自动回滚工具，日常升级不用再进 9008。
 - **EldenPowerKeySleep**（[tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)）：电源键一键息屏与瞬时锁屏小工具，开启防休眠或接扩展坞时按电源键也能立刻关屏锁屏。

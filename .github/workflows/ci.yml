@@ -124,6 +124,8 @@ jobs:
           bash tools/EldenStatus/test_pad.sh
           bash tools/EldenStatus/test_refresh_and_warmup.sh
           bash tools/EldenStatus/test_power_profiles.sh
+          bash tools/EldenPower/build_elden_power.sh --out "$OUT/EldenPower"
+          bash tools/EldenPower/test_power_core.sh
           bash tools/EldenKeyboard/tests/run.sh
           bash tools/EldenVoice/tests/run.sh
           bash tools/TinyASR/tests/run.sh
