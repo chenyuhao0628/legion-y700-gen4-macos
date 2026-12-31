@@ -81,58 +81,147 @@ if case let (.scroll(fs), .scroll(ns)) = (fastScroll.first, normScroll.first) {
     assertionFailure("expected scroll events")
 }
 print("gestures and speed scaling passed")
-// External display resolution: direct UUID match, WindowServer DisplayUUIDMappings_v3
-// remap fallback (EDID vendor/model match even with virtual display online, plus sole
-// external fallback), and all-zero disconnected guard.
-if let vm = padExternalUUIDVendorModel("10ACA1D0-3055-4842-0707-E60002580154") {
-    assert(vm.vendor == 0x10AC && vm.model == 0xA1D0)
+// External display resolution: direct UUID match (awake/asleep), WindowServer
+// DisplayUUIDMappings_v3 remap fallback (EDID vendor/model/serial across all
+// online non-builtin displays including asleep ones, order-independent same-model
+// disambiguation, no blind sole-external fallback), and all-zero disconnected guard.
+if let edid = padExternalUUIDIdentity("10ACA1D0-3055-4842-0707-E60002580154") {
+    assert(edid == PadExternalEDID(vendor: 0x10AC, model: 0xA1D0, serial: 0x30554842))
 } else {
-    assertionFailure("expected vendor/model")
+    assertionFailure("expected vendor/model/serial")
 }
-assert(padExternalUUIDVendorModel("00000000-0000-0000-0000-000000000000") == nil)
-assert(padExternalUUIDVendorModel("not-a-uuid") == nil)
+if let zeroSerial = padExternalUUIDIdentity("10ACA1D0-0000-0000-0707-E60002580154") {
+    assert(zeroSerial == PadExternalEDID(vendor: 0x10AC, model: 0xA1D0, serial: 0))
+} else {
+    assertionFailure("expected vendor/model with zero serial")
+}
+assert(padExternalUUIDIdentity("00000000-0000-0000-0000-000000000000") == nil)
+assert(padExternalUUIDIdentity("not-a-uuid") == nil)
+assert(padExternalUUIDIdentity("+10ACA1D-3055-4842-0707-E60002580154") == nil)
 
-let builtIn = PadDisplayCandidate(id: 1, isBuiltin: true, isOnline: true, isAsleep: false, vendor: 0x0610, model: 0x8750)
-let dellExt = PadDisplayCandidate(id: 2, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0x10AC, model: 0xA1D0)
-let virtExt = PadDisplayCandidate(id: 3, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0xFFFF, model: 0x0001)
-let asleepExt = PadDisplayCandidate(id: 4, isBuiltin: false, isOnline: true, isAsleep: true, vendor: 0x10AC, model: 0xA1D0)
+let dellUUID = "10ACA1D0-3055-4842-0707-E60002580154"
+let dellZeroSerialUUID = "10ACA1D0-0000-0000-0707-E60002580154"
+let builtIn = PadDisplayCandidate(id: 1, isBuiltin: true, isOnline: true, isAsleep: false, vendor: 0x0610, model: 0x8750, serial: 0)
+let dellExt = PadDisplayCandidate(id: 2, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0x10AC, model: 0xA1D0, serial: 0x30554842)
+let virtExt = PadDisplayCandidate(id: 3, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0xFFFF, model: 0x0001, serial: 0)
+let asleepExt = PadDisplayCandidate(id: 4, isBuiltin: false, isOnline: true, isAsleep: true, vendor: 0x10AC, model: 0xA1D0, serial: 0x30554842)
+let dellOtherSerial = PadDisplayCandidate(id: 5, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0x10AC, model: 0xA1D0, serial: 0x11223344)
+let dellDupSerial = PadDisplayCandidate(id: 6, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0x10AC, model: 0xA1D0, serial: 0x30554842)
+let dellNoSerialA = PadDisplayCandidate(id: 7, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0x10AC, model: 0xA1D0, serial: 0)
+let dellNoSerialB = PadDisplayCandidate(id: 8, isBuiltin: false, isOnline: true, isAsleep: false, vendor: 0x10AC, model: 0xA1D0, serial: 0)
 
 // Disconnected physical DP (all-zero IOMFBUUID) must never match a virtual display.
 assert(padResolveExternalDisplay(
     iomfbUUID: "00000000-0000-0000-0000-000000000000",
-    directLookup: { _ in 3 },
+    directLookup: { _ in .awake(3) },
     candidates: { [builtIn, virtExt] }
 ) == nil)
-// Direct CGDisplayGetDisplayIDFromUUID hit takes precedence.
+// Direct CGDisplayGetDisplayIDFromUUID hit takes precedence when awake.
 assert(padResolveExternalDisplay(
-    iomfbUUID: "10ACA1D0-3055-4842-0707-E60002580154",
-    directLookup: { _ in 2 },
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .awake(2) },
     candidates: { fatalError("should not enumerate when direct lookup succeeds") }
 ) == 2)
-// Remapped UUID (direct lookup returns nil) matches physical DP by EDID vendor/model even with a virtual display online.
+// Direct CGDisplayGetDisplayIDFromUUID asleep hit returns nil without falling through.
 assert(padResolveExternalDisplay(
-    iomfbUUID: "10ACA1D0-3055-4842-0707-E60002580154",
-    directLookup: { _ in nil },
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .asleep },
+    candidates: { fatalError("should not fall through when direct lookup found asleep display") }
+) == nil)
+// Remapped UUID matches physical DP by EDID even with a virtual display online.
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
     candidates: { [builtIn, virtExt, dellExt] }
 ) == 2)
-// Asleep external display must be ignored.
+// Asleep physical DP must return nil and never fall through to an awake virtual display.
 assert(padResolveExternalDisplay(
-    iomfbUUID: "10ACA1D0-3055-4842-0707-E60002580154",
-    directLookup: { _ in nil },
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
     candidates: { [builtIn, asleepExt] }
 ) == nil)
-// Sole online awake external display fallback when IOMFBUUID vendor/model does not match.
 assert(padResolveExternalDisplay(
-    iomfbUUID: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
-    directLookup: { _ in nil },
-    candidates: { [builtIn, dellExt] }
-) == 2)
-// Multiple unmatched external displays remain ambiguous and return nil.
-assert(padResolveExternalDisplay(
-    iomfbUUID: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
-    directLookup: { _ in nil },
-    candidates: { [builtIn, dellExt, virtExt] }
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, asleepExt, virtExt] }
 ) == nil)
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, virtExt, asleepExt] }
+) == nil)
+// Never blindly fall back to an unrelated sole external (e.g. a virtual display).
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, virtExt] }
+) == nil)
+assert(padResolveExternalDisplay(
+    iomfbUUID: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, virtExt] }
+) == nil)
+// Same-model monitors with distinct serials disambiguate regardless of enumeration order.
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, dellExt, dellOtherSerial] }
+) == 2)
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, dellOtherSerial, dellExt] }
+) == 2)
+// Asleep serial-matched monitor must return nil even when another same-model monitor is awake.
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, asleepExt, dellOtherSerial] }
+) == nil)
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, dellOtherSerial, asleepExt] }
+) == nil)
+// Same-model monitors without a unique serial match remain ambiguous and return nil in any order.
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellZeroSerialUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, dellNoSerialA, dellNoSerialB] }
+) == nil)
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellZeroSerialUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, dellNoSerialB, dellNoSerialA] }
+) == nil)
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, dellExt, dellDupSerial] }
+) == nil)
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, dellNoSerialA, dellNoSerialB] }
+) == nil)
+// Single same-model candidate with conflicting non-zero serial is rejected; zero serial still matches.
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, dellOtherSerial] }
+) == nil)
+assert(padResolveExternalDisplay(
+    iomfbUUID: dellUUID,
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, dellNoSerialA] }
+) == 7)
+// Explicit ProductAttributes EDID identity works even with a synthetic IOMFBUUID.
+assert(padResolveExternalDisplay(
+    iomfbUUID: "4E474F50-4449-5350-0000-000000009999",
+    edid: PadExternalEDID(vendor: 0x10AC, model: 0xA1D0, serial: 0x30554842),
+    directLookup: { _ in .miss },
+    candidates: { [builtIn, virtExt, dellExt] }
+) == 2)
 print("external display resolution checks passed")
 TESTS
 swiftc "$tmp/main.swift" -o "$tmp/test"

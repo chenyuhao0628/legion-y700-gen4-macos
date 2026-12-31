@@ -181,15 +181,36 @@ func padCanPostEvents(requestIfNeeded: Bool,
     return requestIfNeeded && (request() || check())
 }
 
-// Parse EDID vendor/model encoded in the NativeGopDisplay external IOMFBUUID prefix
-// (e.g. "10ACA1D0-3055-4842-0707-E60002580154" -> vendor 0x10AC, model 0xA1D0).
-func padExternalUUIDVendorModel(_ uuidString: String) -> (vendor: UInt32, model: UInt32)? {
-    let prefix = uuidString.prefix(8)
-    guard prefix.count == 8, let packed = UInt32(prefix, radix: 16) else { return nil }
-    let vendor = (packed >> 16) & 0xffff
-    let model = packed & 0xffff
+struct PadExternalEDID: Equatable {
+    let vendor: UInt32
+    let model: UInt32
+    let serial: UInt32
+}
+
+// Parse EDID vendor/model/serial encoded in the NativeGopDisplay external IOMFBUUID
+// (e.g. "10ACA1D0-3055-4842-0707-E60002580154" -> vendor 0x10AC, model 0xA1D0, serial 0x30554842).
+func padExternalUUIDIdentity(_ uuidString: String) -> PadExternalEDID? {
+    let parts = uuidString.split(separator: "-", omittingEmptySubsequences: false)
+    guard parts.count == 5,
+          parts[0].count == 8, parts[1].count == 4, parts[2].count == 4,
+          parts[3].count == 4, parts[4].count == 12,
+          parts.allSatisfy({ $0.allSatisfy({ $0.isASCII && $0.isHexDigit }) }),
+          let vendorModel = UInt32(parts[0], radix: 16),
+          let serialHi = UInt32(parts[1], radix: 16),
+          let serialLo = UInt32(parts[2], radix: 16) else {
+        return nil
+    }
+    let vendor = (vendorModel >> 16) & 0xffff
+    let model = vendorModel & 0xffff
+    let serial = (serialHi << 16) | serialLo
     guard vendor != 0 && model != 0 else { return nil }
-    return (vendor, model)
+    return PadExternalEDID(vendor: vendor, model: model, serial: serial)
+}
+
+enum PadDirectDisplayLookup: Equatable {
+    case miss
+    case awake(CGDirectDisplayID)
+    case asleep
 }
 
 struct PadDisplayCandidate {
@@ -199,26 +220,46 @@ struct PadDisplayCandidate {
     let isAsleep: Bool
     let vendor: UInt32
     let model: UInt32
+    let serial: UInt32
 }
 
 // Resolve the physical DP external display ID.
 // WindowServer may remap external monitors via DisplayUUIDMappings_v3 instead of
 // adopting IOMFBUUID directly, making CGDisplayGetDisplayIDFromUUID return 0.
-// Fall back to matching EDID vendor/model from IOMFBUUID among awake online
-// non-builtin displays, then to the sole awake online external display.
+// Match EDID vendor/model (and serial to disambiguate identical models) across all
+// online non-builtin displays—including asleep ones—before checking sleep state,
+// and never fall back blindly to an unrelated sole external (e.g. a virtual display).
 func padResolveExternalDisplay(iomfbUUID: String,
-                               directLookup: (String) -> CGDirectDisplayID?,
+                               edid: PadExternalEDID? = nil,
+                               directLookup: (String) -> PadDirectDisplayLookup,
                                candidates: () -> [PadDisplayCandidate]) -> CGDirectDisplayID? {
     guard iomfbUUID != "00000000-0000-0000-0000-000000000000" else { return nil }
-    if let display = directLookup(iomfbUUID), display != 0 {
-        return display
+    switch directLookup(iomfbUUID) {
+    case .awake(let display):
+        if display != 0 { return display }
+    case .asleep:
+        return nil
+    case .miss:
+        break
     }
-    let externals = candidates().filter { !$0.isBuiltin && $0.isOnline && !$0.isAsleep }
-    if let expected = padExternalUUIDVendorModel(iomfbUUID),
-       let matched = externals.first(where: { $0.vendor == expected.vendor && $0.model == expected.model }) {
-        return matched.id
+    guard let expected = edid ?? padExternalUUIDIdentity(iomfbUUID),
+          expected.vendor != 0 && expected.model != 0 else {
+        return nil
     }
-    return externals.count == 1 ? externals[0].id : nil
+    let externals = candidates().filter { !$0.isBuiltin && $0.isOnline }
+    let modelMatches = externals.filter { $0.vendor == expected.vendor && $0.model == expected.model }
+    guard !modelMatches.isEmpty else { return nil }
+    if modelMatches.count == 1 {
+        let matched = modelMatches[0]
+        if expected.serial != 0 && matched.serial != 0 && matched.serial != expected.serial {
+            return nil
+        }
+        return matched.isAsleep ? nil : matched.id
+    }
+    guard expected.serial != 0 else { return nil }
+    let serialMatches = modelMatches.filter { $0.serial == expected.serial }
+    guard serialMatches.count == 1 else { return nil }
+    return serialMatches[0].isAsleep ? nil : serialMatches[0].id
 }
 
 final class PadDriver: NSObject, NSApplicationDelegate {
@@ -245,17 +286,27 @@ final class PadDriver: NSObject, NSApplicationDelegate {
                 IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
                     .takeRetainedValue() as? String
             }
+            func edidAttributes() -> PadExternalEDID? {
+                guard let attrs = IORegistryEntryCreateCFProperty(service, "DisplayAttributes" as CFString,
+                                                                  kCFAllocatorDefault, 0)?
+                        .takeRetainedValue() as? [String: Any],
+                      let product = attrs["ProductAttributes"] as? [String: Any],
+                      let vendor = (product["LegacyManufacturerID"] as? NSNumber)?.uint32Value,
+                      let model = (product["ProductID"] as? NSNumber)?.uint32Value,
+                      vendor != 0 && model != 0 else { return nil }
+                let serial = (product["SerialNumber"] as? NSNumber)?.uint32Value ?? 0
+                return PadExternalEDID(vendor: vendor, model: model, serial: serial)
+            }
             guard property("NativeGopDisplayRole") == "external",
                   let id = property("IOMFBUUID") else { continue }
             let resolved = padResolveExternalDisplay(
                 iomfbUUID: id,
+                edid: edidAttributes(),
                 directLookup: { raw in
-                    guard let uuid = CFUUIDCreateFromString(nil, raw as CFString) else { return nil }
+                    guard let uuid = CFUUIDCreateFromString(nil, raw as CFString) else { return .miss }
                     let display = CGDisplayGetDisplayIDFromUUID(uuid)
-                    guard display != 0 && CGDisplayIsOnline(display) != 0 && CGDisplayIsAsleep(display) == 0 else {
-                        return nil
-                    }
-                    return display
+                    guard display != 0 && CGDisplayIsOnline(display) != 0 else { return .miss }
+                    return CGDisplayIsAsleep(display) == 0 ? .awake(display) : .asleep
                 },
                 candidates: {
                     var displays = [CGDirectDisplayID](repeating: 0, count: 16)
@@ -270,7 +321,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
                             isOnline: CGDisplayIsOnline(d) != 0,
                             isAsleep: CGDisplayIsAsleep(d) != 0,
                             vendor: CGDisplayVendorNumber(d),
-                            model: CGDisplayModelNumber(d)
+                            model: CGDisplayModelNumber(d),
+                            serial: CGDisplaySerialNumber(d)
                         )
                     }
                 }
