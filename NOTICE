@@ -20,6 +20,10 @@ It contains and distributes:
 Each user must legally obtain macOS build inputs and extract stock firmware
 from their own TB322FC device locally. Build outputs MUST NOT be redistributed.
 
+DataKeep (tools/DataKeep/f2fs-resize.c) is derived from the hackios-xnu-kernel project's tools/android/f2fs-resize.c.
+The snapshot-shared DataKeep wrapper and documentation were adapted for TB322FC/elden; see docs/PRESERVE_DATA_COEXIST.zh.md.
+BSD-2-Clause-Patent.
+
 Upstream & Community Attribution
 --------------------------------
 This work stands on the shoulders of the SM8750 open-source & UniXNU community:
@@ -140,18 +144,3 @@ checks were informed by Qualcomm's optimization guide and sample code.
 https://docs.qualcomm.com/doc/80-NB295-11/80-NB295-11_REV_C_Qualcomm_Snapdragon_Mobile_Platform_Opencl_General_Programming_and_Optimization.pdf
 https://github.com/SnapdragonGameStudios/adreno-gpu-vulkan-code-sample-framework/blob/main/samples/cooperative_matrix/README.md
 https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/OPENCL.md
-
-Apple Music online-playback workaround (`com.apple.Music noHLS=true`) is
-adapted from fxxx23333's Y700 5th Gen work and the shared SM8750 lineage:
-https://github.com/MiaM1ku/Y700-5th-Gen-macOS/pull/40
-The Gen 5 repository documents BSD-2-Clause-Patent for its original code
-(`xnu-kit/LICENSES/BSD-2-Clause-Patent.txt`). This port keeps Elden's
-`image/system-settings` / `project-links.sh` boot path.
-
-AirPlay receiver `receiverSupports444=false` and the MacBook extend-display
-helper are adapted from:
-https://github.com/MiaM1ku/Y700-5th-Gen-macOS/pull/41
-
-DataKeep (tools/DataKeep/f2fs-resize.c) is derived from the hackios-xnu-kernel project's tools/android/f2fs-resize.c.
-The snapshot-shared DataKeep wrapper and documentation were adapted for TB322FC/elden; see docs/PRESERVE_DATA_COEXIST.zh.md.
-BSD-2-Clause-Patent.
