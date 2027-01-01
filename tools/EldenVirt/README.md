@@ -1,13 +1,13 @@
 # Y700 四代原生 Gunyah 与 Docker Engine 实验
 
-适用主机为 TB322FC / elden，系统为 macOS 27.3（26C62）。当前构建使用上游 v1.1.0（`7e6ee045`）和 v1.1.2-elden 内核归档。下文的真机结果来自早期 v1.0.0-elden 配套。
+适用主机为 TB322FC / elden，系统为 macOS 27.3（26C62）。当前构建使用上游 v1.1.0（`7e6ee045`）和 v1.1.3-elden 内核归档。下文的真机结果来自早期 v1.0.0-elden 配套。
 能启动容器的是 ARM64 Linux 来宾里的 Docker Engine。Y700 上的 macOS 使用原生 IOKit 驱动和用户态 VMM。
 此方案不使用 QEMU，不提供 Docker Desktop 所依赖的 Apple 虚拟化接口。
 
 **草稿评审中。** 实机曾在首次启用 VM 驱动后、启动来宾前保护复位。即便不开 Docker，驱动也随内核加载。
 旧版 2 GiB 来宾曾两次运行容器，后来三次在启动阶段失败。新版默认按需分配 1 GiB，保留显式的 2 GiB 模式。
 开发 Mac 的容器测试不能代替 Y700 的物理内存分配和借出验证。新版尚未完成整机新装和冷启动验收，详见[验证结论](#验证结论与边界)。
-普通 v1.1.2-elden 发布包没有这份预装内容。与任务 #41 的关系见[研究记录](../../docs/VIRT_GUNYAH_RESEARCH.md)。
+普通 v1.1.3-elden 发布包没有这份预装内容。与任务 #41 的关系见[研究记录](../../docs/VIRT_GUNYAH_RESEARCH.md)。
 
 ## 已安装的 Y700 怎么用
 
@@ -183,7 +183,7 @@ GNU make 4、GNU patch、LLVM、lld、dtc、zstd、mtools、Go、e2fsprogs、Ope
 `BACKUP` 须含这台机器的 `esp.fat` 和 `verified.json`，后者需记录来源、实际 LBA、扇区数、长度、读回状态和 SHA-256。
 `CACHE` 保留[固定版本](../../config/virt_research.toml)的缓存。缺失时可从
 [上游源码归档](https://codeload.github.com/yzddmr6/onepluspad-2pro-macos/tar.gz/7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0)取得 `base.tar.gz`，
-从 [elden 发布页](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/tag/v1.1.2-elden)取得 `elden-prebuilt-kernel.tar.zst`。
+从 [elden 发布页](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/tag/v1.1.3-elden)取得 `elden-prebuilt-kernel.tar.zst`。
 脚本会核对摘要，并按仓库装配流程读取或获取 26C62 的 Apple 内核输入。
 
 ```bash

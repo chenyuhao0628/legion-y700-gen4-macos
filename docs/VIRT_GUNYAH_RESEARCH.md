@@ -105,7 +105,7 @@ macOS 作为 Primary VM，经驱动与 RM 通信，由原厂 Gunyah 在 EL2 调�
 
 标准 `boards/elden/modules.toml`、板级补丁及 KNOWN_GOOD 保持不变。
 新装入口可从含 `docker` 清单的普通版预编译包派生 `gunyah_vm` 配置。设备记录基于 v1.0.0-elden。
-当前开发版使用 v1.1.2-elden 的内核归档，仅完成离线配套验证。[发行说明](../tools/EldenVirt/README.md)列出默认行为和退回选项。
+当前开发版使用 v1.1.3-elden 的内核归档，仅完成离线配套验证。[发行说明](../tools/EldenVirt/README.md)列出默认行为和退回选项。
 驱动移植源自 PR #858 的 `490580ff`，原始基线是 `4c19514f`（v1.0.0）。当前移植目标是 `7e6ee045`（v1.1.0）。
 `stage.py` 在独立目录先应用当前 series 中的 elden 补丁，再应用实验补丁和驱动代码。
 默认运行 `check_virt_port.py` 检查标准配置，实验树另传 `--tree` 和 `--strict`。
