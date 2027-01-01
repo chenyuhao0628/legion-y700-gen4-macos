@@ -1,0 +1,12 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.automation.night-comfort",
+  "name": "夜间护眼场景",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "22:00–06:00 自动切换控制中心与软键盘为深色磨砂皮肤并开启省电档。",
+  "kind": "layout_pack",
+  "slot": "automation.profile",
+  "payload": "profile.json",
+  "capabilities": []
+}

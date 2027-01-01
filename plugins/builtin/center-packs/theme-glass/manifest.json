@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.center.theme.glass",
+  "name": "液态玻璃",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "默认原生毛玻璃控制中心，自然融入系统桌面。",
+  "kind": "theme_pack",
+  "slot": "center.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

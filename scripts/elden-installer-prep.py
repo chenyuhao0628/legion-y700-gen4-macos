@@ -242,6 +242,7 @@ def prepare_locked_bl_installer(
     gpt4: Path | None = None,
     rawprogram4: Path | None = None,
     seed_inactive_boot: bool = False,
+    android_seed_boot: Path | None = None,
 ) -> dict:
     """Sign `installer_img` for TB322FC locked-BL green boot and generate LUN4 boot_a-only XML."""
     if expected_sha256:
@@ -282,8 +283,9 @@ def prepare_locked_bl_installer(
         if len(payload_bytes) != v2["payload_size"]:
             raise ValueError("unexpected EOF copying installer payload")
 
+        seed_source = android_seed_boot if (android_seed_boot is not None and android_seed_boot.is_file()) else stock_boot
         seed_prepared = prepare_installer_with_embedded_android_seed(
-            payload_bytes, stock_boot, slot, partition_bytes=BOOT_PARTITION_BYTES
+            payload_bytes, seed_source, slot, partition_bytes=BOOT_PARTITION_BYTES
         )
         seed_meta: dict | None = None
         if seed_prepared is not None:
@@ -368,6 +370,7 @@ def prepare_unlocked_bl_installer(
     rawprogram4: Path | None = None,
     seed_inactive_boot: bool = False,
     image_only: bool = False,
+    android_seed_boot: Path | None = None,
 ) -> dict:
     """Pack an exact 96 MiB AVB-signed GKI v4 installer + strict LUN4 boot_{a,b}-only XML for Unlocked BL.
 
@@ -413,9 +416,10 @@ def prepare_unlocked_bl_installer(
             raise ValueError("unexpected EOF copying installer payload")
 
         seed_meta: dict | None = None
-        if stock_boot is not None and stock_boot.is_file():
+        seed_source = android_seed_boot if (android_seed_boot is not None and android_seed_boot.is_file()) else stock_boot
+        if seed_source is not None and seed_source.is_file():
             seed_prepared = prepare_installer_with_embedded_android_seed(
-                payload_bytes, stock_boot, slot, partition_bytes=BOOT_PARTITION_BYTES
+                payload_bytes, seed_source, slot, partition_bytes=BOOT_PARTITION_BYTES
             )
             if seed_prepared is not None:
                 payload_bytes, seed_meta = seed_prepared
@@ -428,6 +432,7 @@ def prepare_unlocked_bl_installer(
             ref_path=stock_boot if (stock_boot is not None and stock_boot.is_file()) else None,
             match_reference_rollback=True,
             allow_unlocked=True,
+            extra_props={"com.elden.bl_mode": "unlocked"},
         )
         if seed_meta is not None:
             embed_android_seed_into_signed_boot(out_img, seed_meta, partition_bytes=BOOT_PARTITION_BYTES)
@@ -501,6 +506,7 @@ def main() -> int:
     ap.add_argument("--gpt4", type=Path, default=None, help="Optional LUN4 gpt_main4.bin to read exact boot_a/boot_b LBA")
     ap.add_argument("--rawprogram4", type=Path, default=None, help="Optional LUN4 rawprogram4.xml to read exact boot_a/boot_b LBA")
     ap.add_argument("--seed-inactive-boot", action="store_true", help="Also copy verified stock boot into blank inactive LUN4 boot slot")
+    ap.add_argument("--android-seed-boot", type=Path, default=None, help="Optional alternate stock Android boot image to embed as ELDENSD1 seed")
     ap.add_argument("--image-only", action="store_true", help="Prepare the signed image for Fastboot without an EDL XML")
     ap.add_argument("--inspect-only", action="store_true", help="Only validate elden-installer.img header & budget")
     args = ap.parse_args()
@@ -521,6 +527,7 @@ def main() -> int:
             rawprogram4=args.rawprogram4,
             seed_inactive_boot=args.seed_inactive_boot,
             image_only=args.image_only,
+            android_seed_boot=args.android_seed_boot,
         )
         print(json.dumps(res, indent=2))
         if args.image_only:
@@ -556,6 +563,7 @@ def main() -> int:
         gpt4=args.gpt4,
         rawprogram4=args.rawprogram4,
         seed_inactive_boot=args.seed_inactive_boot,
+        android_seed_boot=args.android_seed_boot,
     )
     print(json.dumps(res, indent=2))
     print(f"\nPASS ✅ Ready for 6-second 9008 boot_a flash (zero LUN0 writes):")

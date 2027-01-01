@@ -59,7 +59,7 @@ no-effaceable-storage = 1
 udid-version = 2
 
 [adt.product.string]
-product-name = "Lenovo Legion Y700 Gen 4"
+product-name = "Legion Y700 Gen 4"
 product-soc-name = "Snapdragon 8 Elite"
 fdr-product-type = "Mac17,11"
 sub-product-type = "Mac17,11"
@@ -68,7 +68,31 @@ sub-product-type = "Mac17,11"
 # stock-elden.dts (elden_nt36523_csot_3k_dsc_vid), upstream-pengyuluo/sm8750-lenovo-elden.dts,
 # and panel-novatek-nt36536.c (CSOT PP8807HB1-1).
 [display.hidpi]
-logical_sizes = [[2027, 1269], [1737, 1088], [1520, 952], [1351, 846], [1216, 762]]
+# Clean even UBWC 5.0-safe 16:10 HiDPI logical sizes (150%..302%, all <= 4096 portrait backing, +86..+332 KiB AGX '&BGA' headroom).
+logical_sizes = [
+    [2028, 1270],
+    [1904, 1192],
+    [1800, 1128],
+    [1744, 1092],
+    [1674, 1048],
+    [1520, 952],
+    [1456, 912],
+    [1360, 852],
+    [1296, 812],
+    [1200, 752],
+    [1140, 714],
+    [1008, 632],
+]
+# Clean standard 1x (non-HiDPI) modes for games, streaming, and remote desktop (all UBWC 5.0-safe).
+low_res_sizes = [
+    [2530, 1584],
+    [2280, 1428],
+    [1920, 1200],
+    [1680, 1050],
+    [1520, 952],
+    [1440, 900],
+    [1280, 800],
+]
 vendor_id = 1552
 product_id = 34640
 manufacturer_id = "LEN"
@@ -565,6 +589,9 @@ sdam_header_value = 0x04
 kernel_load = 0x80008000
 initrd_top = 0xa0000000
 dtb_window = 0x00400000
+charger_bootargs = ["androidboot.mode=charger", "ufsffu.boot_mode=charger"]
+recovery_bootargs = ["androidboot.mode=recovery"]
+bootconfig_require_force_normal_boot = true
 
 [sleep]
 sdam_poll_offset = 0x68
@@ -612,7 +639,7 @@ spmi-observer = 0x0c440000
 spmi-channels = 0x0c500000
 
 [input]
-# SM8750 PMK8550 PON KPDPWR (power) + RESIN (volume).
+# SM8750 PMK8550 PON KPDPWR (power) + RESIN (volume down, physically beside power).
 pon_ppid = 0x013
 pon_power_bit = 0x80
 pon_vol_up_bit = 0x00
@@ -620,6 +647,7 @@ pon_vol_down_bit = 0x40
 gpio_ppid = 0x18d
 gpio_vol_down_bit = 0x00
 gpio_vol_up_bit = 0x01
+near_volume_bit = 0x04
 
 [boot.firmware]
 base = 0xA7000000
@@ -634,6 +662,8 @@ reboot_reason_ppid = 0x071
 reboot_reason_offset = 0x48
 reboot_reason_shift = 1
 reboot_mode_bootloader = 0x02
+# TB322FC SM8750 TCSR_BOOT_MISC_DETECT (`qcom,dload-mode` = syscon@1fc0000 + 0x19000)
+dload_cookie_addr = 0x01fd9000
 
 # Verified TB322FC camera board contract (Phase C0 live WL2868C probe on c7af8daa +
 # refs/unixnu-elden/drivers/EldenCamera + tb322fc-linux-kernel gc08a8.c).

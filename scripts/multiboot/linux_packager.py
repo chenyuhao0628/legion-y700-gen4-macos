@@ -111,47 +111,15 @@ def parse_linux_prebuilt_sums(sums_path: Path) -> dict[str, str]:
     return out
 
 
-GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
-    "https://gh-proxy.org/",
-    "https://wget.la/",
-    "https://hk.gh-proxy.org/",
-)
-_PREFERRED_GITHUB_MIRROR: str | None = None
-
-
-def _candidate_github_urls(url: str) -> list[str]:
-    if not url.startswith(("https://github.com/", "https://raw.githubusercontent.com/")):
-        return [url]
-    cands: list[str] = []
-    if _PREFERRED_GITHUB_MIRROR is not None:
-        cands.append((_PREFERRED_GITHUB_MIRROR + url) if _PREFERRED_GITHUB_MIRROR else url)
-    if url not in cands:
-        cands.append(url)
-    for prefix in GITHUB_MIRROR_PREFIXES:
-        m = prefix + url
-        if m not in cands:
-            cands.append(m)
-    return cands
-
-
-def _remember_github_mirror(original_url: str, succeeded_url: str) -> None:
-    global _PREFERRED_GITHUB_MIRROR
-    if not original_url.startswith(("https://github.com/", "https://raw.githubusercontent.com/")):
-        return
-    if succeeded_url == original_url:
-        _PREFERRED_GITHUB_MIRROR = ""
-    elif succeeded_url.endswith(original_url):
-        _PREFERRED_GITHUB_MIRROR = succeeded_url[: -len(original_url)]
-
-
 def _download_verified(
     url_or_path: str | Path,
     dest: Path,
     expected_sha256: str = "",
     *,
     progress_cb=None,
-    timeout_s: float = 120.0,
+    timeout_s: float = 60.0,
     wizard_state=None,
+    status_cb=None,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     want = expected_sha256.lower().strip()
@@ -172,87 +140,22 @@ def _download_verified(
             validator=parse_linux_prebuilt_sums if dest.name == LINUX_SUMS_NAME else None,
             progress_cb=progress_cb,
         )
-    part = dest.with_name(dest.name + ".part")
-    part.unlink(missing_ok=True)
-    h = hashlib.sha256()
-    done = 0
-    total = 0
-    try:
-        if src_s.startswith(("http://", "https://")):
-            _inst_dir = str(Path(__file__).resolve().parents[1] / "installer")
-            if _inst_dir not in sys.path:
-                sys.path.insert(0, _inst_dir)
-            import elden_tablet_install as _ti_mod  # type: ignore
 
-            if src_s.startswith("https://") and time.time() < _ti_mod.MIN_VALID_CLOCK_EPOCH:
-                _ti_mod.sync_system_clock()
-            urls = _candidate_github_urls(src_s)
-            last_err: Exception | None = None
-            clock_retried = False
-            for idx, cand_url in enumerate(urls):
-                while True:
-                    h = hashlib.sha256()
-                    done = 0
-                    total = 0
-                    part.unlink(missing_ok=True)
-                    eff_timeout = min(timeout_s, 10.0) if (idx == 0 and len(urls) > 1 and cand_url == src_s and _PREFERRED_GITHUB_MIRROR is None) else timeout_s
-                    try:
-                        req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-multiboot/1.0"})
-                        with urllib.request.urlopen(req, timeout=eff_timeout) as resp, part.open("wb") as out:
-                            cl = resp.headers.get("Content-Length")
-                            total = int(cl) if cl and cl.isdigit() else 0
-                            while True:
-                                chunk = resp.read(1 << 20)
-                                if not chunk:
-                                    break
-                                out.write(chunk)
-                                h.update(chunk)
-                                done += len(chunk)
-                                if progress_cb:
-                                    progress_cb(done, total)
-                        got = h.hexdigest()
-                        if want and got != want:
-                            raise ValueError(f"SHA-256 mismatch for {dest.name}: got {got}, expected {want}")
-                        if dest.name == LINUX_SUMS_NAME:
-                            parse_linux_prebuilt_sums(part)
-                        _remember_github_mirror(src_s, cand_url)
-                        os.replace(part, dest)
-                        return dest
-                    except Exception as exc:
-                        last_err = exc
-                        part.unlink(missing_ok=True)
-                        if _ti_mod.is_cert_time_error(exc) and not clock_retried:
-                            clock_retried = True
-                            if _ti_mod.sync_system_clock(force=True).get("ok"):
-                                continue
-                        break
-                if idx + 1 < len(urls):
-                    continue
-            assert last_err is not None
-            raise last_err
-        else:
-            src_p = Path(src_s)
-            if not src_p.is_file():
-                raise FileNotFoundError(f"Missing local Linux prebuilt file: {src_p}")
-            total = src_p.stat().st_size
-            with src_p.open("rb") as inp, part.open("wb") as out:
-                while True:
-                    chunk = inp.read(1 << 20)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    h.update(chunk)
-                    done += len(chunk)
-                    if progress_cb:
-                        progress_cb(done, total)
-            got = h.hexdigest()
-            if want and got != want:
-                raise ValueError(f"SHA-256 mismatch for {dest.name}: got {got}, expected {want}")
-            os.replace(part, dest)
-            return dest
-    except Exception:
-        part.unlink(missing_ok=True)
-        raise
+    _inst_dir = str(Path(__file__).resolve().parents[1] / "installer")
+    if _inst_dir not in sys.path:
+        sys.path.insert(0, _inst_dir)
+    import elden_tablet_install as _ti_mod  # type: ignore
+
+    return _ti_mod.download_file_verified(
+        url_or_path,
+        dest,
+        want,
+        progress_cb=progress_cb,
+        timeout_s=min(timeout_s, 60.0),
+        validator=parse_linux_prebuilt_sums if dest.name == LINUX_SUMS_NAME else None,
+        user_agent="elden-multiboot/1.0",
+        status_cb=status_cb,
+    )
 
 
 def download_and_verify_linux_prebuilt(
@@ -262,6 +165,7 @@ def download_and_verify_linux_prebuilt(
     mirror_rewrite=None,
     progress_cb=None,
     wizard_state=None,
+    status_cb=None,
 ) -> dict[str, Path]:
     """Download & SHA-256-verify LINUX-PREBUILT-SHA256SUMS + manifest + elden-linux-rootfs-fwfree.tar.zst."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -275,11 +179,11 @@ def download_and_verify_linux_prebuilt(
         return raw
 
     sums_path = dest_dir / LINUX_SUMS_NAME
-    _download_verified(_url_for(LINUX_SUMS_NAME), sums_path, wizard_state=wizard_state)
+    _download_verified(_url_for(LINUX_SUMS_NAME), sums_path, wizard_state=wizard_state, status_cb=status_cb)
     sums = parse_linux_prebuilt_sums(sums_path)
 
     man_path = _download_verified(_url_for(LINUX_MANIFEST_NAME), dest_dir / LINUX_MANIFEST_NAME,
-                                  sums[LINUX_MANIFEST_NAME], wizard_state=wizard_state)
+                                  sums[LINUX_MANIFEST_NAME], wizard_state=wizard_state, status_cb=status_cb)
     man = json.loads(man_path.read_text(encoding="utf-8"))
     if not man.get("zero_proprietary_firmware"):
         raise ValueError(f"{LINUX_MANIFEST_NAME} missing zero_proprietary_firmware=true compliance flag")
@@ -291,8 +195,9 @@ def download_and_verify_linux_prebuilt(
         dest_dir / LINUX_ARCHIVE_NAME,
         sums[LINUX_ARCHIVE_NAME],
         progress_cb=progress_cb,
-        timeout_s=600.0,
+        timeout_s=60.0,
         wizard_state=wizard_state,
+        status_cb=status_cb,
     )
     return {
         LINUX_SUMS_NAME: sums_path,
@@ -561,6 +466,7 @@ def install_linux_to_block_device(
     allow_public_fallback: bool = True,
     mirror_rewrite=None,
     progress_cb=None,
+    status_cb=None,
 ) -> dict:
     """Format `linux_dev` as ext4 (-L linux_rootfs), download/extract rootfs on UFS (0 tmpfs OOM), inject FW, and verify."""
     if archive_path is None and not release_source:
@@ -585,6 +491,7 @@ def install_linux_to_block_device(
                 dl_tmp,
                 mirror_rewrite=mirror_rewrite,
                 progress_cb=progress_cb,
+                status_cb=status_cb,
             )
             use_archive = dl_files[LINUX_ARCHIVE_NAME]
         extract_linux_tar_zst(use_archive, mnt)

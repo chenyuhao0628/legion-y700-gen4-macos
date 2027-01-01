@@ -1,0 +1,15 @@
+{
+  "id": "org.elden.builtin.keyboard.shortcuts.developer",
+  "name": "开发者效率快捷键",
+  "description": "内置常用命令面板、注释、搜索、中断与清屏快捷键。",
+  "shortcuts": [
+    { "name": "命令面板", "key": "P", "command": true, "shift": true },
+    { "name": "全局搜索", "key": "F", "command": true, "shift": true },
+    { "name": "快速跳转", "key": "P", "command": true },
+    { "name": "切换注释", "key": "/", "command": true },
+    { "name": "终端中断", "key": "C", "control": true },
+    { "name": "终端清屏", "key": "L", "control": true },
+    { "name": "刷新页面", "key": "R", "command": true },
+    { "name": "开发者工具", "key": "I", "command": true, "option": true }
+  ]
+}

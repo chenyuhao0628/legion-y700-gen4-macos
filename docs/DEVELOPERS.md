@@ -17,7 +17,7 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 | --- | --- |
 | [`boards/elden/board.toml`](../boards/elden/board.toml) + [`gop.toml`](../boards/elden/gop.toml) | TB322FC hardware spec: CSOT `1904×3040` HiDPI panel (`gop.toml` + `pins/`), USB-C thermistors (`0x747`/`0x147`), sensors (`a-x+y-z`), RTC (`0xb0`), SIP (`lp-sip0=0x6f`), WCD9395 mics, cameras (`WL2868C`/`GC08A8`/`S5KJNS`) |
 | [`config/elden_config.toml`](../config/elden_config.toml) | Partition LBAs (`sda1..sda15` redlines, `sda17..sda19` macOS), AVB rules, firmware SHA-256 pins, banned modules & profiles |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 156 real-hardware pitfalls, enforcement policies and regression guards. |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | Machine-checked index of all 173 real-hardware pitfalls, enforcement policies and regression guards. |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | Bring-up ledger (`#1..#N`, profile, SHA-256, status, hardware outcome) |
 | [`config/roadmap.toml`](../config/roadmap.toml) | Roadmap spec (`T1_near` / `T2_mid` / `T3_long`): tracks, safety gates & acceptance criteria |
 | [`patches/v1.0.0-elden/`](../patches/v1.0.0-elden/series) · [`v0.17.0-elden/`](../patches/v0.17.0-elden/series) | Active `v1.0.0` (`4c19514f`, [split_elden_patch.py](../scripts/split_elden_patch.py)) + legacy `v0.17.0` (`8ba1bacd`, 8 patches, 218 files) |
@@ -65,3 +65,5 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 2. Register it in `config/pitfall_registry.toml` (with `guards = [...]`).
 3. Append one JSON line to `config/experiments.jsonl` after real-hardware verification.
 4. Keep `boards/elden/`, `config/elden_config.toml`, and `patches/` strictly free of personal paths, serials, SSIDs, or LAN IPs.
+
+Double-tap wake: opt-in `elden-double-tap=1` (`v1.0.0`/`v1.1.0`). Sleep/cover park touch.

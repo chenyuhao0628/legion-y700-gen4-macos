@@ -48,7 +48,7 @@ def replace_collection(boot, baseline, candidate):
 
 def extract_kernel(archive, build):
     if sha(archive) != stage.CONFIG['experimental_port']['kernel_archive_sha256']:
-        raise ValueError('kernel archive differs from pinned v1.0.0-elden release')
+        raise ValueError(f"kernel archive differs from pinned {stage.CONFIG['experimental_port']['kernel_release']} release")
     # Use the local zstd utility also on Python versions before 3.14.
     with subprocess.Popen(['zstd', '-qdc', archive], stdout=subprocess.PIPE) as proc:
         with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:

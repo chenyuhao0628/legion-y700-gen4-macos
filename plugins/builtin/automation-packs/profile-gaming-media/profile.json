@@ -1,0 +1,19 @@
+{
+  "id": "org.elden.builtin.automation.gaming-media",
+  "name": "影音与游戏场景",
+  "description": "进入影音/游戏应用时自动提升刷新率与网络响应。",
+  "rules": [
+    {
+      "id": "gaming_boost",
+      "name": "游戏/影音自动加速",
+      "trigger": {
+        "front_app_bundles": ["com.apple.TV", "com.apple.Music", "com.valvesoftware.steam", "com.hoyoverse"]
+      },
+      "actions": [
+        { "op": "performance.set", "value": "performance" },
+        { "op": "wifi_low_latency.set", "value": "on" },
+        { "op": "refresh.set", "value": "120" }
+      ]
+    }
+  ]
+}

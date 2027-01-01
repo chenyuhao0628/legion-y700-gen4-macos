@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -110,6 +111,7 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
             TOOLS_DIR / "EldenUnlock/build_elden_unlock.sh",
             SCRIPTS_DIR / "package_toolkit_release.sh",
             SCRIPTS_DIR / "collect_blackbox_logs.sh",
+            SCRIPTS_DIR / "elden_screensharing_heal.sh",
         ):
             self.assertTrue(script.is_file(), f"Missing {script}")
             res_n = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
@@ -199,6 +201,32 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
         self.assertIn("/Applications/EldenToolbox.app", res_un.stdout)
         self.assertIn("restore_authdb.sh", res_un.stdout)
         self.assertIn("org.elden.powerkey-sleep", res_un.stdout)
+        for token in (
+            "kern.erhai_cpu.thermal_profile=0",
+            "kern.erhai_cpu.all_clusters=0",
+            "kern.erhai_cpu.min0_khz=0",
+            "kern.erhai_cpu.min1_khz=0",
+            "kern.erhai_cpu.down_rate_limit_us=1000",
+            "machdep.sm8750_gpu_min_mhz=0",
+            "machdep.sm8750_gpu_busy_target=750",
+            "machdep.sm8750_gpu_max_mhz=0",
+        ):
+            self.assertIn(token, res_un.stdout)
+
+        res_off = subprocess.run(
+            ["bash", str(inst), "--dry-run", "--yes", "--autostart-off", "status"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_off.returncode, 0, res_off.stderr)
+        for token in (
+            "kern.erhai_cpu.thermal_profile=0",
+            "kern.erhai_cpu.all_clusters=0",
+            "kern.erhai_cpu.down_rate_limit_us=1000",
+            "machdep.sm8750_gpu_busy_target=750",
+            "machdep.sm8750_gpu_max_mhz=0",
+        ):
+            self.assertIn(token, res_off.stdout)
 
         res_on = subprocess.run(
             ["bash", str(inst), "--dry-run", "--yes", "--autostart-on", "status,keyboard"],
@@ -343,14 +371,147 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
                 self.assertIn(str(dst), res_status.stdout)
             self.assertNotIn("/Applications/Elden", res_status.stdout)
 
+    def test_toolkit_installer_tcc_csreq_renewal(self) -> None:
+        import contextlib
+        import platform
+        import shutil
+        import sqlite3
+
+        inst = TOOLS_DIR / "install_elden_toolkit.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_tools = root / "tools"
+            kbd_src = fake_tools / "EldenKeyboard/EldenKeyboard.app"
+            (kbd_src / "Contents/MacOS").mkdir(parents=True)
+            (kbd_src / "Contents/Info.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                '<plist version="1.0"><dict>'
+                '<key>CFBundleExecutable</key><string>EldenKeyboard</string>'
+                '<key>CFBundleIdentifier</key><string>org.elden.EldenKeyboard</string>'
+                '<key>CFBundlePackageType</key><string>APPL</string>'
+                '</dict></plist>\n',
+                encoding="utf-8",
+            )
+            fake_inst = fake_tools / "install_elden_toolkit.sh"
+            fake_inst.write_bytes(inst.read_bytes())
+
+            apps_dir = root / "Apps"
+            env_dry = {**os.environ, "ELDEN_APPS_DIR": str(apps_dir)}
+            env_dry.pop("SUDO_USER", None)
+            res_dry = subprocess.run(
+                ["bash", str(fake_inst), "--dry-run", "--yes", "--update", "keyboard"],
+                capture_output=True,
+                text=True,
+                env=env_dry,
+            )
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            if platform.system() == "Darwin":
+                self.assertIn("refresh existing TCC grants (auth_value=2 only)", res_dry.stdout)
+                self.assertIn(f"{apps_dir}/EldenKeyboard.app", res_dry.stdout)
+
+                # Live host SQLite + codesign/csreq check: updates ONLY pre-authorized auth_value=2 rows.
+                kbd_bin = kbd_src / "Contents/MacOS/EldenKeyboard"
+                shutil.copyfile("/usr/bin/true", kbd_bin)
+                kbd_bin.chmod(0o755)
+                subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(kbd_src)], check=True)
+
+                tcc_db = root / "TCC.db"
+                old_blob = bytes.fromhex("FADE0C0000000028000000010000000800000014" + "11" * 20)
+                other_blob = bytes.fromhex("FADE0C0000000028000000010000000800000014" + "22" * 20)
+                with contextlib.closing(sqlite3.connect(tcc_db)) as con:
+                    with con:
+                        con.execute(
+                            "CREATE TABLE access ("
+                            "service TEXT NOT NULL, client TEXT NOT NULL, client_type INTEGER NOT NULL, "
+                            "auth_value INTEGER NOT NULL, auth_reason INTEGER NOT NULL, auth_version INTEGER NOT NULL, "
+                            "csreq BLOB, indirect_object_identifier TEXT NOT NULL DEFAULT 'UNUSED', "
+                            "last_modified INTEGER NOT NULL DEFAULT 0, "
+                            "PRIMARY KEY (service, client, client_type, indirect_object_identifier))"
+                        )
+                        con.executemany(
+                            "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) "
+                            "VALUES (?, ?, 0, ?, 4, 1, ?)",
+                            [
+                                ("kTCCServiceAccessibility", "org.elden.EldenKeyboard", 2, old_blob),
+                                ("kTCCServiceListenEvent", "org.elden.EldenKeyboard", 0, old_blob),
+                                ("kTCCServiceAccessibility", "com.example.Other", 2, other_blob),
+                            ],
+                        )
+
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                for shim_name, body in (
+                    ("sudo", '#!/usr/bin/env bash\nexec "$@"\n'),
+                    ("chown", '#!/usr/bin/env bash\nexit 0\n'),
+                ):
+                    p = fake_bin / shim_name
+                    p.write_text(body, encoding="utf-8")
+                    p.chmod(0o755)
+
+                env_live = {
+                    **os.environ,
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    "ELDEN_APPS_DIR": str(apps_dir),
+                    "ELDEN_TCC_DBS": str(tcc_db),
+                }
+                env_live.pop("SUDO_USER", None)
+                res_live = subprocess.run(
+                    ["bash", str(fake_inst), "--yes", "--update", "keyboard"],
+                    capture_output=True,
+                    text=True,
+                    env=env_live,
+                )
+                self.assertEqual(res_live.returncode, 0, res_live.stderr + res_live.stdout)
+                self.assertIn("已同步 1 条既有 TCC 授权签名", res_live.stdout)
+
+                with contextlib.closing(sqlite3.connect(tcc_db)) as con:
+                    rows = {
+                        (svc, cli): (val, blob)
+                        for svc, cli, val, blob in con.execute(
+                            "SELECT service, client, auth_value, csreq FROM access"
+                        )
+                    }
+                self.assertEqual(len(rows), 3)
+                # Granted row refreshed to new valid CSMAGIC_REQUIREMENT blob
+                val_ax, blob_ax = rows[("kTCCServiceAccessibility", "org.elden.EldenKeyboard")]
+                self.assertEqual(val_ax, 2)
+                self.assertNotEqual(blob_ax, old_blob)
+                self.assertTrue(blob_ax.startswith(bytes.fromhex("FADE0C00")))
+                # Denied row untouched (never escalates or alters non-granted rows)
+                self.assertEqual(rows[("kTCCServiceListenEvent", "org.elden.EldenKeyboard")], (0, old_blob))
+                # Unrelated app untouched
+                self.assertEqual(rows[("kTCCServiceAccessibility", "com.example.Other")], (2, other_blob))
+
+                # Re-running with identical binary is a no-op (0 rows updated)
+                res_again = subprocess.run(
+                    ["bash", str(fake_inst), "--yes", "--update", "keyboard"],
+                    capture_output=True,
+                    text=True,
+                    env=env_live,
+                )
+                self.assertEqual(res_again.returncode, 0, res_again.stderr + res_again.stdout)
+                self.assertNotIn("已同步", res_again.stdout)
+
     def test_blackbox_collector_dry_run_and_sanitizer(self) -> None:
         collector = SCRIPTS_DIR / "collect_blackbox_logs.sh"
-        res = subprocess.run(["bash", str(collector), "--dry-run", "--skip-system-log"], capture_output=True, text=True)
+        private_dir = "/" + "Users/" + "sampleuser/example-host.local"
+        res = subprocess.run(
+            ["bash", str(collector), "--dry-run", "--skip-system-log", "--out", private_dir],
+            capture_output=True, encoding="utf-8",
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("sampleuser", res.stdout)
+        self.assertNotIn("example-host", res.stdout)
         for token in (
             "machdep.sm8750_last_reset",
             "machdep.sm8750_last_panic",
             "machdep.sm8750_last_console",
+            "screen-sharing.txt",
+            "Screen Sharing",
+            "ScreensharingAgent",
+            "autoLoginUser",
             "已跳过",
         ):
             self.assertIn(token, res.stdout)
@@ -380,6 +541,178 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
         self.assertIn("<MAC_ADDR>", san.stdout)
         self.assertIn("<SERIAL>", san.stdout)
 
+    def test_blackbox_collector_flags_third_party_loginwindow_agents(self) -> None:
+        collector = SCRIPTS_DIR / "collect_blackbox_logs.sh"
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # UTF-8 XML plist declaring LoginWindow
+            (d / "com.example.remote.agent.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                "<key>LimitLoadToSessionType</key><array>"
+                "<string>Aqua</string><string>LoginWindow</string>"
+                "</array></dict></plist>\n",
+                encoding="utf-8",
+            )
+            # UTF-16LE (with BOM) XML plist declaring LoginWindow
+            utf16_xml = (
+                '<?xml version="1.0" encoding="UTF-16"?>\n'
+                '<plist version="1.0"><dict><key>LimitLoadToSessionType</key><array>'
+                "<string>Aqua</string><string>LoginWindow</string></array></dict></plist>\n"
+            )
+            (d / "com.example.utf16le.agent.plist").write_bytes(utf16_xml.encode("utf-16"))
+            # UTF-16BE (with BOM) XML plist declaring LoginWindow
+            (d / "com.example.utf16be.agent.plist").write_bytes(b"\xfe\xff" + utf16_xml.encode("utf-16-be"))
+            # Binary plist declaring LoginWindow
+            (d / "com.example.bplist.agent.plist").write_bytes(
+                plistlib.dumps({"LimitLoadToSessionType": ["Aqua", "LoginWindow"]}, fmt=plistlib.FMT_BINARY)
+            )
+            # UTF-16LE Aqua-only plist must NOT be flagged
+            utf16_aqua = (
+                '<?xml version="1.0" encoding="UTF-16"?>\n'
+                '<plist version="1.0"><dict><key>LimitLoadToSessionType</key>'
+                "<string>Aqua</string></dict></plist>\n"
+            )
+            (d / "com.example.utf16aqua.plist").write_bytes(utf16_aqua.encode("utf-16"))
+            # UTF-8 Aqua-only plist whose Label contains "LoginWindow" must NOT be flagged
+            (d / "com.example.aquaonly.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                "<key>Label</key><string>com.example.LoginWindow.helper</string>"
+                "<key>LimitLoadToSessionType</key><string>Aqua</string>"
+                "</dict></plist>\n",
+                encoding="utf-8",
+            )
+            # Large LoginWindow plist (>128 KiB payload after session key) must still be caught under pipefail
+            big_arg = "A" * 200000
+            (d / "com.example.large.loginwindow.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                "<key>LimitLoadToSessionType</key><string>LoginWindow</string>"
+                f"<key>ProgramArguments</key><array><string>{big_arg}</string></array>"
+                "</dict></plist>\n",
+                encoding="utf-8",
+            )
+            # First-party org.elden.* agent must NOT be flagged
+            (d / "org.elden.boot-healthy.plist").write_text(
+                "<plist><dict><key>LimitLoadToSessionType</key><string>LoginWindow</string></dict></plist>\n",
+                encoding="utf-8",
+            )
+            audit_cmd = (
+                f'set -euo pipefail; '
+                f'eval "$(sed -n "/^audit_loginwindow_agents()/,/^}}/p" "{collector.as_posix()}")"; '
+                f'audit_loginwindow_agents "{d.as_posix()}"'
+            )
+            res = subprocess.run(["bash", "-c", audit_cmd], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            for fname in (
+                "com.example.remote.agent.plist",
+                "com.example.utf16le.agent.plist",
+                "com.example.utf16be.agent.plist",
+                "com.example.bplist.agent.plist",
+                "com.example.large.loginwindow.plist",
+            ):
+                self.assertIn(
+                    f"[WARN] Third-party LoginWindow LaunchAgent (Pitfall #157): {fname}",
+                    res.stdout,
+                )
+            self.assertNotIn("[SKIP]", res.stdout)
+            self.assertNotIn("com.example.utf16aqua.plist", res.stdout)
+            self.assertNotIn("com.example.aquaonly.plist", res.stdout)
+            self.assertNotIn("org.elden.boot-healthy.plist", res.stdout)
+
+        # Unparseable/corrupt plist must emit [SKIP] and suppress [OK]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "com.example.corrupt.utf16.plist").write_bytes(b"\xff\xfe<\x00p\x00l\x00i\x00s\x00t\x00")
+            audit_cmd = (
+                f'set -euo pipefail; '
+                f'eval "$(sed -n "/^audit_loginwindow_agents()/,/^}}/p" "{collector.as_posix()}")"; '
+                f'audit_loginwindow_agents "{d.as_posix()}"'
+            )
+            res = subprocess.run(["bash", "-c", audit_cmd], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("[SKIP]", res.stdout)
+            self.assertIn("com.example.corrupt.utf16.plist", res.stdout)
+            self.assertNotIn("[OK]", res.stdout)
+
+        # When plutil is available (macOS primary path), python3 MUST NOT be invoked at all,
+        # preventing /usr/bin/python3 CLT stub prompts on tablets without Xcode CLT.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d = root / "agents"
+            fake_bin = root / "bin"
+            py_log = root / "py_called.log"
+            d.mkdir()
+            fake_bin.mkdir()
+            (d / "com.example.plutilfirst.loginwindow.plist").write_bytes(
+                plistlib.dumps({"LimitLoadToSessionType": ["Aqua", "LoginWindow"]}, fmt=plistlib.FMT_BINARY)
+            )
+            (d / "com.example.plutilfirst.aqua.plist").write_bytes(
+                plistlib.dumps({"LimitLoadToSessionType": "Aqua"}, fmt=plistlib.FMT_XML)
+            )
+            (d / "com.example.plutilfirst.nosession.plist").write_bytes(
+                plistlib.dumps({"Label": "com.example.LoginWindow.helper"}, fmt=plistlib.FMT_XML)
+            )
+            stub_py = fake_bin / "python3"
+            stub_py.write_text(
+                f"#!/bin/sh\necho invoked >> \"{py_log.as_posix()}\"\n"
+                "echo 'xcrun: error: invalid active developer path' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            stub_py.chmod(0o755)
+            fake_plutil = fake_bin / "plutil"
+            fake_plutil.write_text(
+                "#!/bin/sh\n"
+                'exec "$REAL_PY" - "$@" <<\'PY\'\n'
+                "import plistlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['-lint', '-s']:\n"
+                "    plistlib.loads(open(args[2], 'rb').read())\n"
+                "    sys.exit(0)\n"
+                "if args[:3] == ['-convert', 'xml1', '-o'] and args[3] == '-':\n"
+                "    sys.stdout.buffer.write(plistlib.dumps(plistlib.loads(open(args[4], 'rb').read()), fmt=plistlib.FMT_XML))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['-extract'] and args[2:4] == ['xml1', '-o'] and args[4] == '-':\n"
+                "    doc = plistlib.loads(open(args[5], 'rb').read())\n"
+                "    key = args[1]\n"
+                "    if key not in doc:\n"
+                "        sys.exit(1)\n"
+                "    sys.stdout.buffer.write(plistlib.dumps(doc[key], fmt=plistlib.FMT_XML))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+                "PY\n",
+                encoding="utf-8",
+            )
+            fake_plutil.chmod(0o755)
+            env = os.environ.copy()
+            env["REAL_PY"] = sys.executable
+            env["PATH"] = f"{fake_bin.as_posix()}:{env.get('PATH', '')}"
+            audit_cmd = (
+                f'set -euo pipefail; '
+                f'eval "$(sed -n "/^audit_loginwindow_agents()/,/^}}/p" "{collector.as_posix()}")"; '
+                f'audit_loginwindow_agents "{d.as_posix()}"'
+            )
+            res = subprocess.run(["bash", "-c", audit_cmd], capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(
+                "[WARN] Third-party LoginWindow LaunchAgent (Pitfall #157): com.example.plutilfirst.loginwindow.plist",
+                res.stdout,
+            )
+            self.assertNotIn("com.example.plutilfirst.aqua.plist", res.stdout)
+            self.assertNotIn("com.example.plutilfirst.nosession.plist", res.stdout)
+            self.assertNotIn("[SKIP]", res.stdout)
+            self.assertFalse(py_log.exists(), "python3 must not be invoked when plutil succeeds")
+
+        status_src = (TOOLS_DIR / "EldenStatus/EldenStatus.swift").read_text(encoding="utf-8")
+        daemon_src = (TOOLS_DIR / "EldenStatus/elden-refreshd.swift").read_text(encoding="utf-8")
+        self.assertIn("wifiLowLatencyChanged", status_src)
+        self.assertIn("wifi_low_latency_dispatched", status_src)
+        self.assertIn("已下发", status_src)
+        self.assertIn("wifi_low_latency_dispatched", daemon_src)
+        self.assertIn("WifiLowLatencyController", daemon_src)
+        self.assertIn("machdep.sm8750_wifi_ps", daemon_src)
+
     def test_docs_cover_blackbox_and_chinese_multiboot_guide(self) -> None:
         ts = (REPO_ROOT / "docs/TROUBLESHOOTING.md").read_text(encoding="utf-8")
         for tok in (
@@ -387,6 +720,9 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
             "machdep.sm8750_last_panic",
             "machdep.sm8750_last_console",
             "scripts/collect_blackbox_logs.sh",
+            "scripts/elden_screensharing_heal.sh --check",
+            "scripts/elden_screensharing_heal.sh --heal",
+            "notifyutil -p com.apple.screensharing.agent.launchd",
             "ERHAIDBG1",
         ):
             self.assertIn(tok, ts)
@@ -402,6 +738,224 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
             "scripts/restore_android_boot.sh",
         ):
             self.assertIn(tok, mb_zh)
+
+
+class TestScreenSharing(unittest.TestCase):
+    # Shell functions replace only the OS probes. Exercise the actual parsers and
+    # record every launchctl write, including unexpected targets and ordering.
+    MOCKS = r"""
+exec 3>&1
+stat() { [ "$*" = "-f %u /dev/console" ] && [ "$FAIL" != stat ] && echo "$CONSOLE"; }
+ps() {
+  [ "$*" = "$PS_ARGS" ] && [ "$FAIL" != ps ] && echo "$PROCESSES"
+}
+launchctl() {
+  case "$1" in
+    print-disabled)
+      [ "$2" = "gui/$CONSOLE" ] || return 2
+      echo '"com.apple.screensharing.agent.other" => disabled'
+      echo "\"com.apple.screensharing.agent\" => $DISABLED"
+      ;;
+    print)
+      echo "PROBE $*" >&3
+      [ "$LOADED" = yes ] || return 1
+      echo "$JOB"
+      ;;
+    *) echo "WRITE $*" >&3 ;;
+  esac
+  [ "$1" != "$FAIL" ]
+}
+"""
+    DAEMON = "0 00:08 /usr/libexec/screensharingd"
+    TARGET = "gui/501/com.apple.screensharing.agent"
+
+    def run_helper(self, *args, processes=DAEMON, uid="501", disabled="enabled",
+                   code=0, writes=(), fail="", loaded=True, plist=""):
+        res = subprocess.run(
+            ["bash", "-c", self.MOCKS + 'source "$0" "$@"',
+             (SCRIPTS_DIR / "elden_screensharing_heal.sh").as_posix(), *args],
+            env=dict(os.environ, PROCESSES=processes, CONSOLE=uid, DISABLED=disabled, FAIL=fail,
+                     PS_ARGS="-Aww -o uid=,etime=,comm=", JOB="", LOADED="yes" if loaded else "no",
+                     ELDEN_SCREENSHARING_AGENT_PLIST=plist),
+            capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+        actual = [line[6:] for line in res.stdout.splitlines() if line.startswith("WRITE ")]
+        self.assertEqual(actual, [
+            f"bootstrap gui/{uid} {plist}" if cmd == "bootstrap" else f"{cmd} gui/{uid}/com.apple.screensharing.agent"
+            for cmd in writes
+        ])
+        return res.stdout + res.stderr
+
+    def test_skips_login_window_system_accounts_and_idle(self):
+        for uid in ("0", "root", "499"):
+            with self.subTest(uid=uid):
+                self.assertIn("skip", self.run_helper("--heal", uid=uid, fail="print-disabled"))
+        self.assertIn("idle", self.run_helper("--heal", processes="501 05:00 ScreensharingAgent",
+                                              disabled="disabled"))
+
+    def test_healthy_or_same_second_preserves_agent_even_if_disabled(self):
+        for elapsed in ("00:00", "00:08"):
+            procs = self.DAEMON + f"\n501 {elapsed} /System/Library/CoreServices/ScreensharingAgent"
+            with self.subTest(elapsed=elapsed):
+                self.assertIn("正常", self.run_helper("--heal", processes=procs))
+                self.assertIn("disabled=yes", self.run_helper("--heal", processes=procs,
+                                                            disabled="true", code=1))
+
+    def test_missing_agent_ignores_other_sessions(self):
+        procs = self.DAEMON + "\n0 00:01 ScreensharingAgent\n502 00:01 ScreensharingAgent"
+        self.assertIn("missing", self.run_helper("--check", processes=procs, code=1))
+        self.assertIn("missing", self.run_helper("--heal", processes=procs, writes=["kickstart -k"]))
+        self.run_helper("--heal", uid="500", disabled="disabled", writes=["enable", "kickstart -k"])
+
+    def test_requires_root_daemon_and_exact_executable_name(self):
+        for procs in ("501 00:01 screensharingd", "  0  00:01 /Applications/Fake screensharingd"):
+            with self.subTest(processes=procs):
+                self.assertIn("idle", self.run_helper("--heal", processes=procs))
+        procs = self.DAEMON + "\n  501  00:01 /Applications/Fake ScreensharingAgent"
+        self.assertIn("missing", self.run_helper("--check", processes=procs, code=1))
+
+    def test_newest_instances_win_in_either_order(self):
+        daemon = "    0   00:08 /System/Remote Management/screensharingd"
+        old_daemon = "    0   01-02:03:04 screensharingd"
+        agent = "  501   00:04 /System/Remote Management/ScreensharingAgent"
+        old_agent = "  501   00:10 ScreensharingAgent"
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                rows = [daemon, old_daemon, old_agent]
+                if reverse:
+                    rows.reverse()
+                self.assertIn("stale", self.run_helper("--heal", processes="\n".join(rows),
+                                                      writes=["kickstart -k"]))
+                agents = [old_agent, agent] if reverse else [agent, old_agent]
+                rows = [daemon, "502 00:01 screensharingd", *agents]
+                self.assertIn("正常", self.run_helper("--heal", processes="\n".join(rows)))
+
+    def test_stale_agent_and_disabled_repair_order(self):
+        self.run_helper("--heal", processes=self.DAEMON + "\n501 00:09 ScreensharingAgent",
+                        writes=["kickstart -k"])
+        for elapsed in ("00:09", "01:00:00", "1-00:00:00"):
+            with self.subTest(elapsed=elapsed):
+                procs = self.DAEMON + f"\n501 {elapsed} ScreensharingAgent"
+                self.assertIn("stale", self.run_helper("--heal", processes=procs, disabled="disabled",
+                                                      writes=["enable", "kickstart -k"]))
+
+    def test_check_and_dry_run_are_read_only(self):
+        self.assertEqual(self.run_helper(code=1), self.run_helper("--check", code=1))
+        for args in (("--check", "--dry-run"), ("--dry-run", "--check")):
+            self.assertNotIn("[DRY-RUN]", self.run_helper(*args, code=2))
+        self.assertIn("disabled=yes", self.run_helper("--check", disabled="disabled", code=1))
+        for args in (("--dry-run",), ("--heal", "--dry-run")):
+            with self.subTest(args=args):
+                out = self.run_helper(*args, disabled="disabled", code=1)
+                self.assertIn(f"[DRY-RUN] launchctl enable {self.TARGET}", out)
+                self.assertIn(f"[DRY-RUN] launchctl kickstart -k {self.TARGET}", out)
+
+    def test_disabled_unloaded_agent_bootstrap_and_preview(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "Screen Sharing.plist"
+            path.touch()
+            plist = path.as_posix()
+            options = dict(disabled="disabled", loaded=False, plist=plist)
+            out = self.run_helper("--heal", **options, writes=["enable", "bootstrap", "kickstart -k"])
+            preview = self.run_helper("--heal", "--dry-run", **options, code=1)
+            for output, prefix in ((out, "WRITE"), (preview, "[DRY-RUN] launchctl")):
+                calls = [line for line in output.splitlines() if line.startswith((prefix, "PROBE"))]
+                self.assertEqual(calls, [
+                    f"{prefix} enable {self.TARGET}",
+                    f"PROBE print {self.TARGET}",
+                    f"{prefix} bootstrap gui/501 {plist}",
+                    f"{prefix} kickstart -k {self.TARGET}",
+                ])
+            out = self.run_helper("--heal", **options, fail="bootstrap", code=2, writes=["enable", "bootstrap"])
+            self.assertIn("注销", out)
+            out = self.run_helper("--heal", loaded=False, plist=(Path(td) / "absent.plist").as_posix(), code=2)
+            self.assertIn("找不到系统 plist", out)
+
+    def test_probe_and_launchctl_failures(self):
+        self.run_helper("--check", "--heal", code=2)
+        self.run_helper("--heal", fail="stat", code=2)
+        self.run_helper("--heal", uid="unknown", code=2)
+        self.run_helper("--heal", fail="print-disabled", code=2)
+        self.run_helper("--heal", fail="ps", code=2)
+        self.run_helper("--heal", processes=self.DAEMON + "\n501 ? ScreensharingAgent", code=2)
+        self.run_helper("--heal", fail="enable", disabled="disabled", code=2, writes=["enable"])
+        self.run_helper("--heal", fail="kickstart", code=2, writes=["kickstart -k"])
+
+    def run_collector(self, job, uid="501", login="", raw="", processes=""):
+        mocks = self.MOCKS + r"""
+defaults() { [ -n "$LOGIN" ] && echo "$LOGIN"; }
+pgrep() {
+  [ -n "$RAW" ] || return 1
+  echo "42 $RAW"
+  echo "43 screensharingd"
+  echo "44 Fake screensharingd"
+  echo "45 Fake ScreensharingAgent"
+}
+sysctl() { :; }
+dmesg() { :; }
+nvram() { :; }
+sw_vers() { :; }
+ioreg() { :; }
+pmset() { :; }
+ls() { :; }
+tar() { :; }
+source "$0" --out report --skip-system-log --no-sanitize
+"""
+        with tempfile.TemporaryDirectory() as td:
+            res = subprocess.run(
+                ["bash", "-c", mocks, (SCRIPTS_DIR / "collect_blackbox_logs.sh").as_posix()],
+                cwd=td, capture_output=True, encoding="utf-8",
+                env=dict(os.environ, SUDO_USER="root", CONSOLE=uid, LOGIN=login, JOB=job,
+                         DISABLED="disabled", FAIL="", RAW=raw, PROCESSES=processes, LOADED="yes",
+                         PS_ARGS="-ww -p 42,43,44,45 -o pid=,uid=,etime=,comm="),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("WRITE ", res.stdout)
+            if uid == "0":
+                self.assertNotIn("PROBE print gui/", res.stdout)
+            return (Path(td) / "report/screen-sharing.txt").read_text(encoding="utf-8")
+
+    def test_blackbox_sharing_report_only_emits_safe_fields(self):
+        secret = "sampleuser"
+        host = "example-host.local"
+        ip = ".".join(("192", "168", "12", "34"))
+        home = "/" + "Users/" + secret
+        job = ("state = running\nruns = 7\nlast exit code = 0\n"
+               f"com.apple.notifyd.matching = {host}\nthrottle interval = 10 seconds\n"
+               f"program = {home}/ScreensharingAgent --address {ip}\n")
+        processes = (f"   42   501   01:23 {home}/Remote Management/ScreensharingAgent\n"
+                     "43 0 00:08 screensharingd\n44 0 00:05 Fake screensharingd\n"
+                     "45 501 00:02 /Applications/Fake ScreensharingAgent")
+        report = self.run_collector(job, login=secret, raw=f"{home}/ScreensharingAgent {host} {ip}",
+                                    processes=processes)
+        for value in (secret, host, ip, "agent.other", "44 0", "45 501"):
+            self.assertNotIn(value, report)
+        for value in ("system/com.apple.screensharing", self.TARGET, "state = running", "runs = 7",
+                      "last exit code = 0", "com.apple.notifyd.matching", "throttle interval = 10",
+                      '"com.apple.screensharing.agent" => disabled', "autoLoginUser = true",
+                      "42 501 01:23 ScreensharingAgent", "43 0 00:08 screensharingd"):
+            self.assertIn(value, report)
+
+    def test_blackbox_launchd_backoff_without_login_or_processes(self):
+        job = ("state = spawn scheduled\nlast exit code = 78: EX_CONFIG example-host.local\n"
+               "minimum runtime = 10 seconds\nsuccessive crashes = 3\n"
+               "minimum runtime = sampleuser\nsuccessive crashes = example-host.local\n")
+        report = self.run_collector(job, uid="0")
+        for line in ("autoLoginUser = false", "state = spawn scheduled", "last exit code = 78",
+                     "minimum runtime = 10", "successive crashes = 3", "console user unavailable"):
+            self.assertIn(line, report.splitlines())
+        for value in ("gui/", "EX_CONFIG", "example-host", "sampleuser"):
+            self.assertNotIn(value, report)
+        self.assertTrue(report.rstrip().endswith("=== PID UID ELAPSED COMMAND ==="))
+
+    def test_no_unbraced_var_before_non_ascii_for_macos_bash32(self):
+        # macOS stock /bin/bash 3.2 treats high UTF-8 bytes immediately after $var as part of
+        # the variable name, causing `unbound variable` under `set -u` (e.g. `$target，`).
+        for rel in ("elden_screensharing_heal.sh", "collect_blackbox_logs.sh"):
+            text = (SCRIPTS_DIR / rel).read_text(encoding="utf-8")
+            bad = re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]", text)
+            self.assertEqual(bad, [], f"{rel}: unbraced $var before non-ASCII breaks macOS Bash 3.2: {bad}")
 
 
 if __name__ == "__main__":

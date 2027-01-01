@@ -9,6 +9,7 @@ struct EldenPatternGridView: View {
     let hideTrail: Bool
     let isDisabled: Bool
     let isError: Bool
+    var theme: LockscreenThemeSpec = .glass
     let onBegin: () -> Void
     let onComplete: ([Int]) -> Void
 
@@ -72,7 +73,7 @@ struct EldenPatternGridView: View {
                 if isDragging, let pt = currentPoint {
                     path.addLine(to: pt)
                 }
-                let strokeColor: Color = isError ? Color.red.opacity(0.85) : Color.white.opacity(0.88)
+                let strokeColor: Color = isError ? theme.patternErrorColor.swiftUIColor : theme.patternLineColor.swiftUIColor
                 ctx.stroke(
                     path,
                     with: .color(strokeColor),
@@ -84,21 +85,25 @@ struct EldenPatternGridView: View {
             ForEach(0..<9, id: \.self) { idx in
                 let active = !hideTrail && selectedNodes.contains(idx)
                 let pos = center(for: idx)
+                let activeClr = theme.patternActiveColor.swiftUIColor
+                let errClr = theme.patternErrorColor.swiftUIColor
+                let nodeClr = theme.patternNodeColor.swiftUIColor
+                let shapeRadius: CGFloat = theme.isRoundedSquareKeys ? nodeDiameter * 0.28 : nodeDiameter * 0.5
                 ZStack {
-                    Circle()
-                        .fill(active ? (isError ? Color.red.opacity(0.32) : Color.white.opacity(0.24)) : Color.clear)
+                    RoundedRectangle(cornerRadius: shapeRadius, style: .continuous)
+                        .fill(active ? (isError ? errClr.opacity(0.32) : activeClr.opacity(0.24)) : theme.keyFill.swiftUIColor.opacity(0.35))
                         .frame(width: nodeDiameter, height: nodeDiameter)
-                        .glassEffect(.clear.tint(.black.opacity(0.18)), in: Circle())
+                        .glassEffect(.clear.tint(.black.opacity(0.18)), in: RoundedRectangle(cornerRadius: shapeRadius, style: .continuous))
                         .overlay(
-                            Circle()
+                            RoundedRectangle(cornerRadius: shapeRadius, style: .continuous)
                                 .strokeBorder(
-                                    active ? (isError ? Color.red.opacity(0.95) : Color.white.opacity(0.92)) : Color.white.opacity(0.22),
+                                    active ? (isError ? errClr : activeClr) : theme.keyBorder.swiftUIColor,
                                     lineWidth: active ? 2.5 : 1.0
                                 )
                         )
 
                     Circle()
-                        .fill(active ? (isError ? Color.red : Color.white) : Color.white.opacity(0.72))
+                        .fill(active ? (isError ? errClr : activeClr) : nodeClr)
                         .frame(width: active ? 16 : 11, height: active ? 16 : 11)
                         .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
                 }

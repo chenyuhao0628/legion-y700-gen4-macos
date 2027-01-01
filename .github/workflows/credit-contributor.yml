@@ -4,11 +4,11 @@ on:
   issue_comment:
     types: [created]
   push:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "Optional merged PR number to backfill (leave empty to scan recent 20 merged PRs)"
+        description: "Optional merged PR number to backfill (leave empty to scan recent 50 merged PRs)"
         required: false
         type: string
 
@@ -92,7 +92,7 @@ jobs:
         if: steps.parse.outputs.should_run == 'true'
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.event.repository.default_branch }}
 
       - name: Set up Python 3.12
         if: steps.parse.outputs.should_run == 'true'
@@ -173,7 +173,7 @@ jobs:
                   repo,
                   title: `docs(contributors): credit @${targetUser} (${role}, #${issueNumber})`,
                   head: branchName,
-                  base: 'main',
+                  base: context.payload.repository.default_branch,
                   body: [
                     `Automatically generated via \`/credit\` from #${issueNumber}.`,
                     '',
@@ -186,7 +186,7 @@ jobs:
                 prUrl = pr.data.html_url;
               }
             } catch (err) {
-              const compareUrl = `https://github.com/${owner}/${repo}/compare/main...${encodeURIComponent(branchName)}?expand=1`;
+              const compareUrl = `https://github.com/${owner}/${repo}/compare/${encodeURIComponent(context.payload.repository.default_branch)}...${encodeURIComponent(branchName)}?expand=1`;
               await github.rest.issues.createComment({
                 owner,
                 repo,
@@ -212,7 +212,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (
         github.event_name == 'push' &&
-        github.ref == 'refs/heads/main' &&
+        (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') &&
         github.actor != 'github-actions[bot]' &&
         !endsWith(github.actor, '[bot]') &&
         !contains(github.event.head_commit.message, '[skip ci]')
@@ -221,7 +221,7 @@ jobs:
       contents: write
       pull-requests: read
     concurrency:
-      group: credit-contributors-main
+      group: credit-contributors-${{ github.ref_name }}
       cancel-in-progress: false
     steps:
       - name: Discover newly merged contributor PRs
@@ -231,10 +231,14 @@ jobs:
           script: |
             const fs = require('fs');
             const path = require('path');
+            const { execFileSync } = require('child_process');
+
+            const RECENT_SCAN_PER_PAGE = 50;
+            const PUSH_MERGED_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 
             const isEligiblePr = (pr) => {
               if (!pr || !pr.merged_at) return false;
-              if (!pr.base || pr.base.ref !== 'main') return false;
+              if (!pr.base || !['main', 'dev'].includes(pr.base.ref)) return false;
               const user = pr.user;
               if (!user || !user.login) return false;
               if (user.type === 'Bot' || user.login.endsWith('[bot]')) return false;
@@ -247,6 +251,43 @@ jobs:
               if (isEligiblePr(pr)) {
                 byNumber.set(pr.number, pr);
               }
+            };
+
+            // Branch this run credits: the pushed branch, or the branch selected for workflow_dispatch.
+            const pushedBranch = String(context.ref || '').replace(/^refs\/heads\//, '');
+            if (!['main', 'dev'].includes(pushedBranch)) {
+              core.info(`Skipping credit: ${context.ref} is not main or dev.`);
+              core.setOutput('has_candidates', 'false');
+              return;
+            }
+
+            const loadExistingCreditKeys = async () => {
+              const { data: fileData } = await github.rest.repos.getContent({
+                ...context.repo,
+                path: 'config/contributors.toml',
+                ref: pushedBranch,
+              });
+              if (!fileData || Array.isArray(fileData) || typeof fileData.content !== 'string') {
+                throw new Error('Unexpected repos.getContent response for config/contributors.toml');
+              }
+              const tomlText = Buffer.from(fileData.content, 'base64').toString('utf8');
+              const pyCode = [
+                'import json, sys, tomllib',
+                'data = tomllib.loads(sys.stdin.read())',
+                'keys = []',
+                'for c in data.get("contributors", []):',
+                '    user = str(c.get("github", "")).strip().lower()',
+                '    for h in c.get("highlights", []):',
+                '        ref = str(h.get("ref", "")).strip()',
+                '        if user and ref:',
+                '            keys.append(f"{user}:{ref}")',
+                'print(json.dumps(keys))',
+              ].join('\n');
+              const stdout = execFileSync('python3', ['-c', pyCode], {
+                input: tomlText,
+                encoding: 'utf8',
+              });
+              return new Set(JSON.parse(stdout));
             };
 
             if (context.eventName === 'workflow_dispatch') {
@@ -265,10 +306,9 @@ jobs:
                 const { data: closedPrs } = await github.rest.pulls.list({
                   ...context.repo,
                   state: 'closed',
-                  base: 'main',
                   sort: 'updated',
                   direction: 'desc',
-                  per_page: 20,
+                  per_page: RECENT_SCAN_PER_PAGE,
                 });
                 for (const pr of closedPrs) {
                   collect(pr);
@@ -282,6 +322,7 @@ jobs:
               }
               if (context.sha) shaSet.add(context.sha);
 
+              const seenCommitPrNumbers = new Set();
               const fetchAssociated = async (sha) => {
                 const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
                   ...context.repo,
@@ -289,6 +330,7 @@ jobs:
                   per_page: 20,
                 });
                 for (const pr of prs) {
+                  if (pr && pr.number) seenCommitPrNumbers.add(pr.number);
                   collect(pr);
                 }
               };
@@ -300,28 +342,86 @@ jobs:
               // Guard against brief GitHub commit->PR indexing lag immediately after merge.
               const headMsg = String((context.payload.head_commit && context.payload.head_commit.message) || '');
               const match = headMsg.match(/^Merge pull request #([1-9][0-9]*)\b/m) || headMsg.match(/\(#([1-9][0-9]*)\)(?:\s|$)/);
-              if (byNumber.size === 0 && match && context.sha) {
+              const headPrNumber = match ? Number(match[1]) : null;
+              if (headPrNumber && !seenCommitPrNumbers.has(headPrNumber) && context.sha) {
                 await new Promise((resolve) => setTimeout(resolve, 3000));
                 await fetchAssociated(context.sha);
-                if (byNumber.size === 0) {
+                if (!seenCommitPrNumbers.has(headPrNumber)) {
                   try {
                     const { data: pr } = await github.rest.pulls.get({
                       ...context.repo,
-                      pull_number: Number(match[1]),
+                      pull_number: headPrNumber,
                     });
                     if (pr.merge_commit_sha === context.sha) {
+                      seenCommitPrNumbers.add(pr.number);
                       collect(pr);
                     }
                   } catch (err) {
-                    core.info(`Fallback pulls.get(#${match[1]}) skipped: ${err.message}`);
+                    core.info(`Fallback pulls.get(#${headPrNumber}) skipped: ${err.message}`);
                   }
                 }
               }
+
+              // Reconcile recently merged PRs so rapid merge bursts (evicted from single pending queue) self-heal.
+              const cutoffMs = Date.now() - PUSH_MERGED_LOOKBACK_MS;
+              const { data: recentClosedPrs } = await github.rest.pulls.list({
+                ...context.repo,
+                state: 'closed',
+                sort: 'updated',
+                direction: 'desc',
+                per_page: RECENT_SCAN_PER_PAGE,
+              });
+              for (const pr of recentClosedPrs) {
+                const mergedMs = pr && pr.merged_at ? Date.parse(pr.merged_at) : NaN;
+                if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs) continue;
+                collect(pr);
+              }
             }
 
-            const ordered = Array.from(byNumber.values()).sort((a, b) => a.number - b.number);
-            if (ordered.length === 0) {
+            // Only credit PRs whose merge commit is already contained in the branch being credited,
+            // so a PR merged into dev is not credited on main before dev is promoted (and vice versa).
+            for (const pr of Array.from(byNumber.values())) {
+              const mergeSha = pr.merge_commit_sha;
+              let contained = false;
+              if (mergeSha) {
+                try {
+                  const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                    ...context.repo,
+                    basehead: `${mergeSha}...${pushedBranch}`,
+                  });
+                  contained = cmp.status === 'ahead' || cmp.status === 'identical';
+                } catch (err) {
+                  core.warning(`Could not check whether #${pr.number} is on ${pushedBranch}: ${err.message}`);
+                }
+              }
+              if (!contained) {
+                core.info(`Skipping #${pr.number}: its merge commit is not on ${pushedBranch}.`);
+                byNumber.delete(pr.number);
+              }
+            }
+
+            if (byNumber.size === 0) {
               core.info('No eligible merged external PRs to credit.');
+              core.setOutput('has_candidates', 'false');
+              return;
+            }
+
+            let existingKeys = new Set();
+            try {
+              existingKeys = await loadExistingCreditKeys();
+            } catch (err) {
+              core.warning(`Pre-filter load of config/contributors.toml failed, falling back to full check: ${err.message}`);
+            }
+
+            const ordered = Array.from(byNumber.values())
+              .filter((pr) => !existingKeys.has(`${pr.user.login.toLowerCase()}:#${pr.number}`))
+              .sort((a, b) => {
+                const diff = Date.parse(a.merged_at) - Date.parse(b.merged_at);
+                return (Number.isFinite(diff) && diff !== 0) ? diff : (a.number - b.number);
+              });
+
+            if (ordered.length === 0) {
+              core.info(`All ${byNumber.size} eligible merged PR(s) are already credited in config/contributors.toml.`);
               core.setOutput('has_candidates', 'false');
               return;
             }
@@ -351,14 +451,14 @@ jobs:
 
             const outPath = path.join(process.env.RUNNER_TEMP, 'credit-merged-prs.json');
             fs.writeFileSync(outPath, JSON.stringify(records));
-            core.info(`Discovered ${records.length} candidate merged PR(s): ${records.map((r) => '#' + r.number).join(', ')}`);
+            core.info(`Discovered ${records.length} uncredited merged PR(s): ${records.map((r) => '#' + r.number).join(', ')}`);
             core.setOutput('has_candidates', 'true');
 
-      - name: Checkout trusted main branch
+      - name: Checkout trusted pushed branch
         if: steps.discover.outputs.has_candidates == 'true'
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref_name }}
 
       - name: Set up Python 3.12
         if: steps.discover.outputs.has_candidates == 'true'
@@ -366,15 +466,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Commit contributor credit to main
+      - name: Commit contributor credit to the pushed branch
         if: steps.discover.outputs.has_candidates == 'true'
+        env:
+          TARGET_BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          case "$TARGET_BRANCH" in
+            main|dev) ;;
+            *) echo "[ERROR] Refusing to credit on branch '$TARGET_BRANCH' (expected main or dev)." >&2; exit 1 ;;
+          esac
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          fetch_main() {
-            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          fetch_target() {
+            git fetch --no-tags origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
           }
 
           prepare_credit() {
@@ -433,18 +539,18 @@ jobs:
             fi
           }
 
-          fetch_main
-          git checkout -B main origin/main
-          git reset --hard origin/main
+          fetch_target
+          git checkout -B "$TARGET_BRANCH" origin/${TARGET_BRANCH}
+          git reset --hard origin/${TARGET_BRANCH}
           prepare_credit
 
           for attempt in 1 2 3 4 5; do
-            if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
+            if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/${TARGET_BRANCH})" ]; then
               echo "No contributor changes to push."
               exit 0
             fi
 
-            if git push origin HEAD:refs/heads/main; then
+            if git push origin HEAD:refs/heads/${TARGET_BRANCH}; then
               echo "Pushed contributor credit update."
               exit 0
             fi
@@ -452,11 +558,11 @@ jobs:
             if [ "$attempt" -eq 5 ]; then
               break
             fi
-            echo "Push failed; fetching latest main and retrying (attempt $attempt/5)." >&2
+            echo "Push failed; fetching latest ${TARGET_BRANCH} and retrying (attempt $attempt/5)." >&2
             sleep $((attempt * 2))
-            fetch_main
-            # Reapply on the latest main to keep generated files consistent.
-            git reset --hard origin/main
+            fetch_target
+            # Reapply on the latest target branch to keep generated files consistent.
+            git reset --hard origin/${TARGET_BRANCH}
             prepare_credit
           done
 

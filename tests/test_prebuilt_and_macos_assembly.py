@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CFG_PATH = REPO_ROOT / "config/elden_config.toml"
@@ -206,7 +207,9 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             oneplus_files = (
                 "Library/LaunchAgents/org.erhai.pen.plist",
                 "Library/LaunchAgents/org.erhai.cover.plist",
+                "Library/LaunchAgents/org.erhai.touchkeyboard.plist",
                 "Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen",
+                "Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard",
                 "usr/local/bin/erhai-pen",
                 "usr/local/libexec/erhai-cover",
             )
@@ -237,6 +240,65 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             for rel in (*oneplus_files, "Library/LaunchAgents/org.erhai.osk.plist"):
                 self.assertFalse((utilities / rel).exists(), rel)
 
+    def test_install_drops_retired_userland_without_relaxing_release_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            app = "Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard"
+            agent = "Library/LaunchAgents/org.erhai.touchkeyboard.plist"
+            for rel in (app, agent):
+                path = out / "utilities/install" / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"retired")
+            # Recreate an old packer's output, leaving today's release gate intact.
+            old = tuple(p for p in PREBUILT.ELDEN_SKIP_UTILITIES if "touchkeyboard" not in p.lower())
+            dist = root / "dist"
+            with mock.patch.object(PREBUILT, "ELDEN_SKIP_UTILITIES", old), self.assertRaisesRegex(
+                ValueError, "erhaitouchkeyboard.app"
+            ):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
+            before = {p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}
+            self.assertEqual(len(PREBUILT.verify_prebuilt_dist(dist, self.cfg)), 2)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, for_install=True), [])
+            hydrated = root / "hydrated"
+            PREBUILT.hydrate_prebuilt(dist, hydrated, self.cfg)
+            self.assertEqual(before, {p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()})
+            utilities = hydrated / "utilities/install"
+            self.assertFalse((utilities / app).exists())
+            self.assertFalse((utilities / agent).exists())
+            self.assertTrue((utilities / "usr/local/bin/gop-shot").is_file())
+            (dist / PREBUILT.ARCHIVE_NAMES["userland"]).write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                PREBUILT.hydrate_prebuilt(dist, hydrated, self.cfg)
+
+    def test_retired_utility_filter_preserves_other_redlines(self) -> None:
+        app = "utilities/install/Library/Input Methods/ErhaiTouchKeyboard.app"
+        for role, name in (("boot", app + "/file"), ("userland", "other/" + app + "/file"),
+                           ("userland", app + ".copy/file"), ("userland", app + "/identity.bin"),
+                           ("userland", app + "/image.dmg")):
+            with self.subTest(role=role, path=name):
+                errors = []
+                PREBUILT._check_forbidden_path(PREBUILT.ARCHIVE_NAMES[role], name, errors, for_install=True)
+                self.assertTrue(errors)
+
+    def test_docker_validates_the_selected_center_updater_before_packing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (repo / "VERSION").write_text("1.1.0\n")
+            center = out / "center/EldenCenter.app"
+            exe = center / "Contents/MacOS/EldenCenter"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"center")
+            ota = center / PREBUILT.TOOLBOX_KIT / "tools/EldenOta/elden-ota"
+            ota.parent.mkdir(parents=True)
+            ota.write_bytes(b"legacy")
+            with mock.patch.object(PREBUILT, "check_driver_objects", return_value=[]), \
+                    mock.patch.object(PREBUILT, "toolbox_metadata", return_value={"center_bundled": True}):
+                with self.assertRaisesRegex(ValueError, "elden-ota"):
+                    PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg,
+                                           profile_name=self.profile, docker_dir=root / "factory-docker")
+
     def test_verify_rejects_incomplete_factory_toolbox(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -261,8 +323,9 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             PREBUILT.pack_prebuilt(**args)
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg), [])
             issues = PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True)
-            self.assertEqual(len(issues), 6, issues)
-            for feature in ("#46", "#48", "#50", "Wi-Fi TX recovery", "AWDL packet preparation", "hidden AWDL service"):
+            self.assertEqual(len(issues), 7, issues)
+            for feature in ("#46", "#48", "#50", "Wi-Fi TX recovery", "Wi-Fi HE peer negotiation",
+                            "AWDL packet preparation", "hidden AWDL service"):
                 self.assertIn(feature, " ".join(issues))
 
             (repo / "VERSION").write_text("1.0.0\n")
@@ -276,10 +339,17 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             audio.write_bytes(b"__ZNK17Sm8750AudioDevice8controlsEjb")
             (out / "native-kexts/Sm8750Dp/Sm8750Dp.o").write_bytes(b"elden-dp-1080p120")
             (out / "native-kexts/Sm8750Bluetooth/Sm8750Bluetooth.o").write_bytes(b"sm8750-bt-le-reconnect")
-            (out / "native-kexts/Sm8750Wifi/Sm8750Wifi.o").write_bytes(b"Sm8750WifiTxRecoveryV1")
+            wifi = out / "native-kexts/Sm8750Wifi/Sm8750Wifi.o"
+            wifi.write_bytes(b"Sm8750WifiTxRecoveryV1")
             airlink = out / "native-kexts/Sm8750AirLink"
             (airlink / "Sm8750SkywalkQueues.o").write_bytes(b"Sm8750SkywalkPacketPool")
             (airlink / "Sm8750AirLinkInterface.o").write_bytes(b"HiddenInterface")
+            with self.assertRaisesRegex(ValueError, "Wi-Fi TX recovery"):
+                PREBUILT.pack_prebuilt(**args)
+            wifi.write_bytes(b"Sm8750WifiTxRecoveryV2")
+            with self.assertRaisesRegex(ValueError, "Wi-Fi HE peer negotiation"):
+                PREBUILT.pack_prebuilt(**args)
+            wifi.write_bytes(b"Sm8750WifiTxRecoveryV2\0Sm8750WifiHePeerV1")
             PREBUILT.pack_prebuilt(**args)
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
 
@@ -303,7 +373,10 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
 
     def test_factory_debug_paths_are_blocked_across_read_boundaries(self) -> None:
         home = b"/" + b"Users/" + b"sample-build-account/"
-        for executable, tail in (("EldenKeyboard", b"libtinyasr.a(std.o)"), ("elden-init", b"provision/main.go")):
+        for executable, tail in (("EldenKeyboard", b"libtinyasr.a(std.o)"),
+                                 ("elden-kbd-worker", b"libtinyasr.a(std.o)"),
+                                 ("elden-voice-input", b"libtinyasr.a(std.o)"),
+                                 ("elden-init", b"provision/main.go")):
             with self.subTest(executable=executable):
                 data = b"\x00" * ((1 << 20) - 4) + home + tail + b"\x00"
                 issues = []

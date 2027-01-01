@@ -20,7 +20,19 @@ private final class TestMic: SpeechCapture {
 }
 
 @main struct SpeechTests {
+    @MainActor private static func waitUntil(_ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !ready() && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     @MainActor static func lifecycle() async throws {
+        for pack in SpeechPack.all {
+            let urls = pack.downloadURLs
+            precondition(urls.first?.absoluteString == "https://elden.0v0.live/downloads/tinyasr/\(pack.sha256)/\(pack.file).gz")
+            precondition(urls.dropFirst().map(\.host) == ["dkaraush.github.io", "raw.githubusercontent.com"])
+        }
         let mic = TestMic(), field = TestField()
         let speech = Dictation(prepare: { _ in }, capture: { mic }, recognize: { _, _ in
             Thread.sleep(forTimeInterval: 0.06)
@@ -33,13 +45,19 @@ private final class TestMic: SpeechCapture {
         precondition(!mic.listening && field.text.isEmpty)
         for action in ["cancel", "late", "lost", "commit"] {
             down()
-            try await Task.sleep(for: .milliseconds(230))
-            precondition(mic.listening)
+            try await waitUntil { mic.listening || !speech.active }
+            precondition(mic.listening, "\(action): expected microphone start, got \(speech.state)")
             if action == "cancel" { speech.cancel() } else { speech.release() }
             if action == "late" { speech.cancel() }
             field.focused = action != "lost"
-            try await Task.sleep(for: .milliseconds(180))
-            precondition(!mic.listening && !speech.active && field.text == (action == "commit" ? "hello" : ""))
+            if action == "late" {
+                // Cancellation is synchronous. Give the discarded result time to arrive.
+                try await Task.sleep(for: .milliseconds(180))
+            } else {
+                try await waitUntil { !speech.active }
+            }
+            precondition(!mic.listening && !speech.active && field.text == (action == "commit" ? "hello" : ""),
+                         "\(action): unexpected dictation result in \(speech.state)")
             field.focused = true
         }
         print("PASS short press, cancellation, stale result, focus loss and one commit")
@@ -59,8 +77,31 @@ private final class TestMic: SpeechCapture {
         let short = Data("hello".utf8)
         let pack = SpeechPack(file: "test", languages: [], bytes: 5, download: 5,
                               sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
-        try short.write(to: bad)
-        try pack.install(bad, root: root)
+        var attempts: [URL] = []
+        try await pack.fetch(root: root) { request in
+            let url = request.url!
+            attempts.append(url)
+            if url != pack.downloadURLs.last {
+                precondition(request.timeoutInterval == 15)
+                throw URLError(.timedOut)
+            }
+            precondition(request.timeoutInterval == URLRequest(url: url).timeoutInterval)
+            try short.write(to: bad)
+            return (bad, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        precondition(attempts == pack.downloadURLs && !FileManager.default.fileExists(atPath: bad.path))
+        for cancellation in [CancellationError(), URLError(.cancelled)] as [Error] {
+            attempts.removeAll()
+            do {
+                try await pack.fetch(root: root) { request in
+                    attempts.append(request.url!)
+                    throw cancellation
+                }
+                preconditionFailure("expected cancellation")
+            } catch is CancellationError {}
+            precondition(attempts == [pack.downloadURLs[0]])
+        }
+        print("PASS idle timeout fallback, final source defaults and no retries after cancellation")
         for bytes in ["", "world", "hello world"] {
             try Data(bytes.utf8).write(to: bad)
             do { try pack.install(bad, root: root); preconditionFailure() } catch SpeechFailure.corrupt {}

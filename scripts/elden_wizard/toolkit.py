@@ -22,6 +22,19 @@ def sync_status(host: str, *, run, dry_run: bool) -> None:
             raise FileNotFoundError("找不到 EldenStatus.app，请从解压后的 macOS Toolkit 运行向导，或先编译状态中心。")
         app = REPO_ROOT / "tools/EldenStatus/build/EldenStatus.app"
     run(["rsync", "-ac", "--delete", f"{app}/", f"{host}:/Applications/EldenStatus.app/"], dry_run=dry_run)
+    # Seal-resign with the tablet's local signing identity (if present) and kickstart the host so
+    # direct status syncs never silently drop TCC Accessibility grants (Stage 2).
+    resign_cmd = (
+        "APP=/Applications/EldenStatus.app; "
+        "CERT=$(security find-identity -v -p codesigning 2>/dev/null "
+        "| awk '/\"Elden Local Code Signing\"/{print $2; exit}'); "
+        "if [ -n \"$CERT\" ]; then "
+        "for h in \"$APP\"/Contents/Helpers/*; do [ -x \"$h\" ] && codesign --force --sign \"$CERT\" \"$h\"; done; "
+        "codesign --force --sign \"$CERT\" \"$APP\"; "
+        "fi; "
+        "launchctl kickstart -k \"gui/$(id -u)/org.elden.EldenStatus\" 2>/dev/null || true"
+    )
+    run(["ssh", host, resign_cmd], dry_run=dry_run)
 
 
 def open_toolkit_menu(host: str, *, run, dry_run: bool) -> None:

@@ -1,0 +1,1084 @@
+diff --git a/drivers/common/include/Sm8750GpuScale.h b/drivers/common/include/Sm8750GpuScale.h
+new file mode 100644
+index 0000000..9dc09ed
+--- /dev/null
++++ b/drivers/common/include/Sm8750GpuScale.h
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <SurfacePixels.h>
++class IOBufferMemoryDescriptor;
++
++// The GPU draws a frame at the size of the display's mode, for the pipes that have no scaler (DMA0 and 1, the external display's), and one
++// of a format the pipes do not read at any size.
++// Sm8750Gpu's service answers callPlatformFunction(kGpuScaleFunction, false, GpuScale *) with kIOReturnSuccess once the picture is in the
++// target; the frame itself needs no wait, as the GPU takes the two in order. kIOReturnBadArgument: such a frame it cannot draw. With any
++// other answer there is no picture yet.
++// A null request: nothing is scaled any more, and what is kept for it goes. One thread at a time.
++constexpr const char *kGpuScaleFunction = "sm8750-gpu-scale";
++
++struct GpuScale {
++  struct Box {
++    int32_t x, y, w, h;
++    bool in(uint32_t width, uint32_t height) const
++    {
++      return x >= 0 && y >= 0 && w > 0 && h > 0 && uint32_t(w) <= width && uint32_t(h) <= height && uint32_t(x) <= width - uint32_t(w) &&
++             uint32_t(y) <= height - uint32_t(h);
++    }
++  };
++  const void *surface;                 // the IOSurface, which the caller holds
++  SurfacePixels pixels;
++  uint32_t width, height;
++  Box source;                          // what is shown of it; may reach a column past an odd width, which is the last one again
++  IOBufferMemoryDescriptor *target;    // of the kernel's, gpuScaleBytes() long; held until two others were used, or the null request
++  uint32_t targetWidth, targetHeight;
++  Box destination;                     // black around it
++  uint64_t wanted, period;             // as in GpuFrame
++  uint32_t format;                     // of plain rows: 'BGRA', 'l10r', 'w30r', 'w40a', 'L565' or 'RGhA'
++};
++
++// The picture lies in the target as the compositor's own frames do: compressed, ten bits a colour. Of 'w30r' and 'w40a' it has the codes of
++// 'w30r', of the others 0 to 1023 for 0 to 1.
++constexpr SurfacePixels gpuScalePixels(uint32_t width, uint32_t height)
++{
++  return surfacePixels({0, width, height, 0, 4, 1, SurfaceCompressionAgx, 1, UINT64_MAX});
++}
++// What a surface's pixels take of it from its start on: tiles are 16 rows high.
++constexpr uint64_t gpuScaleBytes(const SurfacePixels &p, uint32_t height)
++{
++  return p.offset + (p.flagsBytes ? surfaceAlign(p.bytesPerRow * surfaceAlign(height, 16), 4096) : p.bytesPerRow * height);
++}
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
+index 1a28d59..ba527ac 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
+@@ -38,7 +38,8 @@ extern "C" A830PowerState *adreno830_power_state(void) {return __atomic_load_n(&
+ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &io,const A830PowerEnv &env,const A830PowerOps &ops)
+ {
+     if(!io.read32 || !io.write32 || !io.barrier)return kIOReturnBadArgument;
+-    if(!env.nowNs || !env.sleepUs || !env.delayUs || !env.lock || !env.unlock)return kIOReturnBadArgument;
++    if(!env.nowNs || !env.sleepUs || !env.delayUs || !env.lock || !env.unlock || !env.waitEvent || !env.wakeEvent)
++        return kIOReturnBadArgument;
+     if(!ops.lastSubmitted || !ops.retired)return kIOReturnBadArgument;
+     if(config.slumber>A830SlumberCxKeep || !config.idleMs)return kIOReturnBadArgument;
+     if(config.screenSlumber>A830SlumberCxKeep || (config.screenSlumber!=A830SlumberOff && !config.screenIdleMs))
+@@ -55,7 +56,8 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
+     phase_=A830PowerDown;refs_=access_=gxAccess_=0;
+     cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;touchPending_=false;
+     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
+-    suspended_=false;
++    suspended_=serviceWoken_=false;
++    upSince_=0;
+     targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
+     submitLevel_=submitBus_=touchLevel_=touchBus_=0;
+     initialized_=true;
+@@ -181,6 +183,20 @@ bool A830PowerState::waitStill()
+
+ /* ---- service thread --------------------------------------------------------------------------------------------- */
+
++void A830PowerState::waitService(uint64_t deadlineNs)
++{
++    const auto woken=[](void *flag) {return __atomic_load_n(static_cast<bool *>(flag),__ATOMIC_ACQUIRE);};
++    env_.waitEvent(env_.context,&serviceWoken_,woken,&serviceWoken_,deadlineNs);
++    /* Taken before the tick that follows looks at what the wake was for. */
++    (void)__atomic_exchange_n(&serviceWoken_,false,__ATOMIC_ACQ_REL);
++}
++
++void A830PowerState::wakeService()
++{
++    __atomic_store_n(&serviceWoken_,true,__ATOMIC_RELEASE);
++    env_.wakeEvent(env_.context,&serviceWoken_);
++}
++
+ void A830PowerState::noteTouch()
+ {
+     /* The screen rule: a touch on the dark display (a pocket, a sleeve) is no activity and no reason to wake the GPU. */
+@@ -526,6 +542,7 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
+     if(stats_.lastWakeUs>stats_.maxWakeUs)stats_.maxWakeUs=stats_.lastWakeUs;
+     stats_.sleptNs+=begin>sleptAt_?begin-sleptAt_:0;
+     __atomic_store_n(&lastActivity_,end,__ATOMIC_RELEASE);
++    __atomic_store_n(&upSince_,end,__ATOMIC_RELEASE);
+     idleSince_=0;
+     setPhase(A830PowerActive);
+     adreno830_status_running();
+@@ -650,104 +667,12 @@ void A830PowerState::endRecovery(bool ok,uint8_t level,uint8_t bus)
+     __atomic_store_n(&screenSlept_,false,__ATOMIC_RELEASE);   /* recovered or lost, the GPU no longer sleeps */
+     if(!ok) {markLost();return;}
+     noteVoted(level,bus);
+-    __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
++    const uint64_t up=now();
++    __atomic_store_n(&lastActivity_,up,__ATOMIC_RELEASE);
++    __atomic_store_n(&upSince_,up,__ATOMIC_RELEASE);
+     idleSince_=0;
+     __atomic_store_n(&cxOn_,true,__ATOMIC_RELEASE);
+     setPhase(A830PowerActive);
+ }
+
+ void A830PowerState::markLost() {setPhase(A830PowerLost);}
+-
+-/* ---- kernel services ---------------------------------------------------------------------------------------------- */
+-
+-#ifndef GPU_HOST_TEST
+-#include <IOKit/IOLib.h>
+-#include <IOKit/IOLocks.h>
+-#include <kern/clock.h>
+-#include <kern/sched_prim.h>
+-#include <kern/thread.h>
+-
+-namespace {
+-struct KernelPowerEnv {
+-    IOLock *lock;
+-    uint32_t woken;            /* a wake arrived since the last wait */
+-    uint32_t channel;          /* the wait event */
+-    void (*body)(void *);
+-    void *argument;
+-};
+-KernelPowerEnv gKernelEnv;
+-A830PowerEnv gKernelPowerEnv;
+-
+-uint64_t kernelNow(void *)
+-{
+-    uint64_t nanoseconds=0;
+-    absolutetime_to_nanoseconds(mach_absolute_time(),&nanoseconds);
+-    return nanoseconds;
+-}
+-void kernelSleep(void *,uint32_t us)
+-{
+-    if(us>=1000)IOSleep(us/1000);
+-    if(us%1000)IODelay(us%1000);
+-}
+-void kernelDelay(void *,uint32_t us) {IODelay(us);}
+-void kernelLock(void *context) {IOLockLock(static_cast<KernelPowerEnv *>(context)->lock);}
+-void kernelUnlock(void *context) {IOLockUnlock(static_cast<KernelPowerEnv *>(context)->lock);}
+-void kernelWait(void *context,uint64_t deadlineNs)
+-{
+-    auto *env=static_cast<KernelPowerEnv *>(context);
+-    if(__atomic_exchange_n(&env->woken,0u,__ATOMIC_ACQ_REL))return;
+-    uint64_t deadline=0;
+-    nanoseconds_to_absolutetime(deadlineNs,&deadline);
+-    assert_wait_deadline(reinterpret_cast<event_t>(&env->channel),THREAD_UNINT,deadline);
+-    /* A wake between the check above and assert_wait set the flag: do not block on it. */
+-    if(__atomic_exchange_n(&env->woken,0u,__ATOMIC_ACQ_REL)) {
+-        clear_wait(current_thread(),THREAD_AWAKENED);
+-        return;
+-    }
+-    thread_block(THREAD_CONTINUE_NULL);
+-    __atomic_store_n(&env->woken,0u,__ATOMIC_RELEASE);
+-}
+-void kernelWaitEvent(void *,const void *event,bool (*ready)(void *),void *argument,uint64_t deadlineNs)
+-{
+-    uint64_t deadline=0;
+-    if(deadlineNs)nanoseconds_to_absolutetime(deadlineNs,&deadline);
+-    if(assert_wait_deadline(event_t(const_cast<void *>(event)),THREAD_UNINT,deadline)!=THREAD_WAITING)return;
+-    if(ready(argument)) {clear_wait(current_thread(),THREAD_AWAKENED);return;}
+-    thread_block(THREAD_CONTINUE_NULL);
+-}
+-void kernelWakeEvent(void *,const void *event) {thread_wakeup(event_t(const_cast<void *>(event)));}
+-void kernelWake(void *context)
+-{
+-    auto *env=static_cast<KernelPowerEnv *>(context);
+-    __atomic_store_n(&env->woken,1u,__ATOMIC_RELEASE);
+-    thread_wakeup(reinterpret_cast<event_t>(&env->channel));
+-}
+-void kernelThreadMain(void *parameter,wait_result_t)
+-{
+-    auto *env=static_cast<KernelPowerEnv *>(parameter);
+-    env->body(env->argument);
+-}
+-IOReturn kernelStartThread(void *context,void (*body)(void *),void *argument)
+-{
+-    auto *env=static_cast<KernelPowerEnv *>(context);
+-    if(env->body)return kIOReturnBusy;   /* one service thread per boot */
+-    env->body=body;env->argument=argument;
+-    thread_t thread=nullptr;
+-    if(kernel_thread_start(kernelThreadMain,env,&thread)!=KERN_SUCCESS) {env->body=nullptr;return kIOReturnNoResources;}
+-    thread_deallocate(thread);
+-    return kIOReturnSuccess;
+-}
+-}
+-
+-extern "C" const A830PowerEnv *a830_kernel_power_env(void)
+-{
+-    if(!gKernelEnv.lock) {
+-        IOLock *lock=IOLockAlloc();
+-        if(!lock)return nullptr;
+-        gKernelEnv.lock=lock;
+-        gKernelPowerEnv={&gKernelEnv,kernelNow,kernelSleep,kernelDelay,kernelLock,kernelUnlock,kernelWait,kernelWake,
+-                         kernelStartThread,kernelWaitEvent,kernelWakeEvent};
+-    }
+-    return &gKernelPowerEnv;
+-}
+-#endif
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h
+index 5aa20f7..39413b7 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h
+@@ -17,8 +17,8 @@
+  * Other modules are reached through two injected tables, so this file depends on no other driver header:
+  *  - A830PowerIo: 32-bit MMIO in the GPU, GMU, RSCC and CX_MISC windows (byte offsets of A830Regs.h, ARCHITECTURE 0.3);
+  *  - A830PowerOps: the design-named operations of the other modules (each member says which one it is bound to).
+- * Kernel services (time, sleep, the power mutex, the service thread event) come through A830PowerEnv; the kernel
+- * implementation is a830_kernel_power_env(), host tests drive a virtual clock.
++ * Kernel services (time, sleep, the power mutex, event waits) come through A830PowerEnv, which the orchestrator fills;
++ * host tests drive a virtual clock.
+  *
+  * Concurrency. One mutex (env lock) serializes every power transition, every DCVS vote and the recovery. Submitters
+  * hold an activity reference (acquire/release) while they touch the ring or GX registers; slumber starts only when no
+@@ -39,8 +39,7 @@ struct A830PowerIo {
+ };
+
+ /* Kernel services. nowNs is monotonic; sleepUs may block (thread context); delayUs spins; lock/unlock is the power
+- * mutex (sleepable); wait blocks the service thread until wake() or the absolute deadline; wake is interrupt-safe;
+- * startThread starts the one service thread (A830Dcvs::run). waitEvent blocks (thread context) until wakeEvent(event), ready(argument)
++ * mutex (sleepable); startThread starts the one service thread (A830Dcvs::run). waitEvent blocks (thread context) until wakeEvent(event), ready(argument)
+  * or deadline_ns (0: none); ready is looked at once the wait is armed, so a wake between the caller's look and the block is not lost.
+  * wakeEvent is interrupt-safe. */
+ struct A830PowerEnv {
+@@ -50,8 +49,6 @@ struct A830PowerEnv {
+     void (*delayUs)(void *context,uint32_t us);
+     void (*lock)(void *context);
+     void (*unlock)(void *context);
+-    void (*wait)(void *context,uint64_t deadline_ns);
+-    void (*wake)(void *context);
+     IOReturn (*startThread)(void *context,void (*body)(void *argument),void *argument);
+     void (*waitEvent)(void *context,const void *event,bool (*ready)(void *argument),void *argument,uint64_t deadline_ns);
+     void (*wakeEvent)(void *context,const void *event);
+@@ -205,6 +202,9 @@ public:
+
+     /* Service thread: idle -> slumber, touch pre-wake, IFPC switch, the screen rule. Returns the next deadline it needs (ns). */
+     uint64_t tick(uint64_t now);
++    /* The service thread between two ticks: until wakeService() (any context) or deadlineNs. A wake that came during the tick counts. */
++    void waitService(uint64_t deadlineNs);
++    void wakeService();
+     void noteTouch();                       /* a touch was seen (service thread, from the DCVS touch sampler) */
+     /* The display's power as the DCVS service thread read it (pagani_screen_state bit 0) at `now`; ignored without
+      * config.screenSlumber. screenSlept: the GPU sleeps and the display was off when it went to sleep (the display coming back
+@@ -268,6 +268,7 @@ public:
+     uint32_t holders() const {return __atomic_load_n(&refs_,__ATOMIC_SEQ_CST);}
+     bool registerAccessInProgress() const {return __atomic_load_n(&access_,__ATOMIC_SEQ_CST)!=0;}
+     uint64_t lastActivityNs() const {return __atomic_load_n(&lastActivity_,__ATOMIC_ACQUIRE);}
++    uint64_t upSince() const {return __atomic_load_n(&upSince_,__ATOMIC_ACQUIRE);}   /* the last wake or recovery ended then */
+     const A830PowerStats &stats() const {return stats_;}
+     const A830PowerConfig &config() const {return config_;}
+     const A830RsccSnap &lastRsccSnap() const {return lastRsccSnap_;}
+@@ -311,7 +312,8 @@ private:
+     uint8_t phase_=A830PowerDown;
+     uint32_t refs_=0,access_=0,gxAccess_=0;
+     uint32_t waiters_=0;   /* threads in waitFor; also its wait channel */
+-    uint64_t lastActivity_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0;
++    bool serviceWoken_=false;   /* since the service thread's last wait; also its wait channel */
++    uint64_t lastActivity_=0,upSince_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0;
+     uint32_t seenSubmitted_=0;
+     uint8_t targetLevel_=2,targetBus_=2,submitLevel_=0,submitBus_=0,touchLevel_=0,touchBus_=0;
+     uint8_t votedLevel_=0,votedBus_=0,slumberMode_=A830SlumberOff;
+@@ -327,9 +329,6 @@ private:
+ uint8_t A830PowerStepStage(uint16_t step);
+
+ extern "C" {
+-/* Kernel services (IOLock, IOSleep/IODelay, assert_wait_deadline/thread_block, thread_wakeup) for one service thread.
+- * Returns a static environment; nullptr when the mutex cannot be allocated. Not built in host tests. */
+-const A830PowerEnv *a830_kernel_power_env(void);
+ /* The power state the rest of the driver consults (accessBegin(false) before reading a GMU
+  * counter, which is unreadable once CX collapsed; A830Irq: ifpcActive() for the KEEPALIVE of P2). Set by
+  * A830PowerState::start(); nullptr before. */
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Recovery.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Recovery.cpp
+index 6636d14..a27c7a1 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Recovery.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Recovery.cpp
+@@ -39,7 +39,7 @@ uint16_t A830Recovery::reasonOf(uint8_t cause)
+ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &io,const A830PowerEnv &env,const A830PowerOps &ops,
+                             const A830RecoveryOps &recoveryOps,A830PowerState *power)
+ {
+-    if(!power || !io.read32 || !io.write32 || !io.barrier || !env.nowNs || !env.sleepUs || !env.wake)return kIOReturnBadArgument;
++    if(!power || !io.read32 || !io.write32 || !io.barrier || !env.nowNs || !env.sleepUs)return kIOReturnBadArgument;
+     if(!ops.gmuForceOff || !ops.gmuStart || !ops.cpStart || !ops.secureResume || !ops.lastSubmitted || !ops.retired)
+         return kIOReturnBadArgument;
+     if(!recoveryOps.gate || !recoveryOps.plan)return kIOReturnBadArgument;
+@@ -75,7 +75,7 @@ void A830Recovery::report(uint8_t cause,uint64_t detail)
+     }
+     __atomic_store_n(&pendingDetail_,detail,__ATOMIC_RELAXED);
+     __atomic_store_n(&pendingCause_,cause,__ATOMIC_RELEASE);
+-    env_.wake(env_.context);
++    power_->wakeService();
+ }
+
+ IOReturn A830Recovery::runPending()
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h
+index dfb5b73..cb2f1fc 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h
+@@ -1635,6 +1635,7 @@ A830_STATIC_ASSERT(PKX110_PANEL_FRAME_BYTES == 0xC3F000u && PKX110_SCANOUT_BUF(2
+ #define A8XX_CP_BLIT_OP_SCALE           3u
+ #define A8XX_EVENT_CCU_CLEAN_COLOR      0x21u          /* vgt_event_type（A7XX 起） */
+ #define A8XX_GRAS_A2D_BLT_CNTL          0x08500u
++#define A8XX_GRAS_A2D_SRC_XMIN          0x08501u       /* XMIN, XMAX, YMIN, YMAX: the first and the last pixel, << 8 */
+ #define A8XX_GRAS_A2D_DEST_TL           0x08505u       /* a6xx_reg_xy：X [13:0]，Y [29:16] */
+ #define A8XX_GRAS_A2D_DEST_BR           0x08506u
+ #define A8XX_RB_CCU_CACHE_CNTL          0x088E5u       /* COLOR_OFFSET [13:0]>>12、COLOR_CACHE_SIZE [15:14]、DEPTH_OFFSET [29:16]>>12、DEPTH_CACHE_SIZE [31:30] */
+@@ -1643,10 +1644,25 @@ A830_STATIC_ASSERT(PKX110_PANEL_FRAME_BYTES == 0xC3F000u && PKX110_SCANOUT_BUF(2
+ #define A8XX_RB_A2D_DEST_BUFFER_INFO    0x08C17u       /* COLOR_FORMAT [7:0]、TILE_MODE [9:8]、COLOR_SWAP [11:10] */
+ #define A8XX_RB_A2D_DEST_BUFFER_BASE    0x08C18u       /* reg64，64 字节对齐 */
+ #define A8XX_RB_A2D_DEST_BUFFER_PITCH   0x08C1Au       /* 字节 >> 6；单行缓冲为 0 */
++#define A8XX_RB_A2D_DEST_FLAG_BUFFER_BASE 0x08C20u     /* reg64, then the pitch: a row's bytes >> 6 [10:0], all bytes >> 9 [28:11] */
+ #define A8XX_RB_A2D_CLEAR_COLOR_DW0     0x08C2Cu       /* DW0..DW3 */
+ #define A8XX_SP_A2D_OUTPUT_INFO         0x0A9BFu       /* HALF [0]、IFMT_TYPE [2:1]、COLOR_FORMAT [10:3]、SRGB [11]、MASK [15:12] */
++#define A8XX_TPL1_A2D_SRC_TEXTURE_INFO  0x0B2C0u       /* then WIDTH [14:0] HEIGHT [29:15], reg64 BASE, a row's bytes << 3 */
++#define A8XX_TPL1_A2D_SRC_FLAG_BASE     0x0B2CAu       /* reg64, then the pitch, as the destination's */
+ #define A8XX_TPL1_A2D_BLT_CNTL          0x0B2D2u       /* RAW_COPY [0]、TYPE [31:29] */
+ #define A8XX_FMT6_32_UINT               0x4Bu          /* a6xx_enums.xml */
++#define A8XX_FMT6_5_6_5_UNORM           0x0Eu
++#define A8XX_FMT6_8_8_8_8_UNORM         0x30u
++#define A8XX_FMT6_10_10_10_2_UNORM      0x36u          /* as a texture; as a destination: _DEST */
++#define A8XX_FMT6_10_10_10_2_UNORM_DEST 0x37u
++#define A8XX_FMT6_16_16_16_16_UNORM     0x60u
++#define A8XX_FMT6_16_16_16_16_FLOAT     0x62u
++#define A8XX_R2D_FLOAT16                3u
++#define A8XX_OUTPUT_IFMT_2D_FLOAT       0u
++#define A8XX_A2D_BUFFER_UBWC            (3u << 8 | 1u << 12)   /* TILE_MODE TILE6_3, FLAGS */
++#define A8XX_A2D_BUFFER_BGRA            (1u << 10)     /* COLOR_SWAP WXYZ: blue lowest, red above green */
++#define A8XX_A2D_SRC_LINEAR             (1u << 16 | 1u << 20 | 1u << 22)   /* FILTER; the other two Turnip always sets (r2d_src) */
++#define A8XX_A2D_BLT_CNTL_SOLID         (1u << 7)
+ #define A8XX_R2D_INT32                  7u
+ #define A8XX_OUTPUT_IFMT_2D_UINT        2u
+ #define A8XX_TEX_2D                     1u
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Suspend.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Suspend.h
+index 8606241..423ab89 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Suspend.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Suspend.h
+@@ -11,11 +11,8 @@
+  *      sleep that drops the GMU's own GX, CX and DDR votes through the GPU's RSC, GBIF halt, the CX power-off). The GPU then
+  *      stays asleep: no submission, touch, screen or IFPC wake until step 4 (A830PowerState::suspend).
+  *   2. the platform sleep action (IOCPUSleepKernel's PreSleep, after every driver of the power tree acknowledged its kOff): the
+- *      host votes, under the DRV-2 lock (Sm8750RpmhWriteActive): the DDR (SH0, MC0, ACV)
+- *      to the keepalive minimum, or to the display's need while the panel is still scanning out, then CX and MX to railVlvl
+- *      (0: hlvl 0, the votes gone; never below what the lit panel needs while it scans, A830PanelCxVlvl and A830HostMxVlvl; never above
+- *      what is held). These host votes are the only HLOS votes for CX, MX and the DDR on this system, which is why they wait for
+- *      PreSleep and why the rails go to 0 only on request. CN0 stays (the CPU's config-NoC keepalive; only a SLEEP set drops it).
++ *      the host votes stay up until scanout has stopped and both display bandwidth votes are clear.
++ *      Then park DDR and lower CX/MX to the configured Elden rail levels under the DRV-2 lock.
+  *   3. the platform wake action (PostResume, before any driver's kOn): the rails back to what was held, then the DDR.
+  *   4. kOn: the votes again if step 3 did not run or failed, the gate open and, with eagerWake, the GPU woken at once (its first
+  *      frame then waits for nothing; the wake's time is reported against wakeBoundMs).
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Scale.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Scale.h
+new file mode 100644
+index 0000000..d92f18c
+--- /dev/null
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Scale.h
+@@ -0,0 +1,151 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef ADRENO830_SCALE_H
++#define ADRENO830_SCALE_H
++#include "A830Regs.h"
++#include "AdrenoPM4.h"
++#include "GpuDevice.h"
++#include "Sm8750GpuScale.h"
++#include <IOKit/IOBufferMemoryDescriptor.h>
++
++/* The source's part of A8XX_TPL1_A2D_SRC_TEXTURE_INFO, 0 for a format that is not drawn. Compressed pixels are SurfacePixels.h's; of plain
++ * rows only half floats have red first. Of 'w40a' the ten bits are the top ones of sixteen, which the engine reads as their share of 65535:
++ * from the code 512 on that is one below. */
++inline uint32_t adreno830ScaleSource(const GpuScale &r)
++{
++    if(r.pixels.flagsBytesPerRow)return A8XX_FMT6_10_10_10_2_UNORM|A8XX_A2D_BUFFER_UBWC;
++    switch(r.format) {
++    case 0x42475241:return A8XX_FMT6_8_8_8_8_UNORM|A8XX_A2D_BUFFER_BGRA;       /* 'BGRA' */
++    case 0x6c313072:                                                           /* 'l10r' */
++    case 0x77333072:return A8XX_FMT6_10_10_10_2_UNORM|A8XX_A2D_BUFFER_BGRA;    /* 'w30r' */
++    case 0x77343061:return A8XX_FMT6_16_16_16_16_UNORM|A8XX_A2D_BUFFER_BGRA;   /* 'w40a' */
++    case 0x4c353635:return A8XX_FMT6_5_6_5_UNORM|A8XX_A2D_BUFFER_BGRA;         /* 'L565' */
++    case 0x52476841:return A8XX_FMT6_16_16_16_16_FLOAT;                        /* 'RGhA' */
++    default:return 0;
++    }
++}
++/* What Turnip's vkCmdBlitImage with a linear filter gives the 2D engine (tu_clear_blit.cc: r2d_setup_common, r2d_src, r2d_dst, r2d_run). The
++ * filter works on the encoded values, as the scaler of the panel's pipes does: the engine is told of no sRGB curve to undo. Returns the
++ * number of words. */
++enum : size_t {Adreno830ScaleWords=128};               /* room for all of it */
++inline size_t adreno830ScaleWords(const GpuScale &r,uint64_t from,uint64_t to,uint32_t *out)
++{
++    const SurfacePixels &in=r.pixels,made=gpuScalePixels(r.targetWidth,r.targetHeight);
++    constexpr uint32_t control=A8XX_A2D_BLT_CNTL(A8XX_FMT6_10_10_10_2_UNORM_DEST,A8XX_R2D_FLOAT16);
++    size_t count=0;
++    const auto packet=[&](auto header,uint32_t what,auto... words) {
++        const uint32_t all[]={0,uint32_t(words)...};
++        header(what,uint32_t(sizeof...(words)),&out[count]);
++        for(size_t i=1;i<=sizeof...(words);++i)out[count+i]=all[i];
++        count+=1+sizeof...(words);
++    };
++    const auto op=[&](uint32_t opcode,auto... payload) {packet(AdrenoPM4Type7,opcode,payload...);};
++    const auto reg=[&](uint32_t first,auto... values) {packet(AdrenoPM4Type4,first,values...);};
++    const auto flags=[&](uint32_t first,uint64_t base,const SurfacePixels &p) {
++        const uint64_t at=p.flagsBytes?base+p.offset-p.flagsBytes:0;
++        reg(first,at,at>>32,p.flagsBytesPerRow>>6|uint32_t(p.flagsBytes>>9)<<11);
++    };
++    const auto draw=[&](uint32_t how,const GpuScale::Box &box) {
++        reg(A8XX_RB_A2D_BLT_CNTL,how);
++        reg(A8XX_GRAS_A2D_BLT_CNTL,how);
++        reg(A8XX_GRAS_A2D_DEST_TL,A8XX_REG_XY(box.x,box.y),A8XX_REG_XY(box.x+box.w-1,box.y+box.h-1));
++        op(A8XX_PM4_CP_WAIT_FOR_IDLE);
++        op(A8XX_PM4_CP_BLIT,A8XX_CP_BLIT_OP_SCALE);
++        op(A8XX_PM4_CP_WAIT_FOR_IDLE);
++    };
++    op(A8XX_PM4_CP_THREAD_CONTROL,A8XX_CP_THREAD_SYNC|A8XX_CP_THREAD_BR);
++    op(A8XX_PM4_CP_EVENT_WRITE7,A8XX_EVENT_CCU_CLEAN_COLOR);
++    op(A8XX_PM4_CP_EVENT_WRITE7,A8XX_EVENT_CCU_INVALIDATE_COLOR);
++    op(A8XX_PM4_CP_WAIT_FOR_IDLE);
++    reg(A8XX_RB_CCU_CACHE_CNTL,A830_RB_CCU_CACHE_CNTL_SYSMEM);
++    reg(A8XX_RB_A2D_PIXEL_CNTL,0);
++    reg(A8XX_TPL1_A2D_BLT_CNTL,A8XX_TPL1_A2D_BLT_CNTL_TYPE(A8XX_TEX_2D));
++    reg(A8XX_SP_A2D_OUTPUT_INFO,A8XX_SP_A2D_OUTPUT_INFO_VALUE(A8XX_OUTPUT_IFMT_2D_FLOAT,A8XX_FMT6_16_16_16_16_FLOAT));
++    const uint64_t source=from+in.offset,target=to+made.offset;
++    reg(A8XX_RB_A2D_DEST_BUFFER_INFO,A8XX_FMT6_10_10_10_2_UNORM_DEST|A8XX_A2D_BUFFER_UBWC,target,target>>32,made.bytesPerRow>>6);
++    flags(A8XX_RB_A2D_DEST_FLAG_BUFFER_BASE,to,made);
++    if(uint32_t(r.destination.w)!=r.targetWidth || uint32_t(r.destination.h)!=r.targetHeight) {
++        reg(A8XX_RB_A2D_CLEAR_COLOR_DW0,0,0,0,0);
++        draw(control,{0,0,int32_t(r.targetWidth),int32_t(r.targetHeight)});
++    }
++    reg(A8XX_TPL1_A2D_SRC_TEXTURE_INFO,A8XX_A2D_SRC_LINEAR|adreno830ScaleSource(r),r.width|r.height<<15,source,source>>32,in.bytesPerRow<<3);
++    flags(A8XX_TPL1_A2D_SRC_FLAG_BASE,from,in);
++    const GpuScale::Box &s=r.source;
++    reg(A8XX_GRAS_A2D_SRC_XMIN,s.x<<8,(s.x+s.w-1)<<8,s.y<<8,(s.y+s.h-1)<<8);
++    draw(control&~A8XX_A2D_BLT_CNTL_SOLID,r.destination);
++    op(A8XX_PM4_CP_EVENT_WRITE7,A8XX_EVENT_CCU_CLEAN_COLOR);
++    return count;
++}
++
++/* The one who scales is a client of the device like any program. Its jobs go to the desktop's ring, behind the compositor's. */
++class Adreno830Scaler final {
++    struct Target {IOBufferMemoryDescriptor *memory;GpuBoCreated bo;};
++    GpuDevice *device_=nullptr;
++    GpuConnection *connection_=nullptr;
++    GpuQueueCreated queue_{};
++    GpuBoCreated words_{};
++    Target targets_[2]={};                             /* the display draws into two in turn */
++    unsigned next_=0;
++
++    /* The target's address for the GPU, whose pages it keeps while the display uses it. */
++    IOReturn reach(IOBufferMemoryDescriptor *memory,uint64_t bytes,uint64_t *iova)
++    {
++        for(const Target &t:targets_)if(t.memory==memory) {*iova=t.bo.iova;return kIOReturnSuccess;}
++        Target &t=targets_[next_];
++        next_^=1;
++        drop(t);
++        const IOReturn status=device_->createBo(connection_,kernel_task,{reinterpret_cast<uint64_t>(memory->getBytesNoCopy()),bytes,GpuBoPages,0},&t.bo);
++        if(status)return status;
++        memory->retain();
++        t.memory=memory;*iova=t.bo.iova;
++        return kIOReturnSuccess;
++    }
++    void drop(Target &t)
++    {
++        if(!t.memory)return;
++        device_->closeHandle(connection_,t.bo.handle);
++        t.memory->release();
++        t={};
++    }
++public:
++    bool ready() const {return connection_;}
++    /* The connection is the scaler's from here on: one of a render server. */
++    IOReturn start(GpuDevice *device,GpuConnection *connection)
++    {
++        device_=device;connection_=connection;
++        IOReturn status=device->createQueue(connection,&queue_);
++        if(!status)status=device->createBo(connection,kernel_task,{0,GpuPageSize,GpuBoNew,GpuBoCached|GpuBoGpuReadOnly},&words_);
++        if(status)stop();
++        return status;
++    }
++    void stop()
++    {
++        if(!connection_)return;
++        for(Target &t:targets_)drop(t);
++        device_->close(connection_);
++        device_->forget(connection_);
++        connection_=nullptr;
++    }
++    /* surface: with a reference for the device, and its memory. Returns when the GPU is done: nobody but the CPU then has the words. */
++    IOReturn draw(const GpuScale &r,void *surface,IOMemoryDescriptor *memory,uint64_t offset,uint64_t bytes)
++    {
++        GpuBoCreated source{};
++        IOReturn status=device_->useSurface(connection_,surface,memory,offset,bytes,&source);
++        if(status)return status;
++        uint64_t target=0,value=0;
++        /* Past the edge the sampler clamps, as every linear filter at a picture's border relies on. */
++        status=adreno830ScaleSource(r) && r.source.in(r.width+(r.width&1),r.height) && r.destination.in(r.targetWidth,r.targetHeight) && gpuScaleBytes(r.pixels,r.height)<=bytes?
++            reach(r.target,gpuScaleBytes(gpuScalePixels(r.targetWidth,r.targetHeight),r.targetHeight),&target):kIOReturnBadArgument;
++        if(!status) {
++            const size_t words=adreno830ScaleWords(r,source.iova,target,reinterpret_cast<uint32_t *>(words_.cpu));
++            const struct {GpuSubmit job;GpuIb ib;GpuSurfaceUse use;} request={{queue_.handle,1,1,0,0},{words_.iova,uint32_t(words),GpuIbBegins},
++                {source.handle,GpuSurfaceRead,0}};
++            status=device_->submit(connection_,&request,sizeof request,&value);
++        }
++        device_->closeHandle(connection_,source.handle);   /* the job has the surface */
++        const struct {GpuWait wait;GpuPoint point;} done={{UINT64_MAX,1,0},{queue_.handle,value}};
++        if(!status)status=device_->wait(connection_,&done,sizeof done);
++        /* Skipped: it hung the GPU, or there was no memory for the surface. */
++        return !status && connection_->slots.load(queue_.fault_slot)==value?kIOReturnIOError:status;
++    }
++};
++#endif
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+index fb7f275..8038908 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+@@ -155,7 +155,6 @@ struct Adreno830Device {
+     A830Dcvs dcvs;
+     Sm8750TsensIo tsens_io;
+     void *power_mutex;
+-    char power_event;
+     bool power_bound;
+ };
+
+@@ -857,13 +856,6 @@ void envSleepUs(void *,uint32_t us) {os().sleep_us(us);}
+ void envDelayUs(void *,uint32_t us) {os().delay_us(us);}
+ void envLock(void *) {os().mutex_lock(g830.power_mutex);}
+ void envUnlock(void *) {os().mutex_unlock(g830.power_mutex);}
+-void envWait(void *,uint64_t deadline_ns)
+-{
+-    const uint64_t now=nowUs()*1000;
+-    const uint64_t us=deadline_ns>now?(deadline_ns-now+999)/1000:1;
+-    os().wait(&g830.power_event,uint32_t(us>4000000000ull?4000000000ull:us));
+-}
+-void envWake(void *) {os().wake(&g830.power_event);}
+ void envWaitEvent(void *,const void *event,bool (*ready)(void *),void *argument,uint64_t deadline_ns)
+ {
+     os().wait_until(event,ready,argument,deadline_ns/1000);
+@@ -2147,7 +2139,7 @@ void bindPower(Adreno830Device *d)
+     d->power_bound=true;
+     d->power_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
+     d->power_win={nullptr,powerWinRead,powerWinWrite,powerWinBarrier};
+-    d->power_env={nullptr,envNowNs,envSleepUs,envDelayUs,envLock,envUnlock,envWait,envWake,envStartThread,envWaitEvent,envWakeEvent};
++    d->power_env={nullptr,envNowNs,envSleepUs,envDelayUs,envLock,envUnlock,envStartThread,envWaitEvent,envWakeEvent};
+     d->power_ops={nullptr,opCxPowerOn,opCxPowerOff,opSmmuRestore,opCxTimerSeed,opGmuStart,opGmuForceOff,opRsccSleep,opOobSet,
+                   opOobClear,opHfiSend,opCpStart,opSecureResume,opIrqEnable,opLastSubmitted,opRetired,opPrepareCxCollapse,
+                   opCxLostFound,opGxSupply};
+@@ -2446,7 +2438,7 @@ extern "C" int32_t adreno830_suspend_gpu(A830SuspendReport *report)
+     return result;
+ }
+
+-/* Step 2 (PreSleep): the DDR to the keepalive minimum or the display's need, then the rails (A830Suspend.h). Only with the GPU
++/* Step 2 (PreSleep): keep the votes while a display still needs bandwidth, otherwise park (A830Suspend.h). Only with the GPU
+  * suspended; a failure puts back what went down. */
+ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConfig *config,A830SuspendReport *report)
+ {
+@@ -2458,7 +2450,9 @@ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConf
+     const uint64_t begin=nowUs();
+     reportVotes(r,false);
+     gSaved={true,h.mx_hlvl,h.cx_hlvl};
+-    int rc=Sm8750Bandwidth().park(scanout!=A830ScanoutStopped);
++    // Keep Elden's scanout fence as well as the two display votes. A cancelled sleep
++    // can leave the external link live even after the internal panel stopped.
++    int rc=scanout==A830ScanoutStopped?Sm8750Bandwidth().park():Sm8750RpmhBusy;
+     if(!rc && (h.held&Sm8750RpmhHeldRails)) {
+         const uint32_t mx=A830SuspendRailHlvl(h.res->mx.vlvl,h.res->mx.count,h.mx_hlvl,
+                                               A830SuspendRailVlvl(config->railVlvl,scanout,A830HostMxVlvl));
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.cpp
+index 12882ed..7a0b248 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.cpp
+@@ -85,7 +85,7 @@ bool Sm8750BandwidthVotes::nextLocked(uint64_t now,Sm8750BandwidthRate *send)
+ {
+     if(state_==Boot)return false;
+     if(state_==Running)lookLocked(now);
+-    *send=state_==Parked?parked_:vote_;
++    *send=state_==Parked?Sm8750BandwidthRate{}:vote_;
+     return !sent_valid_ || !(*send==report_.sent);
+ }
+ int Sm8750BandwidthVotes::settle()
+@@ -129,15 +129,10 @@ int Sm8750BandwidthVotes::change(State state)
+     }
+     return settle();
+ }
+-int Sm8750BandwidthVotes::park(bool scanning)
++int Sm8750BandwidthVotes::park()
+ {
+-    if(__atomic_load_n(&state_,__ATOMIC_ACQUIRE)==Boot)return Sm8750RpmhOk;
+-    {
+-        GpuHeld held(lock_);
+-        const Sm8750BandwidthRate scanned[SM8750_BANDWIDTH_USERS]={needOf(SM8750_BANDWIDTH_DISPLAY),needOf(SM8750_BANDWIDTH_EXTERNAL)};
+-        parked_=scanning?wanted(scanned):Sm8750BandwidthRate{};
+-    }
+-    return change(Parked);
++    if(needOf(SM8750_BANDWIDTH_DISPLAY).average || needOf(SM8750_BANDWIDTH_EXTERNAL).average)return Sm8750RpmhBusy;
++    return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==Boot?int(Sm8750RpmhOk):change(Parked);
+ }
+ int Sm8750BandwidthVotes::unpark()
+ {
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.h
+index a59bd22..10aeda8 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.h
+@@ -24,8 +24,8 @@ public:
+     IOReturn start(const Sm8750RpmhIo *,const Sm8750RpmhResources *);
+     void need(unsigned user,Sm8750BandwidthRate);
+     int settle();
+-    /* A system sleep. Only what the display scans stays, and with nothing scanned the keepalive votes alone. */
+-    int park(bool scanning);
++    /* A system sleep: the keepalive votes alone. Sm8750RpmhBusy while a display still scans, in a sleep that is being cancelled. */
++    int park();
+     int unpark();
+     Sm8750BandwidthRate needOf(unsigned user) const;
+     struct Report {Sm8750BandwidthRate sent;uint32_t raised,lowered,failed;bool parked;};
+@@ -40,7 +40,7 @@ private:
+     GpuSpin lock_;                                     /* of what follows */
+     Sm8750BandwidthRate heard_[SM8750_BANDWIDTH_USERS],counted_[SM8750_BANDWIDTH_USERS];
+     uint64_t rose_[SM8750_BANDWIDTH_USERS]={};         /* since when heard_ is more than counted_; 0: it is not */
+-    Sm8750BandwidthRate vote_,parked_,high_;           /* high_: the most needed since low_since_ */
++    Sm8750BandwidthRate vote_,high_;                   /* high_: the most needed since low_since_ */
+     bool low_=false,sent_valid_=false;                 /* low_: less than vote_ is needed */
+     uint64_t low_since_=0,window_=0,hold_=0;
+     uint64_t retry_=UINT64_MAX,armed_=UINT64_MAX;      /* when a vote that failed is tried again; when later_ comes */
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/A830PowerFakes.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/A830PowerFakes.h
+index 1211102..4fcbad1 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/A830PowerFakes.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/A830PowerFakes.h
+@@ -129,26 +129,22 @@ static void ioBarrier(void *) {++gHw.barriers;}
+ static const A830PowerIo gIo={nullptr,ioRead,ioWrite,ioBarrier};
+
+ /* ---- clock, mutex, thread event ---------------------------------------------------------------------------------- */
+-struct FakeEnv {uint64_t now=1000000000ull;int locked=0;unsigned locks=0,wakes=0,waits=0,threads=0;uint64_t slept=0;};
++struct FakeEnv {uint64_t now=1000000000ull;int locked=0;unsigned locks=0,wakes=0,threads=0;uint64_t slept=0;};
+ static FakeEnv gEnv;
+ static uint64_t envNow(void *) {return gEnv.now;}
+ static void envSleep(void *,uint32_t us) {gEnv.now+=uint64_t(us)*1000;gEnv.slept+=us;}
+ static void envDelay(void *,uint32_t us) {gEnv.now+=uint64_t(us)*1000;}
+ static void envLock(void *) {if(gEnv.locked){std::fprintf(stderr,"power mutex taken twice\n");std::exit(1);}gEnv.locked=1;++gEnv.locks;}
+ static void envUnlock(void *) {if(!gEnv.locked){std::fprintf(stderr,"power mutex released twice\n");std::exit(1);}gEnv.locked=0;}
+-static void envWait(void *,uint64_t deadline) {++gEnv.waits;if(deadline>gEnv.now)gEnv.now=deadline;}
+-static void envWake(void *) {++gEnv.wakes;}
+ static IOReturn envThread(void *,void (*)(void *),void *) {++gEnv.threads;return kIOReturnSuccess;}
+ /* One thread: nothing else can make ready true, so the wait runs to its deadline. */
+ static void envWaitEvent(void *,const void *,bool (*ready)(void *),void *argument,uint64_t deadline)
+ {
+     if(!ready(argument) && deadline>gEnv.now)gEnv.now=deadline;
+ }
+-static void envWakeEvent(void *,const void *) {}
+-static const A830PowerEnv gPowerEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,envWait,envWake,nullptr,envWaitEvent,
+-                                     envWakeEvent};
+-static const A830PowerEnv gThreadEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,envWait,envWake,envThread,envWaitEvent,
+-                                      envWakeEvent};
++static void envWakeEvent(void *,const void *) {++gEnv.wakes;}
++static const A830PowerEnv gPowerEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,nullptr,envWaitEvent,envWakeEvent};
++static const A830PowerEnv gThreadEnv={nullptr,envNow,envSleep,envDelay,envLock,envUnlock,envThread,envWaitEvent,envWakeEvent};
+
+ /* ---- operations of the other modules ----------------------------------------------------------------------------- */
+ struct FakeOps {
+diff --git a/drivers/soc/gpu/tests/a830-scale.cpp b/drivers/soc/gpu/tests/a830-scale.cpp
+new file mode 100644
+index 0000000..df19e7e
+--- /dev/null
++++ b/drivers/soc/gpu/tests/a830-scale.cpp
+@@ -0,0 +1,209 @@
++/* SPDX-License-Identifier: MIT */
++/* The external display's frames drawn at the size of its mode (Adreno830Scale.h): what the 2D engine is told, behind whose jobs it runs, how
++ * a job that goes wrong ends, and what stays wired. */
++#include "GpuRig.h"
++#include "Adreno830Scale.h"
++#include <thread>
++
++struct Blit {std::map<uint32_t,uint32_t> regs;};
++/* The registers as they are at each CP_BLIT. */
++static std::vector<Blit> decode(const uint32_t *words,size_t count)
++{
++    std::vector<Blit> blits;
++    Blit now;
++    size_t at=0;
++    while(at<count) {
++        const uint32_t header=words[at],type=header>>28,n=type==4?header&0x7f:header&0x3fff;
++        const uint32_t what=type==4?header>>8&0x3ffff:header>>16&0x7f;
++        uint32_t again=0;
++        CHECK((type==4?AdrenoPM4Type4:AdrenoPM4Type7)(what,n,&again)==AdrenoPM4Success && again==header);
++        if(type==4)for(uint32_t i=0;i<n;++i)now.regs[what+i]=words[at+1+i];
++        if(type==7 && what==A8XX_PM4_CP_BLIT) {CHECK(n==1 && words[at+1]==A8XX_CP_BLIT_OP_SCALE);blits.push_back(now);}
++        at+=1+n;
++    }
++    CHECK(at==count);
++    return blits;
++}
++static uint64_t pair(const Blit &b,uint32_t reg) {return b.regs.at(reg)|uint64_t(b.regs.at(reg+1))<<32;}
++
++static void instructions()
++{
++    constexpr uint64_t from=UINT64_C(0x123450000),to=UINT64_C(0x298760000);
++    constexpr struct {uint32_t w,h,tw,th;} sizes[]={{4800,2700,3840,2160},{5120,2880,2560,1440},{6400,3600,3840,2160},{1920,1080,2560,1440}};
++    /* The source's texture word, with Mesa's a6xx_format in the low byte and bit 10 where blue comes first: '&BGA', compressed, has ten bits a
++     * colour (0x36, as a destination 0x37 through half floats), then come the formats WindowServer hands on: 'BGRA', 'l10r', 'w30r', 'w40a',
++     * 'L565' and 'RGhA'. */
++    constexpr struct {uint32_t format,bytes,info;} kinds[]={{0x26424741,0,0x511336},{0x42475241,4,0x510430},{0x6c313072,4,0x510436},
++        {0x77333072,4,0x510436},{0x77343061,8,0x510460},{0x4c353635,2,0x51040e},{0x52476841,8,0x510062}};
++    for(const auto &s:sizes)for(const auto &kind:kinds) {
++        const bool compressed=!kind.bytes;
++        const SurfacePixels in=compressed?gpuScalePixels(s.w,s.h):SurfacePixels{128,s.w*kind.bytes+64,kind.bytes,0,0},made=gpuScalePixels(s.tw,s.th);
++        GpuScale r{nullptr,in,s.w,s.h,{0,0,int(s.w),int(s.h)},nullptr,s.tw,s.th,{0,0,int(s.tw),int(s.th)},0,0,kind.format};
++        uint32_t words[Adreno830ScaleWords];
++        size_t count=adreno830ScaleWords(r,from,to,words);
++        CHECK(count<=Adreno830ScaleWords);
++        const auto whole=decode(words,count);
++        CHECK(whole.size()==1);
++        const Blit &b=whole[0];
++        CHECK(b.regs.at(0xb2c0)==kind.info && b.regs.at(0xb2c1)==(s.w|s.h<<15));
++        CHECK(pair(b,0xb2c2)==from+in.offset && b.regs.at(0xb2c4)==in.bytesPerRow*8);
++        CHECK(pair(b,0xb2ca)==(compressed?from+in.offset-in.flagsBytes:0));
++        CHECK(b.regs.at(0xb2cc)==(compressed?in.flagsBytesPerRow/64|uint32_t(in.flagsBytes/512)<<11:0));
++        CHECK(b.regs.at(0x8c17)==0x1337 && pair(b,0x8c18)==to+made.offset && b.regs.at(0x8c1a)==made.bytesPerRow/64);
++        CHECK(pair(b,0x8c20)==to && b.regs.at(0x8c22)==(made.flagsBytesPerRow/64|uint32_t(made.flagsBytes/512)<<11));
++        CHECK(b.regs.at(0x8c00)==0x3f03700 && b.regs.at(0x8500)==0x3f03700 && b.regs.at(0xa9bf)==0xf310);
++        /* All of it, from the first pixel to the last. */
++        CHECK(!b.regs.at(0x8501) && b.regs.at(0x8502)==(s.w-1)<<8 && !b.regs.at(0x8503) && b.regs.at(0x8504)==(s.h-1)<<8);
++        CHECK(!b.regs.at(0x8505) && b.regs.at(0x8506)==A8XX_REG_XY(s.tw-1,s.th-1));
++
++        r.source={16,8,int(s.w)-32,int(s.h)-16};
++        r.destination={0,90,int(s.tw),int(s.th)-180};
++        count=adreno830ScaleWords(r,from,to,words);
++        CHECK(count<=Adreno830ScaleWords);
++        const auto boxed=decode(words,count);
++        CHECK(boxed.size()==2);
++        CHECK(boxed[0].regs.at(0x8c00)==0x3f03780 && !boxed[0].regs.at(0x8505) && boxed[0].regs.at(0x8506)==A8XX_REG_XY(s.tw-1,s.th-1));
++        for(uint32_t i=0;i<4;++i)CHECK(!boxed[0].regs.at(0x8c2c+i));
++        CHECK(boxed[1].regs.at(0x8c00)==0x3f03700 && boxed[1].regs.at(0x8505)==90u<<16 && boxed[1].regs.at(0x8506)==A8XX_REG_XY(s.tw-1,s.th-91));
++        CHECK(boxed[1].regs.at(0x8501)==16<<8 && boxed[1].regs.at(0x8502)==(s.w-17)<<8 && boxed[1].regs.at(0x8503)==8<<8 &&
++            boxed[1].regs.at(0x8504)==(s.h-9)<<8);
++    }
++    /* A column past an odd width: the filter's coordinates reach it, the texture ends before it. */
++    {
++        const SurfacePixels in=gpuScalePixels(5119,2880);
++        const GpuScale r{nullptr,in,5119,2880,{0,0,5120,2880},nullptr,2560,1440,{0,0,2560,1440},0,0,0};
++        uint32_t words[Adreno830ScaleWords];
++        const auto blits=decode(words,adreno830ScaleWords(r,from,to,words));
++        CHECK(blits.size()==1 && blits[0].regs.at(0xb2c1)==(5119|2880<<15) && blits[0].regs.at(0x8502)==5119<<8);
++        CHECK(in.bytesPerRow>=5120*4);   /* and what lies there is the surface's */
++    }
++    /* The display's window for a picture is 64 MiB (DpuSmmu.h, kExternalSurfaces). */
++    CHECK(gpuScaleBytes(gpuScalePixels(5120,2880),2880)==233472+58982400);
++}
++
++/* A frame of 640 x 360, a target of 320 x 180, and the kernel's memory. */
++struct Scale {
++    Rig rig;
++    Task kernel;
++    Client compositor{rig,"compositor",true},app{rig,"app"};
++    Client opener{rig,"external display",true};
++    GpuConnection *const connection=opener.c;
++    Adreno830Scaler scaler;
++    IOSurface *frame;
++    uint32_t begins=0;
++    GpuScale request{};
++    std::vector<IOBufferMemoryDescriptor *> targets;
++    Scale()
++    {
++        kernel_task=&kernel;
++        const SurfacePixels p=gpuScalePixels(640,360);
++        frame=Rig::surface(1,gpuScaleBytes(p,360),{&compositor.task,&app.task});
++        CHECK(!scaler.start(&rig.device,std::exchange(opener.c,nullptr)) && scaler.ready());
++        request={static_cast<OSObject *>(frame),p,640,360,{0,0,640,360},target(),320,180,{0,0,320,180},0,0,0};
++        AdrenoPM4Type7(A8XX_PM4_CP_THREAD_CONTROL,1,&begins);
++    }
++    ~Scale()
++    {
++        scaler.stop();
++        rig.settle();
++        for(auto *t:targets) {CHECK(rig.device.lost() || !t->pages->wired);t->release();}
++    }
++    IOBufferMemoryDescriptor *target()
++    {
++        auto *t=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,gpuScaleBytes(gpuScalePixels(320,180),180),Page);
++        kernel.at[reinterpret_cast<uint64_t>(t->getBytesNoCopy())]=t->pages;
++        targets.push_back(t);
++        return t;
++    }
++    IOReturn draw()
++    {
++        frame->retain();
++        return scaler.draw(request,static_cast<OSObject *>(frame),frame->memory,frame->offset,frame->bytes);
++    }
++    /* meanwhile: once it waits for the GPU. */
++    template<class Meanwhile> IOReturn draw(Meanwhile meanwhile)
++    {
++        IOReturn status=kIOReturnBusy;
++        std::thread waits([&] {status=draw();});
++        while(!__atomic_load_n(&connection->slots.waiting,__ATOMIC_ACQUIRE))std::this_thread::yield();
++        meanwhile();
++        waits.join();
++        return status;
++    }
++    IOReturn drawn() {return draw([&] {rig.run();});}
++};
++
++/* Behind the job that draws the frame, be it on the same ring or, a program's, on another one, and handed over before that one ran. */
++static void order()
++{
++    for(const bool same:{true,false}) {
++        Scale s;
++        Client &writer=same?s.compositor:s.app;
++        const auto q=writer.queue();
++        writer.submit(q.handle,{{writer.ib(7)},{{writer.import(1).handle,GpuSurfaceWrite,0}}});
++        CHECK(!s.draw([&] {
++            s.rig.settle();
++            CHECK(s.rig.ran.empty() && s.rig.onRing(A830Rings::Desktop)==(same?2:0) && s.rig.onRing()==(same?2:1));
++            s.rig.run();
++        }));
++        CHECK((s.rig.ran==std::vector<uint32_t>{7,s.begins}) && s.rig.faults.empty());
++    }
++}
++
++/* Two targets in turn are brought to the GPU once. A third takes the place of the first, and stop() lets go of all. */
++static void targets()
++{
++    Scale s;
++    IOBufferMemoryDescriptor *const one=s.request.target,*const two=s.target(),*const three=s.target();
++    CHECK(!s.drawn());
++    s.request.target=two;
++    CHECK(!s.drawn());
++    const unsigned wired=one->pages->wired;
++    CHECK(wired && two->pages->wired==wired);
++    s.request.target=one;
++    CHECK(!s.drawn() && one->pages->wired==wired && two->pages->wired==wired);
++    s.request.target=three;
++    CHECK(!s.drawn());
++    s.rig.settle();
++    CHECK(!one->pages->wired && two->pages->wired==wired && three->pages->wired==wired);
++    const int pages=s.rig.pages_done;
++    s.scaler.stop();
++    s.rig.settle();
++    CHECK(!s.scaler.ready() && !two->pages->wired && !three->pages->wired && s.rig.pages_done==pages+1);
++}
++
++/* No picture, and the next one is drawn as if nothing had been: what names pixels outside the surface or the target, and a job the GPU hung in.
++ * Once the GPU is gone nobody waits for it. */
++static void endings()
++{
++    Scale s;
++    GpuScale good=s.request;
++    --s.request.pixels.bytesPerRow;s.request.pixels.offset=s.frame->bytes;
++    CHECK(s.draw()==kIOReturnBadArgument);
++    s.request=good;s.request.source.x=1;
++    CHECK(s.draw()==kIOReturnBadArgument);
++    s.request.width=639;s.request.source={0,0,640,360};   /* one column more than an odd width is not outside, two are */
++    CHECK(!s.drawn());
++    s.request.width=638;
++    CHECK(s.draw()==kIOReturnBadArgument);
++    s.request=good;s.request.destination.y=-1;
++    CHECK(s.draw()==kIOReturnBadArgument);
++    s.request=good;
++    CHECK(!s.rig.onRing() && !s.drawn());
++
++    s.rig.hang_at=s.begins;
++    CHECK(s.draw([&] {s.rig.run();s.rig.hang_at=0;s.rig.recover(true);s.rig.run();})==kIOReturnIOError);
++    CHECK(!s.drawn());
++
++    CHECK(s.draw([&] {s.rig.device.halt(true);s.rig.device.lose();})==kIOReturnAborted);
++    CHECK(s.draw()!=kIOReturnSuccess);
++}
++
++int main()
++{
++    std::setvbuf(stdout,nullptr,_IONBF,0);
++    instructions();order();targets();endings();
++    HostShutdown();
++    if(!failures)std::puts("a830 scale: ok");
++    return failures!=0;
++}
+diff --git a/drivers/soc/gpu/tests/bandwidth-votes.cpp b/drivers/soc/gpu/tests/bandwidth-votes.cpp
+index 631e160..0104cab 100644
+--- a/drivers/soc/gpu/tests/bandwidth-votes.cpp
++++ b/drivers/soc/gpu/tests/bandwidth-votes.cpp
+@@ -150,7 +150,6 @@ static void sums()
+     CHECK(!q.votes.settle() && q.votes.report().sent.average==6232000+3000000);
+     q.votes.need(SM8750_BANDWIDTH_EXTERNAL,{2458000,800000});      /* a second display adds its own, at once too */
+     CHECK(!q.votes.settle() && q.votes.report().sent.average==6232000+2458000+3000000);
+-    CHECK(!q.votes.park(true) && q.votes.report().sent.average==6232000+2458000 && !q.votes.unpark());
+     q.votes.need(SM8750_BANDWIDTH_EXTERNAL,{});
+     pass(Hold);
+     q.votes.need(9,{0,UINT32_MAX});
+@@ -167,7 +166,8 @@ static void storage()
+         q.votes.need(SM8750_BANDWIDTH_STORAGE,{0,5836800});run();
+     }
+     CHECK(sent.size()==1);
+-    CHECK(!q.votes.park(true) && (q.votes.report().sent==Rate{Panel.average,Lowest}) && !q.votes.unpark());
++    q.votes.need(SM8750_BANDWIDTH_DISPLAY,{});
++    CHECK(!q.votes.park() && (q.votes.report().sent==Rate{}) && !q.votes.unpark());
+     q.votes.need(SM8750_BANDWIDTH_STORAGE,{});pass(Hold);
+     CHECK(q.votes.report().sent.peak==Lowest);
+ }
+@@ -187,9 +187,11 @@ static void sleep()
+ {
+     Quiet q;
+     q.votes.need(SM8750_BANDWIDTH_CPU1,{0,4761*4000});
+-    CHECK(!q.votes.park(true) && (q.votes.report().sent==Rate{Panel.average,Lowest}));
+-    q.votes.need(SM8750_BANDWIDTH_DISPLAY,{});
+-    CHECK(!q.votes.park(false) && q.votes.report().parked);
++    CHECK(q.votes.park()==Sm8750RpmhBusy && !q.votes.report().parked);
++    q.votes.need(SM8750_BANDWIDTH_DISPLAY,{});q.votes.need(SM8750_BANDWIDTH_EXTERNAL,Panel);
++    CHECK(q.votes.park()==Sm8750RpmhBusy);
++    q.votes.need(SM8750_BANDWIDTH_EXTERNAL,{});
++    CHECK(!q.votes.park() && q.votes.report().parked);
+     CHECK(sent.back()[0]==0x60004001 && sent.back()[1]==0x20004001 && sent.back()[2]==0x40000000);   /* keepalive, as Linux idles them */
+     const size_t before=sent.size();
+     q.votes.need(SM8750_BANDWIDTH_CPU1,{0,Lowest});q.votes.need(SM8750_BANDWIDTH_CPU0,{0,1353*4000});
+diff --git a/drivers/soc/gpu/tests/cx-interrupt.cpp b/drivers/soc/gpu/tests/cx-interrupt.cpp
+index 1e1f862..915b93b 100644
+--- a/drivers/soc/gpu/tests/cx-interrupt.cpp
++++ b/drivers/soc/gpu/tests/cx-interrupt.cpp
+@@ -118,7 +118,7 @@ void testSlumberCxMiscMaskAndRestore()
+         [](void *c) { return static_cast<CxRig *>(c)->nowNs; },
+         [](void *c, uint32_t us) { static_cast<CxRig *>(c)->nowNs += uint64_t(us) * 1000; },
+         [](void *c, uint32_t us) { static_cast<CxRig *>(c)->nowNs += uint64_t(us) * 1000; },
+-        [](void *) {}, [](void *) {}, [](void *, uint64_t) {}, [](void *) {},
++        [](void *) {}, [](void *) {},
+         [](void *, void (*)(void *), void *) -> IOReturn { return kIOReturnSuccess; },
+         [](void *c, const void *, bool (*ready)(void *), void *a, uint64_t deadline) {
+             auto *x = static_cast<CxRig *>(c);
+diff --git a/drivers/soc/gpu/tests/gmu-cold-recovery.cpp b/drivers/soc/gpu/tests/gmu-cold-recovery.cpp
+index d127dfd..1a98ec2 100644
+--- a/drivers/soc/gpu/tests/gmu-cold-recovery.cpp
++++ b/drivers/soc/gpu/tests/gmu-cold-recovery.cpp
+@@ -234,7 +234,7 @@ struct ColdHarness {
+             [](void *c) { return static_cast<ColdHarness *>(c)->nowNs; },
+             [](void *c, uint32_t us) { static_cast<ColdHarness *>(c)->nowNs += uint64_t(us) * 1000; },
+             [](void *c, uint32_t us) { static_cast<ColdHarness *>(c)->nowNs += uint64_t(us) * 1000; },
+-            [](void *) {}, [](void *) {}, [](void *, uint64_t) {}, [](void *) {},
++            [](void *) {}, [](void *) {},
+             [](void *, void (*)(void *), void *) -> IOReturn { return kIOReturnSuccess; },
+             [](void *c, const void *, bool (*ready)(void *), void *a, uint64_t deadline) {
+                 auto *h = static_cast<ColdHarness *>(c);
+diff --git a/drivers/soc/gpu/tests/opp-policy.cpp b/drivers/soc/gpu/tests/opp-policy.cpp
+index 89dd9fd..0f2becd 100644
+--- a/drivers/soc/gpu/tests/opp-policy.cpp
++++ b/drivers/soc/gpu/tests/opp-policy.cpp
+@@ -352,6 +352,67 @@ static void testSlumberAfterFailure()
+     CHECK(power.stats().entries==entries+1 && power.phase()==A830PowerSlumber);
+ }
+
++static void testRecoveryAccounting()
++{
++    constexpr uint64_t Ms=1000000ull;
++    GovernedDesk g;
++    const auto &ns=g.dcvs.stats().levelNs;
++    gOps.during=[](const std::string &op) {if(op=="gmuStart")gEnv.now+=3*Ms;};
++
++    // Failed slumber leaves the GPU down both before and during the restart.
++    gOps.fail["rsccSleep"]=kIOReturnTimeout;
++    CHECK(g.power.enterSlumber(A830SlumberFull)==kIOReturnTimeout);
++    CHECK(g.power.phase()==A830PowerRecovering && g.recovery.pending());
++    gEnv.now+=7*Ms;
++    g.dcvs.serviceTick(gEnv.now);
++    CHECK(g.power.phase()==A830PowerActive && ns[0]==10*Ms && ns[1]==0);
++
++    // A reported HFI fault leaves the GPU active until recovery starts.
++    const uint8_t level=g.dcvs.level();
++    g.recovery.report(A830FaultHfi,0);
++    gOps.fail["gmuStart"]=kIOReturnTimeout;
++    gEnv.now+=5*Ms;
++    g.dcvs.serviceTick(gEnv.now);
++    CHECK(g.recovery.lost() && ns[level]==5*Ms && ns[0]==13*Ms);
++    gEnv.now+=2*Ms;
++    g.dcvs.serviceTick(gEnv.now);
++    CHECK(ns[level]==5*Ms && ns[0]==15*Ms);
++}
++
++/* A submission wakes the GPU before the service thread looks again. */
++static void testSubmitWakeAccounting()
++{
++    constexpr uint64_t Ms=1000000ull;
++    GovernedDesk g;
++    const auto &ns=g.dcvs.stats().levelNs;
++    CHECK(g.power.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
++    g.dcvs.serviceTick(gEnv.now);
++    const uint64_t slept=ns[0],ran=ns[1];
++    gOps.during=[](const std::string &op) {if(op=="gmuStart")gEnv.now+=3*Ms;};
++    gEnv.now+=50*Ms;
++    CHECK(g.power.acquire()==kIOReturnSuccess);
++    g.power.release();
++    gEnv.now+=5*Ms;
++    g.dcvs.serviceTick(gEnv.now);
++    CHECK(ns[0]==slept+53*Ms && ns[1]==ran+5*Ms);
++}
++
++/* Input during a tick, after the tick looked at it: the wait that follows does not sleep through it. */
++static void testWakeDuringTick()
++{
++    GovernedDesk g;
++    g.dcvs.noteSubmit();
++    g.desk.run(nullptr,60);
++    const uint64_t next=g.dcvs.serviceTick(gEnv.now);
++    CHECK(next>gEnv.now);
++    g.dcvs.noteInput();
++    const uint64_t then=gEnv.now;
++    g.power.waitService(next);
++    CHECK(gEnv.now==then);
++    g.power.waitService(next);
++    CHECK(gEnv.now==next);
++}
++
+ static void testInputPrewakeAndBoost()
+ {
+     constexpr uint64_t Ms=1000000ull;
+@@ -388,20 +449,25 @@ static void testInputPrewakeAndBoost()
+     CHECK(dcvs.level()==1);
+
+     // 2. Quiet past idleMs: enters full slumber; slumber must not schedule 16 ms touch polling.
++    const uint64_t activeBefore=dcvs.stats().levelNs[1];
+     gEnv.now+=600*Ms;
+     dcvs.serviceTick(gEnv.now);
++    CHECK(power.phase()==A830PowerSlumber);
++    CHECK(dcvs.stats().levelNs[1]==activeBefore+600*Ms && dcvs.stats().levelNs[0]==0);
+     gEnv.now+=600*Ms;
+     next=dcvs.serviceTick(gEnv.now);
+     CHECK(power.phase()==A830PowerSlumber);
+     CHECK(next>=gEnv.now+500*Ms);
+
+     // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 734 MHz before any Metal submit.
++    const uint64_t asleepBefore=dcvs.stats().levelNs[0],lowBefore=dcvs.stats().levelNs[1];
+     const uint32_t wakesSlumber=gEnv.wakes;
+     sm8750_gpu_input_boost();
+     CHECK(gEnv.wakes==wakesSlumber+1);
+     gEnv.now+=1*Ms;
+     dcvs.serviceTick(gEnv.now);
+     CHECK(power.phase()==A830PowerActive && dcvs.khz(dcvs.level())==734000);
++    CHECK(dcvs.stats().levelNs[0]==asleepBefore+Ms && dcvs.stats().levelNs[1]==lowBefore);
+
+     // 4. Thermal/external ceiling still dominates touch boost.
+     adreno830_dcvs_set_ceiling(525000);
+@@ -418,11 +484,14 @@ int main()
+     testVoteFailures();
+     testSuspendFailures();
+     testSlumberAfterFailure();
++    testRecoveryAccounting();
++    testSubmitWakeAccounting();
+     testThermalVoteRounding();
+     testWaitedWork();
+     testDisplayedFrames();
+     testIdleAndResume();
+     testIdleRace();
++    testWakeDuringTick();
+     testInputPrewakeAndBoost();
+     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
+                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "
+diff --git a/pins/turnipmetal.lock.toml b/pins/turnipmetal.lock.toml
+index d510661..430f6da 100644
+--- a/pins/turnipmetal.lock.toml
++++ b/pins/turnipmetal.lock.toml
+@@ -4,4 +4,4 @@
+
+ [source]
+ url = "https://github.com/yzddmr6/TurnipMetal.git"
+-commit = "39d81f482b9b9487c342f113470ca6cd59a47a90"
++commit = "13d1782c909ceb9c2be45ab45d6e3fd8f5826193"
+diff --git a/tests/host-tests.toml b/tests/host-tests.toml
+index 26e08b3..6a5115f 100644
+--- a/tests/host-tests.toml
++++ b/tests/host-tests.toml
+@@ -517,12 +517,12 @@ a=drivers/soc/gpu/Sm8750Gpu/adreno830
+ pm4=drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4
+ mkdir -p "$OUT/host/IOKit" "$OUT/host/libkern/c++" "$OUT/obj"
+ for h in IOKit/{IOTypes,IOReturn,IOLib,IOBufferMemoryDescriptor}.h libkern/c++/OSObject.h; do echo '#include "GpuHost.h"' > "$OUT/host/$h"; done
+-flags="-O1 -DGPU_HOST_TEST -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -I$a/tests -I$t/tests/kernel -I$t -I$t/kernel -I$t/kernel/ArmSmmu4K -Idrivers/soc/gpu -I$a -I$pm4"
++flags="-O1 -DGPU_HOST_TEST -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -I$a/tests -I$t/tests/kernel -I$t -I$t/kernel -I$t/kernel/ArmSmmu4K -Idrivers/soc/gpu -Idrivers/common/include -I$a -I$pm4"
+ for f in "$t"/kernel/ArmSmmu4K/*.c "$pm4/AdrenoPM4.c"; do cc -std=c11 $flags -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"; done
+ for f in "$t"/kernel/Gpu{Device,Memory,Residency,Scheduler,Space,SurfaceCache}.cpp "$t/tests/kernel/HostSched.cpp" "$a"/{A830Rings,NativeAdrenoRing,NativeAdrenoSmmuContext}.cpp; do
+   c++ -std=c++23 $flags -c "$f" -o "$OUT/obj/$(basename "$f" .cpp).o"
+ done
+-for f in "$t"/tests/kernel/{gpu-device,sparse-memory}.cpp drivers/soc/gpu/tests/a830-rings.cpp; do
++for f in "$t"/tests/kernel/{gpu-device,sparse-memory}.cpp drivers/soc/gpu/tests/{a830-rings,a830-scale}.cpp; do
+   c++ -std=c++23 $flags "$f" "$OUT/obj/"*.o -pthread -o "$OUT/t"
+   ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
+ done

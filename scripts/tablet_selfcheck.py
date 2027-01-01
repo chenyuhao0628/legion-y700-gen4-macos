@@ -147,7 +147,7 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
         if aw_errs:
             rep.fail("Dual AW88461 audio & MI2S SD1 guards", "; ".join(aw_errs))
         else:
-            rep.ok("Dual AW88461 audio & MI2S SD1 guards", "Aw88461.o only + SE9 GPIO 4/5 + MI2S SD1 + atten>=107 present")
+            rep.ok("Dual AW88461 audio & MI2S SD1 guards", "Aw88461.o only + SE9 GPIO 4/5 + MI2S SD1 + HAGC RMS / atten floor present")
         chg_errs = _vr.check_elden_charge_limit_patch(ptxt)
         if chg_errs:
             rep.fail("EldenChargeLimit 0x31 prop=10 & thermal guards", "; ".join(chg_errs))
@@ -558,8 +558,11 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
     if '"EldenAudioAmp" = "AW88461"' in aud:
         m_att = re.search(r'"EldenAudioAtten"\s*=\s*(\d+)', aud)
         att_val = int(m_att.group(1)) if m_att else -1
-        if '"PlaybackAmplifiers" = "ready"' in aud and att_val >= 107:
-            rep.ok("Built-in Audio (AW88461)", f"AW88461 ready, atten={att_val} (>=107)")
+        has_hagc_rms = '"EldenAudioHagc" = "rms"' in aud
+        min_att = 53 if has_hagc_rms else 107
+        hagc_note = ", hagc=rms" if has_hagc_rms else ""
+        if '"PlaybackAmplifiers" = "ready"' in aud and att_val >= min_att:
+            rep.ok("Built-in Audio (AW88461)", f"AW88461 ready{hagc_note}, atten={att_val} (>={min_att})")
         else:
             rep.fail("Built-in Audio (AW88461)", aud.replace("\n", " | ")[:140])
     elif '"PlaybackAmplifiers" = "ready"' in aud:

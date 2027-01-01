@@ -40,13 +40,19 @@ class TreeError(RuntimeError):
 def detect_mode(tree: Path) -> str:
     if (tree / "tools/build").is_file() or (tree / "boot/darwin/DarwinLoader.c").is_file() or (tree / "drivers").is_dir():
         return "source"
-    if (tree / "patches/v1.0.0-elden/series").is_file() or (tree / "boards/elden/modules.toml").is_file():
+    if (
+        (tree / "patches/v1.1.0-elden/series").is_file()
+        or (tree / "patches/v1.0.0-elden/series").is_file()
+        or (tree / "boards/elden/modules.toml").is_file()
+    ):
         return "patch"
     return "unknown"
 
 
 def patch_text(tree: Path) -> str:
-    series = tree / "patches/v1.0.0-elden/series"
+    series = tree / "patches/v1.1.0-elden/series"
+    if not series.is_file():
+        series = tree / "patches/v1.0.0-elden/series"
     if not series.is_file():
         return ""
     parts: list[str] = []

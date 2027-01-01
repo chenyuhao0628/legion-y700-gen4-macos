@@ -43,6 +43,15 @@ STAGE0_META_MAGIC = b"STAGE0-META-V1\x00\x00"
 STAGE0_META_BYTES = 272
 STAGE0_BOOTARG_CAP = 64
 STAGE0_STACK_BYTES = 8192
+# Metadata flag bit in stage0_meta.flags (byte 133; matches boot/stage0/handoff.h)
+STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT = 0x01
+# Known pre-Pitfall-#156 stage0.bin digests (v1.0.0..v1.0.6, ignore stage0_meta.flags byte 133)
+LEGACY_STAGE0_NO_BOOTCONFIG_SHA256 = frozenset({
+    "faf630d2054a4c1a25532a8361659c49adb42dc9bf9e19cc4d1a951efc3c14ef",
+})
+# ARM64 `ldrb Wt, [Xn, #0x85]` (unsigned immediate offset 133 = offsetof(stage0_meta, flags))
+_ARM64_LDRB_IMM_0x85_MASK = 0xFFFFFC00
+_ARM64_LDRB_IMM_0x85_OP = 0x39421400
 
 ERHAI_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xAFFF00000)
 ERHAI_RAMOOPS_CONSOLE_U64 = struct.pack("<Q", 0xAFFFA0000)
@@ -53,7 +62,8 @@ SDAM_STOCK_DT_CELLS = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2}
 SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, 0x55, *range(0x5A, 0x62), 0x67, 0x7C}
 
 # Exact struct stage0_meta tail layout from boot/stage0/handoff.h (256 B after 16 B magic = 272 B)
-META_TAIL = struct.Struct("<QII4Q7QHHH7B11x64s64s")
+# Byte 132 = sdam_stage_offset, Byte 133 = flags (STAGE0_META_FLAG_*), Bytes 134..143 = reserved0[10]
+META_TAIL = struct.Struct("<QII4Q7QHHH8B10x64s64s")
 assert 16 + META_TAIL.size == STAGE0_META_BYTES
 
 # Verified SM8750P / TB322FC defaults when omitted from boards/elden/board.toml [boot.stage0]
@@ -65,8 +75,9 @@ TB322FC_STAGE0_DEFAULTS = {
     "sdam_of_suffix": "pmic@0/nvram@7100",
     "sdam_header_offset": 0x44,
     "sdam_header_value": 0x04,
-    "charger_bootargs": ["androidboot.mode=charger"],
+    "charger_bootargs": ["androidboot.mode=charger", "ufsffu.boot_mode=charger"],
     "recovery_bootargs": ["androidboot.mode=recovery"],
+    "bootconfig_require_force_normal_boot": True,
 }
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -98,6 +109,7 @@ def load_elden_stage0_board(
     *,
     charger_bootargs: list[str] | None = None,
     recovery_bootargs: list[str] | None = None,
+    bootconfig_require_force_normal_boot: bool | None = None,
 ) -> dict:
     """Load and redline-validate TB322FC Stage 0 hardware parameters from boards/elden/board.toml."""
     raw = tomllib.loads(board_path.read_text(encoding="utf-8"))
@@ -144,6 +156,16 @@ def load_elden_stage0_board(
 
     chg_list = charger_bootargs if charger_bootargs is not None else stage0.get("charger_bootargs", TB322FC_STAGE0_DEFAULTS["charger_bootargs"])
     rec_list = recovery_bootargs if recovery_bootargs is not None else stage0.get("recovery_bootargs", TB322FC_STAGE0_DEFAULTS["recovery_bootargs"])
+    if bootconfig_require_force_normal_boot is None:
+        bc_req = bool(
+            stage0.get(
+                "bootconfig_require_force_normal_boot",
+                TB322FC_STAGE0_DEFAULTS["bootconfig_require_force_normal_boot"],
+            )
+        )
+    else:
+        bc_req = bool(bootconfig_require_force_normal_boot)
+    stage0_flags = STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT if bc_req else 0
 
     return {
         "kernel_load": int(stage0.get("kernel_load", TB322FC_STAGE0_DEFAULTS["kernel_load"])),
@@ -162,6 +184,7 @@ def load_elden_stage0_board(
         "sdam_ppid": int(stage0["sdam_ppid"]),
         "sdam_offset": sdam_offset,
         "sdam_stage_offset": sdam_stage_offset,
+        "stage0_flags": stage0_flags,
         "sdam_of_suffix": str(stage0.get("sdam_of_suffix", TB322FC_STAGE0_DEFAULTS["sdam_of_suffix"])),
         "sdam_header_offset": int(stage0.get("sdam_header_offset", TB322FC_STAGE0_DEFAULTS["sdam_header_offset"])),
         "sdam_header_value": int(stage0.get("sdam_header_value", TB322FC_STAGE0_DEFAULTS["sdam_header_value"])),
@@ -264,6 +287,64 @@ def validate_stage0_template(stage0: bytes) -> int:
     return pos
 
 
+def stage0_supports_bootconfig(stage0: bytes) -> bool:
+    """Verify a stage0.bin template includes Pitfall #156 GKI v4 bootconfig/flags support."""
+    pos = validate_stage0_template(stage0)
+    if hashlib.sha256(stage0).hexdigest() in LEGACY_STAGE0_NO_BOOTCONFIG_SHA256:
+        return False
+    code_regions = (
+        stage0[:pos],
+        stage0[pos + STAGE0_META_BYTES + STAGE0_STACK_BYTES :],
+    )
+    for region in code_regions:
+        usable = len(region) - (len(region) % 4)
+        for off in range(0, usable, 4):
+            insn = struct.unpack_from("<I", region, off)[0]
+            if (insn & _ARM64_LDRB_IMM_0x85_MASK) == _ARM64_LDRB_IMM_0x85_OP:
+                return True
+    return False
+
+
+def recovery_header_has_no_kernel(hdr: bytes) -> bool:
+    """Return True when a GKI v4 recovery partition header carries no kernel (stock TB322FC)."""
+    if len(hdr) >= 44 and hdr[:8] == b"ANDROID!":
+        kernel_size = struct.unpack_from("<I", hdr, 8)[0]
+        header_version = struct.unpack_from("<I", hdr, 40)[0]
+        if header_version >= 3 and kernel_size > 0:
+            return False
+    return True
+
+
+def inspect_stage0_recovery_status(
+    data: bytes,
+    *,
+    board_toml: Path = DEFAULT_BOARD_TOML,
+    gop_toml: Path | None = None,
+    recovery_has_no_kernel: bool | None = None,
+) -> dict:
+    """Classify whether a TB322FC boot image carries legacy pre-Pitfall-#156 Stage 0 metadata."""
+    info = inspect_elden_boot_image(data, board_toml=board_toml, gop_toml=gop_toml)
+    meta = info.get("stage0_meta") or {}
+    flags = meta.get("stage0_flags") if info.get("stage0_present") else None
+    charger_tokens = str(meta.get("charger_args") or "").split() if info.get("stage0_present") else []
+    has_bc_flag = bool(isinstance(flags, int) and (flags & STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT))
+    has_ufsffu = "ufsffu.boot_mode=charger" in charger_tokens
+
+    legacy = False
+    if info.get("stage0_present") and info.get("have_android"):
+        if recovery_has_no_kernel is False:
+            legacy = has_bc_flag or (not has_ufsffu)
+        else:
+            legacy = (not has_bc_flag) or (not has_ufsffu)
+
+    info["stage0_flags"] = flags
+    info["has_bootconfig_flag"] = has_bc_flag
+    info["has_ufsffu_charger_arg"] = has_ufsffu
+    info["recovery_has_no_kernel"] = recovery_has_no_kernel
+    info["legacy_recovery_stage0"] = legacy
+    return info
+
+
 def strip_avb_footer_if_present(data: bytes) -> dict:
     """Parse minimal AVB v1.0 footer metadata if present and return raw payload slice."""
     if len(data) < 64 or data[-64:-60] != b"AVBf":
@@ -343,6 +424,7 @@ def try_unhook_kernel(kernel: bytes) -> dict | None:
         gpio_vol_up_bit,
         gpio_vol_down_bit,
         sdam_stage_offset,
+        stage0_flags,
         charger_args,
         recovery_args,
     ) = fields
@@ -388,6 +470,7 @@ def try_unhook_kernel(kernel: bytes) -> dict | None:
             "sdam_ppid": sdam_ppid,
             "sdam_offset": sdam_offset,
             "sdam_stage_offset": sdam_stage_offset,
+            "stage0_flags": stage0_flags,
             "pon_power_bit": pon_power_bit,
             "pon_vol_up_bit": pon_vol_up_bit,
             "pon_vol_down_bit": pon_vol_down_bit,
@@ -440,6 +523,7 @@ def _pack_stage0_meta(
         board["gpio_vol_up_bit"],
         board["gpio_vol_down_bit"],
         board["sdam_stage_offset"],
+        board.get("stage0_flags", 0),
         board["charger_args"],
         board["recovery_args"],
     )
@@ -539,13 +623,18 @@ def build_multiboot_boot_a(
     raw_only: bool = False,
     charger_bootargs: list[str] | None = None,
     recovery_bootargs: list[str] | None = None,
+    bootconfig_require_force_normal_boot: bool | None = None,
 ) -> dict:
     """Build TB322FC GKI v4 Stage 0 + BootShim/UEFI boot_a (with or without Android kernel)."""
     if sum(bool(x) for x in (avb_key_path is not None, unsigned_avb, raw_only)) != 1:
         raise ValueError("Specify exactly one sealing mode: avb_key_path (Route 1 locked BL), unsigned_avb (Route 2), or raw_only")
 
     board = load_elden_stage0_board(
-        board_toml, gop_toml, charger_bootargs=charger_bootargs, recovery_bootargs=recovery_bootargs
+        board_toml,
+        gop_toml,
+        charger_bootargs=charger_bootargs,
+        recovery_bootargs=recovery_bootargs,
+        bootconfig_require_force_normal_boot=bootconfig_require_force_normal_boot,
     )
     meta_pos = validate_stage0_template(stage0_bytes)
     shim = extract_bootshim_from_uefi_input(bootshim_uefi_bytes)

@@ -386,7 +386,7 @@ id = 31
 workspace_ids = [33]
 severity = "P0"
 subsystem = "audio_aw88461"
-summary = "Dual AW88461 speaker bring-up must compile Aw88461.o only (never OnePlus Aw88261.o whose GPIO 72/73 I2C collides with elden LCD bias VSP/VSN), route Secondary MI2S SD1 (0x0700100A / 0x08001019), pin Lenovo aw882xx_acf.bin (9f2a14b4), and clamp hardware attenuation >= 107"
+summary = "Dual AW88461 speaker bring-up must compile Aw88461.o only (never OnePlus Aw88261.o whose GPIO 72/73 I2C collides with elden LCD bias VSP/VSN), route Secondary MI2S SD1 (0x0700100A / 0x08001019), pin Lenovo aw882xx_acf.bin (9f2a14b4), and clamp hardware attenuation >= 53 with on-chip Hardware RMS AGC (HAGCE=1, RMSE=1, hagc=rms) or >= 107 open-loop"
 enforcement = "automated_guard"
 guards = [
   "patch_invariants.py::check_aw88461_audio_patch",
@@ -1186,7 +1186,7 @@ summary = "QuickWake blanks the panel before acknowledging sleep. Keep the pendi
 enforcement = "script_and_live"
 guards = [
   "run_upstream_host_tests.sh::suite:policy_host",
-  "patches/v1.0.0-elden/05-power-charge-thermal.patch::token:quickWake();",
+  "patches/v1.1.0-elden/05-power-charge-thermal.patch::token:quickWake();",
   "tests/powerkey_wake_smoke.py::test_powerkey_wake",
 ]
 
@@ -1476,9 +1476,9 @@ subsystem = "dp_external_mode_switch_rollback_and_size_guard"
 summary = "Changing an external DisplayPort display to an unsupported or link-degraded resolution could freeze presentation: NativeGopDisplay::selectMode_gated() updated fExternal/fVideo and returned kIOReturnSuccess immediately while leaving fHwVsyncLive=true across INTF0 stop/start; DpHotplug::restart() did not roll back to the previous working timing when startStream/training failed, and DpOutput::reconcile() could re-request a rejected mode; plug_gated() skipped updating fExternal/DisplayAttributes when fPlugged was already true; and flipExternal() retried kSm8750DpuFlipSize infinitely because external DMA pipes cannot scale (scaleReady=false). Fix: roll back live mode-switch failures in DpHotplug::restart() and deduplicate rejected demand modes in DpOutput::reconcile(); clear fHwVsyncLive and run swap_begin_gated() in selectMode_gated(); reconcile mismatched modes in plug_gated() via gopexternal::plugSync(); and bound persistent kSm8750DpuFlipSize retries via atomic gopexternal::FlipRetryGuard."
 enforcement = "automated_guard"
 guards = [
-  "run_upstream_host_tests.sh::suite:gop_host",
-  "run_upstream_host_tests.sh::suite:dp_d6_handoff",
+  "run_upstream_host_tests.sh::suite:gop_host", "run_upstream_host_tests.sh::suite:dp_d6_handoff",
   "test_verify_release.py::test_pitfall112_dp_external_mode_switch_rollback_and_size_guard",
+  "test_desktop_extras.py::test_desktop_display_and_gestures",
 ]
 
 [[pitfalls]]
@@ -1662,7 +1662,7 @@ enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:dp_d0_host",
   "run_upstream_host_tests.sh::suite:dp_d6_handoff",
-  "patches/v1.0.0-elden/06-dp.patch::token:testHdmiFhd120()",
+  "patches/v1.1.0-elden/06-dp.patch::token:testHdmiFhd120()",
   "tools/EldenStatus/EldenStatus.swift::token:elden-dp-1080p120",
 ]
 
@@ -1676,8 +1676,8 @@ enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:audio_output_volume",
   "run_upstream_host_tests.sh::suite:audio_device_controls",
-  "patches/v1.0.0-elden/04-audio-aw88461-mic.patch::token:testDisplayVolume()",
-  "patches/v1.0.0-elden/04-audio-aw88461-mic.patch::token:erhai_output_scale_display(static_cast",
+  "patches/v1.1.0-elden/04-audio-aw88461-mic.patch::token:testDisplayVolume()",
+  "patches/v1.1.0-elden/04-audio-aw88461-mic.patch::token:erhai_output_scale_display(static_cast",
 ]
 
 [[pitfalls]]
@@ -1689,8 +1689,8 @@ summary = "Issue #50 investigation. Updating the scan flag before controller ack
 enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:bt_hci_shim",
-  "patches/v1.0.0-elden/06-bluetooth.patch::token:testLeReconnectScan()",
-  "patches/v1.0.0-elden/06-bluetooth.patch::token:sm8750-bt-le-reconnect",
+  "patches/v1.1.0-elden/06-bluetooth.patch::token:testLeReconnectScan()",
+  "patches/v1.1.0-elden/06-bluetooth.patch::token:sm8750-bt-le-reconnect",
   "scripts/collect_blackbox_logs.sh::token:le-reconnect",
 ]
 
@@ -1877,13 +1877,17 @@ id = 140
 workspace_ids = []
 severity = "P1"
 subsystem = "wifi_tx_recovery"
-summary = "A live beacon stream can mask stalled station TX. Use WBM deltas between low-ACK kickouts on an authorized link. Rejoin first and allow one radio restart if the same peer still has zero ACKs. Include the v1.0.1 group-key and AirLink fixes with their ABI checks."
+summary = "A live beacon stream can mask stalled station TX after a single low-ACK kickout. Check WBM progress on each authorized turn, cancel on ACK, rejoin first and limit same-peer radio restarts with a cooldown. Include the v1.0.1 group-key and AirLink fixes with their ABI checks."
 enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:wifi_tx_recovery_host",
   "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
   "run_upstream_host_tests.sh::token:awdl-abi.py self-test",
-  "patches/v1.0.0-elden/06-wifi.patch::token:gTxRecovery.observe",
+  "patches/v1.1.0-elden/06-wifi.patch::token:gTxRecovery.observe",
+  "patches/v1.1.0-elden/06-wifi.patch::token:Sm8750WifiTxRecoveryV2",
+  "patches/v1.1.0-elden/06-wifi.patch::token:deadline = restartAfter;",
+  "patches/v1.1.0-elden/06-wifi.patch::token:txRecoveryDeauth",
+  "patches/v1.1.0-elden/06-wifi.patch::token:testTqmReasons",
   "patches/v1.0.0-elden/06-wifi.patch::token:HiddenInterface",
   "patches/v1.0.0-elden/08-build-tools-and-signing.patch::token:Sm8750SkywalkPacketPool",
 ]
@@ -2057,6 +2061,270 @@ guards = [
 [[pitfalls]]
 id = 152
 workspace_ids = []
+severity = "P0"
+subsystem = "powerkey_display_sleep_wake_lockout"
+summary = "Calling IODisplayWrangler::setProperties(IORequestIdle=true) directly from kernel_task inside Sm8750Policy::perform() (Kind::displaySleep for power-key display-only mode and USB/DP dock kIOPMSleepNow downgrade) triggers 'DW forceIdle by process kernel_task from 0' behind SkyLight/WindowServer's back while simultaneously notifying elden-powerkey-sleep to invoke pmset displaysleepnow (_SLSDisplayManagerRequestDisplaysIdle). On subsequent lockscreen wake, backlight powers back on (CurrentPowerState=1) but IOMFB/WindowServer remains desynced (panel stuck black with frames-shown frozen and pmset displaysleepnow unresponsive until reboot). Fix: remove both kernel IODisplayWrangler IORequestIdle calls from Sm8750Policy.cpp and hand off display-only sleep exclusively via sm8750-policy-display-sleep-seq to elden-powerkey-sleep (SkyLight path)."
+enforcement = "automated_guard"
+guards = [
+  "patch_invariants.py::check_policy_no_kernel_dw_force_idle_patch",
+  "patches/v1.1.0-elden/05-power-charge-thermal.patch::token:userspace bridge",
+  "test_verify_release.py::test_pitfall152_policy_no_kernel_dw_force_idle_guard",
+]
+
+[[pitfalls]]
+id = 153
+workspace_ids = []
+severity = "P1"
+subsystem = "installer_download_low_speed_stall_and_mirror_failover"
+summary = "On-device RAM installer (elden_tablet_install.py, duplicated in linux_packager.py with a 600s socket timeout) and wizard network.py used blocking resp.read(1 MiB / 256 KiB) with only a per-recv socket timeout and zero minimum-throughput detection, while caching _PREFERRED_GITHUB_MIRROR from the 377-byte PREBUILT-SHA256SUMS. When GitHub or a public proxy throttled the 74.2 MiB elden-prebuilt-userland.tar.zst (or 1 GB Linux rootfs) down to ~1-2 KiB/s after an initial burst, reads never timed out and stalled indefinitely at 0.0 MB/s without failing over. Fix: read via non-accumulating read1(64 KiB) with a sliding-window low-speed stall guard (6s grace, 15s window < 32 KiB/s) on non-final candidates only (exempting the last source so slow Wi-Fi is never aborted), cap non-final socket timeouts to 15s, deduplicate linux_packager.py onto download_file_verified(), preserve HTTP 206 Range resume across failover with corrupt-prefix clean retry, add lazy elden.0v0.live 4 MiB sequential-Range fallback at the end of the candidate chain for this repo's release assets, and report live sliding-window speed + manifest-weighted progress in elden_on_device_engine.py."
+enforcement = "automated_guard"
+guards = [
+  "scripts/installer/elden_tablet_install.py::DownloadStalledError",
+  "scripts/installer/elden_tablet_install.py::_LowSpeedGuard",
+  "scripts/installer/elden_tablet_install.py::_resolve_official_mirror_asset",
+  "scripts/installer/elden_tablet_install.py::_download_official_ranges",
+  "scripts/elden_wizard/network.py::DownloadStalledError",
+  "test_on_device_installer.py::test_pitfall153_low_speed_failover_range_resume_dirty_prefix_and_official_fallback",
+]
+
+[[pitfalls]]
+id = 154
+workspace_ids = []
+severity = "P1"
+subsystem = "wifi_handshake_tx_order"
+summary = "A queued EAPOL M4 can be overtaken by the pairwise key command when both arrive in one worker turn or the TCL ring is full. Flush handshake TX first and defer the PTK while a handshake frame is still queued."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:wifi_perf_host",
+  "patches/v1.1.0-elden/06-wifi.patch::token:+  level8Transmit();",
+  "patches/v1.1.0-elden/06-wifi.patch::token:netQueueHasHandshake(gTxQueue)",
+  "patches/v1.1.0-elden/06-wifi.patch::token:netKeysNext(gKeys, &seq, handshakePending)",
+  "patches/v1.1.0-elden/06-wifi.patch::token:testHandshakeBeforePairwiseKey",
+]
+
+[[pitfalls]]
+id = 155
+workspace_ids = []
+severity = "P1"
+subsystem = "wifi_he_peer_negotiation"
+summary = "HE160 inherited the VHT80 peer flag and could send unsupported wide MCS maps after association. Match the request to the negotiated channel and radio capabilities, then use the association response for peer width, rates, MU and NSS. Verify the Elden SMPS, VDEV_UP, BA and HE operation command sequence on the wire."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:wifi_he_assoc",
+  "run_upstream_host_tests.sh::suite:wifi_assoc_host",
+  "run_upstream_host_tests.sh::suite:wifi_sta_host",
+  "patches/v1.1.0-elden/06-wifi.patch::token:confirmHePeer(s)",
+  "patches/v1.1.0-elden/06-wifi.patch::token:Sm8750WifiHePeerV1",
+  "patches/v1.1.0-elden/06-wifi.patch::token:channelTupleCount",
+  "patches/v1.1.0-elden/06-wifi.patch::token:tx_max_mcs_nss",
+  "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
+]
+
+[[pitfalls]]
+id = 156
+workspace_ids = []
+severity = "P1"
+subsystem = "stage0_gki_v4_bootconfig_recovery_and_charger"
+summary = "Stock TB322FC GKI v4 ABL (HeaderVersion==4, IsRecoveryHasNoKernel==1) boots Recovery via boot_a (Booting into Recovery Mode via Boot), moves all androidboot.* parameters from /chosen/bootargs into initrd-tail bootconfig (#BOOTCONFIG\\n), never emits androidboot.mode=recovery, emits androidboot.force_normal_boot=0 on normal boot, and omits androidboot.force_normal_boot on recovery boot (while moving androidboot.mode=charger into bootconfig and emitting ufsffu.boot_mode=charger in bootargs). Legacy stage0.bin only checked /chosen/bootargs for androidboot.mode=recovery, misclassifying both misc wipe_data recovery and Fastboot Recovery mode as NORMAL and bouncing back into the UniXNU dual-boot menu. Fix: extend stage0_fdt_bootmode_ex to parse checksum-verified GKI v4 bootconfig (for charger/recovery tokens and missing androidboot.force_normal_boot gated by STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT with Vol-key / non-Android SDAM2 escape hatch for custom kernel-bearing recoveries), add ufsffu.boot_mode=charger and bootconfig_require_force_normal_boot=true to boards/elden/board.toml and boot_hook_elden.py, auto-detect recovery kernel_size in elden_on_device_engine.py, and document legacy stage0.bin Recovery recovery steps."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:stage0_host",
+  "patches/v1.1.0-elden/08-build-tools-and-signing.patch::token:STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT",
+  "patches/v1.1.0-elden/08-build-tools-and-signing.patch::token:stage0_fdt_bootmode_ex",
+  "scripts/multiboot/boot_hook_elden.py::token:STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT",
+  "scripts/installer/elden_on_device_engine.py::_recovery_has_no_kernel",
+  "test_multiboot_toolkit.py::test_pitfall156_stage0_bootconfig_flags_and_charger_tokens",
+]
+
+[[pitfalls]]
+id = 157
+workspace_ids = []
+severity = "P1"
+subsystem = "loginwindow_virtualdisplay_deadlock_and_wifi_low_latency"
+summary = "Third-party remote-desktop LaunchAgents in /Library/LaunchAgents that declare LimitLoadToSessionType=LoginWindow repeatedly create and destroy VirtualDisplay instances on lock/wake, causing WindowServer display reconfiguration sync timeouts and timed-out fences that freeze sm8750-dpu-flips so neither native password nor EldenUnlock PIN UI renders; meanwhile default WCN7851 DTIM power-save (machdep.sm8750_wifi_ps=1) causes 100-150 ms periodic RTT spikes during remote-desktop sessions. Fix: audit third-party LoginWindow LaunchAgents in scripts/collect_blackbox_logs.sh (preferring native plutil on macOS without touching /usr/bin/python3 CLT stub, falling back to verified non-stub python3 only when needed, and marking unparsed plists as [SKIP]), document narrowing LimitLoadToSessionType to Aqua in docs/TROUBLESHOOTING.md, and add a persisted Wi-Fi Low Latency toggle in EldenStatus + elden-refreshd (WifiLowLatencyController dispatches machdep.sm8750_wifi_ps=0 with dispatched-state semantics, restores on exit even on transient nil read, invalidates published state file on exit, and preserves awdl0)."
+enforcement = "automated_guard"
+guards = [
+  "scripts/collect_blackbox_logs.sh::token:audit_loginwindow_agents",
+  "tools/EldenStatus/elden-refreshd.swift::token:WifiLowLatencyController",
+  "tools/EldenStatus/EldenStatus.swift::token:wifiLowLatencyChanged",
+  "docs/TROUBLESHOOTING.md::token:LimitLoadToSessionType",
+  "test_toolkit_setup_and_blackbox.py::test_blackbox_collector_flags_third_party_loginwindow_agents",
+]
+
+[[pitfalls]]
+id = 158
+workspace_ids = []
+severity = "P1"
+subsystem = "on_device_installer_missing_drid_identity_bin"
+summary = "The Plan B on-device touch installer (scripts/installer/elden_on_device_engine.py) never generated, preserved, or wrote the 64-byte DRID v2 EFI/DARWIN/IDENTITY.BIN file, and scripts/builder/elden-installer-build.py omitted scripts/elden_identity.py from the initramfs bundle. Without IDENTITY.BIN, DarwinLoader leaves Serial Number Unavailable and omits mlb-serial-number and unique-chip-id, causing akd Anisette/IDMS Apple ID sign-in to fail with an unknown verification error; additionally, reinstall-macos reformatted macos_esp without rescuing any existing IDENTITY.BIN. Fix: bundle scripts/elden_identity.py in elden-installer-build.py (stage_installer_modules, staging list, and PYTHON_SMOKE), add anti-rotation _ensure_esp_identity() to elden_on_device_engine.py (generating on fresh install/legacy update self-heal, rescuing across reinstall-macos ESP reformat, syncing EFI/elden-installer/backup/IDENTITY.BIN, and refusing conflicting ECID overwrites), add status diagnostics + verify-identity + ensure-identity to tools/EldenOta/elden-ota.swift and elden-self-update.py, and document zero-reinstall repair in docs/TROUBLESHOOTING.md."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-installer-build.py::token:scripts/elden_identity.py",
+  "scripts/installer/elden_on_device_engine.py::_ensure_esp_identity",
+  "tools/EldenOta/elden-ota.swift::token:cmdEnsureIdentity",
+  "tools/EldenOta/elden-self-update.py::ota_supports_ensure_identity",
+  "docs/TROUBLESHOOTING.md::token:Serial Number (system): Unavailable",
+  "test_on_device_installer.py::test_pitfall158_on_device_identity_generation_preservation_and_builder_staging",
+  "test_elden_ota.py::test_pitfall158_verify_identity_interop_with_python_drid_v2",
+]
+
+[[pitfalls]]
+id = 159
+workspace_ids = []
+severity = "P1"
+subsystem = "ota_legacy_userland_and_companion_alignment"
+summary = "A newer publication audit rejected an immutable stable userland containing ErhaiTouchKeyboard.app. Filter only retired utilities during installation. Bind the companion tag and catalog digest to the verified system before staging so a refreshed latest cache cannot redirect the installation."
+enforcement = "script_and_live"
+guards = [
+  "scripts/builder/elden-pack-prebuilt.py::_retired_utility",
+  "scripts/elden_wizard/releases.py::prebuilt_release_tag",
+  "tools/EldenOta/elden-self-update.py::verify_toolkit_catalog",
+  "test_prebuilt_and_macos_assembly.py::test_install_drops_retired_userland_without_relaxing_release_audit",
+  "test_prebuilt_and_macos_assembly.py::test_retired_utility_filter_preserves_other_redlines",
+  "test_update_paths.py::test_companion_uses_the_verified_system_version_across_staging",
+  "test_update_paths.py::test_renamed_toolkit_must_match_staged_catalog_before_installer_runs",
+]
+
+[[pitfalls]]
+id = 160
+workspace_ids = []
+severity = "P1"
+subsystem = "apple_music_hls_fairplay_streaming"
+summary = "Apple Music online playback defaults to HLS plus FairPlay Streaming. lskdd asks mobileactivationd for Secure Enclave SDCRT attestation, and that daemon is disabled on this non-SEP tablet, so streaming fails with -42765. Seed com.apple.Music noHLS=true once through image/system-settings so Music falls back to progressive 256 kbps AAC while keeping FairPlay and subscription checks. Lossless and Dolby Atmos remain HLS-only."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden-assemble-macos.py::overlay_elden_system_settings",
+  "scripts/elden-assemble-macos.py::overlay_elden_project_links",
+  "scripts/builder/elden-pack-boot.sh::token:overlay_elden_system_settings",
+  "docs/TROUBLESHOOTING.md::token:apple-music-nohls",
+  "test_apple_music_nohls.py::test_overlay_keeps_upstream_nohls_and_adds_it_when_missing",
+  "test_apple_music_nohls.py::test_legacy_project_links_without_system_settings_seeds_nohls",
+  "test_apple_music_nohls.py::test_recipe_and_pack_boot_stage_elden_system_settings",
+]
+
+[[pitfalls]]
+id = 161
+workspace_ids = []
+severity = "P1"
+subsystem = "airplay_receiver_hevc_444_black_screen"
+summary = "MacBook AirPlay extend/mirror to the tablet can connect and then stay black because AVConference UDP mirroring encodes HEVC 4:4:4, while Sm8750VideoHEVC accepts only Main/Main10/Still Picture 4:2:0. Seed receiverSupports444=false once, keep hasUDPMirroringSupport visible, and provide tools/elden-airplay-fix.sh so the MacBook sender can fall back to classic TCP APEndpointStreamScreen plus 4:2:0."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden-assemble-macos.py::overlay_elden_system_settings",
+  "tools/elden-airplay-fix.sh::token:receiverSupports444 -bool false",
+  "tools/elden-airplay-fix.sh::token:AVConferenceBasedScreenMirroring -int 0",
+  "docs/TROUBLESHOOTING.md::token:airplay-extend-display",
+  "test_airplay_receiver.py::test_overlay_seeds_receiver_supports_444_false_once",
+  "test_airplay_receiver.py::test_legacy_project_links_seeds_receiver_supports_444_false",
+  "test_airplay_receiver.py::test_airplay_fix_tool_keeps_udp_visible_and_documents_sender_fallback",
+]
+
+[[pitfalls]]
+id = 162
+workspace_ids = []
+severity = "P1"
+subsystem = "fus_loginwindow_tccd_zombie_storm"
+summary = "Each Fast User Switching lock/unlock (SACSwitchToLoginWindow) spawns a dynamic MultipleInstances system/com.apple.loginwindow.<UUID> copy that registers a com.apple.tccd.events trigger (Accessibility/ListenEvent/PostEvent) and remains in launchd after exit(0). Modifying TCC permissions (e.g. toggling Screen Sharing / Remote Management or Accessibility) broadcasts com.apple.tccd.events and wakes every stale zombie simultaneously, triggering a 10 s CGSSetLoginwindowConnection/FAST_LOGOUT respawn storm that crashes WindowServer (PAC_EXCEPTION in connWillDestroySpaceProc) and leaves the screen black. Fix: elden-unlockd runs LoginWindowReaperRuntime on startup and after unlock/console-return, checking /dev/console UID != 0, >=1 live running loginwindow.<UUID>, and strict top-level launchctl print guards before running launchctl bootout on exited copies."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenUnlock/EldenLoginWindowReaper.h::token:shouldReapPrintedLoginWindowInstance",
+  "tools/EldenUnlock/elden-unlockd.mm::token:gLoginWindowReaper",
+  "tools/EldenUnlock/tests/test_elden_unlock_core.cpp::token:testLoginWindowReaper",
+  "test_verify_release.py::test_elden_unlock_suite_localization_and_safety",
+]
+
+[[pitfalls]]
+id = 163
+workspace_ids = []
+severity = "P1"
+subsystem = "elden_touch_display_wake"
+enforcement = "automated_guard"
+summary = "Display off and system sleep are distinct. Listening for double taps requires a live IRQ and must never keep SPI running through system sleep or send dark contacts to HID. A helper-only kernel cannot service a pre-login wake request."
+guards = [
+  "patches/v1.0.0-elden/03-touch-pen-vkbd.patch::token:root->requestUserActive(this, \"Elden double tap\")",
+  "patches/v1.1.0-elden/03-touch-pen-vkbd.patch::token:root->requestUserActive(this, \"Elden double tap\")",
+  "test_verify_release.py::test_elden_double_tap_gate",
+]
+
+[[pitfalls]]
+id = 164
+workspace_ids = []
+severity = "P1"
+subsystem = "thermal_warning_powerd_emergency_sleep_lockout"
+summary = "macOS 27.3 powerd checks IOPMGetThermalWarningLevel() on kIOMessageCanSystemSleep and latches gEmergencySleep=1 for ANY value != 0 && != 0xff (including kIOPMThermalLevelDanger=5 and kIOPMThermalLevelCritical=10, not just 100/110). If the system stays in DarkWake without a hardware sleep/wake transition (e.g. caffeinate or assertion preventing sleep so Sleep Count=0 and kern.wake_abs_time=0 <= lastcall_ts), gEmergencySleep never clears and every power-key wake is blocked with 'Cannot sustain full wake due to emergency sleep', leaving the screen permanently black while USB/SSH stay alive. Fix: Sm8750Thermal iopmThermalWarningLevel() always returns 0u (kIOPMThermalLevelNormal); OS thermal pressure continues reporting via thermal-state -> erhai-thermald -> com.apple.system.thermalpressurelevel and CPU_Power_Limits."
+enforcement = "automated_guard"
+guards = [
+  "scripts/patch_invariants.py::check_thermal_warning_no_emergency_sleep_patch",
+  "test_verify_release.py::test_thermal_warning_no_emergency_sleep_guard",
+  "scripts/run_upstream_host_tests.sh::suite:thermal_pressure_filter",
+  "docs/TROUBLESHOOTING.md::token:thermal-emergency-sleep-black-screen",
+]
+
+[[pitfalls]]
+id = 165
+workspace_ids = []
+severity = "P1"
+subsystem = "toolkit_ota_manifest_packaging"
+enforcement = "automated_guard"
+summary = "scripts/builder/elden_toolkit.py skipped every entry in scripts/elden-ota-files.txt starting with 'tools/' (intending only to skip tools/EldenOta/elden-self-update.py), silently omitting tools/elden-airplay-fix.sh from embedded EldenCenter.app/EldenToolbox.app Toolkit payloads and causing rsync RC=23 mid-way through 'ota' alignment; additionally, install_elden_toolkit.sh killed Helpers/EldenCenter and kickstarted org.elden.EldenCenter during in-place UI updates, aborting completion banners and leaving unpacked temp directories behind. Fix: copy missing non-PAYLOAD OTA entries explicitly and fail hard in elden_toolkit.py, validate every scripts/elden-ota-files.txt entry in check_toolbox_payload / verify_prebuilt_dist (when not for_install) / install_elden_toolkit.sh, and preserve the running UI via atomic sibling staging and CENTER_SELF_UPDATE_UI."
+guards = [
+  "scripts/builder/elden_toolkit.py::token:ota manifest entry missing",
+  "scripts/builder/elden-pack-prebuilt.py::token:Incomplete toolbox OTA payload",
+  "tools/install_elden_toolkit.sh::token:CENTER_SELF_UPDATE_UI",
+  "tests/test_update_paths.py::token:test_verify_prebuilt_dist_checks_ota_manifest_and_self_update_guards",
+]
+
+[[pitfalls]]
+id = 166
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_ui_stale_binary_repack"
+enforcement = "automated_guard"
+summary = "Fast installer relinking reused a stale v1.0.5 erhai-installer-ui binary (f9c837775886, compiled before PR #75 diagnostics and c361dd3 done-screen fixes) alongside updated elden_setup_server.py (ask_diagnostics=True), leaving a blank content screen after Wi-Fi connect in v1.1.0-elden and v1.1.1-elden with no way forward. Fix: stamp ELDEN_UI_SRC_SHA256 into erhai-installer-ui (--version), add build_unknown_screen() fallback, enforce UI/server/script/prebuilt parity + non-blank 13-screen QEMU PPM checks + --audit-image unpacking of final v2/GKI-v4 images."
+guards = [
+  "scripts/builder/elden-installer-build.py::compute_elden_ui_source_sha256",
+  "scripts/builder/elden-installer-build.py::audit_installer_ui_and_parity",
+  "scripts/builder/elden-installer-build.py::verify_headless_ppm_nonblank",
+  "scripts/builder/elden-installer-build.py::audit_installer_image_file",
+  "scripts/builder/elden-ui/ui.c::token:build_unknown_screen",
+  "scripts/builder/elden-ui/main.c::token:ELDEN_UI_SRC_SHA256",
+  "test_on_device_installer.py::test_pitfall166_installer_ui_parity_source_stamp_and_nonblank_ppm",
+]
+
+[[pitfalls]]
+id = 167
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_wifi_ath12k_dhcp_resilience"
+enforcement = "automated_guard"
+summary = "The on-device installer kernel (7.4.0-rc6-elden-inst) lacked the TB322FC-verified ath12k post-authorization 200 ms off-channel retune workaround (causing WMI_ROAM_REASON_BEACON_MISS / 6.3 s drops before DHCP completes on some APs), bin/erhai-net ran a single unicast udhcpc immediately with stderr suppressed and no sae_pwe=2 / legacy WPA2 / broadcast '-B' / off-channel nudge fallbacks, and elden_setup_server.py allowed background scans to race with connect on wpa_supplicant. Fix: rebuild ath12k.ko + ath12k_wifi7.ko with 0001-ath12k-retune-channel-after-station-authorization.patch, guard ath12k.ko and bin/erhai-net in elden-installer-build.py, add patch_erhai_net_wifi_resilience() with /run/erhai/net.log diagnostics, serialize scan/connect via _net_lock and _cancel_scan_proc() in elden_setup_server.py, and ignore duplicate Connect taps while connecting in ui.c."
+guards = [
+  "scripts/builder/elden-installer-build.py::audit_ath12k_assoc_retune_guard",
+  "scripts/builder/elden-installer-build.py::patch_erhai_net_wifi_resilience",
+  "scripts/installer/elden_setup_server.py::_cancel_scan_proc",
+  "scripts/builder/elden-ui/ui.c::token:jstr(cur, \"connecting\")",
+  "test_on_device_installer.py::test_pitfall167_installer_wifi_ath12k_retune_dhcp_and_scan_serialization",
+]
+
+[[pitfalls]]
+id = 168
+workspace_ids = []
+severity = "P1"
+subsystem = "secure_token_ecid_mismatch_and_boot_auto_heal"
+enforcement = "automated_guard"
+summary = "When /chosen/unique-chip-id (EFI/DARWIN/IDENTITY.BIN) changes after a software SecureToken was issued, Preboot secureaccesstoken.plist (EFT1) and the APFS unlock record (EFV1) fail KeyStoreStandIn fvValidateBlob outer device HMAC with 0xe00002bc (kAksError). LocalAuthentication then loses Volume Owner status so Privacy & Security 'Open Anyway' rejects the user's valid password even though ShadowHash succeeds (ODNoError) and relogin alone cannot re-grant while stale records remain. Fix: add FileVault-off-guarded `elden-ota heal-secure-token` verifying EFT1/EFV1 outer FV-DMAC HMACs against /chosen/unique-chip-id and clearing mismatched records via APFSVolumeRemoveUnlockRecord + dscl + opendirectoryd restart, plus one-shot boot auto-heal in elden-refreshd (both missing IDENTITY.BIN ensure-identity and heal-secure-token) with pending-reboot state awareness in EldenToolbox."
+guards = [
+  "tools/EldenOta/elden-ota.swift::token:func verifyFvDeviceMac(",
+  "tools/EldenOta/elden-ota.swift::token:func cmdHealSecureToken(",
+  "tools/EldenOta/elden-ota.swift::token:APFSVolumeRemoveUnlockRecord",
+  "tools/EldenStatus/elden-refreshd.swift::token:func scheduleBootSelfHealIfNeeded()",
+  "tools/EldenToolbox/ToolboxScanner.swift::token:func isIdentityAutoHealedThisBoot(",
+  "test_elden_ota.py::test_pitfall168_secure_token_hmac_heal_and_boot_auto_heal",
+]
+
+[[pitfalls]]
+id = 169
+workspace_ids = []
 severity = "P1"
 subsystem = "elden_gunyah_handoff"
 summary = "TB322FC v1.0.0 loads Virtualization.framework but isSupported is false. IOUserEthernet alone does not provide a VM. An enumerated USB port can precede the diagnostic shell by tens of seconds. Verify both ABI markers, the 40-byte RM property, closed write lease and exact driver state after boot. Keep the base profile intact. Only derive the paired VM variant for fresh installs with a checked Docker bundle. Never auto-start the guest."
@@ -2072,17 +2340,18 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 153
+id = 170
 workspace_ids = []
 severity = "P0"
 subsystem = "elden_esp_gunyah_pair"
-summary = "The active TB322FC ESP can differ from the template LBA and contain a stale UNIXNU/BOOT.BIN after OTA. DBG3 nohup may fail before the updater starts. Never retry blindly. Compare the full readback and running geometry, update both EFI and both BOOT paths together, check the handoff ABI and linked IOKit slots, and start with the passive probe."
+summary = "The active TB322FC ESP can differ from the template LBA and contain a stale UNIXNU/BOOT.BIN after OTA. DBG3 nohup may fail before the updater starts. Never retry blindly. Compare the full readback and running geometry, update both EFI and both BOOT paths together, check the handoff ABI and linked IOKit slots, and start with the passive probe. Check the paired updater in both EldenCenter and legacy EldenToolbox."
 enforcement = "script_and_live"
 guards = [
   "scripts/check_virt_live.py::confirm_backup",
   "scripts/verify_release.py::check_gunyah_abi",
   "scripts/elden_docker.py::check_updater",
   "test_factory_docker.py::test_factory_cannot_bundle_an_updater_that_splits_the_pair",
+  "test_prebuilt_and_macos_assembly.py::test_docker_validates_the_selected_center_updater_before_packing",
   "test_factory_docker.py::test_multiboot_selects_the_right_pair_and_checks_both_copies",
   "test_on_device_installer.py::test_gunyah_esp_checks_every_copy_and_rolls_back_on_mismatch",
   "tools/EldenVirt/prepare_esp.py::transition",
@@ -2095,7 +2364,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 154
+id = 171
 workspace_ids = []
 severity = "P0"
 subsystem = "elden_vm_boot_health"
@@ -2108,11 +2377,11 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 155
+id = 172
 workspace_ids = []
 severity = "P1"
 subsystem = "elden_factory_release_privacy"
-summary = "GOPATH pseudo-import names and Mach-O debug maps for the static TinyASR library can disclose the builder's home directory in the userland archive. Build each single-file Go entry by filename with trimpath, strip the keyboard debug map before signing, and reject host paths without echoing them in shared logs."
+summary = "GOPATH pseudo-import names and TinyASR debug maps in EldenCenter voice and keyboard workers, EldenStatus and EldenKeyboard can disclose the builder's home directory in the userland archive. Build each single-file Go entry by filename with trimpath, strip the linked worker debug maps before signing, and reject host paths without echoing them in shared logs."
 enforcement = "automated_guard"
 guards = [
   "scripts/builder/elden-pack-prebuilt.py::_scan_stream_for_host_paths",
@@ -2121,11 +2390,11 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 156
+id = 173
 workspace_ids = []
 severity = "P1"
 subsystem = "elden_gunyah_guest_memory"
-summary = "A healthy TB322FC can exhaust contiguous blocks before VMID allocation (490 and 899 MiB in #214 and #213). A root-only console is a separate permission boundary. Request 1 GiB on demand, keep 2 GiB explicit and preallocation opt-in. Do not retry automatically. On explicit MEM_APPEND refusal after MEM_LEND check reclamation of the first parcel and VMID. Never reuse pages with uncertain ownership."
+summary = "A healthy TB322FC can exhaust contiguous blocks before VMID allocation (490 and 899 MiB in #232 and #231). A root-only console is a separate permission boundary. Request 1 GiB on demand, keep 2 GiB explicit and preallocation opt-in. Do not retry automatically. On explicit MEM_APPEND refusal after MEM_LEND check reclamation of the first parcel and VMID. Never reuse pages with uncertain ownership."
 enforcement = "script_and_live"
 guards = [
   "tools/EldenVirt/host-check.sh::token:--memory-only",

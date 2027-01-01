@@ -101,7 +101,13 @@ This work stands on the shoulders of the SM8750 open-source & UniXNU community:
 EldenKeyboard Pinyin.txt derives from jieba and pypinyin. See
 tools/EldenKeyboard/Lexicon-LICENSE.txt for attribution and MIT terms.
 
-The v1.0.0-elden source patches and opt-in tools/EldenMetalNPU builds target TurnipMetal
+The v1.1.0-elden GPU overlay incorporates Adreno power, wake and scaler changes
+from yzddMr6/onepluspad-2pro-macos v1.2.0 (MIT and BSD-2-Clause-Patent).
+Original file licenses apply. Copyright (c) 2026 yzddMr6 and contributors.
+https://github.com/yzddmr6/onepluspad-2pro-macos/tree/f54fbf6c57a8a744725562eb211d82712d6c9869
+The overlay and tools/EldenMetalNPU target TurnipMetal 1.2.0 at
+13d1782c909ceb9c2be45ab45d6e3fd8f5826193 (BSD-2-Clause-Patent).
+The historical v1.0.0-elden source patches target TurnipMetal
 20f51840c8c2849e208c6e60def9065c5ec51d14 (BSD-2-Clause-Patent).
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 https://github.com/yzddmr6/TurnipMetal
@@ -140,6 +146,17 @@ checks were informed by Qualcomm's optimization guide and sample code.
 https://docs.qualcomm.com/doc/80-NB295-11/80-NB295-11_REV_C_Qualcomm_Snapdragon_Mobile_Platform_Opencl_General_Programming_and_Optimization.pdf
 https://github.com/SnapdragonGameStudios/adreno-gpu-vulkan-code-sample-framework/blob/main/samples/cooperative_matrix/README.md
 https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/OPENCL.md
+
+Apple Music online-playback workaround (`com.apple.Music noHLS=true`) is
+adapted from fxxx23333's Y700 5th Gen work and the shared SM8750 lineage:
+https://github.com/MiaM1ku/Y700-5th-Gen-macOS/pull/40
+The Gen 5 repository documents BSD-2-Clause-Patent for its original code
+(`xnu-kit/LICENSES/BSD-2-Clause-Patent.txt`). This port keeps Elden's
+`image/system-settings` / `project-links.sh` boot path.
+
+AirPlay receiver `receiverSupports444=false` and the MacBook extend-display
+helper are adapted from:
+https://github.com/MiaM1ku/Y700-5th-Gen-macOS/pull/41
 
 EldenVirt includes source and integration changes adapted from William Chan
 (luckyyyyy), onepluspad-2pro-macos PR #858, revision

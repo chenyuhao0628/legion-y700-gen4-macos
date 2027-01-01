@@ -53,6 +53,20 @@ def _parse_prebuilt_sha256sums(sums_path: Path) -> dict[str, str]:
     return parse_prebuilt_sums(sums_path.read_text(encoding="utf-8"))
 
 
+def prebuilt_release_tag(manifest: dict, requested: str | None = None) -> str | None:
+    """Bind the current verified payload, never a previous cache or a moving alias."""
+    tag = manifest.get("release_tag")
+    if tag in (None, "", "latest"):
+        tag = requested
+    if tag in (None, "", "latest"):
+        return None
+    if not isinstance(tag, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", tag):
+        raise ValueError("系统清单版本格式异常。")
+    if requested not in (None, "latest", tag):
+        raise ValueError("系统清单与指定版本不符。")
+    return tag
+
+
 def select_prebuilt_release_assets(release_json: dict[str, Any]) -> dict[str, str]:
     """Pick the 5 required Plan A prebuilt archive URLs from a GitHub Release API payload."""
     assets = {a["name"]: a["browser_download_url"] for a in release_json.get("assets", []) if "name" in a and "browser_download_url" in a}
@@ -60,6 +74,24 @@ def select_prebuilt_release_assets(release_json: dict[str, Any]) -> dict[str, st
     if missing:
         raise RuntimeError(f"Release {release_json.get('tag_name')} 缺少预编译包文件：{missing}")
     return {name: assets[name] for name in PREBUILT_REQUIRED_FILES}
+
+
+def _verify_install_cache(state: WizardState, directory: Path, requested: str | None,
+                          expected_sums_sha256: str | None, *, dry_run: bool = False) -> None:
+    """Validate online and local packages identically before updating the saved cache."""
+    if not dry_run and expected_sums_sha256 and _sha256_file(directory / "PREBUILT-SHA256SUMS") != expected_sums_sha256:
+        raise RuntimeError("发布包在检查后发生变化，请重新检查系统更新。")
+    run_cmd(
+        [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"),
+         "verify", "--for-install", "--dist", str(directory)],
+        dry_run=dry_run,
+    )
+    if dry_run:
+        return
+    manifest = json.loads((directory / "prebuilt-manifest.json").read_bytes())
+    state.prebuilt_tag = prebuilt_release_tag(manifest, requested) or ""
+    state.prebuilt_dir = str(directory)
+    state.save()
 
 
 def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, local_dir: Path | None = None,
@@ -74,13 +106,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         if missing:
             raise FileNotFoundError(f"本地预编译包 {target_dir} 缺少：{', '.join(missing)}")
         print(c_green(f"  使用本地预编译包目录：{target_dir}"))
-        run_cmd(
-            [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--dist", str(target_dir)],
-            dry_run=dry_run,
-        )
-        if not dry_run:
-            state.prebuilt_dir = str(target_dir)
-            state.save()
+        _verify_install_cache(state, target_dir, tag, expected_sums_sha256, dry_run=dry_run)
         return target_dir
     if state.mirror_mode == "offline":
         raise RuntimeError("当前处于纯离线模式，请先在 [6] 网络与镜像源设置中指定本地预编译包目录或切换在线源。")
@@ -143,15 +169,133 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
             expected_sha256=expected[name],
         )
 
-    run_cmd(
-        [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--dist", str(dest_dir)],
-        dry_run=False,
-    )
-    state.prebuilt_dir = str(dest_dir)
-    state.prebuilt_tag = rel_tag
-    state.save()
+    _verify_install_cache(state, dest_dir, rel_tag, expected_sums_sha256)
     print(c_green(f"  PASS 预编译包 {rel_tag} 已校验就绪（零苹果/零专有固件合规）"))
     return dest_dir
+
+
+def _verify_prebuilt_boot_archive_contents(
+    archive_path: Path,
+    *,
+    require_bootconfig_stage0: bool = False,
+    source_label: str = "",
+) -> Path:
+    from multiboot.boot_hook_elden import (  # noqa: E402
+        load_prebuilt_boot_archive,
+        stage0_supports_bootconfig,
+    )
+
+    parts = load_prebuilt_boot_archive(archive_path)
+    missing = [name for name in ("stage0.bin", "boot-inputs/esp-shim.bin", "erhai-esp.fd") if name not in parts]
+    if missing:
+        raise ValueError(f"预编译引导包 {archive_path.name} 缺少必需组件：{', '.join(missing)}")
+    if require_bootconfig_stage0 and not stage0_supports_bootconfig(parts["stage0.bin"]):
+        src_note = f"（{source_label}）" if source_label else ""
+        raise RuntimeError(
+            f"当前获取的预编译引导包{src_note}中的双系统引导仍是旧版，尚未包含安卓 Recovery 放行修复，已安全中止（未修改平板）。"
+            "请等待新正式版发布后再重试，或在命令行显式指定 --release-tag <版本号> / --prebuilt-boot <本地引导包路径>。"
+        )
+    return archive_path
+
+
+def ensure_prebuilt_boot_archive(
+    state: WizardState,
+    *,
+    tag: str | None = None,
+    local_dir: Path | None = None,
+    boot_archive: Path | None = None,
+    require_bootconfig_stage0: bool = False,
+    dry_run: bool = False,
+    download: Callable[..., Path] = _download_github_with_fallback,
+) -> Path:
+    """Fetch and verify ONLY elden-prebuilt-boot.tar.zst (~360 KiB) without 88 MiB kernel/userland.
+
+    Strictly follows the official `latest` release when `tag` is omitted (never silently switches
+    to a Pre-release tag). When `require_bootconfig_stage0=True`, fails closed if `stage0.bin`
+    lacks Pitfall #156 bootconfig support.
+    """
+    boot_name = "elden-prebuilt-boot.tar.zst"
+    if boot_archive is not None:
+        arc = boot_archive.expanduser().resolve()
+        if not arc.is_file():
+            raise FileNotFoundError(f"找不到指定的预编译引导包：{arc}")
+        return _verify_prebuilt_boot_archive_contents(
+            arc, require_bootconfig_stage0=require_bootconfig_stage0, source_label=arc.name
+        )
+
+    if local_dir is None and state.mirror_mode == "offline" and state.prebuilt_dir:
+        local_dir = Path(state.prebuilt_dir)
+    if local_dir is not None:
+        target_dir = local_dir.expanduser().resolve()
+        arc = target_dir / boot_name
+        if not arc.is_file():
+            raise FileNotFoundError(f"本地预编译目录 {target_dir} 缺少 {boot_name}")
+        sums_path = target_dir / "PREBUILT-SHA256SUMS"
+        if sums_path.is_file():
+            expected = _parse_prebuilt_sha256sums(sums_path)
+            if _sha256_file(arc) != expected[boot_name]:
+                raise ValueError(f"本地 {boot_name} SHA-256 与 PREBUILT-SHA256SUMS 不一致")
+        return _verify_prebuilt_boot_archive_contents(
+            arc, require_bootconfig_stage0=require_bootconfig_stage0, source_label=str(target_dir.name)
+        )
+
+    if state.mirror_mode == "offline":
+        raise RuntimeError(
+            "当前处于纯离线模式且未提供本地预编译引导包，请在网络设置中指定本地目录、切换在线源，或通过 --prebuilt-boot 指定 elden-prebuilt-boot.tar.zst。"
+        )
+
+    rel_tag = tag or "latest"
+    if dry_run:
+        mock_path = Path(state.work_dir) / "prebuilt" / rel_tag / boot_name
+        sample_url = OFFICIAL_INDEX if state.mirror_mode == "official" else rewrite_github_url(
+            _release_download_url(rel_tag, boot_name), state.mirror_mode, state.custom_mirror_prefix
+        )
+        print(c_cyan(f"  [DRY-RUN] 将拉取并校验 {sample_url} -> {mock_path}"))
+        return mock_path
+
+    raw_urls: dict[str, str] | None = None
+    if tag is None and state.mirror_mode in ("direct", "proxy"):
+        rel: dict[str, Any] | None = None
+        try:
+            opener = _build_url_opener(state)
+            req = urllib.request.Request(
+                GITHUB_API_LATEST,
+                headers={"User-Agent": "elden-wizard/1.0", "Accept": "application/vnd.github+json"},
+            )
+            with opener.open(req, timeout=12) as resp:
+                rel = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+            print(f"[WARN] 查询 GitHub Latest Release API 失败（{exc}），将回退到 /releases/latest/download/。", file=sys.stderr)
+            rel_tag = "latest"
+        if rel is not None:
+            rel_tag = rel.get("tag_name") or "latest"
+            raw_urls = select_prebuilt_release_assets(rel)
+
+    if raw_urls is None:
+        raw_urls = {name: _release_download_url(rel_tag, name) for name in ("PREBUILT-SHA256SUMS", boot_name)}
+
+    dest_dir = Path(state.work_dir) / "prebuilt" / rel_tag
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    sums_path = download(
+        raw_urls["PREBUILT-SHA256SUMS"],
+        dest_dir / "PREBUILT-SHA256SUMS",
+        state=state,
+        validator=lambda p: bool(_parse_prebuilt_sha256sums(p)),
+    )
+    expected = _parse_prebuilt_sha256sums(sums_path)
+    arc_path = dest_dir / boot_name
+    if not (arc_path.is_file() and _sha256_file(arc_path) == expected[boot_name]):
+        download(
+            raw_urls[boot_name],
+            arc_path,
+            state=state,
+            expected_sha256=expected[boot_name],
+        )
+    return _verify_prebuilt_boot_archive_contents(
+        arc_path,
+        require_bootconfig_stage0=require_bootconfig_stage0,
+        source_label=f"版本 {rel_tag}",
+    )
 
 
 def ensure_linux_prebuilt_archive(state: WizardState, *, dry_run: bool = False) -> Path:

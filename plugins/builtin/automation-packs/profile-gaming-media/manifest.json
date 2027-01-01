@@ -1,0 +1,12 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.automation.gaming-media",
+  "name": "影音与游戏场景",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "打开视频或游戏类应用时自动切到 120Hz、性能模式与 Wi-Fi 低延迟。",
+  "kind": "layout_pack",
+  "slot": "automation.profile",
+  "payload": "profile.json",
+  "capabilities": []
+}

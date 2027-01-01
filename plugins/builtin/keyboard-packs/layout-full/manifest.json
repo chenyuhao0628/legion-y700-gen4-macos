@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.layout.full",
+  "name": "全尺寸 6 行 Mac",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "包含功能键、数字键、方向键与修饰键的完整 Mac 键盘。",
+  "kind": "layout_pack",
+  "slot": "keyboard.layout",
+  "payload": "layout.json",
+  "entrypoint": null,
+  "capabilities": []
+}

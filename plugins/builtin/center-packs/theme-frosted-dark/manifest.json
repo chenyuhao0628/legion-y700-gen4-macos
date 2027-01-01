@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.center.theme.frosted_dark",
+  "name": "深色磨砂",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "深石墨灰磨砂质感与柔和轮廓，夜间查看不刺眼。",
+  "kind": "theme_pack",
+  "slot": "center.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

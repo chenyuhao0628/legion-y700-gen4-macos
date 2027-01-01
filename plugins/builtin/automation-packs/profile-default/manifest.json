@@ -1,0 +1,12 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.automation.default",
+  "name": "手动模式（无自动规则）",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "默认关闭自动场景切换，所有系统参数由你手动控制。",
+  "kind": "layout_pack",
+  "slot": "automation.profile",
+  "payload": "profile.json",
+  "capabilities": []
+}

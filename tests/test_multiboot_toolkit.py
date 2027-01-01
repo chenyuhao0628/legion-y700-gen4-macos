@@ -271,10 +271,41 @@ class TestMenuBuilder(unittest.TestCase):
         self.assertTrue(v3["passed"], v3)
         self.assertIn("/EFI/UniXNU/Ext4Dxe.efi", v3["summary"]["driver_paths"])
         self.assertEqual(v3["summary"]["default"], "macos")
+        self.assertEqual(v3["summary"]["timeout"], 10)
+        self.assertIs(v3["summary"]["remember_last"], True)
 
-        # Update default in place
+        # Single-OS stays instant 0 s boot with remember_last disabled
+        toml_1 = generate_multiboot_unixnu_toml(["macos"])
+        v1 = validate_unixnu_toml(toml_1)
+        self.assertTrue(v1["passed"], v1)
+        self.assertEqual(v1["summary"]["timeout"], 0)
+        self.assertIs(v1["summary"]["remember_last"], False)
+
+        # Explicit --no-remember-last / fixed default disables remember_last cleanly
+        toml_fixed = generate_multiboot_unixnu_toml(["android", "macos"], remember_last=False)
+        v_fixed = validate_unixnu_toml(toml_fixed)
+        self.assertTrue(v_fixed["passed"], v_fixed)
+        self.assertIs(v_fixed["summary"]["remember_last"], False)
+        self.assertEqual(v_fixed["summary"]["timeout"], 10)
+
+        # Update default in place: fixed OS clears remember_last; 'last' re-enables remember_last
         toml_3_lin = set_default_in_toml(toml_3, "linux")
-        self.assertEqual(validate_unixnu_toml(toml_3_lin)["summary"]["default"], "linux")
+        v3_lin = validate_unixnu_toml(toml_3_lin)
+        self.assertEqual(v3_lin["summary"]["default"], "linux")
+        self.assertIs(v3_lin["summary"]["remember_last"], False)
+        toml_3_last = set_default_in_toml(toml_3_lin, "last")
+        v3_last = validate_unixnu_toml(toml_3_last)
+        self.assertEqual(v3_last["summary"]["default"], "linux")
+        self.assertIs(v3_last["summary"]["remember_last"], True)
+
+        # Invalid non-boolean remember_last must be rejected
+        bad_rl = (
+            'version = 1\n[boot]\ndefault = "macos"\nremember_last = "yes"\ntimeout = 10\nfallback_timeout = 15\n'
+            '[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+        )
+        v_bad_rl = validate_unixnu_toml(bad_rl)
+        self.assertFalse(v_bad_rl["passed"])
+        self.assertTrue(any("remember_last" in e for e in v_bad_rl["errors"]))
 
         # 5-OS menu now supports theme='picker' (upgraded PICKER_MAX_OS=6 on 3040x1904 rotated GOP)
         toml_5 = generate_multiboot_unixnu_toml(
@@ -315,6 +346,129 @@ class TestMenuBuilder(unittest.TestCase):
         res = validate_unixnu_toml(bad_linux)
         self.assertFalse(res["passed"])
         self.assertTrue(any("Ext4Dxe.efi" in e for e in res["errors"]))
+
+    def test_picker_rotation_option_and_validation(self):
+        default_toml = generate_multiboot_unixnu_toml(["android", "macos"])
+        self.assertNotIn("rotation =", default_toml)
+        v_def = validate_unixnu_toml(default_toml)
+        self.assertTrue(v_def["passed"], v_def)
+        self.assertEqual(v_def["summary"]["rotation"], 90)
+
+        rot270_toml = generate_multiboot_unixnu_toml(["android", "macos"], rotation=270)
+        self.assertIn("rotation = 270", rot270_toml)
+        v_270 = validate_unixnu_toml(rot270_toml)
+        self.assertTrue(v_270["passed"], v_270)
+        self.assertEqual(v_270["summary"]["rotation"], 270)
+
+        rot90_toml = generate_multiboot_unixnu_toml(["android", "macos"], rotation=90)
+        self.assertIn("rotation = 90", rot90_toml)
+        v_90 = validate_unixnu_toml(rot90_toml)
+        self.assertTrue(v_90["passed"], v_90)
+        self.assertEqual(v_90["summary"]["rotation"], 90)
+
+        for bad_rot in (0, 180, "270", True):
+            with self.assertRaises(ValueError):
+                generate_multiboot_unixnu_toml(["android", "macos"], rotation=bad_rot)  # type: ignore[arg-type]
+
+        for bad_val in ("0", "180", '"270"', "true"):
+            bad_toml = (
+                'version = 1\n[boot]\ndefault = "macos"\ntimeout = 5\nfallback_timeout = 15\n'
+                f'[ui]\ntheme = "picker"\nrotation = {bad_val}\n'
+                '[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+            )
+            res = validate_unixnu_toml(bad_toml)
+            self.assertFalse(res["passed"], bad_val)
+            self.assertTrue(any("rotation" in e for e in res["errors"]), res)
+
+    def test_minimal_theme_invert_and_edl_invariants(self):
+        toml_min = generate_multiboot_unixnu_toml(
+            ["android", "macos"],
+            theme="minimal",
+            lang="zh",
+            rotation=270,
+            invert=False,
+            include_edl=True,
+        )
+        v_min = validate_unixnu_toml(toml_min)
+        self.assertTrue(v_min["passed"], v_min)
+        self.assertEqual(v_min["summary"]["theme"], "minimal")
+        self.assertEqual(v_min["summary"]["rotation"], 270)
+        self.assertIs(v_min["summary"]["invert"], False)
+        self.assertEqual(v_min["summary"]["os_ids"], ["macos", "android"])
+        self.assertIn("rotation = 270", toml_min)
+        self.assertIn('action = "edl"', toml_min)
+
+        toml_dark = generate_multiboot_unixnu_toml(["android", "macos"], theme="minimal", invert=True)
+        v_dark = validate_unixnu_toml(toml_dark)
+        self.assertTrue(v_dark["passed"], v_dark)
+        self.assertIs(v_dark["summary"]["invert"], True)
+        self.assertEqual(v_dark["summary"]["rotation"], 90)
+
+        too_many_min = (
+            'version = 1\n[boot]\ndefault = "os1"\ntimeout = 5\nfallback_timeout = 15\n'
+            '[ui]\ntheme = "minimal"\ninvert = false\n'
+            + "".join(
+                f'[[entry]]\nid = "os{i}"\ntitle = "OS {i}"\ntype = "efi"\npath = "/EFI/os{i}.efi"\n'
+                for i in range(1, 8)
+            )
+        )
+        v_over = validate_unixnu_toml(too_many_min)
+        self.assertFalse(v_over["passed"])
+        self.assertTrue(any("PICKER_MAX_OS=6" in e for e in v_over["errors"]))
+
+        bad_invert = (
+            'version = 1\n[boot]\ndefault = "macos"\ntimeout = 5\nfallback_timeout = 15\n'
+            '[ui]\ntheme = "minimal"\ninvert = "yes"\n'
+            '[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+        )
+        v_bad = validate_unixnu_toml(bad_invert)
+        self.assertFalse(v_bad["passed"])
+        self.assertTrue(any("invert" in e for e in v_bad["errors"]))
+
+        # Stock theme='picker' must reject include_edl=True (UiPicker.c::IsUtil does not classify EDL as a utility).
+        with self.assertRaisesRegex(ValueError, "theme='picker'"):
+            generate_multiboot_unixnu_toml(["android", "macos"], theme="picker", include_edl=True)
+        with self.assertRaisesRegex(ValueError, "theme='picker'"):
+            generate_multiboot_unixnu_toml(["android", "macos"], include_edl=True)
+        # Non-picker text theme accepts include_edl=True.
+        toml_def_edl = generate_multiboot_unixnu_toml(["android", "macos"], theme="default", include_edl=True)
+        self.assertTrue(validate_unixnu_toml(toml_def_edl)["passed"])
+        # Hand-crafted 6 OS + EDL under theme='picker' must fail validation (both unsupported EDL and >6 OS card count).
+        picker_6os_edl = (
+            'version = 1\n[boot]\ndefault = "os1"\ntimeout = 5\nfallback_timeout = 15\n'
+            '[ui]\ntheme = "picker"\n'
+            + "".join(
+                f'[[entry]]\nid = "os{i}"\ntitle = "OS {i}"\ntype = "efi"\npath = "/EFI/os{i}.efi"\n'
+                for i in range(1, 7)
+            )
+            + '[[entry]]\nid = "edl"\ntitle = "9008"\ntype = "action"\naction = "edl"\n'
+        )
+        v_picker_edl = validate_unixnu_toml(picker_6os_edl)
+        self.assertFalse(v_picker_edl["passed"])
+        self.assertTrue(any("edl" in e for e in v_picker_edl["errors"]))
+        self.assertTrue(any("PICKER_MAX_OS=6" in e for e in v_picker_edl["errors"]))
+
+        # Omitted [ui].theme defaults to 'picker' in firmware Config.c::ApplyRoot; validator must enforce the same rules.
+        omitted_theme_edl = (
+            'version = 1\n[boot]\ndefault = "macos"\ntimeout = 5\nfallback_timeout = 15\n'
+            '[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+            '[[entry]]\nid = "edl"\ntitle = "9008"\ntype = "action"\naction = "edl"\n'
+        )
+        v_omitted_edl = validate_unixnu_toml(omitted_theme_edl)
+        self.assertFalse(v_omitted_edl["passed"])
+        self.assertEqual(v_omitted_edl["summary"]["theme"], "picker")
+        self.assertTrue(any("edl" in e for e in v_omitted_edl["errors"]))
+
+        omitted_theme_7os = (
+            'version = 1\n[boot]\ndefault = "os1"\ntimeout = 5\nfallback_timeout = 15\n'
+            + "".join(
+                f'[[entry]]\nid = "os{i}"\ntitle = "OS {i}"\ntype = "efi"\npath = "/EFI/os{i}.efi"\n'
+                for i in range(1, 8)
+            )
+        )
+        v_omitted_7os = validate_unixnu_toml(omitted_theme_7os)
+        self.assertFalse(v_omitted_7os["passed"])
+        self.assertTrue(any("PICKER_MAX_OS=6" in e for e in v_omitted_7os["errors"]))
 
 
 class TestBootHookAndDoctorE2E(unittest.TestCase):
@@ -737,6 +891,301 @@ class TestBootHookAndDoctorE2E(unittest.TestCase):
             self.assertEqual((esp_root / "EFI/DARWIN/BOOT.BIN").read_bytes(), boot_bin.read_bytes())
             self.assertEqual((esp_root / "EFI/DARWIN/BOOT.PREV.BIN").read_bytes(), boot_bin.read_bytes())
             self.assertIn("/EFI/DARWIN/BOOT.PREV.BIN", manifest["esp_files"])
+
+    def test_pitfall156_stage0_bootconfig_flags_and_charger_tokens(self):
+        """Pitfall #156: TB322FC GKI v4 Stage 0 sets bootconfig force_normal_boot flag & charger token."""
+        from multiboot.boot_hook_elden import (
+            STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT,
+            load_elden_stage0_board,
+        )
+
+        board_def = load_elden_stage0_board(BOARD_TOML)
+        self.assertEqual(board_def["stage0_flags"], STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT)
+        chg_str = board_def["charger_args"].rstrip(b"\x00").decode("ascii")
+        self.assertIn("androidboot.mode=charger", chg_str)
+        self.assertIn("ufsffu.boot_mode=charger", chg_str)
+
+        stage0 = make_synthetic_stage0()
+        shim = make_synthetic_bootshim()
+        android_v4, _raw_kern = make_synthetic_android_v4_boot()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ab = root / "stock_boot.img"
+            ab.write_bytes(android_v4)
+            out_default = root / "hooked_default.img"
+            build_multiboot_boot_a(
+                stage0_bytes=stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=out_default,
+                android_boot_path=ab,
+                board_toml=BOARD_TOML,
+                unsigned_avb=True,
+            )
+            insp = inspect_elden_boot_image(out_default.read_bytes())
+            self.assertEqual(
+                insp["stage0_meta"]["stage0_flags"],
+                STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT,
+            )
+            self.assertIn("ufsffu.boot_mode=charger", insp["stage0_meta"]["charger_args"])
+
+            # Custom recovery with its own kernel (kernel_size > 0) clears the flag cleanly.
+            out_custom_rec = root / "hooked_custom_rec.img"
+            build_multiboot_boot_a(
+                stage0_bytes=stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=out_custom_rec,
+                android_boot_path=ab,
+                board_toml=BOARD_TOML,
+                unsigned_avb=True,
+                bootconfig_require_force_normal_boot=False,
+            )
+            insp_custom = inspect_elden_boot_image(out_custom_rec.read_bytes())
+            self.assertEqual(insp_custom["stage0_meta"]["stage0_flags"], 0)
+
+    def test_stage0_lossless_upgrade_locked_unlocked_and_guards(self):
+        """Lossless Stage 0 upgrade preserves original Android kernel & rollback_index and rejects legacy templates."""
+        import io
+        import tarfile
+        import xml.etree.ElementTree as ET
+        import elden_restore
+        from elden_wizard.releases import ensure_prebuilt_boot_archive
+        from elden_wizard.state import WizardState
+        from multiboot.boot_hook_elden import (
+            STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT,
+            inspect_stage0_recovery_status,
+            recovery_header_has_no_kernel,
+            stage0_supports_bootconfig,
+            try_unhook_kernel,
+        )
+        from _gpt_fixtures import make_gpt4
+
+        legacy_stage0 = make_synthetic_stage0(bootconfig_support=False)
+        new_stage0 = make_synthetic_stage0(bootconfig_support=True)
+        self.assertFalse(stage0_supports_bootconfig(legacy_stage0))
+        self.assertTrue(stage0_supports_bootconfig(new_stage0))
+
+        # Recovery header helper: zero kernel_size -> no kernel; kernel_size > 0 -> custom kernel recovery
+        hdr_stock = bytearray(4096)
+        struct.pack_into("<8sIIII16sI", hdr_stock, 0, b"ANDROID!", 0, 0, 0, 1584, b"\x00" * 16, 4)
+        self.assertTrue(recovery_header_has_no_kernel(bytes(hdr_stock)))
+        hdr_custom = bytearray(4096)
+        struct.pack_into("<8sIIII16sI", hdr_custom, 0, b"ANDROID!", 65536, 0, 0, 1584, b"\x00" * 16, 4)
+        self.assertFalse(recovery_header_has_no_kernel(bytes(hdr_custom)))
+
+        shim = make_synthetic_bootshim()
+        esp_shim = shim[:4096]
+        esp_fd = shim[4096:]
+        android_v4, raw_kern = make_synthetic_android_v4_boot()
+        testkey = REPO_ROOT / "keys/aosp_testkey_rsa4096.pem"
+        self.assertTrue(testkey.is_file())
+
+        def pack_boot_tar_zst(dst: Path, st0: bytes) -> Path:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tf:
+                for name, blob in (
+                    ("stage0.bin", st0),
+                    ("boot-inputs/esp-shim.bin", esp_shim),
+                    ("erhai-esp.fd", esp_fd),
+                    ("UniXNU.efi", b"MZ" + b"\x00" * 64),
+                ):
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(blob)
+                    tf.addfile(ti, io.BytesIO(blob))
+            try:
+                from compression import zstd
+                dst.write_bytes(zstd.compress(buf.getvalue()))
+            except ImportError:
+                raw_tar = dst.with_suffix(".tar")
+                raw_tar.write_bytes(buf.getvalue())
+                subprocess.run(["zstd", "-q", "-f", str(raw_tar), "-o", str(dst)], check=True)
+                raw_tar.unlink(missing_ok=True)
+            return dst
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ab = root / "stock_boot.img"
+            ab.write_bytes(android_v4)
+            gpt4 = root / "gpt_main4.bin"
+            make_gpt4(gpt4, "a")
+
+            legacy_arc = pack_boot_tar_zst(root / "legacy-boot.tar.zst", legacy_stage0)
+            new_arc = pack_boot_tar_zst(root / "new-boot.tar.zst", new_stage0)
+
+            # 1. ensure_prebuilt_boot_archive strictly rejects legacy stage0.bin when require_bootconfig_stage0=True
+            st = WizardState(work_dir=str(root / "work"))
+            with self.assertRaisesRegex(RuntimeError, "旧版"):
+                ensure_prebuilt_boot_archive(st, boot_archive=legacy_arc, require_bootconfig_stage0=True)
+            self.assertEqual(
+                ensure_prebuilt_boot_archive(st, boot_archive=new_arc, require_bootconfig_stage0=True),
+                new_arc.resolve(),
+            )
+
+            # 2. Build a legacy dual-boot image (signed with AOSP testkey, rb=1738713600, no bootconfig flag, no ufsffu charger)
+            import importlib.util
+            from multiboot.boot_hook_elden import _seal_avb_none
+
+            ref_rb = root / "ref_rb1738713600.img"
+            ref_rb.write_bytes(
+                _seal_avb_none(android_v4, capacity=100_663_296, props={}, rollback_index=1738713600)
+            )
+            stock_signed = root / "stock_signed_rb.img"
+            sign_mod = importlib.util.spec_from_file_location("sign_boot_test156", SCRIPTS_DIR / "elden-sign-boot.py")
+            mod = importlib.util.module_from_spec(sign_mod)
+            sign_mod.loader.exec_module(mod)
+            mod.sign_boot(
+                raw_path=ab,
+                out_path=stock_signed,
+                key_path=testkey,
+                ref_path=ref_rb,
+                match_reference_rollback=True,
+                allow_unlocked=True,
+            )
+
+            legacy_hooked = root / "legacy_hooked_locked.img"
+            build_multiboot_boot_a(
+                stage0_bytes=legacy_stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=legacy_hooked,
+                android_boot_path=stock_signed,
+                board_toml=BOARD_TOML,
+                avb_key_path=testkey,
+                reference_boot_path=stock_signed,
+                match_reference_rollback=True,
+                charger_bootargs=["androidboot.mode=charger"],
+                bootconfig_require_force_normal_boot=False,
+            )
+            st_legacy = inspect_stage0_recovery_status(legacy_hooked.read_bytes(), recovery_has_no_kernel=True)
+            self.assertTrue(st_legacy["legacy_recovery_stage0"])
+            self.assertFalse(st_legacy["has_bootconfig_flag"])
+
+            info_locked = elden_restore.inspect_boot_for_stage0_upgrade(legacy_hooked, recovery_has_no_kernel=True)
+            self.assertEqual(info_locked["sealing_mode"], "avb_rsa4096_locked_bl")
+            self.assertEqual(info_locked["rollback_index"], 1738713600)
+            self.assertTrue(info_locked["legacy_recovery_stage0"])
+            self.assertFalse(info_locked["already_up_to_date"])
+
+            # Legacy template archive must be refused by stage_upgrade_stage0 too
+            with self.assertRaisesRegex(ValueError, "旧版"):
+                elden_restore.stage_upgrade_stage0(
+                    root / "stage_bad",
+                    slot="a",
+                    boot_backup=legacy_hooked,
+                    gpt4=gpt4,
+                    prebuilt_boot_archive=legacy_arc,
+                    recovery_has_no_kernel=True,
+                    sealing_mode="avb_rsa4096_locked_bl",
+                    avb_key_path=testkey,
+                    expected_rollback_index=1738713600,
+                )
+
+            # Locked BL happy path: unhook -> repack matched new stage0+UEFI -> preserve rb=1738713600 & orig Android kernel
+            stage_locked = root / "stage_locked"
+            stage_locked.mkdir()
+            xml_locked, meta_locked = elden_restore.stage_upgrade_stage0(
+                stage_locked,
+                slot="a",
+                boot_backup=legacy_hooked,
+                gpt4=gpt4,
+                prebuilt_boot_archive=new_arc,
+                recovery_has_no_kernel=True,
+                sealing_mode="avb_rsa4096_locked_bl",
+                avb_key_path=testkey,
+                expected_rollback_index=1738713600,
+            )
+            self.assertEqual(meta_locked["rollback_index"], 1738713600)
+            self.assertEqual(meta_locked["stage0_flags"], STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT)
+            progs = list(ET.parse(xml_locked).getroot())
+            self.assertEqual(len(progs), 1)
+            self.assertEqual(progs[0].get("label"), "boot_a")
+            self.assertEqual(progs[0].get("physical_partition_number"), "4")
+
+            upgraded_bytes = (stage_locked / "boot_a.img").read_bytes()
+            upgraded_insp = inspect_stage0_recovery_status(upgraded_bytes, recovery_has_no_kernel=True)
+            self.assertFalse(upgraded_insp["legacy_recovery_stage0"])
+            self.assertTrue(upgraded_insp["has_bootconfig_flag"])
+            self.assertTrue(upgraded_insp["has_ufsffu_charger_arg"])
+            # Original Android kernel inside upgraded boot_a is 100% byte-identical to raw_kern!
+            ksz = struct.unpack_from("<I", upgraded_bytes, 8)[0]
+            unhooked = try_unhook_kernel(upgraded_bytes[4096 : 4096 + ksz])
+            self.assertIsNotNone(unhooked)
+            self.assertEqual(unhooked["orig_kernel"], raw_kern)
+
+            # 3. Unlocked BL (AVB NONE) + custom-kernel Recovery (recovery_has_no_kernel=False)
+            legacy_unlocked = root / "legacy_hooked_unlocked.img"
+            build_multiboot_boot_a(
+                stage0_bytes=legacy_stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=legacy_unlocked,
+                android_boot_path=ab,
+                board_toml=BOARD_TOML,
+                unsigned_avb=True,
+                charger_bootargs=["androidboot.mode=charger"],
+                bootconfig_require_force_normal_boot=False,
+            )
+            info_unlocked = elden_restore.inspect_boot_for_stage0_upgrade(legacy_unlocked, recovery_has_no_kernel=False)
+            self.assertEqual(info_unlocked["sealing_mode"], "avb_none_unlocked_bl")
+            self.assertTrue(info_unlocked["legacy_recovery_stage0"])  # missing ufsffu charger arg
+
+            stage_unlocked = root / "stage_unlocked"
+            stage_unlocked.mkdir()
+            _, meta_unlocked = elden_restore.stage_upgrade_stage0(
+                stage_unlocked,
+                slot="a",
+                boot_backup=legacy_unlocked,
+                gpt4=gpt4,
+                prebuilt_boot_archive=new_arc,
+                recovery_has_no_kernel=False,
+                sealing_mode="avb_none_unlocked_bl",
+                avb_key_path=None,
+                expected_rollback_index=0,
+            )
+            self.assertEqual(meta_unlocked["stage0_flags"], 0)
+            self.assertEqual(meta_unlocked["sealing_mode"], "avb_none_unlocked_bl")
+
+            # 4. Non-dualboot images (stock Android / single-OS macOS) must be refused cleanly
+            with self.assertRaisesRegex(ValueError, "非双系统|纯原厂安卓"):
+                elden_restore.inspect_boot_for_stage0_upgrade(stock_signed, recovery_has_no_kernel=True)
+            single_macos = root / "single_macos.img"
+            build_multiboot_boot_a(
+                stage0_bytes=legacy_stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=single_macos,
+                android_boot_path=None,
+                board_toml=BOARD_TOML,
+                unsigned_avb=True,
+            )
+            with self.assertRaisesRegex(ValueError, "单系统 macOS"):
+                elden_restore.inspect_boot_for_stage0_upgrade(single_macos, recovery_has_no_kernel=True)
+
+            # 5. Online ensure_prebuilt_boot_archive fetches strictly `latest` (ONLY 2 files, never pre-release)
+            fetched_urls: list[str] = []
+            sums_text = (
+                f"{hashlib.sha256(new_arc.read_bytes()).hexdigest()}  elden-prebuilt-boot.tar.zst\n"
+                f"{'0' * 64}  prebuilt-manifest.json\n"
+                f"{'1' * 64}  elden-prebuilt-kernel.tar.zst\n"
+                f"{'2' * 64}  elden-prebuilt-userland.tar.zst\n"
+            )
+
+            def fake_download(url, dst, **_kwargs):
+                fetched_urls.append(url)
+                if url.endswith("PREBUILT-SHA256SUMS"):
+                    Path(dst).write_text(sums_text, encoding="utf-8")
+                elif url.endswith("elden-prebuilt-boot.tar.zst"):
+                    Path(dst).write_bytes(new_arc.read_bytes())
+                else:
+                    raise AssertionError(f"Unexpected download: {url}")
+                return Path(dst)
+
+            st_online = WizardState(work_dir=str(root / "work-online"), mirror_mode="ghproxy_org")
+            got = ensure_prebuilt_boot_archive(
+                st_online,
+                require_bootconfig_stage0=True,
+                download=fake_download,
+            )
+            self.assertTrue(got.is_file())
+            self.assertEqual(len(fetched_urls), 2)
+            self.assertTrue(all("/releases/latest/download/" in u for u in fetched_urls))
+            self.assertTrue(any(u.endswith("elden-prebuilt-boot.tar.zst") for u in fetched_urls))
 
     def test_privacy_and_spdx_compliance_on_multiboot_files(self):
         import re

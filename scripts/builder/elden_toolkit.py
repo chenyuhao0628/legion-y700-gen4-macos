@@ -17,7 +17,8 @@ import time
 # so daemon-only fixes are visible even when the app's Info.plist is unchanged.
 PAYLOADS = {
     "status": ("EldenStatus", "EldenStatus.app/Contents/MacOS/EldenStatus",
-               "EldenStatus.app/Contents/PlugIns/EldenPad.app/Contents/MacOS/EldenPad",
+               "EldenStatus.app/Contents/Helpers/elden-pad-worker",
+               "EldenStatus.app/Contents/Helpers/elden-kbd-worker",
                "elden-refreshd", "elden-npud", "elden-shader-warmup",
                "org.elden.refreshd.plist", "org.elden.npud.plist"),
     "keyboard": ("EldenKeyboard", "EldenKeyboard.app/Contents/MacOS/EldenKeyboard",
@@ -87,9 +88,14 @@ def helper_digests(payload: Path) -> dict[str, dict[str, str]]:
 
     wrapper = payload / "scripts/elden-self-update.sh"
     result["ota"] = {"usr/local/bin/elden-self-update": hashlib.sha256(wrapper.read_bytes()).hexdigest()}
-    for rel in (payload / "scripts/elden-ota-files.txt").read_text().splitlines():
+    for raw_rel in (payload / "scripts/elden-ota-files.txt").read_text().splitlines():
+        rel = raw_rel.strip()
+        if not rel or rel.startswith("#"):
+            continue
         src = payload / rel
-        for path in src.rglob("*") if src.is_dir() else [src]:
+        if not src.exists():
+            raise FileNotFoundError(f"ota manifest entry missing from embedded Toolkit: {rel}")
+        for path in sorted(src.rglob("*")) if src.is_dir() else [src]:
             if path.is_file():
                 target = "opt/elden/repo/" + path.relative_to(payload).as_posix()
                 result["ota"][target] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -105,6 +111,8 @@ def embed(stage: Path, version: str) -> None:
     payload = app / "Contents/Resources/Toolkit"
     (payload / "tools").mkdir(parents=True)
     shutil.copy2(tools / "install_elden_toolkit.sh", payload / "tools")
+    if (tools / "elden_codesign.sh").is_file():
+        shutil.copy2(tools / "elden_codesign.sh", payload / "tools")
     revisions = {}
     executables = {}
     for code, (directory, *required) in PAYLOADS.items():
@@ -117,10 +125,17 @@ def embed(stage: Path, version: str) -> None:
         revisions[code] = fingerprint(src)
 
     files = "scripts/elden-ota-files.txt"
-    for rel in [files, "scripts/elden-install-runtime.sh", "scripts/elden-self-update.sh", *(stage / files).read_text().splitlines()]:
-        if rel.startswith("tools/"):
-            continue  # copied with EldenOta
+    ota_entries = [
+        line.strip()
+        for line in (stage / files).read_text().splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    for rel in [files, "scripts/elden-install-runtime.sh", "scripts/elden-self-update.sh", *ota_entries]:
         src, dst = stage / rel, payload / rel
+        if not src.exists():
+            raise FileNotFoundError(f"ota manifest entry missing in stage: {rel}")
+        if dst.exists():
+            continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
             shutil.copytree(src, dst)
@@ -128,14 +143,48 @@ def embed(stage: Path, version: str) -> None:
             shutil.copy2(src, dst)
     ota_parts = [revisions["ota"], hashlib.sha256((payload / "elden.py").read_bytes()).hexdigest()]
     ota_parts.extend(fingerprint(payload / sub) for sub in ("scripts", "boards", "patches", "config"))
+    for rel in sorted(ota_entries):
+        if rel.startswith("tools/") and not rel.startswith("tools/EldenOta/"):
+            entry_path = payload / rel
+            if entry_path.is_dir():
+                ota_parts.append(fingerprint(entry_path))
+            else:
+                ota_parts.append(hashlib.sha256(entry_path.read_bytes()).hexdigest())
     revisions["ota"] = hashlib.sha256("".join(ota_parts).encode()).hexdigest()
     # Do this before adding the catalog and final signature to avoid self-reference.
-    revisions["toolbox"] = fingerprint(app)
+    center_app = tools / "EldenCenter/EldenCenter.app"
+    if (center_app / "Contents/MacOS/EldenCenter").is_file():
+        center_payload = center_app / "Contents/Resources/Toolkit"
+        if center_payload.exists():
+            shutil.rmtree(center_payload)
+        # Embed a clean EldenCenter.app (without nested Toolkit) inside legacy EldenToolbox.app so
+        # offline alignment from legacy EldenToolbox.app still migrates into EldenCenter.app instead
+        # of deploying 5 legacy split apps.
+        tb_embedded_center = payload / "tools/EldenCenter/EldenCenter.app"
+        if tb_embedded_center.exists():
+            shutil.rmtree(tb_embedded_center)
+        tb_embedded_center.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(center_app, tb_embedded_center, symlinks=True)
+        revisions["toolbox"] = fingerprint(app)
+
+        # Copy toolkit payload into EldenCenter.app without duplicating tools/EldenCenter inside itself.
+        shutil.copytree(
+            payload,
+            center_payload,
+            symlinks=True,
+            ignore=lambda directory, names: ["EldenCenter"] if Path(directory) == payload / "tools" else [],
+        )
+        revisions["center"] = fingerprint(center_app)
+        executables["center"] = hashlib.sha256((center_app / "Contents/MacOS/EldenCenter").read_bytes()).hexdigest()
+    else:
+        revisions["toolbox"] = fingerprint(app)
     catalog = json.dumps({"tag": version, "built": int(time.time()), "revisions": revisions,
                           "executables": executables, "helpers": helper_digests(payload)},
                          sort_keys=True, separators=(",", ":")) + "\n"
     (tools / "components.json").write_text(catalog)
     (payload / "tools/components.json").write_text(catalog)
+    if (center_app / "Contents/Resources/Toolkit/tools").is_dir():
+        (center_app / "Contents/Resources/Toolkit/tools/components.json").write_text(catalog)
 
 
 if __name__ == "__main__":

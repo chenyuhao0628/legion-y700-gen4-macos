@@ -13,7 +13,7 @@
 
 ## 使用
 
-在已有运行环境的 TB322FC 上，[实测 #212](../../../config/experiments.jsonl) 确认安装命令包后，新开的 macOS「终端」能直接执行以下命令。来宾关机时也能检查版本和状态。
+在已有运行环境的 TB322FC 上，[实测 #230](../../../config/experiments.jsonl) 确认安装命令包后，新开的 macOS「终端」能直接执行以下命令。来宾关机时也能检查版本和状态。
 
 ```sh
 command -v docker
@@ -21,7 +21,7 @@ docker --version
 docker vm-status
 ```
 
-要单独验证引擎，请逐条执行下列命令。[实测 #213、#214](../../../config/experiments.jsonl) 中记录了早期 2 GiB 配套的三次启动失败。具体阶段和回收检查见[验证结论](../README.md#验证结论与边界)。如果启动失败，先用 `docker vm-status` 确认状态，避免反复启动。
+要单独验证引擎，请逐条执行下列命令。[实测 #231、#232](../../../config/experiments.jsonl) 中记录了早期 2 GiB 配套的三次启动失败。具体阶段和回收检查见[验证结论](../README.md#验证结论与边界)。如果启动失败，先用 `docker vm-status` 确认状态，避免反复启动。
 
 ```sh
 docker vm-start

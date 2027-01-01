@@ -1,0 +1,11 @@
+{
+  "id": "org.elden.builtin.trackpad.theme.default",
+  "name": "默认触控波纹",
+  "description": "官方标准轻透触控板外观与柔和反馈波纹。",
+  "opacity": 0.78,
+  "border_color": "#FFFFFF24",
+  "ripple_color": "#0A84FF99",
+  "ripple_radius": 28,
+  "show_touch_feedback": true,
+  "floating_button_style": "pill"
+}

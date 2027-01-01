@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "EldenAudioSpinGuard.h"
+#include "EldenLoginWindowReaper.h"
 #include "EldenDisplayState.h"
 #include "EldenFaceStartup.h"
 #include "EldenUnlockCore.h"
@@ -51,6 +52,8 @@ volatile sig_atomic_t gRunning = 1;
 void onSignal(int) {
     gRunning = 0;
 }
+
+static void schedulePostUnlockLoginWindowReap(const char *reason);
 
 class AudioSpinGuardRuntime {
 public:
@@ -117,6 +120,9 @@ public:
             applyDecisionLocked(d, "touch_release");
             consoleIsUid0_ = queryConsoleIsUid0Locked(false);
             reconcileTimerLocked();
+            if (!consoleIsUid0_) {
+                schedulePostUnlockLoginWindowReap("touch_release");
+            }
         });
     }
 
@@ -232,6 +238,9 @@ private:
         AudioSpinDecision d = guard_.onConsoleUserChanged(consoleIsUid0_, p.pid, p.isStopped);
         applyDecisionLocked(d, "console_user_changed");
         reconcileTimerLocked();
+        if (!consoleIsUid0_) {
+            schedulePostUnlockLoginWindowReap("console_user_changed");
+        }
     }
 
     void onTimerTickLocked() {
@@ -300,6 +309,74 @@ private:
 
 AudioSpinGuardRuntime gAudioSpinGuard;
 
+class LoginWindowReaperRuntime {
+public:
+    void start() {
+        if (!queue_) {
+            queue_ = dispatch_queue_create("org.elden.unlockd.lwreaper", DISPATCH_QUEUE_SERIAL);
+        }
+        stopped_.store(false);
+        scheduleReap("startup", 2000);
+    }
+
+    void schedulePostUnlockReap(const char *reason) {
+        if (!queue_ || stopped_.load()) return;
+        scheduleReap(reason, 1500);
+        scheduleReap(reason, 5000);
+    }
+
+    void shutdown() {
+        stopped_.store(true);
+        if (queue_) {
+            dispatch_sync(queue_, ^{});
+        }
+    }
+
+private:
+    void scheduleReap(const char *reason, int64_t delayMs) {
+        if (!queue_ || stopped_.load()) return;
+        const std::string reasonStr = reason ? reason : "unknown";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), queue_, ^{
+            this->reapOnceLocked(reasonStr.c_str());
+        });
+    }
+
+    void reapOnceLocked(const char *reason) {
+        if (stopped_.load()) return;
+        struct stat st {};
+        if (stat("/dev/console", &st) != 0 || st.st_uid == 0) return;
+
+        std::string listOut;
+        if (!runTask(@"/bin/launchctl", @[@"list"], nil, &listOut) || listOut.empty()) return;
+
+        int runningCount = 0;
+        const std::vector<std::string> candidates =
+            parseLaunchctlListForStaleLoginWindowInstances(listOut, &runningCount);
+        if (candidates.empty()) return;
+
+        for (const std::string &label : candidates) {
+            if (stopped_.load()) return;
+            const std::string target = "system/" + label;
+            std::string printOut;
+            if (!runTask(@"/bin/launchctl", @[@"print", @(target.c_str())], nil, &printOut)) continue;
+            if (!shouldReapPrintedLoginWindowInstance(printOut)) continue;
+            const bool ok = runTask(@"/bin/launchctl", @[@"bootout", @(target.c_str())], nil, nullptr);
+            os_log(OS_LOG_DEFAULT,
+                   "[elden-unlockd] loginwindow_reaper bootout %{public}s ok=%d reason=%{public}s",
+                   target.c_str(), ok ? 1 : 0, reason);
+        }
+    }
+
+    dispatch_queue_t queue_ = nullptr;
+    std::atomic<bool> stopped_{false};
+};
+
+LoginWindowReaperRuntime gLoginWindowReaper;
+
+static void schedulePostUnlockLoginWindowReap(const char *reason) {
+    gLoginWindowReaper.schedulePostUnlockReap(reason);
+}
+
 struct PeerInfo {
     int socketFd = -1;
     pid_t pid = -1;
@@ -309,6 +386,26 @@ struct PeerInfo {
     bool isSecurityAgentHelper = false;
     bool isTrustedUi = false;
 };
+
+static bool isTrustedUiBinaryPath(const std::string &path) {
+    constexpr const char *kAllowedPaths[] = {
+        "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+        "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus",
+        "/usr/local/bin/elden-unlock-ctl",
+    };
+    const char *matched = nullptr;
+    for (const char *candidate : kAllowedPaths) {
+        if (path == candidate) {
+            matched = candidate;
+            break;
+        }
+    }
+    if (!matched) return false;
+    struct stat st {};
+    if (lstat(matched, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if ((st.st_mode & 0022) != 0) return false;
+    return true;
+}
 
 PeerInfo inspectPeer(int fd) {
     PeerInfo p;
@@ -327,13 +424,12 @@ PeerInfo inspectPeer(int fd) {
         p.uid = cred.cr_uid;
     }
     p.isRoot = (p.uid == 0);
-    if (p.path.find("/SecurityAgent.bundle/") != std::string::npos &&
+    if (p.path.rfind("/System/Library/Frameworks/Security.framework/", 0) == 0 &&
+        p.path.find("/SecurityAgent.bundle/") != std::string::npos &&
         p.path.find("SecurityAgentHelper") != std::string::npos) {
         p.isSecurityAgentHelper = true;
     }
-    if (p.isRoot || p.isSecurityAgentHelper ||
-        p.path.find("/EldenStatus.app/") != std::string::npos ||
-        p.path.find("/elden-unlock-ctl") != std::string::npos) {
+    if (p.isRoot || p.isSecurityAgentHelper || isTrustedUiBinaryPath(p.path)) {
         p.isTrustedUi = true;
     }
     return p;
@@ -368,10 +464,17 @@ static bool faceVisible(uid_t owner=0) {
 // change login methods. The daemon derives the account from kernel credentials.
 static std::string settingsUser(const PeerInfo &peer,const char **error=nullptr) {
     if(error)*error="unauthorized";
-    constexpr char path[]="/Applications/EldenUnlock.app/Contents/MacOS/EldenUnlock";
+    constexpr const char *kAllowedPaths[]={
+        "/Applications/EldenCenter.app/Contents/Helpers/EldenUnlock",
+        "/Applications/EldenUnlock.app/Contents/MacOS/EldenUnlock",
+    };
+    const char *matched=nullptr;
+    for(const char *candidate : kAllowedPaths) {
+        if(peer.path == candidate) { matched=candidate; break; }
+    }
     struct stat binary{};
-    if (peer.uid < 501 || peer.uid == 65534 || peer.path != path ||
-        lstat(path,&binary) || !S_ISREG(binary.st_mode) || binary.st_uid != 0 ||
+    if (peer.uid < 501 || peer.uid == 65534 || !matched ||
+        lstat(matched,&binary) || !S_ISREG(binary.st_mode) || binary.st_uid != 0 ||
         (binary.st_mode & 0022)) return {};
     if(!faceVisible(peer.uid)){
         if(error)*error="desktop_unavailable";
@@ -383,12 +486,39 @@ static std::string settingsUser(const PeerInfo &peer,const char **error=nullptr)
     return entry.pw_name;
 }
 
-static std::string bindingFor(const VaultEnvelope &env) {
-    return env.username+"|"+toHex(env.patternSlot.salt,kSaltLen);
+static std::string bindingFor(const VaultEnvelope &env, bool usePin = false) {
+    if (usePin) return env.username + "|pin|" + toHex(env.pinSlot.salt, kSaltLen);
+    return env.username + "|" + toHex(env.patternSlot.salt, kSaltLen);
+}
+
+static bool decryptFaceTemplate(const VaultEnvelope &env, const std::string &pass,
+                                const std::string &hwUuid, std::string &outVec,
+                                bool *outBoundToPin = nullptr) {
+    secureZeroString(outVec);
+    if (hwUuid.empty() || pass.empty()) return false;
+    std::string record;
+    VaultSlot sealed;
+    if (!readTextFile(kFacePath, record) || !json_detail::parseSlot(record, sealed)) return false;
+    if (env.patternSlot.enabled &&
+        decryptSlot(sealed, pass, bindingFor(env, false), hwUuid, env.version, "face-template", outVec) &&
+        outVec.size() == 512u) {
+        if (outBoundToPin) *outBoundToPin = false;
+        return true;
+    }
+    secureZeroString(outVec);
+    if (env.pinSlot.enabled &&
+        decryptSlot(sealed, pass, bindingFor(env, true), hwUuid, env.version, "face-template", outVec) &&
+        outVec.size() == 512u) {
+        if (outBoundToPin) *outBoundToPin = true;
+        return true;
+    }
+    secureZeroString(outVec);
+    return false;
 }
 
 struct FaceSession {
     bool armed=false;
+    bool armedWithPin=false;
     unsigned misses=0;
     double expiry=0;
     std::string binding;
@@ -396,29 +526,31 @@ struct FaceSession {
     uint8_t reference[512]{};
     bool locked=false;
     void clear(){
-        armed=false;misses=0;expiry=0;binding.clear();
+        armed=false;armedWithPin=false;misses=0;expiry=0;binding.clear();
         secureZero(key,sizeof key);secureZero(reference,sizeof reference);
     }
     bool valid(const VaultEnvelope &env) {
-        if(!armed || !env.patternSlot.enabled || binding!=bindingFor(env) ||
+        const bool slotOk = armedWithPin ? env.pinSlot.enabled : env.patternSlot.enabled;
+        if(!armed || !slotOk || binding!=bindingFor(env, armedWithPin) ||
            expiry<=NSDate.date.timeIntervalSince1970 || access(kFacePath,R_OK)!=0)clear();
         return armed;
     }
-    bool arm(const VaultEnvelope& env,const std::string &pattern,const std::string &pass) {
+    bool arm(const VaultEnvelope& env,bool usePin,const std::string &secret,const std::string &pass) {
         clear();
         if(!locked) locked=mlock(this,sizeof(*this))==0;
-        if(!locked || pattern.empty())return false;
-        std::string record,vector;
-        VaultSlot sealed;
-        if(!readTextFile(kFacePath,record) || !json_detail::parseSlot(record,sealed) ||
-           !decryptSlot(sealed,pass,bindingFor(env),getHardwareUuid(),env.version,"face-template",vector) ||
-           vector.size()!=sizeof reference) {secureZeroString(vector);return false;}
+        const auto &slot = usePin ? env.pinSlot : env.patternSlot;
+        if(!locked || secret.empty() || !slot.enabled)return false;
+        std::string vector;
+        if(!decryptFaceTemplate(env,pass,getHardwareUuid(),vector) || vector.size()!=sizeof reference) {
+            secureZeroString(vector);
+            return false;
+        }
         memcpy(reference,vector.data(),sizeof reference);
         secureZeroString(vector);
-        const auto &slot=env.patternSlot;
-        pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(pattern.data()),pattern.size(),
+        pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(secret.data()),secret.size(),
                          slot.salt,kSaltLen,slot.iterations,key,kKeyLen);
-        binding=bindingFor(env);
+        armedWithPin=usePin;
+        binding=bindingFor(env, usePin);
         expiry=NSDate.date.timeIntervalSince1970+43200;
         armed=true;
         auto deadline=expiry;
@@ -430,8 +562,9 @@ struct FaceSession {
     }
     bool unseal(const VaultEnvelope &env,std::string &pass) {
         if(!valid(env))return false;
-        const auto &s=env.patternSlot;
-        auto aad=makeVaultAad(env.username,getHardwareUuid(),env.version,"pattern");
+        const auto &s = armedWithPin ? env.pinSlot : env.patternSlot;
+        const char *slotName = armedWithPin ? "pin" : "pattern";
+        auto aad=makeVaultAad(env.username,getHardwareUuid(),env.version,slotName);
         std::vector<uint8_t> bytes;
         bool ok=aes256GcmDecrypt(key,s.iv,reinterpret_cast<const uint8_t*>(aad.data()),aad.size(),
                                  s.ciphertext.data(),s.ciphertext.size(),s.tag,bytes);
@@ -512,14 +645,14 @@ static std::string faceError(int rc){
         default:return "face_unavailable";
     }
 }
-static int addFace(const VaultEnvelope& env,const std::string &pass,unsigned token,uid_t owner,int client) {
+static int addFace(const VaultEnvelope& env,bool usePin,const std::string &pass,unsigned token,uid_t owner,int client) {
     if(access(kFacePath,F_OK)==0)return 20;
     std::string feature;
     int rc=faceWork(true,feature,token,owner,client);
     uint8_t salt[kSaltLen],iv[kIvLen];
     VaultSlot sealed;
     if(!rc && !(randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv) &&
-        encryptSlot(pass,feature,bindingFor(env),getHardwareUuid(),"face-template",salt,iv,kDefaultPbkdf2Iters,sealed) &&
+        encryptSlot(pass,feature,bindingFor(env, usePin),getHardwareUuid(),"face-template",salt,iv,kDefaultPbkdf2Iters,sealed) &&
         writeTextFileAtomic(kFacePath,json_detail::serializeSlot(sealed),0600,[&](const char *){
             return token==faceCancel.load() && captureActive(owner,client);
         })))rc=20;
@@ -599,8 +732,10 @@ std::string errJson(const std::string &code, const std::string &detail = "") {
 static constexpr char kSudoFace[]="/Library/Application Support/org.elden.EldenUnlock/sudo-face.enabled";
 static std::string faceConsentID(const VaultEnvelope &env) {
     struct stat st{};
-    if(!env.patternSlot.enabled || stat(kFacePath,&st)!=0)return {};
-    return bindingFor(env)+"|"+std::to_string(st.st_ino)+"|"+
+    if((!env.patternSlot.enabled && !env.pinSlot.enabled) || stat(kFacePath,&st)!=0)return {};
+    std::string patSalt = env.patternSlot.enabled ? toHex(env.patternSlot.salt,kSaltLen) : "-";
+    std::string pinSalt = env.pinSlot.enabled ? toHex(env.pinSlot.salt,kSaltLen) : "-";
+    return env.username+"|"+patSalt+"|"+pinSalt+"|"+std::to_string(st.st_ino)+"|"+
            std::to_string(st.st_mtimespec.tv_sec)+"|"+std::to_string(st.st_mtimespec.tv_nsec);
 }
 // Only an explicitly enabled purpose receives an encrypted reference. The
@@ -622,13 +757,13 @@ static bool faceGrant(const VaultEnvelope &env,std::string *out=nullptr,
 }
 static bool enableFaceGrant(const VaultEnvelope &env,const std::string &pass,
                             const char *path=kSudoFace,const char *purpose="sudo-face-v1") {
-    std::string id=faceConsentID(env),data,vector;
-    VaultSlot original,wrapped;
-    if(id.empty() || !readTextFile(kFacePath,data) || !json_detail::parseSlot(data,original))return false;
+    std::string id=faceConsentID(env),vector;
+    VaultSlot wrapped;
+    if(id.empty())return false;
     elden_sudo::SystemKey key(strcmp(purpose,"sudo-face-v1")!=0);
     const std::string hw=getHardwareUuid();
     uint8_t salt[kSaltLen],iv[kIvLen];
-    bool ok=!hw.empty() && decryptSlot(original,pass,bindingFor(env),hw,env.version,"face-template",vector)
+    bool ok=!hw.empty() && decryptFaceTemplate(env,pass,hw,vector)
         && vector.size()==512 && randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv);
     // A new ad-hoc build cannot necessarily read the old keychain item.
     // Only provision a replacement after verifying the account password and
@@ -928,17 +1063,57 @@ static std::string configureLogin(const std::string &req, const PeerInfo &peer,
         if (!env.username.empty() && env.username != user) return errJson("wrong_user");
         const bool hadLoginMethod = env.pinSlot.enabled || env.patternSlot.enabled;
         const bool hasFace = access(kFacePath,F_OK)==0;
-        if (!pin && hasFace) return errJson("remove_face_first");
         std::string password, secret(value.UTF8String);
         uint8_t salt[kSaltLen], iv[kIvLen];
         bool authenticated = settingsSession.verify(peer,user,req,&password);
+        const std::string hwUuid = getHardwareUuid();
+        const std::string prevUuid = loadPrevHardwareUuid();
+        const bool hadSudoFace = (elden_sudo::state() == elden_sudo::State::enabled) &&
+                                 faceGrant(env, nullptr, kSudoFace, "sudo-face-v1");
+        const bool hadAdminFace = adminEnabled() &&
+                                  faceGrant(env, nullptr, kAdminFace, kAdminPurpose);
+        std::string existingFaceVec;
+        bool faceBoundToPin = false;
+        bool hasMigratableFace = false;
+        bool faceFromPrevUuid = false;
+        if (authenticated && hasFace) {
+            hasMigratableFace = decryptFaceTemplate(env, password, hwUuid, existingFaceVec, &faceBoundToPin);
+            if (!hasMigratableFace && !prevUuid.empty() && prevUuid != hwUuid) {
+                secureZeroString(existingFaceVec);
+                hasMigratableFace = decryptFaceTemplate(env, password, prevUuid, existingFaceVec, &faceBoundToPin);
+                faceFromPrevUuid = hasMigratableFace;
+            }
+        }
         bool ok = authenticated && randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv) &&
-            replaceLoginSlot(env,pin,hasFace,user,getHardwareUuid(),password,secret,salt,iv);
+            replaceLoginSlot(env,pin,false,user,hwUuid,password,secret,salt,iv);
         secureZeroString(secret);
+        if (!authenticated) {
+            secureZeroString(password);
+            secureZeroString(existingFaceVec);
+            return errJson("session_expired");
+        }
+        if (!ok || settingsUser(peer)!=user || !saveVault(env)) {
+            secureZeroString(password);
+            secureZeroString(existingFaceVec);
+            return errJson("save_failed");
+        }
+        if (hasMigratableFace && (faceBoundToPin == pin || faceFromPrevUuid)) {
+            uint8_t fSalt[kSaltLen] = {}, fIv[kIvLen] = {};
+            VaultSlot fRe;
+            if (randomBytes(fSalt, sizeof fSalt) && randomBytes(fIv, sizeof fIv) &&
+                encryptSlot(password, existingFaceVec, bindingFor(env, faceBoundToPin), hwUuid,
+                            "face-template", fSalt, fIv, kDefaultPbkdf2Iters, fRe)) {
+                (void)writeTextFileAtomic(kFacePath, json_detail::serializeSlot(fRe), 0600);
+            }
+        }
+        if (hadSudoFace) (void)enableFaceGrant(env, password, kSudoFace, "sudo-face-v1");
+        if (hadAdminFace) (void)enableFaceGrant(env, password, kAdminFace, kAdminPurpose);
+        if (!prevUuid.empty()) {
+            markPrevHardwareUuidSlotMigrated(prevUuid, pin, pin ? env.patternSlot.enabled : env.pinSlot.enabled);
+        }
         secureZeroString(password);
-        if (!authenticated) return errJson("session_expired");
-        if (!ok || settingsUser(peer)!=user || !saveVault(env)) return errJson("save_failed");
-        if (!pin) faceSession.clear();
+        secureZeroString(existingFaceVec);
+        faceSession.clear();
         auto state = loadLockout();
         recordSuccessfulAuth(state,static_cast<int64_t>(std::time(nullptr)));
         saveLockout(state);
@@ -1016,7 +1191,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return R"({"ok":true})";
     }
     const bool management = cmd=="settings_open" || adminToggle || authdbToggle || setup || sudoUI || sudoToggle || cmd=="settings_status" || cmd=="settings_cancel" ||
-                            cmd=="settings_enroll" || cmd=="settings_remove";
+                            cmd=="settings_enroll" || cmd=="settings_enroll_pin" || cmd=="settings_remove";
     const char *accessError=nullptr;
     const std::string user = management ? settingsUser(peer,&accessError) : std::string();
     if (management && user.empty()) return errJson(accessError);
@@ -1029,8 +1204,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         ++faceCancel;
         return "{\"ok\":true}";
     }
-    const bool enroll=cmd=="settings_enroll";
-    const bool remove=cmd=="settings_remove";
+    const bool enroll = cmd=="settings_enroll" || cmd=="settings_enroll_pin";
+    const bool remove = cmd=="settings_remove";
     if(cmd=="verify_face"){
         if(!login)return errJson("unauthorized");
         if(!faceVisible())return errJson("face_cancel");
@@ -1102,6 +1277,16 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         if(adminToggle)return adminConfigure(cmd,req,peer,current,user);
         if(authdbToggle)return authdbConfigure(cmd,req,peer,current,user);
+        if (cmd=="settings_remove" && req.find("\"session\"") != std::string::npos) {
+            if (!settingsSession.verify(peer, user, req) || settingsUser(peer) != user) {
+                return errJson("session_expired");
+            }
+            faceSession.clear();
+            if (!disableAdminFace() || !revokeFaceGrant() || (unlink(kFacePath) != 0 && errno != ENOENT)) {
+                return errJson("face_cleanup");
+            }
+            return R"({"ok":true})";
+        }
         if (cmd=="settings_status") {
             auto result=buildStatusJson();
             result.pop_back();
@@ -1323,7 +1508,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         std::string canonical;
         const VaultSlot *slot = nullptr;
         const char *slotName = nullptr;
-        if (cmd == "verify_pin" || cmd=="sudo_pin" || cmd=="admin_pin") {
+        if (cmd == "verify_pin" || cmd=="sudo_pin" || cmd=="admin_pin" || cmd=="settings_enroll_pin") {
             if (!normalizePin(rawSecret, canonical)) {
                 secureZeroString(rawSecret);
                 return errJson("invalid_pin_format");
@@ -1344,6 +1529,15 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
         std::string plainPass;
         bool decOk = decryptSlot(*slot, canonical, env.username, hwUuid, env.version, slotName, plainPass);
+        bool migratedFromPrevUuid = false;
+        std::string prevUuid;
+        if (!decOk) {
+            prevUuid = loadPrevHardwareUuid();
+            if (!prevUuid.empty() && prevUuid != hwUuid) {
+                decOk = decryptSlot(*slot, canonical, env.username, prevUuid, env.version, slotName, plainPass);
+                if (decOk) migratedFromPrevUuid = true;
+            }
+        }
         if (!decOk) {
             secureZeroString(canonical);
             LockoutDecision after = recordFailedAttempt(lst, now);
@@ -1359,6 +1553,64 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             secureZeroString(canonical);
             secureZeroString(plainPass);
             return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true}";
+        }
+        if (migratedFromPrevUuid) {
+            // Seamlessly re-encrypt the verified slot, any enrolled face template (even if bound
+            // to the sibling slot), and active sudo/admin face grants under the new permanent
+            // IOPlatformUUID after an IDENTITY.BIN upgrade.
+            const bool isPinSlot = (slot == &env.pinSlot);
+            VaultSlot *mutSlot = isPinSlot ? &env.pinSlot : &env.patternSlot;
+            const bool hadSudoFace = (elden_sudo::state() == elden_sudo::State::enabled) &&
+                                     faceGrant(env, nullptr, kSudoFace, "sudo-face-v1");
+            const bool hadAdminFace = adminEnabled() &&
+                                      faceGrant(env, nullptr, kAdminFace, kAdminPurpose);
+            std::string migratedFaceVec;
+            bool faceBoundToPin = false;
+            bool faceNeedsRewrite = false;
+            if (access(kFacePath, R_OK) == 0) {
+                if (decryptFaceTemplate(env, plainPass, prevUuid, migratedFaceVec, &faceBoundToPin)) {
+                    faceNeedsRewrite = true;
+                } else {
+                    secureZeroString(migratedFaceVec);
+                    if (decryptFaceTemplate(env, plainPass, hwUuid, migratedFaceVec, &faceBoundToPin) &&
+                        faceBoundToPin == isPinSlot) {
+                        faceNeedsRewrite = true;
+                    } else {
+                        secureZeroString(migratedFaceVec);
+                    }
+                }
+            }
+            uint8_t newSalt[kSaltLen] = {}, newIv[kIvLen] = {};
+            VaultSlot reencrypted;
+            if (randomBytes(newSalt, sizeof(newSalt)) && randomBytes(newIv, sizeof(newIv)) &&
+                encryptSlot(canonical, plainPass, env.username, hwUuid, slotName,
+                            newSalt, newIv, mutSlot->iterations, reencrypted)) {
+                reencrypted.pinLength = mutSlot->pinLength;
+                *mutSlot = reencrypted;
+                if (saveVault(env)) {
+                    os_log(OS_LOG_DEFAULT,
+                           "[elden-unlockd] Auto-migrated %{public}s vault slot across IOPlatformUUID transition",
+                           slotName);
+                    if (faceNeedsRewrite) {
+                        uint8_t fSalt[kSaltLen] = {}, fIv[kIvLen] = {};
+                        VaultSlot fRe;
+                        if (randomBytes(fSalt, sizeof(fSalt)) && randomBytes(fIv, sizeof(fIv)) &&
+                            encryptSlot(plainPass, migratedFaceVec, bindingFor(env, faceBoundToPin), hwUuid,
+                                        "face-template", fSalt, fIv, kDefaultPbkdf2Iters, fRe)) {
+                            (void)writeTextFileAtomic(kFacePath, json_detail::serializeSlot(fRe), 0600);
+                        }
+                    }
+                    if (hadSudoFace) {
+                        (void)enableFaceGrant(env, plainPass, kSudoFace, "sudo-face-v1");
+                    }
+                    if (hadAdminFace) {
+                        (void)enableFaceGrant(env, plainPass, kAdminFace, kAdminPurpose);
+                    }
+                    markPrevHardwareUuidSlotMigrated(
+                        prevUuid, isPinSlot, isPinSlot ? env.patternSlot.enabled : env.pinSlot.enabled);
+                }
+            }
+            secureZeroString(migratedFaceVec);
         }
         if(management && (env.username!=user || settingsUser(peer)!=user)){
             secureZeroString(canonical);
@@ -1381,14 +1633,15 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             pendingSudo={};
             return sent ? R"({"ok":true})" : errJson("expired");
         }
-        if((login || management) && slot==&env.patternSlot){
+        if(login || management){
+            const bool isPinSlot = (slot == &env.pinSlot);
             int rc=0;
             if(remove) {
                 faceSession.clear();
                 if(!disableAdminFace() || !revokeFaceGrant() || (unlink(kFacePath)!=0 && errno!=ENOENT))rc=20;
             } else {
-                if(enroll)rc=addFace(env,plainPass,token,peer.uid,peer.socketFd);
-                if(rc==0 && access(kFacePath,R_OK)==0 && !faceSession.arm(env,canonical,plainPass) && enroll)rc=20;
+                if(enroll)rc=addFace(env,isPinSlot,plainPass,token,peer.uid,peer.socketFd);
+                if(rc==0 && access(kFacePath,R_OK)==0 && !faceSession.arm(env,isPinSlot,canonical,plainPass) && enroll)rc=20;
             }
             if(rc){
                 secureZeroString(canonical);
@@ -1511,6 +1764,7 @@ int main() {
         }
     }
     gAudioSpinGuard.start();
+    gLoginWindowReaper.start();
 
     unlink(kSockPath);
     int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1540,6 +1794,7 @@ int main() {
         std::thread(handleClient, cfd).detach();
     }
 
+    gLoginWindowReaper.shutdown();
     gAudioSpinGuard.shutdown();
     close(sfd);
     unlink(kSockPath);

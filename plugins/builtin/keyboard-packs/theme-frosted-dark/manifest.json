@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.theme.frosted_dark",
+  "name": "深色磨砂实体",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "沉稳石墨灰实体键帽与柔和磨砂背板，适合弱光环境盲打。",
+  "kind": "theme_pack",
+  "slot": "keyboard.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

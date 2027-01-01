@@ -20,15 +20,56 @@ for arg in "$@"; do
     esac
 done
 
-# Use the toolkit runtime before the developer tools shim on macOS.
+# Use the toolkit runtime or third-party Python before touching macOS /usr/bin/python3.
+# On macOS without Xcode/CLT, invoking /usr/bin/python3 pops up a GUI install dialog.
 export LC_ALL=C
-for py in /opt/elden/python/bin/python3 "${HOME:-}/Library/Application Support/Elden/runtime/python/bin/python3" python python3; do
-    if command -v "$py" >/dev/null && "$py" -I -B -c 'import sys;sys.exit(sys.version_info < (3,8))' 2>/dev/null; then
-        break
+
+is_macos_python_stub() {
+    case "$1" in
+        /usr/bin/python|/usr/bin/python3) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+macos_clt_python_ready() {
+    local dev_dir=""
+    dev_dir="$(xcode-select -p 2>/dev/null || true)"
+    if [ -n "$dev_dir" ]; then
+        [ -x "${dev_dir}/usr/bin/python3" ]
+        return
     fi
-    py=
-done
-if [ -z "$py" ]; then echo "Python 3.8+ required" >&2; exit 1; fi
+    [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ]
+}
+
+select_python() {
+    local os_name cand resolved
+    os_name="$(uname -s 2>/dev/null || true)"
+    for cand in \
+        /opt/elden/python/bin/python3 \
+        "${HOME:-}/Library/Application Support/Elden/runtime/python/bin/python3" \
+        /opt/homebrew/bin/python3 \
+        /usr/local/bin/python3 \
+        /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+        python3 \
+        python; do
+        resolved="$(command -v "$cand" 2>/dev/null || true)"
+        [ -n "$resolved" ] && [ -x "$resolved" ] || continue
+        if [ "$os_name" = "Darwin" ] && is_macos_python_stub "$resolved"; then
+            macos_clt_python_ready || continue
+        fi
+        if "$resolved" -I -B -c 'import sys;sys.exit(sys.version_info < (3,8))' 2>/dev/null; then
+            printf '%s\n' "$resolved"
+            return 0
+        fi
+    done
+    return 1
+}
+
+py="$(select_python || true)"
+if [ -z "$py" ]; then
+    echo "Python 3.8+ required (install Elden Toolkit runtime or Xcode Command Line Tools)" >&2
+    exit 1
+fi
 exec "$py" -I -B - "$mode" "$json" "$dry" <<'PY'
 import json
 import math

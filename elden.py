@@ -32,8 +32,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from elden_wizard import toolkit, updates
 from elden_wizard.backup import (
-    check_install_backups, classify_boot_avb_route, classify_boot_image_content, format_unsigned_boot_error,
-    inactive_slot_is_blank, inspect_gpt_sku, inspect_stock_boot, read_9008_backup, sku_gb_from_gpt_info,
+    check_install_backups, classify_boot_avb_route, classify_boot_image_content, find_local_stock_android_boot,
+    format_unsigned_boot_error, inactive_slot_is_blank, inspect_files_oem_resign_helper, inspect_gpt_sku,
+    inspect_stock_boot, read_9008_backup, sku_gb_from_gpt_info, stage_oem_resign_installer_bundle,
 )
 from elden_wizard.commands import (
     build_assemble_cmd, build_installer_prep_cmd, build_multiboot_stage_cmd, build_restore_cmd,
@@ -589,35 +590,63 @@ def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_r
     state.stock_boot = str(stock_boot)
 
     unlocked_bl = state.unlocked_bl
+    needs_oem_resign = False
+    android_seed_boot: Path | None = None
     if not dry_run and stock_boot.is_file():
         avb_rep = inspect_stock_boot(stock_boot)
         route = classify_boot_avb_route(avb_rep)
         print(f"  [AVB 路线] {route['summary']}")
         if route["needs_oem_resign"]:
-            unlocked_choice = ask_choice(
+            oem_choice = ask_choice(
                 "检测到 .259/.358 联想 OEM 签名，请选择 Bootloader 状态",
                 [
-                    ("unlocked", "我已解锁 Bootloader（直接 fastboot boot 零写入启动安装器）"),
-                    ("resign_guide", "我是原厂绿锁（请先用 scripts/elden_resign_testkey_chain.py 完成 Stage A 重签）"),
+                    ("oem_resign", "我是原厂绿锁（自动生成免降级 LUN4 三分区 testkey 替换链并刷入触控安装器）"),
+                    ("unlocked", "我已解锁 Bootloader（直接制备带 AVB 页脚的安装器镜像，fastboot boot 或 9008 刷入）"),
                 ],
                 default_idx=1,
             )
-            if unlocked_choice == "resign_guide":
-                print(c_yellow("\n请先按 docs/FIRST_INSTALL.md §1.3 完成 Stage A 三分区 testkey 重签，再运行本向导！"))
-                return 0
-            unlocked_bl = True
+            if oem_choice == "oem_resign":
+                unlocked_bl = False
+                needs_oem_resign = True
+            else:
+                unlocked_bl = True
         else:
             unlocked_bl = not ask_yes_no("是否保持原厂绿锁（免解 BL，推荐选 Y）？", default=True)
             if not unlocked_bl and route.get("route") == "unsigned_or_unknown":
                 print(c_red("\nERROR: " + format_unsigned_boot_error(avb_rep, slot=slot)))
                 return 1
+
+        boot_cls = classify_boot_image_content(stock_boot)
+        boot_kind = boot_cls["kind"]
+        if boot_kind == "elden_installer" and boot_cls.get("has_embedded_android_seed"):
+            print(c_green(f"  [安卓内核] 所选镜像为含随身安卓种子的触控安装器，重刷将自动幂等继承当前 {slot.upper()} 槽原厂安卓内核。"))
+        elif boot_kind in ("stock_android", "multiboot_with_android"):
+            print(c_green(f"  [安卓内核] 将把已核验的当前 {slot.upper()} 槽安卓内核压缩随身打包进活动槽安装器（不写入备用槽）。"))
+        else:
+            rescue_boot = find_local_stock_android_boot(Path(state.work_dir), exclude=stock_boot)
+            if rescue_boot is not None:
+                android_seed_boot = rescue_boot
+                print(c_yellow(
+                    f"  [自动救援] 所选 boot_{slot}.img（{boot_cls.get('label', boot_kind)}）不含安卓内核，"
+                    f"已自动关联本地原厂备份 {rescue_boot} 随身打包进安装器，避免丢失安卓启动能力。"
+                ))
+            else:
+                print(c_yellow(
+                    f"  [警告] 所选 boot_{slot}.img（{boot_cls.get('label', boot_kind)}）不含安卓内核且未在本地 backups/ 找到纯原厂备份；"
+                    "若需保留安卓双系统，请先改选首次备份的原厂 boot.img 再刷入。"
+                ))
     state.unlocked_bl = unlocked_bl
     use_9008 = firehose is not None and bool(env_info["tools"].get("qdl"))
     gpt_main4 = Path(state.gpt_main4) if state.gpt_main4 else None
-    if use_9008 or not unlocked_bl:
+    if use_9008 or not unlocked_bl or needs_oem_resign:
+        gpt_prompt = (
+            "指定本机 gpt_main4.bin（.259/.358 免降级替换链必选）"
+            if needs_oem_resign
+            else "指定本机 gpt_main4.bin（B 槽必选，A 槽可选）"
+        )
         gpt_main4 = ask_path(
-            "指定本机 gpt_main4.bin（B 槽必选，A 槽可选）", default=gpt_main4,
-            must_exist=not dry_run, allow_empty=slot == "a",
+            gpt_prompt, default=gpt_main4,
+            must_exist=not dry_run, allow_empty=(slot == "a" and not needs_oem_resign),
         )
         state.gpt_main4 = str(gpt_main4 or "")
         if not dry_run:
@@ -627,33 +656,100 @@ def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_r
     installer_img = ensure_on_device_installer_image(state, dry_run=dry_run)
     avb_key = ensure_aosp_testkey(state, dry_run=dry_run)
     prep_dir = Path(state.work_dir) / f"installer-prep-{slot}"
-    prep_cmd = build_installer_prep_cmd(
-        installer_img=installer_img,
-        out_dir=prep_dir,
-        stock_boot=stock_boot,
-        avb_key=avb_key,
-        unlocked_bl=unlocked_bl,
-        flash_via_9008=use_9008,
-        slot=slot,
-        gpt4=gpt_main4,
-        seed_inactive_boot=False,
-    )
-    run_cmd(prep_cmd, dry_run=dry_run)
+    if needs_oem_resign:
+        if gpt_main4 is None or not gpt_main4.is_file():
+            print(c_red("ERROR: 免降级替换签名链需要 gpt_main4.bin（请先执行 9008 只读备份）。"))
+            return 1
+        oem_info = inspect_files_oem_resign_helper(
+            stock_boot,
+            slot=slot,
+            work_dir=Path(state.work_dir),
+            firehose_path=str(firehose) if firehose else "",
+            stock_vbmeta_raw=state.stock_vbmeta,
+        )
+        if not oem_info["stock_vbmeta"]:
+            vb_path = ask_path(
+                f"指定本机 vbmeta_{slot}.img 备份（.259/.358 免降级重签必选）",
+                default=Path(state.stock_vbmeta) if state.stock_vbmeta else None,
+                must_exist=True,
+            )
+            assert vb_path is not None
+            oem_info = inspect_files_oem_resign_helper(
+                stock_boot,
+                slot=slot,
+                work_dir=Path(state.work_dir),
+                firehose_path=str(firehose) if firehose else "",
+                stock_vbmeta_raw=str(vb_path),
+                testkey_abl_raw=oem_info["testkey_abl"],
+            )
+        if not oem_info["testkey_abl"] or not oem_info["abl_ok"]:
+            if oem_info["abl_msg"]:
+                print(c_yellow(f"  [绿锁引导提示] {oem_info['abl_msg']}"))
+            abl_path = ask_path(
+                "指定旧版绿锁引导 abl.elf / abl.img（来自 .073/.096/.138，约 1 MB）",
+                must_exist=True,
+            )
+            assert abl_path is not None
+            oem_info = inspect_files_oem_resign_helper(
+                stock_boot,
+                slot=slot,
+                work_dir=Path(state.work_dir),
+                firehose_path=str(firehose) if firehose else "",
+                stock_vbmeta_raw=oem_info["stock_vbmeta"],
+                testkey_abl_raw=str(abl_path),
+            )
+        if not oem_info["stock_vbmeta"] or not oem_info["abl_ok"]:
+            print(c_red(f"\nERROR: {oem_info['abl_msg'] or '缺少有效的 vbmeta 或旧版绿锁 abl.elf'}"))
+            return 1
+        state.stock_vbmeta = oem_info["stock_vbmeta"]
+        state.save()
+        assert avb_key is not None
+        manifest = stage_oem_resign_installer_bundle(
+            stock_boot=stock_boot,
+            stock_vbmeta=Path(oem_info["stock_vbmeta"]),
+            testkey_abl=Path(oem_info["testkey_abl"]),
+            avb_key=avb_key,
+            installer_img=installer_img,
+            gpt4=gpt_main4,
+            out_dir=prep_dir,
+            slot=slot,
+            log_fn=lambda msg: print(c_yellow(f"  {msg}")),
+        )
+        xml_name = manifest["qdl_xml"]["flash_xml"]
+        print(c_green(f"  PASS 免降级三分区绿锁替换链生成并通过核验（含一键回滚清单 restore_stock_lun4.xml）：{prep_dir}"))
+    else:
+        prep_cmd = build_installer_prep_cmd(
+            installer_img=installer_img,
+            out_dir=prep_dir,
+            stock_boot=stock_boot,
+            avb_key=avb_key,
+            unlocked_bl=unlocked_bl,
+            flash_via_9008=use_9008,
+            slot=slot,
+            gpt4=gpt_main4,
+            seed_inactive_boot=False,
+            android_seed_boot=android_seed_boot,
+        )
+        run_cmd(prep_cmd, dry_run=dry_run)
 
-    if unlocked_bl and not use_9008:
-        print(c_green("\nPASS 已就绪！已解锁 BL 可在 Fastboot 模式下零写入直接启动："))
-        print(c_bold(f"  fastboot boot {shlex.quote(str(prep_dir / 'elden-installer-unlocked.img'))}"))
-        return 0
+        if unlocked_bl and not use_9008:
+            print(c_green("\nPASS 已就绪！已解锁 BL 可在 Fastboot 模式下零写入直接启动："))
+            print(c_bold(f"  fastboot boot {shlex.quote(str(prep_dir / 'elden-installer-unlocked.img'))}"))
+            return 0
 
-    xml_name = f"flash_installer_boot_{slot}.xml"
-    run_cmd(verify_installer_xml_cmd(prep_dir / xml_name, gpt_main4), dry_run=dry_run)
+        xml_name = f"flash_installer_boot_{slot}.xml"
+        run_cmd(verify_installer_xml_cmd(prep_dir / xml_name, gpt_main4), dry_run=dry_run)
+
     if firehose is None or not env_info["tools"].get("qdl"):
         print(c_yellow(f"未检测到 qdl 或 Firehose，已将签好名的安装器与 XML 备妥在：{prep_dir}"))
         return 0
 
     loader = stage_firehose_for_qdl(firehose, prep_dir, dry_run=dry_run)
     run_cmd(["qdl", "-n", "-s", "ufs", loader, xml_name], cwd=prep_dir, dry_run=dry_run)
-    print_banner("最后确认：6 秒刷入机内触控安装器（仅写 boot，绝不触碰数据与 sda1..sda15）")
+    if needs_oem_resign:
+        print_banner(f"最后确认：刷入 .259/.358 免降级三分区绿锁替换链与触控安装器（仅写 LUN4 {slot.upper()} 槽，绝不触碰数据与 sda1..sda15）")
+    else:
+        print_banner("最后确认：6 秒刷入机内触控安装器（仅写 boot，绝不触碰数据与 sda1..sda15）")
     if dry_run:
         run_cmd(["qdl", "-s", "ufs", loader, xml_name], cwd=prep_dir, dry_run=True)
         return 0
@@ -842,6 +938,65 @@ def flow_reset_boot_guard(state: WizardState, *, dry_run: bool = False) -> int:
     return 0
 
 
+def flow_repair_shared_data(state: WizardState, *, dry_run: bool = False) -> int:
+    print_banner("一键无损修复旧版 0700 共享盘（解决切安卓 remoteproc-spss CrashDump）")
+    print("  说明：仅修改 LUN0 GPT 中 shared_data 分区的 16 字节类型 GUID（0700 → Linux FS），")
+    print("        只写 44 KiB 分区表（BackupGPT + PrimaryGPT），绝不触碰 sda1..sda15、boot 与双系统数据。")
+    firehose = ask_firehose("指定 Firehose 引导文件", state, dry_run=dry_run)
+    cmd_base = [
+        sys.executable,
+        str(SCRIPTS_DIR / "elden_restore.py"),
+        "--repair-shared-data",
+        "--workdir", str(state.work_dir),
+        "--firehose", str(firehose),
+    ]
+    if dry_run:
+        run_cmd([*cmd_base, "--dry-run"], dry_run=True)
+        return 0
+    if input("\n请让平板进入 9008 后输入 YES 开始无损修复旧版共享盘（完成后自动重启）: ").strip() != "YES":
+        print(c_yellow("已取消操作，未对平板进行任何写入。"))
+        return 0
+    run_cmd(cmd_base, dry_run=False)
+    print(c_green("PASS 旧版 0700 共享盘类型已修正并通过 44 KiB SHA-256 回读校验，平板正在自动重启！"))
+    return 0
+
+
+def flow_upgrade_stage0(
+    state: WizardState,
+    *,
+    dry_run: bool = False,
+    prebuilt_boot: Path | None = None,
+    release_tag: str | None = None,
+    force: bool = False,
+) -> int:
+    print_banner("一键无损升级双系统引导（修复进不去安卓 Recovery）")
+    print("  说明：自动从平板当前活动槽 boot 中备份并无损剥离原安卓内核，整套换入最新版双系统引导，")
+    print("        仅刷写单个 96 MiB 活动槽 boot 分区并逐字节回读校验，绝不触碰分区表与双系统数据。")
+    firehose = ask_firehose("指定 Firehose 引导文件", state, dry_run=dry_run)
+    cmd_base = [
+        sys.executable,
+        str(SCRIPTS_DIR / "elden_restore.py"),
+        "--upgrade-stage0",
+        "--workdir", str(state.work_dir),
+        "--firehose", str(firehose),
+    ]
+    if prebuilt_boot is not None:
+        cmd_base.extend(["--prebuilt-boot", str(prebuilt_boot.expanduser().resolve())])
+    if release_tag:
+        cmd_base.extend(["--release-tag", release_tag])
+    if force:
+        cmd_base.append("--force")
+    if dry_run:
+        run_cmd([*cmd_base, "--dry-run"], dry_run=True)
+        return 0
+    if input("\n请让平板进入 9008 后输入 YES 开始无损升级双系统引导（完成后自动重启）: ").strip() != "YES":
+        print(c_yellow("已取消操作，未对平板进行任何写入。"))
+        return 0
+    run_cmd(cmd_base, dry_run=False)
+    print(c_green("PASS 双系统引导已完成无损升级并通过 96 MiB SHA-256 回读校验，平板正在自动重启！"))
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Flow 5: Read-Only Doctor & Troubleshooting Toolbox
 # ---------------------------------------------------------------------------
@@ -988,12 +1143,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "action",
         nargs="?",
-        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "reset-boot-guard", "doctor", "mirror", "monitor", "mcp"),
+        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "reset-boot-guard", "repair-shared-data", "upgrade-stage0", "doctor", "mirror", "monitor", "mcp"),
         default="menu",
         help="默认 menu 打开交互菜单，monitor 输出只读 JSON，mcp 启动只读 stdio 服务",
     )
     ap.add_argument("--work-dir", type=Path, default=Path(os.environ.get("ELDEN_WIZARD_WORK", str(DEFAULT_WORK_ROOT))), help="向导工作与缓存目录")
     ap.add_argument("--dry-run", action="store_true", help="仅预演命令，不下载、不写盘、不刷机")
+    ap.add_argument("--prebuilt-boot", type=Path, default=None, help="配合 upgrade-stage0 指定本地 elden-prebuilt-boot.tar.zst 或目录")
+    ap.add_argument("--release-tag", default=None, help="配合 upgrade-stage0 显式指定发行版本 Tag（默认严格只用最新正式版）")
+    ap.add_argument("--force", action="store_true", help="配合 upgrade-stage0 强制重刷双系统引导")
     ap.add_argument("--check-env", action="store_true", help="输出本机环境体检 JSON 并退出")
     ap.add_argument("--probe-mirrors", action="store_true", help="并发测速所有 GitHub 镜像源并输出 JSON")
     ap.add_argument("--mirror", choices=tuple(MIRROR_PRESETS), default=None, help="直接切换并保存镜像源模式")
@@ -1041,6 +1199,16 @@ def main(argv: list[str] | None = None) -> int:
         return flow_restore_android(state, dry_run=args.dry_run)
     if args.action == "reset-boot-guard":
         return flow_reset_boot_guard(state, dry_run=args.dry_run)
+    if args.action == "repair-shared-data":
+        return flow_repair_shared_data(state, dry_run=args.dry_run)
+    if args.action == "upgrade-stage0":
+        return flow_upgrade_stage0(
+            state,
+            dry_run=args.dry_run,
+            prebuilt_boot=args.prebuilt_boot,
+            release_tag=args.release_tag,
+            force=args.force,
+        )
     if args.action == "doctor":
         return flow_doctor(state, env_info, dry_run=args.dry_run)
     if args.action == "mirror":
@@ -1061,6 +1229,8 @@ def main(argv: list[str] | None = None) -> int:
                 ("toolkit", "安装 / 更新平板配套小工具（EldenStatus 一键切系统、软键盘等）"),
                 ("restore", "1 分钟无损恢复原厂单系统安卓"),
                 ("reset-boot-guard", "一键重置 macOS 启动保护（修复开机菜单 'macOS' returned: Not Found）"),
+                ("repair-shared-data", "修复旧版 0700 共享盘（解决切安卓 CrashDump，无损保留双系统）"),
+                ("upgrade-stage0", "无损升级双系统引导（修复进不去安卓 Recovery，不丢数据）"),
                 ("doctor", "只读体检与排错工具箱（备份/固件体检、拉黑匣子日志）"),
                 ("mirror", "网络与镜像源设置（国内 GitHub 加速 / 本地代理 / 一键测速 / 离线模式）"),
                 ("quit", "退出向导"),
@@ -1083,6 +1253,16 @@ def main(argv: list[str] | None = None) -> int:
                 flow_restore_android(state, dry_run=args.dry_run)
             elif choice == "reset-boot-guard":
                 flow_reset_boot_guard(state, dry_run=args.dry_run)
+            elif choice == "repair-shared-data":
+                flow_repair_shared_data(state, dry_run=args.dry_run)
+            elif choice == "upgrade-stage0":
+                flow_upgrade_stage0(
+                    state,
+                    dry_run=args.dry_run,
+                    prebuilt_boot=args.prebuilt_boot,
+                    release_tag=args.release_tag,
+                    force=args.force,
+                )
             elif choice == "doctor":
                 flow_doctor(state, env_info, dry_run=args.dry_run)
             elif choice == "mirror":

@@ -1,0 +1,15 @@
+{
+  "id": "com.elden.example.voice-input",
+  "name": "离线语音输入 (TinyASR)",
+  "version": "1.0.0",
+  "author": "Elden Community",
+  "description": "使用本机 TinyASR 引擎离线录音转文字，并通过宿主 Broker 的 input.insert_text 安全插入到非密码输入框。",
+  "entrypoint": "elden-voice-input",
+  "capabilities": [
+    "ui.card",
+    "ui.overlay",
+    "input.insert_text"
+  ],
+  "min_host_version": "2.4.0",
+  "ui_placement": "plugins_page"
+}

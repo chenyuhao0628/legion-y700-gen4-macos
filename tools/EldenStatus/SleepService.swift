@@ -178,12 +178,218 @@ struct PeripheralActivity {
     }
 }
 
+struct PmsetPowerSettings: Codable, Equatable {
+    var batteryLowPower: Int?
+    var acLowPower: Int?
+    var batteryPowerNap: Int?
+    var acPowerNap: Int?
+
+    var powerNapDisabled: Bool? {
+        if let b = batteryPowerNap, let a = acPowerNap { return b == 0 && a == 0 }
+        if let b = batteryPowerNap { return b == 0 }
+        if let a = acPowerNap { return a == 0 }
+        return nil
+    }
+
+    static func parse(pmsetCustomOutput text: String) -> PmsetPowerSettings {
+        var result = PmsetPowerSettings()
+        enum Section { case none, battery, ac }
+        var section: Section = .none
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Battery Power:") { section = .battery; continue }
+            if line.hasPrefix("AC Power:") { section = .ac; continue }
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            guard parts.count >= 2, let val = Int(parts[1]) else { continue }
+            switch (section, parts[0]) {
+            case (.battery, "lowpowermode"): result.batteryLowPower = val
+            case (.ac, "lowpowermode"): result.acLowPower = val
+            case (.battery, "powernap"): result.batteryPowerNap = val
+            case (.ac, "powernap"): result.acPowerNap = val
+            default: break
+            }
+        }
+        return result
+    }
+}
+
+/// Manages root-only macOS background power toggles (Power Nap, Spotlight indexing,
+/// and dark-screen temporary Low Power Mode with exact pre-dark restore).
+/// Never runs subprocesses on steady-state ticks: only probes once on startup and acts on transitions.
+struct BackgroundPowerController {
+    struct SavedLowPower: Codable, Equatable {
+        var battery: Int
+        var ac: Int
+    }
+
+    typealias Runner = (_ path: String, _ args: [String]) -> (status: Int32, output: String)
+
+    static let defaultRestorePath = "/var/run/elden-dark-lpm-restore.json"
+    private let restorePath: String
+
+    private var probed = false
+    private(set) var powerNapDisabled: Bool?
+    private(set) var spotlightDisabled: Bool?
+    private(set) var darkLowPowerActive = false
+    private var savedLowPower: SavedLowPower?
+    private var appliedPowerNap: Bool?
+    private var appliedSpotlight: Bool?
+
+    init(restorePath: String = BackgroundPowerController.defaultRestorePath) {
+        self.restorePath = restorePath
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: restorePath)),
+           let saved = try? JSONDecoder().decode(SavedLowPower.self, from: data) {
+            self.savedLowPower = saved
+            self.darkLowPowerActive = true
+        }
+    }
+
+    static func parseSpotlightDisabled(_ output: String) -> Bool? {
+        let lower = output.lowercased()
+        if lower.contains("indexing disabled") { return true }
+        if lower.contains("indexing enabled") { return false }
+        return nil
+    }
+
+    static func defaultRunner(_ path: String, _ args: [String]) -> (status: Int32, output: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        } catch {
+            return (-1, "")
+        }
+    }
+
+    private func persistSavedLowPower(_ saved: SavedLowPower?) {
+        guard !restorePath.isEmpty else { return }
+        if let saved, let data = try? JSONEncoder().encode(saved) {
+            try? data.write(to: URL(fileURLWithPath: restorePath), options: .atomic)
+        } else {
+            unlink(restorePath)
+        }
+    }
+
+    private mutating func probeInitial(run: Runner) {
+        guard !probed else { return }
+        probed = true
+        let pm = run("/usr/bin/pmset", ["-g", "custom"])
+        if pm.status == 0 {
+            let parsed = PmsetPowerSettings.parse(pmsetCustomOutput: pm.output)
+            powerNapDisabled = parsed.powerNapDisabled
+        }
+        let md = run("/usr/bin/mdutil", ["-s", "/"])
+        if md.status == 0 {
+            spotlightDisabled = Self.parseSpotlightDisabled(md.output)
+        }
+    }
+
+    /// Returns true if Low Power Mode was toggled on this call (caller should re-evaluate power curve).
+    @discardableResult
+    mutating func sync(settings: SleepSettings, darkKeepActive: Bool,
+                       run: Runner = BackgroundPowerController.defaultRunner) -> Bool {
+        probeInitial(run: run)
+        var lpmChanged = false
+
+        // 1. Dark-screen keep-alive temporary Low Power Mode (auto-restored on wake / release / exit)
+        let wantDarkLpm = settings.darkLowPowerMode && darkKeepActive
+        if wantDarkLpm && !darkLowPowerActive {
+            let pm = run("/usr/bin/pmset", ["-g", "custom"])
+            let parsed = pm.status == 0 ? PmsetPowerSettings.parse(pmsetCustomOutput: pm.output) : PmsetPowerSettings()
+            let origBatt = parsed.batteryLowPower ?? 0
+            let origAC = parsed.acLowPower ?? 0
+            let snapshot = SavedLowPower(battery: origBatt, ac: origAC)
+            if origBatt == 1 && origAC == 1 {
+                savedLowPower = snapshot
+                darkLowPowerActive = true
+                persistSavedLowPower(snapshot)
+            } else {
+                let res = run("/usr/bin/pmset", ["-a", "lowpowermode", "1"])
+                if res.status == 0 {
+                    savedLowPower = snapshot
+                    darkLowPowerActive = true
+                    persistSavedLowPower(snapshot)
+                    lpmChanged = true
+                }
+            }
+        } else if !wantDarkLpm && (darkLowPowerActive || savedLowPower != nil) {
+            lpmChanged = restoreLowPower(run: run)
+        }
+
+        // 2. Power Nap opt-in override (only touched when user explicitly sets non-nil value)
+        if let wantDisablePowerNap = settings.disablePowerNap,
+           appliedPowerNap != wantDisablePowerNap || powerNapDisabled != wantDisablePowerNap {
+            let targetVal = wantDisablePowerNap ? "0" : "1"
+            let res = run("/usr/bin/pmset", ["-a", "powernap", targetVal])
+            if res.status == 0 {
+                appliedPowerNap = wantDisablePowerNap
+                powerNapDisabled = wantDisablePowerNap
+            }
+        }
+
+        // 3. Spotlight indexing opt-in override (only touched when user explicitly sets non-nil value)
+        if let wantDisableSpotlight = settings.disableSpotlightIndexing,
+           appliedSpotlight != wantDisableSpotlight || spotlightDisabled != wantDisableSpotlight {
+            let targetVal = wantDisableSpotlight ? "off" : "on"
+            let res = run("/usr/bin/mdutil", ["-i", targetVal, "/"])
+            if res.status == 0 {
+                appliedSpotlight = wantDisableSpotlight
+                spotlightDisabled = wantDisableSpotlight
+            }
+        }
+
+        return lpmChanged
+    }
+
+    @discardableResult
+    mutating func restoreLowPower(run: Runner = BackgroundPowerController.defaultRunner) -> Bool {
+        guard let saved = savedLowPower else {
+            darkLowPowerActive = false
+            persistSavedLowPower(nil)
+            return false
+        }
+        var changed = false
+        if saved.battery != 1 || saved.ac != 1 {
+            let args: [String]
+            if saved.battery == saved.ac {
+                args = ["-a", "lowpowermode", "\(saved.battery)"]
+            } else {
+                args = ["-b", "lowpowermode", "\(saved.battery)", "-c", "lowpowermode", "\(saved.ac)"]
+            }
+            let res = run("/usr/bin/pmset", args)
+            if res.status != 0 {
+                // Keep savedLowPower so next tick / shutdown retries restoration cleanly.
+                return false
+            }
+            changed = true
+        }
+        savedLowPower = nil
+        darkLowPowerActive = false
+        persistSavedLowPower(nil)
+        return changed
+    }
+
+    mutating func stop(run: Runner = BackgroundPowerController.defaultRunner) {
+        if darkLowPowerActive || savedLowPower != nil {
+            _ = restoreLowPower(run: run)
+        }
+    }
+}
+
 final class SleepService {
     private var settings = SleepSettings()
     private var policy: SleepPolicy
     private var assertion: IOPMAssertionID = 0
     private var activity: IOPMAssertionID = 0
     private var peripherals = PeripheralActivity()
+    private var bgPower = BackgroundPowerController()
     private var configVersion: TimeInterval?
     private var transfers = TransferActivity()
     private var lastActivityCheck = -Double.infinity
@@ -214,11 +420,14 @@ final class SleepService {
     }
 
     func stop() {
+        bgPower.stop()
         hold(false)
         if report.keyMode != nil { _ = writeSysctlInt32(Self.keyControl, 0) }
     }
 
-    func tick(_ sample: SleepSample, configVersion version: Double) {
+    /// Returns true if dark-screen Low Power Mode transitioned so caller can re-evaluate clocks immediately.
+    @discardableResult
+    func tick(_ sample: SleepSample, configVersion version: Double) -> Bool {
         var s = sample
         if version != configVersion {
             configVersion = version
@@ -266,6 +475,11 @@ final class SleepService {
             }
         }
         hold(decision.hold)
+        let darkKeepActive = !s.displayOn && decision.hold && decision.action != .sleep
+        let lpmChanged = bgPower.sync(settings: settings, darkKeepActive: darkKeepActive)
+        report.darkLowPowerActive = bgPower.darkLowPowerActive
+        report.powerNapDisabled = bgPower.powerNapDisabled
+        report.spotlightDisabled = bgPower.spotlightDisabled
         func fail(_ reason: String) {
             report.error = reason
             actionError = reason
@@ -299,6 +513,7 @@ final class SleepService {
                 publish(at: s.uptime)
             }
         }
+        return lpmChanged
     }
 
     private func publish(at uptime: TimeInterval) {

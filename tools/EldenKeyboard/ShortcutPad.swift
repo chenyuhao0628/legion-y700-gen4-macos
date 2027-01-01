@@ -81,6 +81,16 @@ struct ShortcutButton<Content: View>: View {
 }
 
 struct ShortcutPad: View {
+    var right = false
+    private var allShortcuts: [Shortcut] {
+        model.prefs.shortcuts + model.packShortcuts
+    }
+    private var shortcuts: [Shortcut] {
+        guard model.prefs.split else { return allShortcuts }
+        return allShortcuts.enumerated().compactMap { index, item in
+            index % 2 == (right ? 1 : 0) ? item : nil
+        }
+    }
     @ObservedObject var model: KeyboardState
     var body: some View {
         GeometryReader { geo in
@@ -89,7 +99,7 @@ struct ShortcutPad: View {
             let height = max(52, min(112, (geo.size.height - 16 - CGFloat(rows - 1) * 8) / CGFloat(rows)))
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 8) {
-                    ForEach(model.prefs.shortcuts) { item in
+                    ForEach(shortcuts) { item in
                         ShortcutButton(model: model, shortcut: item) {
                             VStack(spacing: 3) {
                                 Text(item.name).font(.system(size: 16, weight: .medium))
@@ -130,7 +140,7 @@ struct ShortcutConfiguration: View {
                     Spacer()
                     Button("配置语音…") { model.editing = voice }
                 }
-                Text("仅顶栏「语音」自动切换到豆包。下方按钮直接作用于当前应用。").foregroundStyle(.secondary)
+                Text("顶栏或底部栏「语音」会自动切换到豆包。下方按钮直接作用于当前应用。").foregroundStyle(.secondary)
             }
         }
         Section("快捷键面板") {

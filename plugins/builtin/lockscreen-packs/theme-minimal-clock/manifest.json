@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.lockscreen.theme.minimal_clock",
+  "name": "极简大时钟",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "优雅衬线大号时钟与通透极简按键，突出壁纸氛围。",
+  "kind": "theme_pack",
+  "slot": "lockscreen.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

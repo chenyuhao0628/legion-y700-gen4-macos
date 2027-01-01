@@ -192,7 +192,8 @@ def detect_bootloader_unlocked(
         try:
             sign_mod = ti._load_module("elden_sign_boot_probe", ti.REPO_ROOT / "scripts/elden-sign-boot.py")
             info = sign_mod.inspect_avb_boot(boot_dev, expected_rollback_index=None, check_shim_payload=False)
-            if not info.get("passed"):
+            props = info.get("props") or {}
+            if not info.get("passed") or props.get("com.elden.bl_mode") == "unlocked":
                 return True
         except Exception:
             pass

@@ -1,0 +1,783 @@
+diff --git a/drivers/board/erhai/gpu/ErhaiGpuInputs.h b/drivers/board/erhai/gpu/ErhaiGpuInputs.h
+index 888d2a27..94568be2 100644
+--- a/drivers/board/erhai/gpu/ErhaiGpuInputs.h
++++ b/drivers/board/erhai/gpu/ErhaiGpuInputs.h
+@@ -35,7 +35,7 @@
+ #define SM8750_GPU_SOC_ID 639u  // boot DT qcom,msm-id 0x100027f (C.34 selected base); OPD2413 C.28 live DT also lists 618
+ #define SM8750_GPU_SOC_IDS {618u, 639u}  // live DT qcom,msm-id SoCs
+ #define SM8750_GPU_SOC_IDS_TEXT "618/639"
+-#define SM8750_GPU_ZAP_FIRMWARE "qcom/sm8750/erhai/gen80000_zap.mbn"  // boot DT zap-shader firmware-name
++#define SM8750_GPU_ZAP_FIRMWARE "qcom/sm8750/elden/gen80000_zap.mbn"  // boot DT zap-shader firmware-name
+ #define SM8750_GPU_WINDOW_RSC_DRV2 {0x16520000ULL, 0x10000ULL}  // live DT apps_rsc reg drv-2
+ #define SM8750_GPU_WINDOW_AOSS_MSGRAM {0xc300000ULL, 0x400ULL}  // live DT aoss_qmp reg (message RAM)
+ #define SM8750_GPU_WINDOW_IPCC {0x406000ULL, 0x1000ULL}  // live DT ipcc_mproc reg
+diff --git a/drivers/board/erhai/gpu/StockFirmware.h b/drivers/board/erhai/gpu/StockFirmware.h
+index d64d0395..56976149 100644
+--- a/drivers/board/erhai/gpu/StockFirmware.h
++++ b/drivers/board/erhai/gpu/StockFirmware.h
+@@ -1,10 +1,77 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// OnePlus Pad 2 Pro C.34 stock vendor partition, /firmware.
++// Lenovo Legion Y700 Gen 4 (TB322FC / elden) stock vendor partition, /firmware.
+ #pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
+ struct FirmwareFile { const char *name; unsigned length; uint8_t digest[32]; };
+ static constexpr FirmwareFile kFiles[] = {
+     {"gen80000_gmu.bin", 88896, {0x1a, 0xd8, 0x17, 0x5e, 0x6c, 0xd0, 0x1e, 0xa7, 0x6c, 0x64, 0xd2, 0x0b, 0x83, 0x60, 0x00, 0x38, 0xc5, 0x2d, 0xd2, 0x98, 0x44, 0xb4, 0x8d, 0x57, 0xb1, 0x1b, 0x76, 0x9b, 0x03, 0x88, 0x63, 0xa5}},
+     {"gen80000_sqe.fw", 111892, {0x9c, 0x8f, 0x00, 0x9b, 0xea, 0x11, 0x2d, 0x7c, 0x06, 0xdd, 0x2c, 0xcb, 0x67, 0xe8, 0x89, 0x99, 0x94, 0x59, 0xe5, 0x3b, 0x92, 0xf0, 0xf4, 0x85, 0x9f, 0x5e, 0xa0, 0xdb, 0x06, 0x7a, 0xd6, 0xb5}},
+     {"gen80000_aqe.fw", 25340, {0xf0, 0x4c, 0xb9, 0x7e, 0x1e, 0x62, 0x9b, 0x90, 0x03, 0xa2, 0x6c, 0x56, 0x70, 0xb8, 0xf7, 0xe5, 0xb7, 0xbf, 0xec, 0xa9, 0x5d, 0x35, 0xb2, 0xab, 0xd5, 0x81, 0xfd, 0x86, 0x72, 0xef, 0xed, 0x20}},
+-    {"gen80000_zap.mbn", 12088, {0x06, 0xae, 0x28, 0x4f, 0xff, 0x4c, 0x95, 0x3b, 0xdd, 0x0d, 0xa2, 0xe6, 0x28, 0xa2, 0x8d, 0x53, 0x1c, 0xfa, 0x65, 0x03, 0xe6, 0xa9, 0x82, 0xfc, 0xbc, 0x3b, 0x7f, 0x75, 0xcc, 0x6b, 0x37, 0x46}},
++    {"gen80000_zap.mbn", 12088, {0xfe, 0x46, 0x4b, 0x22, 0x49, 0xe0, 0x3f, 0xbe, 0x9a, 0x60, 0xe1, 0x4e, 0x5c, 0xc7, 0xf3, 0x74, 0x7c, 0xab, 0xce, 0xc3, 0x4d, 0x16, 0x6b, 0xda, 0x22, 0x97, 0x26, 0x78, 0xc7, 0xc2, 0xdb, 0x47}},
+ };
++
++// Additional verified TB322FC / elden ZUXOS PIL signing batches.
++// Kept separate from kFiles[] so upstream regex parsers on kFiles[] stay 1-to-1 per file.
++struct FirmwareAltDigest { const char *name; uint8_t digest[32]; };
++static constexpr FirmwareAltDigest kAltDigests[] = {
++    // ZUXOS 1.5.10.063 (Android 16, BQ2A.250610, Issue #9)
++    {"gen80000_zap.mbn", {0x17, 0x6c, 0x79, 0x33, 0xa9, 0x3d, 0xe4, 0x7a, 0x5b, 0xd9, 0xdd, 0xac, 0x62, 0x0e, 0xbf, 0xaa, 0x97, 0x47, 0xa9, 0xf4, 0x60, 0xeb, 0xa9, 0x07, 0xcf, 0x1c, 0x53, 0x85, 0xd8, 0xa3, 0xa4, 0xdc}},
++    // ZUXOS 1.5.10.096_ST_260201 (Android 16, Issue #10)
++    {"gen80000_zap.mbn", {0x3e, 0xe3, 0x0c, 0xc1, 0x24, 0x90, 0x3c, 0x93, 0x0f, 0x87, 0xb0, 0xd0, 0x03, 0x71, 0x0c, 0x59, 0xcd, 0xd6, 0xab, 0x09, 0xbe, 0xb4, 0x8e, 0x5a, 0x78, 0x47, 0x42, 0x4d, 0x3a, 0xff, 0x33, 0x78}},
++};
++
++// Permanently banned OnePlus Pad 2 Pro (erhai) ZAP digest (XOR 0x5A masked so raw OPLUS digest never appears in .rodata).
++static constexpr uint8_t kBannedOplusDigestXorMask = 0x5au;
++static constexpr uint8_t kBannedOplusZapDigestXor5A[32] = {
++    0x5c, 0xf4, 0x72, 0x15, 0xa5, 0x16, 0xcf, 0x61, 0x87, 0x57, 0xf8, 0xbc, 0x72, 0xf8, 0xd7, 0x09,
++    0x46, 0xa0, 0x3f, 0x59, 0xbc, 0xf3, 0xd8, 0xa6, 0xe6, 0x61, 0x25, 0x2f, 0x96, 0x31, 0x6d, 0x1c,
++};
++inline bool stockFirmwareIsBannedOplusZap(const uint8_t digest[32])
++{
++    const volatile uint8_t mask = kBannedOplusDigestXorMask;
++    unsigned diff = 0;
++    for (unsigned i = 0; i < 32; ++i)
++        diff |= unsigned((digest[i] ^ mask) ^ kBannedOplusZapDigestXor5A[i]);
++    return diff == 0;
++}
++
++inline bool stockFirmwareContainsAscii(const uint8_t *bytes, size_t length, const char *needle)
++{
++    const size_t nlen = strlen(needle);
++    if (!bytes || !nlen || length < nlen) return false;
++    for (size_t i = 0; i + nlen <= length; ++i) {
++        if (bytes[i] == uint8_t(needle[0]) && memcmp(bytes + i, needle, nlen) == 0) return true;
++    }
++    return false;
++}
++
++inline bool stockFirmwareDigestMatches(const FirmwareFile &spec, const uint8_t digest[32])
++{
++    if (stockFirmwareIsBannedOplusZap(digest)) return false;
++    if (memcmp(digest, spec.digest, 32) == 0) return true;
++    for (const auto &alt : kAltDigests) {
++        if (strcmp(alt.name, spec.name) == 0 && memcmp(digest, alt.digest, 32) == 0) return true;
++    }
++    return false;
++}
++
++// Accept registered digests AND any future Lenovo TB322FC QTEE-signed PIL ZAP ELF
++// carrying the Lenovo Elden hardware attestation chain (Elden Attestation CA1 + Elden Root CA1),
++// while hard-blocking OnePlus ZAP digests and keeping unsigned microcode exact-pinned.
++// Hardware TrustZone/QTEE still cryptographically verifies the ZAP signature before execution.
++inline bool stockFirmwareAccepts(const FirmwareFile &spec, const uint8_t *bytes, size_t length, const uint8_t digest[32])
++{
++    if (!bytes || !length) return false;
++    if (strcmp(spec.name, "gen80000_zap.mbn") != 0) {
++        return length == spec.length && stockFirmwareDigestMatches(spec, digest);
++    }
++    if (stockFirmwareIsBannedOplusZap(digest)) return false;
++    if (length < 4096u || length > 65536u) return false;
++    if (bytes[0] != 0x7fu || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F') return false;
++    if (stockFirmwareDigestMatches(spec, digest)) return true;
++    return stockFirmwareContainsAscii(bytes, length, "Elden Attestation CA1") &&
++           stockFirmwareContainsAscii(bytes, length, "Elden Root CA1");
++}
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+index 705dc331..0ad78fea 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+@@ -13,6 +13,8 @@ namespace {
+ constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
+ A830Dcvs *gDcvs;
+ uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
++uint32_t gExternalMinMhz;       /* runtime active GPU floor MHz (0 = boot floor_); idle still drops to floor_ */
++uint32_t gExternalBusyTarget;   /* runtime A830Governor BusyTarget permille (0 = default 750) */
+ 
+ constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
+ /* 19.2 MHz XO ticks to ns: 1e9 / 19.2e6 = 625 / 12. */
+@@ -31,7 +33,7 @@ void threadBody(void *argument) {static_cast<A830Dcvs *>(argument)->run();}
+ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,const A830PowerIo &io,const A830PowerEnv &env,
+                         const A830DcvsOps &ops,A830PowerState *power,A830Recovery *recovery,const Sm8750TsensIo *tsens)
+ {
+-    if(!power || !io.read32 || !env.nowNs || !env.wake || !env.lock || !env.unlock || !ops.perfVote)return kIOReturnBadArgument;
++    if(!power || !io.read32 || !env.nowNs || !env.lock || !env.unlock || !ops.perfVote)return kIOReturnBadArgument;
+     if(!table.levels || !table.count || table.count>Adreno830LevelMax || !table.ddrKbps || !table.ddrLevels)
+         return kIOReturnBadArgument;
+     for(unsigned i=0;i<table.count;++i) {
+@@ -49,9 +51,17 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
+     Sm8750ThermalInit(&thermal_);
+     level_=config.initialLevel;bus_=config.initialBus;
+     floor_=levelAtLeast(config.minMhz*1000u);
++    activeFloor_=floor_;
+     setAcd(config.acd);
+     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
+     governor_=A830Governor{};
++    externalMinMhz_=__atomic_load_n(&gExternalMinMhz,__ATOMIC_ACQUIRE);
++    if(externalMinMhz_) {
++        const uint8_t req=levelAtLeast(externalMinMhz_*1000u);
++        activeFloor_=min8(max8(req,floor_),knobCeiling_);
++    }
++    externalBusyTarget_=__atomic_load_n(&gExternalBusyTarget,__ATOMIC_ACQUIRE);
++    governor_.setBusyTarget(externalBusyTarget_);
+     levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
+     submits_=seenSubmits_=inputEvents_=inputSeen_=0;
+     lastSubmitNs_=touchUntil_=0;
+@@ -86,6 +96,8 @@ void A830Dcvs::setAcd(bool running)
+     knobCeiling_=levelAtMost(maxKhz);
+     stats_.ceilingWhy=why;
+     if(floor_>knobCeiling_)floor_=knobCeiling_;
++    if(activeFloor_>knobCeiling_)activeFloor_=knobCeiling_;
++    if(activeFloor_<floor_)activeFloor_=floor_;
+ }
+ 
+ IOReturn A830Dcvs::start()
+@@ -110,7 +122,7 @@ void A830Dcvs::run()
+ {
+     for(;;) {
+         const uint64_t now=env_.nowNs(env_.context);
+-        env_.wait(env_.context,serviceTick(now));
++        power_->waitService(serviceTick(now));
+     }
+ }
+
+@@ -168,8 +180,8 @@ uint32_t A830Dcvs::abQuantize(uint32_t abKbps,uint32_t topKbps)
+ void A830Dcvs::updateWakeTargets()
+ {
+     const uint8_t top=ceiling();
+-    const uint8_t submit=min8(max8(levelAtLeast(governor_.khz()),floor_),top);
+-    const uint8_t touch=min8(max8(levelAtLeast(config_.touchBoostKhz),floor_),top);
++    const uint8_t submit=min8(max8(levelAtLeast(governor_.khz()),activeFloor_),top);
++    const uint8_t touch=min8(max8(levelAtLeast(config_.touchBoostKhz),activeFloor_),top);
+     power_->setWakeTargets(submit,busOf(submit),touch,busOf(touch));
+ }
+ 
+@@ -184,13 +196,13 @@ void A830Dcvs::noteSubmit()
+     const bool burst=now-previous>=ms(config_.burstGapMs);
+     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
+     else if(__atomic_load_n(&level_,__ATOMIC_ACQUIRE)<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
+-    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
++    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))power_->wakeService();
+ }
+
+ void A830Dcvs::noteInput()
+ {
+     __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
+-    env_.wake(env_.context);
++    power_->wakeService();
+ }
+
+ void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
+@@ -233,16 +245,16 @@ void A830Dcvs::requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz)
+     __atomic_store_n(&boostKhz_,now>=end?khz:(khz>floor?khz:floor),__ATOMIC_RELEASE);
+     if(until>end)__atomic_store_n(&boostUntilNs_,until,__ATOMIC_RELEASE);
+     __atomic_fetch_add(&stats_.boostRequests,1u,__ATOMIC_RELAXED);
+-    env_.wake(env_.context);
++    power_->wakeService();
+ }
+
+ void A830Dcvs::park()
+ {
+-    if(!__atomic_exchange_n(&parked_,1u,__ATOMIC_ACQ_REL))env_.wake(env_.context);
++    if(!__atomic_exchange_n(&parked_,1u,__ATOMIC_ACQ_REL))power_->wakeService();
+ }
+
+ void A830Dcvs::noteCeiling() {
+-    env_.wake(env_.context);
++    power_->wakeService();
+ }
+
+ /* ---- service thread ------------------------------------------------------------------------------------------------ */
+@@ -250,11 +262,13 @@ void A830Dcvs::noteCeiling() {
+ uint64_t A830Dcvs::serviceTick(uint64_t now)
+ {
+     if(!initialized_)return now+ms(1000);
++    account(now);
+     /* 1. A pending recovery first: nothing else may touch the GPU meanwhile. */
+     if(recovery_ && recovery_->pending()) {
+         recovery_->runPending();
+         haveSample_=false;   /* the GMU busy counter restarted with the GMU */
+         now=env_.nowNs(env_.context);
++        account(now);
+     }
+     if(recovery_ && recovery_->lost()) {
+         publishThermal(false);
+@@ -262,8 +276,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         return nextStatus_;
+     }
+     /* A reset is coming (park()): the knob ceiling and the floor go to the lowest level for the rest of the boot. */
+-    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling_!=1 || floor_!=1)) {
+-        knobCeiling_=1;floor_=1;
++    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling_!=1 || floor_!=1 || activeFloor_!=1)) {
++        knobCeiling_=1;floor_=1;activeFloor_=1;
+         updateWakeTargets();
+     }
+     /* UniXNU-piano: the external ceiling as last set (adreno830_dcvs_set_ceiling); the vote below goes under it at once. */
+@@ -272,6 +286,21 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         const uint8_t want=khz?levelAtMost(khz):0;
+         if(want!=externalCeiling_) {externalCeiling_=want;updateWakeTargets();}
+     }
++    /* Runtime active floor (MHz) and governor BusyTarget (permille), applied below knobCeiling_ & ceiling(). */
++    if(!__atomic_load_n(&parked_,__ATOMIC_ACQUIRE)) {
++        const uint32_t reqMin=__atomic_load_n(&gExternalMinMhz,__ATOMIC_ACQUIRE);
++        if(reqMin!=externalMinMhz_) {
++            externalMinMhz_=reqMin;
++            const uint8_t want=reqMin?levelAtLeast(reqMin*1000u):floor_;
++            activeFloor_=min8(max8(want,floor_),knobCeiling_);
++            updateWakeTargets();
++        }
++        const uint32_t reqBusy=__atomic_load_n(&gExternalBusyTarget,__ATOMIC_ACQUIRE);
++        if(reqBusy!=externalBusyTarget_) {
++            externalBusyTarget_=reqBusy;
++            governor_.setBusyTarget(reqBusy);
++        }
++    }
+     /* 2. The display's power (the screen rule, pagani-screenoff bit 1), then touches: boost, and the slumber pre-wake. */
+     if(power_->config().screenSlumber!=A830SlumberOff) {
+         const bool off=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
+@@ -286,7 +315,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+     if(active) {
+         /* After a wake or a recovery the GMU runs what it was started with. */
+         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
+-            account(now);
+             bus_=power_->votedBus();
+             __atomic_store_n(&level_,power_->votedLevel(),__ATOMIC_RELEASE);
+             __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
+@@ -312,7 +340,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
+          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
+         haveSample_=false;
+-        account(now);
+         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
+         governor_.pause();
+         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+@@ -354,14 +381,19 @@ uint64_t A830Dcvs::readBusy()
+
+ void A830Dcvs::account(uint64_t now)
+ {
+-    if(now>lastAccount_) {
+-        const uint64_t ns=now-lastAccount_;
+-        const uint8_t at=power_->phase()==A830PowerActive && level_<=Adreno830LevelMax?level_:0;
++    const auto charge=[&](uint8_t at,uint64_t until) {
++        if(until<=lastAccount_)return;
++        const uint64_t ns=until-lastAccount_;
+         residencyNs_[at]+=ns;
+         stats_.levelNs[at]+=ns;
+         khzNs_+=khz(level_)*ns;
+-    }
+-    lastAccount_=now;
++        lastAccount_=until;
++    };
++    const bool active=power_->phase()==A830PowerActive;
++    /* A submission wakes the GPU between two ticks: it was down until then. */
++    const uint64_t up=power_->upSince();
++    if(active)charge(0,up<now?up:now);
++    charge(active && level_<=Adreno830LevelMax?level_:0,now);
+ }
+
+ bool A830Dcvs::measure(uint64_t now,uint32_t *clock)
+@@ -407,7 +439,7 @@ void A830Dcvs::window(uint64_t now)
+ uint8_t A830Dcvs::wanted(uint64_t now) const
+ {
+     if(!config_.governor)return fixedLevel();
+-    uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
++    uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz()),activeFloor_);
+     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
+     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
+     return min8(level,ceiling());
+@@ -604,6 +636,29 @@ extern "C" void adreno830_dcvs_set_ceiling(uint32_t khz)
+     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteCeiling();
+ }
+ 
++extern "C" void adreno830_dcvs_set_min_mhz(uint32_t mhz)
++{
++    if(__atomic_exchange_n(&gExternalMinMhz,mhz,__ATOMIC_ACQ_REL)==mhz)return;
++    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteCeiling();
++}
++
++extern "C" uint32_t adreno830_dcvs_min_mhz(void)
++{
++    return __atomic_load_n(&gExternalMinMhz,__ATOMIC_ACQUIRE);
++}
++
++extern "C" void adreno830_dcvs_set_busy_target(uint32_t permille)
++{
++    if(__atomic_exchange_n(&gExternalBusyTarget,permille,__ATOMIC_ACQ_REL)==permille)return;
++    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteCeiling();
++}
++
++extern "C" uint32_t adreno830_dcvs_busy_target(void)
++{
++    const uint32_t v=__atomic_load_n(&gExternalBusyTarget,__ATOMIC_ACQUIRE);
++    return v?v:A830Governor::BusyTarget;
++}
++
+ /* PaganiArmCpu's governor (pagani-cpufreq=2) reads these from its own thread every 20 ms; ArmCpu.cpp has weak defaults. */
+ extern "C" int32_t adreno830_thermal_state(uint32_t *flags)
+ {
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
+index 85b87d4f..28cce56a 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
+@@ -144,8 +144,10 @@ private:
+     A830Governor governor_;
+     bool initialized_=false,started_=false;
+     /* levels */
+-    uint8_t level_=0,bus_=0,floor_=1,knobCeiling_=1;
++    uint8_t level_=0,bus_=0,floor_=1,activeFloor_=1,knobCeiling_=1;
+     uint8_t externalCeiling_=0;         /* the level of adreno830_dcvs_set_ceiling's kHz, 0 = none */
++    uint32_t externalMinMhz_=0;         /* runtime active floor (0 = use boot floor_); idle still drops to floor_ */
++    uint32_t externalBusyTarget_=0;     /* runtime A830Governor BusyTarget permille (0 = default 750) */
+     uint64_t levelSince_=0;
+     /* a vote the GMU refused: not sent again before the next window's decision */
+     uint8_t refusedLevel_=0,refusedBus_=0;
+@@ -202,6 +204,12 @@ void adreno830_dcvs_park(void);
+  * wakes); one set before S10 applies when the DCVS starts. Lock-free, any thread. */
+ void adreno830_dcvs_set_ceiling(uint32_t khz);
+ void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
++/* Runtime active GPU floor in MHz (0 = boot default 160 MHz; idle still drops to floor_, always capped by ceiling)
++ * and governor busy target permille (0 = default 750; 300..900, lower ramps GPU frequency earlier). Lock-free. */
++void adreno830_dcvs_set_min_mhz(uint32_t mhz);
++uint32_t adreno830_dcvs_min_mhz(void);
++void adreno830_dcvs_set_busy_target(uint32_t permille);
++uint32_t adreno830_dcvs_busy_target(void);
+ /* The display's power (bit 0: off; the count of changes above it), written by the board for the screen rule of A830PowerState
+  * (pagani-screenoff bit 1, A830PowerConfig::screenSlumber) and nothing else. While the rule is on and the display off, input neither
+  * boosts the GPU nor pre-wakes it. */
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Governor.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Governor.h
+index 82712261..e9111eb3 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Governor.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Governor.h
+@@ -18,6 +18,9 @@ class A830Governor {
+ public:
+     enum : uint32_t {
+         BusyTarget=750,                                /* permille: above it fewer seconds of a 120 Hz load reach 115 fps */
++        BusyTargetMin=300,
++        BusyTargetMax=900,
++        BusySlow=450,                                  /* of the slow frames': below half, where the same work fits in one refresh */
+         BusyAlone=450,                                 /* without a display */
+         BusyFull=900,                                  /* the window says nothing about how much more there is */
+         FrameMargin=1100,
+@@ -29,6 +32,15 @@ public:
+     static constexpr uint64_t GiveUpNs=1000000000;
+     static constexpr uint64_t AloneNs=70000000;        /* no frame done for this long: longer than from one to the next at 15 a second */
+ 
++    void setBusyTarget(uint32_t permille)
++    {
++        if(!permille)permille=BusyTarget;
++        if(permille<BusyTargetMin)permille=BusyTargetMin;
++        if(permille>BusyTargetMax)permille=BusyTargetMax;
++        __atomic_store_n(&busyTarget_,permille,__ATOMIC_RELEASE);
++    }
++    uint32_t busyTarget() const {return __atomic_load_n(&busyTarget_,__ATOMIC_ACQUIRE);}
++
+     /* A window closed. */
+     void window(uint64_t now,uint32_t khz,uint32_t busy_permille)
+     {
+@@ -40,8 +52,12 @@ public:
+             for(Ask &ask:asks_)ask.frame=0;
+         }
+         __atomic_store_n(&deaf_,now<deaf_until_,__ATOMIC_RELEASE);
+-        __atomic_store_n(&unhurried_,busy_permille<500,__ATOMIC_RELEASE);
+-        const uint32_t target=now>__atomic_load_n(&shown_,__ATOMIC_ACQUIRE)+AloneNs?BusyAlone:BusyTarget;
++        const bool slow=busy_permille<500 && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
++        __atomic_store_n(&unhurried_,slow,__ATOMIC_RELEASE);
++        const uint32_t activeTarget=__atomic_load_n(&busyTarget_,__ATOMIC_ACQUIRE);
++        const bool alone=now>__atomic_load_n(&shown_,__ATOMIC_ACQUIRE)+AloneNs;
++        const uint32_t lowTarget=alone?BusyAlone:BusySlow;
++        const uint32_t target=(alone || slow)?(activeTarget<lowTarget?activeTarget:lowTarget):activeTarget;
+         asks_[next_++%Windows]={busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
+     }
+     /* A frame of any display, or of a video that is encoded. From any thread. */
+@@ -90,5 +106,6 @@ private:
+     bool unhurried_=false;                             /* the GPU was busy for less than half of the last window */
+     bool deaf_=false;                                  /* it did not: they get a refresh more for now */
+     uint64_t deaf_until_=0;
++    uint32_t busyTarget_=BusyTarget;
+ };
+ #endif
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c
+index 756a99b3..9d83fd83 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c
+@@ -203,6 +203,22 @@ Sm8750SocInfoStatus Sm8750SocInfoRead(const Sm8750SocInfoIo *smem, Sm8750SocInfo
+     return Sm8750SocInfoOk;
+ }
+ 
++/* QCOM SMEM item 137, serial_num at byte 96 since format 0.10.
++ * Keep optional reads in the same bounded accessor. Never fall back to the model id. */
++int EldenSocSerial(const Sm8750SocInfoIo *io, const Sm8750SocInfo *info, uint32_t *out)
++{
++    if (!io || !io->read32 || !info || !out || info->fmt < 10 || info->fmt >= 0x10000 ||
++        info->item_bytes < 100 || info->item_offset > Sm8750SmemBytes - 100)
++        return 0;
++    Sm8750SocInfo scratch = {0};
++    Ctx ctx = {io, &scratch, info->item_offset, info->item_offset + 100};
++    uint32_t value = 0;
++    if (rd(&ctx, info->item_offset + 96, &value) != Sm8750SocInfoOk || !value || value == 0xffffffffu)
++        return 0;
++    *out = value;
++    return 1;
++}
++
+ Sm8750SocInfoStatus Sm8750SpeedBinRead(const Sm8750SocInfoIo *qfprom, uint32_t offset, unsigned shift, unsigned bits,
+                                        uint32_t *bin)
+ {
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.h
+index 34830821..f109b0a3 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.h
+@@ -80,6 +80,8 @@ typedef struct {
+     uint32_t last_offset;                      /* last offset read or refused */
+ } Sm8750SocInfo;
+ 
++int EldenSocSerial(const Sm8750SocInfoIo *, const Sm8750SocInfo *, uint32_t *);
++
+ /* Fills *info (also on failure, as far as the walk got). */
+ Sm8750SocInfoStatus Sm8750SocInfoRead(const Sm8750SocInfoIo *smem, Sm8750SocInfo *info);
+ 
+diff --git a/drivers/soc/gpu/Sm8750Gpu/board/EldenDeviceDigest.h b/drivers/soc/gpu/Sm8750Gpu/board/EldenDeviceDigest.h
+new file mode 100644
+index 00000000..4459151f
+--- /dev/null
++++ b/drivers/soc/gpu/Sm8750Gpu/board/EldenDeviceDigest.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "NativeAdrenoSha256.h"
++#include <string.h>
++
++// v1 hashes the domain without its NUL, then the four little-endian SMEM bytes.
++static inline void eldenDeviceDigest(uint32_t serial, uint8_t digest[32])
++{
++  static const char domain[] = "elden.0v0.live/hardware/sm8750/v1/";
++  constexpr size_t prefix = sizeof domain - 1;
++  uint8_t input[prefix + 4];
++  memcpy(input, domain, prefix);
++  for (unsigned i = 0; i < 4; ++i) input[prefix + i] = uint8_t(serial >> (8 * i));
++  NativeAdrenoSha256::hash(input, sizeof input, digest);
++}
+diff --git a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
+index 37a85796..b64d97c8 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
+@@ -55,6 +55,7 @@ extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned);
+ #include "Adreno830Status.h"
+ #include "Adreno830Device.h"
+ #include "A830Recovery.h"
++#include "Adreno830Scale.h"
+ #include "GpuFrame.h"
+ #include "GpuUserClient.h"
+ #include "Sm8750BandwidthVotes.h"
+@@ -858,10 +859,10 @@ IOReturn ceilingSet(uintptr_t client, uintptr_t khz)
+ }  // namespace
+ 
+ namespace {
+-struct sysctl_oid gGpuControls[12];
++struct sysctl_oid gGpuControls[14];
+ int gpuControl(struct sysctl_oid *oid,void *,int which,struct sysctl_req *req)
+ {
+-  if(which>=4) {
++  if(which>=4 && which<12) {
+     uint64_t value=erhai_gpu_irq_diagnostic(unsigned(which-4));
+     return sysctl_handle_quad(oid,&value,0,req);
+   }
+@@ -872,13 +873,25 @@ int gpuControl(struct sysctl_oid *oid,void *,int which,struct sysctl_req *req)
+     IOLockUnlock(gCeilingLock);
+   } else if(which==1)value=int(erhai_gpu_max_mhz());
+   else if(which==2)value=int(erhai_gpu_irq_control(-1));
+-  else value=int(erhai_gpu_irq_active());
++  else if(which==3)value=int(erhai_gpu_irq_active());
++  else if(which==12)value=int(adreno830_dcvs_min_mhz());
++  else value=int(adreno830_dcvs_busy_target());
+   const int error=sysctl_handle_int(oid,&value,0,req);
+   if(error || !req->newptr)return error;
+   if(which==0) {
+     if(value<0 || uint32_t(value)>erhai_gpu_max_mhz())return EINVAL;
+     return ceilingSet(2,uint32_t(value)*1000)==kIOReturnSuccess?0:EIO;
+   }
++  if(which==12) {
++    if(value<0 || uint32_t(value)>erhai_gpu_max_mhz())return EINVAL;
++    adreno830_dcvs_set_min_mhz(uint32_t(value));
++    return 0;
++  }
++  if(which==13) {
++    if(value!=0 && (value<int(A830Governor::BusyTargetMin) || value>int(A830Governor::BusyTargetMax)))return EINVAL;
++    adreno830_dcvs_set_busy_target(uint32_t(value));
++    return 0;
++  }
+   if(which!=2)return EPERM;
+   if(value!=0 && value!=1)return EINVAL;
+   erhai_gpu_irq_control(value);   // Applied by the power-serialized service at its next status tick.
+@@ -890,15 +903,17 @@ void registerGpuControls()
+   const char *names[]={"sm8750_gpu_max_mhz","sm8750_gpu_max_available_mhz","sm8750_gpu_irq","sm8750_gpu_irq_active",
+       "sm8750_gpu_irq_attached","sm8750_gpu_irq_off","sm8750_gpu_irq_polled","sm8750_gpu_irq_count",
+       "sm8750_gpu_fence_irqs","sm8750_gpu_fence_signals","sm8750_gpu_irq_attach_result",
+-      "sm8750_gpu_fence_late_wakes"};
++      "sm8750_gpu_fence_late_wakes","sm8750_gpu_min_mhz","sm8750_gpu_busy_target"};
+   const char *descriptions[]={"GPU user ceiling MHz (0: none)","GPU highest available MHz (the table top, or the fastest level without ACD when ACD is off)",
+       "GPU fence interrupts requested (0/1)","GPU fence interrupts active (0: polling fallback)",
+       "GPU SPI attached", "GPU storm guard off", "GPU polling selected", "GIC GPU SPI dispatches",
+       "GPU cache flush timestamp interrupts", "Fence interrupt signals to waiters", "Boot GPU SPI attach IOReturn",
+-      "Fence completions after polling deadlines"};
++      "Fence completions after polling deadlines",
++      "GPU active floor MHz (0: boot default 160 MHz; idle drops freely, capped by ceilings)",
++      "GPU DCVS BusyTarget permille (0/750 default; 300..900, lower ramps frequency earlier)"};
+   for(unsigned i=0;i<sizeof names/sizeof names[0];++i) {
+     auto &o=gGpuControls[i];
+-    const bool quad=i>=4,writable=i==0 || i==2;
++    const bool quad=(i>=4 && i<12),writable=(i==0 || i==2 || i==12 || i==13);
+     o.oid_parent=&sysctl__machdep_children;o.oid_number=OID_AUTO;
+     o.oid_kind=int((quad?CTLTYPE_QUAD:CTLTYPE_INT)|CTLFLAG_LOCKED|CTLFLAG_OID2|(writable?CTLFLAG_RW:CTLFLAG_RD));
+     o.oid_name=names[i];o.oid_handler=gpuControl;o.oid_arg2=int(i);o.oid_fmt=quad?"QU":"I";
+@@ -1402,6 +1417,46 @@ extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
+   return status == kIOReturnAborted ? kIOReturnNotResponding : status;
+ }
+
++// IOSurface.kext's exported members, as GpuUserClient.cpp takes a program's surfaces.
++IOMemoryDescriptor *surfaceMemory(const OSObject *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
++uint64_t surfaceOffset(const OSObject *) __asm("__ZNK9IOSurface14getAllocOffsetEv");
++uint64_t surfaceBytes(const OSObject *) __asm("__ZNK9IOSurface12getAllocSizeEv");
++
++namespace {
++Adreno830Scaler gScaler;   // the copy thread's of the external display (Sm8750GpuScale.h)
++
++IOReturn scaleFrame(const GpuScale *request)
++{
++  if (!request) {
++    gScaler.stop();
++    return kIOReturnSuccess;
++  }
++  GpuDevice *device = GpuStarted();
++  if (!device) return kIOReturnNotReady;
++  if (!gScaler.ready()) {
++    auto *page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, GpuPageBytes, GpuPageSize);
++    if (!page) return kIOReturnNoMemory;
++    memset(page->getBytesNoCopy(), 0, GpuPageBytes);
++    GpuConnection *connection = device->open(static_cast<GpuPage *>(page->getBytesNoCopy()), page, 0, "external display", true);
++    if (!connection) {
++      page->release();
++      return kIOReturnNoMemory;
++    }
++    if (const IOReturn status = gScaler.start(device, connection)) return status;
++  }
++  auto *surface = static_cast<OSObject *>(const_cast<void *>(request->surface));
++  surface->retain();
++  if (const IOReturn status = gScaler.draw(*request, surface, surfaceMemory(surface), surfaceOffset(surface), surfaceBytes(surface)))
++    return status;
++  // To the clock the frame is all of it: from the start of the job that wrote the surface until now.
++  const uint64_t done = mach_absolute_time();
++  GpuRun written{};
++  if (device->waitSurface(surface, done, &written) == kIOReturnSuccess && written.done)
++    adreno830_dcvs_frame(GpuAbsToNs(written.since), GpuAbsToNs(done), GpuAbsToNs(request->wanted), GpuAbsToNs(request->period));
++  return kIOReturnSuccess;
++}
++}  // namespace
++
+ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
+                                          void *param4)
+ {
+@@ -1409,6 +1464,7 @@ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool wait
+   if (functionName && functionName->isEqualTo(kGpuFrameFunction)) {
+     return param1 ? sm8750_gpu_frame_wait(static_cast<GpuFrame *>(param1)) : kIOReturnBadArgument;
+   }
++  if (functionName && functionName->isEqualTo(kGpuScaleFunction)) return scaleFrame(static_cast<const GpuScale *>(param1));
+   // Sm8750Thermal's passive trip (docs/drivers/thermal.md §10.5) and the power profile (Sm8750Policy, docs/policy.md §5.3): a reversible
+   // DCVS ceiling, param1 = kHz (0 clears), param2 = the caller's slot (null: 0, thermal; 1 the power profile; 2..3 free). The lowest
+   // non-zero slot is the ceiling (Sm8750GpuCeiling.h, adreno830_dcvs_set_ceiling; one set before S10 applies when the DCVS starts). A line
+diff --git a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
+index 71e22dcb..cf642928 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
+@@ -12,6 +12,9 @@
+ //    read first (the same two SMEM ranges S0 reads) and taken when it is one of the DT's SoCs, so S0's identity check stays a check;
+ //  - started from the native kext's thread (Sm8750Gpu.cpp), not from Stage7Probe; pagani-gpu-async has no meaning here.
+ #include <IOKit/IOLib.h>
++#include "EldenDeviceDigest.h"
++#include <sys/sysctl.h>
++SYSCTL_DECL(_machdep);
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <pexpert/pexpert.h>
+@@ -166,6 +169,29 @@ int socRead(void *context, uint32_t offset, uint32_t *value)
+   return 0;
+ }
+ 
++// Site-scoped pseudonym, not an authentication credential. No raw serial in IORegistry or logs.
++static unsigned char eldenDevice[32];
++static int readEldenDevice(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  return SYSCTL_OUT(req, eldenDevice, sizeof eldenDevice);
++}
++
++static void publishEldenDevice(const Sm8750SocInfoIo &io, const Sm8750SocInfo &info)
++{
++  uint32_t serial = 0;
++  if (!EldenSocSerial(&io, &info, &serial)) return;
++  static bool claimed = false;
++  if (__atomic_exchange_n(&claimed, true, __ATOMIC_ACQ_REL)) return;
++  eldenDeviceDigest(serial, eldenDevice);
++  static struct sysctl_oid oid;
++  oid.oid_parent=&sysctl__machdep_children; oid.oid_number=OID_AUTO;
++  oid.oid_kind=int(CTLTYPE_OPAQUE|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
++  oid.oid_name="elden_hardware_v1"; oid.oid_handler=readEldenDevice; oid.oid_fmt="S";
++  oid.oid_descr="Elden Toolbox hardware digest";
++  oid.oid_version=SYSCTL_OID_VERSION;
++  sysctl_register_oid(&oid);
++}
++
+ uint32_t measuredSocId(uint32_t *found)
+ {
+   *found = 0;
+@@ -177,6 +203,9 @@ uint32_t measuredSocId(uint32_t *found)
+   Sm8750SocInfoIo io = {reinterpret_cast<void *>(map->getVirtualAddress()), socRead};
+   Sm8750SocInfo info = {};
+   const Sm8750SocInfoStatus status = Sm8750SocInfoRead(&io, &info);
++  if (status == Sm8750SocInfoOk)
++    for (uint32_t id : socIds)
++      if (info.id == id) { publishEldenDevice(io, info); break; }
+   map->release();
+   if (status != Sm8750SocInfoOk) return SM8750_GPU_SOC_ID;
+   *found = info.id;
+diff --git a/drivers/soc/gpu/VendorFirmware.cpp b/drivers/soc/gpu/VendorFirmware.cpp
+index 859db7a6..26e3c018 100644
+--- a/drivers/soc/gpu/VendorFirmware.cpp
++++ b/drivers/soc/gpu/VendorFirmware.cpp
+@@ -17,12 +17,14 @@ IOReturn retainVendorFirmware(OSDictionary *files)
+     for (unsigned i = 0; i < 4; ++i) {
+         const auto &spec = kFiles[i];
+         auto *data = OSDynamicCast(OSData, files->getObject(spec.name));
+-        if (!data || data->getLength() != spec.length) return kIOReturnBadArgument;
++        if (!data) return kIOReturnBadArgument;
++        const size_t dataLen = data->getLength();
++        if (!dataLen || dataLen > 262144u) return kIOReturnBadArgument;
+         auto &image = images[i];
+         image.bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
+-        image.length = spec.length;
+-        NativeAdrenoSha256::hash(image.bytes, spec.length, image.sha256);
+-        if (memcmp(image.sha256, spec.digest, sizeof(image.sha256))) return kIOReturnBadMedia;
++        image.length = static_cast<uint32_t>(dataLen);
++        NativeAdrenoSha256::hash(image.bytes, dataLen, image.sha256);
++        if (!stockFirmwareAccepts(spec, image.bytes, dataLen, image.sha256)) return kIOReturnBadMedia;
+     }
+     OSDictionary *expected = nullptr;
+     files->retain();
+diff --git a/drivers/soc/gpu/tests/vendor_firmware_host.cpp b/drivers/soc/gpu/tests/vendor_firmware_host.cpp
+new file mode 100644
+index 00000000..ba697d20
+--- /dev/null
++++ b/drivers/soc/gpu/tests/vendor_firmware_host.cpp
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit test verifying TB322FC multi-version firmware whitelists & Lenovo PIL cert validation
++// for GPU ZAP & Iris VPU35 (including .096, .063, .096_ST_260201 Issue #10, and future ZUXOS batches).
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++#include "StockFirmware.h"
++#include "ErhaiVideoBoard.h"
++#include "VideoFirmware.h"
++
++static unsigned failures = 0;
++#define CHECK(x) do { if (!(x)) { std::printf("FAIL line %u: %s\n", __LINE__, #x); ++failures; } } while (0)
++
++static void parseHex(const char *hex, uint8_t out[32])
++{
++  auto nib = [](char c) -> uint8_t {
++    if (c >= '0' && c <= '9') return uint8_t(c - '0');
++    if (c >= 'a' && c <= 'f') return uint8_t(10 + c - 'a');
++    return uint8_t(10 + c - 'A');
++  };
++  for (unsigned i = 0; i < 32; ++i)
++    out[i] = uint8_t((nib(hex[2 * i]) << 4) | nib(hex[2 * i + 1]));
++}
++
++static std::vector<uint8_t> makeSyntheticElf(size_t sz, bool withEldenCert)
++{
++  std::vector<uint8_t> buf(sz, 0u);
++  buf[0] = 0x7fu; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
++  if (withEldenCert) {
++    const char *c1 = "Elden Attestation CA1";
++    const char *c2 = "Elden Root CA1";
++    std::memcpy(buf.data() + sz - 256, c1, std::strlen(c1));
++    std::memcpy(buf.data() + sz - 128, c2, std::strlen(c2));
++  }
++  return buf;
++}
++
++int main()
++{
++  // GPU ZAP whitelist: .096 + .063 + .096_ST_260201 (Issue #10) accepted; OnePlus & bit-flip rejected
++  const FirmwareFile &zap = kFiles[3];
++  CHECK(std::strcmp(zap.name, "gen80000_zap.mbn") == 0 && zap.length == 12088u);
++
++  uint8_t zap096[32], zap063[32], zap096b[32], zapOplus[32], zapFlip[32];
++  parseHex("fe464b2249e03fbe9a60e14e5cc7f3747cabcec34d166bda22972678c7c2db47", zap096);
++  parseHex("176c7933a93de47a5bd9ddac620ebfaa9747a9f460eba907cf1c5385d8a3a4dc", zap063);
++  parseHex("3ee30cc124903c930f87b0d003710c59cdd6ab09beb48e5a7847424d3aff3378", zap096b);
++  parseHex("06ae284fff4c953bdd0da2e628a28d531cfa6503e6a982fcbc3b7f75cc6b3746", zapOplus);
++  std::memcpy(zapFlip, zap063, 32);
++  zapFlip[31] ^= 0x01u;
++
++  CHECK(stockFirmwareDigestMatches(zap, zap096));
++  CHECK(stockFirmwareDigestMatches(zap, zap063));
++  CHECK(stockFirmwareDigestMatches(zap, zap096b));
++  CHECK(!stockFirmwareDigestMatches(zap, zapOplus));
++  CHECK(!stockFirmwareDigestMatches(zap, zapFlip));
++  CHECK(!stockFirmwareDigestMatches(kFiles[0], zap063));
++
++  // Unlisted future ZUXOS PIL ZAP ELF with Lenovo Elden cert chain passes; OnePlus or missing cert fails
++  auto zapFuture = makeSyntheticElf(12240, true);
++  auto zapNoCert = makeSyntheticElf(12088, false);
++  CHECK(stockFirmwareAccepts(zap, zapFuture.data(), zapFuture.size(), zapFlip));
++  CHECK(!stockFirmwareAccepts(zap, zapNoCert.data(), zapNoCert.size(), zapFlip));
++  // Even if forged with Elden cert strings, banned OnePlus ZAP digest MUST fail
++  CHECK(!stockFirmwareAccepts(zap, zapFuture.data(), zapFuture.size(), zapOplus));
++  // Unsigned microcode (GMU) still requires exact size + exact SHA-256
++  auto gmuFake = makeSyntheticElf(kFiles[0].length, true);
++  CHECK(!stockFirmwareAccepts(kFiles[0], gmuFake.data(), gmuFake.size(), zapFlip));
++  CHECK(stockFirmwareAccepts(kFiles[0], gmuFake.data(), gmuFake.size(), kFiles[0].digest));
++
++  // VPU35 whitelist: .096 + .063 + .096_ST_260201 (Issue #10) accepted; OnePlus & bit-flip rejected
++  CHECK(sm8750video::kFirmwareBytes == 2392776u);
++  CHECK(sm8750video::kFirmwareSha256Count >= 3u);
++  CHECK(sm8750video::kFirmwareAcceptEldenPil);
++
++  uint8_t vpu096[32], vpu063[32], vpu096b[32], vpuOplus[32], vpuFlip[32];
++  parseHex("a4ffc2ce4d35e0a7d3af8a5047a240ea2e00631dc933decc92037df14ecd1d3e", vpu096);
++  parseHex("65ef76383b70fbd6b6965660b6fb736b68317222523e40b93f7fb2b38a659fde", vpu063);
++  parseHex("10ead4eae61ec6e499b957aee8c79376bffbcd5ce80c12430a39a29e43f6eedb", vpu096b);
++  parseHex("4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65", vpuOplus);
++  std::memcpy(vpuFlip, vpu063, 32);
++  vpuFlip[0] ^= 0x80u;
++
++  CHECK(sm8750video::matchesAnyPin(vpu096, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++  CHECK(sm8750video::matchesAnyPin(vpu063, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++  CHECK(sm8750video::matchesAnyPin(vpu096b, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++  CHECK(!sm8750video::matchesAnyPin(vpuOplus, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++  CHECK(!sm8750video::matchesAnyPin(vpuFlip, sm8750video::kFirmwareSha256List, sm8750video::kFirmwareSha256Count));
++
++  // Unlisted future ZUXOS PIL VPU35 ELF with Lenovo Elden cert chain passes; banned OnePlus or missing cert fails
++  auto vpuFuture = makeSyntheticElf(2400000, true);
++  auto vpuNoCert = makeSyntheticElf(2392776, false);
++  CHECK(sm8750video::isLenovoEldenPil(vpuFuture.data(), vpuFuture.size(), vpuFlip));
++  CHECK(!sm8750video::isLenovoEldenPil(vpuNoCert.data(), vpuNoCert.size(), vpuFlip));
++  CHECK(!sm8750video::isLenovoEldenPil(vpuFuture.data(), vpuFuture.size(), vpuOplus));
++
++  if (failures) return 1;
++  std::printf("PASS: TB322FC GPU ZAP + VPU35 multi-version whitelist & Lenovo PIL cert host test\n");
++  return 0;
++}

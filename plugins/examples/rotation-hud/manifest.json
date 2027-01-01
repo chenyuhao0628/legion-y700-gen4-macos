@@ -1,0 +1,14 @@
+{
+  "id": "com.elden.example.rotation-hud",
+  "name": "屏幕旋转方向 HUD",
+  "version": "1.0.0",
+  "author": "Elden Community",
+  "description": "监听内置屏幕方向变化，通过宿主 ui.overlay 弹出无焦点旋转方向提示，并在扩展插件页提供快捷开关。",
+  "entrypoint": "rotation-hud",
+  "capabilities": [
+    "ui.card",
+    "ui.overlay"
+  ],
+  "min_host_version": "2.4.0",
+  "ui_placement": "plugins_page"
+}

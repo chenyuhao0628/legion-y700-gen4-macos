@@ -67,7 +67,10 @@ def build_synthetic_boot_bin(
         parts.append(bytes.fromhex(fw["vpu35_mbn_sha256"]))
         parts.append(fw["vpu35_mbn_name"].encode("ascii") + b"\x00")
     if prof.get("require_elden_aw88461"):
-        parts.append(b"EldenAw88461: stereo AW88461\x00")
+        if "v017" in profile_name:
+            parts.append(b"EldenAw88461: stereo running, hagc=rms\x00")
+        else:
+            parts.append(b"EldenAw88461: stereo AW88461\x00")
         parts.append(bytes.fromhex(fw["aw88461_acf_sha256"]))
     if "elden-charge-ctrl=1" in args_str.split():
         parts.append(b"EldenChargeLimit: enabled\x00")
@@ -104,6 +107,28 @@ class TestEldenSafetyGates(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cfg = tomllib.loads(CONFIG_PATH.read_text())
+
+    def test_elden_double_tap_gate(self) -> None:
+        cfg = self.cfg
+        profile = "gpu_touch_wifi_usb_safe"
+        gate = cfg["optional_boot_args"]["elden-double-tap"]
+        self.assertEqual(gate["default"], 0)
+        markers = [s.encode() for s in gate["required_markers"]]
+        base = ["-v", *cfg["modules"]["required_boot_args"],
+                *cfg["profiles"][profile]["extra_boot_args"], "erhai-boot-guard=300"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "BOOT.BIN"
+            for arg, blobs, valid in [
+                ("", [], True), ("=0", [], True), ("=1", markers, True),
+                ("=1", markers[:-1], False), ("=2", markers, False),
+                ("=1 elden-double-tap=0", markers, False),
+            ]:
+                with self.subTest(arg=arg, valid=valid):
+                    args = " ".join(base + (["elden-double-tap" + arg] if arg else []))
+                    path.write_bytes(build_synthetic_boot_bin(
+                        cfg, profile, extra_blobs=blobs, boot_args_override=args))
+                    errors, _, _ = vr.check_boot_bin(path, cfg, profile)
+                    self.assertEqual(not any("elden-double-tap" in e for e in errors), valid, errors)
 
     def test_profiles_contain_zero_banned_modules(self) -> None:
         banned = set(self.cfg["modules"]["banned_module_names"])
@@ -971,8 +996,11 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     def test_adaptive_refresh_vsync_sync_and_shared_config_invariants(self) -> None:
         """Pitfall #29: enforce non-atomic sticky /Users/Shared config write and v0.17.0 DPU timing bridge."""
         status_swift = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text()
+        sleep_policy_swift = (REPO_ROOT / "tools/EldenStatus/SleepPolicy.swift").read_text()
         self.assertIn("/Users/Shared/elden-refresh.json", status_swift)
         self.assertNotIn('write(to: url, options: .atomic)', status_swift)
+        self.assertIn("/Users/Shared/elden-sleep.json", sleep_policy_swift)
+        self.assertNotIn('options: .atomic', sleep_policy_swift)
         dpu_cpp = self._file_section("drivers/soc/display/Sm8750Dpu/DpuFlip.cpp")
         self.assertIn("sm8750_dpu_mode", dpu_cpp)
 
@@ -1028,6 +1056,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         for req in (
             "EldenUnlockCore.h",
             "EldenAudioSpinGuard.h",
+            "EldenLoginWindowReaper.h",
             "EldenUnlockSystem.h",
             "elden-unlockd.mm",
             "elden-unlock-ctl.mm",
@@ -1061,6 +1090,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             '"authdb_disable"',
             '\\"authdbAutoEnabled\\"',
             "suppressLoginWindowAssistiveKeyboard()",
+            '"EldenLoginWindowReaper.h"',
+            "gLoginWindowReaper",
         ):
             self.assertIn(marker, daemon_mm, f"elden-unlockd.mm missing Pitfall #123 guard: {marker}")
 
@@ -1118,6 +1149,64 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             p.write_bytes(bad_atten)
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
             self.assertTrue(any("elden-audio-atten=50 < 107" in e for e in errs))
+
+        # 5. v1.1.0-elden patch carries Hardware RMS AGC (kMinHardwareAtten=53u, kHagcRmsMask, hagc=rms)
+        v11_patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.1.0-elden")
+        self.assertEqual(vr.check_aw88461_audio_patch(v11_patch), [])
+        self.assertTrue(
+            any("hagc=rms" in e for e in vr.check_aw88461_audio_patch(v11_patch.replace("hagc=rms", "hagc=off"))),
+            "Stripping hagc=rms marker from Aw88461.cpp must fail check_aw88461_audio_patch",
+        )
+
+        # 6. Dual-mode binary gate: hagc=rms accepts atten=53/58 and blocks 52; open-loop blocks atten=53 (< 107)
+        v17_clean = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_v017_dpuflip",
+            extra_blobs=[
+                b"EldenDpFsa4480: started\x00",
+                b"sm8750-backlight\x00",
+                b"sm8750-touch\x00",
+                b"UCSI: power-only PD charger\x00",
+                b"long-edge device (power-only PD charger)\x00",
+            ],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_ok = td_p / "BOOT_HAGC_OK.BIN"
+            p_ok.write_bytes(v17_clean)
+            errs_ok, _, _ = vr.check_boot_bin(p_ok, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertEqual(errs_ok, [], errs_ok)
+
+            p_58 = td_p / "BOOT_HAGC_58.BIN"
+            p_58.write_bytes(v17_clean.replace(b"elden-audio-atten=53", b"elden-audio-atten=58"))
+            errs_58, _, _ = vr.check_boot_bin(p_58, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertEqual(errs_58, [], errs_58)
+
+            p_52 = td_p / "BOOT_HAGC_52.BIN"
+            p_52.write_bytes(v17_clean.replace(b"elden-audio-atten=53", b"elden-audio-atten=52"))
+            errs_52, _, _ = vr.check_boot_bin(p_52, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("elden-audio-atten=52 < 53" in e for e in errs_52), errs_52)
+
+            p_no_hagc = td_p / "BOOT_NO_HAGC_53.BIN"
+            p_no_hagc.write_bytes(v17_clean.replace(b"hagc=rms", b"hagc=off"))
+            errs_no_hagc, _, _ = vr.check_boot_bin(p_no_hagc, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("elden-audio-atten=53 < 107" in e for e in errs_no_hagc), errs_no_hagc)
+
+            # Spoofing bare 'hagc=rms' in boot-args must NOT downgrade the open-loop floor
+            p_spoof = td_p / "BOOT_SPOOF_HAGC.BIN"
+            p_spoof.write_bytes(
+                v17_clean
+                .replace(b"EldenAw88461: stereo running, hagc=rms", b"EldenAw88461: stereo running, hagc=off")
+                .replace(b"elden-audio-atten=53", b"elden-audio-atten=53 hagc=rms")
+            )
+            errs_spoof, _, _ = vr.check_boot_bin(p_spoof, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("elden-audio-atten=53 < 107" in e for e in errs_spoof), errs_spoof)
+
+            # Duplicate elden-audio-atten tokens must be blocked even if the first one looks safe
+            p_dup = td_p / "BOOT_DUP_ATTEN.BIN"
+            p_dup.write_bytes(v17_clean.replace(b"elden-audio-atten=53", b"elden-audio-atten=110 elden-audio-atten=10"))
+            errs_dup, _, _ = vr.check_boot_bin(p_dup, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("duplicate elden-audio-atten" in e for e in errs_dup), errs_dup)
 
     def test_powerkey_prelock_defer_and_offconsole_invariants(self) -> None:
         """Pitfall #32: Plan A lock-first power-key defer/ack + OFFCONSOLE sync + mid-sleep screenIsLocked guard."""
@@ -1809,7 +1898,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_camera_wake_interlocks(self) -> None:
         """Pitfall #114. A rejected calibration read never powered the sensor."""
-        for series in ("v0.17.0-elden", "v1.0.0-elden"):
+        for series in ("v0.17.0-elden", "v1.0.0-elden", "v1.1.0-elden"):
             with self.subTest(series=series):
                 patch = vr.load_elden_patch_text(REPO_ROOT / "patches" / series)
                 camera = vr._extract_patch_section(patch, "drivers/soc/camera/EldenCamera.cpp") or ""
@@ -2001,14 +2090,30 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self._assert_host_suites_wired("usb_host_mux", "touch_display_sync")
         patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
         usb = vr._extract_patch_section(patch, "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp")
-        self.assertIn("decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0)", usb)
+        self.assertIn("decideMuxTarget(policy, true, snap1, snap2, shown.lanes != 0, allowShortDev)", usb)
+        self.assertIn("handoffNeedsReclaimRecovery(st)", usb)
+        self.assertIn("shouldRetryDeviceReclaim(gDeviceReclaimPending", usb)
         self.assertIn("snap1.usbEnumerated = usbDevices(&vidPid) != 0", usb)
         self.assertIn("muxDec.deadline(session, session2)", usb)
         self.assertIn("testDisplayPortAndMouse();", patch)
         self.assertIn("testExternalDisplayPublishesFirst();", patch)
+        pwr = vr._extract_patch_section(patch, "drivers/soc/power/ErhaiPower.cpp") or ""
+        self.assertIn("UsbcPresence::mapPhysical", pwr)
         check = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
         self.assertIn("ioreg -rk sm8750-display-power-messages", check)
         self.assertNotIn("grep IOMFBUUID | head", check)
+
+    def test_dpu_ext_vig_and_nv12_invariants(self) -> None:
+        self._assert_host_suites_wired("dpu_external_host", "dpu_yuv_host")
+        patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
+        dpu = vr._extract_patch_section(patch, "drivers/soc/display/Sm8750Dpu/DpuFlip.cpp") or ""
+        dpu_h = vr._extract_patch_section(patch, "drivers/soc/display/Sm8750Dpu/DpuFlip.h") or ""
+        ngd = vr._extract_patch_section(patch, "drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp") or ""
+        ext_h = vr._extract_patch_section(patch, "drivers/soc/display/NativeGopDisplay/GopExternal.h") or ""
+        self.assertIn("kSm8750DpuCapsResource", dpu)
+        self.assertIn("kSm8750DpuCapExtScaleReady", ngd)
+        self.assertIn("needRestoreOutRect", dpu_h)
+        self.assertIn("permanentRefusal", ext_h)
 
     def test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants(self) -> None:
         """Pitfall #49 & #50 guards: DP Alt-Mode external display, FSA4480 guard, AltMode notify, and Sm8750Policy docked kIOPMSleepNow guard."""
@@ -2523,8 +2628,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertTrue(runner.is_file(), "Missing scripts/run_upstream_host_tests.sh")
         rtxt = runner.read_text()
         self.assertIn("SPDX-License-Identifier: BSD-2-Clause-Patent", rtxt)
-        self.assertIn("4c19514fc7847b5dd0d81e6828c0347e28923fb3", rtxt)
-        self.assertIn("patches/v1.0.0-elden", rtxt)
+        self.assertIn("7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0", rtxt)
+        self.assertIn("patches/v1.1.0-elden", rtxt)
         self.assertIn("pins/turnipmetal.lock.toml", rtxt)
         for req_test in (
             "write_booster.cpp",
@@ -2985,7 +3090,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             blob_tuned = (
                 blob10
                 .replace(b"sm8750-wifi-country=CN", b"sm8750-wifi-country=US")
-                .replace(b"elden-audio-atten=110", b"elden-audio-atten=115")
+                .replace(b"elden-audio-atten=53", b"elden-audio-atten=115")
                 .replace(b"sm8750-gpu-mem-ws-reserve-mib=1536", b"sm8750-gpu-mem-ws-reserve-mib=1024")
                 .replace(b"sm8750-dp=1", b"sm8750-dp=2")
                 .replace(b"elden-sdhc=2", b"elden-sdhc=1")
@@ -3353,27 +3458,50 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         asm = importlib.util.module_from_spec(asm_spec)
         asm_spec.loader.exec_module(asm)
 
-        # Extract and execute desktop.py's _ubwc_safe_hidpi_backing from patch 08 to verify exact
-        # behavioral parity with elden-assemble-macos.py::ubwc_safe_hidpi_backing.
-        patch08 = (REPO_ROOT / "patches/v0.17.0-elden/08-build-tools-and-signing.patch").read_text(encoding="utf-8")
-        fn_lines: list[str] = []
-        in_fn = False
-        for line in patch08.splitlines():
-            if not in_fn:
-                if line == "+def _ubwc_safe_hidpi_backing(width, height):":
-                    in_fn = True
-                    fn_lines.append(line[1:])
-            else:
-                if line == "+" or (line.startswith("+") and not line.startswith("+    ")):
-                    break
-                if line.startswith("+"):
-                    fn_lines.append(line[1:])
-        self.assertTrue(fn_lines, "Failed to extract _ubwc_safe_hidpi_backing from 08-build-tools-and-signing.patch")
-        desktop_ns: dict[str, object] = {}
-        exec("\n".join(fn_lines), desktop_ns)
-        desktop_ubwc_safe = desktop_ns["_ubwc_safe_hidpi_backing"]
+        # Extract and execute desktop.py's _ubwc_safe_hidpi_backing from both v0.17.0-elden and
+        # v1.0.0-elden patch 08 to verify exact behavioral parity with elden-assemble-macos.py.
+        def _extract_desktop_fn(patch_rel: str, sig: str, *, include_context: bool = False) -> str:
+            patch_text = (REPO_ROOT / patch_rel).read_text(encoding="utf-8")
+            lines_out: list[str] = []
+            in_fn = False
+            for line in patch_text.splitlines():
+                if not in_fn:
+                    if line == f"+{sig}" or (include_context and line == f" {sig}"):
+                        in_fn = True
+                        lines_out.append(line[1:])
+                else:
+                    if line.startswith(("@@", "diff --git ")):
+                        break
+                    if include_context and line.startswith("-"):
+                        continue
+                    if not line:
+                        break
+                    prefix, rest = line[0], line[1:]
+                    if prefix == "+" or (include_context and prefix == " "):
+                        if rest == "" or (not rest.startswith(" ") and not rest.startswith("\t")):
+                            if rest.startswith("def ") or rest.startswith("class "):
+                                break
+                            if rest == "":
+                                lines_out.append("")
+                                continue
+                        lines_out.append(rest)
+                    else:
+                        break
+            return "\n".join(lines_out).rstrip() + "\n"
 
-        # Overflowing TB322FC scales must adjust identically in both implementations.
+        desktop_ubwc_fns = {}
+        for series in ("v0.17.0-elden", "v1.0.0-elden", "v1.1.0-elden"):
+            src = _extract_desktop_fn(
+                f"patches/{series}/08-build-tools-and-signing.patch",
+                "def _ubwc_safe_hidpi_backing(width, height):",
+            )
+            self.assertIn("def _ubwc_safe_hidpi_backing", src, f"Failed to extract from {series}")
+            ns: dict[str, object] = {}
+            exec(src, ns)
+            desktop_ubwc_fns[series] = ns["_ubwc_safe_hidpi_backing"]
+        desktop_ubwc_safe = desktop_ubwc_fns["v1.0.0-elden"]
+
+        # Overflowing TB322FC scales must adjust identically across all implementations.
         self.assertEqual(asm.ubwc_required_bytes(1524, 2432) - asm.agx_min_alloc_bytes(1524, 2432), 12288)
         for raw_dim, expected_dim in (
             ((1524, 2432), (1524, 2434)),
@@ -3381,9 +3509,10 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             ((2432, 1524), (2432, 1538)),
         ):
             self.assertEqual(asm.ubwc_safe_hidpi_backing(*raw_dim), expected_dim)
-            self.assertEqual(desktop_ubwc_safe(*raw_dim), expected_dim)
+            for fn in desktop_ubwc_fns.values():
+                self.assertEqual(fn(*raw_dim), expected_dim)
 
-        # Already-safe TB322FC dimensions must remain completely unchanged in both implementations.
+        # Already-safe TB322FC dimensions must remain completely unchanged in all implementations.
         for safe_dim in (
             (1524, 2434),
             (1692, 2702),
@@ -3395,7 +3524,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             (4054, 2538),
         ):
             self.assertEqual(asm.ubwc_safe_hidpi_backing(*safe_dim), safe_dim)
-            self.assertEqual(desktop_ubwc_safe(*safe_dim), safe_dim)
+            for fn in desktop_ubwc_fns.values():
+                self.assertEqual(fn(*safe_dim), safe_dim)
 
         board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
         display = board_cfg["display"]
@@ -3423,6 +3553,82 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                     asm.agx_min_alloc_bytes(bw, bh),
                     f"{orientation_name} {pct}% ({bw}x{bh}) overflows macOS AGX '&BGA' UBWC 5.0 budget",
                 )
+
+        # Every explicit HiDPI logical_sizes (2x backing) and 1x low_res_sizes entry in
+        # boards/elden/board.toml must stay even, <= 4096 px, and UBWC 5.0-safe WITHOUT
+        # adjustment in BOTH portrait and landscape orientations.
+        for w_land, h_land in display["hidpi"]["logical_sizes"]:
+            self.assertEqual(w_land % 2, 0, f"HiDPI logical width {w_land} must be even")
+            self.assertEqual(h_land % 2, 0, f"HiDPI logical height {h_land} must be even")
+            for orient, (bw, bh) in (("portrait", (2 * h_land, 2 * w_land)), ("landscape", (2 * w_land, 2 * h_land))):
+                self.assertLessEqual(max(bw, bh), 4096, f"HiDPI {orient} {w_land}x{h_land} backing {bw}x{bh} > 4096")
+                self.assertEqual(
+                    asm.ubwc_safe_hidpi_backing(bw, bh),
+                    (bw, bh),
+                    f"HiDPI {orient} {w_land}x{h_land} ({bw}x{bh}) unexpectedly triggers UBWC adjustment",
+                )
+                self.assertEqual(desktop_ubwc_safe(bw, bh), (bw, bh))
+                self.assertLessEqual(asm.ubwc_required_bytes(bw, bh), asm.agx_min_alloc_bytes(bw, bh))
+        for w_land, h_land in display["hidpi"].get("low_res_sizes", []):
+            self.assertEqual(w_land % 2, 0, f"1x width {w_land} must be even")
+            self.assertEqual(h_land % 2, 0, f"1x height {h_land} must be even")
+            for orient, (bw, bh) in (("portrait", (h_land, w_land)), ("landscape", (w_land, h_land))):
+                self.assertLessEqual(max(bw, bh), 4096)
+                self.assertEqual(
+                    asm.ubwc_safe_hidpi_backing(bw, bh),
+                    (bw, bh),
+                    f"1x {orient} {w_land}x{h_land} ({bw}x{bh}) unexpectedly triggers UBWC adjustment",
+                )
+                self.assertEqual(desktop_ubwc_safe(bw, bh), (bw, bh))
+                self.assertLessEqual(asm.ubwc_required_bytes(bw, bh), asm.agx_min_alloc_bytes(bw, bh))
+
+        # Verify v1.0.0-elden desktop.py::display_override and scripts/elden-assemble-macos.py produce
+        # identical display-override.plist (including scale-resolutions) in BOTH portrait and landscape modes.
+        import os, plistlib
+        desktop_override_src = (
+            _extract_desktop_fn("patches/v1.0.0-elden/08-build-tools-and-signing.patch", "def _ubwc_safe_hidpi_backing(width, height):")
+            + "\n"
+            + _extract_desktop_fn("patches/v1.0.0-elden/08-build-tools-and-signing.patch", "def display_override(work):", include_context=True)
+        )
+        self.assertIn("def display_override", desktop_override_src)
+        override_ns: dict[str, object] = {
+            "os": os,
+            "plistlib": plistlib,
+            "struct": struct,
+            "PROJECT": REPO_ROOT,
+            "runpy": type("_MockRunpy", (), {"run_path": staticmethod(lambda _p: {"CONFIG": board_cfg})})(),
+        }
+        exec(desktop_override_src, override_ns)
+        desktop_display_override = override_ns["display_override"]
+        prev_env = os.environ.get("ELDEN_HIDPI_PORTRAIT")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                for portrait_flag in (True, False):
+                    os.environ["ELDEN_HIDPI_PORTRAIT"] = "1" if portrait_flag else "0"
+                    plist_file, _rel_dest = desktop_display_override(td_path)
+                    got_desktop = plistlib.loads(Path(plist_file).read_bytes())
+                    got_macos = asm.build_display_override_dict(board_cfg, hidpi_portrait=portrait_flag)
+                    self.assertEqual(
+                        got_desktop,
+                        got_macos,
+                        f"v1.0.0 desktop.py vs elden-assemble-macos.py display-override.plist mismatch (portrait={portrait_flag})",
+                    )
+                    expected_hidpi = [
+                        struct.pack(">II", 2 * (h if portrait_flag else w), 2 * (w if portrait_flag else h))
+                        for w, h in display["hidpi"]["logical_sizes"]
+                    ]
+                    expected_1x = [
+                        struct.pack(">III", (h if portrait_flag else w), (w if portrait_flag else h), 1)
+                        for w, h in display["hidpi"].get("low_res_sizes", [])
+                    ]
+                    self.assertEqual(got_desktop["scale-resolutions"], expected_hidpi + expected_1x)
+                    self.assertEqual(got_desktop["DisplayProductName"], "Legion Y700 Gen 4")
+        finally:
+            if prev_env is None:
+                os.environ.pop("ELDEN_HIDPI_PORTRAIT", None)
+            else:
+                os.environ["ELDEN_HIDPI_PORTRAIT"] = prev_env
 
         # Verify tablet_selfcheck.py evaluate_refreshd_state handles dynamic 90/120/60 Hz and multi-display order.
         sc_spec = importlib.util.spec_from_file_location("tablet_selfcheck_p87", REPO_ROOT / "scripts/tablet_selfcheck.py")
@@ -3508,6 +3714,50 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             "testModeSwitchRollbackAndFallback",
         ):
             self.assertIn(tok, p06, f"06-dp.patch missing Pitfall #112 guard: {tok}")
+
+    def test_pitfall152_policy_no_kernel_dw_force_idle_guard(self) -> None:
+        """Pitfall #152: Sm8750Policy.cpp must never write IODisplayWrangler IORequestIdle from kernel_task."""
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.1.0-elden")
+        self.assertEqual(vr.check_policy_no_kernel_dw_force_idle_patch(patch_all), [])
+        self.assertTrue(vr.check_policy_no_kernel_dw_force_idle_patch(""))
+
+        pol_sec = vr._extract_patch_section(patch_all, "drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp") or ""
+        self.assertTrue(pol_sec)
+        bad_wrangler = patch_all.replace(
+            pol_sec,
+            pol_sec + '\n+        dict->setObject("IORequestIdle", kOSBooleanTrue);\n',
+            1,
+        )
+        errs = vr.check_policy_no_kernel_dw_force_idle_patch(bad_wrangler)
+        self.assertTrue(any("IORequestIdle" in e for e in errs), errs)
+
+        bad_no_seq = patch_all.replace("sm8750-policy-display-sleep-seq", "sm8750-policy-removed")
+        errs_seq = vr.check_policy_no_kernel_dw_force_idle_patch(bad_no_seq)
+        self.assertTrue(any("sm8750-policy-display-sleep-seq" in e for e in errs_seq), errs_seq)
+
+        bad_no_darkwake = patch_all.replace("iopmRootDomainReportUserInput(root)", "// removed")
+        errs_dw = vr.check_policy_no_kernel_dw_force_idle_patch(bad_no_darkwake)
+        self.assertTrue(any("iopmRootDomainReportUserInput(root)" in e for e in errs_dw), errs_dw)
+
+    def test_thermal_warning_no_emergency_sleep_guard(self) -> None:
+        """Pitfall #164: Sm8750Thermal iopmThermalWarningLevel() must always return 0u to avoid powerd emergency sleep lockout."""
+        v11_patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.1.0-elden")
+        self.assertEqual(vr.check_thermal_warning_no_emergency_sleep_patch(v11_patch), [])
+        self.assertTrue(vr.check_thermal_warning_no_emergency_sleep_patch(""))
+
+        te_sec = vr._extract_patch_section(v11_patch, "drivers/soc/thermal/ThermalEnvelope.h") or ""
+        self.assertTrue(te_sec)
+        for bad_val in ("5u", "10u"):
+            bad_te = te_sec.replace("+        return 0u;", f"+        return {bad_val};", 1)
+            self.assertNotEqual(bad_te, te_sec)
+            errs = vr.check_thermal_warning_no_emergency_sleep_patch(v11_patch.replace(te_sec, bad_te, 1))
+            self.assertTrue(any("emergency sleep" in e and bad_val in e for e in errs), (bad_val, errs))
+
+        pf_sec = vr._extract_patch_section(v11_patch, "drivers/soc/thermal/tests/pressure_filter.cpp") or ""
+        self.assertTrue(pf_sec)
+        bad_pf = pf_sec.replace("iopmThermalWarningLevel", "removedCheck")
+        errs_pf = vr.check_thermal_warning_no_emergency_sleep_patch(v11_patch.replace(pf_sec, bad_pf, 1))
+        self.assertTrue(any("pressure_filter.cpp" in e for e in errs_pf), errs_pf)
 
 
 if __name__ == "__main__":

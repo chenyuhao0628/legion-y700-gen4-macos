@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.lockscreen.theme.glass",
+  "name": "液态玻璃",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "默认通透暗色液态玻璃锁屏，自然融入系统壁纸。",
+  "kind": "theme_pack",
+  "slot": "lockscreen.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

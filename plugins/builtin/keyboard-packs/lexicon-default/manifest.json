@@ -1,0 +1,12 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.lexicon.default",
+  "name": "官方内置拼音词库",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "官方内置 8.1 万条汉语拼音词表，用于九宫格与离线拼音模式。",
+  "kind": "layout_pack",
+  "slot": "keyboard.lexicon",
+  "payload": "lexicon.json",
+  "capabilities": []
+}

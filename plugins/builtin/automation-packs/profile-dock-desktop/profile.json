@@ -1,0 +1,19 @@
+{
+  "id": "org.elden.builtin.automation.dock-desktop",
+  "name": "外接屏桌面场景",
+  "description": "扩展坞外接屏桌面办公自动护电池。",
+  "rules": [
+    {
+      "id": "dock_battery_care",
+      "name": "外接屏插电护电池",
+      "trigger": {
+        "external_display_connected": true,
+        "on_ac_power": true
+      },
+      "actions": [
+        { "op": "charge_limit.set", "value": "80" },
+        { "op": "performance.set", "value": "balanced" }
+      ]
+    }
+  ]
+}

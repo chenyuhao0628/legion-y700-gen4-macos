@@ -6,6 +6,7 @@ struct Reply: Decodable, Sendable {
     let ok: Bool
     var error: String?
     var pinEnabled, patternEnabled, faceAvailable, faceEnrolled, faceReady: Bool?
+    var defaultMode: String?
     var authdbEnabled, authdbAutoEnabled, authdbPluginInstalled, isAdmin, vaultCorrupt: Bool?
     var sudoFaceEnabled, sudoEnabled, sudoAvailable, sudoConflict: Bool?
     var terminal: String?
@@ -29,7 +30,7 @@ struct Reply: Decodable, Sendable {
         case "sudo_config": return "无法安全更新 sudo 配置，已保留原文件。"
         case "face_cleanup": return "无法清除旧的人脸授权。请刷新状态并重试，清除前无法重新启用。"
         case "wrong_password": return "账户密码不正确，请重试。"
-        case "wrong_secret": return "图案不匹配，请重新绘制。"
+        case "wrong_secret": return "密码或图案不匹配，请重试。"
         case "locked_out": return "请稍后再试，或先用系统密码登录。"
         case "unauthorized": return "无法确认应用身份，请从「应用程序」打开已安装的 EldenUnlock。"
         case "desktop_unavailable": return "无法确认当前桌面和屏幕状态。请解锁平板并在屏幕亮起后刷新。"

@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.theme.minimal_light",
+  "name": "浅色极简",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "清爽素白实体底板与冷灰功能键，对比度高。",
+  "kind": "theme_pack",
+  "slot": "keyboard.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

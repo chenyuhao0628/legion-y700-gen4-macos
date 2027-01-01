@@ -75,10 +75,14 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     -I"$SCRIPT_DIR" "$SCRIPT_DIR/tests/test_display_state.mm" -framework Foundation \
     -o "$OUT_DIR/test_display_state"
   "$OUT_DIR/test_display_state"
-  swiftc -parse-as-library -target arm64-apple-macos26.0 -sdk "$SDK" "${PLUGIN_ARGS[@]}" \
+  swiftc -parse-as-library -target arm64-apple-macos26.0 -sdk "$SDK" ${PLUGIN_ARGS[@]+"${PLUGIN_ARGS[@]}"} \
     "$SCRIPT_DIR/Settings/SettingsSession.swift" "$SCRIPT_DIR/tests/test_settings_session.swift" \
     -o "$OUT_DIR/test_settings_session"
   "$OUT_DIR/test_settings_session"
+  swiftc -parse-as-library -target arm64-apple-macos26.0 -sdk "$SDK" ${PLUGIN_ARGS[@]+"${PLUGIN_ARGS[@]}"} \
+    "$SCRIPT_DIR/Plugin/EldenLockscreenTheme.swift" "$SCRIPT_DIR/tests/test_lockscreen_theme.swift" \
+    -o "$OUT_DIR/test_lockscreen_theme"
+  "$OUT_DIR/test_lockscreen_theme"
 fi
 
 rm -rf "$BUNDLE"
@@ -106,10 +110,10 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -c "$SCRIPT_DIR/Plugin/EldenUnlockMechanism.mm" \
   -o "$OUT_DIR/EldenUnlockMechanism.o"
 
-swiftc -parse-as-library -whole-module-optimization -target arm64-apple-macos26.0 -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
+swiftc -parse-as-library -whole-module-optimization -target arm64-apple-macos26.0 -sdk "$SDK" ${PLUGIN_ARGS[@]+"${PLUGIN_ARGS[@]}"} -O \
   -module-name EldenUnlockPlugin \
   -emit-object \
-  "$SCRIPT_DIR/../EldenLockBackdrop.swift" "$SCRIPT_DIR/Plugin/EldenFaceIndicator.swift" "$SCRIPT_DIR/Plugin/EldenPatternGridView.swift" \
+  "$SCRIPT_DIR/../EldenLockBackdrop.swift" "$SCRIPT_DIR/Plugin/EldenLockscreenTheme.swift" "$SCRIPT_DIR/Plugin/EldenFaceIndicator.swift" "$SCRIPT_DIR/Plugin/EldenPatternGridView.swift" \
   "$SCRIPT_DIR/Plugin/EldenPinPadView.swift" \
   -o "$OUT_DIR/EldenUnlockSwiftUI.o"
 

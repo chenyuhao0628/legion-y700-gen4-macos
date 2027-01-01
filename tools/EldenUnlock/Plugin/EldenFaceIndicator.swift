@@ -7,6 +7,7 @@ struct EldenFaceIndicator: View {
     let inset: CGFloat
     let resultAt: Date?
     let matched: Bool
+    var theme: LockscreenThemeSpec = .glass
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var start = Date()
 
@@ -14,7 +15,7 @@ struct EldenFaceIndicator: View {
         TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduced)) { tick in
             EldenFaceFrame(side: side, inset: inset, elapsed: max(0, tick.date.timeIntervalSince(start)),
                            result: resultAt.map { max(0, tick.date.timeIntervalSince($0)) },
-                           matched: matched, reduced: reduced)
+                           matched: matched, reduced: reduced, theme: theme)
         }
         .frame(width: side, height: side)
         .allowsHitTesting(false)
@@ -30,6 +31,7 @@ private struct EldenFaceFrame: View {
     let result: Double?
     let matched: Bool
     let reduced: Bool
+    let theme: LockscreenThemeSpec
 
     private func ease(_ value: Double) -> Double {
         let t = min(1, max(0, value))
@@ -50,13 +52,14 @@ private struct EldenFaceFrame: View {
         let exit = failure && !reduced ? ease((age - 0.61) / 0.19) : 0
         ZStack {
             RoundedRectangle(cornerRadius: side * 0.265, style: .continuous)
-                .fill(Color(red: 0.075, green: 0.067, blue: 0.094).opacity(0.94))
+                .fill(theme.faceTileBackground.swiftUIColor)
                 .overlay {
                     RoundedRectangle(cornerRadius: side * 0.265, style: .continuous)
                         .strokeBorder(.white.opacity(0.10), lineWidth: 0.75)
                 }
                 .shadow(color: .black.opacity(0.18), radius: side * 0.08, y: side * 0.04)
             Canvas { ctx, size in
+                let accent = theme.faceAccentColor.swiftUIColor
                 // Coordinates on a 100-unit square, independent of display scale.
                 ctx.scaleBy(x: size.width / 100, y: size.height / 100)
                 let pen = StrokeStyle(lineWidth: 4.1, lineCap: .round, lineJoin: .round)
@@ -70,7 +73,7 @@ private struct EldenFaceFrame: View {
                 corner.addQuadCurve(to: CGPoint(x: -26, y: -17), control: CGPoint(x: -26, y: -26))
                 corner.addLine(to: CGPoint(x: -26, y: -12))
                 for _ in 0..<4 {
-                    face.stroke(corner, with: .color(.white), style: pen)
+                    face.stroke(corner, with: .color(accent), style: pen)
                     face.rotate(by: .degrees(90))
                 }
                 // Only the features shake. The tile and its four registration marks stay anchored.
@@ -90,14 +93,14 @@ private struct EldenFaceFrame: View {
                 lines.addQuadCurve(to: CGPoint(x: nose - 2, y: 4), control: CGPoint(x: nose + 1, y: 4))
                 lines.move(to: CGPoint(x: -8, y: 10 + 4 * frown))
                 lines.addQuadCurve(to: CGPoint(x: 8, y: 10 + 4 * frown), control: CGPoint(x: 0, y: 18 - 12 * frown))
-                face.stroke(lines, with: .color(.white), style: pen)
+                face.stroke(lines, with: .color(accent), style: pen)
                 if progress > 0 {
                     var check = Path()
                     check.move(to: CGPoint(x: 30, y: 51))
                     check.addLine(to: CGPoint(x: 45, y: 66))
                     check.addLine(to: CGPoint(x: 71, y: 35))
                     ctx.opacity = min(1, progress * 3)
-                    ctx.stroke(check.trimmedPath(from: 0, to: progress), with: .color(.white),
+                    ctx.stroke(check.trimmedPath(from: 0, to: progress), with: .color(accent),
                                style: StrokeStyle(lineWidth: 5.7, lineCap: .round, lineJoin: .round))
                 }
             }

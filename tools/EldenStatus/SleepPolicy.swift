@@ -25,6 +25,10 @@ struct SleepSettings: Codable, Equatable {
     var battery = SleepProfile()
     var plugged = SleepProfile()
     var keepRunning = false
+    var keepRunningPluggedOnly = false
+    var darkLowPowerMode = false
+    var disablePowerNap: Bool?
+    var disableSpotlightIndexing: Bool?
     var displayRequest: TimeInterval?
     var sleepAt: TimeInterval?
     var protectTransfers = false
@@ -38,12 +42,46 @@ struct SleepSettings: Codable, Equatable {
         battery = try fields.decodeIfPresent(SleepProfile.self, forKey: .battery) ?? SleepProfile()
         plugged = try fields.decodeIfPresent(SleepProfile.self, forKey: .plugged) ?? SleepProfile()
         keepRunning = try fields.decodeIfPresent(Bool.self, forKey: .keepRunning) ?? false
+        keepRunningPluggedOnly = try fields.decodeIfPresent(Bool.self, forKey: .keepRunningPluggedOnly) ?? false
+        darkLowPowerMode = try fields.decodeIfPresent(Bool.self, forKey: .darkLowPowerMode) ?? false
+        disablePowerNap = try fields.decodeIfPresent(Bool.self, forKey: .disablePowerNap)
+        disableSpotlightIndexing = try fields.decodeIfPresent(Bool.self, forKey: .disableSpotlightIndexing)
         displayRequest = try fields.decodeIfPresent(TimeInterval.self, forKey: .displayRequest)
         sleepAt = try fields.decodeIfPresent(TimeInterval.self, forKey: .sleepAt)
         protectTransfers = try fields.decodeIfPresent(Bool.self, forKey: .protectTransfers) ?? false
         protectAudio = try fields.decodeIfPresent(Bool.self, forKey: .protectAudio) ?? false
         saveAtLowCharge = try fields.decodeIfPresent(Bool.self, forKey: .saveAtLowCharge) ?? false
         wakeWithKeyboard = try fields.decodeIfPresent(Bool.self, forKey: .wakeWithKeyboard) ?? false
+    }
+
+    func effectiveKeepRunning(plugged: Bool) -> Bool {
+        keepRunning && (!keepRunningPluggedOnly || plugged)
+    }
+
+    enum KeepAliveMode: Int, CaseIterable {
+        case off = 0
+        case pluggedOnly = 1
+        case always = 2
+    }
+
+    var keepAliveMode: KeepAliveMode {
+        get {
+            guard keepRunning else { return .off }
+            return keepRunningPluggedOnly ? .pluggedOnly : .always
+        }
+        set {
+            switch newValue {
+            case .off:
+                // Preserve keepRunningPluggedOnly so toggling the quick tile back on restores preferred scope.
+                keepRunning = false
+            case .pluggedOnly:
+                keepRunning = true
+                keepRunningPluggedOnly = true
+            case .always:
+                keepRunning = true
+                keepRunningPluggedOnly = false
+            }
+        }
     }
 
     func saving(_ s: SleepSample) -> Bool {
@@ -57,7 +95,10 @@ struct SleepSettings: Codable, Equatable {
     }
 
     func save() throws {
-        try JSONEncoder().encode(self).write(to: Self.url, options: .atomic)
+        // Non-atomic direct write avoids EPERM rename failure on root-owned files
+        // inside sticky /Users/Shared (Pitfall #29).
+        try JSONEncoder().encode(self).write(to: Self.url)
+        chmod(Self.url.path, 0o666)
     }
 
     static func load() throws -> Self {
@@ -88,10 +129,33 @@ struct SleepReport: Codable, Equatable {
     var saving = false
     var peripheral = false
     var docked = false
+    var darkLowPowerActive = false
+    var powerNapDisabled: Bool?
+    var spotlightDisabled: Bool?
     var lastTimer: TimeInterval?
     var timerState: SleepTimerState?
     var lastDisplay: TimeInterval?
     var error: String?
+
+    init() {}
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pid = try c.decodeIfPresent(pid_t.self, forKey: .pid) ?? 0
+        keyMode = try c.decodeIfPresent(ShortPress.self, forKey: .keyMode)
+        hold = try c.decodeIfPresent(Bool.self, forKey: .hold) ?? false
+        transfer = try c.decodeIfPresent(Bool.self, forKey: .transfer) ?? false
+        audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? false
+        saving = try c.decodeIfPresent(Bool.self, forKey: .saving) ?? false
+        peripheral = try c.decodeIfPresent(Bool.self, forKey: .peripheral) ?? false
+        docked = try c.decodeIfPresent(Bool.self, forKey: .docked) ?? false
+        darkLowPowerActive = try c.decodeIfPresent(Bool.self, forKey: .darkLowPowerActive) ?? false
+        powerNapDisabled = try c.decodeIfPresent(Bool.self, forKey: .powerNapDisabled)
+        spotlightDisabled = try c.decodeIfPresent(Bool.self, forKey: .spotlightDisabled)
+        lastTimer = try c.decodeIfPresent(TimeInterval.self, forKey: .lastTimer)
+        timerState = try c.decodeIfPresent(SleepTimerState.self, forKey: .timerState)
+        lastDisplay = try c.decodeIfPresent(TimeInterval.self, forKey: .lastDisplay)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
 
     static func read() -> Self? {
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -171,7 +235,7 @@ struct SleepPolicy {
         let saving = cfg.saving(s)
         let background = (cfg.protectTransfers && s.transferring) || (cfg.protectAudio && s.playing)
         let listen = cfg.wakeWithKeyboard && s.keyboardOrMouse && !saving
-        let keep = !saving && (cfg.keepRunning || background || listen)
+        let keep = !saving && (cfg.effectiveKeepRunning(plugged: s.plugged) || background || listen)
         let delay = saving ? 60 : profile.sleepSeconds
         let key = (keep || s.docked) && profile.key == .sleep ? ShortPress.display : profile.key
         var result = SleepDecision(key: key, hold: keep || delay >= 0)

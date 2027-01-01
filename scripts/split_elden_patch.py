@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Split or verify the monolithic elden v1.0.0 patch into subsystem-ordered patches.
+"""Split or verify the monolithic elden v1.1.0 patch into subsystem-ordered patches.
 
 Guarantees 100% byte-for-byte per-file equivalence between a monolithic diff
-(e.g. z2_elden_v1.0.0.patch) and the subsystem patch series under patches/v1.0.0-elden/.
+(e.g. z2_elden_v1.1.0.patch) and the subsystem patch series under patches/v1.1.0-elden/.
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("07-haptics.patch", ("drivers/board/erhai/input/", "drivers/soc/input/")),
     ("07-sdhc.patch", ("drivers/common/ramblock/",)),
     ("07-ufs.patch", ("drivers/soc/ufs/",)),
-    ("08-build-tools-and-signing.patch", ("firmware/", "tools/", "kernel/patches/", "tests/")),
+    ("08-build-tools-and-signing.patch", ("boot/", "firmware/", "tools/", "kernel/patches/", "tests/")),
 )
 
 
@@ -232,7 +232,7 @@ def check_parity(mono_patch: Path, patch_dir: Path, *, board_dir: Path | None = 
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Split or verify elden v1.0.0 subsystem patches")
+    ap = argparse.ArgumentParser(description="Split or verify elden v1.1.0 subsystem patches")
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--split", type=Path, help="Monolithic patch file to split")
     group.add_argument("--check", type=Path, help="Monolithic patch file to verify parity against")
@@ -241,7 +241,7 @@ def main() -> int:
         "--patch-dir",
         dest="patch_dir",
         type=Path,
-        default=Path(__file__).resolve().parent.parent / "patches/v1.0.0-elden",
+        default=Path(__file__).resolve().parent.parent / "patches/v1.1.0-elden",
         help="Target subsystem patch directory",
     )
     args = ap.parse_args()

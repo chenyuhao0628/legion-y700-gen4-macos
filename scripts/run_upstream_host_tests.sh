@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 #
-# Compile and execute patched upstream (4c19514f / v1.0.0 + patches/v1.0.0-elden + boards/elden)
+# Compile and execute patched upstream (7e6ee045 / v1.1.0 + patches/v1.1.0-elden + boards/elden)
 # C/C++ host regression test suites under AddressSanitizer + UndefinedBehaviorSanitizer.
 # Portable across Ubuntu Linux (ubuntu-latest CI) and macOS (bash 3.2+).
 set -euo pipefail
 
 UPSTREAM_REPO="https://github.com/yzddmr6/onepluspad-2pro-macos.git"
-UPSTREAM_COMMIT="4c19514fc7847b5dd0d81e6828c0347e28923fb3"
-UPSTREAM_SHORT="4c19514f"
+UPSTREAM_COMMIT="7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0"
+UPSTREAM_SHORT="7e6ee045"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -21,13 +21,13 @@ usage() {
   cat <<'EOF'
 Usage: scripts/run_upstream_host_tests.sh [options]
 
-Shallow-fetches upstream onepluspad-2pro-macos pinned to 4c19514f (or copies
---upstream-dir), verifies and applies all patches in patches/v1.0.0-elden/,
+Shallow-fetches upstream onepluspad-2pro-macos pinned to 7e6ee045 (or copies
+--upstream-dir), verifies and applies all patches in patches/v1.1.0-elden/,
 copies boards/elden/, generates board headers, and compiles + executes all
 portable C/C++ host test suites under ASan + UBSan.
 
 Options:
-  --upstream-dir <dir>   Use an existing clean upstream checkout at 4c19514f (copied read-only)
+  --upstream-dir <dir>   Use an existing clean upstream checkout at 7e6ee045 (copied read-only)
   --repo-root <dir>      Path to legion-y700-gen4-macos repo root (default: auto-detected)
   --keep-workdir         Preserve temporary build/test directory for debugging
   --no-sanitizers        Build without -fsanitize=address,undefined
@@ -77,7 +77,7 @@ if [ ! -d "$REPO_ROOT" ]; then
   exit 2
 fi
 REPO_ROOT="$(cd "$REPO_ROOT" && pwd)"
-PATCH_DIR="$REPO_ROOT/patches/v1.0.0-elden"
+PATCH_DIR="$REPO_ROOT/patches/v1.1.0-elden"
 SERIES_FILE="$PATCH_DIR/series"
 BOARD_SRC="$REPO_ROOT/boards/elden"
 
@@ -184,7 +184,7 @@ if [ -n "$ACTUAL_HEAD" ] && [ "$ACTUAL_HEAD" != "$UPSTREAM_COMMIT" ]; then
   exit 1
 fi
 
-echo "[2/4] Verifying and applying patches/v1.0.0-elden/ + copying boards/elden/..."
+echo "[2/4] Verifying and applying patches/v1.1.0-elden/ + copying boards/elden/..."
 PATCH_COUNT=0
 while IFS= read -r p || [ -n "$p" ]; do
   case "$p" in
@@ -204,6 +204,7 @@ cp -R "$BOARD_SRC" "$UP/boards/elden"
 echo "  Applied $PATCH_COUNT patches cleanly (0 fuzz) and installed boards/elden/."
 
 python3 "$REPO_ROOT/tests/installer_assembly_smoke.py" "$UP"
+python3 -m unittest discover -s "$UP/firmware/boot-manager/tests" -p "test_menu_watchdog.py" -v
 
 echo "[3/4] Generating board headers & shared host fixtures..."
 cd "$UP"
@@ -219,6 +220,10 @@ subprocess.run(["git", "-C", sys.argv[1], "fetch", "--depth=1", pin["url"], pin[
 PYTM
 fi
 TURNIPMETAL_SOURCE="$(python3 tools/build-support/turnipmetal.py "$WORKDIR")"
+# Stage SurfacePixels.h in an isolated include dir so TurnipMetal's top-level VERSION file
+# never shadows C++20 <version> on case-insensitive macOS APFS.
+mkdir -p "$OUT/turnipmetal-hdr"
+cp "$TURNIPMETAL_SOURCE/SurfacePixels.h" "$OUT/turnipmetal-hdr/SurfacePixels.h"
 # Exercise the release overlays against the actual pin. A local development
 # override can deliberately contain changes that fail the release digests.
 if [ -z "${TURNIPMETAL_DIR:-}" ]; then
@@ -229,7 +234,7 @@ import sys
 import tomllib
 
 sys.path.insert(0, sys.argv[1])
-from tools.EldenMetalNPU.native import stage
+from tools.EldenMetalNPU.native import graphics, stage
 from tools.EldenMetalNPU.runtime import air, driver
 
 source, out = map(Path, sys.argv[2:])
@@ -238,6 +243,8 @@ if not pin == stage.METAL == driver.PIN:
     sys.exit("TurnipMetal board, kernel and driver pins disagree")
 if hashlib.sha256((source / "tools/metal_driver.py").read_bytes()).hexdigest() != driver.BUILDER:
     sys.exit("unexpected TurnipMetal driver build helper")
+if driver.tree_digest(source / "kernel") != graphics.KERNEL:
+    sys.exit("unexpected TurnipMetal kernel sources")
 driver.stage(source, out / "driver-stage", isolated=False, trial=True)
 air.stage(source, out / "air-stage")
 print(f"  TurnipMetal {pin[:8]} driver and AIR patches applied cleanly.")
@@ -258,9 +265,26 @@ for token in ("descriptor.usage != MTLTextureUsageUnknown", "MTLTextureUsageShad
 if ".usage = usageOf(descriptor)" not in texture:
     sys.exit("TurnipMetal does not apply default texture usage")
 hidpi = tomllib.loads(Path("boards/elden/board.toml").read_text())["display"]["hidpi"]
-sizes = [[(dim * 100 + pct // 2) // pct for dim in hidpi["native_active"]] for pct in hidpi["scales_percent"]]
-if sizes != hidpi["logical_sizes"]:
-    sys.exit("Elden HiDPI sizes do not match the installer")
+logical = hidpi["logical_sizes"]
+low_res = hidpi.get("low_res_sizes", [])
+def _ubwc_ok(w, h):
+    au = lambda v, a: (v + a - 1) // a * a
+    flags = au(au(au(w, 16) // 16, 64) * au(au(h, 4) // 4, 16), 4096)
+    row = au(w * 4, 256)
+    tiles = au(row * au(h, 16), 4096)
+    return flags + tiles <= row * au(h, 64) + 65536
+if not logical or any(
+    w <= 0 or h <= 0 or (w & 1) or (h & 1) or 2 * w > 4096 or 2 * h > 4096
+    or not _ubwc_ok(2 * h, 2 * w) or not _ubwc_ok(2 * w, 2 * h)
+    for w, h in logical
+):
+    sys.exit("Elden HiDPI logical_sizes must be non-empty, even, <= 4096, and UBWC 5.0-safe in both orientations (Pitfall #87)")
+if any(
+    w <= 0 or h <= 0 or (w & 1) or (h & 1) or w > 4096 or h > 4096
+    or not _ubwc_ok(h, w) or not _ubwc_ok(w, h)
+    for w, h in low_res
+):
+    sys.exit("Elden HiDPI low_res_sizes must be even, <= 4096, and UBWC 5.0-safe in both orientations (Pitfall #87)")
 PYTM
 
 # Board headers generated directly from boards/elden/board.toml
@@ -552,6 +576,9 @@ run_cxx ufs_deliver_pool -pthread -Idrivers/soc/ufs drivers/soc/ufs/tests/delive
 run_cxx ufs_write_booster -Idrivers/soc/ufs drivers/soc/ufs/tests/write_booster.cpp "$OUT/obj/ufs_esp_stub.o"
 run_cxx wifi_poll_adapt_host -Idrivers/soc/wifi/Sm8750Wifi drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
 run_cxx wifi_tx_recovery_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp
+run_cxx wifi_he_assoc -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/tests/he_assoc.cpp
+run_cxx wifi_assoc_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
+run_cxx wifi_sta_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp
 run_cxx wifi_ps_dtim_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
 run_cxx wifi_perf_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
 
@@ -567,12 +594,14 @@ run_cxx display_scale_policy -Idrivers/soc/gpu -Idrivers/soc/display/NativeGopDi
 run_cxx display_flip_boot_back -Idrivers/soc/gpu -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/tests/flip-boot-back.cpp
 run_cxx display_swap_timeline -pthread -Idrivers/soc/gpu -Idrivers/soc/display drivers/soc/display/tests/swap-timeline.cpp
 run_cxx dpu_clean_host -Idrivers/soc/gpu -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_clean_host.cpp
-run_cxx_noleak dpu_flip_host -O2 -I"$TURNIPMETAL_SOURCE" -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
+run_cxx_noleak dpu_flip_host -O2 -I"$OUT/turnipmetal-hdr" -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
 run_cxx dpu_refresh_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp
 run_cxx dpu_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_host.cpp
 run_cxx dpu_panel_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_panel_host.cpp
 run_cxx dpu_pcc_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
-run_cxx gop_host -O2 -I"$TURNIPMETAL_SOURCE" -Idrivers/common/include -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
+run_cxx_noleak dpu_external_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/external_host.cpp
+run_cxx_noleak dpu_yuv_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_yuv_host.cpp
+run_cxx gop_host -O2 -I"$OUT/turnipmetal-hdr" -Idrivers/common/include -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 
 # --- Section C: Board / Touch / Backlight / Policy / Camera / Video ---
 run_cxx backlight -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp
@@ -635,6 +664,8 @@ run_cxx dp_d6_handoff -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/
 run_cxx dp_edid_aux_stress -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/dp drivers/soc/dp/tests/dp_edid_aux_stress_host.cpp
 
 # --- Section E: Power / ADSP / UFS / Storage / Common / GPU Board / Torch ---
+run_c   elden_soc_serial -Idrivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750 "$REPO_ROOT/tests/elden_soc_serial.c" drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c
+run_cxx elden_device_digest -Idrivers/soc/gpu/Sm8750Gpu/board -Idrivers/soc/gpu/Sm8750Gpu/adreno830 "$REPO_ROOT/tests/elden_device_digest.cpp" drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoSha256.cpp
 run_c   power_battmgr drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c
 run_c   power_wire_elden -DELDEN_POWER_READONLY -Idrivers/soc/power -Idrivers/soc/power/protocol drivers/soc/power/tests/wire.c drivers/soc/power/protocol/BatteryBattmgr.c
 run_cxx power_controls -I"$OUT/gen-erhai" -Idrivers/board/erhai/charge -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/common/privilege/tests/host drivers/soc/power/tests/controls.cpp
@@ -662,6 +693,8 @@ run_cxx pmic_irq -Idrivers/common/irq drivers/common/irq/tests/pmic_irq.cpp
 run_cxx tlmm_timed_i2c -Idrivers/common/tlmm drivers/common/tlmm/tests/timed-i2c.cpp
 run_cxx common_log_line -Idrivers/common/log drivers/common/log/tests/log_line.cpp
 run_cxx boot_mailbox_inventory drivers/common/boot-mailbox/tests/inventory.cpp
+run_c   stage0_host tests/boot/test_stage0.c
+run_c   boot_manager_host -Ifirmware/boot-manager -Ifirmware/boot-manager/generated firmware/boot-manager/tests/test_boot_manager.c
 run_cxx caller_privilege -Idrivers/common/privilege/tests/host drivers/common/privilege/tests/caller.cpp
 if [ -n "$KEYSTORE_CRYPTO_LIBS" ]; then
   # shellcheck disable=SC2086
@@ -669,6 +702,7 @@ if [ -n "$KEYSTORE_CRYPTO_LIBS" ]; then
     -include drivers/common/platform/tests/KeyStoreHostFixture.h $KEYSTORE_CRYPTO_CFLAGS \
     drivers/common/platform/tests/keystore.cpp $KEYSTORE_CRYPTO_LIBS
 fi
+run_cxx platform_physical_memory -Idrivers/common/platform drivers/common/platform/tests/physical_memory_host.cpp
 run_cxx gpu_idle -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp
 run_cxx gpu_ceiling -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_ceiling.cpp
 run_cxx vendor_firmware_host -I"$OUT/gen-elden" -Idrivers/board/erhai/gpu -Idrivers/soc/gpu -Idrivers/soc/video -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include drivers/soc/gpu/tests/vendor_firmware_host.cpp

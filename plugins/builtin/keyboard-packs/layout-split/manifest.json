@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.layout.split",
+  "name": "分体双手拇指",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "左右独立分体键盘，适合双手握持平板拇指输入。",
+  "kind": "layout_pack",
+  "slot": "keyboard.layout",
+  "payload": "layout.json",
+  "entrypoint": null,
+  "capabilities": []
+}

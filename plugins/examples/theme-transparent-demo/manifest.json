@@ -1,0 +1,14 @@
+{
+  "api_version": 2,
+  "id": "com.elden.example.keyboard-transparent-demo",
+  "name": "全透明玻璃键盘示例皮肤",
+  "version": "1.0.0",
+  "author": "Elden Community",
+  "description": "零代码键盘皮肤示例模板，可直接修改颜色/圆角/边框或附加按键音后用 pack_eldenpack.py 打包为 .eldenpack。",
+  "kind": "theme_pack",
+  "slot": "keyboard.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": [],
+  "min_host_version": "3.1.0"
+}

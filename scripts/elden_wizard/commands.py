@@ -231,6 +231,7 @@ def build_installer_prep_cmd(
     slot: str = "a",
     gpt4: Path | None = None,
     seed_inactive_boot: bool = False,
+    android_seed_boot: Path | None = None,
 ) -> list[str]:
     """Construct exact CLI arguments for scripts/elden-installer-prep.py (Plan B 6s host prep)."""
     cmd = [
@@ -253,6 +254,8 @@ def build_installer_prep_cmd(
         cmd.extend(["--gpt4", str(gpt4)])
     if seed_inactive_boot and (not unlocked_bl or flash_via_9008):
         cmd.append("--seed-inactive-boot")
+    if android_seed_boot is not None:
+        cmd.extend(["--android-seed-boot", str(android_seed_boot)])
     return cmd
 
 

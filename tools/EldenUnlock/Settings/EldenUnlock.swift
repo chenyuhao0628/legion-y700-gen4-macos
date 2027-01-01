@@ -1,17 +1,103 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+import AppKit
 import SwiftUI
+
+private final class UnlockWindowDelegate: NSObject, NSApplicationDelegate {
+    static let hostedBareHelper = CommandLine.arguments.contains("--hosted-by-center") ||
+        !Bundle.main.bundlePath.hasSuffix(".app")
+    private var mainWindow: NSWindow?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "EldenCenter")
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出解锁设置", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        if let idx = CommandLine.arguments.firstIndex(of: "--bundle-path"),
+           idx + 1 < CommandLine.arguments.count {
+            let icns = CommandLine.arguments[idx + 1] + "/Contents/Resources/AppIcon.icns"
+            if let img = NSImage(contentsOfFile: icns) {
+                NSApp.applicationIconImage = img
+            }
+        }
+        if Self.hostedBareHelper {
+            installMainMenu()
+            let isSudo = CommandLine.arguments.contains("--sudo")
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: isSudo ? 420 : 500, height: isSudo ? 240 : 560),
+                styleMask: [.titled, .closable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = isSudo ? "EldenUnlock · sudo" : "锁屏与人脸解锁设置"
+            win.isReleasedWhenClosed = false
+            win.contentView = isSudo
+                ? NSHostingView(rootView: TerminalPrompt())
+                : NSHostingView(rootView: UnlockHome())
+            win.center()
+            win.makeKeyAndOrderFront(nil)
+            mainWindow = win
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("org.elden.EldenCenter.activateUnlockUI"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            NSApp.activate(ignoringOtherApps: true)
+            self?.mainWindow?.makeKeyAndOrderFront(nil)
+            for w in NSApp.windows { w.makeKeyAndOrderFront(nil) }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
 
 @main
 struct UnlockApp: App {
+    @NSApplicationDelegateAdaptor(UnlockWindowDelegate.self) private var delegate
+
     init() {
         if CommandLine.arguments.contains("--check-service") {
             let status = UnlockService.send("settings_status")
             print(status.ok ? "EldenUnlock service ready" : status.message)
             exit(status.ok ? 0 : 1)
         }
+        if UnlockWindowDelegate.hostedBareHelper {
+            let app = NSApplication.shared
+            let del = UnlockWindowDelegate()
+            app.delegate = del
+            app.setActivationPolicy(.regular)
+            withExtendedLifetime(del) { app.run() }
+            exit(0)
+        }
     }
     var body: some Scene {
-        Window(CommandLine.arguments.contains("--sudo") ? "EldenUnlock · sudo" : "解锁设置", id: "unlock") {
+        Window(CommandLine.arguments.contains("--sudo") ? "EldenUnlock · sudo" : "锁屏与人脸解锁设置", id: "unlock") {
             if CommandLine.arguments.contains("--sudo") { TerminalPrompt() }
             else { UnlockHome() }
         }.windowResizability(.contentSize)
@@ -89,16 +175,17 @@ private struct UnlockHome: View {
                         }
                     }
                     Section {
+                        let hasMethod = pin || pattern
                         row(.pin, "数字密码", "number", .blue, pin ? "已设置" : "使用 4 至 8 位数字", pin ? "更改…" : "设置…")
                         row(.pattern, "手势密码", "circle.grid.3x3.fill", .indigo,
-                            face ? "更改前请先移除人脸" : pattern ? "已设置" : "在九宫格中连接至少 4 个点",
-                            pattern ? "更改…" : "设置…", disabled: face)
+                            pattern ? "已设置" : "在九宫格中连接至少 4 个点",
+                            pattern ? "更改…" : "设置…")
                         row(face ? .remove : .enroll, "人脸解锁", "faceid", .teal,
-                            face ? (s.faceReady == true ? "唤醒时自动识别" : "已录入，下次锁屏请先画一次图案") :
-                            !pattern ? "请先设置手势密码" : !available ? "未安装人脸识别组件" : "录入后，唤醒时看向前摄即可",
-                            face ? "移除…" : "录入…", disabled: !pattern || (!face && !available))
+                            face ? (s.faceReady == true ? "唤醒时自动识别" : "已录入，下次锁屏输入数字或手势后激活") :
+                            !hasMethod ? "请先设置数字密码或手势密码" : !available ? "未安装人脸识别组件" : "录入后，唤醒时看向前摄即可（支持数字或手势绑定）",
+                            face ? "移除…" : "录入…", disabled: !face && (!hasMethod || !available))
                     } header: { Text("解锁方式") } footer: {
-                        Text("首次设置数字或手势密码时会自动启用触控锁屏。人脸默认只用于登录窗口，授权其他用途需单独开启。")
+                        Text("首次设置数字或手势密码时会自动启用触控锁屏。人脸支持与数字密码或手势密码任一绑定；更改密码时自动保持人脸有效，移除人脸仅需验证账户密码。")
                     }
                     LockScreenSettings(state: s, refresh: refresh) { message in result = message }
                     AuthorizationSettings(state:s,refresh:refresh)
@@ -128,7 +215,12 @@ private struct UnlockHome: View {
             if operation == nil { refresh() }
         }
         .sheet(item:$operation, onDismiss: { refresh() }) { op in
-            SetupSheet(op:op) { message in result = message; operation = nil }
+            SetupSheet(
+                op: op,
+                pinEnabled: status?.pinEnabled == true,
+                patternEnabled: status?.patternEnabled == true,
+                defaultMode: status?.defaultMode ?? "pin"
+            ) { message in result = message; operation = nil }
         }
         .environmentObject(session)
     }
@@ -137,12 +229,16 @@ private struct UnlockHome: View {
 private struct SetupSheet: View {
     @EnvironmentObject var session: SettingsSession
     let op: Operation
+    let pinEnabled: Bool
+    let patternEnabled: Bool
+    let defaultMode: String
     let finish: (String) -> Void
     @State private var first = ""
     @State private var digits = ""
     @State private var password = ""
     @State private var error = ""
     @State private var confirmed = false
+    @State private var enrollUsePin = false
     @State private var busy = false
     @State private var closed = false
     @State private var enrollment: EnrollmentRequest?
@@ -150,8 +246,9 @@ private struct SetupSheet: View {
 
     private var heading: String {
         if busy { return op == .enroll ? "看向前摄，慢慢左右转头" : "正在验证…" }
+        if op == .remove { return session.unlocked ? "确认移除本机人脸数据" : "验证当前账户密码以移除人脸" }
         if confirmed { return session.unlocked ? "确认保存" : "验证当前账户密码" }
-        if op.face { return "绘制当前手势密码以确认" }
+        if op == .enroll { return enrollUsePin ? "输入当前数字密码以确认" : "绘制当前手势密码以确认" }
         if op == .pin { return first.isEmpty ? "输入 4 至 8 位数字" : "再次输入数字密码" }
         return first.isEmpty ? "连接至少 4 个点" : "再次绘制手势密码"
     }
@@ -176,14 +273,23 @@ private struct SetupSheet: View {
 
     private func submit(_ value: String) {
         guard !busy && !closed else { return }
-        let cmd = op.rawValue, pass = password
+        let cmd: String
+        if op == .enroll {
+            cmd = enrollUsePin ? "settings_enroll_pin" : "settings_enroll"
+        } else {
+            cmd = op.rawValue
+        }
+        let pass = password
         let request = op == .enroll ? EnrollmentRequest() : nil
         enrollment = request
         password = ""; typing = false; busy = true; error = ""
         Task {
             let reply: Reply
-            if op.face {reply=await Task.detached {UnlockService.send(cmd,secret:value,enrollment:request)}.value}
-            else {reply=await session.perform(cmd,password:pass,secret:value)}
+            if op == .enroll {
+                reply = await Task.detached { UnlockService.send(cmd, secret: value, enrollment: request) }.value
+            } else {
+                reply = await session.perform(cmd, password: pass, secret: op == .remove ? "" : value)
+            }
             guard !closed else { return }
             enrollment = nil
             busy = false
@@ -194,7 +300,7 @@ private struct SetupSheet: View {
                 finish(reply.authdbAutoEnabled == true ? base + "，并已自动启用触控锁屏" : base)
             } else {
                 error = reply.message
-                if confirmed { typing = true }
+                if confirmed || op == .remove { typing = true }
             }
         }
     }
@@ -211,27 +317,48 @@ private struct SetupSheet: View {
                     Text("保持画面中只有你一人").foregroundStyle(.secondary)
                 } else { ProgressView() }
                 Spacer()
-            } else if confirmed {
+            } else if confirmed || op == .remove {
                 if !session.unlocked {
                     SecureField("macOS 登录密码", text:$password).focused($typing)
                     .onSubmit { if !password.isEmpty { submit(first) } }
                     .onAppear { typing = true }
                     .controlSize(.large).frame(width:300)
                 }
-                Text("将用新解锁方式加密保存本机登录密码。请牢记原密码，以便在需要时登录。")
+                Text(op == .remove
+                     ? "验证后将删除本机人脸数据与人脸授权，保留数字和手势密码。"
+                     : "将用新解锁方式加密保存本机登录密码。请牢记原密码，以便在需要时登录。")
                     .font(.callout).foregroundStyle(.secondary).frame(width:300)
-                Button(session.unlocked ? "保存" : "验证并保存") { submit(first) }.disabled(!session.unlocked && password.isEmpty)
-                    .buttonStyle(.borderedProminent).controlSize(.large)
+                Button(op == .remove ? (session.unlocked ? "确认移除" : "验证并移除") : (session.unlocked ? "保存" : "验证并保存")) {
+                    submit(first)
+                }
+                .disabled(!session.unlocked && password.isEmpty)
+                .buttonStyle(.borderedProminent).controlSize(.large)
             } else if op == .pin {
                 UnlockDigits(digits:$digits,accept:accept)
-            } else {
-                if op == .enroll {
-                    Text("录入时需轻转头。日常解锁无需转头，照片或视频可能骗过前摄。")
-                        .foregroundStyle(.secondary).font(.callout).frame(width:320)
-                } else if op == .remove {
-                    Text("验证后将删除本机人脸数据，保留手势和数字密码。")
-                        .foregroundStyle(.secondary).font(.callout)
+            } else if op == .enroll {
+                Text("录入时需轻转头。日常解锁无需转头，照片或视频可能骗过前摄。")
+                    .foregroundStyle(.secondary).font(.callout).frame(width:320)
+                if pinEnabled && patternEnabled {
+                    Picker("验证方式", selection: $enrollUsePin) {
+                        Text("数字密码确认").tag(true)
+                        Text("手势密码确认").tag(false)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 240)
+                    .onChange(of: enrollUsePin) { digits = ""; error = "" }
                 }
+                if enrollUsePin {
+                    UnlockDigits(digits: $digits, accept: accept)
+                } else {
+                    EldenPatternGridView(gridSize:246,hideTrail:false,isDisabled:busy,isError:false,
+                                         onBegin:{ error = "" }) { nodes in
+                        if nodes.count >= 4 { accept(nodes.map(String.init).joined(separator:"-")) }
+                        else { error = "至少连接 4 个点。" }
+                    }
+                    .padding(6).background(Color.indigo.gradient, in:RoundedRectangle(cornerRadius:26))
+                }
+            } else {
                 EldenPatternGridView(gridSize:246,hideTrail:false,isDisabled:busy,isError:false,
                                      onBegin:{ error = "" }) { nodes in
                     if nodes.count >= 4 { accept(nodes.map(String.init).joined(separator:"-")) }
@@ -244,9 +371,14 @@ private struct SetupSheet: View {
                 .disabled(busy && op != .enroll)
         }
         .multilineTextAlignment(.center)
-        .padding(20).frame(width:430).frame(minHeight:confirmed ? 265 : 423)
+        .padding(20).frame(width:430).frame(minHeight:(confirmed || op == .remove) ? 265 : 423)
         .background(.background)
         .interactiveDismissDisabled()
+        .onAppear {
+            if op == .enroll {
+                enrollUsePin = pinEnabled && (!patternEnabled || defaultMode == "pin")
+            }
+        }
         .onDisappear { enrollment?.cancel() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.screensDidSleepNotification)) { _ in cancel() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.sessionDidResignActiveNotification)) { _ in cancel() }

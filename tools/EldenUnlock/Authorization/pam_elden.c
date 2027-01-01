@@ -20,7 +20,11 @@
 #include <stdlib.h>
 #include <time.h>
 
-static const char app[]="/Applications/EldenUnlock.app/Contents/MacOS/EldenUnlock";
+static const char center_app[]="/Applications/EldenCenter.app/Contents/Helpers/EldenUnlock";
+static const char legacy_app[]="/Applications/EldenUnlock.app/Contents/MacOS/EldenUnlock";
+static const char *resolve_unlock_ui_path(void) {
+    return access(center_app, X_OK)==0 ? center_app : legacy_app;
+}
 static const char *item(pam_handle_t *p,int key) {
     const void *v=NULL;
     return pam_get_item(p,key,&v)==PAM_SUCCESS && v ? (const char *)v : "";
@@ -70,9 +74,10 @@ static int exchange(int fd, uid_t uid, gid_t gid, const char *tty) {
         if(nullfd<0) _exit(1);
         for(int i=0;i<3;i++) if(dup2(nullfd,i)<0) _exit(1);
         for(int i=getdtablesize()-1;i>=3;--i) close(i);
-        char *args[]={(char*)app,"--sudo",NULL};
+        const char *ui_path=resolve_unlock_ui_path();
+        char *args[]={(char*)ui_path,"--sudo",NULL};
         char *env[]={"PATH=/usr/bin:/bin","LANG=zh_CN.UTF-8",NULL};
-        execve(app,args,env);
+        execve(ui_path,args,env);
         _exit(1);
     }
     int result=PAM_IGNORE;
@@ -107,7 +112,7 @@ int pam_sm_authenticate(pam_handle_t *p,int flags,int argc,const char **argv) {
     if(getpwnam_r(item(p,PAM_USER),&user,buf,sizeof buf,&found) || !found || user.pw_uid<501 ||
        stat("/dev/console",&console) || console.st_uid!=user.pw_uid ||
        lstat(device,&term) || !S_ISCHR(term.st_mode) || term.st_uid!=user.pw_uid ||
-       lstat(app,&bin) || !S_ISREG(bin.st_mode) || bin.st_uid!=0 || (bin.st_mode&0022)) return PAM_IGNORE;
+       lstat(resolve_unlock_ui_path(),&bin) || !S_ISREG(bin.st_mode) || bin.st_uid!=0 || (bin.st_mode&0022)) return PAM_IGNORE;
     int terminal=open("/dev/tty",O_RDONLY|O_NOCTTY);
     if(terminal<0) return PAM_IGNORE;
     int front=tcgetpgrp(terminal)==getpgrp();

@@ -69,32 +69,42 @@ def validate_data(data: dict) -> list[str]:
     seen: set[str] = set()
     for idx, entry in enumerate(entries, 1):
         user = str(entry.get("github", "")).strip()
-        if not GITHUB_USER_RE.fullmatch(user):
-            errs.append(f"contributors[{idx}]: invalid GitHub username {user!r}")
-        key = user.lower()
+        name = str(entry.get("name", "")).strip()
+        if user:
+            if not GITHUB_USER_RE.fullmatch(user):
+                errs.append(f"contributors[{idx}]: invalid GitHub username {user!r}")
+            ident = user
+        elif name:
+            if len(name) > 80 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+                errs.append(f"contributors[{idx}]: invalid contributor name {name!r}")
+            ident = name
+        else:
+            errs.append(f"contributors[{idx}]: must provide 'github' or 'name'")
+            ident = f"#{idx}"
+        key = ident.lower()
         if key in seen:
-            errs.append(f"contributors[{idx}]: duplicate GitHub username {user!r}")
+            errs.append(f"contributors[{idx}]: duplicate contributor identifier {ident!r}")
         seen.add(key)
 
         roles = entry.get("roles", [])
         if not isinstance(roles, list) or not roles:
-            errs.append(f"contributors[{idx}] ({user}): roles must be a non-empty list")
+            errs.append(f"contributors[{idx}] ({ident}): roles must be a non-empty list")
         else:
             for r in roles:
                 if r not in ROLE_META:
-                    errs.append(f"contributors[{idx}] ({user}): unknown role {r!r}")
+                    errs.append(f"contributors[{idx}] ({ident}): unknown role {r!r}")
 
         highlights = entry.get("highlights", [])
         if not isinstance(highlights, list) or not highlights:
-            errs.append(f"contributors[{idx}] ({user}): highlights must be a non-empty list")
+            errs.append(f"contributors[{idx}] ({ident}): highlights must be a non-empty list")
         else:
             for h_idx, h in enumerate(highlights, 1):
                 summary = str(h.get("summary", "")).strip()
                 ref = str(h.get("ref", "")).strip()
                 if not summary:
-                    errs.append(f"contributors[{idx}] ({user}).highlights[{h_idx}]: empty summary")
+                    errs.append(f"contributors[{idx}] ({ident}).highlights[{h_idx}]: empty summary")
                 if not REF_RE.fullmatch(ref):
-                    errs.append(f"contributors[{idx}] ({user}).highlights[{h_idx}]: invalid ref {ref!r}")
+                    errs.append(f"contributors[{idx}] ({ident}).highlights[{h_idx}]: invalid ref {ref!r}")
     return errs
 
 
@@ -123,7 +133,10 @@ def serialize_toml(data: dict) -> str:
     for entry in data["contributors"]:
         roles_str = ", ".join(toml_quote(r) for r in entry["roles"])
         lines.append("[[contributors]]")
-        lines.append(f"github = {toml_quote(entry['github'])}")
+        if entry.get("github"):
+            lines.append(f"github = {toml_quote(entry['github'])}")
+        if entry.get("name"):
+            lines.append(f"name = {toml_quote(entry['name'])}")
         lines.append(f"roles = [{roles_str}]")
         lines.append("highlights = [")
         for h in entry["highlights"]:
@@ -165,9 +178,14 @@ def render_markdown(data: dict) -> str:
     ]
 
     for entry in data["contributors"]:
-        user = entry["github"]
-        avatar = f'<a href="https://github.com/{user}"><img src="https://github.com/{user}.png?size=64" width="40" height="40" alt="@{user}" /></a>'
-        profile = f"[@{user}](https://github.com/{user})"
+        user = str(entry.get("github", "")).strip()
+        if user:
+            avatar = f'<a href="https://github.com/{user}"><img src="https://github.com/{user}.png?size=64" width="40" height="40" alt="@{user}" /></a>'
+            profile = f"[@{user}](https://github.com/{user})"
+        else:
+            display = md_cell(str(entry["name"]))
+            avatar = "👤"
+            profile = f"`{display}`"
         ordered_roles = sorted(entry["roles"], key=lambda r: ROLE_ORDER.index(r))
         badges = " ".join(f"{ROLE_META[r][0]} `{r}`" for r in ordered_roles)
         hl_parts: list[str] = []
@@ -182,17 +200,23 @@ def render_markdown(data: dict) -> str:
         highlights_cell = "<br/>".join(hl_parts)
         lines.append(f"| {avatar} | {profile} | {badges} | {highlights_cell} |")
 
+    avatar_wall = "\n".join(
+        f'  <a href="https://github.com/{entry["github"]}" title="@{entry["github"]}">'
+        f'<img src="https://github.com/{entry["github"]}.png?size=112" width="56" height="56" alt="@{entry["github"]}" /></a>'
+        for entry in data["contributors"]
+        if entry.get("github")
+    )
     lines.extend([
         "",
         "---",
         "",
-        "## Code Committers / 代码提交者自动墙",
+        "## Contributors Wall / 贡献者头像墙",
         "",
-        f'<a href="{repo_url}/graphs/contributors">',
-        f'  <img src="https://contrib.rocks/image?repo={repo}" alt="GitHub code contributors" />',
-        "</a>",
+        "<p>",
+        avatar_wall,
+        "</p>",
         "",
-        "<sub>以上名录由 [`config/contributors.toml`](config/contributors.toml) 通过 [`scripts/update_contributors.py`](scripts/update_contributors.py) 自动生成。</sub>",
+        f"<sub>以上名录与头像墙由 [`config/contributors.toml`](config/contributors.toml) 通过 [`scripts/update_contributors.py`](scripts/update_contributors.py) 自动生成 · [查看 GitHub 完整提交统计 / GitHub Contributors Graph]({repo_url}/graphs/contributors)。</sub>",
         "",
     ])
     return "\n".join(lines)
@@ -218,7 +242,7 @@ def add_credit(data: dict, github_user: str, role: str, summary: str, ref: str) 
         raise ValueError(f"Invalid ref {ref!r}; expected empty or '#<number>'")
 
     contributors = data["contributors"]
-    existing = next((c for c in contributors if c["github"].lower() == user.lower()), None)
+    existing = next((c for c in contributors if str(c.get("github", "")).lower() == user.lower()), None)
     changed = False
 
     if existing is None:
@@ -271,7 +295,7 @@ def add_merged_pr_credit(
     if not ref.isdigit() or int(ref) < 1:
         raise ValueError(f"Invalid pull request number: {ref!r}")
     ref = f"#{int(ref)}"
-    existing = next((c for c in data["contributors"] if c["github"].lower() == user.lower()), None)
+    existing = next((c for c in data["contributors"] if str(c.get("github", "")).lower() == user.lower()), None)
     if existing and any(str(h.get("ref", "")).strip() == ref for h in existing["highlights"]):
         return False
 

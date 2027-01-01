@@ -1,0 +1,12 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.shortcuts.developer",
+  "name": "开发者效率快捷键",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "为终端、VS Code 与浏览器调试提供的快捷操作组合。",
+  "kind": "layout_pack",
+  "slot": "keyboard.shortcuts",
+  "payload": "shortcuts.json",
+  "capabilities": []
+}

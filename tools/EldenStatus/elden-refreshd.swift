@@ -6,12 +6,26 @@
 
 import Foundation
 import IOKit
+import Darwin
 
 private let kConfigPath        = "/Users/Shared/elden-refresh.json"
 private let kHintPath          = "/Users/Shared/elden-refresh-hint.json"
 private let kStatePath         = "/Users/Shared/elden-refresh-state.json"
 private let kWsGlobalPlistPath = "/Library/Preferences/com.apple.windowserver.displays.plist"
 private let kWsDisplayDomain   = "com.apple.windowserver.displays" as CFString
+
+enum WifiLowLatencyMode: String, Codable, Equatable {
+    case auto
+    case on
+    case off
+}
+
+struct ExperimentalToggleState: Codable, Equatable {
+    var available: Bool
+    var enabled: Bool
+    var busy: Bool
+    var ok: Bool
+}
 
 struct RefreshConfig: Codable {
     var mode: String = "auto"         // "auto" | "60" | "90" | "120" | "144" | "165"
@@ -24,12 +38,22 @@ struct RefreshConfig: Codable {
     var low_power_hz: Int = 60        // Hz when Low Power Mode is active or battery <= 20%
     var thermal_cap: Bool = true      // step down auto Hz under sustained thermal pressure (saves 0.9-1.7 W)
     var battery_smart: Bool = true    // unplugged adaptive ceiling (<=40%) & faster idle drop
+    var wifi_low_latency: Bool = false // legacy bool preserved for backwards compatibility
+    var wifi_low_latency_mode: String = WifiLowLatencyMode.auto.rawValue // "auto" | "on" | "off"
+    var dpu_ext_vig: Bool? = nil      // optional override for machdep.sm8750_dpu_ext_vig
+    var dpu_yuv: Bool? = nil          // optional override for machdep.sm8750_dpu_yuv
+    var wifi_tso: Bool? = nil         // optional override for machdep.sm8750_wifi_tso
+    var wifi_lro: Bool? = nil         // optional override for machdep.sm8750_wifi_lro
     var game_apps: [String] = [
         "steam", "moonlight", "dolphin", "ppsspp", "retroarch", "pcsx2",
         "crossover", "whisky", "minecraft", "genshin", "starrail", "wuthering",
         "ryujinx", "citra", "openemu", "geforcenow", "parsec", "chiaki", "rpcs3",
         "xcode", "blender", "unity"
     ]
+
+    var resolvedWifiLowLatencyMode: WifiLowLatencyMode {
+        WifiLowLatencyMode(rawValue: wifi_low_latency_mode) ?? (wifi_low_latency ? .on : .auto)
+    }
 
     init() {}
 
@@ -47,6 +71,22 @@ struct RefreshConfig: Codable {
         low_power_hz = try c.decodeIfPresent(Int.self, forKey: .low_power_hz) ?? d.low_power_hz
         thermal_cap = try c.decodeIfPresent(Bool.self, forKey: .thermal_cap) ?? d.thermal_cap
         battery_smart = try c.decodeIfPresent(Bool.self, forKey: .battery_smart) ?? d.battery_smart
+        let decodedLegacyWifi = try c.decodeIfPresent(Bool.self, forKey: .wifi_low_latency)
+        let decodedModeRaw = try c.decodeIfPresent(String.self, forKey: .wifi_low_latency_mode)
+        if let raw = decodedModeRaw, let valid = WifiLowLatencyMode(rawValue: raw) {
+            wifi_low_latency_mode = valid.rawValue
+            wifi_low_latency = decodedLegacyWifi ?? (valid == .on)
+        } else if let legacy = decodedLegacyWifi {
+            wifi_low_latency = legacy
+            wifi_low_latency_mode = legacy ? WifiLowLatencyMode.on.rawValue : WifiLowLatencyMode.auto.rawValue
+        } else {
+            wifi_low_latency = d.wifi_low_latency
+            wifi_low_latency_mode = d.wifi_low_latency_mode
+        }
+        dpu_ext_vig = try c.decodeIfPresent(Bool.self, forKey: .dpu_ext_vig)
+        dpu_yuv = try c.decodeIfPresent(Bool.self, forKey: .dpu_yuv)
+        wifi_tso = try c.decodeIfPresent(Bool.self, forKey: .wifi_tso)
+        wifi_lro = try c.decodeIfPresent(Bool.self, forKey: .wifi_lro)
         game_apps = try c.decodeIfPresent([String].self, forKey: .game_apps) ?? d.game_apps
     }
 }
@@ -69,6 +109,12 @@ struct RefreshState: Codable {
     var low_power: Bool
     var power_profile: String
     var power_note: String
+    var wifi_low_latency: Bool
+    var wifi_low_latency_mode: String
+    var wifi_low_latency_reason: String
+    var wifi_low_latency_dispatched: Bool
+    var wifi_low_latency_ok: Bool
+    var experimental: [String: ExperimentalToggleState]
     var display_on: Bool
     var updated_at: Double
 }
@@ -82,6 +128,12 @@ struct RefreshStateKey: Equatable {
     var low_power: Bool
     var power_profile: String
     var power_note: String
+    var wifi_low_latency: Bool
+    var wifi_low_latency_mode: String
+    var wifi_low_latency_reason: String
+    var wifi_low_latency_dispatched: Bool
+    var wifi_low_latency_ok: Bool
+    var experimental: [String: ExperimentalToggleState]
     var display_on: Bool
 }
 
@@ -118,6 +170,42 @@ func readSysctlInt32(_ name: String) -> Int32? {
 func writeSysctlInt32(_ name: String, _ newVal: Int32) -> Bool {
     var v = newVal
     return sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) == 0
+}
+
+func writeSysctlInt32WithErrno(_ name: String, _ newVal: Int32) -> Int32 {
+    var v = newVal
+    errno = 0
+    if sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) == 0 {
+        return 0
+    }
+    return errno != 0 ? errno : EIO
+}
+
+struct NetTrafficCounters: Equatable {
+    var packets: UInt64
+    var bytes: UInt64
+}
+
+func readInterfaceCounters(_ ifName: String = "en0") -> NetTrafficCounters? {
+    var head: UnsafeMutablePointer<ifaddrs>? = nil
+    guard getifaddrs(&head) == 0, let first = head else { return nil }
+    defer { freeifaddrs(first) }
+    var cursor: UnsafeMutablePointer<ifaddrs>? = first
+    while let cur = cursor {
+        let addr = cur.pointee
+        if let namePtr = addr.ifa_name,
+           String(cString: namePtr) == ifName,
+           let sa = addr.ifa_addr, sa.pointee.sa_family == UInt8(AF_LINK),
+           let dataPtr = addr.ifa_data {
+            let d = dataPtr.assumingMemoryBound(to: if_data.self).pointee
+            return NetTrafficCounters(
+                packets: UInt64(d.ifi_ipackets) &+ UInt64(d.ifi_opackets),
+                bytes: UInt64(d.ifi_ibytes) &+ UInt64(d.ifi_obytes)
+            )
+        }
+        cursor = addr.ifa_next
+    }
+    return nil
 }
 
 /// Reusable IOKit service handle cache to avoid repeated IOServiceGetMatchingService IPC on hot ticks.
@@ -512,28 +600,44 @@ struct ThermalReading {
 enum PowerPreset: String {
     case eco, balanced, performance
 
-    // Enter warm / hot on either sensor. Values are tuning points, not safety limits.
+    // Enter warm / hot on either sensor (skin = stock quiet-therm 0x14b). Values are tuning points, not safety limits.
     var thresholds: [(chip:Double,skin:Double)] {
         switch self {
         case .eco: return [(64,41),(74,45)]
-        case .balanced: return [(70,43),(78,46)]
-        case .performance: return [(76,45),(82,48)]
+        case .balanced: return [(72,44),(80,47)]
+        case .performance: return [(86,48),(96,50)]
         }
     }
 
     // Admit the kernel's 200 ms CPU and 300 ms GPU touch floors before the first
     // event. DVFS still idles freely; no userspace timer or per-gesture writes.
     static let ecoDisplayLimits = ClockLimits(2400000,2649600,734)
+    // Screen-off keep-alive ceiling: clamp to verified low OPPs (0.96 / 1.21 GHz, GPU 160 MHz)
+    // and disable interactive touch/UI boost floor while display is off. Restored immediately on wake.
+    static let darkScreenLimits = ClockLimits(960000,1209600,160,interactiveFloorMode:0)
+    // Stock ZUXOS Savage (case 300 + gpu_2) chassis-skin steps on quiet-therm (0x14b):
+    // 48 C -> GPU cap 900 MHz (keep Savage v2 active floors & damping);
+    // >= 50 C -> GPU cap 660 MHz (release active floors so chassis can cool, keep smooth damping & DCVS).
+    static let perfWarmSkinLimits = ClockLimits(
+        3072000,3801600,900,thermalProfile:1,allClusters:1,
+        min0Khz:1785600,min1Khz:2246400,downRateLimitUs:20000,gpuMinMhz:525,gpuBusyTarget:550
+    )
+    static let perfHotSkinLimits = ClockLimits(
+        2400000,3283200,660,thermalProfile:1,allClusters:1,
+        min0Khz:0,min1Khz:0,downRateLimitUs:20000,gpuMinMhz:0,gpuBusyTarget:550
+    )
 
     func limits(_ stage: Int) -> ClockLimits {
         let table: [ClockLimits]
         switch self {
         case .eco: table = [.init(2227200,2649600,660), .init(1996800,2246400,525), .init(1555200,1958400,443)]
         case .balanced: table = [.init(3072000,3801600,967), .init(2745600,3283200,832), .init(2227200,2649600,660)]
-        // Performance stages describe temperature only. Zero releases the
-        // userspace caps. DVFS, kernel thermal limits and the emergency
-        // fallback in PowerCurve.evaluate remain active.
-        case .performance: return .init(0,0,0)
+        // Savage performance mode enables kernel thermal_profile=1 (98 C passive / 101 C brake / 15 ms fast poll / tight release),
+        // all_clusters=1 (unlocks both 4.32 GHz Prime cores), 20 ms active down-rate damping, moderate active CPU/GPU floors
+        // (1.79 / 2.25 GHz, GPU 525 MHz — idle still drops freely), and aggressive GPU DCVS (BusyTarget 550) while releasing caps.
+        case .performance:
+            return .init(0,0,0,thermalProfile:1,allClusters:1,min0Khz:1785600,min1Khz:2246400,
+                         downRateLimitUs:20000,gpuMinMhz:525,gpuBusyTarget:550)
         }
         return table[stage]
     }
@@ -542,10 +646,39 @@ enum PowerPreset: String {
 struct ClockLimits: Equatable {
     static let sysctlKeys = ["kern.erhai_cpu.cap0_khz","kern.erhai_cpu.cap1_khz","machdep.sm8750_gpu_max_mhz"]
     static let cpuCapKeys = ["kern.erhai_cpu.cap0_khz","kern.erhai_cpu.cap1_khz"]
+    static let thermalProfileKey = "kern.erhai_cpu.thermal_profile"
+    static let allClustersKey = "kern.erhai_cpu.all_clusters"
+    static let min0Key = "kern.erhai_cpu.min0_khz"
+    static let min1Key = "kern.erhai_cpu.min1_khz"
+    static let downRateLimitKey = "kern.erhai_cpu.down_rate_limit_us"
+    static let interactiveFloorKey = "kern.erhai_cpu.interactive_floor_mode"
+    static let gpuMinKey = "machdep.sm8750_gpu_min_mhz"
+    static let gpuBusyTargetKey = "machdep.sm8750_gpu_busy_target"
+    static let defaultDownRateLimitUs: Int32 = 1000
+    static let defaultInteractiveFloorMode: Int32 = 1
+    static let defaultGpuBusyTarget: Int32 = 750
     let cpu0, cpu1, gpu: Int32
-    init(_ a:Int32, _ b:Int32, _ g:Int32) { cpu0 = a; cpu1 = b; gpu = g }
+    let thermalProfile: Int32
+    let allClusters: Int32
+    let min0Khz: Int32
+    let min1Khz: Int32
+    let downRateLimitUs: Int32
+    let interactiveFloorMode: Int32
+    let gpuMinMhz: Int32
+    let gpuBusyTarget: Int32
+    init(_ a:Int32, _ b:Int32, _ g:Int32, thermalProfile: Int32 = 0, allClusters: Int32 = 0,
+         min0Khz: Int32 = 0, min1Khz: Int32 = 0, downRateLimitUs: Int32 = ClockLimits.defaultDownRateLimitUs,
+         interactiveFloorMode: Int32 = ClockLimits.defaultInteractiveFloorMode,
+         gpuMinMhz: Int32 = 0, gpuBusyTarget: Int32 = ClockLimits.defaultGpuBusyTarget) {
+        cpu0 = a; cpu1 = b; gpu = g; self.thermalProfile = thermalProfile; self.allClusters = allClusters
+        self.min0Khz = min0Khz; self.min1Khz = min1Khz; self.downRateLimitUs = downRateLimitUs
+        self.interactiveFloorMode = interactiveFloorMode
+        self.gpuMinMhz = gpuMinMhz; self.gpuBusyTarget = gpuBusyTarget
+    }
     var summary: String {
-        if cpu0 == 0 { return "上限由系统调度" }
+        if cpu0 == 0 {
+            return thermalProfile != 0 ? "野兽满血 (98°C/101°C急刹)" : "上限由系统调度"
+        }
         return String(format:"上限  CPU %.2f / %.2f GHz   GPU %d MHz",
                       Double(cpu0)/1e6,Double(cpu1)/1e6,gpu)
     }
@@ -564,13 +697,44 @@ struct ClockLimits: Equatable {
                 return false
             }
         }
+        // Best-effort sync of optional Savage kernel knobs (gracefully skipped on older kernels without them).
+        let optionalPairs: [(String, Int32)] = [
+            (Self.thermalProfileKey, thermalProfile),
+            (Self.allClustersKey, allClusters),
+            (Self.min0Key, min0Khz),
+            (Self.min1Key, min1Khz),
+            (Self.downRateLimitKey, downRateLimitUs),
+            (Self.interactiveFloorKey, interactiveFloorMode),
+            (Self.gpuMinKey, gpuMinMhz),
+            (Self.gpuBusyTargetKey, gpuBusyTarget),
+        ]
+        for (key, target) in optionalPairs {
+            if let cur = read(key), cur != target {
+                _ = write(key, target)
+            }
+        }
         return true
     }
 
-    /// Restore CPU caps (0 = firmware maximum) and any captured initial GPU cap on daemon exit.
+    /// Restore CPU caps (0 = firmware maximum), Savage kernel knobs, and initial GPU cap on exit.
     static func restoreOnExit(initialCaps: [String: Int32] = [:],
                               read: (String) -> Int32? = readSysctlInt32,
                               write: (String, Int32) -> Bool = writeSysctlInt32) {
+        let defaults: [(String, Int32)] = [
+            (thermalProfileKey, 0),
+            (allClustersKey, 0),
+            (min0Key, 0),
+            (min1Key, 0),
+            (downRateLimitKey, defaultDownRateLimitUs),
+            (interactiveFloorKey, defaultInteractiveFloorMode),
+            (gpuMinKey, 0),
+            (gpuBusyTargetKey, defaultGpuBusyTarget),
+        ]
+        for (key, target) in defaults {
+            if let cur = read(key), cur != target {
+                _ = write(key, target)
+            }
+        }
         for key in cpuCapKeys {
             let target = initialCaps[key] ?? 0
             if let cur = read(key), cur != target {
@@ -585,6 +749,267 @@ struct ClockLimits: Equatable {
     }
 }
 
+/// Adaptive policy for `machdep.sm8750_wifi_ps`: eliminates 100-150 ms DTIM wakeup jitter
+/// while plugged in, in performance/game contexts, or during active interactive Wi-Fi traffic,
+/// then automatically returns to power-save after `quietHoldSec` of idle battery time.
+struct WifiLowLatencyPolicy {
+    static let activatePps: Double = 12.0        // packets/sec threshold to enter low-latency on battery
+    static let activateBps: Double = 32_768.0    // 32 KiB/s threshold to enter low-latency on battery
+    static let quietPps: Double = 6.0            // below both thresholds counts as quiet
+    static let quietBps: Double = 8_192.0
+    static let quietHoldSec: Double = 20.0       // hold low-latency for 20 s after last burst to avoid WMI thrash
+
+    private var prevSample: (counters: NetTrafficCounters, at: Double)? = nil
+    private var trafficActive = false
+    private var quietSince: Double? = nil
+
+    mutating func evaluate(
+        mode: WifiLowLatencyMode,
+        displayOn: Bool,
+        lowPower: Bool,
+        plugged: Bool,
+        preset: PowerPreset,
+        isGame: Bool,
+        counters: NetTrafficCounters?,
+        now: Double
+    ) -> (desired: Bool, reason: String) {
+        // Always track counter deltas so transitions into auto have fresh rate baselines.
+        var pps: Double = 0
+        var bps: Double = 0
+        var haveRate = false
+        if let c = counters {
+            if let prev = prevSample, now > prev.at {
+                let dt = now - prev.at
+                if dt >= 0.25, c.packets >= prev.counters.packets, c.bytes >= prev.counters.bytes {
+                    pps = Double(c.packets - prev.counters.packets) / dt
+                    bps = Double(c.bytes - prev.counters.bytes) / dt
+                    haveRate = true
+                }
+            }
+            prevSample = (c, now)
+        }
+
+        switch mode {
+        case .on:
+            trafficActive = false
+            quietSince = nil
+            return (true, "始终低延迟")
+        case .off:
+            trafficActive = false
+            quietSince = nil
+            return (false, "省电优先")
+        case .auto:
+            if !displayOn {
+                trafficActive = false
+                quietSince = nil
+                return (false, "息屏已自动省电")
+            }
+            if lowPower {
+                trafficActive = false
+                quietSince = nil
+                return (false, "低电量已自动省电")
+            }
+            if plugged {
+                trafficActive = false
+                quietSince = nil
+                return (true, "插电自动低延迟")
+            }
+            if preset == .performance {
+                trafficActive = false
+                quietSince = nil
+                return (true, "性能模式自动低延迟")
+            }
+            if isGame {
+                trafficActive = false
+                quietSince = nil
+                return (true, "游戏/串流自动低延迟")
+            }
+            if haveRate {
+                if pps >= Self.activatePps || bps >= Self.activateBps {
+                    trafficActive = true
+                    quietSince = nil
+                } else if trafficActive {
+                    if pps <= Self.quietPps && bps <= Self.quietBps {
+                        if let start = quietSince {
+                            if now - start >= Self.quietHoldSec {
+                                trafficActive = false
+                                quietSince = nil
+                            }
+                        } else {
+                            quietSince = now
+                        }
+                    } else {
+                        quietSince = nil
+                    }
+                }
+            }
+            return trafficActive
+                ? (true, "网络活跃自动低延迟")
+                : (false, "网络空闲自动省电")
+        }
+    }
+}
+
+/// Strictly allowlisted kernel toggle manager for optional display/Wi-Fi sysctls.
+/// Probes availability before writing so older kernels degrade cleanly without errors.
+struct ExperimentalSysctlController {
+    struct Spec {
+        let id: String
+        let sysctlKey: String
+        let restoreOnExit: Bool
+    }
+
+    static let specs: [Spec] = [
+        Spec(id: "dpu_ext_vig", sysctlKey: "machdep.sm8750_dpu_ext_vig", restoreOnExit: false),
+        Spec(id: "dpu_yuv", sysctlKey: "machdep.sm8750_dpu_yuv", restoreOnExit: true),
+        Spec(id: "wifi_tso", sysctlKey: "machdep.sm8750_wifi_tso", restoreOnExit: true),
+        Spec(id: "wifi_lro", sysctlKey: "machdep.sm8750_wifi_lro", restoreOnExit: true),
+    ]
+
+    private var initialValues: [String: Int32] = [:]
+    private var managed: Set<String> = []
+    private(set) var states: [String: ExperimentalToggleState] = [:]
+
+    mutating func sync(
+        config: RefreshConfig,
+        read: (String) -> Int32? = readSysctlInt32,
+        write: (String, Int32) -> Int32 = writeSysctlInt32WithErrno
+    ) {
+        let desiredMap: [String: Bool?] = [
+            "dpu_ext_vig": config.dpu_ext_vig,
+            "dpu_yuv": config.dpu_yuv,
+            "wifi_tso": config.wifi_tso,
+            "wifi_lro": config.wifi_lro,
+        ]
+        for spec in Self.specs {
+            guard let cur = read(spec.sysctlKey) else {
+                states[spec.id] = ExperimentalToggleState(available: false, enabled: false, busy: false, ok: true)
+                continue
+            }
+            if initialValues[spec.id] == nil {
+                initialValues[spec.id] = cur
+            }
+            let desiredOpt = desiredMap[spec.id] ?? nil
+            guard let desired = desiredOpt else {
+                // No override requested in config: report live kernel state untouched.
+                states[spec.id] = ExperimentalToggleState(available: true, enabled: cur != 0, busy: false, ok: true)
+                continue
+            }
+            let target: Int32 = desired ? 1 : 0
+            if cur == target {
+                managed.insert(spec.id)
+                states[spec.id] = ExperimentalToggleState(available: true, enabled: desired, busy: false, ok: true)
+                continue
+            }
+            let rc = write(spec.sysctlKey, target)
+            if rc == 0 {
+                managed.insert(spec.id)
+                let after = read(spec.sysctlKey) ?? target
+                states[spec.id] = ExperimentalToggleState(available: true, enabled: after != 0, busy: false, ok: true)
+            } else {
+                let isBusy = (rc == EBUSY)
+                let after = read(spec.sysctlKey) ?? cur
+                states[spec.id] = ExperimentalToggleState(available: true, enabled: after != 0, busy: isBusy, ok: false)
+            }
+        }
+    }
+
+    mutating func restoreOnExit(
+        read: (String) -> Int32? = readSysctlInt32,
+        write: (String, Int32) -> Int32 = writeSysctlInt32WithErrno
+    ) {
+        for spec in Self.specs where spec.restoreOnExit && managed.contains(spec.id) {
+            guard let initVal = initialValues[spec.id] else { continue }
+            if let cur = read(spec.sysctlKey), cur == initVal { continue }
+            _ = write(spec.sysctlKey, initVal)
+        }
+        managed.removeAll()
+    }
+}
+
+/// Controls WCN7851 station 802.11 power-save target (`machdep.sm8750_wifi_ps`).
+/// `sysctlPs()` updates `gPsWanted` and the driver's `psTurn()` sends the firmware WMI command
+/// asynchronously, so `dispatched` strictly records whether the sysctl target was dispatched
+/// rather than guaranteeing firmware acknowledgment. Preserves `awdl0` (AirDrop).
+struct WifiLowLatencyController {
+    static let sysctlKey = "machdep.sm8750_wifi_ps"
+    private(set) var managed = false
+    private(set) var initialValue: Int32? = nil
+    private(set) var dispatched = false
+    private(set) var lastSyncSucceeded = true
+    private var failureLogged = false
+
+    mutating func captureInitial(read: (String) -> Int32? = readSysctlInt32) {
+        if initialValue == nil {
+            initialValue = read(Self.sysctlKey)
+        }
+    }
+
+    @discardableResult
+    mutating func sync(enabled: Bool,
+                       read: (String) -> Int32? = readSysctlInt32,
+                       write: (String, Int32) -> Bool = writeSysctlInt32) -> Bool {
+        // Leave manual CLI sysctl overrides untouched until the user enables the toggle.
+        if !enabled && !managed {
+            dispatched = false
+            lastSyncSucceeded = true
+            failureLogged = false
+            return true
+        }
+        guard let cur = read(Self.sysctlKey) else {
+            lastSyncSucceeded = false
+            if !failureLogged {
+                failureLogged = true
+                fputs("[elden-refreshd] WARN: failed to read \(Self.sysctlKey) while syncing wifi_low_latency=\(enabled)\n", stderr)
+            }
+            return false
+        }
+        if initialValue == nil { initialValue = cur }
+        let target: Int32 = enabled ? 0 : 1
+        if cur == target {
+            managed = enabled
+            dispatched = enabled
+            lastSyncSucceeded = true
+            failureLogged = false
+            return true
+        }
+        guard write(Self.sysctlKey, target) else {
+            dispatched = (cur == 0)
+            lastSyncSucceeded = false
+            if !failureLogged {
+                failureLogged = true
+                fputs("[elden-refreshd] WARN: failed to write \(Self.sysctlKey)=\(target)\n", stderr)
+            }
+            return false
+        }
+        managed = enabled
+        dispatched = enabled
+        lastSyncSucceeded = true
+        failureLogged = false
+        return true
+    }
+
+    mutating func restoreOnExit(read: (String) -> Int32? = readSysctlInt32,
+                                write: (String, Int32) -> Bool = writeSysctlInt32) {
+        guard managed, let initVal = initialValue else { return }
+        let cur = read(Self.sysctlKey)
+        if let cur, cur == initVal {
+            managed = false
+            dispatched = (initVal == 0)
+            lastSyncSucceeded = true
+            return
+        }
+        let ok = write(Self.sysctlKey, initVal)
+        managed = false
+        if ok {
+            dispatched = (initVal == 0)
+        } else if let cur {
+            dispatched = (cur == 0)
+        }
+        lastSyncSucceeded = ok
+    }
+}
+
 struct PowerCurve {
     private(set) var stage = 0
     private var cooledAt: Double?
@@ -596,7 +1021,7 @@ struct PowerCurve {
     // display hysteresis in performance mode, never the hardware limits.
     private mutating func recovered(_ r: ThermalReading, chip: Double, now: Double) -> Bool {
         guard r.thermalState == 0, r.rawState == 0, chip <= 64,
-              r.xoC > 0, r.xoC <= 43, r.skinC <= 44 else {
+              r.xoC > 0, r.xoC <= 43, r.skinC <= 47 else {
             recoveredSamples = 0
             return false
         }
@@ -645,8 +1070,23 @@ struct PowerCurve {
         }
         previous = preset
         if r.thermalState >= 2 { return (PowerPreset.eco.limits(2),"过热保护") }
+        // While display is off (screen-off keep-alive), clamp CPU/GPU to verified low dark-screen OPPs
+        // (0.96 / 1.21 GHz, GPU 160 MHz, zero active/interactive floors) across ALL presets so background
+        // daemon wakeups cannot spike voltage/power; display wake restores the chosen preset on the next tick.
+        if !displayOn {
+            return (PowerPreset.darkScreenLimits, "息屏节能")
+        }
         let label = low && request != .eco ? "低电量" : ["常温","温热","高温"][stage]
-        if preset == .eco && stage == 0 && displayOn && !low {
+        if preset == .performance {
+            if stage >= 2 && r.skinC >= curve[1].skin {
+                return (PowerPreset.perfHotSkinLimits, "壳温保护")
+            }
+            if stage >= 1 && r.skinC >= curve[0].skin {
+                return (PowerPreset.perfWarmSkinLimits, "壳温稳态")
+            }
+            return (preset.limits(stage), label)
+        }
+        if preset == .eco && stage == 0 && !low {
             return (PowerPreset.ecoDisplayLimits,label)
         }
         return (preset.limits(stage),label)
@@ -655,8 +1095,8 @@ struct PowerCurve {
 
 enum ThermalVrrTier: Int, Equatable {
     case normal = 0
-    case warm = 1   // thermal-state >= 1 or XO/skin >= 44 C -> game 120 Hz, daily 90 Hz
-    case hot = 2    // thermal-state >= 2 or XO >= 50 C or skin >= 48 C -> game 90 Hz, daily 60 Hz
+    case warm = 1   // default: state>=1 / XO>=55 / skin>=45; Savage: XO>=60 / skin>=48
+    case hot = 2    // default: state>=2 / XO>=62 / skin>=49; Savage: state>=2 / XO>=64 / skin>=52
 }
 
 struct ThermalVrrTracker {
@@ -664,9 +1104,13 @@ struct ThermalVrrTracker {
     private(set) var tier: ThermalVrrTier = .normal
     private var coolSince: Double? = nil
 
-    mutating func update(_ r: ThermalReading, now: Double) -> ThermalVrrTier {
-        let hotEnter = r.thermalState >= 2 || r.xoC >= 50.0 || r.skinC >= 48.0
-        let warmEnter = r.thermalState >= 1 || r.xoC >= 44.0 || r.skinC >= 44.0
+    mutating func update(_ r: ThermalReading, now: Double, savage: Bool = false) -> ThermalVrrTier {
+        let hotEnter = savage
+            ? (r.thermalState >= 2 || r.xoC >= 64.0 || r.skinC >= 52.0)
+            : (r.thermalState >= 2 || r.xoC >= 62.0 || r.skinC >= 49.0)
+        let warmEnter = savage
+            ? (r.xoC >= 60.0 || r.skinC >= 48.0)
+            : (r.thermalState >= 1 || r.xoC >= 55.0 || r.skinC >= 45.0)
 
         if hotEnter {
             tier = .hot
@@ -684,7 +1128,9 @@ struct ThermalVrrTracker {
                 coolSince = nil
             }
         case .warm:
-            let warmExitOk = canCool && r.thermalState == 0 && r.xoC <= 41.0 && r.skinC <= 41.0
+            let warmExitOk = savage
+                ? (canCool && r.xoC <= 56.0 && r.skinC <= 45.0)
+                : (canCool && r.thermalState == 0 && r.xoC <= 51.0 && r.skinC <= 42.0)
             if warmExitOk {
                 if let start = coolSince, now >= start {
                     if now - start >= Self.exitDwellSec {
@@ -698,7 +1144,9 @@ struct ThermalVrrTracker {
                 coolSince = nil
             }
         case .hot:
-            let hotExitOk = canCool && r.thermalState <= 1 && r.xoC <= 47.0 && r.skinC <= 45.0
+            let hotExitOk = savage
+                ? (canCool && r.thermalState <= 1 && r.xoC <= 60.0 && r.skinC <= 48.0)
+                : (canCool && r.thermalState <= 1 && r.xoC <= 58.0 && r.skinC <= 46.0)
             if hotExitOk {
                 if let start = coolSince, now >= start {
                     if now - start >= Self.exitDwellSec {
@@ -857,6 +1305,11 @@ private func saveState(_ state: RefreshState) {
     }
 }
 
+private func removeState(at path: String = kStatePath) {
+    unlink(path)
+    unlink(path + ".tmp")
+}
+
 private func ensureDefaultConfig() {
     if !FileManager.default.fileExists(atPath: kConfigPath) {
         let enc = JSONEncoder()
@@ -925,6 +1378,11 @@ for key in ClockLimits.sysctlKeys {
 }
 
 ensureDefaultConfig()
+if !FileManager.default.fileExists(atPath: SleepSettings.url.path),
+   let data = try? JSONEncoder().encode(SleepSettings()) {
+    try? data.write(to: SleepSettings.url)
+}
+chmod(SleepSettings.url.path, 0o666)
 
 private let sleepService = SleepService()
 private let policyService = CachedIOService("Sm8750Policy")
@@ -941,6 +1399,13 @@ private func dockActive() -> Bool {
 private var lastSleepCheck = -Double.infinity
 var cfg = loadJSON(RefreshConfig.self, path: kConfigPath) ?? RefreshConfig()
 var hint = loadJSON(RefreshHint.self, path: kHintPath) ?? RefreshHint()
+var wifiLowLatency = WifiLowLatencyController()
+var wifiLowLatencyPolicy = WifiLowLatencyPolicy()
+var wifiLowLatencyDesired = false
+var wifiLowLatencyReason = "等待网络状态"
+wifiLowLatency.captureInitial()
+var experimentalCtrl = ExperimentalSysctlController()
+experimentalCtrl.sync(config: cfg)
 var cfgMtime = fileMtime(kConfigPath)
 var hintMtime = fileMtime(kHintPath)
 var wsPlistMtime: TimeInterval = -1   // force initial check on daemon startup
@@ -968,6 +1433,97 @@ func recomputeIsGame(_ cfg: RefreshConfig, _ hint: RefreshHint) -> Bool {
 }
 cachedIsGame = recomputeIsGame(cfg, hint)
 
+private let kIdentityAutoHealedMarkerPath = "/Users/Shared/elden-identity-autohealed.json"
+
+private func readBootSessionUUID() -> String? {
+    var size: Int = 0
+    guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return nil }
+    var buf = [CChar](repeating: 0, count: size)
+    guard sysctlbyname("kern.bootsessionuuid", &buf, &size, nil, 0) == 0 else { return nil }
+    let s = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+    return s.isEmpty ? nil : s
+}
+
+private func readIODeviceTreeProperty(path: String, key: String) -> Data? {
+    let entry = IORegistryEntryFromPath(kIOMainPortDefault, path)
+    guard entry != 0 else { return nil }
+    defer { IOObjectRelease(entry) }
+    guard let prop = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+        return nil
+    }
+    if let d = prop as? Data { return d }
+    if let n = prop as? NSNumber {
+        var v = n.uint32Value.littleEndian
+        return Data(bytes: &v, count: 4)
+    }
+    return nil
+}
+
+private func isEldenEspDiskPresent() -> Bool {
+    guard let matching = IOServiceMatching("EldenEspDisk") else { return false }
+    let svc = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+    guard svc != 0 else { return false }
+    IOObjectRelease(svc)
+    return true
+}
+
+private func runBootHealOta(_ args: [String]) {
+    let otaPath = "/usr/local/bin/elden-ota"
+    guard FileManager.default.isExecutableFile(atPath: otaPath) else { return }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: otaPath)
+    p.arguments = args
+    p.standardOutput = FileHandle.nullDevice
+    do {
+        try p.run()
+        p.waitUntilExit()
+        if p.terminationStatus != 0 {
+            fputs("[refreshd] elden-ota \(args[0]) exited \(p.terminationStatus)\n", stderr)
+        }
+    } catch {
+        fputs("[refreshd] Failed to start elden-ota: \(error)\n", stderr)
+    }
+}
+
+/// One-shot non-blocking boot self-heal (runs off the refresh hot path, root only):
+///   1. If EldenEspDisk is present and /chosen/unique-chip-id is absent (legacy missing IDENTITY.BIN),
+///      silently run `elden-ota ensure-identity` once per boot so Apple ID / Serial / MLB self-heal
+///      without requiring manual user confirmation clicks.
+///   2. If /chosen/unique-chip-id is present and /defaults/no-effaceable-storage == 1, clear any stale
+///      pending-reboot marker and run `elden-ota heal-secure-token` once per boot so mismatched EFT1/EFV1
+///      software SecureToken blobs (which break Privacy & Security "Open Anyway") self-heal automatically.
+private func scheduleBootSelfHealIfNeeded() {
+    guard geteuid() == 0 else { return }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+        guard isEldenEspDiskPresent() else { return }
+        let chipId = readIODeviceTreeProperty(path: "IODeviceTree:/chosen", key: "unique-chip-id")
+        let hasChipId = (chipId?.count ?? 0) >= 8 && (chipId?.contains(where: { $0 != 0 }) ?? false)
+        if !hasChipId {
+            // Skip if already auto-healed during this boot session.
+            if let raw = try? Data(contentsOf: URL(fileURLWithPath: kIdentityAutoHealedMarkerPath)),
+               let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+               obj["pending_reboot"] as? Bool == true,
+               let markerBoot = obj["boot_session_uuid"] as? String,
+               let curBoot = readBootSessionUUID(),
+               markerBoot == curBoot {
+                return
+            }
+            runBootHealOta(["ensure-identity"])
+            return
+        }
+        unlink(kIdentityAutoHealedMarkerPath)
+        if let noEff = readIODeviceTreeProperty(path: "IODeviceTree:/defaults", key: "no-effaceable-storage"),
+           noEff.count >= 4 {
+            let v = UInt32(noEff[0]) | (UInt32(noEff[1]) << 8) | (UInt32(noEff[2]) << 16) | (UInt32(noEff[3]) << 24)
+            if v == 1 {
+                runBootHealOta(["heal-secure-token"])
+            }
+        }
+    }
+}
+
+scheduleBootSelfHealIfNeeded()
+
 while gTerminateRequested == 0 {
     let now = Date().timeIntervalSince1970
     let uptime = ProcessInfo.processInfo.systemUptime
@@ -984,9 +1540,18 @@ while gTerminateRequested == 0 {
         if cm != cfgMtime {
             if let loaded = loadJSON(RefreshConfig.self, path: kConfigPath) {
                 cfgMtime = cm
-                if cfg.power_profile != loaded.power_profile { lastPowerCheck = 0 }
+                if cfg.power_profile != loaded.power_profile ||
+                   cfg.wifi_low_latency != loaded.wifi_low_latency ||
+                   cfg.wifi_low_latency_mode != loaded.wifi_low_latency_mode ||
+                   cfg.dpu_ext_vig != loaded.dpu_ext_vig ||
+                   cfg.dpu_yuv != loaded.dpu_yuv ||
+                   cfg.wifi_tso != loaded.wifi_tso ||
+                   cfg.wifi_lro != loaded.wifi_lro {
+                    lastPowerCheck = 0
+                }
                 cfg = loaded
                 cachedIsGame = recomputeIsGame(cfg, hint)
+                experimentalCtrl.sync(config: cfg)
             }
         }
 
@@ -1028,11 +1593,27 @@ while gTerminateRequested == 0 {
         sampleBattery(&cachedBattery)
         let reading = readThermalReading()
         let preset = PowerPreset(rawValue:cfg.power_profile) ?? .balanced
-        let (limits, reason) = powerCurve.evaluate(preset, reading, low: cachedLowPower || cachedBattery.isLow,
+        let lowPwrNow = cachedLowPower || cachedBattery.isLow
+        let (limits, reason) = powerCurve.evaluate(preset, reading, low: lowPwrNow,
                                                    now: uptime, displayOn: cachedDisplayOn)
         powerNote = limits.apply() ? reason + " · " + limits.summary : "频率上限未生效，正在重试"
+        let wifiMode = cfg.resolvedWifiLowLatencyMode
+        let wifiDecision = wifiLowLatencyPolicy.evaluate(
+            mode: wifiMode,
+            displayOn: cachedDisplayOn,
+            lowPower: lowPwrNow,
+            plugged: cachedBattery.externalConnected,
+            preset: preset,
+            isGame: cachedIsGame,
+            counters: readInterfaceCounters("en0"),
+            now: uptime
+        )
+        wifiLowLatencyDesired = wifiDecision.desired
+        wifiLowLatencyReason = wifiDecision.reason
+        wifiLowLatency.sync(enabled: wifiDecision.desired)
+        experimentalCtrl.sync(config: cfg)
         if cfg.thermal_cap {
-            cachedThermalTier = thermalTracker.update(reading, now: uptime)
+            cachedThermalTier = thermalTracker.update(reading, now: uptime, savage: preset == .performance && !lowPwrNow)
         } else {
             thermalTracker = ThermalVrrTracker()
             cachedThermalTier = .normal
@@ -1068,6 +1649,12 @@ while gTerminateRequested == 0 {
             low_power: lowPwrFlag,
             power_profile: cfg.power_profile,
             power_note: powerNote,
+            wifi_low_latency: wifiLowLatencyDesired,
+            wifi_low_latency_mode: cfg.resolvedWifiLowLatencyMode.rawValue,
+            wifi_low_latency_reason: wifiLowLatencyReason,
+            wifi_low_latency_dispatched: wifiLowLatency.dispatched,
+            wifi_low_latency_ok: wifiLowLatency.lastSyncSucceeded,
+            experimental: experimentalCtrl.states,
             display_on: true
         )
         // Event-gated write: zero steady-state APFS disk churn when refresh state is unchanged.
@@ -1082,6 +1669,12 @@ while gTerminateRequested == 0 {
                 low_power: key.low_power,
                 power_profile: key.power_profile,
                 power_note: key.power_note,
+                wifi_low_latency: key.wifi_low_latency,
+                wifi_low_latency_mode: key.wifi_low_latency_mode,
+                wifi_low_latency_reason: key.wifi_low_latency_reason,
+                wifi_low_latency_dispatched: key.wifi_low_latency_dispatched,
+                wifi_low_latency_ok: key.wifi_low_latency_ok,
+                experimental: key.experimental,
                 display_on: true,
                 updated_at: now
             ))
@@ -1105,6 +1698,12 @@ while gTerminateRequested == 0 {
             low_power: lowPwrFlag,
             power_profile: cfg.power_profile,
             power_note: powerNote,
+            wifi_low_latency: wifiLowLatencyDesired,
+            wifi_low_latency_mode: cfg.resolvedWifiLowLatencyMode.rawValue,
+            wifi_low_latency_reason: wifiLowLatencyReason,
+            wifi_low_latency_dispatched: wifiLowLatency.dispatched,
+            wifi_low_latency_ok: wifiLowLatency.lastSyncSucceeded,
+            experimental: experimentalCtrl.states,
             display_on: false
         )
         if key != lastWrittenKey {
@@ -1118,6 +1717,12 @@ while gTerminateRequested == 0 {
                 low_power: key.low_power,
                 power_profile: key.power_profile,
                 power_note: key.power_note,
+                wifi_low_latency: key.wifi_low_latency,
+                wifi_low_latency_mode: key.wifi_low_latency_mode,
+                wifi_low_latency_reason: key.wifi_low_latency_reason,
+                wifi_low_latency_dispatched: key.wifi_low_latency_dispatched,
+                wifi_low_latency_ok: key.wifi_low_latency_ok,
+                experimental: key.experimental,
                 display_on: false,
                 updated_at: now
             ))
@@ -1127,20 +1732,25 @@ while gTerminateRequested == 0 {
     }
 
     // Apply the panel decision before slower audio, transfer and dock probes.
-    if sleepDue {
+    if sleepDue || wasOn != cachedDisplayOn {
         lastSleepCheck = uptime
         let pending = policyService.property("sm8750-policy-power-sleep-pending" as CFString, optional: true) as? NSNumber
         let sample = SleepSample(time: now, uptime: uptime, displayOn: cachedDisplayOn,
             plugged: cachedBattery.externalConnected, percent: cachedBattery.percent,
             idle: idleTimes.sleep, docked: dockActive(),
             keyPending: pending?.uint32Value ?? 0 != 0)
+        var lpmChanged = false
         autoreleasepool {
-            sleepService.tick(sample, configVersion: fileMtime(SleepSettings.url.path))
+            lpmChanged = sleepService.tick(sample, configVersion: fileMtime(SleepSettings.url.path))
         }
+        if lpmChanged { lastPowerCheck = 0 }
     }
 
     usleep(sleepUs)
 }
 
 sleepService.stop()
+experimentalCtrl.restoreOnExit()
+wifiLowLatency.restoreOnExit()
 ClockLimits.restoreOnExit(initialCaps: initialPowerCaps)
+removeState()

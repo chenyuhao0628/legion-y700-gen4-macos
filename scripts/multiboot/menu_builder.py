@@ -27,7 +27,7 @@ from typing import Sequence
 from .os_catalog import OS_ORDER, TIER_EXPERIMENTAL, TIER_RESEARCH, OS_CATALOG, normalize_systems
 
 SCHEMA_VERSION = 1
-DEFAULT_MULTI_TIMEOUT = 5
+DEFAULT_MULTI_TIMEOUT = 10
 DEFAULT_FALLBACK_TIMEOUT = 15
 MAX_SAFE_FALLBACK_TIMEOUT = 15  # Gunyah watchdog bark = 30 s
 PICKER_MAX_OS = 6
@@ -39,6 +39,7 @@ UTILITY_ACTIONS = (
     ("shutdown", "Power off", "shutdown"),
     ("fastboot", "Fastboot", "fastboot"),
 )
+EDL_UTILITY_ACTION = ("edl", "9008", "edl")
 
 # USB debug tokens (SECURITY.md): release configs keep these off unless explicitly requested
 DEBUG_ARGS = "sm8750-usb-shell=1 sm8750-usb-hid=1 erhai-touch-inject=1 erhai-keyboard-sim=1"
@@ -118,11 +119,15 @@ def generate_multiboot_unixnu_toml(
     systems: Sequence[str],
     *,
     default: str | None = None,
+    remember_last: bool | None = None,
     timeout: int | None = None,
     fallback_timeout: int = DEFAULT_FALLBACK_TIMEOUT,
     title: str = "Lenovo Legion Y700 Gen 4",
     theme: str | None = None,
     lang: str = "en",
+    rotation: int | None = None,
+    invert: bool | None = None,
+    include_edl: bool = False,
     scale: int | None = None,
     macos: MacosMenuSpec | None = None,
     linux: LinuxMenuSpec | None = None,
@@ -149,6 +154,13 @@ def generate_multiboot_unixnu_toml(
         if chosen_default not in installed:
             raise ValueError(f"Default system {default!r} is not in installed systems {installed}")
 
+    if remember_last is None:
+        chosen_remember_last = len(installed) > 1
+    else:
+        if not isinstance(remember_last, bool):
+            raise ValueError("remember_last must be a boolean")
+        chosen_remember_last = remember_last
+
     if timeout is None:
         chosen_timeout = 0 if (len(installed) == 1 and not inst_spec.enabled) else DEFAULT_MULTI_TIMEOUT
     else:
@@ -167,17 +179,27 @@ def generate_multiboot_unixnu_toml(
         chosen_theme = "default" if os_card_count > PICKER_MAX_OS else "picker"
     else:
         chosen_theme = theme.strip().lower()
-        if chosen_theme not in ("default", "picker", "oc-like"):
-            raise ValueError(f"Unsupported [ui] theme {theme!r}; expected default, picker, or oc-like")
-        if chosen_theme == "picker" and os_card_count > PICKER_MAX_OS:
+        if chosen_theme not in ("default", "picker", "minimal", "oc-like"):
+            raise ValueError(f"Unsupported [ui] theme {theme!r}; expected default, picker, minimal, or oc-like")
+        if chosen_theme in ("picker", "minimal") and os_card_count > PICKER_MAX_OS:
             raise ValueError(
-                f"[ui] theme='picker' supports at most {PICKER_MAX_OS} OS entries (PICKER_MAX_OS), "
+                f"[ui] theme={chosen_theme!r} supports at most {PICKER_MAX_OS} OS entries (PICKER_MAX_OS), "
                 f"but {os_card_count} entries were requested; use 'default' or 'oc-like'"
             )
+    if include_edl and chosen_theme == "picker":
+        raise ValueError(
+            "include_edl=True is not supported with [ui] theme='picker' "
+            "(UiPicker.c does not classify 'edl' as a utility); "
+            "use theme='minimal', 'default', or 'oc-like'"
+        )
 
     chosen_lang = lang.strip().lower()
     if chosen_lang not in ("en", "zh"):
         raise ValueError(f"Unsupported [ui] lang {lang!r}; expected 'en' or 'zh'")
+
+    if rotation is not None:
+        if isinstance(rotation, bool) or not isinstance(rotation, int) or rotation not in (90, 270):
+            raise ValueError(f"Unsupported [ui] rotation {rotation!r}; expected 90 or 270")
 
     mac_spec = macos or MacosMenuSpec()
     lin_spec = linux or LinuxMenuSpec()
@@ -191,6 +213,10 @@ def generate_multiboot_unixnu_toml(
         "",
         "[boot]",
         f"default = {_toml_quote(chosen_default, 'boot.default')}",
+    ]
+    if chosen_remember_last or len(installed) > 1:
+        lines.append(f"remember_last = {'true' if chosen_remember_last else 'false'}")
+    lines.extend([
         f"timeout = {chosen_timeout}",
         f"fallback_timeout = {fallback_timeout}",
         "connect_all = true",
@@ -201,7 +227,13 @@ def generate_multiboot_unixnu_toml(
         'layout = "auto"',
         f"theme = {_toml_quote(chosen_theme, 'ui.theme')}",
         f"lang = {_toml_quote(chosen_lang, 'ui.lang')}",
-    ]
+    ])
+    if rotation is not None:
+        lines.append(f"rotation = {rotation}")
+    if invert is not None:
+        if not isinstance(invert, bool):
+            raise ValueError("ui.invert must be a boolean")
+        lines.append(f"invert = {'true' if invert else 'false'}")
     if scale is not None:
         if isinstance(scale, bool) or not isinstance(scale, int) or not (0 <= scale <= 10):
             raise ValueError("ui.scale must be an integer in 0..10")
@@ -281,7 +313,8 @@ def generate_multiboot_unixnu_toml(
             f"args_file = {_toml_quote(_require_abs_path(inst_spec.args_file, 'installer.args_file'), 'installer.args_file')}",
         ])
 
-    for eid, etitle, act in UTILITY_ACTIONS:
+    util_entries = [*UTILITY_ACTIONS, EDL_UTILITY_ACTION] if include_edl else list(UTILITY_ACTIONS)
+    for eid, etitle, act in util_entries:
         lines.extend([
             "",
             "[[entry]]",
@@ -315,6 +348,13 @@ def validate_unixnu_toml(text: str) -> dict:
     drivers = doc.get("driver") or []
     entries = doc.get("entry") or []
 
+    remember_last_raw = boot.get("remember_last")
+    if remember_last_raw is not None and not isinstance(remember_last_raw, bool):
+        errors.append(f"[boot].remember_last={remember_last_raw!r} must be a boolean")
+        remember_last_val = False
+    else:
+        remember_last_val = bool(remember_last_raw) if remember_last_raw is not None else False
+
     fb_tmo = boot.get("fallback_timeout", DEFAULT_FALLBACK_TIMEOUT)
     if not isinstance(fb_tmo, int) or fb_tmo < 1 or fb_tmo > MAX_SAFE_FALLBACK_TIMEOUT:
         errors.append(
@@ -322,9 +362,14 @@ def validate_unixnu_toml(text: str) -> dict:
             "(Gunyah watchdog barks at 30 s)"
         )
 
+    ui_theme = str(ui.get("theme", "picker")).lower()
     seen_ids: set[str] = set()
     os_entries: list[dict] = []
+    # Match firmware utility classification: stock UiPicker.c::IsUtil() only classifies
+    # reset/shutdown/fastboot (+ exit/tools); only minimal/text themes support action="edl".
     util_actions = {"reset", "shutdown", "fastboot", "exit", "tools"}
+    if ui_theme != "picker":
+        util_actions.add("edl")
     for idx, e in enumerate(entries, 1):
         eid = e.get("id")
         if not eid or not isinstance(eid, str):
@@ -334,6 +379,11 @@ def validate_unixnu_toml(text: str) -> dict:
             errors.append(f"duplicate entry id '{eid}'")
         seen_ids.add(eid)
         etype = e.get("type", "efi")
+        if etype == "action" and e.get("action") == "edl" and e.get("enabled", True) and ui_theme == "picker":
+            errors.append(
+                "[ui].theme='picker' does not support action='edl' utility entries "
+                "(UiPicker.c counts it as an OS card); use theme='minimal', 'default', or 'oc-like'"
+            )
         is_util = etype == "action" and e.get("action") in util_actions
         if not is_util and e.get("enabled", True):
             os_entries.append(e)
@@ -378,11 +428,20 @@ def validate_unixnu_toml(text: str) -> dict:
         if not any(p.lower().endswith("ext4dxe.efi") for p in driver_paths):
             errors.append("Linux entry present without Ext4Dxe.efi in [[driver]]")
 
-    ui_theme = str(ui.get("theme", "default")).lower()
-    if ui_theme == "picker" and len(os_entries) > PICKER_MAX_OS:
+    if ui_theme not in ("default", "picker", "minimal", "oc-like"):
+        errors.append(f"[ui].theme={ui_theme!r} is unsupported (expected default, picker, minimal, or oc-like)")
+    if ui_theme in ("picker", "minimal") and len(os_entries) > PICKER_MAX_OS:
         errors.append(
-            f"[ui].theme='picker' cannot render {len(os_entries)} OS entries (PICKER_MAX_OS={PICKER_MAX_OS})"
+            f"[ui].theme={ui_theme!r} cannot render {len(os_entries)} OS entries (PICKER_MAX_OS={PICKER_MAX_OS})"
         )
+    ui_invert = ui.get("invert")
+    if ui_invert is not None and not isinstance(ui_invert, bool):
+        errors.append(f"[ui].invert={ui_invert!r} must be a boolean")
+
+    ui_rotation = ui.get("rotation", 90)
+    if isinstance(ui_rotation, bool) or not isinstance(ui_rotation, int) or ui_rotation not in (90, 270):
+        errors.append(f"[ui].rotation={ui_rotation!r} must be 90 or 270")
+        ui_rotation = 90
 
     return {
         "passed": len(errors) == 0,
@@ -390,9 +449,12 @@ def validate_unixnu_toml(text: str) -> dict:
         "warnings": warnings,
         "summary": {
             "default": default_id,
+            "remember_last": remember_last_val,
             "timeout": boot.get("timeout"),
             "fallback_timeout": fb_tmo,
             "theme": ui_theme,
+            "invert": ui_invert,
+            "rotation": ui_rotation,
             "os_ids": os_ids,
             "driver_paths": [d.get("path") for d in drivers],
             "esp_referenced_paths": _collect_esp_paths(doc),
@@ -421,20 +483,35 @@ def _collect_esp_paths(doc: dict) -> list[str]:
 
 
 _DEFAULT_LINE_RE = re.compile(r'^(\s*default\s*=\s*)(?:"(?:\\.|[^"\\])*"|\'[^\']*\')(\s*(?:#.*)?)$', re.M)
+_REMEMBER_LAST_LINE_RE = re.compile(r'^(\s*remember_last\s*=\s*)(?:true|false)(\s*(?:#.*)?)$', re.M)
 
 
 def set_default_in_toml(text: str, system_id: str) -> str:
-    """Update [boot].default in place while preserving comments and formatting."""
+    """Update [boot].default (or enable remember_last when system_id=='last') in place."""
     check = validate_unixnu_toml(text)
     if not check["passed"]:
         raise ValueError(f"Invalid unixnu.toml: {check['errors']}")
     target = system_id.strip().lower()
+    if target == "last":
+        if _REMEMBER_LAST_LINE_RE.search(text):
+            updated = _REMEMBER_LAST_LINE_RE.sub(r"\g<1>true\g<2>", text, count=1)
+        else:
+            updated, count = _DEFAULT_LINE_RE.subn(r"\g<0>\nremember_last = true", text, count=1)
+            if count != 1:
+                raise ValueError('Could not locate [boot] default = "..." line in unixnu.toml')
+        recheck = validate_unixnu_toml(updated)
+        if not recheck["passed"] or not recheck["summary"]["remember_last"]:
+            raise ValueError(f"Updated unixnu.toml failed re-validation: {recheck['errors']}")
+        return updated
+
     if target not in check["summary"]["os_ids"]:
         raise ValueError(f"System {system_id!r} not in unixnu.toml OS entries {check['summary']['os_ids']}")
     updated, count = _DEFAULT_LINE_RE.subn(rf'\g<1>{_toml_quote(target, "default")}\g<2>', text, count=1)
     if count != 1:
         raise ValueError("Could not locate [boot] default = \"...\" line in unixnu.toml")
+    if _REMEMBER_LAST_LINE_RE.search(updated):
+        updated = _REMEMBER_LAST_LINE_RE.sub(r"\g<1>false\g<2>", updated, count=1)
     recheck = validate_unixnu_toml(updated)
-    if not recheck["passed"] or recheck["summary"]["default"] != target:
+    if not recheck["passed"] or recheck["summary"]["default"] != target or recheck["summary"]["remember_last"]:
         raise ValueError(f"Updated unixnu.toml failed re-validation: {recheck['errors']}")
     return updated

@@ -419,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--existing-desktop-collection", type=Path, help="Reuse decompressed desktop_collection.bin")
     ap.add_argument("--wifi-country", default=None, help="Optional 2-letter Wi-Fi country code override (e.g. CN, US, JP)")
     ap.add_argument("--gpu-ws-reserve-mib", type=int, default=None, help="Optional GPU WindowServer reserve MiB (0..4096; e.g. 1024 on 12 GB RAM)")
-    ap.add_argument("--audio-atten", type=int, default=None, help="Optional AW88461 hardware attenuation (107..255, higher = quieter)")
+    ap.add_argument("--audio-atten", type=int, default=None, help="Optional AW88461 hardware attenuation (53..255 with HAGC RMS, 107..255 legacy open-loop; higher = quieter)")
     ap.add_argument("--strict-firmware-pins", action="store_true", help="Require exact registered SHA-256 pins (disable unlisted Lenovo PIL cert-chain auto-accept)")
     ap.add_argument("--verbose-boot", action="store_true")
     ap.add_argument("--skip-verify", action="store_true", help="Skip final scripts/verify_release.py check")
@@ -457,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 1. Verify prebuilt archives compliance + SHA-256 & 10 local TB322FC firmware files
     print("==> [1/7] Auditing prebuilt archives & 10 local TB322FC stock firmware files...")
-    violations = prebuilt_mod.verify_prebuilt_dist(args.prebuilt, cfg)
+    violations = prebuilt_mod.verify_prebuilt_dist(args.prebuilt, cfg, for_install=True)
     if violations:
         print("FAIL ❌ Prebuilt compliance gate failed:", file=sys.stderr)
         for v in violations:
@@ -537,6 +537,9 @@ def main(argv: list[str] | None = None) -> int:
     hydrated_out = work / "out"
     print("==> [2/7] Hydrating verified prebuilt archives...")
     prebuilt_manifest = prebuilt_mod.hydrate_prebuilt(args.prebuilt, hydrated_out, cfg)
+    boot_args = shared_asm.reconcile_boot_args_for_hydrated_audio(
+        boot_args, hydrated_out, allow_aw=allow_aw, explicit_audio_atten=args.audio_atten
+    )
     elden_docker = prebuilt_mod.elden_docker
     docker = elden_docker.activate(cfg, hydrated_out, args.profile, mods,
                                    fresh=not args.existing_disk, disabled=args.no_docker)

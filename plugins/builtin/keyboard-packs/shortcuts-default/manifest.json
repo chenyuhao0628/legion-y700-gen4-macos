@@ -1,0 +1,12 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.shortcuts.default",
+  "name": "官方默认快捷键",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "使用键盘内置的基础编辑快捷键集合。",
+  "kind": "layout_pack",
+  "slot": "keyboard.shortcuts",
+  "payload": "shortcuts.json",
+  "capabilities": []
+}

@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.trackpad.gestures.default",
+  "name": "标准 macOS 手势",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "单指点击、双指右键、三指切桌面与调度中心。",
+  "kind": "layout_pack",
+  "slot": "trackpad.gestures",
+  "payload": "gestures.json",
+  "entrypoint": null,
+  "capabilities": []
+}

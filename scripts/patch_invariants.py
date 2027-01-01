@@ -238,29 +238,44 @@ def check_policy_sleep_transition_guard(patch_text: str) -> list[str]:
 
 
 def check_aw88461_audio_patch(patch_text: str) -> list[str]:
-    """Verify dual AW88461 + Secondary MI2S SD1 audio patch enforces anti-burnout attenuation >= 107,
+    """Verify dual AW88461 + Secondary MI2S SD1 audio patch enforces anti-burnout attenuation
+    (>= 53 with on-chip Hardware RMS AGC HAGCE=1|RMSE=1 + hagc=rms, or >= 107 legacy open-loop),
     sticky fault detection (0x080a), soft-reset recovery (0x55aa), and I2S Sink 0x0700100A / PRM 0x102."""
     errors: list[str] = []
     logic = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461Logic.h")
+    aw_cpp = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461.cpp")
+    uses_hw_rms_agc = bool(logic and "kHagcRmsMask" in logic)
     if not logic:
         errors.append("AUDIO PATCH REDLINE: missing drivers/soc/audio/Aw88461Logic.h in source patch")
     else:
-        for tok in (
+        req_toks = [
             "kChipId        = 0x2308u",
             "kSoftResetVal  = 0x55aau",
             "kSysstFaults     = 0x080au",
-            "kMinHardwareAtten     = 107u",
             "clampAttenuation(",
             "parseAcfProfile(",
             "sameSha256(",
-        ):
+        ]
+        if uses_hw_rms_agc:
+            req_toks.extend([
+                "kMinHardwareAtten     = 53u",
+                "kBitHagce      = 0x0400u",
+                "kBitRmse       = 0x0800u",
+                "kHagcRmsMask   = kBitHagce | kBitRmse",
+                "kDefaultDaccfg1 = 0x3940u",
+                "isSafeDaccfg1(",
+            ])
+        else:
+            req_toks.append("kMinHardwareAtten     = 107u")
+        for tok in req_toks:
             if tok not in logic:
                 errors.append(f"AUDIO PATCH REDLINE: Aw88461Logic.h missing {tok}")
-    aw_cpp = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461.cpp")
     if aw_cpp:
         for tok in ("loadRuntimeAcf(", "vnode_lookup("):
             if tok not in aw_cpp:
                 errors.append(f"AUDIO PATCH REDLINE: Aw88461.cpp missing runtime VFS ACF loader {tok}")
+        if uses_hw_rms_agc and "EldenAw88461: stereo running, hagc=rms" not in aw_cpp:
+            errors.append("AUDIO PATCH REDLINE: Aw88461.cpp missing 'EldenAw88461: stereo running, hagc=rms' binary gate marker for Hardware RMS AGC")
     aw_py = _extract_patch_section(patch_text, "drivers/soc/audio/aw-profile.py")
     if aw_py:
         if "elden_aw88461_acf_path" not in aw_py:
@@ -1126,4 +1141,73 @@ def check_hidpi_ubwc_override_patch(patch_text: str) -> list[str]:
     if not dfh or "testScaledUbwc250" not in _active_diff_code(dfh, added_only=True):
         errors.append("UBWC HIDPI GUARD: dpu_flip_host.cpp missing testScaledUbwc250() regression test (Pitfall #87)")
     return errors
+
+
+def check_policy_no_kernel_dw_force_idle_patch(patch_text: str) -> list[str]:
+    """Ensure Sm8750Policy.cpp never writes IODisplayWrangler::IORequestIdle from kernel_task
+    (DW forceIdle desyncs WindowServer/IOMFB on subsequent wake, leaving the panel stuck black)
+    and instead hands off display-only sleep via sm8750-policy-display-sleep-seq (Pitfall #152)."""
+    errors: list[str] = []
+    pol = _extract_patch_section(patch_text, "drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp")
+    if not pol:
+        errors.append("POLICY DISPLAY-SLEEP GUARD: missing Sm8750Policy.cpp in elden patch (Pitfall #152)")
+        return errors
+    pol_added = _active_diff_code(pol, added_only=True)
+    for banned in ("IORequestIdle", "IODisplayWrangler"):
+        if banned in pol_added:
+            errors.append(
+                f"POLICY DISPLAY-SLEEP GUARD: Sm8750Policy.cpp must not reference {banned} from kernel_task "
+                "(triggers DW forceIdle black-screen lockout on wake; hand off via sm8750-policy-display-sleep-seq, Pitfall #152)"
+            )
+    if "sm8750-policy-display-sleep-seq" not in pol_added:
+        errors.append(
+            "POLICY DISPLAY-SLEEP GUARD: Sm8750Policy.cpp missing sm8750-policy-display-sleep-seq userspace handoff (Pitfall #152)"
+        )
+    for tok in ("__ZN14IOPMrootDomain15reportUserInputEv", "iopmRootDomainReportUserInput(root)"):
+        if tok not in pol_added:
+            errors.append(
+                f"POLICY DARKWAKE WAKE GUARD: Sm8750Policy.cpp missing '{tok}' "
+                "(required so DarkWake promotes to FullWake on power-key wake even when UserIsActive/PreventSystemSleep is held)"
+            )
+    return errors
+
+
+def check_thermal_warning_no_emergency_sleep_patch(patch_text: str) -> list[str]:
+    """Ensure Sm8750Thermal always publishes kIOPMThermalLevelNormal (0) via iopmThermalWarningLevel().
+
+    macOS 27.3 powerd treats ANY non-0, non-0xff IOPMGetThermalWarningLevel() value (including
+    Danger=5 and Critical=10) observed on kIOMessageCanSystemSleep as emergency sleep
+    (gEmergencySleep=1), permanently blocking FullWake display-on if the system remains in
+    DarkWake (kern.wake_abs_time <= lastcall_ts) (Pitfall #164).
+    """
+    errors: list[str] = []
+    te = _extract_patch_section(patch_text, "drivers/soc/thermal/ThermalEnvelope.h")
+    if not te:
+        return ["THERMAL WARNING GUARD: missing drivers/soc/thermal/ThermalEnvelope.h in elden patch (Pitfall #164)"]
+    te_active = _active_diff_code(te, added_only=False)
+    m = re.search(
+        r"iopmThermalWarningLevel\s*\([^)]*\)\s*\{([\s\S]*?)^\}",
+        te_active,
+        re.M,
+    )
+    if not m:
+        errors.append("THERMAL WARNING GUARD: could not locate iopmThermalWarningLevel() body in ThermalEnvelope.h (Pitfall #164)")
+    else:
+        body = m.group(1)
+        if not re.search(r"\breturn\s+0u?\s*;", body):
+            errors.append("THERMAL WARNING GUARD: iopmThermalWarningLevel() must return 0u (Pitfall #164)")
+        bad_ret = re.findall(r"\breturn\s+(?:5|10|100|110)u?\s*;", body)
+        if bad_ret:
+            errors.append(
+                f"THERMAL WARNING GUARD: iopmThermalWarningLevel() returns non-zero level(s) {bad_ret}, "
+                "which triggers macOS 27.3 powerd emergency sleep lockout in DarkWake (Pitfall #164)"
+            )
+    pf = _extract_patch_section(patch_text, "drivers/soc/thermal/tests/pressure_filter.cpp")
+    if not pf or "iopmThermalWarningLevel" not in _active_diff_code(pf, added_only=True):
+        errors.append(
+            "THERMAL WARNING GUARD: drivers/soc/thermal/tests/pressure_filter.cpp missing "
+            "iopmThermalWarningLevel regression assertion (Pitfall #164)"
+        )
+    return errors
+
 

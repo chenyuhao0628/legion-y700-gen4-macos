@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Y700 Gen 4 的 TurnipMetal 统一计算实验
 
-本目录适配 `main` 分支中 v1.0.0-elden 使用的独立 TurnipMetal 源码。一加基线仍为 `4c19514fc7847b5dd0d81e6828c0347e28923fb3`。应用 [Elden 板级补丁](../../patches/v1.0.0-elden/01-board-and-pins.patch) 后，`pins/turnipmetal.lock.toml` 与一加 v1.0.1 一致，固定 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal/tree/20f51840c8c2849e208c6e60def9065c5ec51d14) 的 `20f51840c8c2849e208c6e60def9065c5ec51d14`，Mesa 为 `410402205e4a54f6b596f30afbfa48903b2a574b`。常规诊断构建只在单个进程中加载。发布版通过独立出包命令同时更新内核与系统驱动，保留默认板级补丁和应用二进制。
+一加板级基线为 v1.1.0 的 `7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0`。应用完整的 [Elden 补丁序列](../../patches/v1.1.0-elden/series) 后，GPU 使用 [TurnipMetal 1.2.0](https://github.com/yzddmr6/TurnipMetal/tree/13d1782c909ceb9c2be45ab45d6e3fd8f5826193)。见[移植范围和实机对照](../../docs/TURNIPMETAL_1_2.md)。
 
 ## 随 v1 发布的实验开关
 
@@ -21,7 +21,7 @@
 
 在仓库根目录执行。使用与上面固定版本相符的原始 v1 预编译目录、上游源码、TurnipMetal、Mesa 头文件及 arm64e 后端。另需 IOHIDFamily 提交 `777ccd9698845aadf711e32d843c8c9b777431d9`、macOS 26.5 内核头、macOS 27 SDK、支持 Hexagon V79 的 LLVM 和 lld。目标目录必须是新路径。
 
-请用新版 TurnipMetal 的 `tools/metal_backend.py` 从同一份打过补丁的 Mesa 源码重建 `libadreno.a` 和 `libturnip.a`。Mesa 基线提交未变，但新增的 0057 至 0059 号补丁需要重新编译才能生效。
+请用新版 TurnipMetal 的 `tools/metal_backend.py` 从同一份打过补丁的 Mesa 源码重建 `libadreno.a` 和 `libturnip.a`。Mesa 基线为 `410402205e4a54f6b596f30afbfa48903b2a574b`，使用 1.2.0 的完整 `mesa/series`，包含 0068 和 0069。旧静态库无法通过源码摘要识别，请勿复用。
 
 编译器还需要以下两项本机构建输入。
 
@@ -100,7 +100,7 @@ bash runtime/build.sh
 
 如需核对来源，可将原始差异文件作为额外的位置参数插入源目录与新输出目录之间。脚本只接受提交 `53c686a6b673e1479d9b1296edbf9a1bf57986ce` 对应的差异文件，SHA-256 为 `8f2c1ea8f94b10b6b0ba2e23e86227a986da725690dba858022eaef9a8864ef8`。这个路径会重新提取硬件代码，并校验其与内置版本的摘要一致。
 
-[生成脚本](native/stage.py) 从指定提交导出临时目录，顺序应用 [板级补丁](../../patches/v1.0.0-elden/series)，复制本仓库板级文件，检查 TurnipMetal 固定版本，再加入隔离和计算代码。未传选项时只生成传感器隔离测试。单独使用 `--caps`、`--mix`、`--hmx`、`--shared-dma` 或 `--queue` 可逐级生成能力查询、HVX、矩阵服务、单槽共享或常驻队列，分别指定新的输出目录。
+[生成脚本](native/stage.py) 从指定提交导出临时目录，顺序应用 [板级补丁](../../patches/v1.1.0-elden/series)，复制本仓库板级文件，检查 TurnipMetal 固定版本，再加入隔离和计算代码。未传选项时只生成传感器隔离测试。单独使用 `--caps`、`--mix`、`--hmx`、`--shared-dma` 或 `--queue` 可逐级生成能力查询、HVX、矩阵服务、单槽共享或常驻队列，分别指定新的输出目录。
 
 如有从自有设备取得的拆分固件目录，可将其作为第二个参数传给 `native/check.sh`。主机检查加载段、元数据和地址冲突，不能确认设备端认证。工厂 shell 的 SHA-256 由 [配置](../../config/elden_config.toml) 固定，同时由 [发布检查](../../scripts/verify_release.py) 核对。仓库不含固件、预编译内核、模型或私有密钥。
 

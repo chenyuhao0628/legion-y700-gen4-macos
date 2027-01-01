@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.trackpad.theme.frosted_dark",
+  "name": "深色磨砂触控",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "沉稳深色磨砂触控面与醒目触点反馈。",
+  "kind": "theme_pack",
+  "slot": "trackpad.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

@@ -1,0 +1,18 @@
+{
+  "id": "org.elden.builtin.trackpad.gestures.productivity",
+  "name": "高效办公（含四指手势）",
+  "description": "三指轻点中键，开启四指横滑切桌面与上滑调度中心。",
+  "tap_to_click": true,
+  "two_finger_tap": "secondary_click",
+  "three_finger_tap": "middle_click",
+  "three_finger_swipe_left": "space_right",
+  "three_finger_swipe_right": "space_left",
+  "three_finger_swipe_up": "mission_control",
+  "three_finger_swipe_down": "app_expose",
+  "four_finger_swipe_left": "space_right",
+  "four_finger_swipe_right": "space_left",
+  "four_finger_swipe_up": "mission_control",
+  "four_finger_swipe_down": "app_expose",
+  "pointer_speed_scale": 1.15,
+  "scroll_speed_scale": 1.1
+}

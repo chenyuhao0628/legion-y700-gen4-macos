@@ -1,0 +1,12 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.symbols.default",
+  "name": "官方标准符号与表情",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "默认 180 个高频中英文标点与常用表情分组。",
+  "kind": "layout_pack",
+  "slot": "keyboard.symbols",
+  "payload": "symbols.json",
+  "capabilities": []
+}

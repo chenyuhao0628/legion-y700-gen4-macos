@@ -1,3 +1,605 @@
+diff --git a/drivers/common/platform/DiagnosticDataReadOnly.cpp b/drivers/common/platform/DiagnosticDataReadOnly.cpp
+index af9b92a..6c83851 100755
+--- a/drivers/common/platform/DiagnosticDataReadOnly.cpp
++++ b/drivers/common/platform/DiagnosticDataReadOnly.cpp
+@@ -2,8 +2,71 @@
+ // MobileGestalt in 26C91 waits for this IOService class when it cannot
+ // read SysCfg. Its match callback reads AppleDiagnosticDataSysCfg and
+ // completes even when the client's sandbox denies that property.
++#include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+ #include <libkern/c++/OSData.h>
++#include <mach/vm_param.h>
++#include <pexpert/pexpert.h>
++
++#include "PhysicalMemoryReporting.h"
++
++extern "C" {
++extern uint64_t gDramSize;
++extern vm_address_t commpage_rw_addr;
++extern const char version[];
++extern const int version_major;
++extern const int version_minor;
++extern elden::platform::XnuMachineInfo machine_info;
++}
++
++namespace {
++
++void reconcilePlatformPhysicalMemory()
++{
++    static bool sReconciled = false;
++    if (sReconciled)
++        return;
++
++    uint64_t maxmem_arg = 0;
++    const bool has_maxmem =
++        PE_parse_boot_argn("maxmem", &maxmem_arg, sizeof(maxmem_arg)) && maxmem_arg != 0;
++    uint32_t memory_outside_arg = 1;
++    const bool memory_outside_disabled =
++        PE_parse_boot_argn("memory-outside", &memory_outside_arg, sizeof(memory_outside_arg)) &&
++        memory_outside_arg == 0;
++
++    elden::platform::PhysicalMemoryTargets targets {
++        &max_mem_actual,
++        &machine_info,
++        reinterpret_cast<uint8_t *>(commpage_rw_addr),
++        &sReconciled,
++    };
++    const elden::platform::PhysicalMemoryContext ctx {
++        version,
++        static_cast<int32_t>(version_major),
++        static_cast<int32_t>(version_minor),
++        gDramSize,
++        max_mem,
++        has_maxmem,
++        memory_outside_disabled,
++    };
++
++    const auto res = elden::platform::applyPhysicalMemoryReconcile(targets, ctx);
++    if (res.updated) {
++        IOLog("ARMPlatformStandIn: hw.memsize reconciled to %llu MiB "
++              "(usable %llu MiB, firmware carveout %llu MiB, atomic=1)\n",
++              (unsigned long long)(res.reported_bytes >> 20),
++              (unsigned long long)(max_mem >> 20),
++              (unsigned long long)(res.carveout_bytes >> 20));
++    } else if (res.status != elden::platform::ReconcileStatus::kAlreadyReconciled) {
++        IOLog("ARMPlatformStandIn: hw.memsize reconcile skipped (%s; dram=%llu MiB, usable=%llu MiB)\n",
++              elden::platform::reconcileStatusName(res.status),
++              (unsigned long long)(gDramSize >> 20),
++              (unsigned long long)(max_mem >> 20));
++    }
++}
++
++} // namespace
+ 
+ class AppleDiagnosticDataAccessReadOnly : public IOService {
+     OSDeclareDefaultStructors(AppleDiagnosticDataAccessReadOnly)
+@@ -18,6 +81,9 @@ bool AppleDiagnosticDataAccessReadOnly::start(IOService *provider)
+     if (!IOService::start(provider))
+         return false;
+ 
++    // Runs after ml_adopt_outside_memory() and commpage_populate(), before launchd.
++    reconcilePlatformPhysicalMemory();
++
+     // Our provider is the /chosen nub. Publish only the board's SysCfg,
+     // before notifying clients. There is no flash device or user client.
+     OSObject *source = provider->copyProperty("syscfg-v2-data");
+diff --git a/drivers/common/platform/PhysicalMemoryReporting.h b/drivers/common/platform/PhysicalMemoryReporting.h
+new file mode 100755
+index 0000000..11fc789
+--- /dev/null
++++ b/drivers/common/platform/PhysicalMemoryReporting.h
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Reconcile macOS hw.memsize (max_mem_actual), host_basic_info (machine_info.max_mem),
++// and arm64 _COMM_PAGE_MEMORY_SIZE with installed physical DRAM reported by ABL in
++// /chosen/dram-size across all SM8750 RAM SKUs (12 GB, 16 GB, 24 GB, etc.), while
++// leaving hw.memsize_usable (max_mem) and VM allocator bounds (sane_size, gPhysSize)
++// strictly at actual usable RAM.
++//
++// Compatibility & atomicity contract:
++//   - Compatible with prebuilt xnu-12377 kernels (elden-prebuilt-kernel.tar.zst)
++//     without requiring an out-of-tree XNU rebuild.
++//   - Fails closed on unknown XNU kernel trains, mismatched machine_info/commpage
++//     ABI fingerprints, or developer boot-args (maxmem=, memory-outside=0).
++//   - Validates every target BEFORE writing any byte so partial updates cannot occur;
++//     latches `reconciled` only after all targets commit cleanly.
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++namespace elden::platform {
++
++constexpr uint64_t kPhysicalMemMiB = 1ULL << 20;
++constexpr uint64_t kPhysicalMemGiB = 1ULL << 30;
++// SM8750 firmware (TrustZone, Gunyah, ADSP/CDSP, XBL/AOP, PIL) carves out ~1.06 GiB
++// from physical DRAM. Retain a 4 GiB cap as secondary defense alongside the explicit
++// memory-outside=0 boot-arg check.
++constexpr uint64_t kMaxFirmwareCarveoutBytes = 4ULL * kPhysicalMemGiB;
++
++// Pinned XNU ABI constants matching osfmk/arm/cpu_capabilities.h on xnu-12377.121.6.
++constexpr const char kSupportedXnuVersionToken[] = "xnu-12377.";
++constexpr size_t kArmCommPageVersionOffset = 0x01E;
++constexpr size_t kArmCommPagePhysicalCpusOffset = 0x035;
++constexpr size_t kArmCommPageLogicalCpusOffset = 0x036;
++constexpr size_t kArmCommPageMemorySizeOffset = 0x038;
++constexpr uint16_t kArmCommPageExpectedVersion = 3;
++constexpr int32_t kMaxSaneCpuCount = 256;
++
++// Layout mirror of XNU osfmk/mach/machine.h (MACH_KERNEL_PRIVATE struct machine_info).
++struct XnuMachineInfo {
++    int32_t  major_version;
++    int32_t  minor_version;
++    int32_t  max_cpus;
++    uint32_t memory_size;
++    uint64_t max_mem;
++    uint32_t physical_cpu;
++    int32_t  physical_cpu_max;
++    uint32_t logical_cpu;
++    int32_t  logical_cpu_max;
++};
++static_assert(offsetof(XnuMachineInfo, major_version) == 0, "unexpected machine_info.major_version offset");
++static_assert(offsetof(XnuMachineInfo, max_mem) == 16, "unexpected machine_info.max_mem offset");
++static_assert(offsetof(XnuMachineInfo, physical_cpu_max) == 28, "unexpected machine_info.physical_cpu_max offset");
++static_assert(offsetof(XnuMachineInfo, logical_cpu_max) == 36, "unexpected machine_info.logical_cpu_max offset");
++
++enum class ReconcileStatus : uint32_t {
++    kUpdated = 0,
++    kAlreadyReconciled,
++    kUnsupportedKernelVersion,
++    kMaxMemBootArg,
++    kMemoryOutsideDisabled,
++    kInvalidRange,
++    kMissingTargets,
++    kMachineInfoMismatch,
++    kCommPageUnavailable,
++    kCommPageMismatch,
++};
++
++inline const char *reconcileStatusName(ReconcileStatus status)
++{
++    switch (status) {
++    case ReconcileStatus::kUpdated: return "updated";
++    case ReconcileStatus::kAlreadyReconciled: return "already-reconciled";
++    case ReconcileStatus::kUnsupportedKernelVersion: return "unsupported-kernel-version";
++    case ReconcileStatus::kMaxMemBootArg: return "maxmem-boot-arg";
++    case ReconcileStatus::kMemoryOutsideDisabled: return "memory-outside-disabled";
++    case ReconcileStatus::kInvalidRange: return "invalid-range";
++    case ReconcileStatus::kMissingTargets: return "missing-targets";
++    case ReconcileStatus::kMachineInfoMismatch: return "machine-info-mismatch";
++    case ReconcileStatus::kCommPageUnavailable: return "commpage-unavailable";
++    case ReconcileStatus::kCommPageMismatch: return "commpage-mismatch";
++    }
++    return "unknown";
++}
++
++struct PhysicalMemoryReconcileResult {
++    uint64_t reported_bytes;
++    uint64_t carveout_bytes;
++    bool updated;
++    ReconcileStatus status;
++};
++
++// Free-standing substring check (no libc/std::string dependency so header works identically
++// in XNU kexts and host ASan/UBSan tests).
++inline bool isSupportedXnuKernelVersion(const char *kernel_version)
++{
++    if (!kernel_version)
++        return false;
++    const char *needle = kSupportedXnuVersionToken;
++    for (size_t i = 0; kernel_version[i] != '\0'; ++i) {
++        size_t j = 0;
++        while (needle[j] != '\0' && kernel_version[i + j] == needle[j])
++            ++j;
++        if (needle[j] == '\0')
++            return true;
++    }
++    return false;
++}
++
++inline PhysicalMemoryReconcileResult reconcilePhysicalMemorySize(
++    uint64_t dram_size_bytes,
++    uint64_t usable_bytes,
++    uint64_t current_reported_bytes,
++    bool maxmem_boot_arg_set,
++    bool memory_outside_disabled = false)
++{
++    if (maxmem_boot_arg_set) {
++        return {current_reported_bytes, 0, false, ReconcileStatus::kMaxMemBootArg};
++    }
++    if (memory_outside_disabled) {
++        return {current_reported_bytes, 0, false, ReconcileStatus::kMemoryOutsideDisabled};
++    }
++    if (dram_size_bytes == 0 || usable_bytes == 0) {
++        return {current_reported_bytes, 0, false, ReconcileStatus::kInvalidRange};
++    }
++    if ((dram_size_bytes & (kPhysicalMemMiB - 1)) != 0 ||
++        dram_size_bytes <= current_reported_bytes ||
++        dram_size_bytes < usable_bytes) {
++        return {current_reported_bytes, 0, false, ReconcileStatus::kInvalidRange};
++    }
++    const uint64_t carveout = dram_size_bytes - usable_bytes;
++    if (carveout == 0 || carveout > kMaxFirmwareCarveoutBytes) {
++        return {current_reported_bytes, 0, false, ReconcileStatus::kInvalidRange};
++    }
++    return {dram_size_bytes, carveout, true, ReconcileStatus::kUpdated};
++}
++
++struct PhysicalMemoryTargets {
++    uint64_t *max_mem_actual;
++    XnuMachineInfo *machine_info;
++    uint8_t *commpage_rw_base;
++    bool *reconciled;
++};
++
++struct PhysicalMemoryContext {
++    const char *kernel_version;
++    int32_t expected_version_major;
++    int32_t expected_version_minor;
++    uint64_t dram_size_bytes;
++    uint64_t usable_bytes;
++    bool maxmem_boot_arg_set;
++    bool memory_outside_disabled;
++};
++
++// All-or-nothing transaction: verifies kernel version, boot-args, range math,
++// machine_info ABI layout/prior value, and commpage ABI fingerprint/prior value
++// BEFORE mutating any target. On any failure, leaves all targets untouched and
++// does not latch `*targets.reconciled`.
++inline PhysicalMemoryReconcileResult applyPhysicalMemoryReconcile(
++    PhysicalMemoryTargets &targets,
++    const PhysicalMemoryContext &ctx)
++{
++    if (!targets.max_mem_actual || !targets.reconciled) {
++        return {0, 0, false, ReconcileStatus::kMissingTargets};
++    }
++    const uint64_t prev_reported = *targets.max_mem_actual;
++    if (*targets.reconciled) {
++        return {prev_reported, 0, false, ReconcileStatus::kAlreadyReconciled};
++    }
++    if (!isSupportedXnuKernelVersion(ctx.kernel_version)) {
++        return {prev_reported, 0, false, ReconcileStatus::kUnsupportedKernelVersion};
++    }
++    const auto math = reconcilePhysicalMemorySize(
++        ctx.dram_size_bytes,
++        ctx.usable_bytes,
++        prev_reported,
++        ctx.maxmem_boot_arg_set,
++        ctx.memory_outside_disabled);
++    if (!math.updated) {
++        return math;
++    }
++
++    // Verify machine_info ABI layout (fields before and after max_mem) and prior value.
++    if (!targets.machine_info) {
++        return {prev_reported, 0, false, ReconcileStatus::kMachineInfoMismatch};
++    }
++    const XnuMachineInfo &mi = *targets.machine_info;
++    const bool mi_layout_ok =
++        mi.major_version == ctx.expected_version_major &&
++        mi.minor_version == ctx.expected_version_minor &&
++        mi.max_cpus > 0 && mi.max_cpus <= kMaxSaneCpuCount &&
++        mi.physical_cpu_max > 0 && mi.physical_cpu_max <= mi.max_cpus &&
++        mi.logical_cpu_max >= mi.physical_cpu_max && mi.logical_cpu_max <= mi.max_cpus;
++    const bool mi_value_ok = (mi.max_mem == prev_reported || mi.max_mem == ctx.usable_bytes);
++    if (!mi_layout_ok || !mi_value_ok) {
++        return {prev_reported, 0, false, ReconcileStatus::kMachineInfoMismatch};
++    }
++
++    // Verify commpage RW mapping, ABI version, adjacent CPU counts, and prior memory size.
++    if (!targets.commpage_rw_base) {
++        return {prev_reported, 0, false, ReconcileStatus::kCommPageUnavailable};
++    }
++    const uint16_t comm_ver = *reinterpret_cast<const volatile uint16_t *>(
++        targets.commpage_rw_base + kArmCommPageVersionOffset);
++    const uint8_t comm_phys_cpus = *reinterpret_cast<const volatile uint8_t *>(
++        targets.commpage_rw_base + kArmCommPagePhysicalCpusOffset);
++    const uint8_t comm_log_cpus = *reinterpret_cast<const volatile uint8_t *>(
++        targets.commpage_rw_base + kArmCommPageLogicalCpusOffset);
++    volatile uint64_t *comm_mem_slot = reinterpret_cast<volatile uint64_t *>(
++        targets.commpage_rw_base + kArmCommPageMemorySizeOffset);
++    const uint64_t comm_cur = *comm_mem_slot;
++    const bool comm_layout_ok =
++        comm_ver == kArmCommPageExpectedVersion &&
++        comm_phys_cpus == static_cast<uint8_t>(mi.physical_cpu_max) &&
++        comm_log_cpus == static_cast<uint8_t>(mi.logical_cpu_max);
++    const bool comm_value_ok =
++        (comm_cur == mi.max_mem || comm_cur == prev_reported || comm_cur == ctx.usable_bytes);
++    if (!comm_layout_ok || !comm_value_ok) {
++        return {prev_reported, 0, false, ReconcileStatus::kCommPageMismatch};
++    }
++
++    // Phase 2: All checks passed; commit all three reporting targets atomically.
++    *targets.max_mem_actual = math.reported_bytes;
++    targets.machine_info->max_mem = math.reported_bytes;
++    *comm_mem_slot = math.reported_bytes;
++    *targets.reconciled = true;
++    return math;
++}
++
++} // namespace elden::platform
+diff --git a/drivers/common/platform/tests/physical_memory_host.cpp b/drivers/common/platform/tests/physical_memory_host.cpp
+new file mode 100755
+index 0000000..1801e52
+--- /dev/null
++++ b/drivers/common/platform/tests/physical_memory_host.cpp
+@@ -0,0 +1,275 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <initializer_list>
++
++#include "PhysicalMemoryReporting.h"
++
++using elden::platform::PhysicalMemoryContext;
++using elden::platform::PhysicalMemoryTargets;
++using elden::platform::ReconcileStatus;
++using elden::platform::XnuMachineInfo;
++using elden::platform::applyPhysicalMemoryReconcile;
++using elden::platform::kArmCommPageExpectedVersion;
++using elden::platform::kArmCommPageLogicalCpusOffset;
++using elden::platform::kArmCommPageMemorySizeOffset;
++using elden::platform::kArmCommPagePhysicalCpusOffset;
++using elden::platform::kArmCommPageVersionOffset;
++using elden::platform::kPhysicalMemGiB;
++using elden::platform::kPhysicalMemMiB;
++using elden::platform::reconcilePhysicalMemorySize;
++
++namespace {
++
++constexpr const char kPinnedXnuVersion[] =
++    "Darwin Kernel Version 25.5.0: Mon Dec 28 01:34:20 UTC 2026; "
++    "yzddmr6:onepluspad-2pro-macos-1.0.0/xnu-12377.121.6";
++
++struct FakeKernelState {
++    uint64_t max_mem_actual = 0;
++    XnuMachineInfo machine_info {};
++    alignas(16) uint8_t commpage[4096] {};
++    bool reconciled = false;
++
++    void init(uint64_t usable_bytes, int32_t maj = 25, int32_t min = 5, int32_t cpus = 8)
++    {
++        std::memset(commpage, 0, sizeof(commpage));
++        max_mem_actual = usable_bytes;
++        machine_info = {};
++        machine_info.major_version = maj;
++        machine_info.minor_version = min;
++        machine_info.max_cpus = cpus;
++        machine_info.memory_size = 0x80000000u;
++        machine_info.max_mem = usable_bytes;
++        machine_info.physical_cpu = static_cast<uint32_t>(cpus);
++        machine_info.physical_cpu_max = cpus;
++        machine_info.logical_cpu = static_cast<uint32_t>(cpus);
++        machine_info.logical_cpu_max = cpus;
++        *reinterpret_cast<uint16_t *>(commpage + kArmCommPageVersionOffset) = kArmCommPageExpectedVersion;
++        commpage[kArmCommPagePhysicalCpusOffset] = static_cast<uint8_t>(cpus);
++        commpage[kArmCommPageLogicalCpusOffset] = static_cast<uint8_t>(cpus);
++        *reinterpret_cast<uint64_t *>(commpage + kArmCommPageMemorySizeOffset) = usable_bytes;
++        reconciled = false;
++    }
++
++    uint64_t commpageMemSize() const
++    {
++        return *reinterpret_cast<const uint64_t *>(commpage + kArmCommPageMemorySizeOffset);
++    }
++
++    PhysicalMemoryTargets targets(bool with_commpage = true)
++    {
++        return {&max_mem_actual, &machine_info, with_commpage ? commpage : nullptr, &reconciled};
++    }
++
++    static PhysicalMemoryContext makeCtx(uint64_t dram, uint64_t usable,
++                                         bool maxmem = false, bool outside_off = false,
++                                         const char *ver = kPinnedXnuVersion)
++    {
++        return {ver, 25, 5, dram, usable, maxmem, outside_off};
++    }
++};
++
++} // namespace
++
++int main()
++{
++    // 1. 16 GB Y700 Gen 4 happy path: all 3 targets updated atomically and idempotent on repeat.
++    {
++        const uint64_t dram16 = 16ULL * kPhysicalMemGiB;
++        const uint64_t usable16 = 16038612992ULL; // live TB322FC: 15,295.61 MiB
++        FakeKernelState k;
++        k.init(usable16);
++        auto t = k.targets();
++        const auto r = applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16));
++        assert(r.updated && r.status == ReconcileStatus::kUpdated);
++        assert(r.reported_bytes == dram16 && r.carveout_bytes == dram16 - usable16);
++        assert(k.max_mem_actual == dram16);
++        assert(k.machine_info.max_mem == dram16);
++        assert(k.commpageMemSize() == dram16);
++        assert(k.reconciled);
++        // Second call is an idempotent no-op.
++        const auto r2 = applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16));
++        assert(!r2.updated && r2.status == ReconcileStatus::kAlreadyReconciled);
++        assert(k.max_mem_actual == dram16 && k.machine_info.max_mem == dram16 && k.commpageMemSize() == dram16);
++    }
++
++    // 2. 12 GB Y700 Gen 4 happy path: all 3 targets updated atomically to 12 GiB.
++    {
++        const uint64_t dram12 = 12ULL * kPhysicalMemGiB;
++        const uint64_t carveout = 1141256192ULL;
++        const uint64_t usable12 = dram12 - carveout;
++        FakeKernelState k;
++        k.init(usable12);
++        auto t = k.targets();
++        const auto r = applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram12, usable12));
++        assert(r.updated && r.status == ReconcileStatus::kUpdated);
++        assert(k.max_mem_actual == dram12 && k.machine_info.max_mem == dram12 && k.commpageMemSize() == dram12);
++        assert(k.reconciled);
++    }
++
++    // 3. 24 GB SM8750 variant happy path.
++    {
++        const uint64_t dram24 = 24ULL * kPhysicalMemGiB;
++        const uint64_t usable24 = dram24 - 1200ULL * kPhysicalMemMiB;
++        FakeKernelState k;
++        k.init(usable24);
++        auto t = k.targets();
++        const auto r = applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram24, usable24));
++        assert(r.updated && r.status == ReconcileStatus::kUpdated);
++        assert(k.max_mem_actual == dram24 && k.machine_info.max_mem == dram24 && k.commpageMemSize() == dram24);
++    }
++
++    // 4. Explicit memory-outside=0 boot-arg: MUST skip on 12 GB (9850 MiB usable, <4 GiB delta),
++    //    16 GB, and 24 GB alike, leaving ALL 3 targets untouched.
++    for (uint64_t gb : {12ULL, 16ULL, 24ULL}) {
++        const uint64_t dram = gb * kPhysicalMemGiB;
++        const uint64_t usable = 9850ULL * kPhysicalMemMiB;
++        FakeKernelState k;
++        k.init(usable);
++        auto t = k.targets();
++        const auto r = applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram, usable, false, true));
++        assert(!r.updated && r.status == ReconcileStatus::kMemoryOutsideDisabled);
++        assert(k.max_mem_actual == usable && k.machine_info.max_mem == usable && k.commpageMemSize() == usable);
++        assert(!k.reconciled);
++    }
++
++    // 5. Explicit maxmem= boot-arg: leaves ALL 3 targets untouched.
++    {
++        const uint64_t dram16 = 16ULL * kPhysicalMemGiB;
++        const uint64_t clamped = 8ULL * kPhysicalMemGiB;
++        FakeKernelState k;
++        k.init(clamped);
++        auto t = k.targets();
++        const auto r = applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, clamped, true, false));
++        assert(!r.updated && r.status == ReconcileStatus::kMaxMemBootArg);
++        assert(k.max_mem_actual == clamped && k.machine_info.max_mem == clamped && k.commpageMemSize() == clamped);
++        assert(!k.reconciled);
++    }
++
++    // 6. machine_info prior value mismatch: ALL 3 targets (including max_mem_actual!) stay untouched.
++    {
++        const uint64_t dram16 = 16ULL * kPhysicalMemGiB;
++        const uint64_t usable16 = 15ULL * kPhysicalMemGiB;
++        FakeKernelState k;
++        k.init(usable16);
++        k.machine_info.max_mem = 14ULL * kPhysicalMemGiB; // unexpected mismatch
++        auto t = k.targets();
++        const auto r = applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16));
++        assert(!r.updated && r.status == ReconcileStatus::kMachineInfoMismatch);
++        assert(k.max_mem_actual == usable16);
++        assert(k.machine_info.max_mem == 14ULL * kPhysicalMemGiB);
++        assert(k.commpageMemSize() == usable16);
++        assert(!k.reconciled);
++    }
++
++    // 7. machine_info ABI structural mismatch (version/CPU counts): fail closed, zero writes.
++    {
++        const uint64_t dram16 = 16ULL * kPhysicalMemGiB;
++        const uint64_t usable16 = 15ULL * kPhysicalMemGiB;
++        FakeKernelState k;
++        k.init(usable16);
++        k.machine_info.major_version = 99;
++        auto t = k.targets();
++        assert(applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16)).status ==
++               ReconcileStatus::kMachineInfoMismatch);
++        assert(k.max_mem_actual == usable16 && k.commpageMemSize() == usable16 && !k.reconciled);
++
++        k.init(usable16);
++        k.machine_info.max_cpus = 0;
++        assert(applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16)).status ==
++               ReconcileStatus::kMachineInfoMismatch);
++        assert(k.max_mem_actual == usable16 && !k.reconciled);
++    }
++
++    // 8. Commpage unavailable (nullptr): ALL 3 targets stay untouched (no partial update).
++    {
++        const uint64_t dram16 = 16ULL * kPhysicalMemGiB;
++        const uint64_t usable16 = 15ULL * kPhysicalMemGiB;
++        FakeKernelState k;
++        k.init(usable16);
++        auto t = k.targets(/*with_commpage=*/false);
++        const auto r = applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16));
++        assert(!r.updated && r.status == ReconcileStatus::kCommPageUnavailable);
++        assert(k.max_mem_actual == usable16 && k.machine_info.max_mem == usable16);
++        assert(!k.reconciled);
++    }
++
++    // 9. Commpage prior value, version, or adjacent CPU count mismatch: zero partial updates.
++    {
++        const uint64_t dram16 = 16ULL * kPhysicalMemGiB;
++        const uint64_t usable16 = 15ULL * kPhysicalMemGiB;
++        FakeKernelState k;
++        k.init(usable16);
++        *reinterpret_cast<uint64_t *>(k.commpage + kArmCommPageMemorySizeOffset) = 14ULL * kPhysicalMemGiB;
++        auto t = k.targets();
++        assert(applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16)).status ==
++               ReconcileStatus::kCommPageMismatch);
++        assert(k.max_mem_actual == usable16 && k.machine_info.max_mem == usable16 &&
++               k.commpageMemSize() == 14ULL * kPhysicalMemGiB && !k.reconciled);
++
++        k.init(usable16);
++        *reinterpret_cast<uint16_t *>(k.commpage + kArmCommPageVersionOffset) = 4; // unknown commpage version
++        assert(applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16)).status ==
++               ReconcileStatus::kCommPageMismatch);
++        assert(k.max_mem_actual == usable16 && k.machine_info.max_mem == usable16 && !k.reconciled);
++
++        k.init(usable16);
++        k.commpage[kArmCommPageLogicalCpusOffset] = 4; // disagrees with machine_info.logical_cpu_max (8)
++        assert(applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16)).status ==
++               ReconcileStatus::kCommPageMismatch);
++        assert(k.max_mem_actual == usable16 && k.machine_info.max_mem == usable16 && !k.reconciled);
++    }
++
++    // 10. Unsupported / unknown XNU kernel version: fail closed, zero writes.
++    for (const char *bad_ver : {
++             static_cast<const char *>(nullptr),
++             "",
++             "Darwin Kernel Version 26.0.0: root:xnu-13000.1.0~1/RELEASE_ARM64_T8132",
++         }) {
++        const uint64_t dram16 = 16ULL * kPhysicalMemGiB;
++        const uint64_t usable16 = 15ULL * kPhysicalMemGiB;
++        FakeKernelState k;
++        k.init(usable16);
++        auto t = k.targets();
++        const auto r = applyPhysicalMemoryReconcile(t, FakeKernelState::makeCtx(dram16, usable16, false, false, bad_ver));
++        assert(!r.updated && r.status == ReconcileStatus::kUnsupportedKernelVersion);
++        assert(k.max_mem_actual == usable16 && k.machine_info.max_mem == usable16 &&
++               k.commpageMemSize() == usable16 && !k.reconciled);
++    }
++
++    // 11. Failed attempt must NOT latch reconciled: a subsequent valid call succeeds cleanly.
++    {
++        const uint64_t dram16 = 16ULL * kPhysicalMemGiB;
++        const uint64_t usable16 = 15ULL * kPhysicalMemGiB;
++        FakeKernelState k;
++        k.init(usable16);
++        auto t_no_cp = k.targets(/*with_commpage=*/false);
++        assert(applyPhysicalMemoryReconcile(t_no_cp, FakeKernelState::makeCtx(dram16, usable16)).status ==
++               ReconcileStatus::kCommPageUnavailable);
++        assert(!k.reconciled);
++        auto t_ok = k.targets(/*with_commpage=*/true);
++        const auto r = applyPhysicalMemoryReconcile(t_ok, FakeKernelState::makeCtx(dram16, usable16));
++        assert(r.updated && r.status == ReconcileStatus::kUpdated && k.reconciled);
++        assert(k.max_mem_actual == dram16 && k.machine_info.max_mem == dram16 && k.commpageMemSize() == dram16);
++    }
++
++    // 12. Pure range & secondary 4 GiB carveout boundary guards.
++    {
++        const uint64_t usable = 15ULL * kPhysicalMemGiB;
++        assert(!reconcilePhysicalMemorySize(0, usable, usable, false).updated);
++        assert(!reconcilePhysicalMemorySize(16ULL * kPhysicalMemGiB + 4096, usable, usable, false).updated);
++        assert(!reconcilePhysicalMemorySize(12ULL * kPhysicalMemGiB, usable, usable, false).updated);
++        assert(!reconcilePhysicalMemorySize(usable, usable, usable, false).updated);
++        assert(!reconcilePhysicalMemorySize(16ULL * kPhysicalMemGiB, 0, usable, false).updated);
++        const uint64_t dram12 = 12ULL * kPhysicalMemGiB;
++        assert(reconcilePhysicalMemorySize(dram12, 8ULL * kPhysicalMemGiB, 8ULL * kPhysicalMemGiB, false).updated);
++        assert(!reconcilePhysicalMemorySize(dram12, 8ULL * kPhysicalMemGiB - kPhysicalMemMiB,
++                                            8ULL * kPhysicalMemGiB - kPhysicalMemMiB, false).updated);
++    }
++
++    std::printf("PASS physical_memory_host (12 suites: 12GB/16GB/24GB/atomic/version/layout/outside0/retry)\n");
++    return 0;
++}
 diff --git a/drivers/common/platform/KeyStoreStandIn.cpp b/drivers/common/platform/KeyStoreStandIn.cpp
 index 776cb33b..c7f77069 100644
 --- a/drivers/common/platform/KeyStoreStandIn.cpp
@@ -324,7 +926,7 @@ index 529767bb..4f226e96 100644
  };
 
 diff --git a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
-index cc9a0f4d..4bdc5f1b 100644
+index cc9a0f4..e770125 100644
 --- a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
 +++ b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
 @@ -57,6 +57,7 @@
@@ -335,7 +937,18 @@ index cc9a0f4d..4bdc5f1b 100644
  #include <libkern/c++/OSBoolean.h>
  #include <libkern/c++/OSNumber.h>
  #include <libkern/c++/OSString.h>
-@@ -162,6 +163,9 @@ int numberProperty(IOService *s, const char *key)
+@@ -81,6 +82,10 @@ extern "C" {
+ extern volatile int32_t sm8750_thermal_state;
+ // The kernel's sysctl by name (bsd/kern/kern_newsysctl.c).
+ int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++// Exported IOPMrootDomain::reportUserInput() (iokit/Kernel/IOPMrootDomain.cpp): on arm64 macOS
++// (!DISPLAY_WRANGLER_PRESENT), submits kStimulusDarkWakeActivityTickle when Graphics capability
++// is off so DarkWake promotes to FullWake even if powerd already holds UserIsActive/PreventSystemSleep.
++void iopmRootDomainReportUserInput(IOPMrootDomain *self) __asm__("__ZN14IOPMrootDomain15reportUserInputEv");
+ // Post-mortem breadcrumb: 1 started, 2 running.
+ volatile int32_t sm8750_policy_stage = 0;
+ }
+@@ -162,6 +167,9 @@ int numberProperty(IOService *s, const char *key)
  // ---------------------------------------------------------------------------------------------------------------- sysctls
  volatile uint32_t gLidArm;
  volatile uint32_t gLpm;                 // machdep.sm8750_policy_lpm
@@ -345,8 +958,8 @@ index cc9a0f4d..4bdc5f1b 100644
  IOLock *gStatusLock;
  char gStatus[640] = "starting\n";
  void kickFromSysctl();
-@@ -200,7 +204,43 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
-
+@@ -200,7 +208,43 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+ 
  // machdep.sm8750_policy (read only) and machdep.sm8750_policy_lpm (root writes), registered at start. Filled in at run time rather
  // than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e.
 -struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm;
@@ -387,10 +1000,10 @@ index cc9a0f4d..4bdc5f1b 100644
 +}
 +
 +struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm, gOidSleepDefer, gOidSleepAck, gOidKeyMode;
-
+ 
  }  // namespace
-
-@@ -234,13 +274,15 @@ class Sm8750Policy : public IOService {
+ 
+@@ -234,13 +278,15 @@ class Sm8750Policy : public IOService {
   public:
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
@@ -401,14 +1014,14 @@ index cc9a0f4d..4bdc5f1b 100644
 -  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32 };   // what woke the thread (log)
 +  enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32, kPowerKey = 64 };   // what woke the thread (log)
    void kick(uint32_t bits);
-
+ 
   private:
 -  enum : uintptr_t { kRefKeyboard = 1, kRefPower = 2, kRefOther = 3, kRefDisplay = 4 };
 +  enum : uintptr_t { kRefKeyboard = 1, kRefPower = 2, kRefOther = 3, kRefDisplay = 4, kRefUsbDp = 5 };
-
+ 
    static void threadMain(void *self, wait_result_t);
    static bool published(void *target, void *ref, IOService *service, IONotifier *notifier);
-@@ -254,13 +296,18 @@ class Sm8750Policy : public IOService {
+@@ -254,13 +300,18 @@ class Sm8750Policy : public IOService {
    void perform(const Actions &a, const Inputs &in, bool fromThread);
    Result call(const char *service, const char *function, uint32_t value);
    Result gpuCall(uint32_t khz, uint32_t *client);
@@ -416,7 +1029,7 @@ index cc9a0f4d..4bdc5f1b 100644
 +  void describe(const Inputs &in, const View &v, uint32_t tick);
    void publishView(const View &v, const Inputs &in);
 +  bool syncUsbSleepHold(bool forceActive = false);
-
+ 
    Config fConfig;
    Engine fEngine{Config()};
    IOLock *fLock = nullptr;
@@ -428,7 +1041,7 @@ index cc9a0f4d..4bdc5f1b 100644
    uint32_t fPending = 0;
    IOService *fKeyboard = nullptr, *fPowerSource = nullptr, *fGpu = nullptr;   // retained once found
    // NativeGopDisplay (the panel's): retained once found, its messages listened to; one with sm8750-display-power-messages replaces
-@@ -277,6 +324,7 @@ class Sm8750Policy : public IOService {
+@@ -277,6 +328,7 @@ class Sm8750Policy : public IOService {
    uint32_t fWakeMask = 0;
    // Counters.
    uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fChanges = 0;
@@ -436,7 +1049,7 @@ index cc9a0f4d..4bdc5f1b 100644
    Inputs fLast;
    bool fHaveLast = false;
    View fLastView;
-@@ -317,9 +365,11 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -317,9 +369,11 @@ bool Sm8750Policy::start(IOService *provider)
  {
    if (!IOService::start(provider)) return false;
    fLock = IOLockAlloc();
@@ -449,7 +1062,7 @@ index cc9a0f4d..4bdc5f1b 100644
      note("FAILED: no lock");
      return false;
    }
-@@ -377,17 +427,27 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -377,17 +431,27 @@ bool Sm8750Policy::start(IOService *provider)
    fillOid(gOidLpm, "sm8750_policy_lpm", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlLpm, "I",
            "Sm8750Policy: macOS Low Power Mode (0/1), mirrored by erhai-thermald");
    fillOid(gOidLidArm,"sm8750_policy_lid_arm",CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,sysctlLidArm,"I","Explicit lid sleep gate; physical polarity observation first");
@@ -479,7 +1092,7 @@ index cc9a0f4d..4bdc5f1b 100644
      IOService::addMatchingNotification(gIOPublishNotification, match, &Sm8750Policy::published, this, reinterpret_cast<void *>(ref));
      match->release();
    }
-@@ -399,6 +459,8 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -399,6 +463,8 @@ bool Sm8750Policy::start(IOService *provider)
      if (r != kIOReturnSuccess) note("scheduled wakes: not registered (%#x)", r);
      OSSafeReleaseNULL(settings[0]);
    }
@@ -488,7 +1101,7 @@ index cc9a0f4d..4bdc5f1b 100644
    registerService();
    kick(kService);   // the first turn, whatever is published yet
    thread_t t = nullptr;
-@@ -428,6 +490,12 @@ bool Sm8750Policy::published(void *target, void *ref, IOService *service, IONoti
+@@ -428,6 +494,12 @@ bool Sm8750Policy::published(void *target, void *ref, IOService *service, IONoti
      self->kick(kDisplay);
      return true;
    }
@@ -501,7 +1114,7 @@ index cc9a0f4d..4bdc5f1b 100644
    IOService **slot = which == kRefKeyboard ? &self->fKeyboard : which == kRefPower ? &self->fPowerSource : nullptr;
    if (slot && !*slot) {
      service->retain();
-@@ -464,6 +532,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService
+@@ -464,6 +536,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService
      self->kick(kPower);
      return kIOReturnSuccess;
    }
@@ -511,8 +1124,8 @@ index cc9a0f4d..4bdc5f1b 100644
 +  }
    return kIOReturnUnsupported;
  }
-
-@@ -543,12 +615,15 @@ Inputs Sm8750Policy::gather(bool readProfiles)
+ 
+@@ -543,12 +619,15 @@ Inputs Sm8750Policy::gather(bool readProfiles)
        display = copyDisplay(&marked);
      }
    }
@@ -529,10 +1142,10 @@ index cc9a0f4d..4bdc5f1b 100644
    if (!readProfiles) return in;
    in.lpm = __atomic_load_n(&gLpm, __ATOMIC_ACQUIRE) != 0;
    // Sm8750Gpu's slots (published before its service is: a service found has the property, or never will).
-@@ -592,6 +667,103 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
+@@ -592,6 +671,103 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
    return r == kIOReturnSuccess ? Result::taken : Result::unsupported;
  }
-
+ 
 +static bool usbHostOrDpDockActive()
 +{
 +  // AppleUSBXHCI (Sm8750XhciHost) does not implement SM8750 DWC3 s2idle suspend/resume:
@@ -633,48 +1246,46 @@ index cc9a0f4d..4bdc5f1b 100644
  void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
  {
    IOPMrootDomain *root = getPMRootDomain();
-@@ -600,6 +772,22 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+@@ -600,15 +776,46 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
      const sm8750policy::Action &x = a.a[i];
      switch (x.kind) {
        case Kind::root:
 +        if (x.value == kIOPMSleepNow && usbHostOrDpDockActive()) {
 +          (void)syncUsbSleepHold(true);
-+          if (IOService *wrangler = fConfig.act ? copyByClass("IODisplayWrangler") : nullptr) {
-+            if (OSDictionary *dict = OSDictionary::withCapacity(1)) {
-+              dict->setObject("IORequestIdle", kOSBooleanTrue);
-+              (void)wrangler->setProperties(dict);
-+              dict->release();
-+            }
-+            wrangler->release();
++          if (fConfig.act) {
++            const uint32_t seq = __atomic_add_fetch(&fDisplaySleepSeq, 1u, __ATOMIC_ACQ_REL);
++            setProperty("sm8750-policy-display-sleep-seq", uint64_t(seq), 32);
++            messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-display-sleep-seq"));
++            note("root domain: downgraded kIOPMSleepNow to display-only sleep seq=%u (USB host / DP dock active; %s)", seq, x.why);
 +          }
-+          const uint32_t seq = __atomic_add_fetch(&fDisplaySleepSeq, 1u, __ATOMIC_ACQ_REL);
-+          setProperty("sm8750-policy-display-sleep-seq", uint64_t(seq), 32);
-+          messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-display-sleep-seq"));
-+          note("root domain: downgraded kIOPMSleepNow to display-only sleep seq=%u (USB host / DP dock active; %s)", seq, x.why);
 +          break;
 +        }
          __atomic_add_fetch(&fRootSent, 1u, __ATOMIC_RELAXED);
          if (fConfig.act && root) root->receivePowerNotification(x.value);
          note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
-@@ -609,6 +797,26 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
-         if (fConfig.act && root) root->requestUserActive(this, x.why);
+         break;
+       case Kind::userActive:
+         __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
+-        if (fConfig.act && root) root->requestUserActive(this, x.why);
++        if (fConfig.act && root) {
++          iopmRootDomainReportUserInput(root);
++          root->requestUserActive(this, x.why);
++        }
          note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
          break;
 +      case Kind::displaySleep: {
-+        IOService *wrangler = fConfig.act ? copyByClass("IODisplayWrangler") : nullptr;
-+        IOReturn dr = kIOReturnNotFound;
-+        if (wrangler) {
-+          if (OSDictionary *dict = OSDictionary::withCapacity(1)) {
-+            dict->setObject("IORequestIdle", kOSBooleanTrue);
-+            dr = wrangler->setProperties(dict);
-+            dict->release();
-+          }
-+          wrangler->release();
++        // Never force-idle the display wrangler from kernel_task (Pitfall #152: DW forceIdle
++        // desyncs WindowServer/IOMFB on subsequent wake, leaving the panel stuck black).
++        // Hand off via sm8750-policy-display-sleep-seq so elden-powerkey-sleep blanks cleanly
++        // through SkyLight (_SLSDisplayManagerRequestDisplaysIdle via pmset displaysleepnow).
++        if (fConfig.act) {
++          const uint32_t seq = __atomic_add_fetch(&fDisplaySleepSeq, 1u, __ATOMIC_ACQ_REL);
++          setProperty("sm8750-policy-display-sleep-seq", uint64_t(seq), 32);
++          messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-display-sleep-seq"));
++          note("display sleep seq=%u (%s): userspace bridge", seq, x.why);
++        } else {
++          note("display sleep (%s): would signal userspace bridge", x.why);
 +        }
-+        const uint32_t seq = __atomic_add_fetch(&fDisplaySleepSeq, 1u, __ATOMIC_ACQ_REL);
-+        setProperty("sm8750-policy-display-sleep-seq", uint64_t(seq), 32);
-+        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-display-sleep-seq"));
-+        note("display sleep seq=%u (%s): wrangler r=0x%x", seq, x.why, unsigned(dr));
 +        break;
 +      }
 +      case Kind::deferSleep:
@@ -683,16 +1294,16 @@ index cc9a0f4d..4bdc5f1b 100644
        case Kind::thermalProfile: {
          ++fProfileCalls;
          const Result r = fConfig.act ? call("Sm8750Thermal", "sm8750-thermal-profile", x.value) : Result::taken;
-@@ -651,7 +859,7 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+@@ -651,7 +858,7 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
    (void)in;
  }
-
+ 
 -void Sm8750Policy::describe(const Inputs &in, const View &v)
 +void Sm8750Policy::describe(const Inputs &in, const View &v, uint32_t tick)
  {
    IOLockLock(gStatusLock);
    snprintf(gStatus, sizeof gStatus,
-@@ -664,8 +872,7 @@ void Sm8750Policy::describe(const Inputs &in, const View &v)
+@@ -664,8 +871,7 @@ void Sm8750Policy::describe(const Inputs &in, const View &v)
             fEngine.gpuOwnSlot() ? ", client 1" : fEngine.gpuHeld() ? ", Sm8750Thermal holds the slot" : ", shared slot",
             v.keyboardWake ? 1u : 0u, v.keyboardLatch ? 1u : 0u, __atomic_load_n(&fRootSent, __ATOMIC_RELAXED),
             __atomic_load_n(&fUserActive, __ATOMIC_RELAXED), fProfileCalls, fGpuCalls, __atomic_load_n(&fKeys, __ATOMIC_RELAXED),
@@ -701,8 +1312,8 @@ index cc9a0f4d..4bdc5f1b 100644
 +           fKbdWakes, fInputChanges, in.displayMessages, in.displayEvents ? "events" : "polled", tick);
    IOLockUnlock(gStatusLock);
  }
-
-@@ -706,6 +913,7 @@ void Sm8750Policy::run()
+ 
+@@ -706,6 +912,7 @@ void Sm8750Policy::run()
  {
    sm8750_policy_stage = 2;
    uint32_t tick = 0, clamshellSeen = 0;
@@ -710,10 +1321,10 @@ index cc9a0f4d..4bdc5f1b 100644
    for (;;) {
      IOLockLock(fLock);
      while (!fPending) {
-@@ -721,8 +929,10 @@ void Sm8750Policy::run()
+@@ -721,8 +928,10 @@ void Sm8750Policy::run()
      fPending = 0;
      IOLockUnlock(fLock);
-
+ 
 +    const uint32_t ackSeq = __atomic_exchange_n(&gSleepAckSeq, 0u, __ATOMIC_ACQ_REL);
      const uint64_t now = nowMs();
 -    const Inputs in = gather(true);
@@ -722,7 +1333,7 @@ index cc9a0f4d..4bdc5f1b 100644
      const bool inputsChanged = !fHaveLast || in.lid != fLast.lid || in.attached != fLast.attached || in.power != fLast.power ||
                                 in.screen != fLast.screen || in.lpm != fLast.lpm || in.thermal != fLast.thermal ||
                                 in.gpuClients != fLast.gpuClients;
-@@ -739,7 +949,23 @@ void Sm8750Policy::run()
+@@ -739,7 +948,23 @@ void Sm8750Policy::run()
          note("Sm8750Gpu publishes no sm8750-gpu-ceiling-clients (one shared slot): Power Saver's ceiling is never written over "
               "Sm8750Thermal's passive one (breadcrumb read, a 5 s tick while ours is in, put back after a race)");
      }
@@ -747,7 +1358,7 @@ index cc9a0f4d..4bdc5f1b 100644
      perform(a, in, true);
      // gpio95 rising since the last turn: a display wake if the rules allow it.
      const uint32_t rises = __atomic_load_n(&fStatusRises, __ATOMIC_ACQUIRE);
-@@ -767,10 +993,14 @@ void Sm8750Policy::run()
+@@ -767,10 +992,14 @@ void Sm8750Policy::run()
               v.closeWhy, profileName(v.profile), v.profileWhy, v.gpuKhz / 1000, v.keyboardWake ? "on" : "off",
               v.keyboardLatch ? "on" : "off");
      publishView(v, in);
@@ -764,7 +1375,7 @@ index cc9a0f4d..4bdc5f1b 100644
      if (fEngine.tickWhy(in) == Engine::Tick::displayPoll && !fConfig.displayTick && !fDisplayPollLogged) {
        fDisplayPollLogged = true;   // once a boot
        note("keyboard wake: NativeGopDisplay sends no display-power messages (%s): its sm8750-display-power is read every %u ms while "
-@@ -790,7 +1020,12 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
+@@ -790,7 +1019,12 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
      Actions out;
      const char *why = "";
      const uint32_t held = uint32_t(uintptr_t(param1));
@@ -1585,7 +2196,7 @@ index 00000000..fe000131
 +
 +} // namespace erhaipower
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
-index 6444d197..aef27385 100644
+index 6444d19..7c52b88 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
 +++ b/drivers/soc/power/ErhaiPower.cpp
 @@ -17,6 +17,8 @@
@@ -1990,7 +2601,7 @@ index 6444d197..aef27385 100644
  static void feedPump(uint64_t now) {
      const PbmState &b = session.battery;
      const int32_t *v = b.value;
-@@ -849,6 +1091,7 @@ static void feedPump(uint64_t now) {
+@@ -849,11 +1091,13 @@ static void feedPump(uint64_t now) {
      IOLockUnlock(runtime.lock);
      if (changed) wakePump();
  }
@@ -1998,22 +2609,42 @@ index 6444d197..aef27385 100644
  
  // The port for Sm8750Dwc3 (UsbcPresence), after each pass: a committed status stands until a failure, a link change or a change
  // indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
-@@ -864,8 +1107,14 @@ static void publishPresence() {
+ static void publishPresence() {
+     static UsbcPort *port;
++    static UsbcPort *port2;
+     if (!port) {
+         const UsbcPort unknown = {};
+         OSData *d = OSData::withBytes(&unknown, sizeof unknown);
+@@ -863,9 +1107,27 @@ static void publishPresence() {
+         d->release();
      }
      const Sm8750ChargeContract &c = session.contract;
-     port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
-+    if (c.cap_connectors > 1) {
-+        const uint32_t prev = __atomic_load_n(&otherPresenceWord, __ATOMIC_RELAXED);
-+        const uint32_t next = UsbcPresence::next(prev, c.other_valid, c.other_connected);
-+        __atomic_store_n(&otherPresenceWord, next, __ATOMIC_RELEASE);
+-    port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected));
++    // Keep second-resource creation conditional on multi-connector capability (or explicit connector 2),
++    // but once created always update it—including after GLINK resets when cap_connectors clears to 0.
++    if (!port2 && (c.cap_connectors > 1 || c.connector == 2)) {
++        const UsbcPort unknown2 = {};
++        if (OSData *d2 = OSData::withBytes(&unknown2, sizeof unknown2)) {
++            port2 = static_cast<UsbcPort *>(const_cast<void *>(d2->getBytesNoCopy()));
++            IOService::publishResource(UsbcPresence::kResource2, d2);
++            d2->release();
++        }
 +    }
++    const auto phys = UsbcPresence::mapPhysical(
++        c.connector, c.status_valid != 0, c.connected != 0,
++        c.other_valid != 0, c.other_connected != 0);
++    port->publish(UsbcPresence::next(port->read(), phys.port1Valid, phys.port1Connected));
++    if (port2) port2->publish(UsbcPresence::next(port2->read(), phys.port2Valid, phys.port2Connected));
++    const uint32_t prevOther = __atomic_load_n(&otherPresenceWord, __ATOMIC_RELAXED);
++    const uint32_t nextOther = UsbcPresence::next(prevOther, phys.port2Valid, phys.port2Connected);
++    __atomic_store_n(&otherPresenceWord, nextOther, __ATOMIC_RELEASE);
  }
  
 +#ifndef ELDEN_POWER_READONLY
  static void pumpPen(bool ready, uint64_t now) {
      IOLockLock(runtime.lock);
      const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
-@@ -883,6 +1132,7 @@ static void pumpPen(bool ready, uint64_t now) {
+@@ -883,6 +1145,7 @@ static void pumpPen(bool ready, uint64_t now) {
      }
      if (notify) wakePen();
  }
@@ -2021,7 +2652,7 @@ index 6444d197..aef27385 100644
  
  static void worker(void *, wait_result_t) {
      IOLockLock(runtime.lock);
-@@ -922,27 +1172,59 @@ static void worker(void *, wait_result_t) {
+@@ -922,27 +1185,59 @@ static void worker(void *, wait_result_t) {
          }
          uint64_t now = uptimeMs();
          if (ready) pump(now);
@@ -2094,7 +2725,7 @@ index 6444d197..aef27385 100644
          }
          if (notifyUsbc) {
              IOLockUnlock(runtime.lock);
-@@ -952,7 +1234,9 @@ static void worker(void *, wait_result_t) {
+@@ -952,7 +1247,9 @@ static void worker(void *, wait_result_t) {
          bool plugged = false;
          if (!runtime.count && !runtime.wake) {
              uint64_t deadline;
@@ -2105,7 +2736,7 @@ index 6444d197..aef27385 100644
              const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
              if (penWait && penWait < delay) delay = penWait;
              // A refresh comes on time, a pump session's without DarkWake timer coalescing (timer_call.c).
-@@ -973,7 +1257,7 @@ static void worker(void *, wait_result_t) {
+@@ -973,7 +1270,7 @@ static void worker(void *, wait_result_t) {
                  Sm8750ChargeContract &c = session.contract;
                  if (ready && c.quarantined) {
                      sm8750_contract_link(&c, true);
@@ -2114,7 +2745,7 @@ index 6444d197..aef27385 100644
                  }
                  session.refresh = 0;
                  session.slowRefresh = 0;
-@@ -984,13 +1268,18 @@ static void worker(void *, wait_result_t) {
+@@ -984,13 +1281,18 @@ static void worker(void *, wait_result_t) {
          runtime.wake = false;
          IOLockUnlock(runtime.lock);
          // A charger plugged in asleep woke the tablet, maybe with its cover closed: no sleep before charge() has decided about it.
@@ -2133,7 +2764,7 @@ index 6444d197..aef27385 100644
      IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
      OSData *d = chosen ? OSDynamicCast(OSData, chosen->getProperty("erhai-battery-gauge")) : nullptr;
      uint32_t address = 0;
-@@ -1004,11 +1293,27 @@ static void gaugeStart() {
+@@ -1004,11 +1306,27 @@ static void gaugeStart() {
      if (gaugeReady) gaugeBus.take(sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs, kGaugeStretchNs));
      else IOLog("ErhaiPower: battery gauge at %#x: the I2C pins do not map; the battery stays unknown\n", address);
      number("BatteryGaugeAddress", address);
@@ -2161,7 +2792,7 @@ index 6444d197..aef27385 100644
      unsigned bootLimit = 0;
      PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
      chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
-@@ -1039,6 +1344,13 @@ static bool start(IOService *service) {
+@@ -1039,6 +1357,13 @@ static bool start(IOService *service) {
      service->registerService();
      if (!erhai_smc_start(service))
          IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
@@ -2175,7 +2806,7 @@ index 6444d197..aef27385 100644
      return true;
  }
  }
-@@ -1055,6 +1367,13 @@ class ErhaiPower : public IOService {
+@@ -1055,6 +1380,13 @@ class ErhaiPower : public IOService {
      OSDeclareDefaultStructors(ErhaiPower)
  public:
      void stop(IOService *provider) override {
@@ -2189,7 +2820,7 @@ index 6444d197..aef27385 100644
          // The worker returns to 5 V and drops its sleep assertion on its next decision.
          __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
          IOService::stop(provider);
-@@ -1062,6 +1381,57 @@ public:
+@@ -1062,6 +1394,57 @@ public:
      IOReturn setProperties(OSObject *properties) override {
          OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
          if (!dict) return kIOReturnBadArgument;
@@ -2247,7 +2878,7 @@ index 6444d197..aef27385 100644
          OSObject *limitObj = dict->getObject("erhai-charge-limit");
          OSObject *suspendObj = dict->getObject("erhai-input-suspend");
          OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *suspend = OSDynamicCast(OSNumber, suspendObj);
-@@ -1077,6 +1447,7 @@ public:
+@@ -1077,6 +1460,7 @@ public:
          if (r.limit) erhaipower::storeChargeLimit(unsigned(r.limitValue));
          erhaipower::wakeWorker();
          return kIOReturnSuccess;
@@ -2736,18 +3367,19 @@ index 48d3faa2..a38e054e 100644
 +    return s;
 +}
 diff --git a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-index 164ee8f3..fd80b6fd 100644
+index 164ee8f..6f225d0 100644
 --- a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 +++ b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  // Copyright (c) 2026 Leo Zhang.
  #include "ChargeContract.h"
 +#include "UsbcObservation.h"
++#include "../../UsbcWake.h"
  #include <cassert>
  #include <cstdio>
  #include <cstring>
-@@ -40,7 +41,7 @@ struct Ppm {
+@@ -40,7 +42,7 @@ struct Ppm {
      Sm8750ChargeContract c{};
      uint64_t now=10;
      uint64_t control=0;
@@ -2756,7 +3388,7 @@ index 164ee8f3..fd80b6fd 100644
      uint32_t rdo=fixedRdo(2,1600);
      uint32_t pdos[7]={fixed(5000,3000),fixed(9000,2000),pps(3300,11000,3000),fixed(12000,1500),fixed(15000,1500),0,0};
      unsigned count=5;
-@@ -91,8 +92,9 @@ struct Ppm {
+@@ -91,8 +93,9 @@ struct Ppm {
                  cci=1u<<31;
                  if(cmd==6) { cci|=16u<<8; msg[0]=4; msg[4]=uint8_t(connectorCount); msg[5]=missingPdoFeature?0:16; }
                  else if(cmd==0x12) {
@@ -2767,7 +3399,7 @@ index 164ee8f3..fd80b6fd 100644
                      sm8750_contract_put32(msg+4,changeOnVerify&&c.stage==Sm8750ContractVerify ? fixedRdo(1,500) : rdo);
                  } else if(cmd==0x10) {
                      unsigned offset=(control>>24)&255;
-@@ -319,4 +321,57 @@ static void asynchronousNonPd() {
+@@ -319,4 +322,84 @@ static void asynchronousNonPd() {
      uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
      assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
  }
@@ -2824,13 +3456,108 @@ index 164ee8f3..fd80b6fd 100644
 +    assert(p.reads - readsBefore == 2);
 +}
 +
++static void presenceMappingAndResetInvalidation() {
++    using erhaipower::UsbcPresence;
++    // Default connector=1: primary -> physical 1, sibling -> physical 2.
++    {
++        auto p = UsbcPresence::mapPhysical(1, true, true, true, false);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port1Valid, p.port1Connected) & 3u) == UsbcPresence::kPartner);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port2Valid, p.port2Connected) & 3u) == UsbcPresence::kEmpty);
++    }
++    // Override erhai-ucsi-connector=2: primary (conn 2 partner) -> physical 2, sibling (conn 1 empty) -> physical 1.
++    {
++        auto p = UsbcPresence::mapPhysical(2, true, true, true, false);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port1Valid, p.port1Connected) & 3u) == UsbcPresence::kEmpty);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port2Valid, p.port2Connected) & 3u) == UsbcPresence::kPartner);
++    }
++    // Transport reset clears cap_connectors/status_valid/other_valid -> existing port2 must transition Empty -> Unknown.
++    {
++        uint32_t port1 = UsbcPresence::kPartner;
++        uint32_t port2 = UsbcPresence::next(UsbcPresence::kPartner, true, false);  // kEmpty with detach count=1
++        assert(UsbcPresence::empty(port2));
++        auto p = UsbcPresence::mapPhysical(1, false, false, false, false);
++        port1 = UsbcPresence::next(port1, p.port1Valid, p.port1Connected);
++        port2 = UsbcPresence::next(port2, p.port2Valid, p.port2Connected);
++        assert((port1 & 3u) == UsbcPresence::kUnknown);
++        assert((port2 & 3u) == UsbcPresence::kUnknown && !UsbcPresence::empty(port2));
++    }
++}
++
 +int main() {
-+    dualConnectorDrain(); pdWithoutPdosRefreshSkipsProbe(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
++    presenceMappingAndResetInvalidation(); dualConnectorDrain(); pdWithoutPdosRefreshSkipsProbe(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
 diff --git a/drivers/soc/power/UsbcWake.h b/drivers/soc/power/UsbcWake.h
-index 066ad137..2317e9a2 100644
+index 066ad13..2e47f8e 100644
 --- a/drivers/soc/power/UsbcWake.h
 +++ b/drivers/soc/power/UsbcWake.h
-@@ -95,6 +95,25 @@ struct UsbcWakeTracker {
+@@ -17,6 +17,7 @@ namespace erhaipower {
+ // when the role leaves device; a refresh or a repeated status changes nothing.
+ struct UsbcPresence {
+     static constexpr const char *kResource = "ErhaiUsbcPresence";
++    static constexpr const char *kResource2 = "ErhaiUsbcPresence2";
+     static constexpr uint32_t kUnknown = 0, kEmpty = 1, kPartner = 2;
+ 
+     static uint32_t next(uint32_t word, bool known, bool connected)
+@@ -26,6 +27,23 @@ struct UsbcPresence {
+     }
+     static uint32_t detaches(uint32_t word) { return word >> 2; }
+     static bool empty(uint32_t word) { return (word & 3u) == kEmpty; }
++
++    struct PhysicalPair {
++        bool port1Valid = false, port1Connected = false;
++        bool port2Valid = false, port2Connected = false;
++    };
++
++    // Map primary (c.connector) and sibling snapshots to physical connector 1 (ErhaiUsbcPresence)
++    // and physical connector 2 (ErhaiUsbcPresence2), preserving connector=1 default and swapping
++    // when erhai-ucsi-connector=2 is configured.
++    static PhysicalPair mapPhysical(uint8_t primaryConnector,
++                                    bool primaryValid, bool primaryConnected,
++                                    bool otherValid, bool otherConnected)
++    {
++        if (primaryConnector == 2)
++            return {otherValid, otherConnected, primaryValid, primaryConnected};
++        return {primaryValid, primaryConnected, otherValid, otherConnected};
++    }
+ };
+ 
+ struct UsbcPort {
+@@ -34,15 +52,30 @@ struct UsbcPort {
+ 
+ #ifdef KERNEL
+     // Published once ErhaiPower's worker runs, for the rest of the boot; null until then, and without ErhaiPower.
+-    static UsbcPort *find()
++    static UsbcPort *findPort(uint8_t connector = 1)
+     {
++        if (connector == 2) {
++            static UsbcPort *published2;
++            UsbcPort *p = __atomic_load_n(&published2, __ATOMIC_ACQUIRE);
++            if (!p)
++                if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(UsbcPresence::kResource2)))
++                    if (d->getLength() == sizeof(UsbcPort)) {
++                        p = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
++                        __atomic_store_n(&published2, p, __ATOMIC_RELEASE);
++                    }
++            return p;
++        }
+         static UsbcPort *published;
+-        if (!published)
++        UsbcPort *p = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
++        if (!p)
+             if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(UsbcPresence::kResource)))
+-                if (d->getLength() == sizeof(UsbcPort))
+-                    published = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
+-        return published;
++                if (d->getLength() == sizeof(UsbcPort)) {
++                    p = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
++                    __atomic_store_n(&published, p, __ATOMIC_RELEASE);
++                }
++        return p;
+     }
++    static UsbcPort *find() { return findPort(1); }
+     uint32_t read() const { return __atomic_load_n(&word, __ATOMIC_ACQUIRE); }
+     // The reader that sleeps: with its word registered before it reads, no change goes unseen.
+     void follow(volatile uint32_t *wake) { __atomic_store_n(&waiter, wake, __ATOMIC_SEQ_CST); }
+@@ -95,6 +128,25 @@ struct UsbcWakeTracker {
      }
  };
  
@@ -3977,23 +4704,53 @@ index 79209c09..7aa4dcdc 100644
      if (ssp_find(pack, "/sys/devices/soc0/soc_id") >= 0) bits |= SL_HAS_SOC0;
      return bits;
 diff --git a/drivers/soc/thermal/ErhaiThermalBoard.h b/drivers/soc/thermal/ErhaiThermalBoard.h
-index 5b42ea56..b36294a3 100644
+index 5b42ea5..9308041 100644
 --- a/drivers/soc/thermal/ErhaiThermalBoard.h
 +++ b/drivers/soc/thermal/ErhaiThermalBoard.h
-@@ -16,8 +16,9 @@ constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,
+@@ -16,12 +16,24 @@ constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,
  //  XO: passive 88/8 C on both clusters and the GPU from state 5, 90/10 C on both clusters, hot 100 C, poll 5 s
  //  (sm8750-erhai.dts 768-822, the stock sys-therm-0 zone).
  struct Trip { int milliC, hystMilliC; };
 -constexpr Trip tsensHot{120000, 5000}, cpuPassive{118000, 8000}, gpuPassive{105000, 5000};
 -constexpr Trip xoPassive0{88000, 8000}, xoPassive1{90000, 10000}, xoHot{100000, 0};
 +// Adapted for 8.8-inch Lenovo Legion Y700 Gen 4 (TB322FC / elden): 13.2-inch erhai 118C passive lets die hit HW reset.
++// Stock TB322FC dtbo_51 xo-therm trips are 78/80/90 C; 65/70/85 C preserves a 5-13 C margin while preventing 52 C false GPU caps.
 +constexpr Trip tsensHot{110000, 5000}, cpuPassive{85000, 5000}, gpuPassive{85000, 5000};
-+constexpr Trip xoPassive0{52000, 4000}, xoPassive1{56000, 4000}, xoHot{75000, 0};
++constexpr Trip xoPassive0{65000, 5000}, xoPassive1{70000, 5000}, xoHot{85000, 0};
++// Stock-aligned Savage performance envelope (opt-in via kern.erhai_cpu.thermal_profile=1; default profile=0 keeps 85 C).
++// Stock TB322FC HAL Severe is 105 C / Shutdown 125 C; 98 C passive + 101 C emergency brake + 15 ms fast poll >= 92 C
++// lets sustained load cruise near stock 97-100 C while clamping spikes before the ~105.8 C HW reset cliff.
++constexpr Trip cpuPassivePerf{98000, 5000}, gpuPassivePerf{98000, 5000};
++constexpr int defaultEmergencyMilliC = 95000;
++constexpr int perfEmergencyMilliC = 101000;
++constexpr int fastPollDefaultMilliC = 83000;
++constexpr int fastPollPerfMilliC = 92000;
++constexpr unsigned fastPollDefaultMs = 25;
++constexpr unsigned fastPollPerfMs = 15;
  constexpr int criticalMilliC = 125000;
  // polling-delay-passive: sm8750-erhai.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
  constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;
+-constexpr unsigned xoGpuLowerState = 5;
++constexpr unsigned xoGpuLowerState = 1;
+ }
+ namespace sm8750thermal::scmi {
+ constexpr uint64_t kShmemTx=0x17b4e000, kMboxTx=0x17830000;
+@@ -54,9 +66,10 @@ struct ChannelDesc {
+ };
+ 
+ constexpr ChannelDesc xo={"xo","xo-therm","xo",0x44,Gen::gen3,1360,200,Role::board};
+-// sm8750-erhai.dts pmk8550_vadc channel@144: PM8550 (SID 1) skin NTC, set up as xo-therm. Telemetry only: the stock
+-// zone on it (sys-therm-2, 60 C) skips GPU snapshots and cools nothing.
+-constexpr ChannelDesc skin={"skin","skin-therm","skin",0x144,Gen::gen3,1360,200,Role::board};
++// Stock TB322FC dtbo_51 maps 0x14b -> pmk8550_quiet_therm (true chassis/skin reference used by ZUXOS thermal-engine)
++// and 0x144 -> pm8550_ap_therm (AP hotspot, published as ap-mC telemetry only so it does not prematurely trip skin limits).
++constexpr ChannelDesc skin={"skin","quiet-therm","skin",0x14b,Gen::gen3,1360,200,Role::board};
++constexpr ChannelDesc ap={"ap","ap-therm","ap",0x144,Gen::gen3,1360,200,Role::board};
+ constexpr uint16_t kDecimations[3] = {85, 340, 1360};
+ constexpr uint32_t kSettleUs[16] = {15, 100, 200, 300, 400, 500, 600, 700, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000};
+ 
 diff --git a/drivers/soc/thermal/Governor.h b/drivers/soc/thermal/Governor.h
-index a84ce5c6..f680d0dd 100644
+index a84ce5c..303fe90 100644
 --- a/drivers/soc/thermal/Governor.h
 +++ b/drivers/soc/thermal/Governor.h
 @@ -330,6 +330,15 @@ class Tracker {
@@ -4012,7 +4769,31 @@ index a84ce5c6..f680d0dd 100644
    uint32_t coreInteractiveFloorKhz(unsigned cpu, uint64_t now) const
    {
      if (cpu >= kCores || !halfLife) return 0;
-@@ -404,17 +413,41 @@ constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
+@@ -356,9 +365,11 @@ class Tracker {
+   }
+ 
+   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
+-  // incorporating the interactive burst floor while staying strictly subordinate to thermalCapKhz.
++  // incorporating the interactive burst floor and optional active min floor (only while at least
++  // one core in the domain is running, so idle clusters still drop to 384 MHz / 1.02 GHz),
++  // while staying strictly subordinate to thermalCapKhz.
+   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
+-                           uint32_t thermalCapKhz = 0, unsigned domain = 0) const
++                           uint32_t thermalCapKhz = 0, unsigned domain = 0, uint32_t minFloorKhz = 0) const
+   {
+     uint32_t peak = 0;
+     for (uint64_t m = coreMask; m; m &= m - 1) {
+@@ -368,7 +379,8 @@ class Tracker {
+     }
+     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
+     const uint32_t boostFloor = boostFloorKhz(domain, now);
+-    const uint32_t floorKhz = boostFloor > burstFloor ? boostFloor : burstFloor;
++    uint32_t floorKhz = boostFloor > burstFloor ? boostFloor : burstFloor;
++    if (minFloorKhz && anyCoreRunning(coreMask) && minFloorKhz > floorKhz) floorKhz = minFloorKhz;
+     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
+     return effectiveTargetKhz(cap, peak, floorKhz);
+   }
+@@ -404,17 +416,41 @@ constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
  
  // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
  struct SchedutilDomain {
@@ -4057,7 +4838,7 @@ index a84ce5c6..f680d0dd 100644
    unsigned clampLevel(unsigned target) const
    {
      const uint32_t cap = __atomic_load_n(&maxLevel, __ATOMIC_ACQUIRE);
-@@ -425,13 +458,14 @@ struct SchedutilDomain {
+@@ -425,13 +461,14 @@ struct SchedutilDomain {
    // register/doorbell write, even when the load sample originated much earlier.
    template <typename Clock>
    int commitFast(const scmi::FastChannel &fc, const scmi::Domain &dom, unsigned target,
@@ -4075,10 +4856,18 @@ index a84ce5c6..f680d0dd 100644
      __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
      __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
 diff --git a/drivers/soc/thermal/SchedulerCallbacks.inc b/drivers/soc/thermal/SchedulerCallbacks.inc
-index dcae9c03..83655e82 100644
+index dcae9c0..c50b4d4 100644
 --- a/drivers/soc/thermal/SchedulerCallbacks.inc
 +++ b/drivers/soc/thermal/SchedulerCallbacks.inc
-@@ -52,10 +52,19 @@ governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
+@@ -9,6 +9,7 @@ struct SchedState {
+     uint64_t domainMask[2]{};
+     uint32_t maxKhz[2]{};
+     uint32_t curKhz[2]{};
++    uint32_t minKhz[2]{};
+     governor::SchedutilDomain sched[2]{};
+     IOSimpleLock *fcLock[2]{};
+     uint64_t levelChanges[2]{};
+@@ -52,10 +53,19 @@ governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
          static_cast<governor::ThreadLoad *>(thread->perfctl_state) : nullptr;
  }
  bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
@@ -4102,7 +4891,7 @@ index dcae9c03..83655e82 100644
  }
  void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                       governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait) {
-@@ -69,7 +78,8 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
+@@ -69,16 +79,21 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
          !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
          __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
      auto &ds = schedState.sched[d];
@@ -4112,7 +4901,11 @@ index dcae9c03..83655e82 100644
      const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
      const uint32_t thermalCapKhz =
          capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
-@@ -79,6 +89,9 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
++    const uint32_t minFloorKhz = __atomic_load_n(&schedState.minKhz[d], __ATOMIC_ACQUIRE);
+     const uint32_t reqKhz =
+-        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
++        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d), minFloorKhz);
+     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
      const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
      target = ds.clampLevel(target);
      if (target == curTarget || (quantum && target < curTarget)) return;
@@ -4122,7 +4915,7 @@ index dcae9c03..83655e82 100644
      auto commit = [&] {
          if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
              !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
-@@ -86,7 +99,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
+@@ -86,7 +101,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
              !schedState.fcSet[d].ready()) return;
          const auto request = quantum ? governor::FastRequest::RiseOnly : governor::FastRequest::Demand;
          const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
@@ -4132,54 +4925,75 @@ index dcae9c03..83655e82 100644
              setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz);
              __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
 diff --git a/drivers/soc/thermal/Sm8750Thermal.cpp b/drivers/soc/thermal/Sm8750Thermal.cpp
-index 17e44cbd..4c20d84e 100644
+index 17e44cb..d0ec298 100644
 --- a/drivers/soc/thermal/Sm8750Thermal.cpp
 +++ b/drivers/soc/thermal/Sm8750Thermal.cpp
-@@ -49,6 +49,12 @@ constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) ==
- static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
-               "periodic log ticks must coincide with XO ADC poll ticks");
- int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
+@@ -42,13 +42,15 @@ int reboot_kernel(int howto, char *message);
+ namespace {
+ // Mode 2 switches on scheduler events (Governor.h); the poll reads TSENS, applies the cooling states and publishes.
+ constexpr unsigned kThermalPeriodMs = 100;
+-// The XO and connector thermistors are read every second: the XO zone's trip-crossing latency.
+-constexpr uint64_t kXoPollTicks = 1000 / kThermalPeriodMs, kLogPollTicks = 60000 / kThermalPeriodMs;
+-constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) == 0; }
+-constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
+-static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
+-              "periodic log ticks must coincide with XO ADC poll ticks");
+-int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
++constexpr uint64_t kXoPollIntervalMs = 1000, kLogPollIntervalMs = 60000;
++int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, min0 = 0, min1 = 0, allClusters = 0;
 +// Runtime A/B DVFS & P8 thermal tuning knobs (all have instant sysctl fallback to legacy v0.15.0 behavior):
 +// - interactiveFloorMode: 0=off, 1=UI+AboveUI+RT only (default; stops idle kernel/NONUI 1.7 GHz churn), 2=legacy
 +// - upRateLimitUs / downRateLimitUs: 0=hw floor (45 us); downRateLimitUs=1000 damps active jitter while all-idle drops at hw floor
 +// - thermalSmooth: 1=damped sustained envelope (default; eliminates 80<->94.6 C sawtooth), 0=legacy gov_step_wise
-+int interactiveFloorMode = 1, upRateLimitUs = 0, downRateLimitUs = 1000, thermalSmooth = 1;
++// - thermalProfile: 0=default 85 C passive ceiling (Pitfall #13), 1=Savage 98 C passive + 101 C emergency brake + 15 ms fast poll
++int interactiveFloorMode = 1, upRateLimitUs = 0, downRateLimitUs = 1000, thermalSmooth = 1, thermalProfile = 0;
 +constexpr int kMaxRateLimitUs = 50000;
  bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
  int config SYSCTL_HANDLER_ARGS;
  SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
-@@ -60,10 +66,18 @@ CPU_CTL(fixed0_khz, &fixed0, "Domain 0 fixed kHz; 0 firmware maximum");
+@@ -60,10 +62,23 @@ CPU_CTL(fixed0_khz, &fixed0, "Domain 0 fixed kHz; 0 firmware maximum");
  CPU_CTL(fixed1_khz, &fixed1, "Domain 1 fixed kHz; 0 firmware maximum");
  CPU_CTL(cap0_khz, &cap0, "Domain 0 ceiling; 0 firmware maximum");
  CPU_CTL(cap1_khz, &cap1, "Domain 1 ceiling; 0 firmware maximum");
++CPU_CTL(min0_khz, &min0, "Domain 0 active floor kHz (idle drops freely; subordinate to thermal/cap)");
++CPU_CTL(min1_khz, &min1, "Domain 1 active floor kHz (idle drops freely; subordinate to thermal/cap)");
 +CPU_CTL(interactive_floor_mode, &interactiveFloorMode, "0 off, 1 UI/AboveUI/RT only, 2 legacy non-bg/util");
 +CPU_CTL(up_rate_limit_us, &upRateLimitUs, "Min rising OPP interval us (0 = hw floor)");
 +CPU_CTL(down_rate_limit_us, &downRateLimitUs, "Min active lowering OPP interval us (0 = hw floor; all-idle uses hw)");
 +CPU_CTL(thermal_smooth, &thermalSmooth, "0 legacy step_wise, 1 damped sustained envelope (85 C ceiling unchanged)");
++CPU_CTL(thermal_profile, &thermalProfile, "0 default 85 C passive, 1 Savage 98 C passive + 101 C emergency brake");
  struct sysctl_oid *controls[] = {&sysctl__kern_erhai_cpu, &sysctl__kern_erhai_cpu_mode,
      &sysctl__kern_erhai_cpu_fixed0_khz, &sysctl__kern_erhai_cpu_fixed1_khz,
      &sysctl__kern_erhai_cpu_cap0_khz, &sysctl__kern_erhai_cpu_cap1_khz,
 -    &sysctl__kern_erhai_cpu_all_clusters};
++    &sysctl__kern_erhai_cpu_min0_khz, &sysctl__kern_erhai_cpu_min1_khz,
 +    &sysctl__kern_erhai_cpu_all_clusters,
 +    &sysctl__kern_erhai_cpu_interactive_floor_mode,
 +    &sysctl__kern_erhai_cpu_up_rate_limit_us,
 +    &sysctl__kern_erhai_cpu_down_rate_limit_us,
-+    &sysctl__kern_erhai_cpu_thermal_smooth};
++    &sysctl__kern_erhai_cpu_thermal_smooth,
++    &sysctl__kern_erhai_cpu_thermal_profile};
  uint64_t nowUs(void *) {
      uint64_t ns;
      absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-@@ -129,10 +143,23 @@ int config SYSCTL_HANDLER_ARGS {
+@@ -129,10 +144,29 @@ int config SYSCTL_HANDLER_ARGS {
      int value = __atomic_load_n(static_cast<int *>(arg1), __ATOMIC_RELAXED);
      int error = sysctl_handle_int(oidp, &value, 0, req);
      if (error || !req->newptr) return error;
 -    if (value < 0 || (arg1 == &cpuMode && value > 2) || (arg1 == &allClusters && value > 1)) return EINVAL;
 +    if (value < 0 || (arg1 == &cpuMode && value > 2) || (arg1 == &allClusters && value > 1) ||
 +        (arg1 == &interactiveFloorMode && value > 2) || (arg1 == &thermalSmooth && value > 1) ||
++        (arg1 == &thermalProfile && value > 1) ||
 +        ((arg1 == &upRateLimitUs || arg1 == &downRateLimitUs) && value > kMaxRateLimitUs))
 +        return EINVAL;
      if (arg1 == &cpuMode && value == 2 && !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE))
          return EOPNOTSUPP;
      __atomic_store_n(static_cast<int *>(arg1), value, __ATOMIC_RELAXED);
++    if (arg1 == &min0 || arg1 == &min1) {
++        const unsigned d = (arg1 == &min1) ? 1u : 0u;
++        const uint32_t eff = __atomic_load_n(&lowPower, __ATOMIC_RELAXED) ? 0u : uint32_t(value);
++        __atomic_store_n(&schedState.minKhz[d], eff, __ATOMIC_RELEASE);
++    }
 +    if (arg1 == &upRateLimitUs || arg1 == &downRateLimitUs) {
 +        uint64_t abs = 0;
 +        if (value > 0) nanoseconds_to_absolutetime(uint64_t(value) * 1000ULL, &abs);
@@ -4193,7 +5007,7 @@ index 17e44cbd..4c20d84e 100644
      return 0;
  }
  void setArray(IOService *service, const char *name, const uint64_t *values, unsigned count) {
-@@ -196,6 +223,7 @@ class Sm8750Thermal : public IOService {
+@@ -196,6 +230,7 @@ class Sm8750Thermal : public IOService {
      envelope::Zones zones{};
      int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
      envelope::GpuVote gpuVote{};
@@ -4201,20 +5015,72 @@ index 17e44cbd..4c20d84e 100644
      int publishedThermalState = -1;
      uint32_t publishedWarningLevel = UINT32_MAX;
      uint32_t publishedSpeedLimitPct = 0;
-@@ -541,10 +569,12 @@ void Sm8750Thermal::poll() {
-     const bool doLog = shouldLog(tickNum);
+@@ -204,7 +239,7 @@ class Sm8750Thermal : public IOService {
+     const OSSymbol *symCpuPowerLimits = nullptr;
+     adc::Err connectorErr[sizeof(adc::connectors) / sizeof(adc::connectors[0])]{};
+     bool halting = false, attached = false;
+-    uint64_t polls = 0;
++    uint64_t polls = 0, lastXoPollMs = 0, lastLogMs = 0;
+     IOWorkLoop *loop = nullptr;
+     IOTimerEventSource *timer = nullptr;
+     thread_call_t shutdownCall = nullptr;
+@@ -446,8 +481,11 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+     auto &ds = schedState.sched[d];
+     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
+     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
++    const uint32_t effMinKhz = __atomic_load_n(&lowPower, __ATOMIC_RELAXED)
++        ? 0u : uint32_t(__atomic_load_n(d ? &min1 : &min0, __ATOMIC_RELAXED));
++    __atomic_store_n(&schedState.minKhz[d], effMinKhz, __ATOMIC_RELEASE);
+     const uint32_t reqKhz = (taskDemand && !critical)
+-        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
++        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d, effMinKhz)
+         : 0;
+ 
+     int status = 0;
+@@ -515,6 +553,8 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
+     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
+     setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
++    snprintf(name, sizeof(name), "cpu%u-min-khz", d);
++    setProperty(name, effMinKhz, 32);
+     snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
+     if (hottestDeciC[d] > -2049) {
+         snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
+@@ -537,15 +577,23 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+ 
+ void Sm8750Thermal::poll() {
+     const uint64_t tickNum = polls++;
+-    const bool doXo = adcReady && shouldPollXo(tickNum);
+-    const bool doLog = shouldLog(tickNum);
      const uint64_t nowMs = nowUs(nullptr) / 1000;
++    const bool doXo = adcReady && (tickNum == 0 || nowMs < lastXoPollMs || nowMs - lastXoPollMs >= kXoPollIntervalMs);
++    const bool doLog = (tickNum == 0 || nowMs < lastLogMs || nowMs - lastLogMs >= kLogPollIntervalMs);
++    if (doXo) lastXoPollMs = nowMs;
++    if (doLog) lastLogMs = nowMs;
      applyClassPolicy();
 +    zones.smoothDamped = __atomic_load_n(&thermalSmooth, __ATOMIC_RELAXED) != 0;
++    const bool perfOn = __atomic_load_n(&thermalProfile, __ATOMIC_RELAXED) != 0 &&
++                        !__atomic_load_n(&lowPower, __ATOMIC_RELAXED);
++    zones.setPerfProfile(perfOn);
      uint32_t gpuLevels[scmi::kMaxLevels];
      uint32_t gpuLevelCount = erhai_gpu_levels_khz(gpuLevels, scmi::kMaxLevels);
      if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
      zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
 +    zones.beginTick(nowMs);
      bool critical = false;
++    int maxTsensMilliC = -204900;
      for (unsigned c = 0; c < 4; ++c) {
          if (!tm[c].base) continue;
-@@ -579,6 +609,7 @@ void Sm8750Thermal::poll() {
+         int peak = -2049, passivePeak = -2049;
+@@ -567,6 +615,7 @@ void Sm8750Thermal::poll() {
+             int temp = int(raw & 0xfff);
+             if (temp & 0x800) temp -= 4096;
+             if (temp > peak) { peak = temp; hottest = s; }
++            if (temp * 100 > maxTsensMilliC) maxTsensMilliC = temp * 100;
+             ++valid;
+             if (temp * 100 >= erhai::criticalMilliC) critical = true;
+             zones.sample(zones.tsens[c][s], temp * 100, nowMs);
+@@ -579,6 +628,7 @@ void Sm8750Thermal::poll() {
          }
      }
      if (critical) {
@@ -4222,7 +5088,7 @@ index 17e44cbd..4c20d84e 100644
          const uint64_t critNow = mach_absolute_time();
          uint32_t speedPct = 100u;
          for (unsigned d = 0; d < 2; ++d) {
-@@ -589,7 +620,9 @@ void Sm8750Thermal::poll() {
+@@ -589,7 +639,9 @@ void Sm8750Thermal::poll() {
                  if (pct < speedPct) speedPct = pct;
              }
          }
@@ -4233,15 +5099,23 @@ index 17e44cbd..4c20d84e 100644
          adreno830_dcvs_park();
          if (!halting) {
              halting = true;
-@@ -621,6 +654,7 @@ void Sm8750Thermal::poll() {
+@@ -619,8 +671,15 @@ void Sm8750Thermal::poll() {
+             else removeProperty("skin-mC");
+             if (adc.stopped != adc::Err::none) adcReady = false;
          }
++        if (adcReady) {
++            err = adc.convert(adc::ap, reading);
++            if (err == adc::Err::none) setProperty("ap-mC", uint64_t(uint32_t(reading.milliC)), 32);
++            else removeProperty("ap-mC");
++            if (adc.stopped != adc::Err::none) adcReady = false;
++        }
          readConnectors();
      }
 +    zones.endTick();
      const uint64_t now = mach_absolute_time();
      uint32_t speedPct = 100u;
      for (unsigned d = 0; d < 2; ++d) {
-@@ -640,10 +674,17 @@ void Sm8750Thermal::poll() {
+@@ -640,12 +699,25 @@ void Sm8750Thermal::poll() {
      if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
      const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
      setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
@@ -4249,7 +5123,12 @@ index 17e44cbd..4c20d84e 100644
 +    setProperty("cpu-interactive-floor-mode", uint32_t(__atomic_load_n(&interactiveFloorMode, __ATOMIC_RELAXED)), 32);
 +    setProperty("cpu-up-rate-limit-us", uint32_t(__atomic_load_n(&upRateLimitUs, __ATOMIC_RELAXED)), 32);
 +    setProperty("cpu-down-rate-limit-us", uint32_t(__atomic_load_n(&downRateLimitUs, __ATOMIC_RELAXED)), 32);
++    const int fastThresh = perfOn ? erhai::fastPollPerfMilliC : erhai::fastPollDefaultMilliC;
++    const unsigned fastPeriod = perfOn ? erhai::fastPollPerfMs : erhai::fastPollDefaultMs;
++    const unsigned nextPeriodMs = (maxTsensMilliC >= fastThresh) ? fastPeriod : kThermalPeriodMs;
 +    setProperty("thermal-smooth", zones.smoothDamped);
++    setProperty("thermal-profile", uint32_t(perfOn ? 1u : 0u), 32);
++    setProperty("thermal-poll-ms", uint32_t(nextPeriodMs), 32);
 +    const envelope::Stage rawStage = zones.stage();
 +    setProperty("thermal-raw-state", uint64_t(uint32_t(static_cast<int32_t>(rawStage))), 32);
 +    const envelope::PressureOutput pub = pressureFilter.update(rawStage, speedPct, zones.xo.anyPassiveReached(), nowMs);
@@ -4257,12 +5136,16 @@ index 17e44cbd..4c20d84e 100644
      if (doLog)
 -        IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
 -              sm8750_thermal_state, hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
-+        IOLog("Sm8750Thermal: thermal state %d (raw %d, CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
-+              sm8750_thermal_state, static_cast<int>(rawStage), hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
++        IOLog("Sm8750Thermal: thermal state %d (raw %d, prof %u, poll %u ms, CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
++              sm8750_thermal_state, static_cast<int>(rawStage), perfOn ? 1u : 0u, nextPeriodMs,
++              hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
                hottestDeciC[2], gpuState, gpuCap);
-     timer->setTimeoutMS(kThermalPeriodMs);
+-    timer->setTimeoutMS(kThermalPeriodMs);
++    timer->setTimeoutMS(nextPeriodMs);
  }
-@@ -713,6 +754,13 @@ bool Sm8750Thermal::prepareHardware() {
+ 
+ void Sm8750Thermal::cleanup() {
+@@ -713,6 +785,13 @@ bool Sm8750Thermal::prepareHardware() {
          __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(domains[d].count - 1), __ATOMIC_RELEASE);
          const uint32_t rlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
          nanoseconds_to_absolutetime(uint64_t(rlUs) * 1000ULL, &schedState.sched[d].rateLimitAbs);
@@ -4276,7 +5159,25 @@ index 17e44cbd..4c20d84e 100644
          char name[48];
          snprintf(name, sizeof(name), "cpu%u-rate-limit-us", d);
          setProperty(name, rlUs, 32);
-@@ -789,6 +837,7 @@ void Sm8750Thermal::stop(IOService *provider) {
+@@ -759,8 +838,15 @@ IOReturn Sm8750Thermal::callPlatformFunction(const OSSymbol *functionName, bool
+     if (mode > 2) return kIOReturnBadArgument;
+     const bool on = mode == 1;
+     if (__atomic_exchange_n(&lowPower, on, __ATOMIC_RELAXED) != on) {
+-        if (on) IOLog("Sm8750Thermal: Low Power Mode on: CPU ceiling %u kHz, or cap*_khz if lower\n", governor::kLowPowerCapKhz);
+-        else IOLog("Sm8750Thermal: Low Power Mode off: CPU ceiling cap*_khz\n");
++        if (on) {
++            __atomic_store_n(&schedState.minKhz[0], 0u, __ATOMIC_RELEASE);
++            __atomic_store_n(&schedState.minKhz[1], 0u, __ATOMIC_RELEASE);
++            IOLog("Sm8750Thermal: Low Power Mode on: CPU ceiling %u kHz, or cap*_khz if lower\n", governor::kLowPowerCapKhz);
++        } else {
++            __atomic_store_n(&schedState.minKhz[0], uint32_t(__atomic_load_n(&min0, __ATOMIC_RELAXED)), __ATOMIC_RELEASE);
++            __atomic_store_n(&schedState.minKhz[1], uint32_t(__atomic_load_n(&min1, __ATOMIC_RELAXED)), __ATOMIC_RELEASE);
++            IOLog("Sm8750Thermal: Low Power Mode off: CPU ceiling cap*_khz\n");
++        }
+     }
+     setProperty("low-power-mode", on);
+     return kIOReturnSuccess;
+@@ -789,6 +875,7 @@ void Sm8750Thermal::stop(IOService *provider) {
          setFrequency(d, domains[d].levels[saved[d]].khz);
      }
      if (gpuVote.acceptedKhz) gpuCeiling(0);
@@ -4285,10 +5186,10 @@ index 17e44cbd..4c20d84e 100644
      cleanup();
      IOService::stop(provider);
 diff --git a/drivers/soc/thermal/ThermalEnvelope.h b/drivers/soc/thermal/ThermalEnvelope.h
-index 48d74da5..bd4f0098 100644
+index 48d74da..65fb1fc 100644
 --- a/drivers/soc/thermal/ThermalEnvelope.h
 +++ b/drivers/soc/thermal/ThermalEnvelope.h
-@@ -30,10 +30,18 @@ struct Instance {
+@@ -30,10 +30,23 @@ struct Instance {
      uint8_t lower = 0;
      int target = kNoTarget;
      bool initialized = false;
@@ -4303,11 +5204,16 @@ index 48d74da5..bd4f0098 100644
 +constexpr uint64_t kDampedStepUpMedMs         = 500;   // 88..90 C: 0.5 s step-up dwell
 +constexpr uint64_t kDampedReleaseCooldownMs   = 2000;  // inside hyst (<= 82 C): gentle -1 per 2.0 s
 +constexpr uint64_t kDampedSubHystReleaseMs    = 500;   // below hyst [60..80 C): smooth -1 per 0.5 s (no bang-bang cliff)
++// Savage performance profile (98 C passive / 101 C emergency brake): tighter release deadband and faster
++// post-brake recovery so sustained load cruises near 96.5-99 C instead of sagging to 93-96 C after burst spikes.
++constexpr int kDampedPerfReleaseMarginMilliC  = 1500;  // <= 96.5 C inside 5 C hyst
++constexpr uint64_t kDampedPerfReleaseMs       = 600;   // -1 per 0.6 s once <= 96.5 C
++constexpr uint64_t kDampedPerfSubHystMs       = 250;   // -1 per 0.25 s below 93 C exit
 +
  // gov_step_wise.c get_target_state.
  inline int stepWiseTarget(const Instance &in, unsigned cur, unsigned maxState, Trend trend, bool throttle)
  {
-@@ -48,6 +56,81 @@ inline int stepWiseTarget(const Instance &in, unsigned cur, unsigned maxState, T
+@@ -48,6 +61,90 @@ inline int stepWiseTarget(const Instance &in, unsigned cur, unsigned maxState, T
      return in.target;
  }
  
@@ -4319,7 +5225,8 @@ index 48d74da5..bd4f0098 100644
 +// 4) Below 80 C exit, eases smoothly (-1 / 0.5 s) instead of slamming state 5 -> 0, and clears immediately < 60 C.
 +inline int dampedStepWiseTarget(Instance &in, unsigned cur, unsigned maxState, Trend trend,
 +                                const erhai::Trip &trip, int milliC, bool throttle, uint64_t nowMs,
-+                                uint64_t devLastStepUpMs)
++                                uint64_t devLastStepUpMs, int emergencyMilliC = erhai::defaultEmergencyMilliC,
++                                bool perfMode = false)
 +{
 +    const int upper = int(maxState), lower = in.lower < maxState ? int(in.lower) : upper;
 +    const int floorActive = lower + 1 < upper ? lower + 1 : upper;
@@ -4329,6 +5236,12 @@ index 48d74da5..bd4f0098 100644
 +        in.lastReleaseMs = nowMs;
 +        const int excess = milliC - trip.milliC;
 +        const int held = clampState(in.target > int(cur) ? in.target : int(cur), holdMin, upper);
++        if (milliC >= emergencyMilliC) {
++            // Hard emergency brake (>= 95 C default / >= 101 C Savage): bypass dwell pacing to clamp spikes before ~105.8 C HW reset.
++            if (cur == 0) return clampState(3, holdMin, upper);
++            if (trend == Trend::dropping) return held;
++            return clampState(held + (trend == Trend::raising ? 3 : 2), holdMin, upper);
++        }
 +        if (cur == 0) {
 +            const int step = (excess >= kDampedOvershootFastMilliC) ? 2 : 1;
 +            return clampState(step, holdMin, upper);
@@ -4355,11 +5268,12 @@ index 48d74da5..bd4f0098 100644
 +            in.lastReleaseMs = nowMs;
 +            return in.target;
 +        }
-+        const int releaseMargin = (trip.hystMilliC * 3) / 5;  // 3.0 C for 5 C CPU/GPU hyst (<= 82 C)
++        const int releaseMargin = perfMode ? kDampedPerfReleaseMarginMilliC : (trip.hystMilliC * 3) / 5;
++        const uint64_t releaseCooldown = perfMode ? kDampedPerfReleaseMs : kDampedReleaseCooldownMs;
 +        if (milliC <= trip.milliC - releaseMargin &&
 +            in.target > floorActive &&
 +            nowMs >= in.lastReleaseMs &&
-+            nowMs - in.lastReleaseMs >= kDampedReleaseCooldownMs) {
++            nowMs - in.lastReleaseMs >= releaseCooldown) {
 +            in.lastReleaseMs = nowMs;
 +            return clampState(in.target - 1, floorActive, upper);
 +        }
@@ -4367,7 +5281,7 @@ index 48d74da5..bd4f0098 100644
 +    }
 +
 +    // Below hysteresis exit (< trip - hyst): clear immediately once deeply cool (< trip - 5*hyst, i.e. < 60 C for CPU),
-+    // otherwise step down smoothly by -1 every 500 ms so brief dips never bang-bang back to full turbo.
++    // otherwise step down smoothly by -1 every 500 ms (250 ms in Savage) so brief dips never bang-bang back to full turbo.
 +    if (in.target <= 0) return kNoTarget;
 +    const int idleCoolMilliC = trip.milliC - 5 * trip.hystMilliC;
 +    if (milliC < idleCoolMilliC) {
@@ -4378,7 +5292,8 @@ index 48d74da5..bd4f0098 100644
 +        in.lastReleaseMs = nowMs;
 +        return in.target;
 +    }
-+    if (nowMs >= in.lastReleaseMs && nowMs - in.lastReleaseMs >= kDampedSubHystReleaseMs) {
++    const uint64_t subHystCooldown = perfMode ? kDampedPerfSubHystMs : kDampedSubHystReleaseMs;
++    if (nowMs >= in.lastReleaseMs && nowMs - in.lastReleaseMs >= subHystCooldown) {
 +        in.lastReleaseMs = nowMs;
 +        const int next = in.target - 1;
 +        return next > 0 ? next : kNoTarget;
@@ -4389,7 +5304,7 @@ index 48d74da5..bd4f0098 100644
  struct Zone {
      static constexpr unsigned kMaxPassive = 2, kMaxInstances = 3;
      erhai::Trip passive[kMaxPassive]{};
-@@ -68,6 +151,13 @@ struct Zone {
+@@ -68,6 +165,13 @@ struct Zone {
              if (passiveState[i].reached) return true;
          return false;
      }
@@ -4403,7 +5318,7 @@ index 48d74da5..bd4f0098 100644
      bool crossing(int milliC) const
      {
          for (unsigned i = 0; i < passiveCount; ++i)
-@@ -78,6 +168,7 @@ struct Zone {
+@@ -78,6 +182,7 @@ struct Zone {
  
  struct CoolingDevice {
      unsigned maxState = 0, state = 0;
@@ -4411,14 +5326,33 @@ index 48d74da5..bd4f0098 100644
  };
  
  class Zones {
-@@ -86,6 +177,29 @@ public:
+@@ -86,6 +191,48 @@ public:
      Zone tsens[4][kTsensSensors]{};
      Zone xo{};
      CoolingDevice cdev[kCdevs]{};
 +    bool smoothDamped = false;
++    bool perfProfile = false;
 +    bool inTick = false;
 +    unsigned tickBaseState[kCdevs]{};
 +    uint64_t tickNowMs = 0;
++
++    void setPerfProfile(bool on)
++    {
++        if (perfProfile == on) return;
++        perfProfile = on;
++        for (unsigned c = 0; c < 3; ++c) {
++            const erhai::Trip &trip = (c < 2)
++                ? (on ? erhai::cpuPassivePerf : erhai::cpuPassive)
++                : (on ? erhai::gpuPassivePerf : erhai::gpuPassive);
++            for (unsigned s = 1; s <= erhai::tsens[c].passiveLast && s < kTsensSensors; ++s) {
++                Zone &z = tsens[c][s];
++                if (z.passiveCount > 0) {
++                    z.passive[0] = trip;
++                    z.nextPollMs = 0;  // Force immediate re-evaluation on next sample.
++                }
++            }
++        }
++    }
 +
 +    void beginTick(uint64_t nowMs = 0)
 +    {
@@ -4441,17 +5375,30 @@ index 48d74da5..bd4f0098 100644
  
      Zones()
      {
-@@ -119,7 +233,8 @@ public:
+@@ -119,8 +266,20 @@ public:
      // a reading is not sampled and keeps its state, as thermal_zone_recheck does.
      bool sample(Zone &zone, int milliC, uint64_t nowMs)
      {
 -        const bool polled = zone.anyPassiveReached() && nowMs >= zone.nextPollMs;
+-        if (zone.seen && !polled && !zone.crossing(milliC)) return false;
 +        const bool active = zone.anyPassiveReached() || zone.anyInstanceActive();
 +        const bool polled = active && nowMs >= zone.nextPollMs;
-         if (zone.seen && !polled && !zone.crossing(milliC)) return false;
++        const int emergencyMilliC = perfProfile ? erhai::perfEmergencyMilliC : erhai::defaultEmergencyMilliC;
++        bool urgent = false;
++        if (smoothDamped && zone.passiveCount > 0) {
++            for (unsigned i = 0; i < zone.passiveCount; ++i) {
++                if (milliC >= zone.passive[i].milliC + kDampedOvershootFastMilliC ||
++                    milliC >= emergencyMilliC) {
++                    urgent = true;
++                    break;
++                }
++            }
++        }
++        if (zone.seen && !polled && !urgent && !zone.crossing(milliC)) return false;
          zone.lastTemperature = zone.seen ? zone.temperature : INT32_MIN;   // THERMAL_TEMP_INIT
          zone.temperature = milliC;
-@@ -133,12 +248,24 @@ public:
+         zone.seen = true;
+@@ -133,12 +292,24 @@ public:
              for (Instance &in : zone.instances[i]) {
                  if (in.cdev >= kCdevs) continue;
                  const CoolingDevice &d = cdev[in.cdev];
@@ -4460,7 +5407,7 @@ index 48d74da5..bd4f0098 100644
 +                if (inTick && nowMs > tickNowMs) tickNowMs = nowMs;
 +                in.target = smoothDamped
 +                    ? dampedStepWiseTarget(in, cur, d.maxState, trend, zone.passive[i], milliC, throttle, nowMs,
-+                                           d.lastStepUpMs)
++                                           d.lastStepUpMs, emergencyMilliC, perfProfile)
 +                    : stepWiseTarget(in, cur, d.maxState, trend, throttle);
                  in.initialized = true;
              }
@@ -4479,7 +5426,7 @@ index 48d74da5..bd4f0098 100644
              zone.nextPollMs = polled && zone.nextPollMs + zone.pollMs > nowMs ? zone.nextPollMs + zone.pollMs
                                                                                : nowMs + zone.pollMs;
          return true;
-@@ -263,4 +390,62 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
+@@ -263,4 +434,62 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
      return pct ? pct : 1u;
  }
  
@@ -4544,7 +5491,7 @@ index 48d74da5..bd4f0098 100644
  }  // namespace sm8750thermal::envelope
 diff --git a/drivers/soc/thermal/tests/pressure_filter.cpp b/drivers/soc/thermal/tests/pressure_filter.cpp
 new file mode 100644
-index 00000000..b774c3c5
+index 0000000..a72211e
 --- /dev/null
 +++ b/drivers/soc/thermal/tests/pressure_filter.cpp
 @@ -0,0 +1,189 @@
@@ -4606,8 +5553,8 @@ index 00000000..b774c3c5
 +                  "elden cpuPassive must remain 85 C / 5 C hyst");
 +    static_assert(erhai::gpuPassive.milliC == 85000 && erhai::gpuPassive.hystMilliC == 5000,
 +                  "elden gpuPassive must remain 85 C / 5 C hyst");
-+    static_assert(erhai::xoPassive0.milliC == 52000 && erhai::xoPassive1.milliC == 56000,
-+                  "elden xoPassive trips must remain 52 C / 56 C");
++    static_assert(erhai::xoPassive0.milliC == 65000 && erhai::xoPassive1.milliC == 70000,
++                  "elden xoPassive trips must remain 65 C / 70 C (stock dtbo_51 78/80 C)");
 +
 +    const scmi::Domain prime = makePrimeDomain();
 +    Zones z = eldenZones();
@@ -4759,10 +5706,10 @@ index 36d1d4b7..729b627e 100644
  #include "../SchedulerCallbacks.inc"
 diff --git a/drivers/soc/thermal/tests/thermal_tuning.cpp b/drivers/soc/thermal/tests/thermal_tuning.cpp
 new file mode 100644
-index 00000000..58ca7f3e
+index 0000000..51832cc
 --- /dev/null
 +++ b/drivers/soc/thermal/tests/thermal_tuning.cpp
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,605 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests & closed-loop TB322FC 6-thread thermal plant simulation for:
 +// 1) Sm8750Thermal interactive_floor_mode (0/1/2) & asymmetric idle-aware rate limiting (up/down_rate_limit_us)
@@ -5006,6 +5953,25 @@ index 00000000..58ca7f3e
 +    boostInputNow();
 +    CHECK(kPerfOpps[rig.mmio0] == governor::kInputBoostFloorPerfKhz);
 +    CHECK(kPrimeOpps[rig.mmio1] == governor::kInputBoostFloorPrimeKhz);
++
++    // 5. Active CPU min floor (min0_khz / min1_khz): applies while any core in domain is running,
++    //    never blocks idle drop to 384 MHz, and stays strictly subordinate to thermal cap!
++    tracker.inputBoostUntilAbs = 0;
++    schedState.minKhz[0] = 1785600u;
++    gNowUs += 2000;
++    gInstalled.csw(CONTEXT_SWITCH, 0, gNowUs, 0, &idleT, &bgAT, nullptr, nullptr);
++    CHECK(kPerfOpps[rig.mmio0] >= 1785600u);
++    // Thermal cap lower than min0_khz must still win!
++    schedState.sched[0].maxLevel = 5;  // 1363200 kHz
++    gNowUs += 2000;
++    gInstalled.csw(CONTEXT_SWITCH, 0, gNowUs, 0, &bgAT, &uiAT, nullptr, nullptr);
++    CHECK(rig.mmio0 == 5u);
++    schedState.sched[0].maxLevel = 15;
++    // All-idle still drops immediately to 384 MHz!
++    gNowUs += 100;
++    gInstalled.csw(CONTEXT_SWITCH, 0, gNowUs, 0, &uiAT, &idleT, nullptr, nullptr);
++    CHECK(rig.mmio0 == 0u);
++    schedState.minKhz[0] = 0;
 +}
 +
 +void testDampedThermalControllerInvariants()
@@ -5015,8 +5981,16 @@ index 00000000..58ca7f3e
 +                  "Pitfall #13: cpuPassive must remain 85 C / 5 C");
 +    static_assert(erhai::gpuPassive.milliC == 85000 && erhai::gpuPassive.hystMilliC == 5000,
 +                  "Pitfall #13: gpuPassive must remain 85 C / 5 C");
-+    static_assert(erhai::xoPassive0.milliC == 52000 && erhai::xoPassive1.milliC == 56000,
-+                  "Pitfall #13: xoPassive trips must remain 52 C / 56 C");
++    static_assert(erhai::xoPassive0.milliC == 65000 && erhai::xoPassive1.milliC == 70000,
++                  "Pitfall #13: xoPassive trips must remain 65 C / 70 C (stock dtbo_51 78/80 C)");
++    static_assert(erhai::xoGpuLowerState == 1,
++                  "XO passive should step GPU gently from state 1 instead of hard-locking state 5");
++    static_assert(erhai::cpuPassivePerf.milliC == 98000 && erhai::gpuPassivePerf.milliC == 98000 &&
++                  erhai::defaultEmergencyMilliC == 95000 && erhai::perfEmergencyMilliC == 101000 &&
++                  erhai::fastPollDefaultMs == 25 && erhai::fastPollPerfMs == 15,
++                  "Savage profile must use 98 C passive, 101 C emergency brake, and 15 ms fast poll");
++    static_assert(adc::skin.reg == 0x14b && adc::ap.reg == 0x144,
++                  "Stock TB322FC dtbo_51 maps skin=quiet-therm(0x14b) and ap=ap-therm(0x144)");
 +
 +    Zones z;
 +    z.smoothDamped = true;
@@ -5197,26 +6171,134 @@ index 00000000..58ca7f3e
 +    CHECK(smB600.peak < 90.0 && smB600.swing < legB.swing * 0.7);
 +    CHECK(smA.avgMhz >= legA.avgMhz && smB.avgMhz >= legB.avgMhz - 150.0);
 +
-+    // Verify XO passive zone (52 C / 4 C hyst, 5 s poll, GPU lower=5) & GPU passive zone (85 C) under smoothDamped=true:
++    // Verify XO passive zone (65 C / 5 C hyst, 5 s poll, GPU lower=1) under smoothDamped=true:
 +    Zones zxo;
 +    zxo.smoothDamped = true;
 +    zxo.setMaxState(kCpu0, 15);
 +    zxo.setMaxState(kCpu1, 15);
 +    zxo.setMaxState(kGpu, 13);
++    // 55 C XO (common under 15-19 W gaming) must NOT falsely cap GPU/CPU!
++    zxo.beginTick(500);
++    zxo.sample(zxo.xo, 55000, 500);
++    zxo.endTick();
++    CHECK(zxo.cdev[kCpu0].state == 0u && zxo.cdev[kCpu1].state == 0u && zxo.cdev[kGpu].state == 0u);
 +    zxo.beginTick(1000);
-+    zxo.sample(zxo.xo, 52500, 1000);
++    zxo.sample(zxo.xo, 65500, 1000);
 +    zxo.endTick();
-+    CHECK(zxo.cdev[kCpu0].state == 1u && zxo.cdev[kCpu1].state == 1u && zxo.cdev[kGpu].state == 5u);
-+    // XO dropping at 52.1 C (still >= 52 C): must NOT release yet.
++    CHECK(zxo.cdev[kCpu0].state == 1u && zxo.cdev[kCpu1].state == 1u && zxo.cdev[kGpu].state == 1u);
++    // XO dropping at 65.1 C (still >= 65 C): must NOT release yet.
 +    zxo.beginTick(6000);
-+    zxo.sample(zxo.xo, 52100, 6000);
++    zxo.sample(zxo.xo, 65100, 6000);
 +    zxo.endTick();
-+    CHECK(zxo.cdev[kCpu0].state == 1u && zxo.cdev[kGpu].state == 5u);
-+    // XO cools well below 48 C (35 C): clears immediately.
++    CHECK(zxo.cdev[kCpu0].state == 1u && zxo.cdev[kGpu].state == 1u);
++    // XO cools well below 60 C (35 C): clears immediately.
 +    zxo.beginTick(11000);
 +    zxo.sample(zxo.xo, 30000, 11000);
 +    zxo.endTick();
 +    CHECK(zxo.cdev[kCpu0].state == 0u && zxo.cdev[kCpu1].state == 0u && zxo.cdev[kGpu].state == 0u);
++}
++
++void testPerformanceProfileEnvelopeAndEmergencyBrake()
++{
++    Zones z;
++    z.smoothDamped = true;
++    z.setMaxState(kCpu0, 15);
++    z.setMaxState(kCpu1, 15);
++    z.setMaxState(kGpu, 13);
++
++    // 1. Default profile=0 still throttles immediately at 85 C.
++    uint64_t ms = 1000;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 86000, ms);
++    z.endTick();
++    CHECK(!z.perfProfile && z.cdev[kCpu1].state == 1u);
++
++    // 2. Enabling Savage performance profile raises passive trip to 98 C; steady 86 C is below 93 C exit and releases cleanly.
++    z.setPerfProfile(true);
++    CHECK(z.perfProfile && z.tsens[1][1].passive[0].milliC == 98000 && z.tsens[2][1].passive[0].milliC == 98000);
++    ms += 600;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 86000, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state == 0u);
++
++    // 3. Steady 96 C in Savage mode stays uncapped (0 throttle).
++    ms += 100;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 96000, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state == 0u);
++
++    // 4. Crossing 98.5 C engages smooth step-up +1; crossing 101.5 C triggers immediate emergency brake (+3)
++    //    even within 15 ms fast-poll interval (bypassing 250 ms nextPollMs!).
++    ms += 100;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 98500, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state == 1u);
++
++    ms += 15;  // Only 15 ms later (< 250 ms cpuPollMs), sharp spike to 101.5 C must brake immediately!
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 101500, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state >= 4u);
++
++    // 4b. Tighter Savage release damping: cooling to 96.0 C (<= 96.5 C) releases -1 after 600 ms (vs 2000 ms default)!
++    const unsigned postBrake = z.cdev[kCpu1].state;
++    ms += 650;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 96000, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state == postBrake - 1u);
++
++    // 5. Dropping back to default profile=0 while die is 87 C immediately re-engages 85 C protection!
++    z.setPerfProfile(false);
++    ms += 50;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 87000, ms);
++    z.endTick();
++    CHECK(!z.perfProfile && z.tsens[1][1].passive[0].milliC == 85000 && z.cdev[kCpu1].state >= postBrake - 1u);
++
++    // 6. Closed-loop 15 ms fast-poll plant simulation at 98 C Savage profile: higher avg MHz, peak <= 103 C!
++    const scmi::Domain prime = makeDomain(kPrimeOpps);
++    Zones zp;
++    zp.smoothDamped = true;
++    zp.setPerfProfile(true);
++    zp.setMaxState(kCpu0, 15);
++    zp.setMaxState(kCpu1, 15);
++    zp.setMaxState(kGpu, 13);
++
++    double tJunc = 35.0, tSens = 35.0, tXo = 26.0, peakDie = 0.0, sumMhz = 0.0;
++    unsigned steadySamples = 0;
++    uint64_t simMs = 0;
++    while (simMs < 180000ULL) {
++        const unsigned st = zp.cdev[kCpu1].state;
++        const uint32_t mhz = prime.levels[cpuCeilingLevel(prime, st)].khz / 1000u;
++        const double norm = double(mhz) / 4320.0;
++        const double deltaJuncEq = 2.0 + 74.0 * std::pow(norm, 2.5);
++        const double xoEq = 26.0 + 16.0 * (0.4 + 0.6 * std::pow(norm, 2.0));
++        const unsigned dtMs = (int(tSens * 1000.0) >= erhai::fastPollPerfMilliC) ? erhai::fastPollPerfMs : 100u;
++        const double dt = double(dtMs) / 1000.0;
++        tXo += (xoEq - tXo) * (dt / 90.0);
++        tJunc += ((tXo + deltaJuncEq) - tJunc) * (dt / 1.4);
++        tSens += (tJunc - tSens) * (dt / 1.8);
++        if (tSens > peakDie) peakDie = tSens;
++        if (simMs >= 20000ULL) {
++            sumMhz += double(mhz);
++            ++steadySamples;
++        }
++        const int dieMilliC = int(tSens * 1000.0);
++        zp.beginTick(simMs);
++        for (unsigned s = 1; s <= 4; ++s) {
++            zp.sample(zp.tsens[1][s], dieMilliC - int(s - 1) * 6000, simMs);
++        }
++        zp.endTick();
++        simMs += dtMs;
++    }
++    const double perfAvgMhz = sumMhz / steadySamples;
++    std::printf("TB322FC Savage Profile (98 C + 101 C brake + 15 ms fast poll, 180s): peak=%.1f C, avg=%.0f MHz\n",
++                peakDie, perfAvgMhz);
++    CHECK(peakDie < 103.0 && perfAvgMhz > 3850.0);
 +}
 +
 +}  // namespace
@@ -5229,7 +6311,8 @@ index 00000000..58ca7f3e
 +    testUiResponsivenessAndAsymmetricRateLimit();
 +    testDampedThermalControllerInvariants();
 +    testClosedLoopTb322fcThermalSoakSimulation();
-+    std::puts("Sm8750Thermal: DVFS idle-churn + asymmetric rate-limit + P8 damped soak PASS");
++    testPerformanceProfileEnvelopeAndEmergencyBrake();
++    std::puts("Sm8750Thermal: DVFS idle-churn + asymmetric rate-limit + P8 damped & perf soak PASS");
 +    return 0;
 +}
 diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c

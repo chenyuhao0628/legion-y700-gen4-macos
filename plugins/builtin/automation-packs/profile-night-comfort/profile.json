@@ -1,0 +1,20 @@
+{
+  "id": "org.elden.builtin.automation.night-comfort",
+  "name": "夜间护眼场景",
+  "description": "夜间时段自动切到深色磨砂皮肤。",
+  "rules": [
+    {
+      "id": "night_dark_theme",
+      "name": "夜间深色皮肤",
+      "trigger": {
+        "hour_start": 22,
+        "hour_end": 6
+      },
+      "actions": [
+        { "op": "center.theme.set", "value": "org.elden.builtin.center.theme.frosted_dark" },
+        { "op": "keyboard.theme.set", "value": "org.elden.builtin.keyboard.theme.frosted_dark" },
+        { "op": "refresh.set", "value": "60" }
+      ]
+    }
+  ]
+}

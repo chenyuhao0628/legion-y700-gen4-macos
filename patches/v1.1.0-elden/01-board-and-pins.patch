@@ -1,0 +1,464 @@
+diff --git a/image/system_disk.py b/image/system_disk.py
+index e82f1040..8db0f25a 100644
+--- a/image/system_disk.py
++++ b/image/system_disk.py
+@@ -191,12 +191,19 @@ def gpt_pages(logical, start):
+ 
+ 
+ def write_metadata(fd, blocks):
+-    """Write one stage of an in-place assembly, on the disk before the next. BLOCKS maps each first page to whole pages."""
++    """Write and verify one stage of in-place assembly. BLOCKS maps each first page to one or more whole pages."""
++    size = os.lseek(fd, 0, os.SEEK_END)
++    for page, data in blocks.items():
++        if page < 0 or not data or len(data) % PAGE or page * PAGE + len(data) > size:
++            raise ValueError(f'invalid metadata range at page {page}: {len(data)} bytes on a {size}-byte device')
+     for page, data in blocks.items():
+         written = os.pwrite(fd, data, page * PAGE)
+         if written != len(data):
+             raise OSError(f'short write at page {page}: {written} of {len(data)} bytes')
+     os.fsync(fd)
++    for page, data in blocks.items():
++        if os.pread(fd, len(data), page * PAGE) != data:
++            raise OSError(f'metadata at page {page} reads back differently')
+ 
+ 
+ def finish(disk, mkapfs):
+diff --git a/kernel/config/desktop-kc-keep.txt b/kernel/config/desktop-kc-keep.txt
+index 0fe6921c..e6d05ac7 100644
+--- a/kernel/config/desktop-kc-keep.txt
++++ b/kernel/config/desktop-kc-keep.txt
+@@ -36,6 +36,13 @@ com.apple.driver.driverkit.serial
+ com.apple.UVCService
+ com.apple.iokit.IOSCSIBlockCommandsDevice
+ com.apple.driver.usb.realtek8153patcher
++com.apple.driver.usb.cdc.ncm
++com.apple.driver.usb.cdc.ecm
++com.apple.driver.usb.ethernet.asix
++com.apple.macos.driver.AppleUSBEthernetHost
++com.apple.iokit.IOUserEthernet
++com.apple.driver.usb.AppleUSBHostPacketFilter
++com.apple.driver.usb.AppleUSBHostBillboardDevice
+ com.apple.driver.AppleActuatorDriver
+ com.apple.driver.AppleCredentialManager
+ com.apple.driver.FairPlayIOKit
+diff --git a/pins/apple.lock.toml b/pins/apple.lock.toml
+index 5c95d925..3702ae8d 100644
+--- a/pins/apple.lock.toml
++++ b/pins/apple.lock.toml
+@@ -11,103 +11,103 @@
+ #                 An Apple Encrypted Archive also pins the decrypted image (plain, plain_bytes, plain_sha256) and
+ #                 the SHA-256 of the FCS key file its metadata URL served (fcs_key_sha256).
+ 
+-[source."26C91"]
+-url = "https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw"
+-bytes = 25731481818
+-server_sha256 = "92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8"
+-product = "macOS 27.3.1"
+-build = "26C91"
++[source."26C62"]
++url = "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw"
++bytes = 25967679363
++server_sha256 = "4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87"
++product = "macOS 27.3"
++build = "26C62"
+ identity = "k114cap"
+ chip_id = 24656
+ board_id = 4
+ components = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache", "SystemVolume", "Cryptex1,SystemVolume", "Cryptex1,AppVolume", "OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"]
+ extra = ["BuildManifest.plist", "Restore.plist"]
+ 
+-# Cryptex1,SystemVolume
++# Cryptex1,AppVolume
+ [[member]]
+-file = "141-78703-092.dmg.aea.root_hash"
+-source = "26C91"
+-component = "Cryptex1,SystemVolume"
+-path = "Firmware/141-78703-092.dmg.aea.root_hash"
+-header = 23942656223
++file = "141-78526-089.dmg.root_hash"
++source = "26C62"
++component = "Cryptex1,AppVolume"
++path = "Firmware/141-78526-089.dmg.root_hash"
++header = 24177761542
+ method = 8
+ compressed = 68
+ bytes = 229
+-crc32 = "0299badb"
+-sha256 = "9bbdaa6afadca1e0b415b3d648a84b9f0ba430f5de6d6bf66c376f077e28516c"
++crc32 = "38d0f339"
++sha256 = "ef0f0aafe1742d9fc8c09aac0ca5eae8d6e7be0e7018489a973067b2489480b6"
+ 
+-# Cryptex1,AppVolume
++# Cryptex1,SystemVolume
+ [[member]]
+-file = "141-78526-093.dmg.root_hash"
+-source = "26C91"
+-component = "Cryptex1,AppVolume"
+-path = "Firmware/141-78526-093.dmg.root_hash"
+-header = 23941600840
++file = "141-78703-088.dmg.aea.root_hash"
++source = "26C62"
++component = "Cryptex1,SystemVolume"
++path = "Firmware/141-78703-088.dmg.aea.root_hash"
++header = 24178817052
+ method = 8
+-compressed = 68
++compressed = 69
+ bytes = 229
+-crc32 = "6b555b50"
+-sha256 = "a5a4cad34bf2c5a08e95b84de0f2f45daa135387858e8d9c37a279ce0d3474ed"
++crc32 = "91b4817a"
++sha256 = "48792b2e9714d44c33e0ea20aea60d609b3f5751bd74dda0aa71e18ed7a41e09"
+ 
+ # SystemVolume
+ [[member]]
+-file = "141-78788-090.dmg.aea.root_hash"
+-source = "26C91"
++file = "141-78788-086.dmg.aea.root_hash"
++source = "26C62"
+ component = "SystemVolume"
+-path = "Firmware/141-78788-090.dmg.aea.root_hash"
+-header = 24021041856
++path = "Firmware/141-78788-086.dmg.aea.root_hash"
++header = 24257240093
+ method = 8
+-compressed = 140
++compressed = 141
+ bytes = 229
+-crc32 = "fb30499d"
+-sha256 = "0f925a7a10dde12262e7dcd87a7274411758d8283bb0cbcaa86c522a70fd13be"
++crc32 = "cfb1405e"
++sha256 = "9288784f67e0b2d974f54cc41fd9f6647f3dc57dcb437d9c30062f975b7213f3"
+ 
+ # Restore.plist
+ [[member]]
+ file = "Restore.plist"
+-source = "26C91"
++source = "26C62"
+ component = "Restore.plist"
+ path = "Restore.plist"
+-header = 25275941189
++header = 25512139542
+ method = 8
+ compressed = 1736
+-bytes = 26469
+-crc32 = "6813a4d8"
+-sha256 = "cfe91a716cb132c05b4333b35dadefbd62db4673bbeccafe857df166d5404b0c"
++bytes = 26467
++crc32 = "4bb9f265"
++sha256 = "a6d5d5bed515d1037f5da160c7c6bc26f703940f91215404379fc3dfe1012e3b"
+ 
+ # Cryptex1,AppTrustCache
+ [[member]]
+-file = "141-78526-093.dmg.trustcache"
+-source = "26C91"
++file = "141-78526-089.dmg.trustcache"
++source = "26C62"
+ component = "Cryptex1,AppTrustCache"
+-path = "Firmware/141-78526-093.dmg.trustcache"
+-header = 23941600974
++path = "Firmware/141-78526-089.dmg.trustcache"
++header = 24177761676
+ method = 8
+-compressed = 1993
++compressed = 2001
+ bytes = 2135
+-crc32 = "67e1f3e7"
+-sha256 = "96c0c299ed764814e1c5a3c526105ff9691c36058411edc9e2eddefc9bfe1165"
++crc32 = "e99d4701"
++sha256 = "b74bfb096b4a4cdcaed2cfdbcad1a52a5c52e51fff1c3a4afe25a98a6d66fd64"
+ 
+ # Cryptex1,SystemTrustCache
+ [[member]]
+-file = "141-78703-092.dmg.aea.trustcache"
+-source = "26C91"
++file = "141-78703-088.dmg.aea.trustcache"
++source = "26C62"
+ component = "Cryptex1,SystemTrustCache"
+-path = "Firmware/141-78703-092.dmg.aea.trustcache"
+-header = 23942656361
++path = "Firmware/141-78703-088.dmg.aea.trustcache"
++header = 24178817191
+ method = 8
+-compressed = 3197
++compressed = 3202
+ bytes = 3503
+-crc32 = "c4f03f98"
+-sha256 = "3cbee5c51211d7da87dd1aafd4b8988501ffa38ff81b004677cdeec7396a7996"
++crc32 = "91a46c52"
++sha256 = "4ec3d016f52495a24994f192e4b0a7e64dad2272f33e424175135b6187de5148"
+ 
+ # DeviceTree
+ [[member]]
+ file = "DeviceTree.k114cap.im4p"
+-source = "26C91"
++source = "26C62"
+ component = "DeviceTree"
+ path = "Firmware/all_flash/DeviceTree.k114cap.im4p"
+-header = 24145093199
++header = 24381291443
+ method = 8
+ compressed = 104959
+ bytes = 106627
+@@ -116,86 +116,86 @@ sha256 = "0b222bf170e47e5ca415c5fea244e524e9a427cd2a4436d50e4ba75b18f16c57"
+ 
+ # StaticTrustCache
+ [[member]]
+-file = "141-78788-090.dmg.aea.trustcache"
+-source = "26C91"
++file = "141-78788-086.dmg.aea.trustcache"
++source = "26C62"
+ component = "StaticTrustCache"
+-path = "Firmware/141-78788-090.dmg.aea.trustcache"
+-header = 24021042066
++path = "Firmware/141-78788-086.dmg.aea.trustcache"
++header = 24257240304
+ method = 8
+-compressed = 400437
++compressed = 400441
+ bytes = 445897
+-crc32 = "137308cb"
+-sha256 = "24f64ad4ac053b40ed244c3db3f40dd0e86254f24448c67351f910b39feb50e8"
++crc32 = "47b66681"
++sha256 = "d81cc8b4860ba40e8d85974235b0dacdacd48a5834d38edda70a29396e6e70de"
+ 
+ # BuildManifest.plist
+ [[member]]
+ file = "BuildManifest.plist"
+-source = "26C91"
++source = "26C62"
+ component = "BuildManifest.plist"
+ path = "BuildManifest.plist"
+-header = 23927524090
++header = 24163685926
+ method = 8
+-compressed = 1813074
+-bytes = 36513175
+-crc32 = "014fd100"
+-sha256 = "c041140b13e70c8619aa6cddd5ec73adc9bcae198af2b1c9c48527b915fe2182"
++compressed = 1811947
++bytes = 36512381
++crc32 = "770431ae"
++sha256 = "3b4eb8111d79281024be86734bc0c92b6dffd9a7145017507db318837be50a50"
+ 
+ # KernelCache
+ [[member]]
+ file = "kernelcache.release.mac17j"
+-source = "26C91"
++source = "26C62"
+ component = "KernelCache"
+ path = "kernelcache.release.mac17j"
+-header = 25611496333
++header = 25847694359
+ method = 8
+-compressed = 32697793
+-bytes = 32747338
+-crc32 = "9538e049"
+-sha256 = "321f5be074bcac6e00c3f75574d43b8a0a00aa1582df569610c5b574d8633652"
++compressed = 32697252
++bytes = 32747292
++crc32 = "6a6cedc6"
++sha256 = "05a8017b5cdc690daa491593dcd1bc8097126402cdfd1e3aad91c768b89a545e"
+ 
+ # Cryptex1,AppOS
+ [[member]]
+-file = "141-78526-093.dmg"
+-source = "26C91"
++file = "141-78526-089.dmg"
++source = "26C62"
+ component = "Cryptex1,AppOS"
+-path = "141-78526-093.dmg"
++path = "141-78526-089.dmg"
+ header = 1308622899
+ method = 8
+-compressed = 33372814
+-bytes = 52428800
+-crc32 = "18c361d2"
+-sha256 = "dce4486e4d8e380b32fff4500e10c60cd97ede2dccfa8a5e2b63f7a85d31a326"
++compressed = 33559161
++bytes = 54525952
++crc32 = "7ff29e97"
++sha256 = "39d84bfdfb7ed778ee7e9b3340a20b2dbfe4bb4c9c092d47d0f5ffa9931b479e"
+ 
+ # Cryptex1,SystemOS
+ [[member]]
+-file = "141-78703-092.dmg.aea"
+-source = "26C91"
++file = "141-78703-088.dmg.aea"
++source = "26C62"
+ component = "Cryptex1,SystemOS"
+-path = "141-78703-092.dmg.aea"
+-header = 2298930483
++path = "141-78703-088.dmg.aea"
++header = 2309093732
+ method = 0
+-compressed = 2415919104
+-bytes = 2415919104
+-crc32 = "ef36e444"
+-sha256 = "5c18e5344b1b16dad78d7b54aab63cd08e1756e99ada910ff8e36e661639517f"
+-plain = "141-78703-092.dmg"
+-plain_bytes = 2923429888
+-plain_sha256 = "fb1c25bc24936addb7dbf524db6d57fb552abf5fdb4598d2631bbd28d5d2c4fc"
+-fcs_key_sha256 = "c1b2ae011da0b7193c86b0a82a01f4cdbd9b768881a457f6d28946eb5202ae27"
++compressed = 2483027968
++bytes = 2483027968
++crc32 = "19aa9b24"
++sha256 = "08fdfd82de31c05d2742b496a0c2e2e43cae28999e8e81800280287ed9e4d2f8"
++plain = "141-78703-088.dmg"
++plain_bytes = 2929721344
++plain_sha256 = "f256a51d353572172d90366446f569b75ea23dd31b61453a086154e588c4a97c"
++fcs_key_sha256 = "dc44ffd82843b7b6152a7b6011ed8b70da6817850a080b667819c6374fbff46b"
+ 
+ # OS
+ [[member]]
+-file = "141-78788-090.dmg.aea"
+-source = "26C91"
++file = "141-78788-086.dmg.aea"
++source = "26C62"
+ component = "OS"
+-path = "141-78788-090.dmg.aea"
+-header = 12650815010
++path = "141-78788-086.dmg.aea"
++header = 12886976838
+ method = 0
+ compressed = 11274289152
+ bytes = 11274289152
+-crc32 = "eff4f5ac"
+-sha256 = "5c7cb6de73fd0618ea83e461511de603c46048411ff5d2c888e7bbfb1e741a99"
+-plain = "141-78788-090.dmg"
+-plain_bytes = 14392754176
+-plain_sha256 = "efda5932e82e16be774cc93f6fb75072dfc8033f44f2c4a7bcfd0ebc90679f02"
+-fcs_key_sha256 = "c1b2ae011da0b7193c86b0a82a01f4cdbd9b768881a457f6d28946eb5202ae27"
++crc32 = "82b9829b"
++sha256 = "c61583bb370731162b5e81dc0afd7c7d00f7109e0937867af5d73c60a6873ee9"
++plain = "141-78788-086.dmg"
++plain_bytes = 14384365568
++plain_sha256 = "09751f838c922bc2fcd0f96263691e4e65935b12cc21255aabd0ed82421cc6db"
++fcs_key_sha256 = "dc44ffd82843b7b6152a7b6011ed8b70da6817850a080b667819c6374fbff46b"
+diff --git a/pins/audio.lock.toml b/pins/audio.lock.toml
+index 4a98c7bd..c3c96d70 100644
+--- a/pins/audio.lock.toml
++++ b/pins/audio.lock.toml
+@@ -11,3 +11,11 @@ image = "odm.img"
+ member = "/firmware/aw882xx_acf.bin"
+ size = 4976
+ sha256 = "97ae5a34df87637eb7b68e92dbfedf1930253a1843c0140389d9fb0ae09d1ac7"
++
++[[file]]
++board = "elden"
++name = "aw882xx_acf.bin"
++image = "vendor_a.img"
++member = "/firmware/aw882xx_acf.bin"
++size = 1792
++sha256 = "9f2a14b4148c7dc4bc54f3a38d859a4939101e0e32387a626d62237b88074bb4"
+diff --git a/pins/kernel-build.lock.toml b/pins/kernel-build.lock.toml
+index dd4eadd1..269ea6ea 100644
+--- a/pins/kernel-build.lock.toml
++++ b/pins/kernel-build.lock.toml
+@@ -25,9 +25,10 @@ directory = "MacOSX26.1.sdk"
+ settings_sha256 = "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff"
+ 
+ [desktop_collection]
+-build = "26C91"
++# Plan A: stay on installed macOS 27.3 (26C62); upstream 5b9963c confirms 26C62 and 26C91 kernel/ABI bytes are identical.
++build = "26C62"
+ member = "kernelcache.release.mac17j"
+-sha256 = "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87"
++sha256 = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
+ 
+ # The identity of that macOS (image/macos_release.py system_code), which tells an update whether the tablet already has it.
+ # The desktop build checks it and prints the one it finds.
+diff --git a/pins/vendor-firmware.lock.toml b/pins/vendor-firmware.lock.toml
+index 982f953c..737f0b60 100644
+--- a/pins/vendor-firmware.lock.toml
++++ b/pins/vendor-firmware.lock.toml
+@@ -9,8 +9,8 @@ stock_license_note = "Original vendor firmware from the OnePlus OTA. No standalo
+ path = "WCN7860/amss20.bin"
+ image = "modem.img"
+ member = "/image/peach/amss20.bin"
+-size = 6840384
+-sha256 = "f89a5348a4076d4db062eb335ac97b5fb028397bd3d21c96a837fb138503d84e"
++size = 6959168
++sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -18,7 +18,7 @@ path = "WCN7860/phy_ucode20.elf"
+ image = "modem.img"
+ member = "/image/peach/phy_ucode20.elf"
+ size = 290816
+-sha256 = "fbe4ea920c38454b12d612f7c16e68a572a714aeca60d65c994abe1b516b24ba"
++sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -26,15 +26,15 @@ path = "WCN7860/aux_ucode20.elf"
+ image = "modem.img"
+ member = "/image/peach/aux_ucode20.elf"
+ size = 61440
+-sha256 = "5360d1b26c3b2458f3df30a0c690a17bc0f4b6952f36b805810061ff9be7995b"
++sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+ path = "WCN7860/bdwlan.elf"
+ image = "odm.img"
+ member = "/etc/wifi/peach/bdwlan.elf"
+-size = 125264
+-sha256 = "5cbfe14329b1db894cb621fb3d65b161014f5d51594b44690b9466fe406ef953"
++size = 125420
++sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -51,24 +51,27 @@ path = "WCN7860/regdb.bin"
+ image = "odm.img"
+ member = "/etc/wifi/peach/regdb.bin"
+ size = 24278
+-sha256 = "3e6136068496e6ea03bb1fec4cf84c418fd72687104aeda2f5930d5407e815be"
++sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ # The touch application firmware is a property of the touch node in every dtbo overlay; ErhaiTouch downloads it at start.
+ [[file]]
+-path = "novatek/nt36536-xn242.bin"
+-image = "dtbo.img"
+-member = "nt36536@0/firmware-data-0"
+-size = 258048
+-sha256 = "3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b"
++path = "novatek/novatek_ts_csot_3k_fw.bin"
++image = "vendor_a.img"
++member = "/firmware/novatek_ts_csot_3k_fw.bin"
++size = 253952
++sha256 = "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc"
++alt_sha256 = [
++  "1f8c12e827f42a0c84477549d451a49b99b1d2f51038f26489523c51f83b2bc6",
++]
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+ path = "WCN7860/qdss_trace_config_v2.cfg"
+ image = "modem.img"
+ member = "/image/peach/qdss_trace_config_v2.cfg"
+-size = 6241
+-sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
++size = 6237
++sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
+ license = "LicenseRef-OnePlus-C34-Stock"
+ 
+ [[file]]
+@@ -118,3 +121,14 @@ member = "FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW"
+ size = 4984
+ sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
+ license = "LicenseRef-OnePlus-C34-Stock"
++
++[[file]]
++path = "Sm8750Video-elden/vpu35_4v.mbn"
++image = "vendor_a.img"
++member = "/firmware/vpu35_4v.mbn"
++size = 2392776
++sha256 = "a4ffc2ce4d35e0a7d3af8a5047a240ea2e00631dc933decc92037df14ecd1d3e"
++alt_sha256 = [
++  "65ef76383b70fbd6b6965660b6fb736b68317222523e40b93f7fb2b38a659fde",
++]
++license = "LicenseRef-Lenovo-TB322FC-Stock"

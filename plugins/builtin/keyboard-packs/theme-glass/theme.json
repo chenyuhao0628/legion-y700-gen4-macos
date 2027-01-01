@@ -1,0 +1,150 @@
+{
+  "id": "org.elden.builtin.keyboard.theme.glass",
+  "name": "液态玻璃",
+  "description": "默认原生液态玻璃质感，兼顾通透与清晰度。",
+  "material": "glass",
+  "panel_opacity": 1.0,
+  "blur_radius": 20,
+  "panel_corner_radius": 18,
+  "key_corner_radius": 8,
+  "key_border_width": 0.65,
+  "font_weight": "regular",
+  "key_gap_x": 5,
+  "key_gap_y": 5,
+  "light": {
+    "keyFill": {
+      "r": 0.99,
+      "g": 0.99,
+      "b": 0.99,
+      "a": 0.86
+    },
+    "functionKeyFill": {
+      "r": 0.85,
+      "g": 0.85,
+      "b": 0.85,
+      "a": 0.72
+    },
+    "accentKeyFill": {
+      "r": 0.9,
+      "g": 0.9,
+      "b": 0.9,
+      "a": 0.88
+    },
+    "pressedFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.92
+    },
+    "stickyLockedFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.84
+    },
+    "stickyOneShotFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.42
+    },
+    "borderColor": {
+      "r": 0.0,
+      "g": 0.0,
+      "b": 0.0,
+      "a": 0.12
+    },
+    "pressedBorderColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.55
+    },
+    "labelColor": {
+      "r": 0.1,
+      "g": 0.1,
+      "b": 0.1,
+      "a": 1.0
+    },
+    "secondaryLabelColor": {
+      "r": 0.1,
+      "g": 0.1,
+      "b": 0.1,
+      "a": 0.61
+    },
+    "activeLabelColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 1.0
+    }
+  },
+  "dark": {
+    "keyFill": {
+      "r": 0.28,
+      "g": 0.28,
+      "b": 0.28,
+      "a": 0.74
+    },
+    "functionKeyFill": {
+      "r": 0.19,
+      "g": 0.19,
+      "b": 0.19,
+      "a": 0.68
+    },
+    "accentKeyFill": {
+      "r": 0.34,
+      "g": 0.34,
+      "b": 0.34,
+      "a": 0.8
+    },
+    "pressedFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.92
+    },
+    "stickyLockedFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.84
+    },
+    "stickyOneShotFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.42
+    },
+    "borderColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.14
+    },
+    "pressedBorderColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.55
+    },
+    "labelColor": {
+      "r": 0.95,
+      "g": 0.95,
+      "b": 0.95,
+      "a": 1.0
+    },
+    "secondaryLabelColor": {
+      "r": 0.95,
+      "g": 0.95,
+      "b": 0.95,
+      "a": 0.61
+    },
+    "activeLabelColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 1.0
+    }
+  }
+}

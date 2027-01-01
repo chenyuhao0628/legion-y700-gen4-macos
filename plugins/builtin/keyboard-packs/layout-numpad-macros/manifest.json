@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.layout.numpad_macros",
+  "name": "数字与快捷键",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "独立数字键盘与符号分页。",
+  "kind": "layout_pack",
+  "slot": "keyboard.layout",
+  "payload": "layout.json",
+  "entrypoint": null,
+  "capabilities": []
+}

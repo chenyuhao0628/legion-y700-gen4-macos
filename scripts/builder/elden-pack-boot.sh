@@ -54,8 +54,11 @@ if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
 fi
 cd "$REPO"
 # The build host can receive a plain copy of the pinned source without Git metadata.
-if [[ ! -e .git && "$(<VERSION)" == 1.0.0 ]]; then
-  export PROJECT_REVISION="${PROJECT_REVISION:-4c19514fc784}"
+if [[ ! -e .git ]]; then
+  case "$(<VERSION)" in
+    1.1.0) export PROJECT_REVISION="${PROJECT_REVISION:-7e6ee045c7da}" ;;
+    1.0.0) export PROJECT_REVISION="${PROJECT_REVISION:-4c19514fc784}" ;;
+  esac
 fi
 
 ROOT_IMAGE="${ELDEN_ROOT_IMAGE:-$OUT/desktop/volumes/disk.img}"
@@ -163,7 +166,7 @@ cp "$OUT/kernelcollection-persistent.natives.json" "$OUT/elden-release/kernelcol
 DISK_BEFORE="$(stat -Lc '%i %y %s' "$ROOT_IMAGE")"
 if [[ "$REBUILD_PROJECT" -eq 1 ]]; then
   echo "[3/5] Rebuilding ONLY project.img + scratch-project.img + graphics.trustcache (disk.img locked)..."
-  ERHAI_BOARD=elden ELDEN_HIDPI_PORTRAIT="$ELDEN_HIDPI_PORTRAIT" APFS_PREBUILT_DIR="$OUT/prebuilt-host-tools" PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT" "$ROOT_IMAGE" <<'PY'
+  ERHAI_BOARD=elden ELDEN_HIDPI_PORTRAIT="$ELDEN_HIDPI_PORTRAIT" APFS_PREBUILT_DIR="$OUT/prebuilt-host-tools" PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT" "$ROOT_IMAGE" "$REPO_ROOT" <<'PY'
 import json, os, runpy, subprocess, sys, tempfile, tomllib
 from pathlib import Path
 
@@ -171,7 +174,7 @@ sys.path.insert(0, str(Path("image").resolve()))
 import apfs_vm
 import trust_gate
 
-output, root = map(Path, sys.argv[1:])
+output, root, elden_repo = map(Path, sys.argv[1:])
 directory = output / "desktop"
 work = directory / "volumes"
 cached = work / "root-inventory.json"
@@ -179,6 +182,19 @@ if not trust_gate.root_matches(json.loads(cached.read_text()), root):
     sys.exit("The cached inventory does not match the selected system image")
 desktop = runpy.run_path("tools/build-support/desktop.py")
 recipe = desktop["desktop_recipe"](output, None, directory, development=False)
+# Keep Apple Music noHLS (and later Elden preference seeds) on the builder pack-boot path.
+import importlib.util
+_asm_spec = importlib.util.spec_from_file_location(
+    "elden_assemble_macos", elden_repo / "scripts/elden-assemble-macos.py"
+)
+_asm = importlib.util.module_from_spec(_asm_spec)
+assert _asm_spec and _asm_spec.loader
+_asm_spec.loader.exec_module(_asm)
+_overlay_work = directory / "elden-settings"
+_overlay_work.mkdir(parents=True, exist_ok=True)
+_settings = _asm.overlay_elden_system_settings(Path(".").resolve(), _overlay_work)
+_links = _asm.overlay_elden_project_links(Path(".").resolve(), _overlay_work)
+_asm.rewrite_desktop_recipe_system_settings(Path(recipe), _settings, _links)
 digests = desktop["_recipe_volume_digests"](recipe)
 data_stamp = directory / "data-recipe.sha256"
 if data_stamp.exists() and digests["Data"] != data_stamp.read_text():

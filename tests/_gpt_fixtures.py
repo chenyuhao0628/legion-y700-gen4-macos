@@ -97,10 +97,14 @@ def overlapping_pair(carved: dict, *, extend_to: int | None = None, edit=None) -
     return bytes(main), bytes(backup)
 
 
-def make_synthetic_stage0() -> bytes:
+def make_synthetic_stage0(*, bootconfig_support: bool = True) -> bytes:
     """Build a structurally valid Stage 0 template binary (aligned STAGE0-META-V1 + 8 KiB stack)."""
     code = bytearray(144)
-    return bytes(code) + STAGE0_META_MAGIC + (b"\x00" * (256 + 8192 + 128))
+    tail = bytearray(128)
+    if bootconfig_support:
+        # ARM64 `ldrb w0, [x0, #0x85]` reading `stage0_meta.flags` (Pitfall #156)
+        struct.pack_into("<I", tail, 0, 0x39421400)
+    return bytes(code) + STAGE0_META_MAGIC + (b"\x00" * (256 + 8192)) + bytes(tail)
 
 
 def make_synthetic_bootshim(*, poison_erhai: bool = False) -> bytes:

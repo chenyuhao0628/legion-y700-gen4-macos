@@ -1,0 +1,6 @@
+{
+  "id": "org.elden.builtin.keyboard.lexicon.default",
+  "name": "官方内置拼音词库",
+  "description": "默认使用宿主内置 Pinyin.txt（8.1 万条常用词），可安装扩展词库包追加自定义词条。",
+  "entries": []
+}

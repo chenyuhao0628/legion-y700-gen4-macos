@@ -4,7 +4,86 @@ import Foundation
 
 @main
 struct TypingTests {
+    static func checkSplit() throws {
+        var prefs = Preferences()
+        precondition(Board.allCases == [.full, .touch, .nine, .split, .digits, .symbols])
+        precondition(Board(rawValue: "双拇指分体键盘") == .split)
+        let legacy = try JSONEncoder().encode(prefs)
+        prefs = try JSONDecoder().decode(Preferences.self, from: legacy)
+        precondition(!prefs.split && prefs.board == .full)
+        prefs.board = .split
+        precondition(prefs.activeBoard == .touch && prefs.supportsGlide)
+        for input in [Board.touch, .nine] {
+            prefs.selectPage(input)
+            for page in [Board.digits, .symbols] {
+                prefs.selectPage(page)
+                precondition(prefs.board == .split && prefs.activeBoard == page)
+                precondition(prefs.usesNineSize == (input == .nine))
+                prefs.selectPage(prefs.activeLetters)
+                precondition(prefs.activeBoard == input && prefs.board == .split)
+            }
+            prefs = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
+            precondition(prefs.board == .split && prefs.activeBoard == input)
+            for layout in Board.allCases where layout != .split {
+                prefs.board = layout
+                precondition(!prefs.split && prefs.activeBoard == layout)
+                prefs.board = .split
+                precondition(prefs.activeBoard == input)
+            }
+        }
+        print("PASS default layout, split page return, layout persistence and native layouts")
+        precondition(KeyboardTransparency.opacity(5) == 0.95 && KeyboardTransparency.opacity(100) == 0.15)
+        let suite = "org.elden.split.tests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let screens = [CGRect(x:0,y:50,width:1520,height:844),CGRect(x:0,y:48,width:952,height:1420)]
+        var saved = [String:CGRect]()
+        for screen in screens {
+            for right in [false,true] {
+                let g = WingGeometry(screen:screen,right:right)
+                var rect = g.restored(defaults)
+                for corner in KeyboardGeometry.Corner.allCases {
+                    let before = rect
+                    rect = g.drag(before,corner,by:CGPoint(x:corner.left ? 4 : -5,y:corner.top ? -6 : 7))
+                    precondition(before.width > rect.width && before.height > rect.height)
+                    precondition(corner.left ? before.maxX==rect.maxX : before.minX==rect.minX)
+                    precondition(corner.top ? before.minY==rect.minY : before.maxY==rect.maxY)
+                    g.save(rect,to:defaults)
+                    precondition(g.restored(defaults)==rect)
+                    for extreme in [-10000.0,10000.0] {
+                        let r = g.drag(rect,corner,by:CGPoint(x:extreme,y:extreme))
+                        precondition(screen.contains(r) && r.width>=g.minWidth && r.height>=g.minHeight)
+                        precondition(right ? r.minX>screen.midX : r.maxX<screen.midX)
+                    }
+                }
+                if right {rect = g.drag(rect,.topLeft,by:CGPoint(x:11,y:20))}
+                g.save(rect,to:defaults)
+                let moved = g.moved(rect,by:CGPoint(x:right ? -8 : 9,y:right ? 46 : 71))
+                precondition(moved.size == rect.size && moved.minY > rect.minY)
+                for amount in [-10000.0,10000.0] {
+                    let limit = g.moved(moved,by:CGPoint(x:amount,y:amount))
+                    precondition(screen.contains(limit) && screen.contains(WingGeometry.handleFrame(limit)))
+                    precondition(right ? limit.minX > screen.midX : limit.maxX < screen.midX)
+                }
+                g.save(moved,to:defaults)
+                saved[g.prefix]=moved
+            }
+        }
+        for screen in screens.reversed() {
+            for right in [true,false] {
+                let g = WingGeometry(screen:screen,right:right)
+                precondition(g.restored(UserDefaults(suiteName:suite)!)==saved[g.prefix])
+            }
+        }
+        print("OK: independent geometry for 8 corners x 2 orientations, restore and extreme drags")
+    }
+
     static func checkFocus() {
+        for name in ["ABC", "US", "Dvorak", "Colemak", "British"] {
+            let id = "com.apple.keylayout." + name
+            precondition(TypingMode.resolve(id: id, language: "en") == .english)
+            precondition(TypingMode.usesUSKeys(id) == (name == "ABC" || name == "US"))
+        }
         for args in [[], ["--background"], ["--input-status"], ["--background", "--input-status"]] {
             var f = FocusPolicy<String>()
             precondition(f.launch(auto: true, trusted: true, arguments: args) == .none)
@@ -40,6 +119,21 @@ struct TypingTests {
         precondition(dismissed.update(1, visible: false) == .none)
         precondition(dismissed.update(2, visible: false) == .show)
 
+        var tap = EditorTap()
+        tap.start(.zero)
+        tap.moved(CGPoint(x: 30, y: 2))
+        precondition(!tap.finish(.zero))
+        tap.start(.zero)
+        tap.cancel()
+        precondition(!tap.finish(.zero))
+        tap.start(.zero)
+        precondition(tap.finish(CGPoint(x: 2, y: 4)))
+        var outside = RetapTracker<Int>()
+        let first = outside.recordClick(at: .zero, now: 1)
+        let next = outside.recordClick(at: .zero, now: 1.1)
+        precondition(!outside.consumeOutside(first, now: 1.15))
+        precondition(outside.consumeOutside(next, now: 1.16))
+        precondition(!outside.consumeOutside(next, now: 1.17))
         var pinned = FocusPolicy<Int>()
         precondition(pinned.launch(auto: true, trusted: true, arguments: ["--show"], external: true) == .show)
         precondition(pinned.update(1, visible: true) == .none)
@@ -85,6 +179,76 @@ struct TypingTests {
         precondition(!lockAutoThenDismiss.externalConnected(locked: true))
         precondition(lockAutoThenDismiss.unlock())
         print("PASS focus policy")
+    }
+
+    static func checkPlacements() {
+        let suite = "org.elden.placement.tests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var prefs = Preferences()
+        var layouts = Set<String>()
+        for input in [Board.full, .touch, .nine] {
+            for split in [false, true] where !split || input != .full {
+                prefs.selectLayout(split ? .split : input, splitInput: input)
+                for page in [input, .digits, .symbols] {
+                    prefs.selectPage(page)
+                    precondition(layouts.insert(prefs.geometryLayout).inserted)
+                }
+            }
+        }
+        layouts.formUnion(["custom.a", "custom.b"])
+        let screens = [CGRect(x: -1400, y: 24, width: 1400, height: 900),
+                       CGRect(x: 0, y: 30, width: 900, height: 1400)]
+        var frames = [String: (CGRect, CGRect)]()
+        defaults.set(PanelSizePreset.wide.rawValue, forKey: "PanelSize")
+        for screen in screens {
+            for layout in layouts {
+                let key = PanelPlacement.key(layout: layout, screen: screen)
+                var value = PanelPlacement.load(key, nine: false, from: defaults)
+                precondition(value.sizing.preset == .wide && value.anchor == nil)
+                let n = CGFloat(frames.count)
+                let rect = CGRect(x: screen.minX + 15 + n, y: screen.minY + 60 + n,
+                                  width: 615 + n, height: 310 + n)
+                value.record(rect, in: screen, resized: false, previewHeight: 0)
+                precondition(!value.sizing.usingCustom && value.sizing.custom == nil)
+                value.record(rect, in: screen, resized: true, previewHeight: 0)
+                value.save(key, to: defaults)
+                frames[key] = (screen, rect)
+            }
+            for right in [false, true] {
+                let a = WingGeometry(screen: screen, right: right, scope: "split.a.")
+                let b = WingGeometry(screen: screen, right: right, scope: "split.b.")
+                let original = b.restored(defaults, legacyPrefs: defaults)
+                let moved = a.moved(original, by: CGPoint(x: 0, y: 72))
+                a.save(moved, to: defaults)
+                precondition(a.restored(defaults) == moved && b.restored(defaults, legacyPrefs: defaults) == original)
+                for suffix in [Board.digits.rawValue + ".", Board.symbols.rawValue + "."] {
+                    var page = a
+                    page.scope += suffix
+                    precondition(page.restored(defaults) == moved)
+                    page.save(original, to: defaults)
+                    precondition(page.restored(defaults) == original && a.restored(defaults) == moved)
+                }
+            }
+        }
+        let legacy = UserDefaults(suiteName: suite + ".legacy")!
+        defer { legacy.removePersistentDomain(forName: suite + ".legacy") }
+        let wing = WingGeometry(screen: CGRect(x: 0, y: 0, width: 900, height: 840),
+                                right: false, scope: "split.touch.", portraitOverride: true)
+        legacy.set(40, forKey: "PortraitLeftWidth")
+        let restored = wing.restored(defaults, legacyPrefs: legacy)
+        precondition(restored.width == (wing.span * 0.4).rounded())
+        precondition(wing.drag(restored, .topRight, by: CGPoint(x: -100, y: 0)).width == wing.minWidth)
+        precondition(frames.count == 34)
+        for (key, pair) in frames {
+            let (screen, rect) = pair
+            let value = PanelPlacement.load(key, nine: false, from: UserDefaults(suiteName: suite)!)
+            precondition(value.sizing.usingCustom && value.sizing.custom == rect.size)
+            precondition(value.frame(size: rect.size, in: screen) == rect)
+            let shifted = screen.offsetBy(dx: 120, dy: -40)
+            precondition(value.frame(size: rect.size, in: shifted) == rect.offsetBy(dx: 120, dy: -40))
+        }
+        print("PASS independent layout/orientation placements, move, resize and split isolation")
     }
 
     static func checkPanelSizes() {
@@ -136,16 +300,116 @@ struct TypingTests {
         print("PASS adaptive keyboard frames, independent presets and saved sizes")
     }
 
+    static func checkOptInLayoutsAndToolbars() {
+        // Strict opt-in defaults: every layout/style/toolbar change defaults to classic/off.
+        var customPrefs = Preferences()
+        precondition(customPrefs.effectiveFullStyle == .standard)
+        precondition(customPrefs.effectiveTouchStyle == .classic)
+        precondition(customPrefs.effectiveSymbolStyle == .classic)
+        precondition(customPrefs.effectiveSelectionStyle == .classic)
+        precondition(!customPrefs.effectiveCustomTopBar)
+        precondition(!customPrefs.showsAccessBadge)
+
+        // Phone/tablet 26-key touch geometry (when TouchLayoutStyle.phone is opted in).
+        let touchCompact = PanelSizePreset.compact.size(for: CGSize(width: 762, height: 1125), nine: false, touch: true, numberRow: false)
+        precondition(touchCompact == CGSize(width: 416, height: 286))
+        let touchCompactLand = PanelSizePreset.compact.size(for: CGSize(width: 1217, height: 670), nine: false, touch: true, numberRow: false)
+        precondition(touchCompactLand.width == 416 && touchCompactLand.height <= 286)
+        let phoneRows = TouchKeyboardLayout.rowFrames(in: CGRect(x: 0, y: 0, width: 416, height: 242), hasNumberRow: false)
+        precondition(phoneRows.map(\.count) == [10, 9, 9, 6, 3] && phoneRows[0][0].width == 37)
+        precondition(abs(phoneRows[2][0].width - phoneRows[2][8].width) <= 1)
+        let compactSpace = phoneRows[3][3]
+        let compactRowMidX = (phoneRows[0][0].minX + phoneRows[0][9].maxX) / 2
+        precondition(compactSpace.width >= 160 && abs(compactSpace.midX - compactRowMidX) <= 3)
+        precondition(phoneRows[4][0].minY > phoneRows[3][0].maxY)
+        let noChinRows = TouchKeyboardLayout.rowFrames(in: CGRect(x: 0, y: 0, width: 416, height: 242),
+                                                       hasNumberRow: false, leftChinHasGlobe: false,
+                                                       leftChinCount: 0, rightChinCount: 0)
+        precondition(noChinRows.map(\.count) == [10, 9, 9, 6])
+
+        let touchPortrait = PanelSizePreset.standard.size(for: CGSize(width: 762, height: 1125), nine: false, touch: true, numberRow: false)
+        precondition(touchPortrait == CGSize(width: 746, height: 314))
+        let touchPortraitNum = PanelSizePreset.standard.size(for: CGSize(width: 762, height: 1125), nine: false, touch: true, numberRow: true)
+        precondition(touchPortraitNum == CGSize(width: 746, height: 354))
+        let touchRows = TouchKeyboardLayout.rowFrames(in: CGRect(x: 0, y: 0, width: 746, height: 270), hasNumberRow: false)
+        let wQ = touchRows[0][0].width
+        precondition(touchRows[0].allSatisfy { $0.width == wQ } && touchRows[1].allSatisfy { $0.width == wQ })
+        precondition(touchRows[2][1...7].allSatisfy { $0.width == wQ })
+
+        // Vertical left-sidebar SymbolPanelLayout.
+        for sz in [CGSize(width: 416, height: 242), CGSize(width: 746, height: 270)] {
+            let bounds = CGRect(origin: .zero, size: sz)
+            let symGrid = SymbolPanelLayout(in: bounds, tabCount: 6, itemCount: 32, columns: 8)
+            precondition(symGrid.tabRects.count == 6 && symGrid.itemRects.count == 32 && symGrid.bottomRects.count == 5)
+            precondition(symGrid.itemRects.allSatisfy { $0.minX > symGrid.tabRects[0].maxX && bounds.contains($0) })
+            let emailGrid = SymbolPanelLayout(in: bounds, tabCount: 6, itemCount: 12, columns: 3)
+            precondition(emailGrid.itemRects.count == 12 && emailGrid.itemRects.allSatisfy { $0.width >= 100 })
+        }
+
+        // Customizable top bar, More strip, and bottom chin bar + Codable persistence.
+        precondition(customPrefs.toolbarLayouts(compact: false) == [.full, .nine])
+        customPrefs.setPinnedLayout(.touch, shown: true)
+        precondition(customPrefs.toolbarLayouts(compact: false) == [.full, .touch, .nine])
+        customPrefs.board = .touch
+        precondition(customPrefs.toolbarLayouts(compact: true) == [.touch, .nine])
+        customPrefs.effectiveFullStyle = .centered
+        customPrefs.effectiveTouchStyle = .phone
+        customPrefs.effectiveSymbolStyle = .sidebar
+        customPrefs.effectiveSelectionStyle = .icons
+        customPrefs.effectiveCustomTopBar = true
+        precondition(customPrefs.enabledLeftChinIDs == ["中/英", "表情"])
+        precondition(customPrefs.enabledRightChinIDs == ["切换全拼尺寸"])
+        customPrefs.setChinTool("表情", on: .right, enabled: true)
+        customPrefs.setChinTool("收起", on: .right, enabled: true)
+        customPrefs.moveChinTool("收起", on: .right, by: -1)
+        precondition(customPrefs.enabledRightChinIDs == ["切换全拼尺寸", "收起", "表情"])
+        for id in ["复制", "粘贴", "撤销", "重做", "剪切", "全选"] {
+            customPrefs.setChinTool(id, on: .left, enabled: true)
+        }
+        precondition(customPrefs.chinTotalCount == Preferences.maxChinTotal)
+        precondition(!customPrefs.canAddChinTool("设置", on: .right))
+        customPrefs.setMoreItemEnabled("Fn", false)
+        customPrefs.moveMoreItem("声音", by: -1)
+        precondition(customPrefs.effectiveMoreItems[0].id == "声音")
+        customPrefs.swapTopEntrySide("收起", from: .right)
+        precondition(customPrefs.effectiveTopLeft.contains("收起") && !customPrefs.effectiveTopRight.contains("收起"))
+        let encoded = try! JSONEncoder().encode(customPrefs)
+        let decoded = try! JSONDecoder().decode(Preferences.self, from: encoded)
+        precondition(decoded.effectiveFullStyle == .centered && decoded.effectiveTouchStyle == .phone)
+        precondition(decoded.effectiveSymbolStyle == .sidebar && decoded.effectiveSelectionStyle == .icons)
+        precondition(decoded.effectiveCustomTopBar && decoded.effectiveMoreItems[0].id == "声音")
+        print("PASS opt-in touch/centered/sidebar/selection styles and customizable toolbars")
+    }
+
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
         try await checkShortcuts()
         checkCandidateInsertion()
         checkPanelSizes()
+        checkPlacements()
+        checkOptInLayoutsAndToolbars()
+        try checkSplit()
+        try PackTests.run()
         checkNumberPad()
         let panel = KeyboardState()
         panel.previewText = ""
         panel.prefs = Preferences()
         precondition(panel.showsLayoutSwitch)
+        // Native macOS IME is the default for full/touch/split; Nine-Key keeps built-in Pinyin.
+        let imeState = KeyboardState()
+        imeState.prefs = Preferences()
+        imeState.sourceMode = .pinyin
+        for b in [Board.full, .touch, .split] {
+            imeState.prefs.board = b
+            precondition(!imeState.prefs.usesBuiltinPinyin && imeState.mode == .system && imeState.badge == "中")
+        }
+        imeState.prefs.board = .nine
+        precondition(imeState.mode == .pinyin)
+        imeState.prefs.builtinPinyin = true
+        for b in [Board.full, .touch, .split] {
+            imeState.prefs.board = b
+            precondition(imeState.mode == .pinyin)
+        }
         panel.prefs.board = .nine
         precondition(panel.board == .nine && panel.mode == .pinyin && panel.showsLayoutSwitch)
         precondition(panel.usesNineSize)
@@ -168,6 +432,7 @@ struct TypingTests {
         panel.panel = "表情"
         precondition(!panel.showsLayoutSwitch)
         checkFocus()
+        checkKeyClicks()
         checkSpotlight()
         try checkWebFocus()
         let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

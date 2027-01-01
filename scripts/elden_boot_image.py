@@ -33,6 +33,147 @@ def _align_up(size: int, align: int = GKI_V4_PAGE_SIZE) -> int:
     return ((size + align - 1) // align) * align
 
 
+LZ4_LEGACY_MAGIC = b"\x02\x21\x4c\x18"
+LZ4_FRAME_MAGIC = b"\x04\x22\x4d\x18"
+_ROOT_PATCH_MARKERS = (b"magisk", b"kernelsu", b"ksu_", b"apatch")
+
+
+def _lz4_decompress_block(
+    src: bytes,
+    out: bytearray,
+    max_out: int = 128 << 20,
+    *,
+    independent: bool = True,
+) -> None:
+    """Pure-Python LZ4 raw block decompressor appending in-place to ``out`` (zero third-party deps).
+
+    When ``independent=True`` (LZ4 Legacy or LZ4 Frame with FLG B.Indep=1), match offsets are
+    bounded by the current block. When ``independent=False`` (LZ4 Frame with B.Indep=0), matches
+    may reference previously decoded bytes in ``out`` across block boundaries (64 KiB window).
+    """
+    block_start = len(out)
+    pos = 0
+    n = len(src)
+    while pos < n:
+        token = src[pos]
+        pos += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                if pos >= n:
+                    raise ValueError("Truncated LZ4 literal length")
+                extra = src[pos]
+                pos += 1
+                lit_len += extra
+                if extra != 255:
+                    break
+        if pos + lit_len > n:
+            raise ValueError("Truncated LZ4 literals")
+        if len(out) + lit_len > max_out:
+            raise ValueError("LZ4 block exceeds output limit")
+        out.extend(src[pos : pos + lit_len])
+        pos += lit_len
+        if pos >= n:
+            break
+        if pos + 2 > n:
+            raise ValueError("Truncated LZ4 match offset")
+        offset = src[pos] | (src[pos + 1] << 8)
+        pos += 2
+        avail = (len(out) - block_start) if independent else len(out)
+        if offset == 0 or offset > avail:
+            raise ValueError("Invalid LZ4 match offset")
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while True:
+                if pos >= n:
+                    raise ValueError("Truncated LZ4 match length")
+                extra = src[pos]
+                pos += 1
+                match_len += extra
+                if extra != 255:
+                    break
+        if len(out) + match_len > max_out:
+            raise ValueError("LZ4 output exceeds limit")
+        # Copy overlapping or non-overlapping match
+        start = len(out) - offset
+        if offset >= match_len:
+            out.extend(out[start : start + match_len])
+        else:
+            for _ in range(match_len):
+                out.append(out[start])
+                start += 1
+
+
+def _decompress_lz4_kernel(blob: bytes, max_out: int = 128 << 20) -> bytes:
+    """Decompress Android kernel compressed in LZ4 legacy (magiskboot) or standard LZ4 frame format."""
+    if blob.startswith(LZ4_LEGACY_MAGIC):
+        pos = 4
+        out = bytearray()
+        n = len(blob)
+        while pos + 4 <= n:
+            blk_sz = struct.unpack_from("<I", blob, pos)[0]
+            pos += 4
+            if blk_sz == 0:
+                break
+            if blk_sz == 0x184C2102:  # concatenated legacy magic
+                continue
+            if pos + blk_sz > n:
+                raise ValueError("Truncated LZ4 legacy block")
+            _lz4_decompress_block(blob[pos : pos + blk_sz], out, max_out=max_out, independent=True)
+            pos += blk_sz
+            if len(out) > max_out:
+                raise ValueError("LZ4 legacy stream exceeds limit")
+        return bytes(out)
+    if blob.startswith(LZ4_FRAME_MAGIC):
+        if len(blob) < 7:
+            raise ValueError("Truncated LZ4 frame header")
+        flg = blob[4]
+        pos = 6
+        if flg & 0x08:  # content size present
+            pos += 8
+        if flg & 0x01:  # dict id present
+            pos += 4
+        pos += 1  # header checksum byte
+        n = len(blob)
+        if pos > n:
+            raise ValueError("Truncated LZ4 frame header")
+        blk_indep = bool(flg & 0x20)
+        has_blk_cksum = bool(flg & 0x10)
+        out = bytearray()
+        while pos + 4 <= n:
+            raw_sz = struct.unpack_from("<I", blob, pos)[0]
+            pos += 4
+            if raw_sz == 0:
+                break
+            uncompressed = bool(raw_sz & 0x80000000)
+            blk_sz = raw_sz & 0x7FFFFFFF
+            if pos + blk_sz > n:
+                raise ValueError("Truncated LZ4 frame block")
+            chunk = blob[pos : pos + blk_sz]
+            pos += blk_sz
+            if has_blk_cksum:
+                pos += 4
+            if uncompressed:
+                if len(out) + len(chunk) > max_out:
+                    raise ValueError("LZ4 frame stream exceeds limit")
+                out.extend(chunk)
+            else:
+                _lz4_decompress_block(chunk, out, max_out=max_out, independent=blk_indep)
+            if len(out) > max_out:
+                raise ValueError("LZ4 frame stream exceeds limit")
+        return bytes(out)
+    raise ValueError("Not an LZ4 stream")
+
+
+def _decompress_kernel_if_needed(kernel: bytes) -> tuple[bytes, str]:
+    """Decompress GZIP or LZ4 (legacy/frame) Android kernels; return (raw_kernel, codec_name)."""
+    if kernel.startswith(b"\x1f\x8b"):
+        return zlib.decompress(kernel, wbits=31), "gzip"
+    if kernel.startswith((LZ4_LEGACY_MAGIC, LZ4_FRAME_MAGIC)):
+        return _decompress_lz4_kernel(kernel), "lz4"
+    return kernel, "raw"
+
+
 def boot_image_kind(path: Path) -> str:
     """Classify the declared kernel, excluding partition padding and AVB metadata."""
     with path.open("rb") as stream:
@@ -47,16 +188,15 @@ def boot_image_kind(path: Path) -> str:
         kernel = stream.read(size)
     if len(kernel) != size:
         return "invalid"
-    if kernel.startswith(b"\x1f\x8b"):
-        try:
-            kernel = zlib.decompress(kernel, wbits=31)
-        except zlib.error:
-            return "invalid"
+    try:
+        kernel, _ = _decompress_kernel_if_needed(kernel)
+    except (zlib.error, ValueError):
+        return "invalid"
     if b"erhai.installer=1" in kernel or b"-elden-inst" in kernel:
         return "elden_installer"
     if struct.unpack_from("<I", header, 40)[0] != 4 or struct.unpack_from("<I", header, 20)[0] != 1584:
         return "invalid"
-    if kernel[56:60] != b"ARMd":
+    if len(kernel) < 64 or kernel[56:60] != b"ARMd":
         return "invalid"
     from multiboot.boot_hook_elden import try_unhook_kernel
 
@@ -71,6 +211,58 @@ def boot_image_kind(path: Path) -> str:
     return "stock_android"
 
 
+def inspect_boot_kernel_details(path: Path) -> dict:
+    """Inspect compression, custom ramdisk, Root patch markers, and embedded ELDENSD1 seed status."""
+    kind = boot_image_kind(path)
+    details = {
+        "kind": kind,
+        "kernel_compression": "unknown",
+        "ramdisk_size": 0,
+        "likely_rooted_or_patched": False,
+        "root_markers": [],
+        "has_embedded_android_seed": False,
+    }
+    if kind == "invalid":
+        return details
+    with path.open("rb") as stream:
+        header = stream.read(GKI_V4_PAGE_SIZE)
+        ksz, rsz = struct.unpack_from("<2I", header, 8)
+        details["ramdisk_size"] = int(rsz)
+        kernel_raw = stream.read(min(ksz, BOOT_PARTITION_BYTES - GKI_V4_PAGE_SIZE))
+        ramdisk_sample = b""
+        if rsz > 0:
+            pad_skip = _align_up(ksz) - len(kernel_raw)
+            if pad_skip > 0:
+                stream.seek(pad_skip, os.SEEK_CUR)
+            ramdisk_sample = stream.read(min(rsz, 2 << 20))
+    if kernel_raw.startswith(b"\x1f\x8b"):
+        details["kernel_compression"] = "gzip"
+    elif kernel_raw.startswith((LZ4_LEGACY_MAGIC, LZ4_FRAME_MAGIC)):
+        details["kernel_compression"] = "lz4"
+    else:
+        details["kernel_compression"] = "raw"
+
+    if kind == "elden_installer":
+        try:
+            details["has_embedded_android_seed"] = extract_embedded_android_seed_bytes(path) is not None
+        except (OSError, ValueError):
+            details["has_embedded_android_seed"] = False
+        return details
+
+    if kind == "stock_android":
+        cmdline_l = header[GKI_V4_CMDLINE_OFFSET : GKI_V4_CMDLINE_OFFSET + GKI_V4_CMDLINE_SIZE].lower()
+        rd_l = ramdisk_sample.lower()
+        if rd_l.startswith(b"\x1f\x8b"):
+            try:
+                rd_l = zlib.decompress(rd_l, wbits=31)[:2 << 20].lower()
+            except zlib.error:
+                pass
+        found = [m.decode("ascii") for m in _ROOT_PATCH_MARKERS if m in cmdline_l or m in rd_l]
+        details["root_markers"] = found
+        details["likely_rooted_or_patched"] = bool(rsz > 0 or found)
+    return details
+
+
 def _classify_gki_v4_bytes(blob: bytes) -> str:
     if len(blob) < GKI_V4_PAGE_SIZE or blob[:8] != b"ANDROID!":
         return "invalid"
@@ -81,11 +273,10 @@ def _classify_gki_v4_bytes(blob: bytes) -> str:
     if not 0 < ksz <= BOOT_PARTITION_BYTES - GKI_V4_PAGE_SIZE or GKI_V4_PAGE_SIZE + ksz > len(blob):
         return "invalid"
     kernel = blob[GKI_V4_PAGE_SIZE : GKI_V4_PAGE_SIZE + ksz]
-    if kernel.startswith(b"\x1f\x8b"):
-        try:
-            kernel = zlib.decompress(kernel, wbits=31)
-        except zlib.error:
-            return "invalid"
+    try:
+        kernel, _ = _decompress_kernel_if_needed(kernel)
+    except (zlib.error, ValueError):
+        return "invalid"
     if b"erhai.installer=1" in kernel or b"-elden-inst" in kernel:
         return "elden_installer"
     if struct.unpack_from("<I", header, 40)[0] != 4 or struct.unpack_from("<I", header, 20)[0] != GKI_V4_HEADER_BYTES:
@@ -105,9 +296,15 @@ def _classify_gki_v4_bytes(blob: bytes) -> str:
     return "stock_android"
 
 
-def extract_stock_android_gki_v4_payload(path: Path) -> bytes | None:
-    """Extract a clean GKI v4 stock Android boot payload (without AVB padding or Stage 0 hook)."""
+def extract_stock_android_gki_v4_payload(path: Path, *, expected_slot: str | None = None) -> bytes | None:
+    """Extract a clean GKI v4 stock Android boot payload (without AVB padding or Stage 0 hook).
+
+    Supports stock Android boot images, earlier multiboot Stage 0 images, and elden_installer images
+    carrying an AVB-bound ELDENSD1 embedded Android kernel seed (so re-flashing the installer is idempotent).
+    """
     kind = boot_image_kind(path)
+    if kind == "elden_installer":
+        return extract_embedded_android_seed_bytes(path, expected_slot=expected_slot)
     if kind not in ("stock_android", "multiboot_with_android"):
         return None
     with path.open("rb") as stream:
@@ -129,8 +326,10 @@ def extract_stock_android_gki_v4_payload(path: Path) -> bytes | None:
         payload = bytes(header) + kernel_padded + ramdisk_padded
     else:
         raw_kernel = kernel_padded[:ksz]
-        if raw_kernel.startswith(b"\x1f\x8b"):
-            raw_kernel = zlib.decompress(raw_kernel, wbits=31)
+        try:
+            raw_kernel, _ = _decompress_kernel_if_needed(raw_kernel)
+        except (zlib.error, ValueError):
+            return None
         from multiboot.boot_hook_elden import try_unhook_kernel
 
         hooked = try_unhook_kernel(raw_kernel)
@@ -164,7 +363,7 @@ def prepare_installer_with_embedded_android_seed(
     if struct.unpack_from("<I", installer_payload, 40)[0] != 4:
         raise ValueError("Embedded Android seed requires a GKI v4 installer payload")
 
-    stock_payload = extract_stock_android_gki_v4_payload(stock_boot)
+    stock_payload = extract_stock_android_gki_v4_payload(stock_boot, expected_slot=slot)
     if stock_payload is None:
         return None
 
@@ -266,19 +465,18 @@ def embed_android_seed_into_signed_boot(
         tmp.unlink(missing_ok=True)
 
 
-def extract_embedded_android_seed(
+def extract_embedded_android_seed_bytes(
     boot_path: Path,
-    expected_slot: str,
-    out_path: Path,
+    expected_slot: str | None = None,
     *,
     partition_bytes: int | None = None,
-) -> Path | None:
-    """Verify AVB-bound elden.seed metadata in boot_path and extract the stock Android GKI v4 boot image.
+) -> bytes | None:
+    """Verify AVB-bound elden.seed metadata in boot_path and return the raw stock Android GKI v4 payload.
 
     Returns None if boot_path does not declare an embedded seed (legacy installer).
     Raises ValueError (fail-closed) on slot mismatch, bounds overlap, hash mismatch, or corrupt payload.
     """
-    if expected_slot not in ("a", "b"):
+    if expected_slot is not None and expected_slot not in ("a", "b"):
         raise ValueError(f"Unsupported Android slot {expected_slot!r}")
     if partition_bytes is None:
         partition_bytes = boot_path.stat().st_size if boot_path.is_file() else BOOT_PARTITION_BYTES
@@ -295,9 +493,10 @@ def extract_embedded_android_seed(
         if not match:
             return None
         seed_slot, off_s, len_s, expected_sha = match.groups()
-        if seed_slot != expected_slot:
+        target_slot = expected_slot or seed_slot
+        if seed_slot != target_slot:
             raise ValueError(
-                f"安装器随身携带的安卓内核属于 {seed_slot.upper()} 槽，与当前 {expected_slot.upper()} 槽不匹配。"
+                f"安装器随身携带的安卓内核属于 {seed_slot.upper()} 槽，与当前 {target_slot.upper()} 槽不匹配。"
                 "请用当前槽位的原厂引导重新生成安装器。"
             )
         seed_off = int(off_s)
@@ -334,7 +533,7 @@ def extract_embedded_android_seed(
     if (
         magic != ANDROID_SEED_MAGIC
         or version != ANDROID_SEED_VERSION
-        or slot_ord != ord(expected_slot)
+        or slot_ord != ord(target_slot)
         or comp_sz != seed_len - ANDROID_SEED_HEADER_SIZE
         or not (GKI_V4_PAGE_SIZE < uncomp_sz <= BOOT_PARTITION_BYTES - ANDROID_SEED_VBMETA_RESERVE)
     ):
@@ -355,7 +554,24 @@ def extract_embedded_android_seed(
         raise ValueError("安装器随身安卓内核解压后完整性校验失败。")
     if _classify_gki_v4_bytes(raw_boot) != "stock_android":
         raise ValueError("安装器随身携带的镜像不是有效的原厂安卓 GKI v4 内核。")
+    return raw_boot
 
+
+def extract_embedded_android_seed(
+    boot_path: Path,
+    expected_slot: str,
+    out_path: Path,
+    *,
+    partition_bytes: int | None = None,
+) -> Path | None:
+    """Verify AVB-bound elden.seed metadata in boot_path and extract the stock Android GKI v4 boot image.
+
+    Returns None if boot_path does not declare an embedded seed (legacy installer).
+    Raises ValueError (fail-closed) on slot mismatch, bounds overlap, hash mismatch, or corrupt payload.
+    """
+    raw_boot = extract_embedded_android_seed_bytes(boot_path, expected_slot, partition_bytes=partition_bytes)
+    if raw_boot is None:
+        return None
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
     try:

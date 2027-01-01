@@ -4,6 +4,7 @@ import AppKit
 let unlock = CommandLine.arguments[1] == "EldenUnlock"
 let status = CommandLine.arguments[1] == "EldenStatus"
 let toolbox = CommandLine.arguments[1] == "EldenToolbox"
+let center = CommandLine.arguments[1] == "EldenCenter"
 let dir = URL(fileURLWithPath: CommandLine.arguments[2])
 func rgb(_ n: Int) -> NSColor {
     NSColor(srgbRed:CGFloat(n >> 16)/255, green:CGFloat((n >> 8)&255)/255, blue:CGFloat(n&255)/255, alpha:1)
@@ -21,14 +22,26 @@ for pt in [16,32,128,256,512] {
         gc.cgContext.scaleBy(x:CGFloat(pixels)/100,y:CGFloat(pixels)/100)
         gc.cgContext.setShadow(offset:CGSize(width:0,height:-1),blur:2,color:NSColor.black.withAlphaComponent(0.24).cgColor)
         let base=rect(9,9,82,82,19)
-        NSGradient(starting:rgb(unlock ? 0x43e5c1 : status ? 0x28cee4 : toolbox ? 0xffb347 : 0x8398ff),
-                   ending:rgb(unlock ? 0x06607e : status ? 0x085aca : toolbox ? 0xd94826 : 0x4727be))!.draw(in:base,angle:-73)
+        NSGradient(starting:rgb(center ? 0x35d0ff : unlock ? 0x43e5c1 : status ? 0x28cee4 : toolbox ? 0xffb347 : 0x8398ff),
+                   ending:rgb(center ? 0x2446d8 : unlock ? 0x06607e : status ? 0x085aca : toolbox ? 0xd94826 : 0x4727be))!.draw(in:base,angle:-73)
         NSColor.white.withAlphaComponent(0.45).setStroke()
         base.lineWidth=0.6
         base.stroke()
         gc.cgContext.setShadow(offset:CGSize(width:0,height:-1),blur:2,color:NSColor.black.withAlphaComponent(0.28).cgColor)
         NSColor.white.setFill()
-        if unlock {
+        if center {
+            // Unified EldenCenter hub: clean Control-Center pill + 2 bottom tiles
+            rect(22, 54, 56, 20, 10).fill()
+            rect(22, 24, 25, 24, 7.5).fill()
+            NSColor.white.withAlphaComponent(0.90).setFill()
+            rect(53, 24, 25, 24, 7.5).fill()
+            gc.cgContext.setShadow(offset:.zero,blur:0,color:nil)
+            rgb(0x2255dd).setFill()
+            rect(61, 58, 12, 12, 6).fill()
+            rect(29, 31, 11, 10, 3).fill()
+            rgb(0x1db7e6).setFill()
+            rect(60, 31, 11, 10, 5).fill()
+        } else if unlock {
             let arch = rect(35,37,30,39,15)
             NSColor.white.setStroke()
             arch.lineWidth=6

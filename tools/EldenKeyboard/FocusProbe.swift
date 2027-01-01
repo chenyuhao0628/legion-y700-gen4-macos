@@ -63,7 +63,7 @@ extension FocusElement {
         var item = self
         // Some web views return a wrapper or a leaf inside a rich text editor.
         // Follow explicit focus links only, never search unrelated descendants.
-        for _ in 0..<4 {
+        for _ in 0..<6 {
             guard let role = try item.metadata(kAXRoleAttribute) as? String else { return .unavailable }
             let editable = try item.metadata("AXEditable") as? Bool
             let text = ["AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField", "AXComboBox"].contains(role)
@@ -175,6 +175,44 @@ extension AXUIElement: FocusElement {
         let result = AXUIElementIsAttributeSettable(self, key as CFString, &flag)
         if result == .cannotComplete || result == .invalidUIElement { throw FocusUnavailable() }
         return result == .success ? flag.boolValue : nil
+    }
+
+    /// Reads only AXPosition + AXSize (never text/value/selection) in CG top-left screen coordinates.
+    func elementFrame() -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(self, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(self, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let p = posRef, CFGetTypeID(p) == AXValueGetTypeID(),
+              let s = sizeRef, CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(p as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(s as! AXValue, .cgSize, &size),
+              size.width > 0, size.height > 0 else { return nil }
+        return CGRect(origin: origin, size: size)
+    }
+
+    /// Privacy-safe fallback when AXPosition/AXSize is unavailable: checks via
+    /// AXUIElementCopyElementAtPosition and a bounded kAXParentAttribute walk (never reading
+    /// text/value/selection) whether `pt` belongs to this element or one of its descendants.
+    func containsHitTestPoint(_ pt: CGPoint, maxParentHops: Int = 6) -> Bool {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.08)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(pt.x), Float(pt.y), &hitRef) == .success,
+              var cursor = hitRef else { return false }
+        for _ in 0...maxParentHops {
+            if cursor == self { return true }
+            AXUIElementSetMessagingTimeout(cursor, 0.08)
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(cursor, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let p = parentRef, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+            let parent = p as! AXUIElement
+            if parent == cursor { break }
+            cursor = parent
+        }
+        return false
     }
 }
 

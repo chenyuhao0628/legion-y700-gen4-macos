@@ -24,7 +24,7 @@ class InstallerAssemblyTest(unittest.TestCase):
         cls.root = Path(tmp.name)
         builder["stage_assembly_sources"](cls.root, upstream, ROOT)
         cls.src = cls.root / "opt/erhai/src"
-        (cls.src.parent / "release.json").write_text(json.dumps({"revision": "4c19514fc784", "macos": "27.3 (26C62)"}))
+        (cls.src.parent / "release.json").write_text(json.dumps({"revision": "7e6ee045c7da", "macos": "27.3 (26C62)"}))
         cls.audit = builder["audit_initramfs_compliance"](cls.root)
         cls.ops = engine.DeviceOps(engine.EngineConfig(mode="install", upstream_repo=cls.src, work_root=cls.root))
         cls.ops.check_assembly()

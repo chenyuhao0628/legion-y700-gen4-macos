@@ -12,7 +12,7 @@
 #include "EldenPolicy.h"
 
 static_assert(ELDEN_GUNYAH_MODE >= 0 && ELDEN_GUNYAH_MODE <= 2);
-// v1.0.0 / k27, 16 KiB host. Also check the linked method tables in verify_kc.py.
+// k27, 16 KiB host. Check linked method tables with scripts/elden_gunyah_kc.py.
 static_assert(sizeof(IOService) == 136 && sizeof(IOUserClient) == 216 && sizeof(IOExternalMethodArguments) == 248);
 
 using namespace gunyah;

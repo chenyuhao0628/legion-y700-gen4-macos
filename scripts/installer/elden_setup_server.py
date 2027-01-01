@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 
 THIS_DIR = Path(__file__).resolve().parent
 SCRIPTS_DIR = THIS_DIR.parent
@@ -200,7 +201,8 @@ class EldenSetupServer:
         self.clock_sync_fn = clock_sync_fn or ti.sync_system_clock
         self.async_net = async_net
 
-        self.lock = threading.Lock()
+        # Screen checks and the corresponding send()/current() share one critical section.
+        self.lock = threading.RLock()
         self.history: list[dict] = []
         self.device: dict = {}
         self.mode: str | None = None
@@ -216,7 +218,16 @@ class EldenSetupServer:
         self.wifi_standalone: bool = False
         self.worker: threading.Thread | None = None
         self.net_worker: threading.Thread | None = None
+        self._net_lock = threading.Lock()
+        self._scan_proc: subprocess.Popen | None = None
+        self._connecting_ssid: str | None = None
+        self._connect_gen: int = 0
         self.stopping = False
+        self.ask_diagnostics = False
+        self.consent = False
+        self.after_consent = None
+        self.report = None
+        self.pending_report = None
 
     def mark(self) -> None:
         """Zero-fork session activity timestamp update (< 0.05 ms)."""
@@ -248,8 +259,12 @@ class EldenSetupServer:
 
     def send(self, msg: dict, *, record: bool = True) -> None:
         with self.lock:
+            # A delayed network callback must not obscure the pending consent controls.
+            if self.after_consent is not None and msg.get("screen") != "diagnostics":
+                return
             payload = dict(msg)
             payload["status"] = self._status_bar()
+            payload["sharing"] = self.consent
             if record:
                 if self.history and self.history[-1].get("screen") == payload.get("screen"):
                     self.history[-1] = payload
@@ -302,9 +317,7 @@ class EldenSetupServer:
                 return
             self._refresh_power_quick()
             if int(self.device.get("battery", -1)) >= 0 or self.device.get("charging"):
-                cur = self.current()
-                if cur and cur.get("screen") == "welcome":
-                    self.send(self._welcome_msg())
+                self._refresh_welcome()
                 return
 
     def _prewarm_wifi(self) -> None:
@@ -315,9 +328,13 @@ class EldenSetupServer:
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 _log_warn("prewarm clock sync", exc)
         self._do_scan()
-        cur = self.current()
-        if cur and cur.get("screen") == "welcome" and self.wifi_ip:
-            self.send(self._welcome_msg())
+        if self.wifi_ip:
+            self._refresh_welcome()
+
+    def _refresh_welcome(self) -> None:
+        with self.lock:
+            if self.after_consent is None and (self.current() or {}).get("screen") == "welcome":
+                self.send(self._welcome_msg())
 
     def _layouts_msg(self) -> dict:
         disk_gb = int(self.device.get("disk_gb", 512))
@@ -328,10 +345,51 @@ class EldenSetupServer:
             "regions": REGIONS,
         }
 
+    def _cancel_scan_proc(self) -> None:
+        with self.lock:
+            proc = self._scan_proc
+            self._scan_proc = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
     def _erhai_net(self, *args: str, timeout: float = 45.0) -> str:
+        env = dict(os.environ, ELDEN_SETUP_MANAGES_CLOCK="1")
+        if args and args[0] == "scan":
+            proc = subprocess.Popen(
+                [self.net_bin, *args],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            with self.lock:
+                self._scan_proc = proc
+            try:
+                out, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.communicate()
+                raise
+            finally:
+                with self.lock:
+                    if self._scan_proc is proc:
+                        self._scan_proc = None
+            if proc.returncode != 0:
+                raise RuntimeError((out or "").strip() or f"erhai-net exit {proc.returncode}")
+            return out or ""
         res = subprocess.run(
             [self.net_bin, *args],
-            env=dict(os.environ, ELDEN_SETUP_MANAGES_CLOCK="1"),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -378,24 +436,37 @@ class EldenSetupServer:
         self._start_scan_async()
 
     def _do_scan(self) -> None:
-        nets: list[dict] = []
+        if self._connecting_ssid:
+            return
+        if not self._net_lock.acquire(blocking=False):
+            return
         try:
-            for line in self._erhai_net("scan", timeout=20.0).splitlines():
-                if line.strip():
-                    item = json.loads(line)
-                    nets.append({
-                        "ssid": item["ssid"],
-                        "signal": item.get("signal", 0),
-                        "secure": item.get("secure", True),
-                    })
-        except (OSError, RuntimeError, KeyError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
-            _log_warn("erhai-net scan", exc)
-        self.wifi_networks = nets
-        cur = self.current()
-        if cur and cur.get("screen") == "wifi" and not cur.get("connecting"):
-            self.send(self._wifi_msg(scanning=False))
+            if self._connecting_ssid:
+                return
+            nets: list[dict] = []
+            try:
+                for line in self._erhai_net("scan", timeout=20.0).splitlines():
+                    if line.strip():
+                        item = json.loads(line)
+                        nets.append({
+                            "ssid": item["ssid"],
+                            "signal": item.get("signal", 0),
+                            "secure": item.get("secure", True),
+                        })
+            except (OSError, RuntimeError, KeyError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+                _log_warn("erhai-net scan", exc)
+            if nets or not self._connecting_ssid:
+                self.wifi_networks = nets
+            with self.lock:
+                cur = self.current()
+                if cur and cur.get("screen") == "wifi" and not cur.get("connecting"):
+                    self.send(self._wifi_msg(scanning=False))
+        finally:
+            self._net_lock.release()
 
     def _start_scan_async(self) -> None:
+        if self._connecting_ssid:
+            return
         if not self.async_net:
             self._do_scan()
             return
@@ -404,52 +475,70 @@ class EldenSetupServer:
         self.net_worker = threading.Thread(target=self._do_scan, daemon=True)
         self.net_worker.start()
 
-    def _do_connect(self, ssid: str, psk: str, proxy: str) -> None:
-        proxy_clean = proxy.strip()
-        if proxy_clean:
-            m = PROXY_RE.match(proxy_clean)
-            if not m:
-                self.send(self._wifi_msg(error="proxy"))
-                return
-            url = f"http://{m.group(1)}:{m.group(2)}"
-            os.environ["http_proxy"] = url
-            os.environ["https_proxy"] = url
-            os.environ["HTTP_PROXY"] = url
-            os.environ["HTTPS_PROXY"] = url
-        else:
-            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-                os.environ.pop(k, None)
+    def _do_connect(self, ssid: str, psk: str, proxy: str, *, gen: int | None = None) -> None:
         try:
-            args = ["connect", ssid] + ([psk] if psk else [])
-            self._erhai_net(*args, timeout=45.0)
-            try:
-                self.clock_sync_fn(force=True)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                _log_warn("post-connect clock sync", exc)
-            self._refresh_net_status_quick()
-            if not self.wifi_ssid:
-                self.wifi_ssid = ssid
-            if self.wifi_standalone:
-                self.send(self._wifi_msg(scanning=False))
+            proxy_clean = proxy.strip()
+            if proxy_clean:
+                m = PROXY_RE.match(proxy_clean)
+                if not m:
+                    self.send(self._wifi_msg(error="proxy"))
+                    return
+                url = f"http://{m.group(1)}:{m.group(2)}"
+                os.environ["http_proxy"] = url
+                os.environ["https_proxy"] = url
+                os.environ["HTTP_PROXY"] = url
+                os.environ["HTTPS_PROXY"] = url
             else:
-                self.send(self._confirm_msg())
-        except Exception as exc:
-            msg = str(exc).lower()
-            reason = "timeout"
-            for key in ("auth", "dhcp", "dns", "proxy", "timeout"):
-                if key in msg:
-                    reason = key
-                    break
-            cur = self.current()
-            if cur and cur.get("screen") == "wifi":
-                self.send(self._wifi_msg(error=reason))
+                for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                    os.environ.pop(k, None)
+            with self._net_lock:
+                try:
+                    args = ["connect", ssid] + ([psk] if psk else [])
+                    self._erhai_net(*args, timeout=90.0)
+                    try:
+                        self.clock_sync_fn(force=True)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        _log_warn("post-connect clock sync", exc)
+                    self._refresh_net_status_quick()
+                    if not self.wifi_ssid:
+                        self.wifi_ssid = ssid
+                    with self.lock:
+                        cur = self.current() or {}
+                        if cur.get("screen") != "wifi" or cur.get("connecting") != ssid:
+                            return
+                        if self.wifi_standalone:
+                            self.send(self._wifi_msg())
+                        else:
+                            self._after_wifi(self._confirm_msg())
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    reason = "timeout"
+                    for key in ("auth", "dhcp", "dns", "proxy", "timeout"):
+                        if key in msg:
+                            reason = key
+                            break
+                    with self.lock:
+                        cur = self.current() or {}
+                        if cur.get("screen") == "wifi" and cur.get("connecting") == ssid:
+                            self.send(self._wifi_msg(error=reason))
+        finally:
+            with self.lock:
+                if gen is None or self._connect_gen == gen:
+                    self._connecting_ssid = None
 
     def _start_connect_async(self, ssid: str, psk: str, proxy: str) -> None:
+        with self.lock:
+            if self._connecting_ssid == ssid and self.net_worker and self.net_worker.is_alive():
+                return
+            self._connecting_ssid = ssid
+            self._connect_gen += 1
+            gen = self._connect_gen
+        self._cancel_scan_proc()
         self.send(self._wifi_msg(connecting=ssid))
         if not self.async_net:
-            self._do_connect(ssid, psk, proxy)
+            self._do_connect(ssid, psk, proxy, gen=gen)
             return
-        self.net_worker = threading.Thread(target=self._do_connect, args=(ssid, psk, proxy), daemon=True)
+        self.net_worker = threading.Thread(target=self._do_connect, args=(ssid, psk, proxy), kwargs={"gen": gen}, daemon=True)
         self.net_worker.start()
 
     def _confirm_msg(self) -> dict:
@@ -488,6 +577,35 @@ class EldenSetupServer:
             "minutes": mins,
         }
 
+    def _after_wifi(self, target: dict) -> None:
+        with self.lock:
+            if self.after_consent is not None:
+                return
+            if self.ask_diagnostics and target.get("screen") == "confirm":
+                self.after_consent = target
+                self.send({"screen": "diagnostics", "checked": False})
+            else:
+                self.send(target)
+
+    def _finish_report(self, result, error=None):
+        with self.lock:
+            report = self.report if self.consent else None
+            self.consent = False
+            self.report = None
+            if report is None:
+                return
+            self.pending_report = report
+
+        def settled():
+            with self.lock:
+                if self.pending_report is report:
+                    self.pending_report = None
+
+        try:
+            report.finish(result, error, settled=settled)
+        except Exception:
+            settled()
+
     def _run_install(self) -> None:
         steps = install_steps(self.mode or "install", self.layout or "android-macos")
         last_step = ["check"]
@@ -496,12 +614,18 @@ class EldenSetupServer:
             self.mark()
             idx = max(0, min(active_idx, len(steps) - 1))
             last_step[0] = steps[idx]
+            if self.report:
+                try:
+                    self.report.mark(last_step[0])
+                except Exception:
+                    self.report = None
             st_list = [
                 {"id": sid, "state": "done" if i < idx else ("active" if i == idx else "pending")}
                 for i, sid in enumerate(steps)
             ]
             msg = {
                 "screen": "progress",
+                "sharing": self.consent,
                 "mode": self.mode or "install",
                 "percent": pct,
                 "eta_s": eta_s,
@@ -525,7 +649,23 @@ class EldenSetupServer:
             a_gib, l_gib, _ = clamp_custom_layout_sizes(
                 self.layout or "android-macos", disk_gb, self.android_gib, self.linux_gib
             )
+            receipt = None
+            if not dry_run:
+                try:
+                    import elden_diagnostics as diag
+                    receipt = dict(session=str(uuid.uuid4()), mode=self.mode or "install", capacity=diag.capacity())
+                    installer, target = diag.versions(self.release)
+                    if target:
+                        receipt["target"] = target
+                    with self.lock:
+                        if self.consent:
+                            self.report = diag.Report(receipt["session"], receipt["mode"], self.layout or "android-macos",
+                                                      a_gib, l_gib, installer, target)
+                            self.report.mark("check")
+                except Exception:
+                    self.report = None
             cfg = engine.EngineConfig(
+                install_receipt=receipt,
                 mode=self.mode or "install",
                 layout=self.layout or "android-macos",
                 android_gib=a_gib,
@@ -540,17 +680,38 @@ class EldenSetupServer:
                 unlocked=bool(self.device.get("unlocked", False)),
             )
             res = engine.run_on_device_install(cfg, progress_cb=report_progress)
-            slot_warning = not cfg.dry_run and res["slot"] == "a" and not res["slot_marked"]
+            slot_warning = not cfg.dry_run and res.get("slot") in ("a", "b") and not res.get("slot_marked")
+            self._finish_report("slot-warning" if slot_warning else "completed")
+            eff_mode = self.mode or "install"
+            eff_layout = self.layout or "android-macos"
+            show_recovery_hint = eff_mode in ("install", "deep-clean-install") and eff_layout != "macos-only"
+            recovery_hint = ""
+            if show_recovery_hint:
+                if self.lang == "en":
+                    recovery_hint = (
+                        "If newer ZUXOS (e.g. Android 17 2.5.10.038) stock Recovery reports a /metadata format "
+                        "error or loops after wipe, run `fastboot -w` in Fastboot (unlocked BL) or follow the "
+                        "troubleshooting guide to reinitialize userdata/metadata."
+                    )
+                else:
+                    recovery_hint = (
+                        "若新版 ZUXOS（如 Android 17 2.5.10.038）原厂 Recovery 报 /metadata 格式化错误或双清后仍卡开机动画，"
+                        "可在已解锁环境下进 Fastboot 执行 fastboot -w，或按排障手册重新初始化 userdata/metadata。"
+                    )
             self.send({
                 "screen": "done",
-                "mode": self.mode or "install",
+                "mode": eff_mode,
+                "layout": eff_layout,
+                "slot": res.get("slot", "a"),
                 "reboot_s": 0 if slot_warning else 10,
                 "slot_warning": slot_warning,
                 "boot_a_sha256": res.get("boot_a_sha256", ""),
                 "rollback_index": res.get("rollback_index", 0),
                 "dry_run": bool(res.get("dry_run", False)),
+                "recovery_hint": recovery_hint,
             })
         except Exception as exc:
+            self._finish_report("failed", exc)
             traceback.print_exc()
             self.send({
                 "screen": "error",
@@ -565,6 +726,38 @@ class EldenSetupServer:
         kind = action.get("action")
         if not kind:
             return
+        with self.lock:
+            if kind == "diagnostic_stop":
+                report = self.report if self.consent else self.pending_report
+                self.consent = False
+                if report:
+                    report.cancel.set()
+                if not (self.worker and self.worker.is_alive()) and self.current():
+                    self.send(self.current(), record=False)
+                return
+            if self.after_consent is not None and kind not in ("reboot", "poweroff"):
+                if kind == "diagnostic_toggle":
+                    self.send({"screen": "diagnostics", "checked": not self.current().get("checked")})
+                elif kind == "back":
+                    self.consent = False
+                    self.after_consent = None
+                    self.history.pop()
+                    previous = self.current()
+                    if not previous or previous["screen"] == "welcome":
+                        self.send(self._welcome_msg())
+                    elif previous["screen"] == "wifi":
+                        self.send(self._wifi_msg())
+                    else:
+                        self.send(previous, record=False)
+                elif kind in ("diagnostic_continue", "diagnostic_skip"):
+                    self.consent = kind == "diagnostic_continue" and self.current().get("checked") is True
+                    target, self.after_consent = self.after_consent, None
+                    self.ask_diagnostics = False
+                    self.history.pop()
+                    self.send(target)
+                elif kind == "lang":
+                    self.lang = action.get("value", self.lang)
+                return
         if self.worker and self.worker.is_alive() and kind != "lang":
             return
         screen = (self.current() or {}).get("screen")
@@ -589,7 +782,7 @@ class EldenSetupServer:
                 self.send({"screen": "account", "error": None})
             elif self.mode == "update":
                 if self._online():
-                    self.send(self._confirm_msg())
+                    self._after_wifi(self._confirm_msg())
                 else:
                     self._open_wifi_screen(standalone=False)
         elif kind == "layout" and screen == "layouts":
@@ -617,7 +810,7 @@ class EldenSetupServer:
             else:
                 self.account = {}
             if self._online():
-                self.send(self._confirm_msg())
+                self._after_wifi(self._confirm_msg())
             else:
                 self._open_wifi_screen(standalone=False)
         elif kind == "wifi_scan":
@@ -626,12 +819,14 @@ class EldenSetupServer:
         elif kind == "wifi_connect":
             self._start_connect_async(action.get("ssid", ""), action.get("psk", ""), action.get("proxy", ""))
         elif kind == "wifi_continue" and screen == "wifi" and not self.wifi_standalone:
-            self.send(self._confirm_msg())
+            self._after_wifi(self._confirm_msg())
         elif kind == "confirm" and screen == "confirm":
             self.worker = threading.Thread(target=self._run_install, daemon=True)
             self.worker.start()
         elif kind in ("back", "retry"):
             with self.lock:
+                if self.after_consent is not None:
+                    return
                 if len(self.history) > 1:
                     self.history.pop()
                 prev = self.history[-1] if self.history else None
@@ -697,6 +892,7 @@ def main(argv: list[str] | None = None) -> int:
         ui.stdin.flush()
 
     server = EldenSetupServer(send, release=release)
+    server.ask_diagnostics = os.environ.get("ELDEN_INSTALLER_DRY_RUN", "0") != "1"
     try:
         server.start()
     except (OSError, ValueError, RuntimeError) as exc:

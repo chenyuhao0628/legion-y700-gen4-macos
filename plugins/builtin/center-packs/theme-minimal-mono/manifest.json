@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.center.theme.minimal_mono",
+  "name": "极简黑白",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "高对比度纯色黑白卡片与利落细边框，信息一目了然。",
+  "kind": "theme_pack",
+  "slot": "center.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

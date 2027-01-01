@@ -1,0 +1,174 @@
+{
+  "id": "org.elden.builtin.keyboard.theme.transparent",
+  "name": "全透明极简",
+  "description": "超低遮挡全透明面板与细线键帽边框，不挡底层内容。",
+  "material": "transparent",
+  "panel_opacity": 0.92,
+  "blur_radius": 0,
+  "panel_corner_radius": 16,
+  "key_corner_radius": 10,
+  "key_border_width": 0.9,
+  "font_weight": "medium",
+  "key_gap_x": 5,
+  "key_gap_y": 5,
+  "light": {
+    "panelBackground": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.08
+    },
+    "panelBorder": {
+      "r": 0.0,
+      "g": 0.0,
+      "b": 0.0,
+      "a": 0.16
+    },
+    "keyFill": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.18
+    },
+    "functionKeyFill": {
+      "r": 0.92,
+      "g": 0.92,
+      "b": 0.92,
+      "a": 0.12
+    },
+    "accentKeyFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.22
+    },
+    "pressedFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.78
+    },
+    "stickyLockedFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.68
+    },
+    "stickyOneShotFill": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 0.34
+    },
+    "borderColor": {
+      "r": 0.0,
+      "g": 0.0,
+      "b": 0.0,
+      "a": 0.24
+    },
+    "pressedBorderColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.75
+    },
+    "labelColor": {
+      "r": 0.08,
+      "g": 0.08,
+      "b": 0.08,
+      "a": 0.96
+    },
+    "secondaryLabelColor": {
+      "r": 0.08,
+      "g": 0.08,
+      "b": 0.08,
+      "a": 0.64
+    },
+    "activeLabelColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 1.0
+    }
+  },
+  "dark": {
+    "panelBackground": {
+      "r": 0.0,
+      "g": 0.0,
+      "b": 0.0,
+      "a": 0.12
+    },
+    "panelBorder": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.2
+    },
+    "keyFill": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.09
+    },
+    "functionKeyFill": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.05
+    },
+    "accentKeyFill": {
+      "r": 0.18,
+      "g": 0.6,
+      "b": 1.0,
+      "a": 0.26
+    },
+    "pressedFill": {
+      "r": 0.18,
+      "g": 0.6,
+      "b": 1.0,
+      "a": 0.78
+    },
+    "stickyLockedFill": {
+      "r": 0.18,
+      "g": 0.6,
+      "b": 1.0,
+      "a": 0.68
+    },
+    "stickyOneShotFill": {
+      "r": 0.18,
+      "g": 0.6,
+      "b": 1.0,
+      "a": 0.34
+    },
+    "borderColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.28
+    },
+    "pressedBorderColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.8
+    },
+    "labelColor": {
+      "r": 0.98,
+      "g": 0.98,
+      "b": 0.98,
+      "a": 0.98
+    },
+    "secondaryLabelColor": {
+      "r": 0.92,
+      "g": 0.92,
+      "b": 0.92,
+      "a": 0.68
+    },
+    "activeLabelColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 1.0
+    }
+  }
+}

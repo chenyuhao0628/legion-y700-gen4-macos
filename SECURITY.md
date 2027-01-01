@@ -11,7 +11,7 @@ The following modules are **permanently banned** in `config/elden_config.toml`, 
 - `ErhaiPump` (`org.erhai.driver.ErhaiPump`)
 - `ErhaiPenCharger` (`org.erhai.driver.ErhaiPenCharger`)
 - `ErhaiKeyboard` (`org.erhai.driver.ErhaiKeyboard`)
-- Upstream OnePlus 6× `AW88261` amplifier code (`Aw88261.o` — its GPIO 72/73 I2C collides with `elden` LCD bias VSP/VSN). `ErhaiAudio` / `ErhaiAudioOutput` are strictly blocked on all non-AW88461 profiles and permitted **only** when built with `ERHAI_BOARD=elden`, `ELDEN_AUDIO_AW88461=1`, `Aw88461.o` (SE9 GPIO 4/5, Secondary MI2S SD1), pinned Lenovo `aw882xx_acf.bin` (`9f2a14b4...`), and hardware attenuation `elden-audio-atten >= 107`.
+- Upstream OnePlus 6× `AW88261` amplifier code (`Aw88261.o` — its GPIO 72/73 I2C collides with `elden` LCD bias VSP/VSN). `ErhaiAudio` / `ErhaiAudioOutput` are strictly blocked on all non-AW88461 profiles and permitted **only** when built with `ERHAI_BOARD=elden`, `ELDEN_AUDIO_AW88461=1`, `Aw88461.o` (SE9 GPIO 4/5, Secondary MI2S SD1), pinned Lenovo `aw882xx_acf.bin` (`9f2a14b4...`), and hardware attenuation `elden-audio-atten >= 53` with on-chip Hardware RMS AGC (`HAGCE=1, RMSE=1`, `hagc=rms`) or `>= 107` open-loop.
 
 ## 2. Green Lock (`flash_locked=1`) AVB Redlines
 

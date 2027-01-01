@@ -15,11 +15,11 @@ from .network import _download_github_with_fallback, build_network_env, mirror_s
 from .state import REPO_ROOT, WizardState
 
 UPSTREAM_GIT_URL = "https://github.com/yzddmr6/onepluspad-2pro-macos.git"
-UPSTREAM_PINNED_COMMIT = "4c19514fc7847b5dd0d81e6828c0347e28923fb3"
+UPSTREAM_PINNED_COMMIT = "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0"
 UPSTREAM_TARBALL_URL = (
     f"https://github.com/yzddmr6/onepluspad-2pro-macos/archive/{UPSTREAM_PINNED_COMMIT}.tar.gz"
 )
-PATCH_SERIES_DIR = REPO_ROOT / "patches/v1.0.0-elden"
+PATCH_SERIES_DIR = REPO_ROOT / "patches/v1.1.0-elden"
 
 
 def _has_working_git() -> bool:

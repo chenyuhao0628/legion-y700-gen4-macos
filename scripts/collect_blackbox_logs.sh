@@ -33,7 +33,7 @@ usage() {
   --minutes <分钟>   采集最近 N 分钟的统一系统日志 `log show`（默认: 10）
   --skip-system-log  跳过耗时的 `log show`，仅秒采黑匣子 + dmesg + 版本/硬件状态
   --no-sanitize      关闭自动脱敏（默认会脱敏序列号、私网 IP、MAC 地址与用户名路径）
-  --dry-run          仅打印将要读取的黑匣子条目与输出路径，不实际写盘
+  --dry-run          仅预览采集项和输出位置（隐藏个人路径），不实际写盘
   -h, --help         显示本帮助
 EOF
 }
@@ -55,13 +55,6 @@ if ! [[ "$MINUTES" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
-TARGET_USER="${SUDO_USER:-$(id -un)}"
-TARGET_HOME="$(eval echo "~$TARGET_USER")"
-STAMP="$(date +%Y%m%d-%H%M%S)"
-if [ -z "$OUT_DIR" ]; then
-  OUT_DIR="$TARGET_HOME/Desktop/elden-blackbox-${STAMP}"
-fi
-
 sanitize_stream() {
   if [ "$SANITIZE" -eq 0 ]; then
     cat
@@ -79,21 +72,240 @@ sanitize_stream() {
     -e 's/("mlb-serial-number"[[:space:]]*=[[:space:]]*<)[^>]+(>)/\1<MLB>\2/g'
 }
 
+# Never copy launchd dictionaries, argv, or the login name into the report,
+# even with --no-sanitize. Only emit known labels and typed values.
+sharing_job() {
+  echo "=== $1 ==="
+  launchctl print "$1" 2>/dev/null | awk '
+    $1=="state" && $2=="=" && !seen_state {
+      seen_state=1
+      if ($3=="not" && $4=="running") print "state = not running"
+      else if ($3=="spawn" && $4=="scheduled") print "state = spawn scheduled"
+      else if ($3 ~ /^(running|waiting|exited|scheduled|spawned|throttled|stopped)$/) print "state =", $3
+      else print "state = unknown"
+    }
+    $1=="runs" && $2=="=" && $3 ~ /^[0-9]+$/ { print "runs =", $3 }
+    $1=="last" && $2=="exit" && $3=="code" && $4=="=" {
+      code=$5
+      sub(/:$/, "", code)
+      if (code ~ /^-?[0-9]+$/) print "last exit code =", code
+      else if ($5=="(never" && $6=="exited)") print "last exit code = (never exited)"
+    }
+    $1=="minimum" && $2=="runtime" && $3=="=" && $4 ~ /^[0-9]+$/ { print "minimum runtime =", $4 }
+    $1=="successive" && $2=="crashes" && $3=="=" && $4 ~ /^[0-9]+$/ { print "successive crashes =", $4 }
+    /com\.apple\.notifyd\.matching/ { notify=1 }
+    /throttl/ { throttle=1 }
+    $1=="throttle" && $2=="interval" && $3=="=" && $4 ~ /^[0-9]+$/ { interval=$4 }
+    END {
+      if (notify) print "notifyd = com.apple.notifyd.matching"
+      if (interval!="") print "throttle interval =", interval
+      else if (throttle) print "throttle = present"
+    }
+  ' || echo "unavailable"
+}
+
+screen_sharing_report() {
+  local uid pids
+  echo "=== Screen Sharing ==="
+  if defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null | grep -q '[^[:space:]]'; then
+    echo "autoLoginUser = true"
+  else
+    echo "autoLoginUser = false"
+  fi
+  sharing_job system/com.apple.screensharing
+  uid=$(stat -f %u /dev/console 2>/dev/null) || uid=""
+  if [[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -ge 500 ]; then
+    sharing_job "gui/$uid/com.apple.screensharing.agent"
+    echo "=== print-disabled gui/$uid ==="
+    launchctl print-disabled "gui/$uid" 2>/dev/null | awk '
+      $1 ~ /^"com\.apple\.screensharing(\.agent|\.messages|\.agent\.launchd)?"$/ &&
+      $2=="=>" && $3 ~ /^(disabled|enabled|true|false|0|1)$/ { print $1, "=>", $3 }
+    ' || echo "unavailable"
+  else
+    echo "console user unavailable"
+  fi
+  echo "=== PID UID ELAPSED COMMAND ==="
+  pids=$(pgrep -fl 'screensharing|Screensharing' 2>/dev/null |
+    awk '$1 ~ /^[0-9]+$/ { printf "%s%s", sep, $1; sep="," }') || return 0
+  if [ -n "$pids" ]; then
+    ps -ww -p "$pids" -o pid=,uid=,etime=,comm= 2>/dev/null | awk '
+      $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9:-]+$/ {
+        cmd=$0
+        sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9:-]+[[:space:]]+/, "", cmd)
+        sub(/^.*\//, "", cmd)
+        if (cmd=="screensharingd" || cmd=="ScreensharingAgent" || cmd=="ScreensharingLauncher" || cmd=="ScreensharingMenulet")
+          print $1, $2, $3, cmd
+      }
+    ' || echo "unavailable"
+  fi
+}
+
+audit_loginwindow_agents() {
+  local agents_dir="${1:-/Library/LaunchAgents}"
+  local found=0 unaudited=0
+  local has_plutil=0 py_checked=0 py_bin="" os_name=""
+  if [ ! -d "$agents_dir" ]; then
+    echo "  (LaunchAgents directory not present)"
+    return 0
+  fi
+  if command -v plutil >/dev/null 2>&1; then
+    has_plutil=1
+  fi
+  os_name="$(uname -s 2>/dev/null || true)"
+
+  for plist in "$agents_dir"/*.plist; do
+    [ -f "$plist" ] || continue
+    local base status="unaudited"
+    base="$(basename "$plist")"
+    case "$base" in
+      com.apple.*|org.elden.*|org.erhai.*) continue ;;
+    esac
+
+    # Prefer native macOS plutil so tablets without Xcode CLT never invoke /usr/bin/python3 stub.
+    if [ "$has_plutil" -eq 1 ]; then
+      if plutil -lint -s "$plist" >/dev/null 2>&1; then
+        local session_xml=""
+        session_xml="$(plutil -extract LimitLoadToSessionType xml1 -o - "$plist" 2>/dev/null || true)"
+        if [[ "$session_xml" == *"<string>LoginWindow</string>"* ]]; then
+          status="loginwindow"
+        else
+          status="clean"
+        fi
+      fi
+    fi
+
+    # Fallback to a verified non-stub Python only when plutil is absent or could not parse the plist.
+    if [ "$status" = "unaudited" ]; then
+      if [ "$py_checked" -eq 0 ]; then
+        py_checked=1
+        local cand resolved dev_dir
+        for cand in \
+          /opt/elden/python/bin/python3 \
+          "${HOME:-}/Library/Application Support/Elden/runtime/python/bin/python3" \
+          /opt/homebrew/bin/python3 \
+          /usr/local/bin/python3 \
+          /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+          python3; do
+          resolved="$(command -v "$cand" 2>/dev/null || true)"
+          [ -n "$resolved" ] && [ -x "$resolved" ] || continue
+          if [ "$os_name" = "Darwin" ]; then
+            case "$resolved" in
+              /usr/bin/python|/usr/bin/python3)
+                dev_dir="$(xcode-select -p 2>/dev/null || true)"
+                if [ -n "$dev_dir" ]; then
+                  [ -x "${dev_dir}/usr/bin/python3" ] || continue
+                else
+                  [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ] || continue
+                fi
+                ;;
+            esac
+          fi
+          if "$resolved" -I -B -c 'import plistlib' 2>/dev/null; then
+            py_bin="$resolved"
+            break
+          fi
+        done
+      fi
+      if [ -n "$py_bin" ]; then
+        local xml_in="" py_status=""
+        if [ "$has_plutil" -eq 1 ]; then
+          xml_in="$(plutil -convert xml1 -o - "$plist" 2>/dev/null || true)"
+        fi
+        if py_status="$("$py_bin" -I -B -c '
+import plistlib, re, sys
+
+def check_doc(doc):
+    if not isinstance(doc, dict):
+        return "unaudited"
+    val = doc.get("LimitLoadToSessionType")
+    if isinstance(val, str):
+        return "loginwindow" if val == "LoginWindow" else "clean"
+    if isinstance(val, list):
+        return "loginwindow" if any(x == "LoginWindow" for x in val) else "clean"
+    return "clean"
+
+xml_in = sys.stdin.buffer.read()
+if xml_in:
+    try:
+        print(check_doc(plistlib.loads(xml_in)))
+        sys.exit(0)
+    except Exception:
+        pass
+
+raw = open(sys.argv[1], "rb").read()
+try:
+    print(check_doc(plistlib.loads(raw)))
+    sys.exit(0)
+except Exception:
+    pass
+
+for enc in ("utf-16", "utf-16-le", "utf-16-be", "utf-8-sig"):
+    try:
+        txt = raw.decode(enc)
+    except Exception:
+        continue
+    if "<plist" not in txt:
+        continue
+    norm = re.sub(r"encoding\s*=\s*[\"'\''][^\"'\'']+[\"'\'']", "encoding=\"UTF-8\"", txt, count=1)
+    try:
+        print(check_doc(plistlib.loads(norm.encode("utf-8"))))
+        sys.exit(0)
+    except Exception:
+        continue
+
+print("unaudited")
+' "$plist" <<< "$xml_in" 2>/dev/null)"; then
+          case "$py_status" in
+            loginwindow|clean|unaudited) status="$py_status" ;;
+            *) status="unaudited" ;;
+          esac
+        fi
+      fi
+    fi
+
+    case "$status" in
+      loginwindow)
+        echo "  [WARN] Third-party LoginWindow LaunchAgent (Pitfall #157): $base"
+        found=1
+        ;;
+      clean)
+        ;;
+      *)
+        echo "  [SKIP] Unparsed third-party LaunchAgent plist (inspect manually for Pitfall #157): $base"
+        unaudited=1
+        ;;
+    esac
+  done
+  if [ "$found" -eq 0 ] && [ "$unaudited" -eq 0 ]; then
+    echo "  [OK] No third-party LoginWindow LaunchAgents detected"
+  fi
+}
+
 if [ "$DRY_RUN" -eq 1 ]; then
+  preview='~/Desktop/elden-blackbox-YYYYMMDD-HHMMSS'
+  if [ -n "$OUT_DIR" ]; then preview='自定义目录 (--out)'; fi
   cat <<EOF
-[DRY-RUN] 目标输出目录: $OUT_DIR
+[DRY-RUN] 目标输出目录: $preview
 [DRY-RUN] 自动脱敏: $( [ "$SANITIZE" -eq 1 ] && echo "开启" || echo "关闭" )
 [DRY-RUN] 将采集以下黑匣子与诊断项:
   1. blackbox-last-reset.txt   <- sysctl -n machdep.sm8750_last_reset
   2. blackbox-last-panic.txt   <- sysctl -n machdep.sm8750_last_panic
   3. blackbox-last-console.txt <- sysctl -n machdep.sm8750_last_console
   4. current-dmesg.txt         <- dmesg
-  5. version-and-bootargs.txt  <- uname -a, ioreg chosen, VERSION, nvram boot-args
-  6. hardware-telemetry.txt    <- ioreg ErhaiPower / Sm8750Sensors / Sm8750UsbHost / Sm8750Dp / Thermal / Policy / GPU / Touch / BLE / Audio + rotated --probe
-  7. diagnostic-reports.txt    <- 最近 WindowServer / panic 崩溃报告列表
+  5. version-and-bootargs.txt  <- uname -srmv, ioreg chosen, VERSION, nvram boot-args
+  6. hardware-telemetry.txt    <- ioreg ErhaiPower / Sm8750Sensors / Sm8750UsbHost / Sm8750Dp / Thermal / Policy / GPU / Touch / BLE / Audio + wifi_ps + rotated --probe
+  7. diagnostic-reports.txt    <- 最近 WindowServer / panic 崩溃报告列表 + 第三方 LoginWindow LaunchAgent 审计 (Pitfall #157)
   8. system-log.txt            <- $( [ "$SKIP_SYSTEM_LOG" -eq 1 ] && echo "已跳过 (--skip-system-log)" || echo "log show --last ${MINUTES}m --style compact" )
+  9. screen-sharing.txt        <- Screen Sharing: screensharingd / ScreensharingAgent, launchctl print / print-disabled, autoLoginUser (boolean)
 EOF
   exit 0
+fi
+
+TARGET_USER="${SUDO_USER:-$(id -un)}"
+TARGET_HOME="$(eval echo "~$TARGET_USER")"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+if [ -z "$OUT_DIR" ]; then
+  OUT_DIR="$TARGET_HOME/Desktop/elden-blackbox-${STAMP}"
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -101,6 +313,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 mkdir -p "$OUT_DIR"
+screen_sharing_report > "$OUT_DIR/screen-sharing.txt"
 
 echo "==> [1/6] 读取三大硬件黑匣子 (last_reset / last_panic / last_console)..."
 {
@@ -121,8 +334,8 @@ echo "==> [2/6] 采集本次启动版本、boot-args 与当前 dmesg..."
 {
   echo "=== date ==="
   date -u +"%Y-%m-%dT%H:%M:%SZ"
-  echo "=== uname -a ==="
-  uname -a 2>&1 || true
+  echo "=== uname -srmv ==="
+  uname -srmv 2>&1 || true
   echo "=== sw_vers ==="
   sw_vers 2>&1 || true
   echo "=== ioreg chosen firmware-version ==="
@@ -158,6 +371,8 @@ echo "==> [3/6] 采集关键硬件状态遥测 (电源/双口USB/传感器/温�
     echo "=== sm8750-rotated --probe ==="
     /opt/erhai/libexec/sm8750-rotated --probe 2>&1 || true
   fi
+  echo "=== machdep.sm8750_wifi_ps ==="
+  sysctl -n machdep.sm8750_wifi_ps 2>&1 || true
   echo "=== pmset -g ==="
   pmset -g 2>&1 || true
 } | sanitize_stream > "$OUT_DIR/hardware-telemetry.txt"
@@ -168,6 +383,8 @@ echo "==> [4/6] 检查最近的 WindowServer / 系统崩溃报告..."
   ls -lt /Library/Logs/DiagnosticReports 2>&1 | head -n 21 || true
   echo "=== ~/Library/Logs/DiagnosticReports (最新 20 个) ==="
   ls -lt "$TARGET_HOME/Library/Logs/DiagnosticReports" 2>&1 | head -n 21 || true
+  echo "=== Third-Party LoginWindow LaunchAgent Audit (Pitfall #157) ==="
+  audit_loginwindow_agents /Library/LaunchAgents
 } | sanitize_stream > "$OUT_DIR/diagnostic-reports.txt"
 
 if [ "$SKIP_SYSTEM_LOG" -eq 0 ]; then

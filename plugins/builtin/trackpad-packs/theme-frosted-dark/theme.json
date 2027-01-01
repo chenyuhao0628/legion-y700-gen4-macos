@@ -1,0 +1,11 @@
+{
+  "id": "org.elden.builtin.trackpad.theme.frosted_dark",
+  "name": "深色磨砂触控",
+  "description": "沉稳深色磨砂触控面与醒目触点反馈。",
+  "opacity": 0.9,
+  "border_color": "#FFFFFF1C",
+  "ripple_color": "#38A3FFCC",
+  "ripple_radius": 34,
+  "show_touch_feedback": true,
+  "floating_button_style": "pill"
+}

@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.trackpad.gestures.productivity",
+  "name": "高效办公（含四指手势）",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "三指轻点中键，开启四指横滑切桌面与上滑调度中心。",
+  "kind": "layout_pack",
+  "slot": "trackpad.gestures",
+  "payload": "gestures.json",
+  "entrypoint": null,
+  "capabilities": []
+}

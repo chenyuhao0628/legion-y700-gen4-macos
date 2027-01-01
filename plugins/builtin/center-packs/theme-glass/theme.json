@@ -1,0 +1,76 @@
+{
+  "id": "org.elden.builtin.center.theme.glass",
+  "name": "液态玻璃",
+  "description": "默认原生毛玻璃控制中心，自然融入系统桌面。",
+  "material": "glass",
+  "card_corner_radius": 13,
+  "card_opacity": 0.62,
+  "card_border_width": 0.5,
+  "default_density": "auto",
+  "light": {
+    "panel_tint": null,
+    "card_fill": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.62
+    },
+    "card_border": {
+      "r": 0.0,
+      "g": 0.0,
+      "b": 0.0,
+      "a": 0.16
+    },
+    "accent_color": {
+      "r": 0.04,
+      "g": 0.48,
+      "b": 1.0,
+      "a": 1.0
+    },
+    "primary_text": {
+      "r": 0.08,
+      "g": 0.08,
+      "b": 0.08,
+      "a": 1.0
+    },
+    "secondary_text": {
+      "r": 0.32,
+      "g": 0.32,
+      "b": 0.32,
+      "a": 0.9
+    }
+  },
+  "dark": {
+    "panel_tint": null,
+    "card_fill": {
+      "r": 0.16,
+      "g": 0.16,
+      "b": 0.16,
+      "a": 0.42
+    },
+    "card_border": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.16
+    },
+    "accent_color": {
+      "r": 0.18,
+      "g": 0.6,
+      "b": 1.0,
+      "a": 1.0
+    },
+    "primary_text": {
+      "r": 0.96,
+      "g": 0.96,
+      "b": 0.96,
+      "a": 1.0
+    },
+    "secondary_text": {
+      "r": 0.75,
+      "g": 0.75,
+      "b": 0.75,
+      "a": 0.85
+    }
+  }
+}

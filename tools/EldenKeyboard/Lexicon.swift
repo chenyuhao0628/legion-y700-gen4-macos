@@ -35,15 +35,66 @@ struct Lexicon: Sendable {
     private var english = [String: [String]]()
 
     init(url: URL) throws {
-        let data = try String(contentsOf: url, encoding: .utf8)
-        for line in data.split(separator: "\n") {
-            let parts = line.split(separator: " ")
-            guard parts.count == 3, let freq = Int(parts[2]) else { continue }
-            let code = String(parts[0])
-            if index[code] == nil {
-                gestures[Self.ends(code), default: []].append(code)
+        try self.init(url: url, extraPackURLs: [])
+    }
+
+    init(url: URL?, extraPackURLs: [URL]) throws {
+        if let url {
+            let data = try String(contentsOf: url, encoding: .utf8)
+            for line in data.split(separator: "\n") {
+                let parts = line.split(separator: " ")
+                guard parts.count == 3, let freq = Int(parts[2]) else { continue }
+                let code = String(parts[0])
+                if index[code] == nil {
+                    gestures[Self.ends(code), default: []].append(code)
+                }
+                index[code, default: []].append(Entry(word: String(parts[1]), frequency: freq))
             }
-            index[code, default: []].append(Entry(word: String(parts[1]), frequency: freq))
+        }
+        // Merge optional community `keyboard.lexicon` packs (bounded <= 4 MiB / 100k entries per pack).
+        var extraCount = 0
+        let maxExtraEntries = 100_000
+        let maxFileBytes = 4 * 1024 * 1024
+        for packURL in extraPackURLs {
+            guard extraCount < maxExtraEntries,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: packURL.path),
+                  let fsize = attrs[.size] as? Int, fsize > 0, fsize <= maxFileBytes else {
+                continue
+            }
+            if packURL.pathExtension.lowercased() == "json",
+               let raw = try? Data(contentsOf: packURL),
+               let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+               let entries = obj["entries"] as? [[String: Any]] {
+                for item in entries {
+                    guard extraCount < maxExtraEntries else { break }
+                    guard let code = (item["code"] as? String)?.lowercased(),
+                          !code.isEmpty, code.count <= 30,
+                          let word = item["word"] as? String,
+                          !word.isEmpty, word.count <= 32 else { continue }
+                    let freq = max(1, (item["freq"] as? Int) ?? 100_000)
+                    if index[code] == nil {
+                        gestures[Self.ends(code), default: []].append(code)
+                    }
+                    index[code, default: []].append(Entry(word: word, frequency: freq))
+                    extraCount += 1
+                }
+            } else if let text = try? String(contentsOf: packURL, encoding: .utf8) {
+                for line in text.split(separator: "\n") {
+                    guard extraCount < maxExtraEntries else { break }
+                    if line.hasPrefix("#") { continue }
+                    let parts = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+                    guard parts.count >= 2 else { continue }
+                    let code = String(parts[0]).lowercased()
+                    let word = String(parts[1])
+                    guard !code.isEmpty, code.count <= 30, !word.isEmpty, word.count <= 32 else { continue }
+                    let freq = parts.count >= 3 ? max(1, Int(parts[2]) ?? 100_000) : 100_000
+                    if index[code] == nil {
+                        gestures[Self.ends(code), default: []].append(code)
+                    }
+                    index[code, default: []].append(Entry(word: word, frequency: freq))
+                    extraCount += 1
+                }
+            }
         }
         // Keep each reading sorted by final frequency so phrase scoring and prefix truncation
         // always see the highest-frequency entries first (matching candidate ranking).

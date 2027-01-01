@@ -9,6 +9,7 @@ the existing scan, while reinstalls rebuild macOS on the existing layout.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import hashlib
@@ -31,6 +32,8 @@ for _p in (str(THIS_DIR), str(SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import elden_gpt_carve as gpt  # noqa: E402
+import elden_identity as ei  # noqa: E402
 import elden_tablet_install as ti  # noqa: E402
 from elden_gpt_carve import boot_slot_status, check_install_slot, read_lun4_entries, scan_disk_bytes, set_scan_disk_size
 from elden_boot_source import (
@@ -45,6 +48,8 @@ from elden_tablet_install import _load_module as _load_mod
 DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"
 SCAN_REL = Path("EFI/DARWIN/scan")
 BACKUP_REL = Path("EFI/elden-installer/backup")
+IDENTITY_REL = Path("EFI/DARWIN/IDENTITY.BIN")
+IDENTITY_BACKUP_REL = BACKUP_REL / "IDENTITY.BIN"
 DEFAULT_AOSP_TESTKEY = Path("/opt/erhai/keys/aosp_testkey_rsa4096.pem")
 # Upstream boot_slot.py reserves /run/installer-hold for a damaged GPT.
 DEFAULT_INSTALLER_HOLD = Path("/run/elden-installer-busy")
@@ -145,6 +150,7 @@ class EngineConfig:
     upstream_adreno_source: str | Path = DEFAULT_UPSTREAM_ADRENO_RAW
     profile: str = DEFAULT_PROFILE
     dry_run: bool = False
+    install_receipt: dict | None = None
     slot: str | None = None      # None -> auto-detect from abl-cmdline ('a' or 'b')
     unlocked: bool | None = None  # None -> auto-detect from abl-cmdline
 
@@ -334,7 +340,7 @@ class DeviceOps:
         finally:
             subprocess.run(["umount", str(mp)], check=False)
 
-    def install_linux(self, *, progress_cb=None) -> dict:
+    def install_linux(self, *, progress_cb=None, status_cb=None) -> dict:
         """Install zero-FW Mainline Linux onto linux_rootfs + inject tablet's own RO-extracted firmware."""
         if self.cfg.dry_run:
             return {"ok": True, "dry_run": True, "partlabel": "linux_rootfs"}
@@ -354,6 +360,7 @@ class DeviceOps:
             linux_fw_src=self.cfg.linux_fw_dir if self.cfg.linux_fw_dir.is_dir() else None,
             config_path=self.cfg.elden_repo / "config/elden_config.toml",
             progress_cb=progress_cb,
+            status_cb=status_cb,
         )
 
     def build_project_and_system(
@@ -411,6 +418,9 @@ class DeviceOps:
         cfg_toml = tomllib.loads((elden_repo / "config/elden_config.toml").read_text(encoding="utf-8"))
         asm_mod = _load_mod("elden_assemble_macos", elden_repo / "scripts/elden-assemble-macos.py")
         boot_args, mods, allow_aw, hidpi_portrait = asm_mod.compute_boot_args(cfg_toml, self.cfg.profile, False)
+        _reconcile_audio = getattr(asm_mod, "reconcile_boot_args_for_hydrated_audio", None)
+        if _reconcile_audio is not None:
+            boot_args = _reconcile_audio(boot_args, hydrated_out, allow_aw=allow_aw)
         docker = elden_docker.activate(cfg_toml, hydrated_out, self.cfg.profile, mods, fresh=mode == "install")
 
         # check_assembly initialized this installer process with the embedded board and revision.
@@ -429,6 +439,15 @@ class DeviceOps:
             hidpi_portrait=hidpi_portrait,
             user_recipe=recipe_toml,
         )
+        # An offline receipt identifies this run, even when no report was sent.
+        if self.cfg.install_receipt:
+            try:
+                receipt = work_dir / "elden-install.json"
+                receipt.write_text(json.dumps(self.cfg.install_receipt))
+                recipe_files.append(dict(source=str(receipt), path="opt/erhai/share/elden/install.json",
+                                         volume="Project", mode=0o644))
+            except OSError:
+                pass
         if docker:
             elden_docker.append_data(recipe_files, hydrated_out)
         # Materialize recipe TOML compatible with upstream build_volumes.project() / build_volumes.system()
@@ -767,6 +786,80 @@ def _file_sha(path: Path) -> bytes:
         return hashlib.file_digest(stream, "sha256").digest()
 
 
+def _atomic_write_bytes(dst: Path, data: bytes) -> None:
+    """Atomically write bytes to dst with fsync and POSIX rename."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    with tmp.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, dst)
+
+
+def _read_valid_identity(path: Path) -> bytes | None:
+    """Return validated 64-byte DRID v2 IDENTITY.BIN bytes if path exists and is valid, else None."""
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+        ei.unpack_identity(raw)
+        return raw
+    except (OSError, ValueError):
+        return None
+
+
+def _ensure_esp_identity(esp_root: Path, staged_identity: Path | None = None) -> tuple[str, str]:
+    """Ensure a valid DRID v2 EFI/DARWIN/IDENTITY.BIN exists on macos_esp without ever rotating an existing ECID.
+
+    Strict anti-rotation precedence:
+      1. Existing valid EFI/DARWIN/IDENTITY.BIN on esp_root
+      2. Staged valid IDENTITY.BIN rescued before ESP reformat (reinstall-macos)
+      3. Existing valid backup at EFI/elden-installer/backup/IDENTITY.BIN
+      4. Newly generated 64-byte DRID v2 record (fresh install or legacy installer self-heal)
+
+    Returns (action, sha256_prefix_12) and never logs or returns raw ECID/MAC/Serial/MLB.
+    """
+    esp_path = esp_root / IDENTITY_REL
+    bak_path = esp_root / IDENTITY_BACKUP_REL
+
+    esp_data = _read_valid_identity(esp_path)
+    staged_data = _read_valid_identity(staged_identity) if staged_identity is not None else None
+    bak_data = _read_valid_identity(bak_path)
+
+    if esp_data is not None and staged_data is not None and esp_data != staged_data:
+        raise ValueError(
+            f"IDENTITY MISMATCH: {esp_path} ({ei.fingerprint(esp_data)}) != "
+            f"{staged_identity} ({ei.fingerprint(staged_data)}). Refusing to overwrite ECID."
+        )
+
+    if esp_data is not None:
+        action, data = "preserved", esp_data
+    elif staged_data is not None:
+        action, data = "restored_from_staged", staged_data
+    elif bak_data is not None:
+        action, data = "restored_from_backup", bak_data
+    else:
+        if esp_path.is_file() and esp_path.stat().st_size > 0:
+            raise ValueError(
+                f"Existing {esp_path} is non-empty ({esp_path.stat().st_size} B) but not a valid DRID v2 record, "
+                "and no valid backup exists. Refusing to silently rotate ECID."
+            )
+        action, data = "generated", ei.generate_identity()
+
+    if esp_data != data:
+        _atomic_write_bytes(esp_path, data)
+        readback = esp_path.read_bytes()
+        ei.unpack_identity(readback)
+        if readback != data:
+            raise RuntimeError("IDENTITY.BIN readback mismatch after write")
+
+    if bak_data != data:
+        _atomic_write_bytes(bak_path, data)
+
+    return action, ei.fingerprint(data)
+
+
 def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
     """Install UniXNU.efi, BOOT.BIN, BOOT.PREV.BIN, VERSION, optional touch.bin/unixnu.toml/Ext4Dxe.efi/erhai-sensors.pack, and scan/* onto macos_esp with backup & rollback on failure."""
     new_boot = Path(assembled["boot_bin"])
@@ -838,6 +931,36 @@ def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
         raise
 
 
+def _recovery_has_no_kernel(
+    slot: str,
+    partlabel_dir: Path = Path("/dev/disk/by-partlabel"),
+) -> bool:
+    """Read-only check whether recovery_{a,b} is a GKI v3/v4 ramdisk-only partition (kernel_size==0).
+
+    Returns True by default (stock TB322FC GKI v4), or False only when a readable
+    recovery partition explicitly carries its own kernel (e.g. TWRP/custom recovery),
+    so Stage 0 never mistakes normal boot for recovery when ABL omits force_normal_boot.
+    """
+    norm_slot = slot.lstrip("_")
+    hdr = b""
+    for dev in (
+        partlabel_dir / f"recovery_{norm_slot}",
+        Path(f"/dev/block/by-name/recovery_{norm_slot}"),
+    ):
+        try:
+            with dev.open("rb") as fh:
+                hdr = fh.read(64)
+            break
+        except OSError:
+            continue
+    if len(hdr) >= 44 and hdr[:8] == b"ANDROID!":
+        kernel_size = int.from_bytes(hdr[8:12], "little")
+        header_version = int.from_bytes(hdr[40:44], "little")
+        if header_version >= 3 and kernel_size > 0:
+            return False
+    return True
+
+
 def _prepare_multiboot(
     cfg: EngineConfig,
     hydrated_out: Path,
@@ -874,6 +997,9 @@ def _prepare_multiboot(
         match_reference_rollback=True,
         unsigned_avb=(use_avb_key is None and unlocked),
         raw_only=False,
+        bootconfig_require_force_normal_boot=_recovery_has_no_kernel(
+            cfg.resolved_slot(), cfg.partlabel_dir
+        ),
     )
     if not mb_rep["have_android"] or mb_rep["total_bytes"] != ti.BOOT_PARTITION_BYTES:
         raise ValueError("多系统引导镜像未通过安卓内核或分区大小校验")
@@ -932,7 +1058,8 @@ def run_on_device_install(
         pwr = ti.read_linux_power_status(cfg.power_sysfs)
         if not pwr.safe_to_flash:
             raise RuntimeError(
-                f"Battery too low ({pwr.battery_pct}%, charger unplugged); connect charger or charge >= 50%."
+                f"电量不足（当前 {pwr.battery_pct}%，未检测到充电器）：插上充电器即可立即开始（无需等充到 50%），"
+                f"或充至 ≥ 50% 后重试。(Battery too low ({pwr.battery_pct}%, charger unplugged); connect charger or charge >= 50%.)"
             )
         if not cfg.fw_report.is_file():
             raise RuntimeError(f"Missing local stock firmware extraction report: {cfg.fw_report}")
@@ -984,6 +1111,7 @@ def run_on_device_install(
         esp_scan_copy = None
         saved_bak = cfg.work_root / "saved-esp-backup"
         saved_sensors_pack = cfg.work_root / "saved-erhai-sensors.pack"
+        saved_identity = cfg.work_root / "saved-IDENTITY.BIN"
         partitions = plan_check["existing_partitions"]
         if not repartition:
             if not plan_check["already_carved"]:
@@ -1002,11 +1130,15 @@ def run_on_device_install(
                     if saved_bak.exists():
                         shutil.rmtree(saved_bak)
                     saved_sensors_pack.unlink(missing_ok=True)
+                    saved_identity.unlink(missing_ok=True)
                     if backup.is_dir():
                         shutil.copytree(backup, saved_bak)
                         backup = saved_bak
                     if (esp_ro / "EFI/DARWIN/erhai-sensors.pack").is_file():
                         shutil.copyfile(esp_ro / "EFI/DARWIN/erhai-sensors.pack", saved_sensors_pack)
+                    rescued_id = _read_valid_identity(esp_ro / IDENTITY_REL) or _read_valid_identity(esp_ro / IDENTITY_BACKUP_REL)
+                    if rescued_id is not None:
+                        saved_identity.write_bytes(rescued_id)
                 saved_state = ti.load_resumable_state(esp_ro)
                 esp_backup_ref = saved_android_reference(backup, active_slot, saved_state)
                 if esp_backup_ref and backup != saved_bak:
@@ -1061,27 +1193,74 @@ def run_on_device_install(
         if str(cfg.release_source).startswith(("http://", "https://")) and time.time() < ti.MIN_VALID_CLOCK_EPOCH:
             ti.sync_system_clock()
 
-        dl_t0 = [time.monotonic()]
         dl_last_idx = [-1]
         dl_last_emit = [0.0]
+        dl_rate_samples: deque[tuple[float, int]] = deque()
+        dl_last_pct = [14]
+        dl_last_spct = [0]
+        dl_weights = [4_096, 300_000, 7_600_000, 78_000_000]
+        dl_manifest_loaded = [False]
+
+        def _window_mb_s(samples: deque[tuple[float, int]], now: float, done_b: int, window_s: float = 2.5) -> float:
+            if samples and done_b < samples[-1][1]:
+                samples.clear()
+            if not samples:
+                samples.append((now, done_b))
+                return 0.0
+            samples.append((now, done_b))
+            while len(samples) > 1 and (now - samples[1][0]) >= window_s:
+                samples.popleft()
+            dt = now - samples[0][0]
+            if dt < 0.05:
+                return 0.0
+            return max(0.0, (done_b - samples[0][1]) / 1_000_000.0 / dt)
 
         def _dl_prog(fname: str, idx: int, count: int, done_b: int, tot_b: int) -> None:
             now = time.monotonic()
             if idx != dl_last_idx[0]:
                 dl_last_idx[0] = idx
-                dl_t0[0] = now
+                dl_rate_samples.clear()
+                dl_rate_samples.append((now, done_b))
+            if idx >= 1 and not dl_manifest_loaded[0]:
+                man_p = prebuilt_dir / "prebuilt-manifest.json"
+                if man_p.is_file():
+                    try:
+                        man = json.loads(man_p.read_text(encoding="utf-8"))
+                        arcs = man.get("archives") or {}
+                        dl_weights[0] = max(1, man_p.stat().st_size)
+                        for slot_i, key in ((1, "boot"), (2, "kernel"), (3, "userland")):
+                            b = (arcs.get(key) or {}).get("bytes")
+                            if isinstance(b, int) and b > 0:
+                                dl_weights[slot_i] = b
+                        dl_manifest_loaded[0] = True
+                    except (OSError, ValueError, TypeError):
+                        pass
+            if 0 <= idx < len(dl_weights) and tot_b > 0:
+                dl_weights[idx] = tot_b
+            mb_s = _window_mb_s(dl_rate_samples, now, done_b)
             if tot_b > 0 and done_b < tot_b and (now - dl_last_emit[0]) < 0.35:
                 return
             dl_last_emit[0] = now
-            sub_frac = min(1.0, done_b / float(tot_b)) if tot_b > 0 else 1.0
-            overall_frac = (idx + sub_frac) / max(1, count)
+            if count == len(dl_weights):
+                total_w = max(1, sum(dl_weights))
+                cur_w = min(done_b, dl_weights[idx]) if tot_b > 0 else dl_weights[idx]
+                overall_frac = min(1.0, (sum(dl_weights[:idx]) + cur_w) / float(total_w))
+            else:
+                sub_frac = min(1.0, done_b / float(tot_b)) if tot_b > 0 else 1.0
+                overall_frac = (idx + sub_frac) / max(1, count)
             pct = 14 + int(overall_frac * 25)
-            mb_s = (done_b / 1_000_000.0) / max(0.05, now - dl_t0[0])
+            spct = int(overall_frac * 100)
+            dl_last_pct[0] = pct
+            dl_last_spct[0] = spct
             det = f"{fname} ({idx + 1}/{count}) · {done_b / (1 << 20):.1f}/{tot_b / (1 << 20):.1f} MiB · {mb_s:.1f} MB/s" if tot_b > 0 else f"正在校验 {fname}…"
-            emit(steps_map["download"], pct, 150 if cfg.mode != "update" else 60, int(overall_frac * 100), det)
+            emit(steps_map["download"], pct, 150 if cfg.mode != "update" else 60, spct, det)
+
+        def _dl_status(msg: str) -> None:
+            dl_rate_samples.clear()
+            emit(steps_map["download"], dl_last_pct[0], 150 if cfg.mode != "update" else 60, dl_last_spct[0], msg)
 
         ti.download_and_verify_prebuilt(
-            cfg.release_source, cfg.prebuilt_sums, prebuilt_dir, elden_cfg, progress_cb=_dl_prog
+            cfg.release_source, cfg.prebuilt_sums, prebuilt_dir, elden_cfg, progress_cb=_dl_prog, status_cb=_dl_status
         )
         if hydrated_out.exists():
             shutil.rmtree(hydrated_out)
@@ -1174,25 +1353,61 @@ def run_on_device_install(
                 ops.set_lun0_ro(False)
             emit(steps_map["partition"], 49, 200)
 
+        # Heal legacy 0700 shared_data Type GUID BEFORE Stage 4 APFS writes & Stage 5 ESP mount
+        # so blockdev --rereadpt never runs between sda19 store_commit and sda17 mount.
+        shared_data_repaired = False
+        if (
+            cfg.mode in ("update", "reinstall-macos")
+            and plan_check.get("legacy_shared_data")
+            and not overlap
+            and not plan_check.get("unknown_partitions")
+        ):
+            repaired_pri, repaired_bak = gpt.repair_shared_data_gpt_pair(
+                plan_check["original_primary_gpt_bytes"],
+                plan_check["original_backup_gpt_bytes"],
+                board_toml=board_toml,
+            )
+            repaired_info = gpt.inspect_lun0_gpt(repaired_pri, board_toml=board_toml)
+            repair_plan = {
+                "original_primary_gpt_bytes": plan_check["original_primary_gpt_bytes"],
+                "original_backup_gpt_bytes": plan_check["original_backup_gpt_bytes"],
+                "primary_gpt_bytes": repaired_pri,
+                "backup_gpt_bytes": repaired_bak,
+                "backup_start_lba": int(repaired_info["last_usable_lba"]) + 1,
+            }
+            ti.apply_carved_gpt(cfg.lun0_dev, repair_plan, dry_run=cfg.dry_run, board_toml=board_toml)
+            if not cfg.dry_run:
+                ops.refresh_partlabels()
+                ops.set_lun0_ro(False)
+            shared_data_repaired = True
+
         # ---- STAGE 3.5: MAINLINE LINUX DEPLOYMENT (triple-boot install only) ----
         linux_result: dict | None = None
         if repartition and "linux" in target_systems:
             emit(steps_map["linux"], 50, 150, 0, "正在格式化 linux_rootfs 并下载 Mainline Linux…")
-            lin_t0 = time.monotonic()
+            lin_rate_samples: deque[tuple[float, int]] = deque()
             lin_last_emit = [0.0]
+            lin_last_pct = [50]
+            lin_last_spct = [0]
 
             def _lin_prog(done_b: int, total_b: int) -> None:
                 if total_b > 0:
                     now = time.monotonic()
+                    mb_s = _window_mb_s(lin_rate_samples, now, done_b)
                     if done_b < total_b and (now - lin_last_emit[0]) < 0.35:
                         return
                     lin_last_emit[0] = now
                     frac = min(1.0, done_b / float(total_b))
-                    mb_s = (done_b / 1_000_000.0) / max(0.05, now - lin_t0)
+                    lin_last_pct[0] = 50 + int(frac * 8)
+                    lin_last_spct[0] = int(frac * 100)
                     det = f"下载 Linux 7.3.6 · {done_b / (1 << 20):,.0f} / {total_b / (1 << 20):,.0f} MiB · {mb_s:.1f} MB/s"
-                    emit(steps_map["linux"], 50 + int(frac * 8), 140, int(frac * 100), det)
+                    emit(steps_map["linux"], lin_last_pct[0], 140, lin_last_spct[0], det)
 
-            linux_result = ops.install_linux(progress_cb=_lin_prog)
+            def _lin_status(msg: str) -> None:
+                lin_rate_samples.clear()
+                emit(steps_map["linux"], lin_last_pct[0], 140, lin_last_spct[0], msg)
+
+            linux_result = ops.install_linux(progress_cb=_lin_prog, status_cb=_lin_status)
             emit(steps_map["linux"], 58, 130, 100, "Mainline Linux 7.3.6 与本机固件注入完成")
 
         # ---- STAGE 4: ASSEMBLE ----
@@ -1257,6 +1472,8 @@ def run_on_device_install(
             )
         emit(steps_map["boot"], 94, 10)
 
+        identity_action = "dry_run"
+        identity_fp: str | None = None
         if not cfg.dry_run:
             if cfg.mode == "reinstall-macos":
                 ops.format_esp_fat32()
@@ -1269,6 +1486,10 @@ def run_on_device_install(
                     shutil.copytree(saved_bak, bdir, dirs_exist_ok=True)
                 bdir.mkdir(parents=True, exist_ok=True)
                 ref_sha = save_android_reference(bdir, active_slot, best_ref) if best_ref else None
+                identity_action, identity_fp = _ensure_esp_identity(
+                    esp_rw,
+                    staged_identity=saved_identity if (cfg.mode == "reinstall-macos" and saved_identity.is_file()) else None,
+                )
                 _atomic_write_esp_payload(esp_rw, assembled)
             if cfg.mode == "update":
                 # Pitfall #151: clear stale Boot Guard counters after committing updated BOOT.BIN/BOOT.PREV.BIN.
@@ -1278,8 +1499,16 @@ def run_on_device_install(
         slot_marked = False
         if not cfg.dry_run:
             if active_slot == "a":
-                slot_marked = ti.mark_boot_slot_a_successful(cfg.esp_dev, cfg.upstream_repo)
+                slot_marked = ti.mark_boot_slot_successful("a", cfg.esp_dev, cfg.upstream_repo)
             with ops.mount_esp(writable=True) as esp_rw:
+                if active_slot == "b":
+                    slot_marked = ti.mark_boot_slot_successful(
+                        "b",
+                        cfg.esp_dev,
+                        cfg.upstream_repo,
+                        lun4_dev=cfg.lun4_dev,
+                        backup_dir=esp_rw / BACKUP_REL / "lun4-gpt",
+                    )
                 ti.save_resumable_state(
                     esp_rw,
                     {
@@ -1295,6 +1524,7 @@ def run_on_device_install(
                         "slot_marked": slot_marked,
                         "android_boot_source": android_boot_source,
                         "android_ref_sha256": ref_sha,
+                        "identity_sha256_prefix": identity_fp,
                     },
                 )
         emit(steps_map["boot"], 100, 0)
@@ -1312,11 +1542,14 @@ def run_on_device_install(
             "slot_marked": slot_marked,
             "sensors_pack_installed": bool(sensors_pack_sha),
             "sensors_pack_sha256": sensors_pack_sha,
+            "identity_action": identity_action,
+            "identity_fingerprint": identity_fp,
             "multiboot_stage0_used": multiboot_stage0_used,
             "android_boot_source": android_boot_source,
             "linux_installed": bool(linux_result and linux_result.get("ok")),
             "linux_result": linux_result,
             "touch_fw_staged": bool(assembled.get("touch_fw")),
+            "shared_data_repaired": shared_data_repaired,
             "fw_warnings": fw_warnings,
             "carve_layout": carve_layout,
         }
@@ -1349,6 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
         assert userdata_gib_for_layout("macos", 512) == 1
         assert userdata_gib_for_layout("android-macos", 512) >= 300
         assert userdata_gib_for_layout("android-macos", 256) >= 150
+        ei.unpack_identity(ei.generate_identity())
         print("ELDEN_ON_DEVICE_ENGINE_SELF_TEST_OK")
         return 0
 

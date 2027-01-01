@@ -98,5 +98,8 @@ local_config.toml
 xcuserdata/
 DerivedData/
 tools/EldenUnlock/Face/elden-face
+plugins/examples/swift-telemetry-card/swift-telemetry-card
+plugins/examples/rotation-hud/rotation-hud
+plugins/examples/elden-voice-input/elden-voice-input
 tools/EldenUnlock/Face/test-template
 tools/EldenUnlock/Face/onnxruntime*_api.h

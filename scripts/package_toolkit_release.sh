@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v1.0.5-elden"
+VERSION="v1.1.1-elden"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 NPU=0
@@ -40,8 +40,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-PATCH_BASE=v1.0.0
-UPSTREAM_REV=4c19514fc7847b5dd0d81e6828c0347e28923fb3
+PATCH_BASE=v1.1.0
+UPSTREAM_REV=7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
 if [ "$NPU" -eq 1 ]; then
   if [ "$SKIP_BUILD" -eq 1 ]; then
     echo "NPU releases require a built Toolkit" >&2
@@ -52,11 +52,11 @@ if [ "$NPU" -eq 1 ]; then
 import json, sys
 with open(sys.argv[1]) as f:
     manifest = json.load(f)
-if (manifest.get("upstream_commit") != "4c19514fc7847b5dd0d81e6828c0347e28923fb3" or
+if (manifest.get("upstream_commit") != "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0" or
         manifest.get("npu") != {"abi": 1, "default_enabled": False}):
     raise SystemExit("Expected matching pack-npu archives in --out")
 PYTHON
-  if [ "$VERSION" = "v1.0.5-elden" ]; then VERSION=v1.0.5-elden-toolkit-npu; fi
+  if [ "$VERSION" = "v1.1.1-elden" ]; then VERSION=v1.1.1-elden-toolkit-npu; fi
 fi
 if [[ "$VERSION" == v0.17.* ]]; then
   if [ "$NPU" -eq 1 ]; then
@@ -76,8 +76,8 @@ STAGE="$STAGE_PARENT/$PKG_NAME"
 trap 'rm -rf "$STAGE_PARENT"' EXIT
 
 mkdir -p "$OUT_DIR" \
-  "$STAGE/tools/EldenOta" "$STAGE/tools/EldenStatus" "$STAGE/tools/EldenUnlock" "$STAGE/tools/EldenPowerKeySleep" \
-  "$STAGE/scripts/builder" "$STAGE/scripts/installer" "$STAGE/scripts/multiboot" \
+  "$STAGE/tools/EldenCenter" "$STAGE/tools/EldenOta" "$STAGE/tools/EldenStatus" "$STAGE/tools/EldenUnlock" "$STAGE/tools/EldenPowerKeySleep" \
+  "$STAGE/tools" "$STAGE/scripts/builder" "$STAGE/scripts/installer" "$STAGE/scripts/multiboot" \
   "$STAGE/config" "$STAGE/boards/elden" "$STAGE/patches" "$STAGE/docs" "$STAGE/templates"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
@@ -85,12 +85,13 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     echo "ERROR: Building macOS arm64 companion binaries requires macOS (or pass --skip-build for scripts-only dry-run)." >&2
     exit 1
   fi
-  echo "==> [1/4] Building all 7 arm64 companion tools..."
+  echo "==> [1/4] Building unified EldenCenter.app & arm64 companion tools..."
   bash "$REPO_ROOT/tools/EldenHaptics/build_elden_haptic.sh" --out "$STAGE/tools/EldenHaptics"
   bash "$REPO_ROOT/tools/EldenOta/build_elden_ota.sh" --out "$STAGE/tools/EldenOta"
   bash "$REPO_ROOT/tools/EldenToolbox/build_elden_toolbox.sh" --out "$STAGE/tools/EldenToolbox"
   bash "$REPO_ROOT/tools/EldenStatus/build_elden_status.sh" --out "$STAGE/tools/EldenStatus"
   bash "$REPO_ROOT/tools/EldenKeyboard/build_elden_keyboard.sh" --out "$STAGE/tools/EldenKeyboard"
+  bash "$REPO_ROOT/tools/EldenCenter/build_elden_center.sh" --out "$STAGE/tools/EldenCenter" --skip-tests
 
   UNLOCK_ARGS=(--out "$STAGE/tools/EldenUnlock")
   if [ "$INCLUDE_FACE" -eq 1 ]; then
@@ -166,6 +167,8 @@ fi
 
 echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnostics, board & subsystem patches..."
 cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
+cp "$REPO_ROOT/tools/elden_codesign.sh" "$STAGE/tools/"
+cp "$REPO_ROOT/tools/EldenCenter/org.elden.EldenCenter.plist" "$STAGE/tools/EldenCenter/"
 cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
 cp "$REPO_ROOT/tools/EldenOta/elden-self-update.py" "$STAGE/tools/EldenOta/"
 cp "$REPO_ROOT/elden.py" "$REPO_ROOT/elden_gui.py" "$STAGE/"
@@ -194,6 +197,7 @@ for sc in \
   elden_avb_downgrade_diag.py \
   elden_boot_image.py \
   elden_gpt_carve.py \
+  elden_kb.py \
   elden_restore.py \
   elden_identity.py \
   elden_multiboot.py \
@@ -217,20 +221,27 @@ cp "$REPO_ROOT/scripts/builder/elden-pack-boot.sh" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/builder/elden-pack-prebuilt.py" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/installer/"*.py "$STAGE/scripts/installer/"
 cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"
+cp "$REPO_ROOT/tools/elden-airplay-fix.sh" "$STAGE/tools/elden-airplay-fix.sh"
+chmod 755 "$STAGE/tools/elden-airplay-fix.sh"
 
 cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
 cp -R "$REPO_ROOT/boards/elden/"* "$STAGE/boards/elden/"
 cp -R "$REPO_ROOT/patches/${PATCH_BASE}-elden" "$STAGE/patches/"
-if [ "$PATCH_BASE" != v1.0.0 ]; then
-  cp -R "$REPO_ROOT/patches/v1.0.0-elden" "$STAGE/patches/"
+if [ "$PATCH_BASE" != v1.1.0 ]; then
+  cp -R "$REPO_ROOT/patches/v1.1.0-elden" "$STAGE/patches/"
 fi
+cp "$REPO_ROOT/docs/BEGINNER_GUIDE.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/FIRST_INSTALL.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/MULTI_OS_GUIDE.zh.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/MULTI_OS_COEXISTENCE_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/PREBUILT_AND_INSTALLER_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/TROUBLESHOOTING.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/troubleshoot_index.json" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/plugin-development.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/USB_HOST_DEBUG_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/AI_AGENT_PLAYBOOK.md" "$STAGE/docs/"
+mkdir -p "$STAGE/plugins"
+cp -R "$REPO_ROOT/plugins/examples" "$STAGE/plugins/"
 mkdir -p "$STAGE/.agents/skills"
 cp -R "$REPO_ROOT/.agents/skills/elden-installer" "$STAGE/.agents/skills/"
 cp "$REPO_ROOT/docs/THIRD_PARTY_ANDROID_PORTS.md" "$STAGE/docs/"
@@ -248,20 +259,21 @@ cat > "$STAGE/README-TOOLKIT.md" <<EOF
 
 ## 中文快速指南
 
-### 1. 包含的 7 套预编译 macOS arm64 配套工具（\`tools/\`，不强行预装在系统镜像中）
+### 1. 包含的统一单宿主中心与配套工具（\`tools/\`）
 解压后直接运行统一交互脚本按需选装、卸载或管理自启：
 \`\`\`bash
 bash tools/install_elden_toolkit.sh                  # 中文交互式菜单
 bash tools/install_elden_toolkit.sh --status         # 查看安装层级与自启状态
-bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota
+bash tools/install_elden_toolkit.sh --install center-all
 \`\`\`
-- \`tools/EldenToolbox/EldenToolbox.app\`（独立应用级，出厂可预装，无常驻）：Y700 四代工具箱管理中心与权限设置页（实时检测未授权项并一键跳转系统设置、组件与登录自启管理、屏幕方向与黑匣子诊断）
-- \`tools/EldenStatus/EldenStatus.app\`（应用级，默认不自启）+ elden-npud（实验性 NPU 加速默认关闭，需要配套内核和 Metal 驱动）+ \`elden-refreshd\`（系统级 LaunchDaemon，默认自启）：菜单栏控制中心（60–165Hz 自适应刷新率、80%/40–60%/旁路充放保护、固件限充检测与一键解除、四档手电筒、旋转锁、PD/PPS 双口功率与温控实时显示）
-- \`tools/EldenKeyboard/EldenKeyboard.app\`（应用级，默认不自启）：8.8 寸屏专用 6 行液态玻璃浮动软键盘（内核虚拟 HID，免辅助功能弹窗）
-- \`tools/EldenOta/elden-ota\`（系统级 CLI）+ \`org.elden.boot-healthy.plist\`（登录一次性打卡，非常驻）：免 9008 机内 \`BOOT.BIN\` 原子级更新与 \`BOOT.PREV.BIN\` 自动回滚工具
+- \`tools/EldenCenter/EldenCenter.app\`（推荐·统一单 App）+ \`elden-refreshd\` / \`elden-npud\`：整合状态栏控制中心、主设置与插件管理中心、6 行/双拇指分体软键盘、虚拟触控板、锁屏与人脸设置入口以及官方内置沙盒插件（离线语音输入与屏幕旋转方向 HUD）；在系统设置仅需授权一次，升级时用本机证书重新封签保留已有权限
+- \`tools/EldenToolbox/EldenToolbox.app\` / \`tools/EldenStatus/EldenStatus.app\` / \`tools/EldenKeyboard/EldenKeyboard.app\`（兼容旧版分体包）：供存量旧版用户过渡与兼容排查；在旧版工具箱中点击「一键对齐」或执行机内「系统更新」均可自动平滑迁入 \`EldenCenter.app\`
+- \`tools/EldenOta/elden-ota\`（系统级 CLI）+ \`elden-self-update.py\` + \`org.elden.boot-healthy.plist\`：免 9008 机内原生 GUI 一键更新（5 源并发测速自动回退 + 联动同步配套软件 + 自动回滚备份）
 - \`tools/EldenHaptics/elden-haptic\`（系统级 CLI，无自启）：免 sudo 双线性马达震动反馈命令行工具
 - \`tools/EldenUnlock/\`（强系统级锁屏插件，默认不改 AuthorizationDB）：触控 PIN/图案/离线人脸解锁插件（内置 \`Face/\` 人脸识别组件）+ 1 秒还原脚本 \`restore_authdb.sh\`
-- \`tools/EldenPowerKeySleep/elden-powerkey-sleep\`（系统级 LaunchDaemon，默认自启）+ \`install_powerkey_sleep.sh\`：电源键息屏/瞬时锁屏守护进程（解决 \`disablesleep 1\` 或外接 USB 扩展坞抑制深睡时的电源键息屏问题）
+- \`tools/EldenPowerKeySleep/elden-powerkey-sleep\`（系统级 LaunchDaemon，默认自启）+ \`install_powerkey_sleep.sh\`：电源键息屏/瞬时锁屏守护进程
+- \`plugins/examples/\` + \`docs/plugin-development.md\`：官方插件示例（离线语音、旋转 HUD、遥测卡片）与扩展插件开发指南
+- \`docs/BEGINNER_GUIDE.md\` + \`docs/TROUBLESHOOTING.md\` + \`scripts/elden_kb.py\`：零命令行小白快速上手指南与离线排障知识库检索工具
 - \`scripts/collect_blackbox_logs.sh\`：黑匣子日志一键采集与脱敏脚本（读取 \`machdep.sm8750_last_reset\` / \`last_panic\` / \`last_console\` 三大硬件黑匣子 + \`dmesg\` + 硬件遥测）
 - \`scripts/elden_sensor_pack.py\`：TB322FC 传感器配置包（\`EFI/DARWIN/erhai-sensors.pack\`）生成与校验脚本（从本机 \`vendor_a\` 与可选 \`persist\` 打包，解决首次装机后自动旋转与自动亮度不工作）
 - \`templates/recipe.example.toml\`：自定义开机用户名/密码与纯净原生引导（\`--clean-setup\`）配置模板
@@ -293,13 +305,14 @@ cp -r <本工具包目录>/boards/elden boards/
 ## English Quick Guide
 
 ### 1. Included Pre-Built macOS arm64 Utilities (\`tools/\`)
-- \`tools/EldenToolbox/EldenToolbox.app\`: Standalone management hub & permission center (live non-prompting permission audit, one-click jump to macOS Privacy & Security panes, component/autostart controls, and diagnostics)
-- \`tools/EldenStatus/EldenStatus.app\` + \`elden-refreshd\`: Menu bar control center with elden-npud (experimental NPU off by default, requires matching kernel and Metal driver) (60–165 Hz adaptive refresh, 80%/40–60%/bypass charge limits, firmware charge-limit detection & one-click unlock, 4-level rear torch, rotation lock, live PD/PPS dual-port power & thermal telemetry)
-- \`tools/EldenKeyboard/EldenKeyboard.app\`: 6-row Liquid Glass floating keyboard via Kernel Virtual HID (zero TCC prompts)
-- \`tools/EldenOta/elden-ota\` + \`org.elden.boot-healthy.plist\`: Atomic on-device \`BOOT.BIN\` updater & UEFI \`BOOT.PREV.BIN\` auto-rollback helper
+- \`tools/EldenCenter/EldenCenter.app\` (Recommended unified single app) + \`elden-refreshd\` / \`elden-npud\`: All-in-one menu bar control center, management & plugin hub, 6-row & split-thumb virtual keyboard, virtual trackpad, lockscreen/face settings UI, and built-in sandboxed plugins (offline TinyASR voice input & rotation HUD) with a single macOS privacy permission identity
+- \`tools/EldenToolbox/EldenToolbox.app\` / \`tools/EldenStatus/EldenStatus.app\` / \`tools/EldenKeyboard/EldenKeyboard.app\`: Legacy split bundles retained for smooth one-click migration into \`EldenCenter.app\`
+- \`tools/EldenOta/elden-ota\` + \`elden-self-update.py\` + \`org.elden.boot-healthy.plist\`: Native GUI on-device updater with 5-source speed probe/failover, companion software sync, and automatic fallback boot backup
 - \`tools/EldenHaptics/elden-haptic\`: Zero-sudo dual AW86937 linear haptics CLI
 - \`tools/EldenUnlock/\`: PIN/pattern/offline face touch lockscreen AuthorizationPlugin (with built-in \`Face/\` worker & models) + 1-second \`restore_authdb.sh\` recovery
-- \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`: Power-key display-sleep & instant-lock daemon (restores physical power-key screen-off when \`disablesleep 1\` or USB Host/DP dock sleep hold is active)
+- \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`: Power-key display-sleep & instant-lock daemon
+- \`plugins/examples/\` + \`docs/plugin-development.md\`: Sample sandboxed plugins and developer guide
+- \`docs/BEGINNER_GUIDE.md\` + \`docs/TROUBLESHOOTING.md\` + \`scripts/elden_kb.py\`: Beginner quick-start guide and offline troubleshooting index
 - \`docs/FIRST_INSTALL.md\`: End-to-end first-time EDL 9008 install & reproducible stage2b packaging guide (including \`elden_sensor_pack.py\` for auto-rotation & ALS, GKI v4 boot signing, \`.259/.358\` LUN4 zero-downgrade \`elden_resign_testkey_chain.py\`, \`elden_gpt_carve.py\`, and \`prepare_stage2b.py\`)
 - \`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\`: Multi-OS coexistence spec & CLI toolkit (Android / macOS / Mainline Linux Tier 1 presets plus opt-in experimental iPadOS / WOA planning, 4K LUN0 GPT planner, \`unixnu.toml\` menu builder, single-\`boot_a\` Stage 0 hook/unhook, and offline \`doctor\`)
 - \`docs/AI_AGENT_PLAYBOOK.md\` + \`docs/THIRD_PARTY_ANDROID_PORTS.md\`: backup and recovery workflow, plus the experimental compatibility boundary for HyperOS / ColorOS ports
@@ -330,6 +343,14 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   codesign --force --options runtime --sign "${ELDEN_CODESIGN_ID:--}" "$toolbox"
   codesign --verify --deep --strict "$toolbox"
   bash "$toolbox/Contents/Resources/Toolkit/tools/install_elden_toolkit.sh" --dry-run --install all >/dev/null
+  center="$STAGE/tools/EldenCenter/EldenCenter.app"
+  if [ -d "$center" ]; then
+    # shellcheck source=/dev/null
+    source "$REPO_ROOT/tools/elden_codesign.sh"
+    elden_seal_sign_status_app "$center" "${ELDEN_CODESIGN_ID:--}"
+    codesign --verify --strict "$center"
+    bash "$STAGE/tools/install_elden_toolkit.sh" --dry-run --yes --install center-all >/dev/null
+  fi
 fi
 
 echo "==> [3/4] Running strict zero-proprietary-firmware & privacy audit on staged bundle..."
@@ -367,25 +388,33 @@ if [ -n "$PRIV_HITS" ]; then
 fi
 echo "PASS: zero proprietary binaries and zero private identifiers in stage."
 
-echo "==> [4/4] Creating tar.gz archive, standalone EldenToolbox zip & SHA256SUMS.txt..."
+echo "==> [4/4] Creating tar.gz archive, standalone EldenCenter/EldenToolbox zips & SHA256SUMS.txt..."
 ARCHIVE="$OUT_DIR/${PKG_NAME}.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
 TOOLBOX_ZIP=""
+CENTER_ZIP=""
 if [ "$SKIP_BUILD" -eq 0 ] && [ -d "$STAGE/tools/EldenToolbox/EldenToolbox.app" ]; then
   TOOLBOX_ZIP="EldenToolbox-${VERSION}-macos-arm64.zip"
   rm -f "$OUT_DIR/$TOOLBOX_ZIP"
   ditto -c -k --sequesterRsrc --keepParent "$STAGE/tools/EldenToolbox/EldenToolbox.app" "$OUT_DIR/$TOOLBOX_ZIP"
   echo "    Standalone Toolbox zip: $OUT_DIR/$TOOLBOX_ZIP ($(du -sh "$OUT_DIR/$TOOLBOX_ZIP" | awk '{print $1}'))"
 fi
+if [ "$SKIP_BUILD" -eq 0 ] && [ -d "$STAGE/tools/EldenCenter/EldenCenter.app" ]; then
+  CENTER_ZIP="EldenCenter-${VERSION}-macos-arm64.zip"
+  rm -f "$OUT_DIR/$CENTER_ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$STAGE/tools/EldenCenter/EldenCenter.app" "$OUT_DIR/$CENTER_ZIP"
+  echo "    Standalone EldenCenter zip: $OUT_DIR/$CENTER_ZIP ($(du -sh "$OUT_DIR/$CENTER_ZIP" | awk '{print $1}'))"
+fi
 (
   cd "$OUT_DIR"
-  if [ -n "$TOOLBOX_ZIP" ]; then
-    shasum -a 256 "${PKG_NAME}.tar.gz" "$TOOLBOX_ZIP" > SHA256SUMS.txt
+  sum_targets=("${PKG_NAME}.tar.gz")
+  [ -n "$CENTER_ZIP" ] && sum_targets+=("$CENTER_ZIP")
+  [ -n "$TOOLBOX_ZIP" ] && sum_targets+=("$TOOLBOX_ZIP")
+  shasum -a 256 "${sum_targets[@]}" > SHA256SUMS.txt
+  if [ -n "$TOOLBOX_ZIP" ] || [ -n "$CENTER_ZIP" ]; then
     # Keep release metadata in the existing small asset. Standard checksum readers ignore comments.
     printf '# elden-components-v1 ' >> SHA256SUMS.txt
     cat "$STAGE/tools/components.json" >> SHA256SUMS.txt
-  else
-    shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
   fi
 )
 
@@ -420,9 +449,9 @@ EOF
 
 ### 已装 macOS 27.3
 
-1. 在平板上下载本页的 **EldenToolbox** 独立压缩包，解压后打开「组件与自启」→「一键对齐」。工具箱会补齐机内更新工具、更新已安装的组件，并保留原来的自启和锁屏设置。
-2. 组件对齐后会自动检查系统更新。若提示缺少装机记录，请从原装机电脑取回这台平板的记录。确认安装后，等终端显示写入完成再重启。
-3. 重启后打开工具箱，点「检查系统更新」核对结果。以后可以单独更新组件。
+1. 在平板上下载本页的 **EldenCenter** 独立压缩包，或在原有工具箱中打开「组件与自启」→「一键对齐」；系统会自动平滑合并旧版状态栏、软键盘和工具箱为单一的 **EldenCenter** 应用，保留原有权限、自启与锁屏设置。
+2. 打开 **EldenCenter** →「系统更新」即可在原生图形窗口中直接下载并更新底层系统，全程显示实时下载进度，自动选择最快镜像源，并在更新系统时自动同步配套软件。
+3. 写入完成后按提示重启即可生效；如果此前是双系统用户，也可以在电脑向导里直接一键无损升级开机双系统引导，无需清除安卓数据。
 
 ### 首次安装
 
@@ -430,18 +459,18 @@ EOF
 
 ### 这次更新
 
-- **修复 Windows 安装向导刷入报错**：彻底解决 Windows 绿色免安装向导在「6 秒刷入触控安装器」等校验步骤中直接报错退出的问题，现已通过真实 Windows 打包与刷前校验测试。
-- **新增「按分区 / 槽位独立清理」**：电脑向导支持识别 A/B 双槽引导与额外系统分区，在保护当前系统、安卓用户数据与共享分区的前提下，可按需单独清空非当前槽引导或移除旧系统分区项。
-- **修复平板安装器共享分区识别**：解决平板端在已有共享数据分区时检测报错的问题，提升双系统与三系统状态识别的稳定性。
-- **下载镜像与工具箱更新优化**：工具箱、状态栏与机内更新程序支持多镜像源切换与失败自动回退，改善国内网络下更新组件与系统包的成功率；系统底层沿用实机验收基线 \`b80c3c3f\`，本版尚未完成整机回归测试。
+- **全新单应用架构与插件中心（EldenCenter）**：把状态栏控制中心、设置管理页、浮动软键盘、虚拟触控板与锁屏设置整合进同一个应用，系统设置只需授权一次，跨版本更新自动保留权限；内置离线语音输入和屏幕旋转方向提示，并支持在插件管理页安装与开关扩展插件。
+- **原生图形界面系统更新与 5 源自动测速**：机内系统更新告别黑框终端，改用带动画与实时进度条的原生更新窗口，自动并发测速并在公益站、国内加速节点与直连之间无缝切换；电脑向导新增双系统开机引导一键无损升级。
+- **双 USB-C 并发充电与短边口连电脑、分体软键盘与启动菜单升级**：支持长边口接 68W 快充的同时用短边口连接电脑传输数据；浮动软键盘新增双拇指分体模式；开机启动菜单支持记住上次进入的系统、10 秒倒计时与可视化设置页。
+- **底层驱动升级至 v1.1.0 并完善设备身份与锁屏衔接**：同步最新底层硬件驱动；补齐本机独立设备身份后，原有的 PIN 码、手势图案、人脸解锁及管理员人脸授权都会在首次解锁时自动无缝迁移，不再需要重新录入。系统底层构建基于实机验收基线 \`b80c3c3f\`，完整真机整机回归测试待后续真机验证确认。
 
 ### Plain-Language Summary
 
-On an existing macOS 27.3 installation, open the standalone EldenToolbox, choose **组件与自启 → 一键对齐**, then confirm the system update separately. Wait for the write to finish, restart and check again. For a first installation, download EldenWizard for your computer and back up Android data before repartitioning.
+On an existing macOS 27.3 installation, download the standalone **EldenCenter** zip (or choose **组件与自启 → 一键对齐** in your existing Toolbox) to smoothly migrate into the unified **EldenCenter** app while keeping your permissions, autostart, and lockscreen settings. Then open **系统更新** to update the system through the new native graphical updater with automatic mirror speed selection and companion software sync. For a first installation, download **EldenWizard** for your computer and back up Android data before repartitioning.
 
-This release fixes two Windows portable wizard crashes during pre-flash verification (missing helper paths and non-UTF-8 console output), adds independent A/B slot and extra partition cleanup while protecting the active system and user data, fixes shared-data partition inspection in the on-device touch installer, and adds automatic mirror failover for toolbox and system updates.
+This release introduces the unified single-app **EldenCenter** with a sandboxed plugin hub (including built-in offline voice input and rotation HUD), replaces the terminal updater with a native graphical updater with 5-source auto-failover, adds lossless one-click dual-boot stage0 upgrades, brings dual USB-C concurrent charging with short-edge PC data mode, adds a split-thumb floating keyboard layout, adds boot-menu last-OS memory with a 10-second timeout and settings page, upgrades the underlying drivers to v1.1.0, and seamlessly migrates existing PIN, gesture, face unlock, and admin face grants when activating a permanent device identity.
 
-The macOS 27.3 system payload reuses the build verified against hardware baseline \`b80c3c3f\`. Full device testing for this release is pending.
+The macOS 27.3 kernel payload builds on the system verified against hardware baseline \`b80c3c3f\` with the v1.1.0 driver updates included. Full end-to-end hardware regression testing for this release is pending.
 
 ### 文件校验值（SHA-256）
 

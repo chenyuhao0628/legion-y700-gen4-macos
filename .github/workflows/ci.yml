@@ -2,9 +2,9 @@ name: Safety Gate & Compliance CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 concurrency:
   group: safety-gate-${{ github.workflow }}-${{ github.ref }}
@@ -35,7 +35,7 @@ jobs:
         run: python3 -m py_compile elden.py elden_gui.py scripts/*.py scripts/elden_wizard/*.py scripts/builder/*.py scripts/installer/*.py scripts/multiboot/*.py tests/*.py
 
       - name: Verify shell script syntax
-        run: bash -n scripts/*.sh scripts/builder/*.sh tools/*/*.sh
+        run: bash -n scripts/*.sh scripts/builder/*.sh tools/*.sh tools/*/*.sh plugins/examples/*/*.sh
 
       - name: Validate qdl XML templates against elden_config.toml
         run: |
@@ -96,7 +96,7 @@ jobs:
           clang++ --version
           python3 --version
 
-      - name: Apply patches to upstream v1.0.0 (4c19514f) & run C/C++ ASan+UBSan host tests
+      - name: Apply patches to upstream v1.1.0 (7e6ee045) & run C/C++ ASan+UBSan host tests
         run: bash scripts/run_upstream_host_tests.sh
 
   macos-tools:
@@ -121,6 +121,7 @@ jobs:
           bash tools/EldenStatus/build_elden_status.sh --out "$OUT/EldenStatus"
           bash tools/EldenStatus/test_lock_manager.sh
           bash tools/EldenStatus/test_sleep_policy.sh
+          bash tools/EldenStatus/test_plugin_system.sh
           bash tools/EldenStatus/test_pad.sh
           bash tools/EldenStatus/test_refresh_and_warmup.sh
           bash tools/EldenStatus/test_power_profiles.sh
@@ -137,6 +138,10 @@ jobs:
             bash tools/EldenKeyboard/build_elden_keyboard.sh --out "$OUT/EldenKeyboard"
             bash tools/EldenVoice/build_elden_voice.sh
             bash tools/EldenUnlock/build_elden_unlock.sh --out "$OUT/EldenUnlock"
+            bash tools/EldenCenter/build_elden_center.sh --out "$OUT/EldenCenter" --skip-tests
+            bash plugins/examples/rotation-hud/build.sh
+            bash plugins/examples/swift-telemetry-card/build.sh
+            rm -f plugins/examples/rotation-hud/rotation-hud plugins/examples/swift-telemetry-card/swift-telemetry-card
           else
             echo "SDK < 26: running EldenUnlock host C++ ASan+UBSan unit tests (skipping macOS 26 Liquid Glass SwiftUI targets)"
             clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \

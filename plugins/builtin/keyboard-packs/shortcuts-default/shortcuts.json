@@ -1,0 +1,6 @@
+{
+  "id": "org.elden.builtin.keyboard.shortcuts.default",
+  "name": "官方默认快捷键",
+  "description": "默认不额外追加扩展快捷键，保持与用户自定义一致。",
+  "shortcuts": []
+}

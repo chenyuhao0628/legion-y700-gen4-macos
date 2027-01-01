@@ -24,7 +24,10 @@ else:
 
 PREFIX = "factory-docker/"
 DRIVER = "native-kexts/Sm8750Gunyah"
-TOOLBOX_OTA = "EldenToolbox.app/Contents/Resources/Toolkit/tools/EldenOta/elden-ota"
+OTA_SUFFIX = "Contents/Resources/Toolkit/tools/EldenOta/elden-ota"
+OTA_APPS = (("center", "EldenCenter.app"), ("toolbox", "EldenToolbox.app"))
+ARCHIVE_UPDATERS = {f"{folder}/{app}/{OTA_SUFFIX}".casefold() for folder, app in OTA_APPS}
+DATA_UPDATERS = {f"Applications/{app}/{OTA_SUFFIX}".casefold() for _, app in OTA_APPS}
 OBJECTS = ("Sm8750Gunyah.o", "GunyahRm.o", "GunyahMachine.o", "NativeKextGlue.o")
 FILE_MODES = {name: 0o755 for name in (
     "docker", "bin/docker", "bin/crane", "bin/erhai-virt", "bin/elden-docker", "bin/elden-init", "bin/spawn-guest")}
@@ -68,10 +71,10 @@ def _mode(path):
 
 
 def check_updater(data):
-    """Catch a stale stock Toolbox build that would allow a standalone EFI/BOOT update."""
+    """Reject standalone EFI/BOOT updaters in both the unified and legacy companion apps."""
     if (b"Installed Gunyah pair requires a paired update or restore" not in data
             or b"Gunyah requires a matched UniXNU.efi and BOOT.BIN transaction" not in data):
-        raise ValueError("Rebuild EldenToolbox with the matching elden-ota pair guards")
+        raise ValueError("Rebuild EldenCenter or EldenToolbox with the matching elden-ota pair guards")
 
 
 def check_seed(path):
@@ -162,7 +165,7 @@ def check_archive(cfg, manifest, role, archive):
         vm = gate.factory_config(cfg, manifest["profile"])["profiles"]["gunyah_vm"]
     for item in archive.getmembers():
         path = PurePosixPath(item.name)
-        if active and path.as_posix().casefold() == ("toolbox/" + TOOLBOX_OTA).casefold():
+        if active and path.as_posix().casefold() in ARCHIVE_UPDATERS:
             if role != "userland" or not item.isfile() or not 0 < item.size <= 8 << 20:
                 raise ValueError("Invalid elden-ota archive member")
             with archive.extractfile(item) as stream:
@@ -224,7 +227,7 @@ def append_data(files, out):
     entry = "usr/local/bin/docker"
     for item in files:
         path = PurePosixPath(item["path"].casefold())
-        if path.as_posix() == ("Applications/" + TOOLBOX_OTA).casefold():
+        if path.as_posix() in DATA_UPDATERS:
             if "link" in item or not item.get("source"):
                 raise ValueError("Expected the guarded elden-ota executable")
             check_updater(Path(item["source"]).read_bytes())

@@ -52,9 +52,122 @@ struct TestEldenToolbox {
         try change(enable: false, loaded: false)
         precondition(!commands.contains("bootout"))
         precondition(!FileManager.default.fileExists(atPath: plist.path))
+
+        // Unified EldenCenter autostart: must route .status -> org.elden.EldenCenter with --background,
+        // suppress standalone .keyboard autostart when hosted, and avoid killing live host when preserveLiveProcess=true.
+        let centerSpec = ToolboxScanner.resolveUserAutostartSpec(tool: .status, centerInstalled: true, keyboardHosted: true)
+        precondition(centerSpec == ToolboxScanner.UserAutostartSpec(
+            label: "org.elden.EldenCenter",
+            execPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+            extraArgs: ["--background"],
+            displayName: "EldenCenter"
+        ))
+        precondition(ToolboxScanner.resolveUserAutostartSpec(tool: .keyboard, centerInstalled: true, keyboardHosted: true) == nil)
+        let legacyStatusSpec = ToolboxScanner.resolveUserAutostartSpec(tool: .status, centerInstalled: false, keyboardHosted: false)
+        precondition(legacyStatusSpec?.label == "org.elden.EldenStatus" && legacyStatusSpec?.extraArgs.isEmpty == true)
+        let legacyKbSpec = ToolboxScanner.resolveUserAutostartSpec(tool: .keyboard, centerInstalled: false, keyboardHosted: false)
+        precondition(legacyKbSpec?.label == "org.elden.EldenKeyboard")
+
+        commands.removeAll()
+        try ToolboxScanner.updateUserAgent(
+            label: "org.elden.EldenCenter",
+            execPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+            extraArgs: ["--background"],
+            plist: plist,
+            enable: true,
+            preserveLiveProcess: true
+        ) { args in
+            commands.append(args[0])
+            if args[0] == "print" { return (113, "not loaded") }
+            if args[0] == "print-disabled" { return (0, "") }
+            return (0, "")
+        }
+        precondition(!commands.contains("bootstrap") && !commands.contains("kickstart"))
+        let writtenPlist = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as? [String: Any]
+        precondition((writtenPlist?["ProgramArguments"] as? [String]) == [
+            "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter", "--background"
+        ])
+        commands.removeAll()
+        try ToolboxScanner.updateUserAgent(
+            label: "org.elden.EldenCenter",
+            execPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+            extraArgs: ["--background"],
+            plist: plist,
+            enable: false,
+            preserveLiveProcess: true
+        ) { args in
+            commands.append(args[0])
+            return (0, "")
+        }
+        precondition(!commands.contains("bootout"))
+        precondition(!FileManager.default.fileExists(atPath: plist.path))
+
+        // Center installation health checks (Downloads direct launch vs manual Finder drag vs clean root-owned install)
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/tmp/Downloads/EldenCenter.app",
+            centerInstalled: false, centerBinaryUid: nil, centerBinaryMode: nil
+        ) == .runningOutsideApplications(path: "/tmp/Downloads/EldenCenter.app"))
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/Applications/EldenCenter.app",
+            centerInstalled: true, centerBinaryUid: 501, centerBinaryMode: 0o755
+        ) == .manuallyDraggedNotRootOwned)
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/Applications/EldenCenter.app",
+            centerInstalled: true, centerBinaryUid: 0, centerBinaryMode: 0o775
+        ) == .manuallyDraggedNotRootOwned)
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/Applications/EldenCenter.app",
+            centerInstalled: true, centerBinaryUid: 0, centerBinaryMode: 0o755
+        ) == nil)
+    }
+
+    static func testReleasePagination() async throws {
+        typealias Info = ComponentPackage.ReleaseInfo
+        let tag = "v1.1.0-elden"
+        let mirror = try JSONDecoder().decode(OfficialRelease.Index.self, from: Data("""
+        {"releases":[{"tag":"v1.0.10-elden","prerelease":false},{"tag":"\(tag)","prerelease":true}]}
+        """.utf8))
+        let patches = (1...10).reversed().map { ["tag_name": "v1.0.\($0)-elden", "assets": []] as [String: Any] }
+        let preview: [String: Any] = ["tag_name": tag, "prerelease": true, "assets": []]
+        func choose(_ count: Int, detail: [String: Any]?) async throws -> Info? {
+            var queries = 0
+            let result = try await Info.publicRelease(mirror: mirror) { url in
+                if url.path.hasSuffix("/releases") {
+                    let page = count == 10 ? patches : Array(patches.suffix(count)) + [preview]
+                    return try JSONSerialization.data(withJSONObject: page)
+                }
+                precondition(url.host == "api.github.com" && url.path.hasSuffix("/releases/tags/" + tag))
+                queries += 1
+                guard let detail else { throw URLError(.timedOut) }
+                return try JSONSerialization.data(withJSONObject: detail)
+            }
+            precondition(queries == (count == 10 ? 1 : 0))
+            return result
+        }
+        for count in [9, 10] {
+            let selected = try await choose(count, detail: preview)
+            precondition(selected?.tag_name == tag && selected?.prerelease == true)
+        }
+        for invalid in [nil, preview.merging(["draft": true]) { $1 }, patches.first] {
+            let selected = try await choose(10, detail: invalid)
+            precondition(selected?.tag_name == "v1.0.10-elden")
+        }
+        print("PASS: preview on and beyond page one, withdrawn, draft and mismatched tag")
     }
 
     static func testComponentUpdates() async throws {
+        typealias Info = ComponentPackage.ReleaseInfo
+        func release(_ tag: String, _ pre: Bool, draft: Bool = false) -> Info {
+            Info(tag_name: tag, draft: draft, prerelease: pre, published_at: nil, assets: [])
+        }
+        let hotfix = release("v1.9.1-elden", false)
+        let preview = release("v1.10.0-elden", true)
+        let draft = release("v2.0.0-elden", true, draft: true)
+        let old = release("v1.8.0-elden", true)
+        precondition(Info.includingPreviews([draft, hotfix, preview, old])?.tag_name == preview.tag_name)
+        precondition(Info.includingPreviews([old, hotfix])?.tag_name == hotfix.tag_name)
+        precondition(Info.includingPreviews([preview, release("v1.10-elden", false)])?.prerelease == false)
+        precondition(Info.includingPreviews([draft, release("nightly", true)]) == nil)
         let revision = String(repeating: "a", count: 64)
         let digest = String(repeating: "b", count: 64)
         let revisions = Dictionary(uniqueKeysWithValues: ToolCode.allCases.map { ($0.rawValue, revision) })
@@ -71,25 +184,44 @@ struct TestEldenToolbox {
         let releaseJSON = try JSONSerialization.data(withJSONObject: [
             "tag_name": package.catalog.tag, "assets": [["name": "SHA256SUMS.txt", "digest": "sha256:" + hash]]
         ])
-        let asset = OfficialRelease.Asset(name: "SHA256SUMS.txt",
-            path: "/downloads/\(package.catalog.tag)/\(hash)/SHA256SUMS.txt", sha256: hash, size: body.count)
-        let index = OfficialRelease(tag: package.catalog.tag, assets: [asset])
-        let official = try await ComponentPackage.mirroredRelease(index: index) { url in
+        let index = try JSONSerialization.data(withJSONObject: ["releases": [[
+            "tag": package.catalog.tag, "prerelease": true, "assets": [[
+                "name": "SHA256SUMS.txt", "sha256": hash, "size": body.count,
+                "path": "/downloads/\(package.catalog.tag)/\(hash)/SHA256SUMS.txt"
+            ]]
+        ]]])
+        let official = try await ComponentPackage.resolveLatestMultiSource(selection: .official, includePrerelease: false) { url in
+            if url == OfficialRelease.indexURL { return index }
             if url.host == "api.github.com" { return releaseJSON }
             precondition(url.host == "elden.0v0.live")
             return body
         }
         precondition(official.source == .official && official.catalog == package.catalog)
+        // A mirror may suggest a tag beyond page one, never the digest for that tag.
         do {
-            _ = try await ComponentPackage.mirroredRelease(index: index) { url in
-                url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
+            _ = try await ComponentPackage.resolveLatestMultiSource(selection: .configured, includePrerelease: true) { url in
+                if url == OfficialRelease.indexURL { return index }
+                if url.path.hasSuffix("/releases") { return Data("[]".utf8) }
+                if url.host == "api.github.com" {
+                    precondition(url.path.hasSuffix("/tags/" + package.catalog.tag))
+                    return Data(String(decoding: releaseJSON, as: UTF8.self).replacingOccurrences(of: hash, with: digest).utf8)
+                }
+                return body
+            }
+            fatalError("Accepted a mirror digest conflicting with the GitHub tag detail")
+        } catch is UpdateError {}
+        do {
+            _ = try await ComponentPackage.resolveLatestMultiSource(selection: .official, includePrerelease: false) { url in
+                if url == OfficialRelease.indexURL { return index }
+                return url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
             }
             fatalError("Accepted stale official mirror metadata")
         } catch is UpdateError {}
-        let recovered = try await ComponentPackage.mirroredRelease { url in
+        let recovered = try await ComponentPackage.resolveLatestMultiSource(selection: .direct, includePrerelease: false) { url in
             switch url.host {
-            case "github.com": throw URLError(.timedOut)
+            case "github.com", "elden.0v0.live": throw URLError(.timedOut)
             case "api.github.com": return releaseJSON
+            case "hk.gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
             case "gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
             case "wget.la": return body
             default: fatalError("Unexpected source")
@@ -97,7 +229,7 @@ struct TestEldenToolbox {
         }
         precondition(recovered.catalog == package.catalog)
         do {
-            _ = try await ComponentPackage.mirroredRelease { url in
+            _ = try await ComponentPackage.resolveLatestMultiSource(selection: .direct, includePrerelease: false) { url in
                 if url.host == "github.com" { throw URLError(.timedOut) }
                 return url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
             }
@@ -164,6 +296,32 @@ struct TestEldenToolbox {
         """
         let release = try SystemRelease.decode(Data(info.utf8))
         precondition(release.pendingRestart && !release.updateAvailable)
+        // An old updater can emit a large retry log before the success JSON.
+        let previewJSON = info.dropLast() + #","is_prerelease":true,"mirror_mode":"direct"}"#
+        let result = try await SystemUpdate.runQuickCommand("/bin/sh", [
+            "-c", #"/usr/bin/head -c 262144 /dev/zero >&2; echo 'retry' >&2; printf '%s' "$1""#,
+            "--check-only", String(previewJSON)
+        ])
+        let fallback = try SystemRelease.decode(result)
+        precondition(fallback.initialSource(for: .configured) == .configured)
+        precondition(release.initialSource(for: .official) == .official)
+        var selected = fallback.initialSource(for: .official)
+        for expected in [UpdateSource.direct, .official, .direct] {
+            precondition(selected.arguments == ["--mirror", expected.rawValue])
+            let failure = OtaErrorDiagnosis.diagnose(
+                exitCode: 69, rawMessage: "timeout", currentSource: selected, stagedReady: false
+            )
+            guard case let .switchMirror(next) = failure.primaryAction else { fatalError("Missing retry source") }
+            selected = next
+        }
+        do {
+            _ = try await SystemUpdate.runQuickCommand("/bin/sh", [
+                "-c", "echo progress; echo retry >&2; echo 'official: timeout' >&2; exit 69", "--check-only"
+            ])
+            fatalError("failed check accepted")
+        } catch let failure as UpdateSource.Failure {
+            precondition(failure.source == .official && failure.localizedDescription.contains("timeout"))
+        }
         let current = try SystemRelease.decode(Data(info.replacingOccurrences(of: "true", with: "false").utf8))
         precondition(current.blocker(expectedUpdater: revision) != nil)
         let matched = try SystemRelease.decode(Data("""
@@ -196,6 +354,28 @@ struct TestEldenToolbox {
         let command = ComponentPackage.command(script: "/kit", codes: plan.changes.map(\.code),
                                                installed: true, uninstall: false)
         precondition(command == "/bin/bash '/kit' --yes --update status,keyboard,ota,toolbox")
+        let unifiedCmd = ComponentPackage.command(script: "/kit", codes: plan.changes.map(\.code),
+                                                  installed: true, uninstall: false, unifiedCenter: true)
+        precondition(unifiedCmd == "/bin/bash '/kit' --yes --update ota,center")
+        let fakeDigest = String(repeating: "c", count: 64)
+        precondition(ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: fakeDigest, codes: [.status, .ota], uninstall: false, aligning: true))
+        precondition(ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: fakeDigest, codes: [.toolbox], uninstall: false, aligning: false))
+        precondition(!ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: fakeDigest, codes: [.powerkey], uninstall: false, aligning: false))
+        precondition(!ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: nil, codes: [.status, .ota], uninstall: false, aligning: true))
+        precondition(ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: nil, bundledHasCenter: true, codes: [.status, .ota], uninstall: false, aligning: true))
+        precondition(!ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: true, centerZipDigest: fakeDigest, codes: [.status], uninstall: true, aligning: false))
+        precondition(!ComponentPackage.isUpdateAction(
+            aligning: true, firstInstalled: true, migratingFromLegacy: true, centerInstalledOnDisk: false))
+        precondition(ComponentPackage.isUpdateAction(
+            aligning: true, firstInstalled: true, migratingFromLegacy: true, centerInstalledOnDisk: true))
+        precondition(ComponentPackage.isUpdateAction(
+            aligning: true, firstInstalled: false, migratingFromLegacy: false, centerInstalledOnDisk: false))
         records[1].catalog = target
         let retry = AlignmentPlan(records, target: target)
         precondition(retry.changes.map(\.code) == [.keyboard, .ota, .toolbox])
@@ -250,8 +430,95 @@ struct TestEldenToolbox {
     }
 
     @MainActor
+    static func testDeviceConnect() async throws {
+        let digestInput = Data("elden.0v0.live/hardware/sm8750/v1/".utf8) + Data([0x78,0x56,0x34,0x12])
+        let hardware = try EldenHardware.format(Array(SHA256.hash(data: digestInput)))
+        precondition(hardware == "sm8750-v1-24952f8f98f4a97b3b5f2a34859aaf4a0308d5b180b57f499181f5c486ca1544")
+        precondition((try? EldenHardware.format([UInt8](repeating:0,count:32))) == nil)
+
+        let drivers = TabletInspection.drivers("org.erhai.driver.Sm8750Gpu (1.2.3) org.apple.Foo (9)")
+        precondition(drivers == ["Sm8750Gpu": "1.2.3"])
+        precondition(TabletInspection.capacityGB(512_000_000_000) == 512)
+        precondition(TabletInspection.capacityGB(1_000_000_000_000) == 1024)
+        precondition(TabletInspection.capacityGB(0) == nil)
+
+        for suffix in ["", "-toolkit-npu", "-A.b_2-1", "-" + String(repeating: "x", count: 64)] {
+            precondition(TabletInspection.releaseTag("v1.0.5-elden" + suffix) == "v1.0.5-elden")
+        }
+        for suffix in ["-", "-.dev", "-x/y", "-x\n", "-x?token"] {
+            precondition(TabletInspection.releaseTag("v1.0.5-elden" + suffix) == nil)
+        }
+        let pending = try Connection.approval(.init(pending: true))
+        precondition(pending == nil)
+        let nick = "A\n\u{202E}B" + String(repeating: "长", count: 80) + " · 12345678"
+        let approval = try Connection.approval(.init(challenge: "fixture", label: nick))
+        precondition(approval?.label.count == 64 && approval?.label.hasPrefix("AB") == true)
+        precondition(approval?.label.hasSuffix(" · 12345678") == true)
+        for invalid in [Connection.Response(), .init(challenge: "x", label: "\n "), .init(error: "denied")] {
+            do {
+                _ = try Connection.approval(invalid)
+                fatalError("unexpected pairing approval")
+            } catch { precondition(!error.localizedDescription.contains("过期")) }
+        }
+
+        let original = LinkSecret(token: "fixture", region: "east-asia", sharing: true, bound: true)
+        var stored: LinkSecret? = original
+        let session = DeviceSession(load: { stored }, save: { stored = $0 })
+        do {
+            _ = try await session.confirm(original, transfer: true) {
+                precondition(stored?.sharing == false && stored?.pendingStop == true && stored?.region == "")
+                throw UpdateError("offline")
+            }
+            fatalError("confirmation should fail")
+        } catch {
+            precondition(error.localizedDescription == "offline" && stored?.pendingStop == true)
+        }
+        // A late disconnect must only change the binding. A later transfer must preserve the pending stop.
+        try session.update(original) { $0.bound = false }
+        precondition(stored?.sharing == false && stored?.bound == false && stored?.pendingStop == true)
+        let retry = try await session.confirm(original, transfer: true) {}
+        precondition(retry.bound && !retry.sharing && retry.pendingStop)
+        stored = original
+        let transferred = try await session.confirm(original, transfer: true) {}
+        precondition(transferred.bound && !transferred.sharing && !transferred.pendingStop)
+        stored = original
+        let paired = try await session.confirm(original, transfer: false) {
+            stored?.sharing = false
+            stored?.pendingStop = true
+        }
+        precondition(!paired.sharing && paired.pendingStop)
+        stored = LinkSecret(token: "fixture", bound: true, pendingStop: true)
+        session.region = "east-asia"
+        try session.update(original) { $0.bound = true }
+        precondition(session.region == "east-asia")
+        for status in [401, 410] {
+            session.run { _ = try Connection.decode(Data("{}".utf8), status: status) }
+            while session.busy { await Task.yield() }
+            precondition(session.link == stored && session.link?.pendingStop == true)
+            precondition(session.region == "east-asia")
+            precondition(session.status.contains(status == 401 ? "授权" : "配对码"))
+        }
+        session.run {
+            session.code = "fixture"
+            try await Task.sleep(for: .seconds(5))
+            fatalError("pairing sleep was not cancelled")
+        }
+        while session.code.isEmpty { await Task.yield() }
+        session.cancelPairing()
+        while session.busy { await Task.yield() }
+        precondition(session.code.isEmpty && session.status == "已取消。" && session.region == "east-asia")
+
+        stored = LinkSecret(token: "replacement")
+        precondition((try? session.update(original) { $0.sharing = true }) == nil)
+        precondition(stored == LinkSecret(token: "replacement"))
+        print("PASS: hardware digest, capacity, drivers, pairing and transfer consent")
+    }
+
+    @MainActor
     static func main() async throws {
+        try await testDeviceConnect()
         try await testDownloads()
+        try await testReleasePagination()
         try await testComponentUpdates()
         try testAlignment()
         try testAutostart()
@@ -346,6 +613,90 @@ struct TestEldenToolbox {
         let cleanItems = PermissionEvaluator.evaluate(clean)
         precondition(cleanItems.allSatisfy { $0.status == .granted })
 
-        print("PASS: EldenToolbox probe parsing, unauthorized filtering, sorting, and Settings targets")
+        // 4. DeviceIdentityInspector (Pitfall #158 zero-root detection)
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: false, platformExpertOutput: "") == .notApplicable)
+        let validPe = """
+            "IOPlatformSerialNumber" = "ABCD123456"
+            "mlb-serial-number" = <"1234567890ABCDEFG">
+        """
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: validPe) == .present)
+        let missingMlb = """
+            "IOPlatformSerialNumber" = "ABCD123456"
+        """
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: missingMlb) == .missing)
+        let unavailableSerial = """
+            "IOPlatformSerialNumber" = "Unavailable"
+            "mlb-serial-number" = <"1234567890ABCDEFG">
+        """
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: unavailableSerial) == .missing)
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: "") == .missing)
+
+        // 5. Native GUI OTA structured progress protocol & plain-language error diagnostics
+        let dlEvent = OtaProgressEvent.parse(
+            line: #"@@ELDEN_OTA_JSON@@ {"kind":"download","file":"elden-prebuilt-userland.tar.zst","done":40232393,"total":80464786,"speed_bps":12582912}"#
+        )
+        precondition(dlEvent != nil && dlEvent?.kind == "download" && dlEvent?.done == 40232393 && dlEvent?.total == 80464786)
+        precondition(OtaProgressEvent.humanFileLabel(for: "elden-prebuilt-userland.tar.zst") == "图形与系统组件包")
+        precondition(OtaProgressEvent.formatBytes(10 * 1024 * 1024) == "10.0 MB")
+        precondition(OtaProgressEvent.formatSpeed(12 * 1024 * 1024) == "12.0 MB/s")
+
+        let cancelDiag = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "execution error: User canceled. (-128)", currentSource: .official, stagedReady: true)
+        precondition(cancelDiag.primaryAction == .retryApplyOnly)
+        let netDiag = OtaErrorDiagnosis.diagnose(exitCode: 69, rawMessage: "official: timed out", currentSource: .official, stagedReady: false)
+        precondition(netDiag.primaryAction == .switchMirror(.direct))
+        let battDiag = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "\u{001B}[31mERROR: battery 32% < 50%\u{001B}[0m", currentSource: .direct, stagedReady: true)
+        precondition(battDiag.primaryAction == .retryApplyOnly && !battDiag.rawDetail.contains("\u{001B}"))
+        let seedDiag = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "DATA-SEED MISMATCH: expected 128 GiB", currentSource: .direct, stagedReady: false)
+        precondition(seedDiag.title.contains("指纹"))
+
+        // 6. Protocol v2 Plugin Feed Store, URL Mirror Resolver, official registry JSON & all 22 bundled packs
+        var feedStore = EldenPluginFeedStore()
+        precondition(feedStore.feeds.count == 1 && feedStore.feeds[0].isOfficial)
+        if case .failure(.httpsRequired) = feedStore.addCustomFeed(name: "BadHTTP", url: "http://example.com/feed.json") {
+        } else { assertionFailure("must reject http:// feed") }
+        if case .failure = feedStore.addCustomFeed(name: "BadFile", url: "file:///tmp/feed.json") {
+        } else { assertionFailure("must reject file:// feed") }
+        guard case .success(let customFeed) = feedStore.addCustomFeed(name: "MyFeed", url: "https://example.com/plugins-v2.json") else {
+            fatalError("expected valid https feed")
+        }
+        let officialURLs = EldenPluginFeedURLResolver.feedURLs(feedStore.feeds[0])
+        precondition(officialURLs.first?.absoluteString == "https://elden.0v0.live/api/v1/plugins/official")
+        precondition(officialURLs.dropFirst().first?.absoluteString == EldenPluginFeedStore.officialFeedURL)
+        precondition(EldenPluginFeedURLResolver.feedURLs(customFeed).map(\.absoluteString) == [customFeed.url])
+        precondition(feedStore.feeds.count == 2)
+        feedStore.removeCustomFeed(id: feedStore.feeds[0].id)
+        precondition(feedStore.feeds.contains(where: { $0.isOfficial }), "official feed cannot be removed")
+        feedStore.removeCustomFeed(id: customFeed.id)
+        precondition(feedStore.feeds.count == 1)
+
+        let ghUrls = EldenPluginFeedURLResolver.candidateURLs(
+            for: "https://raw.githubusercontent.com/org/repo/main/registry/plugins-v2.json",
+            mirrors: ["http://insecure.example/x.json"]
+        )
+        precondition(ghUrls.count == 3, "expected official + 2 HTTPS mirrors, got \(ghUrls)")
+        precondition(ghUrls.allSatisfy { $0.scheme == "https" })
+
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let repoCandidates = [cwd, cwd.appendingPathComponent("legion-y700-gen4-macos")]
+        if let repoRoot = repoCandidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("registry/plugins-v2.json").path) }) {
+            let regData = try Data(contentsOf: repoRoot.appendingPathComponent("registry/plugins-v2.json"))
+            let catalog = try JSONDecoder().decode(EldenStoreCatalog.self, from: regData)
+            precondition(catalog.schemaVersion == 2 && catalog.items.count >= 5)
+
+            let emptyDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-tb-empty-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: emptyDir) }
+            var totalBuiltinPacks = 0
+            for group in ["keyboard-packs", "center-packs", "overlay-packs", "trackpad-packs", "lockscreen-packs", "automation-packs"] {
+                let gDir = repoRoot.appendingPathComponent("plugins/builtin/\(group)", isDirectory: true)
+                let found = EldenPluginDiscovery.discoverAll(builtinDir: gDir, adminDir: emptyDir, userDir: emptyDir)
+                totalBuiltinPacks += found.count
+            }
+            precondition(totalBuiltinPacks == 31, "expected 31 bundled v2/v2.1 packs (13+3+3+5+3+4), got \(totalBuiltinPacks)")
+        } else {
+            assertionFailure("could not locate registry/plugins-v2.json from \(cwd.path)")
+        }
+
+        print("PASS: EldenToolbox probe parsing, unauthorized filtering, sorting, device identity, native GUI OTA diagnostics, Settings targets, and Protocol v2 store/packs")
     }
 }

@@ -1,0 +1,18 @@
+{
+  "api_version": 2,
+  "id": "com.elden.example.inline-monitor-demo",
+  "name": "内联状态监视示例",
+  "version": "1.0.0",
+  "author": "Elden Community",
+  "description": "Protocol v2.1 示例：演示侧栏内联页（embed: sidebar_inline）、多槽位菜单栏小组件、马达反馈与只读诊断项上报。",
+  "kind": "extension",
+  "slot": "center.page",
+  "entrypoint": "plugin.py",
+  "capabilities": [
+    "telemetry.read",
+    "ui.panel",
+    "ui.statusbar",
+    "diagnostics.read"
+  ],
+  "min_host_version": "3.1.0"
+}

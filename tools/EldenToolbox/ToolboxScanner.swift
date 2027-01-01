@@ -43,7 +43,13 @@ enum ToolboxScanner {
     }
 
     private static func isProcessRunning(exactName: String) -> Bool {
-        let (rc, _) = runCapture("/usr/bin/pgrep", ["-x", exactName], timeoutSec: 1.5)
+        let (rc, _) = runCapture("/usr/bin/pgrep", ["-a", "-x", exactName], timeoutSec: 1.5)
+        return rc == 0
+    }
+
+    private static func isExecutableRunning(fullPath: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: fullPath)
+        let (rc, _) = runCapture("/usr/bin/pgrep", ["-a", "-f", "^\(escaped)( |$)"], timeoutSec: 1.5)
         return rc == 0
     }
 
@@ -51,17 +57,30 @@ enum ToolboxScanner {
         guard fileExists(appBundlePath), isExecutable(executablePath) else { return nil }
         // Launch via LaunchServices (`open -n -g -W`) so macOS attributes TCC responsibility
         // strictly to the target app bundle instead of inheriting EldenToolbox as responsible parent.
-        let tmpPath = NSTemporaryDirectory() + "elden-probe-\(UUID().uuidString).json"
+        let tmpDir: String = {
+            let candidate = NSTemporaryDirectory()
+            // Avoid root-only /var/folders/zz/... when invoked via sudo/launchctl so LaunchServices child can write.
+            if candidate.contains("/var/folders/zz/") { return "/tmp/" }
+            return candidate.hasSuffix("/") ? candidate : candidate + "/"
+        }()
+        let tmpPath = tmpDir + "elden-probe-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
-        let (openRc, _) = runCapture(
+        // Note: fast-exiting probe helpers (~30 ms) often exit before `open -W` attaches kevent(),
+        // causing `open` to exit non-zero (ESRCH) even though the probe JSON file was written cleanly.
+        // Always read the output file regardless of `open`'s exit status, with a short flush poll.
+        _ = runCapture(
             "/usr/bin/open",
             ["-n", "-g", "-W", appBundlePath, "--args", "--probe-permissions-file", tmpPath],
-            timeoutSec: 3.5
+            timeoutSec: 6.0
         )
-        if openRc == 0,
-           let text = try? String(contentsOfFile: tmpPath, encoding: .utf8),
-           let probe = PermissionEvaluator.parseProbeJSON(text) {
-            return probe
+        for attempt in 0..<20 {
+            if let text = try? String(contentsOfFile: tmpPath, encoding: .utf8),
+               let probe = PermissionEvaluator.parseProbeJSON(text) {
+                return probe
+            }
+            if attempt < 19 {
+                usleep(50_000)
+            }
         }
         return nil
     }
@@ -128,7 +147,7 @@ enum ToolboxScanner {
         ]
         for r in rights {
             let (rc, out) = runCapture("/usr/bin/security", ["authorizationdb", "read", r], timeoutSec: 1.5)
-            if rc == 0 && out.contains("org.elden.admin.") {
+            if rc == 0 && (out.contains("org.elden.admin.") || out.contains("org.elden.EldenUnlock.admin.")) {
                 return true
             }
         }
@@ -176,12 +195,25 @@ enum ToolboxScanner {
         let home = NSHomeDirectory()
         let userAgents = "\(home)/Library/LaunchAgents"
 
-        let toolboxInstalled = isExecutable("/Applications/EldenToolbox.app/Contents/MacOS/EldenToolbox")
-        let statusInstalled = fileExists("/Applications/EldenStatus.app")
+        let centerAppPath = "/Applications/EldenCenter.app"
+        let centerInstalled = isExecutable("\(centerAppPath)/Contents/MacOS/EldenCenter")
+        let hostAppPath = centerInstalled ? centerAppPath : "/Applications/EldenStatus.app"
+        let hostExecPath = centerInstalled
+            ? "\(centerAppPath)/Contents/MacOS/EldenCenter"
+            : "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
+
+        let toolboxInstalled = isExecutable("\(centerAppPath)/Contents/Helpers/EldenCenter") ||
+            isExecutable("/Applications/EldenToolbox.app/Contents/MacOS/EldenToolbox")
+        let statusInstalled = centerInstalled || fileExists("/Applications/EldenStatus.app")
         let padPath = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
-        let padInstalled = fileExists(padPath)
-        let keyboardInstalled = fileExists("/Applications/EldenKeyboard.app")
-        let unlockAppInstalled = fileExists("/Applications/EldenUnlock.app")
+        let padWorkerPath = "\(hostAppPath)/Contents/Helpers/elden-pad-worker"
+        let kbdWorkerPath = "\(hostAppPath)/Contents/Helpers/elden-kbd-worker"
+        let unlockUIHostedByCenter = isExecutable("\(centerAppPath)/Contents/Helpers/EldenUnlock")
+        let padHostedByStatus = isExecutable(padWorkerPath)
+        let keyboardHostedByStatus = isExecutable(kbdWorkerPath)
+        let padInstalled = padHostedByStatus || fileExists(padPath)
+        let keyboardInstalled = keyboardHostedByStatus || fileExists("/Applications/EldenKeyboard.app")
+        let unlockAppInstalled = unlockUIHostedByCenter || fileExists("/Applications/EldenUnlock.app")
         let unlockPluginInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle")
         let adminBundleInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenAdmin.bundle")
         let powerkeyInstalled = isExecutable("/usr/local/libexec/elden-powerkey-sleep")
@@ -192,15 +224,17 @@ enum ToolboxScanner {
             && isExecutable("/opt/elden/python/bin/python3")
         let hapticsInstalled = isExecutable("/usr/local/bin/elden-haptic")
 
-        let statusRunning = isProcessRunning(exactName: "EldenStatus")
+        let statusRunning = isExecutableRunning(fullPath: "\(centerAppPath)/Contents/MacOS/EldenCenter") || isProcessRunning(exactName: "EldenStatus")
         let refreshdRunning = isProcessRunning(exactName: "elden-refreshd")
-        let keyboardRunning = isProcessRunning(exactName: "EldenKeyboard")
+        let keyboardRunning = isProcessRunning(exactName: "elden-kbd-worker") || isProcessRunning(exactName: "EldenKeyboard")
         let unlockdRunning = isProcessRunning(exactName: "elden-unlockd")
         let powerkeyRunning = isProcessRunning(exactName: "elden-powerkey-sleep")
 
         let userOverrides = runCapture("/bin/launchctl", ["print-disabled", "gui/\(getuid())"]).1
         let systemOverrides = runCapture("/bin/launchctl", ["print-disabled", "system"]).1
-        let statusAgentOn = agentEnabled("org.elden.EldenStatus", in: userAgents, overrides: userOverrides)
+        let centerAgentOn = agentEnabled("org.elden.EldenCenter", in: userAgents, overrides: userOverrides)
+        let legacyStatusAgentOn = agentEnabled("org.elden.EldenStatus", in: userAgents, overrides: userOverrides)
+        let statusAgentOn = centerInstalled ? centerAgentOn : legacyStatusAgentOn
         let keyboardAgentOn = agentEnabled("org.elden.EldenKeyboard", in: userAgents, overrides: userOverrides)
         let daemons = "/Library/LaunchDaemons"
         let refreshdDaemonOn = agentEnabled("org.elden.refreshd", in: daemons, overrides: systemOverrides)
@@ -211,7 +245,7 @@ enum ToolboxScanner {
             fileExists("/System/Library/LaunchAgents/org.erhai.boot-healthy.plist")
 
         var stalledBtm: [String] = []
-        if statusInstalled && statusAgentOn && !statusRunning { stalledBtm.append("EldenStatus") }
+        if statusInstalled && statusAgentOn && !statusRunning { stalledBtm.append(centerInstalled ? "EldenCenter" : "EldenStatus") }
         if statusInstalled && refreshdDaemonOn && !refreshdRunning { stalledBtm.append("elden-refreshd") }
         if keyboardInstalled && keyboardAgentOn && !keyboardRunning { stalledBtm.append("EldenKeyboard") }
         if unlockPluginInstalled && unlockDaemonOn && !unlockdRunning { stalledBtm.append("elden-unlockd") }
@@ -220,7 +254,7 @@ enum ToolboxScanner {
         let unlockSnap = unlockdRunning ? queryUnlockDaemonStatus() : nil
         // The Face directory is readable only by the daemon.
         let faceInstalled = unlockSnap?.faceAvailable == true
-        let kbProbe = keyboardInstalled
+        let kbProbe = (!keyboardHostedByStatus && keyboardInstalled)
             ? probeAppPermissions(
                 appBundlePath: "/Applications/EldenKeyboard.app",
                 executablePath: "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
@@ -228,11 +262,11 @@ enum ToolboxScanner {
             : nil
         let stProbe = statusInstalled
             ? probeAppPermissions(
-                appBundlePath: "/Applications/EldenStatus.app",
-                executablePath: "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
+                appBundlePath: hostAppPath,
+                executablePath: hostExecPath
             )
             : nil
-        let padProbe = padInstalled
+        let padProbe = (!padHostedByStatus && fileExists(padPath))
             ? probeAppPermissions(
                 appBundlePath: padPath,
                 executablePath: "\(padPath)/Contents/MacOS/EldenPad"
@@ -243,11 +277,14 @@ enum ToolboxScanner {
         let adminActive = adminBundleInstalled && detectAdminAnyActive()
 
         let evalInput = PermissionEvaluationInput(
+            centerAppInstalled: centerInstalled,
             keyboardInstalled: keyboardInstalled,
+            keyboardHostedByStatus: keyboardHostedByStatus,
             keyboardProbe: kbProbe,
             statusInstalled: statusInstalled,
             statusProbe: stProbe,
             padInstalled: padInstalled,
+            padHostedByStatus: padHostedByStatus,
             padProbe: padProbe,
             unlockInstalled: unlockAppInstalled,
             unlockPluginInstalled: unlockPluginInstalled,
@@ -265,11 +302,11 @@ enum ToolboxScanner {
             ToolRecord(
                 code: .toolbox,
                 installed: toolboxInstalled,
-                running: Bundle.main.bundlePath == ToolCode.toolbox.appPath,
+                running: Bundle.main.bundlePath == ToolCode.toolbox.appPath || EldenAppBundle.isHostedByCenter,
                 autostartEnabled: false,
-                detail: toolboxInstalled ? "已安装到应用程序" : "正在从外部目录运行",
-                primaryPath: "/Applications/EldenToolbox.app",
-                extras: ["独立管理中心"]
+                detail: centerInstalled ? "已整合至 EldenCenter.app" : (toolboxInstalled ? "已安装到应用程序" : "正在从外部目录运行"),
+                primaryPath: centerInstalled ? centerAppPath : "/Applications/EldenToolbox.app",
+                extras: [centerInstalled ? "统一控制中心" : "独立管理中心"]
             ),
             ToolRecord(
                 code: .status,
@@ -279,7 +316,7 @@ enum ToolboxScanner {
                 detail: statusInstalled
                     ? "菜单栏：\(statusRunning ? "运行中" : "未启动") · 刷新率守护：\(refreshdRunning ? "运行中" : "未启动")"
                     : "未安装",
-                primaryPath: "/Applications/EldenStatus.app",
+                primaryPath: centerInstalled ? centerAppPath : "/Applications/EldenStatus.app",
                 extras: [
                     statusAgentOn ? "登录自启：开" : "登录自启：关",
                     padInstalled ? "含 EldenPad 触控板" : "未含触控板",
@@ -290,10 +327,13 @@ enum ToolboxScanner {
                 code: .keyboard,
                 installed: keyboardInstalled,
                 running: keyboardRunning,
-                autostartEnabled: keyboardAgentOn,
+                autostartEnabled: keyboardHostedByStatus ? statusAgentOn : keyboardAgentOn,
                 detail: keyboardInstalled ? (keyboardRunning ? "运行中（内核虚拟 HID）" : "已安装，按需启动") : "未安装",
-                primaryPath: "/Applications/EldenKeyboard.app",
-                extras: [keyboardAgentOn ? "登录自启：开" : "登录自启：关"]
+                primaryPath: (centerInstalled && keyboardHostedByStatus) ? centerAppPath : "/Applications/EldenKeyboard.app",
+                extras: [keyboardHostedByStatus
+                    ? (centerInstalled ? "由 EldenCenter 统一托管" : "由 EldenStatus 统一托管")
+                    : (keyboardAgentOn ? "登录自启：开" : "登录自启：关")],
+                autostartManagedByHost: keyboardHostedByStatus
             ),
             ToolRecord(
                 code: .unlock,
@@ -308,7 +348,7 @@ enum ToolboxScanner {
                     }
                     return "已安装但尚未接管系统锁屏（当前仍走原生）"
                 }(),
-                primaryPath: "/Applications/EldenUnlock.app",
+                primaryPath: unlockUIHostedByCenter ? centerAppPath : "/Applications/EldenUnlock.app",
                 extras: [
                     unlockSnap?.pinEnabled == true ? "PIN：已设" : "PIN：未设",
                     unlockSnap?.patternEnabled == true ? "手势：已设" : "手势：未设",
@@ -358,10 +398,31 @@ enum ToolboxScanner {
         let (rotDeg, rotLocked) = readRotationState()
         let (_, espOut) = runCapture("/usr/sbin/ioreg", ["-rc", "EldenEspDisk", "-d", "1"], timeoutSec: 1.5)
         let espReady = espOut.contains("EldenEspDisk")
+        let deviceIdentity: DeviceIdentityStatus
+        let identityAutoHealedPendingReboot: Bool
+        if espReady {
+            let (_, peOut) = runCapture("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], timeoutSec: 1.5)
+            deviceIdentity = DeviceIdentityInspector.evaluate(espLeaseReady: espReady, platformExpertOutput: peOut)
+            identityAutoHealedPendingReboot = (deviceIdentity == .missing) && isIdentityAutoHealedThisBoot()
+        } else {
+            deviceIdentity = .notApplicable
+            identityAutoHealedPendingReboot = false
+        }
+        let appBundleURL = EldenAppBundle.url
+        let runningBundlePath = appBundleURL.standardizedFileURL.path
+        let ensureOtaPath = resolveEnsureIdentityOtaPath(appBundleURL: appBundleURL)
+        let centerInstallIssue = detectCenterInstallIssue(
+            hostedByCenter: EldenAppBundle.isHostedByCenter,
+            runningBundlePath: runningBundlePath,
+            centerInstalled: centerInstalled
+        )
 
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         let restorePath = fileExists("/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh")
             ? "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh" : nil
+        let bundleBlackbox = appBundleURL.appendingPathComponent("Contents/Resources/collect_blackbox_logs.sh").path
+        let blackboxPath = Bundle.main.path(forResource: "collect_blackbox_logs", ofType: "sh")
+            ?? (fileExists(bundleBlackbox) ? bundleBlackbox : nil)
 
         let sys = SystemHealthSnapshot(
             macOSVersion: osVer,
@@ -370,9 +431,32 @@ enum ToolboxScanner {
             rotationDegrees: rotDeg,
             rotationLocked: rotLocked,
             espLeaseReady: espReady,
-            toolkitScriptPath: installer(in: Bundle.main.bundleURL),
-            blackboxScriptPath: Bundle.main.path(forResource: "collect_blackbox_logs", ofType: "sh"),
-            restoreAuthDbPath: restorePath
+            toolkitScriptPath: installer(in: appBundleURL),
+            blackboxScriptPath: blackboxPath,
+            restoreAuthDbPath: restorePath,
+            deviceIdentity: deviceIdentity,
+            identityAutoHealedPendingReboot: identityAutoHealedPendingReboot,
+            ensureIdentityOtaPath: ensureOtaPath,
+            runningBundlePath: runningBundlePath,
+            centerInstallIssue: centerInstallIssue
+        )
+
+        var legacyErhaiApps: [String] = []
+        if fileExists("/Applications/ErhaiOSK.app") { legacyErhaiApps.append("废弃旧包 ErhaiOSK.app") }
+        if fileExists("/Applications/ErhaiStatus.app") { legacyErhaiApps.append("废弃旧包 ErhaiStatus.app") }
+
+        let legacyResidue = LegacyResidueInfo(
+            hostedByStatus: keyboardHostedByStatus || padHostedByStatus,
+            unifiedCenterInstalled: centerInstalled,
+            legacyStatusApp: centerInstalled && fileExists("/Applications/EldenStatus.app"),
+            legacyStatusAgent: centerInstalled && legacyStatusAgentOn,
+            legacyToolboxApp: centerInstalled && fileExists("/Applications/EldenToolbox.app"),
+            legacyUnlockApp: centerInstalled && unlockUIHostedByCenter && fileExists("/Applications/EldenUnlock.app"),
+            legacyKeyboardApp: fileExists("/Applications/EldenKeyboard.app"),
+            legacyKeyboardAgent: keyboardAgentOn,
+            legacyKeyboardRunning: isProcessRunning(exactName: "EldenKeyboard"),
+            legacyPadApp: fileExists("/Applications/EldenPad.app") || fileExists(padPath),
+            legacyErhaiApps: legacyErhaiApps
         )
 
         return ToolboxSnapshot(
@@ -380,15 +464,190 @@ enum ToolboxScanner {
             tools: tools,
             permissions: permissions,
             unlockStatus: unlockSnap,
-            system: sys
+            system: sys,
+            legacyResidue: legacyResidue
         )
     }
 
     // MARK: - Actions
 
+    static func openPermission(_ item: PermissionItem, completion: @escaping @MainActor () -> Void = {}) {
+        guard item.status != .granted else {
+            openTarget(item.target)
+            return
+        }
+        let activeHostApp = fileExists("/Applications/EldenCenter.app")
+            ? "/Applications/EldenCenter.app"
+            : "/Applications/EldenStatus.app"
+        switch item.id {
+        case "status_accessibility":
+            DispatchQueue.global(qos: .userInitiated).async {
+                if fileExists(activeHostApp) {
+                    _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", activeHostApp, "--args", "--request-accessibility-only"], timeoutSec: 3.0)
+                }
+                Task { @MainActor in
+                    openTarget(.accessibility)
+                    completion()
+                }
+            }
+        case "kb_accessibility":
+            DispatchQueue.global(qos: .userInitiated).async {
+                let kbApp = "/Applications/EldenKeyboard.app"
+                if fileExists(kbApp) {
+                    _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", kbApp, "--args", "--request-accessibility-only"], timeoutSec: 3.0)
+                }
+                Task { @MainActor in
+                    openTarget(.accessibility)
+                    completion()
+                }
+            }
+        case "pad_post_event":
+            DispatchQueue.global(qos: .userInitiated).async {
+                let padApp = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
+                if fileExists(padApp) {
+                    _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", padApp, "--args", "--request-accessibility-only"], timeoutSec: 3.0)
+                }
+                Task { @MainActor in
+                    openTarget(.accessibility)
+                    completion()
+                }
+            }
+        case "status_input_monitoring":
+            DispatchQueue.global(qos: .userInitiated).async {
+                if fileExists(activeHostApp) {
+                    _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", activeHostApp, "--args", "--request-input-monitoring-only"], timeoutSec: 3.0)
+                }
+                Task { @MainActor in
+                    openTarget(.inputMonitoring)
+                    completion()
+                }
+            }
+        case "status_automation":
+            DispatchQueue.global(qos: .userInitiated).async {
+                let statusApp = activeHostApp
+                var result = ""
+                if fileExists(statusApp) {
+                    let token = "elden-auto-\(UUID().uuidString)"
+                    let tmpPath = NSTemporaryDirectory() + "\(token).txt"
+                    defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+                    _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", statusApp, "--args", "--request-automation-file", tmpPath], timeoutSec: 60.0)
+                    let readState: () -> String = {
+                        (try? String(contentsOfFile: tmpPath, encoding: .utf8))?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    }
+                    result = readState()
+                    // On macOS 27, `open -W` may return early before the helper exits.
+                    // Wait briefly for the handshake marker ("asking"), then up to 60s for user consent.
+                    if result.isEmpty {
+                        let startDeadline = Date().addingTimeInterval(2.0)
+                        while Date() < startDeadline {
+                            usleep(100_000)
+                            result = readState()
+                            if !result.isEmpty { break }
+                        }
+                    }
+                    if result == "asking" {
+                        let promptDeadline = Date().addingTimeInterval(60.0)
+                        while Date() < promptDeadline {
+                            usleep(200_000)
+                            result = readState()
+                            if result != "asking" { break }
+                            let (rc, _) = runCapture("/usr/bin/pgrep", ["-f", token], timeoutSec: 1.0)
+                            if rc != 0 {
+                                result = readState()
+                                break
+                            }
+                        }
+                    }
+                }
+                let granted = (result == "granted")
+                Task { @MainActor in
+                    if !granted {
+                        openTarget(.automation)
+                    }
+                    completion()
+                }
+            }
+        default:
+            openTarget(item.target)
+            Task { @MainActor in completion() }
+        }
+    }
+
+    static func evaluateCenterInstallIssue(
+        hostedByCenter: Bool,
+        runningBundlePath: String,
+        centerInstalled: Bool,
+        centerBinaryUid: uid_t?,
+        centerBinaryMode: mode_t?
+    ) -> CenterInstallIssue? {
+        if hostedByCenter && runningBundlePath != "/Applications/EldenCenter.app" {
+            return .runningOutsideApplications(path: runningBundlePath)
+        }
+        if centerInstalled {
+            guard let uid = centerBinaryUid, let mode = centerBinaryMode,
+                  uid == 0, (mode & 0o022) == 0 else {
+                return .manuallyDraggedNotRootOwned
+            }
+        }
+        return nil
+    }
+
+    private static func detectCenterInstallIssue(
+        hostedByCenter: Bool,
+        runningBundlePath: String,
+        centerInstalled: Bool
+    ) -> CenterInstallIssue? {
+        var uid: uid_t?
+        var mode: mode_t?
+        if centerInstalled {
+            let candidates = [
+                "/Applications/EldenCenter.app/Contents/Helpers/EldenUnlock",
+                "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+            ]
+            for path in candidates where isExecutable(path) {
+                var st = stat()
+                if lstat(path, &st) == 0 {
+                    uid = st.st_uid
+                    mode = st.st_mode
+                    break
+                }
+            }
+        }
+        return evaluateCenterInstallIssue(
+            hostedByCenter: hostedByCenter,
+            runningBundlePath: runningBundlePath,
+            centerInstalled: centerInstalled,
+            centerBinaryUid: uid,
+            centerBinaryMode: mode
+        )
+    }
+
     static func openTarget(_ target: SettingsTarget) {
         switch target {
         case .unlockApp:
+            if isExecutable("/Applications/EldenCenter.app/Contents/Helpers/EldenUnlock") {
+                if !isExecutableRunning(fullPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter") && !EldenAppBundle.isHostedByCenter {
+                    let centerURL = URL(fileURLWithPath: "/Applications/EldenCenter.app")
+                    NSWorkspace.shared.openApplication(at: centerURL, configuration: NSWorkspace.OpenConfiguration())
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        DistributedNotificationCenter.default().postNotificationName(
+                            Notification.Name("org.elden.EldenCenter.openUnlockUI"),
+                            object: nil,
+                            userInfo: nil,
+                            deliverImmediately: true
+                        )
+                    }
+                } else {
+                    DistributedNotificationCenter.default().postNotificationName(
+                        Notification.Name("org.elden.EldenCenter.openUnlockUI"),
+                        object: nil,
+                        userInfo: nil,
+                        deliverImmediately: true
+                    )
+                }
+                return
+            }
             let url = URL(fileURLWithPath: "/Applications/EldenUnlock.app")
             if FileManager.default.fileExists(atPath: url.path) {
                 NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
@@ -409,6 +668,66 @@ enum ToolboxScanner {
         }
     }
 
+    static func openKeyboard() {
+        let workerPaths = [
+            "/Applications/EldenCenter.app/Contents/Helpers/elden-kbd-worker",
+            EldenAppBundle.url.appendingPathComponent("Contents/Helpers/elden-kbd-worker").path,
+            "/Applications/EldenStatus.app/Contents/Helpers/elden-kbd-worker",
+        ]
+        if workerPaths.contains(where: isExecutable) {
+            DistributedNotificationCenter.default().postNotificationName(
+                NSNotification.Name("org.elden.EldenKeyboard.toggle"),
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            return
+        }
+        launchApp("/Applications/EldenKeyboard.app")
+    }
+
+    static func openStatusCenter() {
+        let centerInstalled = isExecutable("/Applications/EldenCenter.app/Contents/MacOS/EldenCenter")
+        if centerInstalled || EldenAppBundle.isHostedByCenter {
+            if EldenAppBundle.isHostedByCenter || isExecutableRunning(fullPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter") {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("org.elden.EldenStatus.toggle"),
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+            } else {
+                launchApp("/Applications/EldenCenter.app")
+            }
+            return
+        }
+        if isProcessRunning(exactName: "EldenStatus") {
+            DistributedNotificationCenter.default().postNotificationName(
+                NSNotification.Name("org.elden.EldenStatus.toggle"),
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+        } else {
+            launchApp("/Applications/EldenStatus.app")
+        }
+    }
+
+    static func openTool(_ code: ToolCode) {
+        switch code {
+        case .status:
+            openStatusCenter()
+        case .keyboard:
+            openKeyboard()
+        case .unlock:
+            openTarget(.unlockApp)
+        default:
+            if let app = code.appPath {
+                launchApp(app)
+            }
+        }
+    }
+
     static func revealInFinder(_ path: String) {
         guard fileExists(path) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
@@ -425,29 +744,87 @@ enum ToolboxScanner {
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: NSWorkspace.OpenConfiguration())
     }
 
+    struct UserAutostartSpec: Equatable, Sendable {
+        let label: String
+        let execPath: String
+        let extraArgs: [String]
+        let displayName: String
+    }
+
+    static func resolveUserAutostartSpec(
+        tool: ToolCode,
+        centerInstalled: Bool,
+        keyboardHosted: Bool
+    ) -> UserAutostartSpec? {
+        switch tool {
+        case .status:
+            if centerInstalled {
+                return UserAutostartSpec(
+                    label: "org.elden.EldenCenter",
+                    execPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+                    extraArgs: ["--background"],
+                    displayName: "EldenCenter"
+                )
+            }
+            return UserAutostartSpec(
+                label: "org.elden.EldenStatus",
+                execPath: "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus",
+                extraArgs: [],
+                displayName: "EldenStatus 状态中心"
+            )
+        case .keyboard:
+            guard !keyboardHosted else { return nil }
+            return UserAutostartSpec(
+                label: "org.elden.EldenKeyboard",
+                execPath: "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard",
+                extraArgs: [],
+                displayName: "EldenKeyboard 悬浮键盘"
+            )
+        default:
+            return nil
+        }
+    }
+
     static func setUserAutostart(tool: ToolCode, enable: Bool) -> (Bool, String) {
-        guard tool.supportsUserAutostart, let label = tool.userAgentLabel, let appPath = tool.appPath else {
+        let centerInstalled = isExecutable("/Applications/EldenCenter.app/Contents/MacOS/EldenCenter")
+        let keyboardHosted = isExecutable("/Applications/EldenCenter.app/Contents/Helpers/elden-kbd-worker")
+            || isExecutable("/Applications/EldenStatus.app/Contents/Helpers/elden-kbd-worker")
+        if tool == .keyboard && keyboardHosted {
+            return (false, "悬浮键盘已由宿主统一托管，请在状态中心控制登录自启。")
+        }
+        guard let spec = resolveUserAutostartSpec(
+            tool: tool,
+            centerInstalled: centerInstalled,
+            keyboardHosted: keyboardHosted
+        ) else {
             return (false, "该组件不支持用户级自启切换。")
         }
-        let execName = (appPath as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
-        let execPath = "\(appPath)/Contents/MacOS/\(execName)"
-        if enable && !isExecutable(execPath) {
-            return (false, "未找到已安装的 \(execName)。")
+        if enable && !isExecutable(spec.execPath) {
+            return (false, "未找到已安装的 \(spec.displayName)。")
         }
         let plist = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+            .appendingPathComponent("Library/LaunchAgents/\(spec.label).plist")
+        let preserveLiveProcess = (spec.label == "org.elden.EldenCenter" && EldenAppBundle.isHostedByCenter)
         do {
-            try updateUserAgent(label: label, execPath: execPath, plist: plist, enable: enable) {
+            try updateUserAgent(
+                label: spec.label,
+                execPath: spec.execPath,
+                extraArgs: spec.extraArgs,
+                plist: plist,
+                enable: enable,
+                preserveLiveProcess: preserveLiveProcess
+            ) {
                 runCapture("/bin/launchctl", $0, timeoutSec: 3)
             }
-            return (true, "已为 \(tool.displayName) \(enable ? "开启" : "关闭")登录自启。")
+            return (true, "已为 \(spec.displayName) \(enable ? "开启" : "关闭")登录自启。")
         } catch {
             return (false, error.localizedDescription)
         }
     }
 
     static func updateUserAgent(
-        label: String, execPath: String, plist: URL, enable: Bool,
+        label: String, execPath: String, extraArgs: [String] = [], plist: URL, enable: Bool,
+        preserveLiveProcess: Bool = false,
         launchctl: ([String]) -> (Int32, String)
     ) throws {
         let domain = "gui/\(getuid())"
@@ -481,7 +858,7 @@ enum ToolboxScanner {
         do {
             if enable {
                 let spec: [String: Any] = [
-                    "Label": label, "ProgramArguments": [execPath],
+                    "Label": label, "ProgramArguments": [execPath] + extraArgs,
                     "RunAtLoad": true, "KeepAlive": false, "LimitLoadToSessionType": "Aqua",
                 ]
                 let data = try PropertyListSerialization.data(fromPropertyList: spec, format: .xml, options: 0)
@@ -490,7 +867,9 @@ enum ToolboxScanner {
                 changedFile = true
                 try run(["enable", service])
                 changedOverride = wasDisabled
-                try run(loaded ? ["kickstart", "-k", service] : ["bootstrap", domain, plist.path])
+                if !preserveLiveProcess {
+                    try run(loaded ? ["kickstart", "-k", service] : ["bootstrap", domain, plist.path])
+                }
             } else {
                 try run(["disable", service])
                 changedOverride = !wasDisabled
@@ -498,7 +877,7 @@ enum ToolboxScanner {
                     try fm.removeItem(at: plist)
                     changedFile = true
                 }
-                if loaded { try run(["bootout", service]) }
+                if loaded && !preserveLiveProcess { try run(["bootout", service]) }
             }
         } catch let cause {
             var errors = [cause.localizedDescription]
@@ -539,6 +918,132 @@ enum ToolboxScanner {
         return rc == 0 ? (true, locked ? "已锁定当前屏幕方向。" : "已恢复自动旋转。") : (false, "写入旋转锁定配置失败。")
     }
 
+    /// Cleans up redundant standalone legacy apps & LaunchAgents once EldenStatus hosts workers.
+    /// Crucial macOS order: reset legacy TCC entries BEFORE deleting .app bundles to avoid OSStatus -10814 orphans.
+    static func cleanupLegacyStandaloneApps() -> LegacyCleanupResult {
+        let home = NSHomeDirectory()
+        let uid = getuid()
+        let fm = FileManager.default
+        var cleaned: [String] = []
+        var manualTcc: [String] = []
+
+        let centerInstalled = isExecutable("/Applications/EldenCenter.app/Contents/MacOS/EldenCenter")
+        let unlockHosted = isExecutable("/Applications/EldenCenter.app/Contents/Helpers/EldenUnlock")
+
+        let legacyKbApp = "/Applications/EldenKeyboard.app"
+        let legacyPadApp = "/Applications/EldenPad.app"
+        let legacyNestedPad = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
+        let legacyStatusApp = "/Applications/EldenStatus.app"
+        let legacyToolboxApp = "/Applications/EldenToolbox.app"
+        let legacyUnlockApp = "/Applications/EldenUnlock.app"
+        let legacyErhaiOsk = "/Applications/ErhaiOSK.app"
+        let legacyErhaiStatus = "/Applications/ErhaiStatus.app"
+        let userKbPlist = "\(home)/Library/LaunchAgents/org.elden.EldenKeyboard.plist"
+        let sysKbPlist = "/Library/LaunchAgents/org.elden.EldenKeyboard.plist"
+
+        func tryResetAll(bundleId: String, label: String) {
+            let (rc, _) = runCapture("/usr/bin/tccutil", ["reset", "All", bundleId], timeoutSec: 5.0)
+            if rc == 0 {
+                cleaned.append("\(label) 旧权限")
+            } else {
+                manualTcc.append(label)
+            }
+        }
+
+        // 1. Reset TCC BEFORE removing bundles so LaunchServices can still resolve their bundle IDs.
+        if fileExists(legacyKbApp) || fileExists(userKbPlist) || fileExists(sysKbPlist) || isProcessRunning(exactName: "EldenKeyboard") {
+            tryResetAll(bundleId: "org.elden.EldenKeyboard", label: "EldenKeyboard")
+        }
+        if fileExists(legacyPadApp) || fileExists(legacyNestedPad) {
+            tryResetAll(bundleId: "org.elden.EldenPad", label: "EldenPad")
+        }
+        if fileExists(legacyErhaiOsk) {
+            tryResetAll(bundleId: "org.erhai.osk", label: "ErhaiOSK")
+        }
+        if fileExists(legacyErhaiStatus) {
+            tryResetAll(bundleId: "org.erhai.status", label: "ErhaiStatus")
+        }
+        if centerInstalled {
+            if fileExists(legacyStatusApp) { tryResetAll(bundleId: "org.elden.EldenStatus", label: "EldenStatus") }
+            if fileExists(legacyToolboxApp) { tryResetAll(bundleId: "org.elden.EldenToolbox", label: "EldenToolbox") }
+            if unlockHosted && fileExists(legacyUnlockApp) { tryResetAll(bundleId: "org.elden.EldenUnlock", label: "EldenUnlock") }
+        }
+
+        // 2. Disable legacy LaunchAgents cleanly (Pitfall #59 BTM-safe: bootout + disable without unlinking plist)
+        //    and stop standalone legacy processes while preserving user keyboard preferences.
+        var agentsToDisable = ["org.elden.EldenKeyboard", "org.erhai.osk", "org.erhai.status"]
+        if centerInstalled { agentsToDisable.append("org.elden.EldenStatus") }
+        for label in agentsToDisable {
+            _ = runCapture("/bin/launchctl", ["bootout", "gui/\(uid)/\(label)"], timeoutSec: 5.0)
+            let (disRc, _) = runCapture("/bin/launchctl", ["disable", "gui/\(uid)/\(label)"], timeoutSec: 5.0)
+            if disRc == 0 && fileExists("\(home)/Library/LaunchAgents/\(label).plist") {
+                cleaned.append("\(label) 旧自启（已禁用）")
+            }
+        }
+        _ = runCapture("/usr/bin/pkill", ["-x", "EldenKeyboard"], timeoutSec: 3.0)
+        _ = runCapture("/usr/bin/pkill", ["-x", "EldenPad"], timeoutSec: 3.0)
+        if centerInstalled {
+            _ = runCapture("/usr/bin/pkill", ["-x", "EldenStatus"], timeoutSec: 3.0)
+        }
+
+        // 3. Remove redundant .app bundles (preserve ~/Library/Preferences/org.elden.EldenKeyboard.plist).
+        var removalCandidates = [legacyKbApp, legacyPadApp, legacyNestedPad, legacyErhaiOsk, legacyErhaiStatus]
+        if centerInstalled {
+            removalCandidates.append(contentsOf: [legacyStatusApp, legacyToolboxApp])
+            if unlockHosted { removalCandidates.append(legacyUnlockApp) }
+        }
+        var rootRemovals: [String] = []
+        for path in removalCandidates where fileExists(path) {
+            if (try? fm.removeItem(atPath: path)) != nil {
+                cleaned.append(URL(fileURLWithPath: path).lastPathComponent)
+            } else {
+                rootRemovals.append(path)
+            }
+        }
+        if !rootRemovals.isEmpty {
+            let quoted = rootRemovals.map { "'\($0)'" }.joined(separator: " ")
+            let (admOk, admOut) = runAdminScript(shellCommand: "rm -rf \(quoted)")
+            if admOk {
+                for p in rootRemovals { cleaned.append(URL(fileURLWithPath: p).lastPathComponent) }
+            } else {
+                return LegacyCleanupResult(
+                    ok: false,
+                    cleanedItems: cleaned,
+                    manualTccRemovals: manualTcc,
+                    message: "移除旧组件需要管理员权限：\(admOut)"
+                )
+            }
+        }
+
+        // 4. Ensure unified single-permission host & managed keyboard worker are active
+        //    WITHOUT force-killing an already-running EldenCenter (which is elden-center-ui's parent).
+        let hostAgent = centerInstalled ? "org.elden.EldenCenter" : "org.elden.EldenStatus"
+        let hostRunning = centerInstalled
+            ? isExecutableRunning(fullPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter")
+            : isProcessRunning(exactName: "EldenStatus")
+        if hostRunning {
+            DistributedNotificationCenter.default().postNotificationName(
+                Notification.Name("org.elden.EldenKeyboard.requestRestart"),
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+        } else {
+            _ = runCapture("/bin/launchctl", ["kickstart", "gui/\(uid)/\(hostAgent)"], timeoutSec: 5.0)
+        }
+
+        let summary = cleaned.isEmpty ? "未发现需要移除的旧组件文件。" : "已清理：\(cleaned.joined(separator: "、"))（已保留个人键盘设置）。"
+        if !manualTcc.isEmpty {
+            return LegacyCleanupResult(
+                ok: true,
+                cleanedItems: cleaned,
+                manualTccRemovals: manualTcc,
+                message: "\(summary) 以下旧权限记录需按引导手动点「-」移除：\(manualTcc.joined(separator: "、"))。"
+            )
+        }
+        return LegacyCleanupResult(ok: true, cleanedItems: cleaned, manualTccRemovals: [], message: summary)
+    }
+
     static func resetTccPermission(service: String, bundleId: String) -> (Bool, String) {
         let allowedServices: Set<String> = ["Accessibility", "ListenEvent", "AppleEvents", "Camera", "PostEvent"]
         guard allowedServices.contains(service),
@@ -557,6 +1062,42 @@ enum ToolboxScanner {
         }
         let detail = admOut.isEmpty ? out.trimmingCharacters(in: .whitespacesAndNewlines) : admOut
         return (false, detail.isEmpty ? "重置旧授权记录失败。" : detail)
+    }
+
+    static func isIdentityAutoHealedThisBoot(markerPath: String = "/Users/Shared/elden-identity-autohealed.json") -> Bool {
+        guard let raw = try? Data(contentsOf: URL(fileURLWithPath: markerPath)),
+              let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+              (obj["pending_reboot"] as? Bool) == true,
+              let markerBoot = obj["boot_session_uuid"] as? String, !markerBoot.isEmpty else {
+            return false
+        }
+        var size: Int = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return false }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &buf, &size, nil, 0) == 0 else { return false }
+        let curBoot = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+        return !curBoot.isEmpty && curBoot == markerBoot
+    }
+
+    static func resolveEnsureIdentityOtaPath(appBundleURL: URL = EldenAppBundle.url) -> String? {
+        let candidates = [
+            "/usr/local/bin/elden-ota",
+            appBundleURL.appendingPathComponent(ComponentPackage.resources + "/EldenOta/elden-ota").path,
+        ]
+        for path in candidates where isExecutable(path) {
+            let (_, helpOut) = runCapture(path, ["--help"], timeoutSec: 2.0)
+            if helpOut.contains("ensure-identity") {
+                return path
+            }
+        }
+        return nil
+    }
+
+    static func ensureDeviceIdentity(otaPath: String) -> (Bool, String) {
+        guard isExecutable(otaPath), !otaPath.contains("'") else {
+            return (false, "找不到支持 ensure-identity 的 elden-ota 工具，请先在「组件与自启」页更新工具箱组件。")
+        }
+        return runAdminScript(shellCommand: "'\(otaPath)' ensure-identity")
     }
 
     static func runAdminScript(shellCommand: String) -> (Bool, String) {

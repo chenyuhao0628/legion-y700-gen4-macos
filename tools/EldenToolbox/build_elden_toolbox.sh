@@ -39,9 +39,9 @@ mkdir -p "$OUT_DIR"
 if [ "$SKIP_TESTS" -eq 0 ]; then
   echo "==> [0/3] Running host unit tests (EldenToolbox permission & routing engine)..."
   swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" \
-    "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" \
-    "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/ToolboxScanner.swift" "$SCRIPT_DIR/tests/test_elden_toolbox.swift" \
-    -o "$OUT_DIR/test_elden_toolbox"
+    "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/../EldenPluginContract.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" \
+    "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/ToolboxScanner.swift" "$SCRIPT_DIR/DeviceConnect.swift" "$SCRIPT_DIR/tests/test_elden_toolbox.swift" \
+    -framework Security -o "$OUT_DIR/test_elden_toolbox"
   "$OUT_DIR/test_elden_toolbox"
 fi
 
@@ -50,9 +50,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "==> [1/3] Compiling EldenToolbox.app..."
 swiftc -parse-as-library -whole-module-optimization -target "$TARGET" -sdk "$SDK" -O \
-  "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" \
-  "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/ToolboxScanner.swift" "$SCRIPT_DIR/EldenToolboxApp.swift" \
-  -framework AppKit -framework SwiftUI -framework Foundation \
+  "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/../EldenPluginContract.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" \
+  "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/ToolboxScanner.swift" "$SCRIPT_DIR/DeviceConnect.swift" "$SCRIPT_DIR/EldenToolboxApp.swift" \
+  -framework AppKit -framework SwiftUI -framework Foundation -framework Security \
   -o "$APP/Contents/MacOS/EldenToolbox"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -85,7 +85,29 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>确认安装系统更新后，在终端中显示进度。</string>
+    <string>在确认安装系统更新时请求管理员授权写入启动区，以及弹出重启确认。</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Elden 插件与主题包</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleTypeExtensions</key><array><string>eldenpack</string></array>
+            <key>LSItemContentTypes</key><array><string>org.elden.pack</string></array>
+            <key>LSHandlerRank</key><string>Alternate</string>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.elden.pack</string>
+            <key>UTTypeDescription</key><string>Elden 插件与主题包</string>
+            <key>UTTypeConformsTo</key><array><string>public.zip-archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>eldenpack</string></array>
+            </dict>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST

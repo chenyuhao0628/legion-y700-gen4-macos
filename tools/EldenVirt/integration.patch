@@ -1,8 +1,8 @@
 diff --git a/boot/darwin/DarwinLoader.c b/boot/darwin/DarwinLoader.c
-index c907d8379..ebd2e3b45 100644
+index 1344d6020..463ba0fb7 100644
 --- a/boot/darwin/DarwinLoader.c
 +++ b/boot/darwin/DarwinLoader.c
-@@ -295,6 +295,9 @@ DarwinLoaderBoot(
+@@ -312,6 +312,9 @@ TryBundle:
      // The fuel gauge the AP reads itself where OPLUS's overlay describes one (its EU boards); ErhaiPower reads it.
      em_u32 gauge = 0;
      const BOOLEAN hasGauge = em_find_i2c_device(mHandoff->fdt, EM_MAX_FDT_SIZE, "oplus,bq27z561-battery", &gauge);
@@ -12,7 +12,7 @@ index c907d8379..ebd2e3b45 100644
      if (!darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-base",
                                          (const UINT8 *)&memLayout.dram_base, sizeof(memLayout.dram_base)) ||
          !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-size",
-@@ -308,7 +311,11 @@ DarwinLoaderBoot(
+@@ -325,7 +328,11 @@ TryBundle:
          !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-outside",
                                          (const UINT8 *)outside_runs, sizeof(outside_runs)) ||
          (hasGauge && !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "erhai-battery-gauge",
@@ -83,6 +83,28 @@ index d3e0b5934..c0d0ea96d 100644
  // Apply the fd_map() policy (tests/boot/memory_oracle.py) to a base UEFI descriptor table,
  // returning the dynamic UEFI regions and the EFI-reclaimable outside RAM runs.
  // Returns 1 on success.
+diff --git a/firmware/boot-manager/ErhaiGuardStore.h b/firmware/boot-manager/ErhaiGuardStore.h
+index 1e909b38f..863b72e55 100644
+--- a/firmware/boot-manager/ErhaiGuardStore.h
++++ b/firmware/boot-manager/ErhaiGuardStore.h
+@@ -107,7 +107,7 @@ ErhaiGuardHasLastOsSlot(EFI_BLOCK_IO_PROTOCOL *Block)
+ }
+
+ /* Read the remembered last-started OS from macos_nvram slot 2 (0 when absent/uninitialized/corrupt). */
+-STATIC boot_guard_u8
++STATIC inline boot_guard_u8
+ ErhaiLastOsRead(VOID)
+ {
+     struct boot_guard_io Io;
+@@ -127,7 +127,7 @@ ErhaiLastOsRead(VOID)
+ }
+
+ /* Persist the started OS to macos_nvram slot 2; skips redundant writes when unchanged. */
+-STATIC EFI_STATUS
++STATIC inline EFI_STATUS
+ ErhaiLastOsWrite(boot_guard_u8 Os)
+ {
+     if (!boot_last_os_is_valid_id(Os)) {
 diff --git a/tests/boot/test_dynamic_memory.c b/tests/boot/test_dynamic_memory.c
 index f353b7889..7147e309d 100644
 --- a/tests/boot/test_dynamic_memory.c
@@ -128,7 +150,7 @@ diff --git a/tests/boot/test_dynamic_memory.py b/tests/boot/test_dynamic_memory.
 index 730d9ad9c..5fdbad3aa 100644
 --- a/tests/boot/test_dynamic_memory.py
 +++ b/tests/boot/test_dynamic_memory.py
-@@ -226,6 +226,27 @@ def tree(node_status=b'okay\0', compatible=b'oplus,bq27z561-battery\0', reg=0x55
+@@ -226,6 +226,27 @@ class DynamicMemoryTest(unittest.TestCase):
          path.write_bytes(tree()[:-24])
          self.assertEqual(self.run_find_i2c(path), 'none')
 
@@ -157,7 +179,7 @@ index 730d9ad9c..5fdbad3aa 100644
          self.assert_matches_python_oracle(LIVE_16G)
 
 diff --git a/tools/build b/tools/build
-index 72d4504ac..8ff2ecf5b 100755
+index 070e7e8b9..0932f9282 100755
 --- a/tools/build
 +++ b/tools/build
 @@ -388,6 +388,7 @@ SHARED_DRIVERS = {
@@ -168,7 +190,7 @@ index 72d4504ac..8ff2ecf5b 100755
      'dp': (lambda: extra_version('dp'), ['Sm8750Dp']),
      'camera': (lambda: extra_version('camera'), ['Sm8750Camera']),
  }
-@@ -1468,7 +1469,7 @@ def main():
+@@ -1478,7 +1479,7 @@ def main():
      layouts = layout_mod['LAYOUTS']
      presets = sorted(layout_mod['DISK_PRESETS'])
      parser = argparse.ArgumentParser(description=__doc__, parents=[selection])
@@ -177,7 +199,7 @@ index 72d4504ac..8ff2ecf5b 100755
      parser.add_argument('--output', type=Path, required=True, help='new or empty build directory')
      parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')
      parser.add_argument('--reset-after', type=int, metavar='SECONDS',
-@@ -1605,9 +1606,9 @@ def _dispatch(args, output, inputs, mode, data_size):
+@@ -1615,9 +1616,9 @@ def _dispatch(args, output, inputs, mode, data_size):
      if args.target == 'kernel-update':
          update_kernel(output, inputs)
          return
@@ -191,10 +213,10 @@ index 72d4504ac..8ff2ecf5b 100755
      if args.target in ('utilities', 'desktop'):
          output.mkdir(parents=True, exist_ok=True)
 diff --git a/tools/build-support/audio.py b/tools/build-support/audio.py
-index 228e6a1f4..15cd15563 100644
+index bccd203f9..024c5d737 100644
 --- a/tools/build-support/audio.py
 +++ b/tools/build-support/audio.py
-@@ -28,6 +28,7 @@
+@@ -29,6 +29,7 @@ DRIVER_GROUP_FUNCTIONS = {
      'sensors': ('sensors_driver',),
      'thermal': ('thermal_driver',),
      'torch': ('extra_driver',),
@@ -203,22 +225,22 @@ index 228e6a1f4..15cd15563 100644
      'camera': ('extra_driver',),
      'wifi': (),
 diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
-index 016ebff70..405b95527 100644
+index 909491208..273d1ca18 100644
 --- a/tools/build-support/desktop.py
 +++ b/tools/build-support/desktop.py
-@@ -54,6 +54,7 @@
+@@ -56,6 +56,7 @@ DRIVER_UTILITIES = {
      'Sm8750Camera': ('Applications/ErhaiCamera.app/', 'usr/local/bin/erhai-camera',
                       'usr/local/libexec/ErhaiCameraExtension.systemextension/', 'Library/LaunchDaemons/org.erhai.camera.extension.plist'),
      'Sm8750Torch': ('usr/local/bin/erhai-torch',),
 +    'Sm8750Gunyah': ('usr/local/bin/erhai-virt',),
      'ErhaiKeyboard': ('usr/local/libexec/erhai-cover', 'Library/LaunchAgents/org.erhai.cover.plist'),
      'ErhaiPenCharger': ('usr/local/bin/erhai-pen', 'Applications/ErhaiPen.app/', 'Library/LaunchAgents/org.erhai.pen.plist'),
- }
+     'ErhaiAudio': ('Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/',),
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index c346a6c35..241dd7342 100644
+index e6f859c81..32d014f3d 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
-@@ -344,7 +344,7 @@ def sensors_driver():
+@@ -349,7 +349,7 @@ def sensors_driver():
 
 
  def extra_driver(name):
@@ -227,7 +249,7 @@ index c346a6c35..241dd7342 100644
          run(sys.executable, DRIVERS / 'soc' / name / 'compile.py')
          return
      camera = DRIVERS / 'soc/camera'
-@@ -402,7 +402,7 @@ def run_group(name):
+@@ -410,7 +410,7 @@ def run_group(name):
          sensors_driver()
      elif name == 'bluetooth':
          bluetooth_driver()
@@ -237,10 +259,10 @@ index c346a6c35..241dd7342 100644
      else:
          raise ValueError(f'Unknown driver group: {name}')
 diff --git a/tools/build-support/utilities.py b/tools/build-support/utilities.py
-index fac2e6b30..a190d2eac 100644
+index 9f7607015..c1664d9af 100644
 --- a/tools/build-support/utilities.py
 +++ b/tools/build-support/utilities.py
-@@ -15,7 +15,7 @@
+@@ -15,7 +15,7 @@ import tomllib
  import zipfile
 
  PROJECT = Path(__file__).resolve().parents[2]
@@ -249,19 +271,19 @@ index fac2e6b30..a190d2eac 100644
              'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
              'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', 'Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen',
              'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
-@@ -105,9 +105,10 @@ def version():
+@@ -110,9 +110,10 @@ def version():
          PROJECT / 'boot/guard/boot_guard.h',
          PROJECT / 'tools/boot-switch/boot-switch.c',
          PROJECT / 'tools/boot-switch/build.py',
--        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service')),
-+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'virt', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service')),
+-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
++        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'virt', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
          PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
          PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
 +        PROJECT / 'drivers/soc/virt/Sm8750GunyahClient.h',
          *pc['sources'](PROJECT / 'drivers/soc/camera', '*.h', recursive=False),
          # The video service's Info.plist is the video driver's decoder list, built from its sources.
          PROJECT / 'drivers/soc/video',
-@@ -128,6 +129,7 @@ def _container_compile():
+@@ -133,6 +134,7 @@ def _container_compile():
          ('gop-shot', 'gop-shot', ('gop-shot.c', 'Decompress.m'),
           ('CoreFoundation', 'CoreGraphics', 'ImageIO', 'Foundation', 'Metal')),
          ('erhai-torch', 'torch', ('erhai-torch.c',), ('CoreFoundation', 'IOKit')),
@@ -269,7 +291,7 @@ index fac2e6b30..a190d2eac 100644
          ('erhai-pen', 'stylus', ('erhai-pen.c',), ('CoreFoundation', 'IOKit')),
          ('erhai-bench', 'bench', ('erhai-bench.c',), ('CoreFoundation', 'CoreGraphics', 'IOKit')),
          ('erhai-panel-rate', 'panel-rate', ('erhai-panel-rate.c',), ('CoreFoundation', 'CoreGraphics', 'ColorSync', 'IOKit')),
-@@ -138,7 +140,8 @@ def _container_compile():
+@@ -143,7 +145,8 @@ def _container_compile():
          for src, obj in zip(src_files, objects):
              subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
                              *(['-fobjc-arc'] if src.endswith('.m') else []),

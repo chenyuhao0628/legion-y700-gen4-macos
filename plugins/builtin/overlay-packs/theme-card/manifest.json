@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.overlay.theme.card",
+  "name": "居中卡片",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "屏幕中央醒目磨砂卡片，适合旋转与模式切换提示。",
+  "kind": "theme_pack",
+  "slot": "overlay.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

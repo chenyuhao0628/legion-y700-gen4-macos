@@ -1,0 +1,15 @@
+{
+  "id": "com.elden.example.python-minimal-card",
+  "name": "极简卡片模板 (Python)",
+  "version": "1.0.0",
+  "author": "Elden Community",
+  "description": "50 行零依赖 Python 3 插件模板，展示最精简的 Broker 握手与声明式卡片交互。",
+  "entrypoint": "plugin.py",
+  "capabilities": [
+    "telemetry.read",
+    "ui.card",
+    "ui.overlay"
+  ],
+  "min_host_version": "2.4.0",
+  "ui_placement": "plugins_page"
+}

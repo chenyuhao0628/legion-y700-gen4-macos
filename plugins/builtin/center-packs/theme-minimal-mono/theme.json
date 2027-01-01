@@ -1,0 +1,86 @@
+{
+  "id": "org.elden.builtin.center.theme.minimal_mono",
+  "name": "极简黑白",
+  "description": "高对比度纯色黑白卡片与利落细边框，信息一目了然。",
+  "material": "solid",
+  "card_corner_radius": 10,
+  "card_opacity": 0.94,
+  "card_border_width": 0.8,
+  "default_density": "compact",
+  "light": {
+    "panel_tint": {
+      "r": 0.95,
+      "g": 0.95,
+      "b": 0.95,
+      "a": 0.96
+    },
+    "card_fill": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.96
+    },
+    "card_border": {
+      "r": 0.0,
+      "g": 0.0,
+      "b": 0.0,
+      "a": 0.18
+    },
+    "accent_color": {
+      "r": 0.1,
+      "g": 0.1,
+      "b": 0.1,
+      "a": 1.0
+    },
+    "primary_text": {
+      "r": 0.05,
+      "g": 0.05,
+      "b": 0.05,
+      "a": 1.0
+    },
+    "secondary_text": {
+      "r": 0.35,
+      "g": 0.35,
+      "b": 0.35,
+      "a": 1.0
+    }
+  },
+  "dark": {
+    "panel_tint": {
+      "r": 0.06,
+      "g": 0.06,
+      "b": 0.06,
+      "a": 0.96
+    },
+    "card_fill": {
+      "r": 0.12,
+      "g": 0.12,
+      "b": 0.12,
+      "a": 0.96
+    },
+    "card_border": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0,
+      "a": 0.22
+    },
+    "accent_color": {
+      "r": 0.95,
+      "g": 0.95,
+      "b": 0.95,
+      "a": 1.0
+    },
+    "primary_text": {
+      "r": 0.98,
+      "g": 0.98,
+      "b": 0.98,
+      "a": 1.0
+    },
+    "secondary_text": {
+      "r": 0.68,
+      "g": 0.68,
+      "b": 0.68,
+      "a": 1.0
+    }
+  }
+}

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+import CoreGraphics
+import Foundation
+
 // Called only for devices advertising a keyboard HID collection.
 func isExternalKeyboard(transport: String, product: String, vendor: Int, device: Int) -> Bool {
     // The touch injector itself advertises a USB keyboard.
@@ -14,7 +17,7 @@ struct FocusPolicy<Element: Equatable> {
     enum Action { case show, hide, none }
     private var current: Element?
     private var dismissed: Element?
-    private var automatic = false
+    private(set) var automatic = false
     private var missed = 0
     private var timeouts = 0
 
@@ -31,6 +34,12 @@ struct FocusPolicy<Element: Equatable> {
     mutating func manualHide() {
         dismissed = current
         automatic = false
+    }
+    func isDismissed(_ element: Element) -> Bool {
+        dismissed == element
+    }
+    mutating func clearDismissedForRetap() {
+        dismissed = nil
     }
     mutating func suspendAutomatic() -> Action {
         let close = automatic
@@ -66,6 +75,91 @@ struct FocusPolicy<Element: Equatable> {
         guard !visible, dismissed != field else { return .none }
         automatic = true
         return .show
+    }
+}
+
+// Only a short press followed by release can dismiss a retained chat editor.
+struct EditorTap {
+    private var down: CGPoint?
+    mutating func start(_ point: CGPoint) { down = point }
+    mutating func cancel() { down = nil }
+    mutating func moved(_ point: CGPoint) {
+        if let down, hypot(point.x-down.x, point.y-down.y) > 12 { cancel() }
+    }
+    mutating func finish(_ point: CGPoint) -> Bool {
+        moved(point)
+        defer { cancel() }
+        return down != nil
+    }
+}
+
+/// Evaluates whether a screen click point belongs to the focused editor.
+/// Uses the element's AX frame (expanded by `margin`) when available, and otherwise falls back
+/// to an explicit AX hit-test callback. Never treats an unresolvable frame as a hit.
+func matchesRetapPoint(_ pt: CGPoint, frame: CGRect?, margin: CGFloat = 10, fallbackHit: () -> Bool) -> Bool {
+    if let rect = frame {
+        return rect.insetBy(dx: -margin, dy: -margin).contains(pt)
+    }
+    return fallbackHit()
+}
+
+/// Tracks pending clicks on a manually dismissed editor using monotonic sequence numbers
+/// and completion-time expiry validation so stale async AX probes never consume a newer click
+/// or reopen the keyboard after expiry.
+struct RetapTracker<Element: Equatable> {
+    struct Candidate: Equatable, Sendable {
+        let seq: UInt64
+        let point: CGPoint
+        let expiresAt: TimeInterval
+    }
+
+    private(set) var nextSeq: UInt64 = 0
+    private(set) var pending: Candidate?
+
+    @discardableResult
+    mutating func recordClick(at point: CGPoint, now: TimeInterval, ttl: TimeInterval = 0.35) -> Candidate {
+        nextSeq &+= 1
+        let candidate = Candidate(seq: nextSeq, point: point, expiresAt: now + ttl)
+        pending = candidate
+        return candidate
+    }
+
+    mutating func clear() {
+        pending = nil
+    }
+
+    /// Returns the active unexpired candidate to feed into an async AX probe, clearing if expired.
+    mutating func activeCandidate(now: TimeInterval) -> Candidate? {
+        guard let candidate = pending else { return nil }
+        if now > candidate.expiresAt {
+            pending = nil
+            return nil
+        }
+        return candidate
+    }
+
+    // A missing frame and a failed hit test do not prove an outside tap.
+    mutating func consumeOutside(_ candidate: Candidate, now: TimeInterval) -> Bool {
+        guard activeCandidate(now: now)?.seq == candidate.seq else { return false }
+        clear()
+        return true
+    }
+
+    /// Validates an async probe result on the main actor before clearing dismissed state.
+    /// Re-verifies sequence match, expiry, hit confirmation, and dismissed element identity.
+    /// Never clears a newer pending click when an older probe completes late.
+    mutating func consumeIfValid(candidate: Candidate, hitEditor: Bool, sampled: Element,
+                                 policy: FocusPolicy<Element>, now: TimeInterval) -> Bool {
+        guard let current = pending, current.seq == candidate.seq else { return false }
+        if now > current.expiresAt {
+            pending = nil
+            return false
+        }
+        guard hitEditor else { return false }
+        // Once an automatic editor was hit, a later frame change cannot turn it into an outside tap.
+        let reopen = policy.isDismissed(sampled)
+        if policy.automatic || reopen { pending = nil }
+        return reopen
     }
 }
 

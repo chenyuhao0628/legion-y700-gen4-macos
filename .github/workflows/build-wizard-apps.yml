@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v1.0.5-elden) to upload built apps to"
+        description: "Optional existing GitHub Release tag (e.g. v1.0.6-elden) to upload built apps to"
         required: false
         default: ""
   push:
@@ -45,7 +45,7 @@ jobs:
           cp -R .agents/skills/elden-installer "$REPO_DST/.agents/skills/"
           cp docs/AI_AGENT_PLAYBOOK.md docs/THIRD_PARTY_ANDROID_PORTS.md docs/FIRST_INSTALL.md docs/MULTI_OS_GUIDE.zh.md docs/TROUBLESHOOTING.md "$REPO_DST/docs/"
           mkdir -p "$REPO_DST/patches" "$REPO_DST/tools/EldenOta"
-          cp -R patches/v1.0.0-elden "$REPO_DST/patches/"
+          cp -R patches/v1.1.0-elden "$REPO_DST/patches/"
           cp tools/EldenOta/elden-self-update.py "$REPO_DST/tools/EldenOta/"
           bash tools/EldenOta/build_elden_ota.sh --out "$REPO_DST/tools/EldenOta"
           bash tools/EldenStatus/build_elden_status.sh --out "$RUNNER_TEMP/status"

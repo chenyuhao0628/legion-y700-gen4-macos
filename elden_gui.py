@@ -86,41 +86,9 @@ def get_bundled_aosp_key_status() -> dict[str, Any]:
 
 
 classify_boot_image_content = backup.classify_boot_image_content
-
-
-def find_local_stock_android_boot(work_dir: Path, *, exclude: Path | None = None) -> Path | None:
-    """Search local backup directories for an intact stock Android boot_a/b.img (~96 MiB)."""
-    excl = exclude.resolve() if exclude and exclude.exists() else None
-    roots = [
-        work_dir / "backups",
-        REPO_ROOT.parent / "elden-9008",
-        REPO_ROOT.parent / "elden-9008/stage2b",
-        Path.home() / "Downloads",
-        Path.home() / "Desktop",
-    ]
-    seen: set[Path] = set()
-    for root in roots:
-        if not root.is_dir():
-            continue
-        patterns = ("boot*.img", "*boot_a*.img", "*boot_b*.img", "*stock*boot*.img")
-        for pat in patterns:
-            for cand in list(root.glob(pat)) + list(root.glob(f"*/{pat}")):
-                if not cand.is_file():
-                    continue
-                rc = cand.resolve()
-                if rc in seen or (excl is not None and rc == excl):
-                    continue
-                seen.add(rc)
-                try:
-                    sz = rc.stat().st_size
-                    if not (32 * 1024 * 1024 <= sz <= 110 * 1024 * 1024):
-                        continue
-                except OSError:
-                    continue
-                cls = classify_boot_image_content(rc)
-                if cls["kind"] == "stock_android":
-                    return rc
-    return None
+find_local_stock_android_boot = backup.find_local_stock_android_boot
+_find_local_testkey_abl = backup._find_local_testkey_abl
+inspect_files_oem_resign_helper = backup.inspect_files_oem_resign_helper
 
 
 def scan_rom_directory(dir_path: Path, *, slot: str = "a") -> dict[str, Any]:
@@ -279,166 +247,7 @@ def clean_wizard_cache(work_dir: Path) -> dict[str, Any]:
 
 
 def _load_script_mod(name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / filename)
-    if not spec or not spec.loader:
-        raise RuntimeError(f"Cannot load {filename}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _find_local_testkey_abl(search_dirs: list[Path]) -> Path | None:
-    """Locate a verified AOSP-testkey abl (pubkey 2597c218...) in common user folders, regardless of filename."""
-    diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
-    seen: set[Path] = set()
-    skip_tokens = ("firehose", "devprg", "xbl", "vbmeta", "dtbo", "boot", "recovery", "persist", "gpt_")
-
-    def _iter_candidates(base: Path) -> list[Path]:
-        raw_files: list[Path] = []
-        try:
-            for item in sorted(base.iterdir()):
-                if item.is_file():
-                    raw_files.append(item)
-                elif item.is_dir() and not item.name.startswith("."):
-                    try:
-                        for sub in sorted(item.iterdir()):
-                            if sub.is_file():
-                                raw_files.append(sub)
-                    except OSError:
-                        continue
-        except OSError:
-            return []
-        preferred: list[Path] = []
-        fallback: list[Path] = []
-        for f in raw_files:
-            ln = f.name.lower()
-            if ln.endswith(".x") or any(tok in ln for tok in skip_tokens):
-                continue
-            if not ln.endswith((".elf", ".img", ".bin", ".mbn", ".melf")):
-                continue
-            try:
-                sz = f.stat().st_size
-                if not (64 * 1024 <= sz <= 8 * 1024 * 1024):
-                    continue
-                with f.open("rb") as fh:
-                    magic = fh.read(4)
-                if magic != b"\x7fELF" and magic[:2] != b"MZ":
-                    continue
-            except OSError:
-                continue
-            if "abl" in ln:
-                preferred.append(f)
-            else:
-                fallback.append(f)
-        return preferred + fallback
-
-    for base in search_dirs:
-        if not base or not base.is_dir():
-            continue
-        for cand in _iter_candidates(base):
-            rc = cand.resolve()
-            if rc in seen:
-                continue
-            seen.add(rc)
-            try:
-                info = diag_mod.inspect_abl_image(cand)
-                if info.get("linuxloader_found") and info.get("avb_key_sha1") == keys.AOSP_TESTKEY_PUB_SHA1:
-                    return cand
-            except Exception:
-                continue
-    return None
-
-
-def inspect_files_oem_resign_helper(
-    stock_boot: Path,
-    *,
-    slot: str,
-    work_dir: Path,
-    firehose_path: str = "",
-    stock_vbmeta_raw: str = "",
-    testkey_abl_raw: str = "",
-) -> dict[str, Any]:
-    """Resolve and validate vbmeta_{slot} and AOSP-testkey abl.elf for .259/.358 zero-downgrade resign."""
-    vb_path = Path(stock_vbmeta_raw).expanduser() if stock_vbmeta_raw else None
-    if not (vb_path and vb_path.is_file()):
-        meta_p = stock_boot.parent / "backup_meta.json"
-        if meta_p.is_file():
-            try:
-                m = json.loads(meta_p.read_text(encoding="utf-8"))
-                cand = Path(m.get("stock_vbmeta", ""))
-                if cand.is_file():
-                    vb_path = cand
-            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
-                print(f"[WARN] 读取 {meta_p} 失败（已回退目录搜索 vbmeta）：{exc}", file=sys.stderr)
-        if not (vb_path and vb_path.is_file()):
-            for nm in (f"vbmeta_{slot}.img", "vbmeta_a.img", "vbmeta.img"):
-                c = stock_boot.parent / nm
-                if c.is_file():
-                    vb_path = c
-                    break
-
-    abl_path = Path(testkey_abl_raw).expanduser() if testkey_abl_raw else None
-    auto_abl: Path | None = None
-    if not (abl_path and abl_path.is_file()):
-        dirs = [stock_boot.parent, work_dir]
-        if firehose_path:
-            dirs.insert(0, Path(firehose_path).expanduser().parent)
-        auto_abl = _find_local_testkey_abl(dirs)
-        if auto_abl is not None:
-            abl_path = auto_abl
-
-    abl_ok = False
-    abl_msg = ""
-    if abl_path and abl_path.is_file():
-        try:
-            diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
-            info = diag_mod.inspect_abl_image(abl_path)
-            key_sha1 = info.get("avb_key_sha1")
-            ln = abl_path.name.lower()
-            if info.get("linuxloader_found") and key_sha1 == keys.AOSP_TESTKEY_PUB_SHA1:
-                abl_ok = True
-                abl_msg = f"绿锁引导核验通过（{abl_path.name} · AOSP testkey {keys.AOSP_TESTKEY_PUB_SHA1[:12]}…）"
-            elif ln.endswith(".x"):
-                abl_msg = (
-                    "所选文件是联想加密的 .x 固件，不能直接改名使用；"
-                    "请选用未加密的旧版 .073/.096/.138 绿锁 abl.elf / abl.img（约 1 MB）。"
-                )
-            elif not info.get("linuxloader_found"):
-                if (
-                    "firehose" in ln
-                    or "devprg" in ln
-                    or str(info.get("sha256") or "").startswith("a3899380")
-                ):
-                    abl_msg = (
-                        "你选成了 9008 线刷协议引导（prog_firehose_ddr.elf / xbl_s_devprg_ns.melf），它不是开机引导 abl！"
-                        "请改选旧版 .073/.096/.138 的 1 MB 绿锁 abl.elf / abl.img。"
-                    )
-                else:
-                    abl_msg = (
-                        f"所选文件（{abl_path.name}）不是有效的安卓启动引导（未找到 LinuxLoader，"
-                        "可能选成了 9008 Firehose 或加密文件）；请改选旧版 .073/.096/.138 的 1 MB abl.elf / abl.img。"
-                    )
-            elif key_sha1 == getattr(diag_mod, "LENOVO_OEM_KEY_SHA1", "8fcb864f11f53ed11284615fb67685522085d3a2"):
-                abl_msg = (
-                    f"所选 {abl_path.name} 是新版 .259/.358 联想正式签名 abl（公钥 {key_sha1[:12]}…），"
-                    "不能用于绿锁替换；请改选旧版 .073/.096/.138 的 AOSP testkey 版 abl.elf / abl.img。"
-                )
-            else:
-                abl_msg = (
-                    f"所选 {abl_path.name} 不是旧版绿锁引导（公钥={key_sha1 or '未知'}，"
-                    f"需要 .073/.096/.138 的 AOSP testkey 版 abl.elf / abl.img）"
-                )
-        except Exception as exc:
-            abl_msg = f"abl 校验失败：{exc}"
-
-    return {
-        "needed": True,
-        "stock_vbmeta": str(vb_path) if (vb_path and vb_path.is_file()) else "",
-        "testkey_abl": str(abl_path) if (abl_path and abl_path.is_file()) else "",
-        "auto_found_abl": str(auto_abl) if auto_abl else "",
-        "abl_ok": abl_ok,
-        "abl_msg": abl_msg,
-    }
+    return backup._load_script_mod(name, filename)
 
 
 def compute_layout_preview(
@@ -633,6 +442,7 @@ class JobRecord:
         self.out_dir = ""
         self.gpt_digest = ""
         self.slot_scan = None
+        self.shared_data_repair = False
         self.cancelled = False
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
@@ -733,6 +543,7 @@ class WizardController:
                 self.state.firehose_path = str(fh)
         self.jobs: dict[str, JobRecord] = {}
         self.active_job_id: str | None = None
+        self.last_inspect: dict[str, Any] | None = None
         self.win_driver_switched_from_com: bool = False
         self.lock = threading.Lock()
 
@@ -845,12 +656,16 @@ class WizardController:
                     out["fw"] = {"ok": False, "error": msg[0]}
             else:
                 out["fw"] = {"ok": False, "error": f"找不到目录：{p}"}
+        with self.lock:
+            self.last_inspect = out
         return out
 
     def start_job(self, action: str, cfg: dict[str, Any]) -> str:
         uses_loader = action in ("backup_9008", "tablet_installer", "pc_install", "restore_android",
                                  "preview_clean_gpt", "clean_gpt", "preview_clean_slot", "clean_slot",
-                                 "preview_reset_boot_guard", "reset_boot_guard")
+                                 "preview_reset_boot_guard", "reset_boot_guard",
+                                 "preview_repair_shared_data", "repair_shared_data",
+                                 "preview_upgrade_stage0", "upgrade_stage0")
         if uses_loader and "firehose_path" in cfg:
             loader = str(cfg.get("firehose_path") or "").strip()
             if loader:
@@ -895,6 +710,10 @@ class WizardController:
                 self._exec_clean_gpt(job, cfg, dry_run=dry_run)
             elif job.action in ("preview_reset_boot_guard", "reset_boot_guard"):
                 self._exec_reset_boot_guard(job, cfg, dry_run=dry_run)
+            elif job.action in ("preview_repair_shared_data", "repair_shared_data"):
+                self._exec_repair_shared_data(job, cfg, dry_run=dry_run)
+            elif job.action in ("preview_upgrade_stage0", "upgrade_stage0"):
+                self._exec_upgrade_stage0(job, cfg, dry_run=dry_run)
             elif job.action == "tablet_installer":
                 self._exec_tablet_installer(job, cfg, dry_run=dry_run)
             elif job.action == "pc_install":
@@ -944,8 +763,15 @@ class WizardController:
         if not dry_run and meta.get("partition_overlap"):
             job.summary = backup.OVERLAP_NOTICE
             job.log(job.summary)
+        elif not dry_run and meta.get("lun0_range_error"):
+            job.summary = backup.LUN0_RANGE_NOTICE
+            job.log(f"{backup.LUN0_RANGE_NOTICE}（原始检测：{meta['lun0_range_error']}）")
         elif not dry_run and meta.get("shared_data_repair"):
-            job.summary = f"已备份当前 {self.state.slot.upper()} 槽和 GPT。检测到旧共享分区类型，修复副本位于 {meta['shared_data_repair']}，原备份未改动。"
+            job.shared_data_repair = True
+            job.summary = (
+                f"已备份当前 {self.state.slot.upper()} 槽和 GPT。检测到旧版 0700 共享分区类型（会导致切安卓崩溃），"
+                "可点击下方「一键无损修复旧版共享盘」5 秒修复（原备份未改动）。"
+            )
         else:
             job.summary = "已预览只读备份步骤。" if dry_run else f"已备份当前 {self.state.slot.upper()} 槽引导和分区表，文件已填入表单。{bdir}"
 
@@ -1093,6 +919,186 @@ class WizardController:
             "现在开机菜单可直接点选 macOS 进入系统（所有系统与个人文件均完好保留）。"
         )
 
+    def _exec_repair_shared_data(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        import elden_gpt_carve as gpt
+        import elden_restore
+
+        if dry_run:
+            job.summary = "预演流程：只读备份 LUN0 主尾表，核验是否存在旧版 0700 共享盘，仅改 16 字节类型 GUID 后写回 44 KiB GPT、逐字节回读并自动重启。"
+            job.log(job.summary)
+            return
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=False)
+        qdl = _resolve_qdl_executable()
+        if job.action == "preview_repair_shared_data":
+            folder = backup.new_backup_dir(self.work_dir)
+            job.out_dir = str(folder)
+            job.log(f"共享盘修复诊断备份：{folder}")
+            job.set_progress(25, "正在只读备份本机 LUN0 主表与尾表…")
+            primary, tail = backup.read_lun0_pair(folder, fh, qdl, job.run_subproc)
+            job.set_progress(70, "正在核验旧版 0700 shared_data 冲突与原厂保护区…")
+            gpt.repair_shared_data_gpt_pair(primary, tail)
+            info = gpt.inspect_lun0_gpt(primary)
+            shared = next(p for p in info["partitions"] if p["name"] == "shared_data")
+            shared_gib = shared["num_sectors"] * gpt.SECTOR_SIZE / (1 << 30)
+            job.gpt_digest = hashlib.sha256(primary + tail).hexdigest()
+            job.summary = (
+                f"本机 {info['sku_guess']}，检测到旧版 0700 共享分区 sda{shared['number']}（shared_data，{shared_gib:.1f} GiB）。"
+                "本次仅修正该分区 16 字节 Type GUID 并写回 44 KiB GPT，原厂保护区 sda1..sda15、boot 与双系统数据完全不动，完成后自动重启。"
+            )
+            return
+
+        preview = self.jobs.get(cfg.get("preview_id"))
+        if (cfg.get("confirm_flash") is not True
+                or not preview or preview.action != "preview_repair_shared_data" or preview.status != "done"
+                or not preview.gpt_digest):
+            raise ValueError("请先只读检测本机分区表，确认存在旧版 0700 共享盘后再修复。")
+        folder = Path(preview.out_dir)
+        job.out_dir = str(folder)
+        primary = (folder / "gpt_main0.bin").read_bytes()
+        tail = (folder / "gpt_backup0.bin").read_bytes()
+        if hashlib.sha256(primary + tail).hexdigest() != preview.gpt_digest:
+            raise ValueError("原始分区表备份已变化，请返回重新读取。")
+        job.log(f"共享盘修复诊断备份：{folder}")
+        job.set_progress(30, "正在生成 44 KiB 修复分区表并校验红线…")
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix="repair-shared-") as tmp:
+            xml = elden_restore.stage_repair_shared_data(Path(tmp), primary, tail)
+            job.set_progress(60, "正在空跑校验、写前复核主尾表并写回 44 KiB 修复分区表…")
+            elden_restore.execute_plan(
+                xml, config=DEFAULT_CONFIG, qdl=qdl, firehose=fh, serial="", flash=True,
+                run=job.run_subproc, clean_source=(primary, tail), keep_in_edl=False,
+            )
+        self.update_state({"gpt_main0": "", "gpt_backup0": ""})
+        job.summary = (
+            "已完成旧版 0700 共享盘无损修复并通过 44 KiB SHA-256 回读校验，平板正在自动重启！"
+            "原厂保护区与双系统数据均完好保留，现在可正常切回安卓不再触发 remoteproc-spss CrashDump。"
+        )
+
+    def _exec_upgrade_stage0(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        import elden_restore
+
+        if dry_run:
+            job.summary = (
+                "预演流程：只读备份 LUN4 与当前活动槽双系统引导，剥离保留原安卓内核并换入最新正式版整套双系统引导，"
+                "仅写回单个 96 MiB 活动槽 boot、逐字节回读校验并自动重启。"
+            )
+            job.log(job.summary)
+            return
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=False)
+        qdl = _resolve_qdl_executable()
+        if job.action == "preview_upgrade_stage0":
+            folder = backup.new_backup_dir(self.work_dir)
+            job.out_dir = str(folder)
+            job.log(f"双系统引导升级备份：{folder}")
+            job.set_progress(25, "正在只读备份本机 LUN4、活动槽引导与 Recovery 头信息…")
+            snap = elden_restore.read_lun4_boot_and_recovery_head(folder, fh, qdl, job.run_subproc, slot=None)
+            job.set_progress(75, "正在体检双系统引导版本、签名模式与 Recovery 类型…")
+            info = elden_restore.inspect_boot_for_stage0_upgrade(
+                snap["boot_path"],
+                recovery_has_no_kernel=snap["recovery_has_no_kernel"],
+            )
+            preview_meta = {
+                "slot": snap["slot"],
+                "gpt4_digest": snap["gpt4_digest"],
+                "boot_sha256": snap["boot_sha256"],
+                "recovery_has_no_kernel": snap["recovery_has_no_kernel"],
+                "sealing_mode": info["sealing_mode"],
+                "rollback_index": info["rollback_index"],
+                "already_up_to_date": info["already_up_to_date"],
+            }
+            (folder / "stage0_preview.json").write_text(
+                json.dumps(preview_meta, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            job.gpt_digest = snap["gpt4_digest"]
+            seal_zh = "锁 BL 绿锁（AOSP testkey）" if info["sealing_mode"] == "avb_rsa4096_locked_bl" else "已解锁 BL（无签名封装）"
+            rec_zh = "原厂无内核 Recovery" if snap["recovery_has_no_kernel"] else "第三方自带内核 Recovery"
+            state_zh = (
+                "当前引导已是新版（包含安卓 Recovery 放行），仍可确认同步最新正式版引导组件"
+                if info["already_up_to_date"]
+                else "检测到旧版双系统引导（会拦截安卓 Recovery 并弹回菜单），可直接一键无损升级"
+            )
+            job.summary = (
+                f"已备份当前活动槽 {snap['slot'].upper()} 槽引导（{seal_zh}，{rec_zh}）。{state_zh}。"
+                "本次仅刷新单个 96 MiB 活动槽 boot 分区，不触碰分区表、安卓数据与 macOS 系统盘。"
+            )
+            return
+
+        preview = self.jobs.get(cfg.get("preview_id"))
+        if (
+            cfg.get("confirm_flash") is not True
+            or not preview
+            or preview.action != "preview_upgrade_stage0"
+            or preview.status != "done"
+            or not preview.gpt_digest
+        ):
+            raise ValueError("请先只读检测并备份当前活动槽双系统引导后再执行升级。")
+        folder = Path(preview.out_dir)
+        job.out_dir = str(folder)
+        meta_path = folder / "stage0_preview.json"
+        if not meta_path.is_file():
+            raise ValueError("缺少预检元数据，请返回重新读取。")
+        preview_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        gpt4_path = folder / "gpt_main4.bin"
+        gpt4_bak = folder / "gpt_backup4.bin"
+        p4 = gpt4_path.read_bytes()
+        b4 = gpt4_bak.read_bytes()
+        if hashlib.sha256(p4 + b4).hexdigest() != preview.gpt_digest:
+            raise ValueError("LUN4 分区表备份已变化，请返回重新读取。")
+        slot = str(preview_meta["slot"])
+        boot_backup = folder / f"boot_{slot}.img"
+        if elden_restore.sha256(boot_backup) != preview_meta["boot_sha256"]:
+            raise ValueError("活动槽引导备份已变化，请返回重新读取。")
+
+        job.log(f"双系统引导升级备份：{folder}")
+        job.set_progress(20, "正在拉取并校验最新正式版双系统引导组件（约 360 KiB）…")
+        rel_tag = str(cfg.get("release_tag") or "").strip() or None
+        pb_raw = str(cfg.get("prebuilt_boot") or "").strip()
+        pb_path = Path(pb_raw).expanduser().resolve() if pb_raw else None
+        arc_path = releases.ensure_prebuilt_boot_archive(
+            self.state,
+            tag=rel_tag,
+            local_dir=pb_path if (pb_path and pb_path.is_dir()) else None,
+            boot_archive=pb_path if (pb_path and pb_path.is_file()) else None,
+            require_bootconfig_stage0=True,
+            dry_run=False,
+        )
+        sealing_mode = str(preview_meta["sealing_mode"])
+        avb_key = (
+            keys.ensure_aosp_testkey(self.state, dry_run=False)
+            if sealing_mode == "avb_rsa4096_locked_bl"
+            else None
+        )
+        job.set_progress(45, f"正在无损剥离原安卓内核、换入新版引导并重签 boot_{slot}…")
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix="upgrade-stage0-") as tmp:
+            xml, _ = elden_restore.stage_upgrade_stage0(
+                Path(tmp),
+                slot=slot,
+                boot_backup=boot_backup,
+                gpt4=gpt4_path,
+                prebuilt_boot_archive=arc_path,
+                recovery_has_no_kernel=bool(preview_meta["recovery_has_no_kernel"]),
+                sealing_mode=sealing_mode,
+                avb_key_path=avb_key,
+                expected_rollback_index=int(preview_meta["rollback_index"]),
+            )
+            job.set_progress(70, f"正在空跑校验、复核 LUN4 并刷写回读 96 MiB boot_{slot}…")
+            elden_restore.execute_plan(
+                xml,
+                config=DEFAULT_CONFIG,
+                qdl=qdl,
+                firehose=fh,
+                serial="",
+                flash=True,
+                run=job.run_subproc,
+                gpt4=gpt4_path,
+                lun4_source=(p4, b4),
+                keep_in_edl=False,
+            )
+        job.summary = (
+            f"已完成 {slot.upper()} 槽双系统引导无损升级并通过 96 MiB SHA-256 回读校验，平板正在自动重启！"
+            "原安卓内核与双系统数据完好保留，现在可正常从 Fastboot 进入安卓原厂 Recovery。"
+        )
+
     def _exec_tablet_installer(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         slot = cfg.get("slot", "a")
         unlocked = bool(cfg.get("unlocked_bl", False))
@@ -1107,12 +1113,57 @@ class WizardController:
         else:
             stock_boot = self._require_path(raw_boot, f"原厂 boot_{slot}.img", dry_run=dry_run)
 
+        if not dry_run and use_9008_unlocked and stock_boot is None and fh is not None:
+            qdl_pre = _resolve_qdl_executable()
+            if self.env["tools"].get("qdl") or Path(qdl_pre).is_file():
+                job.set_progress(10, "步骤 0/4：已解锁 9008 直刷前先只读备份当前安卓 boot，防止覆盖丢失三方/原厂内核…")
+                bdir = backup.read_9008_backup(
+                    self.state,
+                    fh,
+                    slot=slot,
+                    qdl=qdl_pre,
+                    dry_run=False,
+                    run=job.run_subproc,
+                    progress=lambda pct, msg: job.set_progress(min(18, 10 + pct // 12), msg),
+                )
+                slot = self.state.slot or slot
+                if self.state.stock_boot:
+                    stock_boot = Path(self.state.stock_boot).expanduser().resolve()
+                if self.state.gpt_main4:
+                    gpt4 = Path(self.state.gpt_main4).expanduser().resolve()
+                meta_p = bdir / "backup_meta.json"
+                if meta_p.is_file():
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if meta.get("lun0_range_error"):
+                        job.log(
+                            "检测到 LUN0 存在未展开 userdata / sda16+ 范围异常（原厂 sda1..sda15 完好），"
+                            "已安全跳过 LUN0 校验并完整备份当前槽 boot；进入 3K 触控安装器后选「深度清理并全新安装」即可一步修好。"
+                        )
+                job.log(f"已自动只读备份当前 {slot.upper()} 槽引导至 {bdir}，本次将随身打包保留当前系统内核。")
+
         if not dry_run and (not unlocked or use_9008_unlocked):
             backup.check_install_backups(slot, gpt4)
+        android_seed_boot: Path | None = None
         if not dry_run and stock_boot is not None and stock_boot.is_file():
-            boot_kind = backup.classify_boot_image_content(stock_boot)["kind"]
-            if boot_kind in ("stock_android", "multiboot_with_android"):
+            boot_cls = backup.classify_boot_image_content(stock_boot)
+            boot_kind = boot_cls["kind"]
+            if boot_kind == "elden_installer" and boot_cls.get("has_embedded_android_seed"):
+                job.log(f"检测到所选镜像为含随身安卓种子的触控安装器，本次重刷将自动幂等继承当前 {slot.upper()} 槽原厂安卓内核。")
+            elif boot_kind in ("stock_android", "multiboot_with_android"):
                 job.log(f"将把已核验的当前 {slot.upper()} 槽安卓内核压缩随身打包进活动槽安装器镜像（不写入备用槽）。")
+            else:
+                rescue_boot = find_local_stock_android_boot(self.work_dir, exclude=stock_boot)
+                if rescue_boot is not None:
+                    android_seed_boot = rescue_boot
+                    job.log(
+                        f"所选 boot_{slot}.img（{boot_cls.get('label', boot_kind)}）不含安卓内核，已自动关联本地原厂备份 "
+                        f"{rescue_boot.name} 随身打包进安装器，避免丢失安卓启动能力。"
+                    )
+                else:
+                    job.log(
+                        f"[警告] 所选 boot_{slot}.img（{boot_cls.get('label', boot_kind)}）不含安卓内核且未在本地 backups/ 找到纯原厂备份；"
+                        "若需保留安卓双系统，请先改选首次备份的原厂 boot.img 再刷入。"
+                    )
 
         job.set_progress(20, "步骤 1/4：获取并校验平板 3K 触控安装器镜像…")
         installer_img = releases.ensure_on_device_installer_image(self.state, dry_run=dry_run)
@@ -1154,42 +1205,17 @@ class WizardController:
                 raise ValueError(oem_info["abl_msg"] or "请先在步骤 2 选取旧版绿锁引导 abl.elf（来自 .073/.096/.138，QQ 群文件可下）。")
             if gpt4 is None or not gpt4.is_file():
                 raise ValueError("免降级替换签名链需要 gpt_main4.bin（步骤 2 一键备份会自动生成）。")
-            resign_mod = _load_script_mod("elden_resign_chain_gui", "elden_resign_testkey_chain.py")
-            prep_dir.mkdir(parents=True, exist_ok=True)
-            manifest = resign_mod.build_testkey_chain_bundle(
-                stock_vbmeta=Path(oem_info["stock_vbmeta"]),
+            manifest = backup.stage_oem_resign_installer_bundle(
                 stock_boot=stock_boot,
+                stock_vbmeta=Path(oem_info["stock_vbmeta"]),
                 testkey_abl=Path(oem_info["testkey_abl"]),
                 avb_key=avb_key,
-                out_dir=prep_dir,
-                raw_esp_boot=installer_img,
+                installer_img=installer_img,
                 gpt4=gpt4,
+                out_dir=prep_dir,
                 slot=slot,
+                log_fn=job.log,
             )
-            # Stage original backups beside restore_stock_lun4.xml for instant 1-click rollback
-            shutil.copyfile(stock_boot, prep_dir / f"stock_boot_{slot}.img")
-            shutil.copyfile(Path(oem_info["stock_vbmeta"]), prep_dir / f"stock_vbmeta_{slot}.img")
-            meta_p = stock_boot.parent / "backup_meta.json"
-            staged_stock_abl = False
-            if meta_p.is_file():
-                try:
-                    raw_abl = json.loads(meta_p.read_text(encoding="utf-8")).get("stock_abl", "")
-                except (OSError, json.JSONDecodeError, AttributeError) as exc:
-                    raise RuntimeError(
-                        f"读取回滚元数据 {meta_p} 失败，无法准备原厂 stock_abl_{slot}.elf：{exc}"
-                    ) from exc
-                if raw_abl:
-                    s_abl = Path(raw_abl)
-                    if not s_abl.is_file():
-                        raise FileNotFoundError(
-                            f"backup_meta.json 指向的原厂 abl 备份不存在：{s_abl}，无法生成完整的一键回滚目录。"
-                        )
-                    shutil.copyfile(s_abl, prep_dir / f"stock_abl_{slot}.elf")
-                    staged_stock_abl = True
-            if not staged_stock_abl:
-                job.log(
-                    f"[警告] 未在备份目录找到原厂 stock_abl_{slot}.elf，如需通过 restore_stock_lun4.xml 回滚请确保另行留存原厂 abl。"
-                )
             xml_name = manifest["qdl_xml"]["flash_xml"]
             job.log(f"免降级三分区绿锁替换链生成并通过核验（含回退清单 restore_stock_lun4.xml）：{prep_dir}")
             job.out_dir = str(prep_dir)
@@ -1210,6 +1236,7 @@ class WizardController:
                 slot=slot,
                 gpt4=gpt4,
                 seed_inactive_boot=False,
+                android_seed_boot=android_seed_boot,
             )
             job.run_subproc(prep_cmd, dry_run=dry_run)
 
@@ -1218,9 +1245,10 @@ class WizardController:
                 job.out_dir = str(prep_dir)
                 job.summary = (
                     "未选取高通 9008 引导文件，已为你生成带标准 AVB 页脚的 96 MB 安装器镜像（尚未写入平板）。"
-                    "如需在向导内一键 6 秒直刷，请返回上一步选取 prog_firehose_ddr.elf 并连接 9008；"
-                    f"或手动让平板进入 Fastboot 模式执行：fastboot set_active {slot} && fastboot boot \"{signed_unlocked}\" "
-                    f"（或 fastboot flash boot_{slot} \"{signed_unlocked}\" && fastboot reboot）。"
+                    "推荐先让平板进入 Fastboot 执行内存启动（不改写原盘、完整保留三方/原厂安卓内核）："
+                    f"fastboot boot \"{signed_unlocked}\" ；"
+                    "如需向导内一键 6 秒 9008 直刷（会自动先只读备份当前内核），请返回上一步选好 prog_firehose_ddr.elf 并连接 9008"
+                    f"（仅在 fastboot boot 不可用且已备份原厂/三方 boot_{slot} 时，才考虑 fastboot flash boot_{slot} \"{signed_unlocked}\" && fastboot reboot）。"
                 )
                 return
 
@@ -1440,7 +1468,11 @@ class WizardController:
         job.run_subproc([qdl, "-s", "ufs", loader, *flash_xmls], cwd=bundle_dir, dry_run=False)
         job.summary = f"全部系统刷写完成！平板将自动重启进入新系统（刷机包留存于 {bundle_dir}）。"
         if is_mb:
-            job.summary += "安卓分区缩小后，首次进入安卓前请先在 Recovery 执行 Format data。"
+            job.summary += (
+                "安卓分区缩小后，首次进入安卓前请先在原厂 Recovery 执行 Wipe data/factory reset"
+                "（若卡安卓动画或盲按按键失败，可先开机进 macOS 执行 sudo /usr/local/bin/boot-switch next fastboot && sudo reboot 进入 Fastboot，"
+                "再用音量键选 Recovery mode 并按电源键确认；若旧版双系统引导将 Recovery 弹回开机菜单，参见手册 §7.6.1 保留 macOS 仅临时刷回原厂 boot 完成双清）。"
+            )
 
     def _exec_update_macos(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         fw_dir = self._require_path(cfg.get("fw_dir", ""), "本机固件目录", dry_run=dry_run, is_dir=True)
@@ -1635,6 +1667,23 @@ def create_gui_server(
                     since = 0
                 self._send_json(monitor.job_snapshot(job, since))
                 return
+            if parsed.path == "/api/ai-report":
+                if not self._check_csrf_and_origin():
+                    return
+                with ctrl.lock:
+                    job = ctrl.jobs.get(ctrl.active_job_id)
+                    last_inspect = ctrl.last_inspect
+                job_snap = monitor.job_snapshot(job, 0) if job is not None else {"source": "wizard", "status": "idle"}
+                self._send_json(
+                    monitor.build_ai_diagnostic_prompt(
+                        ctrl.work_dir,
+                        host_env=ctrl.env,
+                        job=job_snap,
+                        ui_inspect=last_inspect,
+                        release_tag=network.DEFAULT_RELEASE_TAG,
+                    )
+                )
+                return
             if parsed.path == "/api/job/status":
                 qs = parse_qs(parsed.query)
                 jid = (qs.get("id") or [""])[0]
@@ -1655,6 +1704,7 @@ def create_gui_server(
                         "next_idx": next_idx,
                         "summary": job.summary,
                         "slot_scan": job.slot_scan,
+                        "shared_data_repair": job.shared_data_repair,
                         "error": job.error,
                         "out_dir": job.out_dir,
                     }

@@ -10,9 +10,9 @@ import unittest
 class SdhcRecoveryTest(unittest.TestCase):
     def test_write_completion_and_media_recovery(self):
         root = Path(__file__).resolve().parents[1]
-        for series in ("v1.0.0-elden", "v0.17.0-elden"):
+        for series in ("v1.1.0-elden", "v1.0.0-elden", "v0.17.0-elden"):
             with self.subTest(series=series):
-                name = "07-sdhc.patch" if series == "v1.0.0-elden" else "07-haptics-camera-ota-ufs.patch"
+                name = "07-haptics-camera-ota-ufs.patch" if series == "v0.17.0-elden" else "07-sdhc.patch"
                 patch = root / "patches" / series / name
                 self.run_recovery_cases(patch.read_text())
 

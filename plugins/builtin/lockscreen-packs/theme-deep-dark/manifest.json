@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.lockscreen.theme.deep_dark",
+  "name": "深邃暗黑",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "低眩光深色遮罩与圆角方块实体按键，适合夜间解锁。",
+  "kind": "theme_pack",
+  "slot": "lockscreen.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

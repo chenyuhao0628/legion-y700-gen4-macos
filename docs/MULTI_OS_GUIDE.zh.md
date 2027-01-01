@@ -141,9 +141,11 @@ python3 scripts/elden_multiboot.py stage \
   --identity-bin /tmp/elden-mb-sparse/IDENTITY.BIN \
   --touch-fw <本地固件目录>/novatek_ts_csot_3k_fw.bin \
   --lang zh \
+  --rotation 270 \
   --build-esp-fat \
   --out-dir /tmp/elden-multiboot-bundle
 
+# 说明：`--rotation 270`（或在 `unixnu.toml` 的 `[ui]` 中写入 `rotation = 270`）用于将 3K 触控选单画面与触控同时翻转 180°（默认 `90` 保持兼容）。
 # 把第 4 步封装好的 macOS 系统盘 sparse 文件放进同一个刷机目录：
 cp /tmp/elden-mb-sparse/disk.sparse /tmp/elden-mb-sparse/disk-header.sparse /tmp/elden-multiboot-bundle/
 ```
@@ -176,7 +178,7 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
 ### 7.1 Android 侧：缩容后格式化 `userdata` 一次
 - 如果已经进了安卓，且 `df -h /data` 仍显示旧容量，请先把个人数据备份到电脑，再进 Recovery 格式化。即使已用空间低于新容量，文件系统仍可能访问分区范围外的块。
 - 由于原厂加密的 `sda16`（`userdata`）尾部被缩容，**首次切回 Android 前必须进一次 Android Recovery 执行 `Format data / Wipe userdata`**，让文件级加密（FBE）尾元数据对齐新的 `sda16` 结束扇区。
-- Recovery 的 `Format data` **只格式化 `sda16`（`userdata`）**，不会动到 `sda17`（`macos_esp`）、`sda18`（`macos_nvram`）、`macos`、`linux_rootfs` 或 LUN4 `boot_a`。
+- 不同 ZUXOS/Android 版本的原厂 Recovery 菜单名称与清除范围略有差异：例如在 Android 17 `ZUXOS 2.5.10.038` 上执行恢复出厂设置时，原厂 Recovery 屏幕实测会同时格式化 `/data`（`sda16`）与 **`/metadata`（`sda13`）** 并重置 `memtag`（Issue #87）。请务必区分**本项目刷写脚本红线禁写 `sda1..sda15`** 与**原厂 Recovery 自身执行的清数据操作**，不可据此假设 `sda13` 内容不变。不过原厂 Recovery 的 `Format data` / `Wipe data/factory reset` 不会改动 LUN0 分区表，也不会动到 `sda17`（`macos_esp`）、`sda18`（`macos_nvram`）、`macos`、`linux_rootfs` 或 LUN4 `boot_a`。
 - 切回安卓后按正常首次开机走完 ZUXOS 向导即可，后续即可随时和 macOS / Linux 互切。
 
 ### 7.2 macOS 侧：首次开机与配套工具安装
@@ -204,8 +206,9 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
 
 ### 8.1 怎么切换系统？
 - **3K 图形化开机选单（触控 + 按键双支持）**：
-  - 开机自动弹出 `3040×1904` 暗色中英双语大卡片菜单（也可在开机瞬间按住音量键强制呼出）。
-  - 若打包时传入了 `--touch-fw`（本机触控固件已安装到 `/EFI/UniXNU/touch.bin`），**直接轻点卡片选中、再点一次启动**，右上角/底部胶囊支持中英文切换、重启、关机与 Fastboot；未放触控固件时自动使用 **音量加/减选择、电源键确认**。
+  - 开机自动弹出 `3040×1904` 暗色中英双语大卡片菜单（默认 10 秒倒计时，并默认开启 `remember_last = true` 自动记住上一次启动的系统于 `macos_nvram` 独立槽位 2；单系统仍保持 0 秒直进；也可在开机瞬间按住音量键强制呼出）。
+  - 若打包时传入了 `--touch-fw`（本机触控固件已安装到 `/EFI/UniXNU/touch.bin`），**直接轻点卡片选中、再点一次启动**，底部胶囊支持中英文切换、重启、关机与 Fastboot；未放触控固件时自动使用 **音量加/减选择、电源键确认**。
+  - **机内引导设置页与自选 UI 风格**：默认图标版（`theme = "picker"`）与极简黑白主题（`theme = "minimal"`）右上角均提供 **⚙ 齿轮按钮**，点按进入统一触控设置页，可自由选择第一启动位（**上次启动** / 固定系统）、等待时间（3/5/8/10/15 秒）与界面风格（**Picker 模式** / **白底黑字** / **黑底白字**），保存时经 TOML 校验并走 `.tmp`/`.bak` 容灾写回 `unixnu.toml`（保留既有 `rotation = 90 | 270` 等字段）且**当场热切换生效**。离线生成菜单也可通过 `--theme picker|minimal [--invert] [--rotation 270] [--no-remember-last] [--timeout 10] [--include-edl]` 预设。
 - **macOS 菜单栏免密一键切换（推荐）**：
   - 打开菜单栏 **EldenStatus** 弹窗底部的「**多系统切换**」区域，直接点选 **Android** / **Linux** / **启动菜单**（无需终端、无需 `sudo` 密码），弹窗可选择「立即重启」「稍后重启」或随时点击「取消切换」。
 - **命令行一键指定下次启动目标**（macOS 镜像内置 `/usr/local/bin/boot-switch`，Linux 侧按 7.3 安装后同样可用）：
@@ -215,7 +218,7 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
   sudo boot-switch next linux     # 下次重启进 Linux
   sudo boot-switch next menu      # 下次重启强制停留启动菜单（用于选 iPadOS / Windows 实验项等）
   ```
-- **修改默认启动项**：也可离线更新 `unixnu.toml`：`python3 scripts/elden_multiboot.py menu set-default <esp/EFI/UniXNU/unixnu.toml> macos`。
+- **修改默认启动项**：也可离线更新 `unixnu.toml`：`python3 scripts/elden_multiboot.py menu set-default <esp/EFI/UniXNU/unixnu.toml> macos`（设为固定系统，自动关闭 `remember_last`）或传 `last` 重新开启「记住上次启动的系统」。
 
 ---
 

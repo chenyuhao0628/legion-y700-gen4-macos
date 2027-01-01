@@ -5,10 +5,10 @@ import SwiftUI
 // a log, so this test never selects an input source or posts keyboard events.
 @main @MainActor
 struct ShortcutWindowTests {
-    static func waitUntil(_ ready: () -> Bool) {
+    static func waitUntil(_ stage: String, _ ready: () -> Bool) {
         let deadline = Date().addingTimeInterval(2)
         while !ready() {
-            precondition(Date() < deadline, "timed out waiting for shortcut UI")
+            precondition(Date() < deadline, "timed out waiting for \(stage)")
             if let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.01),
                                            inMode: .default, dequeue: true) { NSApp.sendEvent(event) }
             NSApp.updateWindows()
@@ -19,6 +19,12 @@ struct ShortcutWindowTests {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.finishLaunching()
+        // SwiftUI can defer creating its accessibility children until the first
+        // AX client query. Query only this process before hosting the buttons.
+        var role: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(getpid()),
+                                                 kAXRoleAttribute as CFString, &role)
+        precondition(result == .success, "could not query test app accessibility role: \(result)")
         let model = KeyboardState()
         var events = [String]()
         model.shortcutDown = { [weak model] key, owner in
@@ -49,16 +55,16 @@ struct ShortcutWindowTests {
             return host.accessibilityHitTest(point) as AnyObject?
         }
         func activate(_ x: CGFloat) {
-            waitUntil { button(x)?.accessibilityRole?() == .button }
+            waitUntil("shortcut button at x=\(x)") { button(x)?.accessibilityRole?() == .button }
             let accepted = button(x)?.accessibilityPerformPress?()
             precondition(accepted == true, "missing accessibility press")
         }
         activate(50)
-        waitUntil { events == ["down"] }
+        waitUntil("voice key down") { events == ["down"] }
         activate(50)
-        waitUntil { events == ["down", "up"] && model.shortcutPress.owner == nil }
+        waitUntil("voice key release") { events == ["down", "up"] && model.shortcutPress.owner == nil }
         activate(150)
-        waitUntil { events == ["down", "up", "down", "up"] && model.shortcutPress.id == nil }
+        waitUntil("ordinary shortcut tap") { events == ["down", "up", "down", "up"] && model.shortcutPress.id == nil }
         print("PASS native accessibility activation toggles a voice hold and taps an ordinary shortcut")
     }
 }

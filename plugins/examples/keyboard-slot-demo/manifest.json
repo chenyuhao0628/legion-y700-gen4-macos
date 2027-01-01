@@ -1,0 +1,16 @@
+{
+  "api_version": 2,
+  "id": "com.elden.example.keyboard-slot-demo",
+  "name": "示例软键盘插槽插件 (Python)",
+  "version": "1.0.0",
+  "author": "Elden Community",
+  "description": "演示如何通过 Protocol v2 slot.keyboard 插槽与 Broker v2（input.key_event + focus.observe）实现第三方可替换软键盘，并在密码框时由宿主自动兜底切回官方键盘。",
+  "kind": "slot_provider",
+  "slot": "slot.keyboard",
+  "entrypoint": "plugin.py",
+  "capabilities": [
+    "input.key_event",
+    "focus.observe"
+  ],
+  "min_host_version": "3.1.0"
+}

@@ -19,5 +19,13 @@ if [[ ! -f "$src/Cargo.toml" ]]; then
     cp -R "$tmp"/{src,include,LICENSE} "$src/"
     cp "$tmp/Cargo.toml" "$src/"
 fi
-cargo build --manifest-path "$src/Cargo.toml" --release --offline --features c-api --target aarch64-apple-darwin >&2
+lib="$src/target/aarch64-apple-darwin/release/libtinyasr.a"
+if command -v cargo >/dev/null 2>&1; then
+    cargo build --manifest-path "$src/Cargo.toml" --release --offline --features c-api --target aarch64-apple-darwin >&2
+elif [[ -f "$lib" ]]; then
+    echo "NOTE: cargo not found in PATH; reusing prebuilt $lib" >&2
+else
+    echo "ERROR: cargo not found in PATH and prebuilt $lib is missing. Install Rust (https://rustup.rs) or provide prebuilt libtinyasr.a." >&2
+    exit 1
+fi
 printf '%s\n' "$src"

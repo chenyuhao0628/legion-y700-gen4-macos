@@ -82,6 +82,10 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
         self.assertIn("sha256Hex(file: tmp, noCache: true)", self.src)
         self.assertIn("renewEspRwLease(", self.src)
         self.assertIn("checkBatterySafe(", self.src)
+        self.assertIn("cmdEnsureIdentity", self.src)
+        self.assertIn("validateDridV2Identity", self.src)
+        self.assertIn("IDENTITY MISMATCH", self.src)
+        self.assertIn("IDENTITY.BIN : MISSING", self.src)
 
     def test_dbg3_applies_before_reboot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -178,6 +182,16 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"Expected valid BOOT.BIN to pass: {r.stdout}\n{r.stderr}")
             self.assertIn("PASS:", r.stdout)
 
+            hagc_ok_img = _make_sparse_boot_bin(
+                tdir / "ok_hagc.bin",
+                boot_args_head=base_head.replace("elden-audio-atten=110", "elden-audio-atten=58"),
+                boot_args_adt=base_adt,
+                markers=base_markers + ("EldenAw88461: stereo running, hagc=rms",),
+            )
+            r_hagc = self._run_verify(hagc_ok_img)
+            self.assertEqual(r_hagc.returncode, 0, f"Expected hagc=rms atten=58 BOOT.BIN to pass: {r_hagc.stdout}\n{r_hagc.stderr}")
+            self.assertIn("PASS:", r_hagc.stdout)
+
             # Symlink to valid BOOT.BIN must also pass (not fail with symlink length)
             sym = tdir / "KNOWN_GOOD.BOOT.BIN"
             sym.symlink_to(ok_img)
@@ -193,6 +207,10 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
                 ("duplicate_sdhc", base_head + " elden-sdhc=1", base_adt, base_markers, "duplicate elden-sdhc"),
                 ("missing_sdhc", base_head, base_adt, tuple(m for m in base_markers if m != "EldenSdhc:"), "EldenSdhc:"),
                 ("low_atten", base_head.replace("elden-audio-atten=110", "elden-audio-atten=50"), base_adt, base_markers, "elden-audio-atten=50 < 107"),
+                ("open_loop_58", base_head.replace("elden-audio-atten=110", "elden-audio-atten=58"), base_adt, base_markers, "elden-audio-atten=58 < 107"),
+                ("spoof_bootarg_hagc", base_head.replace("elden-audio-atten=110", "elden-audio-atten=58 hagc=rms"), base_adt, base_markers, "elden-audio-atten=58 < 107"),
+                ("dup_atten", base_head + " elden-audio-atten=10", base_adt, base_markers, "duplicate elden-audio-atten"),
+                ("hagc_low_52", base_head.replace("elden-audio-atten=110", "elden-audio-atten=52"), base_adt, base_markers + ("EldenAw88461: stereo running, hagc=rms",), "elden-audio-atten=52 < 53"),
                 ("usb_bit1", base_head.replace("sm8750-usb-cold-steps=0x15", "sm8750-usb-cold-steps=0x17"), base_adt, base_markers, "kStepRepeater"),
                 ("short_guard", base_head.replace("erhai-boot-guard=360", "erhai-boot-guard=60"), base_adt, base_markers, "too short"),
                 ("missing_haptics", base_head, base_adt, tuple(m for m in base_markers if m != "EldenHaptics:"), "EldenHaptics:"),
@@ -302,6 +320,88 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
                     res = self._run_verify(p)
                     self.assertNotEqual(res.returncode, 0, f"Case {name} should have been blocked!")
                     self.assertIn(expect, res.stderr, f"Case {name} stderr={res.stderr!r}")
+
+    def test_pitfall158_verify_identity_interop_with_python_drid_v2(self) -> None:
+        """Pitfall #158: Swift elden-ota DRID v2 validator/CRC-32 matches Python elden_identity.py."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("elden_identity_ota_test", REPO_ROOT / "scripts/elden_identity.py")
+        assert spec and spec.loader
+        ei = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ei)
+
+        with tempfile.TemporaryDirectory(prefix="elden-ota-id-") as td:
+            tdir = Path(td)
+            raw = ei.generate_identity()
+            ecid, mac, serial, mlb = ei.unpack_identity(raw)
+            valid_p = tdir / "IDENTITY.BIN"
+            valid_p.write_bytes(raw)
+
+            r_ok = subprocess.run([str(self._bin), "verify-identity", str(valid_p)], capture_output=True, text=True)
+            self.assertEqual(r_ok.returncode, 0, f"Valid DRID v2 failed verify-identity: {r_ok.stderr}")
+            self.assertIn(ei.fingerprint(raw), r_ok.stdout)
+            for secret in (serial, mlb, ecid.hex(), mac.hex()):
+                self.assertNotIn(secret, r_ok.stdout)
+
+            # Corrupt CRC must fail
+            bad_crc = bytearray(raw)
+            bad_crc[-1] ^= 0x5A
+            bad_crc_p = tdir / "bad_crc.bin"
+            bad_crc_p.write_bytes(bytes(bad_crc))
+            r_crc = subprocess.run([str(self._bin), "verify-identity", str(bad_crc_p)], capture_output=True, text=True)
+            self.assertNotEqual(r_crc.returncode, 0)
+            self.assertIn("CRC-32", r_crc.stderr)
+
+            # Placeholder Wi-Fi MAC must fail
+            import zlib
+            bad_mac = bytearray(raw[:60])
+            bad_mac[16:22] = ei.PLACEHOLDER_WIFI_MAC
+            bad_mac_full = bytes(bad_mac) + struct.pack("<I", zlib.crc32(bad_mac) & 0xFFFFFFFF)
+            bad_mac_p = tdir / "bad_mac.bin"
+            bad_mac_p.write_bytes(bad_mac_full)
+            r_mac = subprocess.run([str(self._bin), "verify-identity", str(bad_mac_p)], capture_output=True, text=True)
+            self.assertNotEqual(r_mac.returncode, 0)
+            self.assertIn("MAC", r_mac.stderr)
+
+            # Help output advertises ensure-identity, heal-secure-token and verify-identity
+            r_help = subprocess.run([str(self._bin), "--help"], capture_output=True, text=True)
+            self.assertIn("ensure-identity", r_help.stdout + r_help.stderr)
+            self.assertIn("heal-secure-token", r_help.stdout + r_help.stderr)
+            self.assertIn("verify-identity", r_help.stdout + r_help.stderr)
+
+    def test_pitfall168_secure_token_hmac_heal_and_boot_auto_heal(self):
+        """Pitfall #168: verify EFT1/EFV1 HMAC self-test, FileVault redline, and boot auto-heal wiring."""
+        ota_src = OTA_SWIFT.read_text(encoding="utf-8")
+        for token in (
+            "func deriveKeyStoreDeviceKey(",
+            "func verifyFvDeviceMac(",
+            "func cmdHealSecureToken(",
+            "APFSVolumeGetUnlockRecord",
+            "APFSVolumeRemoveUnlockRecord",
+            "FileVault is Off",
+            "Refusing to modify SecureToken on encrypted/FileVault volume",
+            "writeIdentityAutoHealedMarker(",
+        ):
+            self.assertIn(token, ota_src, f"elden-ota.swift missing Pitfall #168 token: {token}")
+
+        refreshd_src = (REPO_ROOT / "tools/EldenStatus/elden-refreshd.swift").read_text(encoding="utf-8")
+        for token in (
+            "func scheduleBootSelfHealIfNeeded()",
+            'runBootHealOta(["ensure-identity"])',
+            'runBootHealOta(["heal-secure-token"])',
+        ):
+            self.assertIn(token, refreshd_src, f"elden-refreshd.swift missing Pitfall #168 token: {token}")
+
+        scanner_src = (REPO_ROOT / "tools/EldenToolbox/ToolboxScanner.swift").read_text(encoding="utf-8")
+        self.assertIn("func isIdentityAutoHealedThisBoot(", scanner_src)
+
+        r = subprocess.run([str(self._bin), "--self-test-secure-token"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, f"--self-test-secure-token failed: {r.stderr}")
+        self.assertIn("HMAC self-test OK", r.stdout)
+        self.assertIn("Inspection and backup guards OK", r.stdout)
+        bad = subprocess.run([str(self._bin), "heal-secure-token", "--dryrun"], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("heal-secure-token [--dry-run]", bad.stderr)
 
 
 if __name__ == "__main__":

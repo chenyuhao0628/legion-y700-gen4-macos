@@ -1634,7 +1634,7 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         self.assertEqual(ENG.userdata_gib_for_layout("macos", 1024), 1)
 
         # 2. DEFAULT_RELEASE_URL targets latest release & write_gki_v4_boot passes PREP inspector
-        self.assertIn("v1.0.5-elden", BLD.DEFAULT_RELEASE_URL)
+        self.assertIn("v1.1.1-elden", BLD.DEFAULT_RELEASE_URL)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_img = bytearray(8192)
@@ -1697,12 +1697,13 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
 
         server = _load("elden_setup_server", "scripts/installer/elden_setup_server.py")
         srv = server.EldenSetupServer(lambda line: None, async_net=False)
-        for slot, marked, warning in (("a", False, True), ("a", True, False), ("b", False, False)):
+        for slot, marked, warning in (("a", False, True), ("a", True, False), ("b", False, True), ("b", True, False)):
             result = {"slot": slot, "slot_marked": marked}
             with mock.patch.object(server.engine, "run_on_device_install", return_value=result):
                 srv._run_install()
             self.assertEqual(srv.current()["slot_warning"], warning)
             self.assertEqual(srv.current()["reboot_s"], 0 if warning else 10)
+            self.assertIn("fastboot -w", srv.current().get("recovery_hint", ""))
 
     def test_pitfall78_on_device_engine_holds_session_during_install(self) -> None:
         """Pitfall #78: installer_session_hold() must create /run/elden-installer-busy, heartbeat
@@ -2740,6 +2741,1198 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             anchor = eng_src.index("_atomic_write_esp_payload(esp_rw, assembled)")
             self.assertIn('if cfg.mode == "update":', eng_src[anchor : anchor + 220])
             self.assertIn("ops.zero_nvram()", eng_src[anchor : anchor + 320])
+
+    def test_on_device_update_auto_repairs_legacy_0700_shared_data(self) -> None:
+        """On-device update must transparently heal legacy 0700 shared_data Type GUID to Linux FS in place."""
+        import elden_gpt_carve as GPT
+        from _gpt_fixtures import BOARD_TOML, make_synthetic_stock_lun0_gpt
+        from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt
+
+        with _OnDeviceE2EHarness() as h:
+            h.seed_installed_macos()
+            # Re-seed LUN0 with a dual-boot GPT containing a legacy 0700 shared_data entry
+            stock = make_synthetic_stock_lun0_gpt(total_sectors=123_871_232)
+            mb = carve_multiboot_gpt(
+                stock,
+                ("android", "macos"),
+                board_toml=BOARD_TOML,
+                sizing=MultiBootSizing(android_gib=64, shared_gib=16),
+            )
+            info_mb = GPT.inspect_lun0_gpt(mb["primary_blob"], BOARD_TOML)
+            shared_part = next(p for p in info_mb["partitions"] if p["name"] == "shared_data")
+            offset = (shared_part["number"] - 1) * GPT.GPT_ENTRY_SIZE
+            ent_size = info_mb["num_entries"] * GPT.GPT_ENTRY_SIZE
+
+            legacy_pri = bytearray(mb["primary_blob"])
+            legacy_pri[2 * GPT.SECTOR_SIZE + offset : 2 * GPT.SECTOR_SIZE + offset + 16] = GPT.GUID_MS_BASIC_DATA.bytes_le
+            GPT._refresh_gpt_crc(legacy_pri, 2 * GPT.SECTOR_SIZE, GPT.SECTOR_SIZE, ent_size)
+
+            legacy_bak = bytearray(mb["backup_blob"])
+            legacy_bak[offset : offset + 16] = GPT.GUID_MS_BASIC_DATA.bytes_le
+            GPT._refresh_gpt_crc(legacy_bak, 0, GPT.BACKUP_GPT_BYTES - GPT.SECTOR_SIZE, ent_size)
+
+            bak_off = (info_mb["last_usable_lba"] + 1) * GPT.SECTOR_SIZE
+            with h.lun0_img.open("r+b") as disk:
+                disk.seek(0)
+                disk.write(bytes(legacy_pri))
+                disk.seek(bak_off)
+                disk.write(bytes(legacy_bak))
+
+            before = TAB.inspect_lun0_device(h.lun0_img, board_toml=BOARD_TOML)
+            self.assertTrue(before["legacy_shared_data"])
+            old_parts = before["existing_partitions"]
+
+            shutil.copyfile(h.boot_a_img, h.esp_dir / "EFI/elden-installer/backup/boot_a_ref.img")
+            cfg = h.make_cfg("update", "w-update-heal-0700")
+            ops = h.make_ops(cfg)
+            order: list[str] = []
+            orig_apply = TAB.apply_carved_gpt
+            orig_build = ops.build_project_and_system
+
+            def wrapped_apply(*a, **kw):
+                order.append("apply_carved_gpt")
+                return orig_apply(*a, **kw)
+
+            def wrapped_build(*a, **kw):
+                order.append("build_project_and_system")
+                return orig_build(*a, **kw)
+
+            with (
+                mock.patch.object(TAB, "apply_carved_gpt", side_effect=wrapped_apply),
+                mock.patch.object(ops, "build_project_and_system", side_effect=wrapped_build),
+            ):
+                res = ENG.run_on_device_install(cfg, ops=ops)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["shared_data_repaired"])
+            # P2-2 regression: 0700 GPT self-heal runs in Stage 3 BEFORE Stage 4 APFS assembly/writes
+            self.assertEqual(order, ["apply_carved_gpt", "build_project_and_system"])
+
+            after = TAB.inspect_lun0_device(h.lun0_img, board_toml=BOARD_TOML)
+            self.assertFalse(after["legacy_shared_data"])
+            new_parts = after["existing_partitions"]
+            self.assertEqual(new_parts["shared_data"]["type_guid"], str(GPT.GUID_LINUX_FS))
+            self.assertEqual(new_parts["shared_data"]["first_lba"], old_parts["shared_data"]["first_lba"])
+            self.assertEqual(new_parts["shared_data"]["last_lba"], old_parts["shared_data"]["last_lba"])
+            for keep in ("userdata", "macos_esp", "macos_nvram", "macos"):
+                self.assertEqual(new_parts[keep]["first_lba"], old_parts[keep]["first_lba"])
+                self.assertEqual(new_parts[keep]["last_lba"], old_parts[keep]["last_lba"])
+            # Protected sda1..sda15 must remain verbatim byte-identical
+            prot_slice = slice(2 * GPT.SECTOR_SIZE, 2 * GPT.SECTOR_SIZE + 15 * GPT.GPT_ENTRY_SIZE)
+            self.assertEqual(after["original_primary_gpt_bytes"][prot_slice], bytes(legacy_pri)[prot_slice])
+
+    def test_mirror_latest_stays_stable_and_explicit_tags_select_previews(self):
+        stable, preview = "v1.0.6-elden", "v1.1.0-elden"
+        sha, name = "1" * 64, "PREBUILT-SHA256SUMS"
+        def row(tag, pre):
+            asset = dict(name=name, size=10, sha256=sha, path=f"/downloads/{tag}/{sha}/{name}")
+            return dict(tag=tag, prerelease=pre, assets=[asset])
+        index = {"releases": [row(preview, True), row(stable, False)]}
+        base = "https://github.com/" + TAB.OFFICIAL_RELEASE_REPO + "/releases/"
+        with mock.patch.object(TAB, "_OFFICIAL_MANIFEST_CACHE", index):
+            for path, tag in (("latest/download/", stable), ("download/" + preview + "/", preview)):
+                url, _, _ = TAB._resolve_official_mirror_asset(base + path + name)
+                self.assertIn("/downloads/" + tag + "/", url)
+            index["releases"].pop()
+            with self.assertRaises(ValueError):
+                TAB._resolve_official_mirror_asset(base + "latest/download/" + name)
+
+    def test_pitfall153_low_speed_failover_range_resume_dirty_prefix_and_official_fallback(self) -> None:
+        """Pitfall #153: trickle-throttled mirrors trigger read1 low-speed failover, resume via HTTP 206,
+        self-heal corrupt partial prefixes, exempt the last source, and fall back to elden.0v0.live in 4 MiB ranges."""
+        import io
+        import urllib.error
+
+        repo_url = (
+            "https://github.com/chenyuhao0628/legion-y700-gen4-macos/"
+            "releases/download/v1.0.6-elden/elden-prebuilt-userland.tar.zst"
+        )
+        third_party_url = (
+            "https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/"
+            "v0.17.0/firmware/vendor/erhai/Adreno830/gen80000_sqe.fw"
+        )
+
+        # 1. Candidate ordering (Priority 1): direct -> 3 proxies -> official fallback ONLY for this repo
+        old_pref = TAB._PREFERRED_GITHUB_MIRROR
+        old_cache = TAB._OFFICIAL_MANIFEST_CACHE
+        try:
+            TAB._PREFERRED_GITHUB_MIRROR = None
+            TAB._OFFICIAL_MANIFEST_CACHE = None
+            self.assertEqual(
+                TAB.candidate_download_urls(repo_url),
+                [
+                    repo_url,
+                    "https://gh-proxy.org/" + repo_url,
+                    "https://wget.la/" + repo_url,
+                    "https://hk.gh-proxy.org/" + repo_url,
+                    TAB.OFFICIAL_MIRROR_SENTINEL + repo_url,
+                ],
+            )
+            self.assertEqual(
+                TAB.candidate_download_urls(third_party_url),
+                [
+                    third_party_url,
+                    "https://gh-proxy.org/" + third_party_url,
+                    "https://wget.la/" + third_party_url,
+                    "https://hk.gh-proxy.org/" + third_party_url,
+                ],
+            )
+
+            # 2. Low-speed stall on preferred gh-proxy.org -> clears preference, notifies status_cb,
+            #    and resumes via HTTP 206 Range on the next mirror (and tests dirty-prefix self-heal!)
+            payload = (b"A" * (128 * 1024)) + (b"B" * (256 * 1024))  # 384 KiB >= LOW_SPEED_MIN_FILE_BYTES
+            want_sha = hashlib.sha256(payload).hexdigest()
+            clock = [100.0]
+
+            class _TrickleResp:
+                def __init__(self, chunks: list[tuple[bytes, float]], total: int, status: int = 200, cr: str = "") -> None:
+                    self._chunks = list(chunks)
+                    self.status = status
+                    self.headers = {"Content-Length": str(total)}
+                    if cr:
+                        self.headers["Content-Range"] = cr
+
+                def read1(self, n: int = 65536) -> bytes:
+                    if not self._chunks:
+                        return b""
+                    data, dt = self._chunks.pop(0)
+                    clock[0] += dt
+                    return data
+
+                def read(self, n: int = -1) -> bytes:
+                    return self.read1(n)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            seen_reqs: list[tuple[str, str | None]] = []
+            statuses: list[str] = []
+
+            def fake_urlopen_resume(req, timeout=15.0):
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                rng = req.get_header("Range") if hasattr(req, "get_header") else None
+                seen_reqs.append((u, rng))
+                if u == "https://gh-proxy.org/" + repo_url:
+                    # Burst 64 KiB (corrupt bytes to also test dirty-prefix self-heal!), then trickle 1 KiB every 3s -> stalls at ~15s
+                    chunks = [(b"X" * 65536, 0.2)] + [(b"X" * 1024, 3.0) for _ in range(10)]
+                    return _TrickleResp(chunks, len(payload))
+                if u == repo_url:
+                    raise urllib.error.URLError("direct blocked")
+                if u == "https://wget.la/" + repo_url:
+                    if rng == f"bytes={65536 + 5 * 1024}-" or (rng and rng.startswith("bytes=")):
+                        off = int(rng.split("=")[1].split("-")[0])
+                        rem = payload[off:]
+                        return _TrickleResp(
+                            [(rem, 0.1)],
+                            len(rem),
+                            status=206,
+                            cr=f"bytes {off}-{len(payload) - 1}/{len(payload)}",
+                        )
+                    # Clean retry from 0 after dirty-prefix SHA-256 mismatch
+                    return _TrickleResp([(payload, 0.1)], len(payload), status=200)
+                raise AssertionError(f"Unexpected URL: {u}")
+
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "userland.tar.zst"
+                TAB._PREFERRED_GITHUB_MIRROR = "https://gh-proxy.org/"
+                with (
+                    mock.patch.object(TAB.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_resume),
+                ):
+                    got = TAB.download_file_verified(repo_url, dst, want_sha, status_cb=statuses.append)
+                self.assertEqual(got.read_bytes(), payload)
+                self.assertEqual(TAB._PREFERRED_GITHUB_MIRROR, "https://wget.la/")
+                # Must have tried wget.la with Range first, detected corrupt prefix SHA-256, and self-healed from 0 on wget.la
+                wget_reqs = [r for r in seen_reqs if r[0] == "https://wget.la/" + repo_url]
+                self.assertEqual(len(wget_reqs), 2)
+                self.assertIsNotNone(wget_reqs[0][1])
+                self.assertIsNone(wget_reqs[1][1])
+                self.assertTrue(any("gh-proxy.org" in s for s in statuses))
+
+            # 3. Last-candidate exemption: a non-GitHub single-source URL must NOT abort on slow trickle
+            apple_url = "https://updates.cdn-apple.com/2026/slow.bin"
+            clock[0] = 200.0
+            slow_chunks = [(payload[i : i + 65536], 8.0) for i in range(0, len(payload), 65536)]
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "slow.bin"
+                with (
+                    mock.patch.object(TAB.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch("urllib.request.urlopen", return_value=_TrickleResp(slow_chunks, len(payload))),
+                ):
+                    got = TAB.download_file_verified(apple_url, dst, want_sha)
+                self.assertEqual(got.read_bytes(), payload)
+
+            # 4. Full failover to official mirror (elden.0v0.live) in sequential 4 MiB Range blocks
+            big_payload = (b"01234567" * (512 * 1024)) + b"TAIL_BYTES"  # 4 MiB + 10 bytes -> 2 Range blocks
+            big_sha = hashlib.sha256(big_payload).hexdigest()
+            off_path = f"/downloads/v1.0.6-elden/{big_sha}/elden-prebuilt-userland.tar.zst"
+            manifest_bytes = json.dumps({
+                "releases": [{
+                    "tag": "v1.0.6-elden",
+                    "assets": [{
+                        "name": "elden-prebuilt-userland.tar.zst",
+                        "size": len(big_payload),
+                        "sha256": big_sha,
+                        "path": off_path,
+                    }],
+                }],
+            }).encode("utf-8")
+            off_ranges: list[str] = []
+            manifest_hits = [0]
+
+            def fake_urlopen_official(req, timeout=15.0):
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                if u == TAB.OFFICIAL_MIRROR_INDEX:
+                    manifest_hits[0] += 1
+                    r = io.BytesIO(manifest_bytes)
+                    r.status = 200
+                    r.headers = {"Content-Length": str(len(manifest_bytes))}
+                    return r
+                if u == TAB.OFFICIAL_MIRROR_SITE + off_path:
+                    rng = req.get_header("Range")
+                    off_ranges.append(rng)
+                    s, e = map(int, rng.split("=")[1].split("-"))
+                    slice_b = big_payload[s : e + 1]
+                    r = io.BytesIO(slice_b)
+                    r.status = 206
+                    r.headers = {
+                        "Content-Length": str(len(slice_b)),
+                        "Content-Range": f"bytes {s}-{e}/{len(big_payload)}",
+                    }
+                    return r
+                raise urllib.error.URLError("upstream blocked")
+
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "elden-prebuilt-userland.tar.zst"
+                TAB._PREFERRED_GITHUB_MIRROR = None
+                TAB._OFFICIAL_MANIFEST_CACHE = None
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_official):
+                    got = TAB.download_file_verified(repo_url, dst, big_sha)
+                self.assertEqual(got.read_bytes(), big_payload)
+                self.assertEqual(manifest_hits[0], 1)
+                self.assertEqual(off_ranges, ["bytes=0-4194303", f"bytes=4194304-{len(big_payload) - 1}"])
+                self.assertEqual(TAB._PREFERRED_GITHUB_MIRROR, TAB.OFFICIAL_MIRROR_SENTINEL)
+                # Subsequent third-party download must NOT query official sentinel even when preferred == official:
+                self.assertFalse(any(u.startswith(TAB.OFFICIAL_MIRROR_SENTINEL) for u in TAB.candidate_download_urls(third_party_url)))
+
+            # 5. Wizard network._download_github_with_fallback also trips low-speed stall and fails over
+            scripts_str = str(REPO_ROOT / "scripts")
+            if scripts_str not in sys.path:
+                sys.path.insert(0, scripts_str)
+            from elden_wizard import network as net_mod, state as state_mod
+            with tempfile.TemporaryDirectory() as td:
+                st = state_mod.WizardState(work_dir=td, mirror_mode="ghproxy_org")
+                st.save = lambda: None  # type: ignore[method-assign]
+                clock[0] = 300.0
+                wiz_urls: list[str] = []
+
+                def fake_open(req, timeout=15.0):
+                    u = req.full_url if hasattr(req, "full_url") else str(req)
+                    wiz_urls.append(u)
+                    if u.startswith("https://gh-proxy.org/"):
+                        return _TrickleResp([(b"Z" * 1024, 3.0) for _ in range(10)], len(payload))
+                    return _TrickleResp([(payload, 0.1)], len(payload))
+
+                fake_opener = mock.Mock()
+                fake_opener.open.side_effect = fake_open
+                dst = Path(td) / "wiz.tar.zst"
+                with (
+                    mock.patch.object(net_mod.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch.object(net_mod, "_build_url_opener", return_value=fake_opener),
+                ):
+                    got = net_mod._download_github_with_fallback(repo_url, dst, state=st, expected_sha256=want_sha)
+                self.assertEqual(got.read_bytes(), payload)
+                self.assertEqual(len(wiz_urls), 2)
+                self.assertTrue(wiz_urls[0].startswith("https://gh-proxy.org/"))
+                self.assertTrue(wiz_urls[1].startswith("https://wget.la/"))
+                self.assertEqual(st.mirror_mode, "wget_la")
+        finally:
+            TAB._PREFERRED_GITHUB_MIRROR = old_pref
+            TAB._OFFICIAL_MANIFEST_CACHE = old_cache
+
+    def test_recovery_has_no_kernel_detects_partlabel_and_custom_kernel(self) -> None:
+        """P1-1: _recovery_has_no_kernel reads partlabel_dir/recovery_{slot} and disables
+        STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT when custom recovery carries its own kernel."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pl = root / "by-partlabel"
+            pl.mkdir()
+
+            def _write_recovery_hdr(name: str, *, header_version: int, kernel_size: int) -> None:
+                hdr = bytearray(64)
+                hdr[0:8] = b"ANDROID!"
+                struct.pack_into("<I", hdr, 8, kernel_size)
+                struct.pack_into("<I", hdr, 40, header_version)
+                (pl / name).write_bytes(bytes(hdr))
+
+            # Missing recovery partition -> default True (stock GKI v4 assumption)
+            self.assertTrue(ENG._recovery_has_no_kernel("a", pl))
+
+            # Stock TB322FC GKI v4 ramdisk-only recovery (kernel_size == 0) -> True
+            _write_recovery_hdr("recovery_a", header_version=4, kernel_size=0)
+            self.assertTrue(ENG._recovery_has_no_kernel("a", pl))
+            self.assertTrue(ENG._recovery_has_no_kernel("_a", pl))
+
+            # Custom TWRP/kernel-bearing recovery (v4 or v3, kernel_size > 0) -> False
+            _write_recovery_hdr("recovery_a", header_version=4, kernel_size=0x100000)
+            self.assertFalse(ENG._recovery_has_no_kernel("a", pl))
+            _write_recovery_hdr("recovery_b", header_version=3, kernel_size=4096)
+            self.assertFalse(ENG._recovery_has_no_kernel("b", pl))
+
+            # Verify _prepare_multiboot threads cfg.partlabel_dir into _recovery_has_no_kernel
+            hydrated = root / "hydrated"
+            (hydrated / "boot-inputs").mkdir(parents=True)
+            for rel in ("stage0.bin", "boot-inputs/esp-shim.bin", "erhai-esp.fd", "UniXNU.efi"):
+                (hydrated / rel).write_bytes(b"X" * 64)
+            android_boot = root / "android_boot.img"
+            android_boot.write_bytes(b"A" * 64)
+            cfg = ENG.EngineConfig(
+                slot="a",
+                partlabel_dir=pl,
+                elden_repo=REPO_ROOT,
+                aosp_testkey=root / "missing.pem",
+            )
+            seen_flags: list[bool] = []
+
+            def fake_build(**kw):
+                seen_flags.append(bool(kw["bootconfig_require_force_normal_boot"]))
+                return {"have_android": True, "total_bytes": TAB.BOOT_PARTITION_BYTES}
+
+            import multiboot.boot_hook_elden as bhe
+
+            with (
+                mock.patch.object(bhe, "build_multiboot_boot_a", side_effect=fake_build),
+                mock.patch.object(bhe, "compose_bootshim_uefi", return_value=b"SHIM"),
+            ):
+                ENG._prepare_multiboot(cfg, hydrated, ("android", "macos"), android_boot, None, root / "out1.img", True)
+                _write_recovery_hdr("recovery_a", header_version=4, kernel_size=0)
+                ENG._prepare_multiboot(cfg, hydrated, ("android", "macos"), android_boot, None, root / "out2.img", True)
+            self.assertEqual(seen_flags, [False, True])
+
+    def test_p0_1_embedded_android_seed_idempotent_reextract_and_lz4_root_detection(self) -> None:
+        """P0-1 & P1-3: Re-flashing an elden_installer preserves ELDENSD1 seed; LZ4 & rooted boot.img detected."""
+        import struct
+        import elden_boot_image as ebi
+        from elden_wizard.backup import classify_boot_image_content
+        from _gpt_fixtures import make_synthetic_android_v4_boot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stock_bytes, _ = make_synthetic_android_v4_boot()
+            stock_p = root / "stock_boot_a.img"
+            stock_p.write_bytes(stock_bytes)
+
+            inst_hdr = bytearray(4096)
+            inst_k = b"\x00" * 56 + b"ARMd" + b"\x00" * 4036
+            struct.pack_into("<8sIIII", inst_hdr, 0, b"ANDROID!", len(inst_k), 0, 0, 1584)
+            struct.pack_into("<I", inst_hdr, 40, 4)
+            inst_hdr[44 : 44 + len(b"erhai.installer=1")] = b"erhai.installer=1"
+            inst_payload = bytes(inst_hdr) + inst_k
+
+            # Pass 1: pack stock Android seed into installer
+            bound1, meta1 = ebi.prepare_installer_with_embedded_android_seed(
+                inst_payload, stock_p, "a", partition_bytes=2 << 20
+            )
+            self.assertIsNotNone(bound1)
+            inst_img = root / "elden-installer-seeded.img"
+            buf = bytearray(2 << 20)
+            buf[: len(bound1)] = bound1
+            buf[meta1["offset"] : meta1["offset"] + len(meta1["container"])] = meta1["container"]
+            inst_img.write_bytes(bytes(buf))
+
+            cls = classify_boot_image_content(inst_img)
+            self.assertEqual(cls["kind"], "elden_installer")
+            self.assertTrue(cls["has_embedded_android_seed"])
+            self.assertTrue(cls["has_android_kernel"])
+
+            # Pass 2: re-flashing using the already-seeded installer as stock_boot must idempotently inherit seed
+            extracted = ebi.extract_stock_android_gki_v4_payload(inst_img, expected_slot="a")
+            self.assertIsNotNone(extracted)
+            bound2, meta2 = ebi.prepare_installer_with_embedded_android_seed(
+                inst_payload, inst_img, "a", partition_bytes=2 << 20
+            )
+            self.assertEqual(meta2["uncompressed_sha256"], meta1["uncompressed_sha256"])
+            self.assertIn(b"elden.seed=v1:a:", bound2[44:1580])
+
+            # LZ4-legacy compressed kernel + non-zero Magisk ramdisk must classify as stock_android + likely_rooted
+            raw_k = bytearray(8192)
+            raw_k[56:60] = b"ARMd"
+            # Encode raw_k as a valid LZ4 legacy literal-only block (token 0xF0 + extended literal length)
+            rem = len(raw_k) - 15
+            lz4_blk = bytearray([0xF0])
+            while rem >= 255:
+                lz4_blk.append(255)
+                rem -= 255
+            lz4_blk.append(rem)
+            lz4_blk.extend(raw_k)
+            lz4_stream = ebi.LZ4_LEGACY_MAGIC + struct.pack("<I", len(lz4_blk)) + bytes(lz4_blk)
+            rd = b"initramfs-magisk-overlay" + b"\x00" * 100
+            hdr_r = bytearray(4096)
+            struct.pack_into("<8sIIII", hdr_r, 0, b"ANDROID!", len(lz4_stream), len(rd), 0, 1584)
+            struct.pack_into("<I", hdr_r, 40, 4)
+            k_pad = lz4_stream + b"\x00" * (ebi._align_up(len(lz4_stream)) - len(lz4_stream))
+            rd_pad = rd + b"\x00" * (ebi._align_up(len(rd)) - len(rd))
+            rooted_p = root / "rooted_lz4_boot.img"
+            rooted_p.write_bytes(bytes(hdr_r) + k_pad + rd_pad)
+
+            cls_r = classify_boot_image_content(rooted_p)
+            self.assertEqual(cls_r["kind"], "stock_android")
+            self.assertEqual(cls_r["kernel_compression"], "lz4")
+            self.assertTrue(cls_r["likely_rooted"])
+            self.assertIn("android-boot.img", cls_r["advice"])
+
+    def test_p0_2_mark_lun4_slot_b_successful_direct(self) -> None:
+        """P0-2: Active slot B must be marked successful (0x7F) in both LUN4 GPT copies with CRC & readback."""
+        import os
+        import struct
+        import zlib
+        import elden_gpt_carve as gpt
+
+        sector = 4096
+        total_sectors = 65536  # sparse 256 MiB LUN4 disk (realistic 96 MiB boot_a + boot_b)
+        ent_count = 128
+        ent_size = 128
+        ent_sectors = (ent_count * ent_size) // sector  # 4 sectors
+        pri_ent_lba = 2
+        bak_ent_lba = total_sectors - 1 - ent_sectors
+        bak_hdr_lba = total_sectors - 1
+
+        def _write_lun4(path: Path, a_byte: int, b_byte: int) -> None:
+            entries = bytearray(ent_count * ent_size)
+            for idx, (name, first, last, sbyte) in enumerate((
+                ("boot_a", 1000, 1000 + 24576 - 1, a_byte),
+                ("boot_b", 30000, 30000 + 24576 - 1, b_byte),
+            )):
+                attrs = (sbyte & 0xFF) << 48
+                struct.pack_into(
+                    "<16s16sQQQ72s",
+                    entries,
+                    idx * ent_size,
+                    b"\x11" * 16,
+                    bytes([idx + 1]) * 16,
+                    first,
+                    last,
+                    attrs,
+                    name.encode("utf-16-le").ljust(72, b"\x00"),
+                )
+            ent_crc = zlib.crc32(entries) & 0xFFFFFFFF
+            with path.open("wb") as f:
+                f.truncate(total_sectors * sector)
+                for cur_lba, other_lba, e_lba in ((1, bak_hdr_lba, pri_ent_lba), (bak_hdr_lba, 1, bak_ent_lba)):
+                    hdr = bytearray(sector)
+                    struct.pack_into(
+                        "<8sIIIIQQQQ16sQIII",
+                        hdr,
+                        0,
+                        b"EFI PART",
+                        0x00010000,
+                        92,
+                        0,
+                        0,
+                        cur_lba,
+                        other_lba,
+                        6,
+                        bak_ent_lba - 1,
+                        b"\x22" * 16,
+                        e_lba,
+                        ent_count,
+                        ent_size,
+                        ent_crc,
+                    )
+                    hcrc = zlib.crc32(hdr[:16] + b"\x00\x00\x00\x00" + hdr[20:92]) & 0xFFFFFFFF
+                    struct.pack_into("<I", hdr, 16, hcrc)
+                    f.seek(cur_lba * sector)
+                    f.write(hdr)
+                    f.seek(e_lba * sector)
+                    f.write(entries)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lun4 = root / "sde.img"
+            _write_lun4(lun4, a_byte=0x00, b_byte=0x3F)
+            bak_dir = root / "esp-bak"
+
+            ok = TAB.mark_boot_slot_successful("b", root / "esp", root, lun4_dev=lun4, backup_dir=bak_dir)
+            self.assertTrue(ok)
+            self.assertTrue((bak_dir / "lun4-primary-hdr-lba1.bin").is_file())
+            self.assertTrue((bak_dir / f"lun4-backup-hdr-lba{bak_hdr_lba}.bin").is_file())
+
+            # Verify both primary and backup GPT copies now mark boot_b = 0x7F with valid CRCs
+            entries_after = gpt.read_lun4_entries(lun4)
+            st = gpt.boot_slot_status(entries_after)
+            self.assertTrue(st["boot_b"]["active"])
+            self.assertTrue(st["boot_b"]["successful"])
+            self.assertEqual((entries_after["boot_b"][2] >> 48) & 0xFF, 0x7F)
+            # Backup header & entries CRC check via internal reader
+            fd = os.open(str(lun4), os.O_RDONLY)
+            try:
+                _ph, pe, _pf = TAB._read_gpt_copy(fd, 1, sector)
+                _bh, be, _bf = TAB._read_gpt_copy(fd, bak_hdr_lba, sector)
+                self.assertEqual(pe, be)
+            finally:
+                os.close(fd)
+
+            # Second call is idempotent
+            self.assertTrue(TAB.mark_boot_slot_successful("b", root / "esp", root, lun4_dev=lun4))
+
+            # Inactive slot B must fail closed (returns False via wrapper, leaves GPT untouched)
+            lun4_bad = root / "sde_inactive_b.img"
+            _write_lun4(lun4_bad, a_byte=0x7F, b_byte=0x00)
+            with lun4_bad.open("rb") as fb:
+                pri_before = fb.read(6 * sector)
+            with mock.patch.object(sys, "stderr"):
+                self.assertFalse(TAB.mark_boot_slot_successful("b", root / "esp", root, lun4_dev=lun4_bad))
+            with lun4_bad.open("rb") as fb:
+                self.assertEqual(fb.read(6 * sector), pri_before)
+
+    def test_p1_1_unlocked_avb_marker_and_bootconfig_capture(self) -> None:
+        """P1-1: Unlocked installer stamps com.elden.bl_mode=unlocked and init captures /proc/bootconfig."""
+        import struct
+        import tomllib
+        prep = _load("elden_installer_prep_p11", "scripts/elden-installer-prep.py")
+        bs = _load("elden_boot_source_p11", "scripts/installer/elden_boot_source.py")
+
+        init_sh = BLD.generate_elden_init_script()
+        self.assertIn("/proc/bootconfig", init_sh)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inst_hdr = bytearray(4096)
+            inst_k = b"\x00" * 56 + b"ARMd" + b"\x00" * 4036
+            struct.pack_into("<8sIIII", inst_hdr, 0, b"ANDROID!", len(inst_k), 0, 0, 1584)
+            struct.pack_into("<I", inst_hdr, 40, 4)
+            inst_hdr[44 : 44 + len(b"erhai.installer=1")] = b"erhai.installer=1"
+            inst_p = root / "elden-installer.img"
+            inst_p.write_bytes(bytes(inst_hdr) + inst_k)
+
+            cfg = tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text(encoding="utf-8"))
+            res = prep.prepare_unlocked_bl_installer(
+                inst_p,
+                root / "out",
+                cfg=cfg,
+                image_only=True,
+            )
+            self.assertEqual(res["props"].get("com.elden.bl_mode"), "unlocked")
+            # Even with empty cmdline and valid AOSP-signed image (passed=True), probe detects unlocked=True
+            empty_cmd = root / "empty-cmdline"
+            empty_cmd.write_text("console=tty0\n", encoding="utf-8")
+            self.assertTrue(
+                bs.detect_bootloader_unlocked(
+                    empty_cmd,
+                    boot_dev=Path(res["signed_image"]),
+                    probe_boot_dev=True,
+                )
+            )
+
+    def test_p1_3_and_p2_2_third_party_gpt_and_battery_hints(self) -> None:
+        """P1-3 & P2-2: Clear Chinese guidance for third-party LUN4 GPT anomalies and low-battery charger bypass."""
+        import elden_gpt_carve as gpt
+
+        # All-zero LUN4 slot attributes -> plain-language third-party ROM hint
+        zero_entries = {"boot_a": (1000, 1000 + 24575, 0), "boot_b": (30000, 30000 + 24575, 0)}
+        with self.assertRaisesRegex(ValueError, "第三方移植包"):
+            gpt.active_boot_slot(zero_entries)
+
+        # 64 MiB boot_a -> mentions 96 MiB and third-party LUN4 hint
+        small_entries = {"boot_a": (1000, 1000 + 16383, 0x7F << 48), "boot_b": (30000, 30000 + 24575, 0)}
+        with self.assertRaisesRegex(ValueError, "96 MiB"):
+            gpt.check_install_slot(small_entries, "a")
+
+        # Low battery message clearly explains plugging charger bypasses 50% wait
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = ENG.EngineConfig(
+                work_root=root,
+                power_sysfs=root / "pwr",
+                elden_repo=REPO_ROOT,
+                slot="a",
+                dry_run=True,
+            )
+            fake_pwr = TAB.PowerStatus(battery_pct=22, charger_online=False)
+            with mock.patch.object(TAB, "read_linux_power_status", return_value=fake_pwr):
+                with self.assertRaisesRegex(RuntimeError, "插上充电器即可立即开始"):
+                    ENG.run_on_device_install(cfg)
+
+    def test_p1_b_lz4_frame_dependent_blocks_and_p2_a_ui_done_screen(self) -> None:
+        """P1-B: LZ4 Frame with B.Indep=0 (dependent blocks) supports cross-block 64 KiB back-refs;
+        P2-A: ui.c dynamically formats A/B slot warning & renders recovery_hint on install/deep-clean."""
+        import struct
+        import elden_boot_image as ebi
+        from elden_wizard.backup import classify_boot_image_content
+
+        # 1. Build a 2-block LZ4 Frame where Block 2 back-references bytes decoded in Block 1
+        blk1_raw = bytearray(128)
+        blk1_raw[56:60] = b"ARMd"
+        blk1_raw[64:80] = b"ELDEN_CROSS_BLK!"
+        # Block 2: 2 literals ("XY") + match referencing offset 66 (64 bytes back into blk1_raw[64:80]), len 16
+        # After 2 literals, len(out) = 130; start = 130 - 66 = 64 -> blk1_raw[64:80] == b"ELDEN_CROSS_BLK!"
+        blk2_comp = bytes([
+            (2 << 4) | 12,  # lit_len=2, match_len=12+4=16
+            ord("X"), ord("Y"),
+            66 & 0xFF, (66 >> 8) & 0xFF,  # offset=66 > 2 (crosses into block 1!)
+        ])
+        expected_raw = bytes(blk1_raw) + b"XY" + b"ELDEN_CROSS_BLK!"
+
+        def _make_lz4_frame(flg_byte: int) -> bytes:
+            hdr = ebi.LZ4_FRAME_MAGIC + bytes([flg_byte, 0x40, 0x00])  # FLG, BD, HC
+            b1 = struct.pack("<I", 0x80000000 | len(blk1_raw)) + bytes(blk1_raw)  # uncompressed block 1
+            b2 = struct.pack("<I", len(blk2_comp)) + blk2_comp                    # compressed block 2
+            end = struct.pack("<I", 0)
+            return hdr + b1 + b2 + end
+
+        # Dependent blocks (FLG=0x40, B.Indep=0) MUST decompress cleanly and classify as stock_android
+        dep_stream = _make_lz4_frame(0x40)
+        self.assertEqual(ebi._decompress_lz4_kernel(dep_stream), expected_raw)
+
+        # Independent blocks (FLG=0x60, B.Indep=1) MUST reject cross-block offset
+        indep_stream = _make_lz4_frame(0x60)
+        with self.assertRaisesRegex(ValueError, "Invalid LZ4 match offset"):
+            ebi._decompress_lz4_kernel(indep_stream)
+
+        with tempfile.TemporaryDirectory() as td:
+            boot_p = Path(td) / "lz4_dep_boot.img"
+            hdr = bytearray(4096)
+            struct.pack_into("<8sIIII", hdr, 0, b"ANDROID!", len(dep_stream), 0, 0, 1584)
+            struct.pack_into("<I", hdr, 40, 4)
+            boot_p.write_bytes(bytes(hdr) + dep_stream)
+            cls = classify_boot_image_content(boot_p)
+            self.assertEqual(cls["kind"], "stock_android")
+            self.assertEqual(cls["kernel_compression"], "lz4")
+
+        # 2. P2-A: server emits recovery_hint only when Android userdata may be shrunk/rebuilt,
+        #    respects en/zh language, and ui.c dynamically formats slot warning & renders recovery_hint.
+        server = _load("elden_setup_server_p2a", "scripts/installer/elden_setup_server.py")
+        srv = server.EldenSetupServer(lambda line: None, async_net=False)
+        for mode, layout, lang, expect_hint in (
+            ("install", "android-macos", "zh", True),
+            ("deep-clean-install", "android-linux-macos", "en", True),
+            ("install", "macos-only", "zh", False),
+            ("update", "android-macos", "zh", False),
+            ("reinstall-macos", "android-macos", "zh", False),
+        ):
+            srv.mode = mode
+            srv.layout = layout
+            srv.lang = lang
+            with mock.patch.object(server.engine, "run_on_device_install", return_value={"slot": "b", "slot_marked": True}):
+                srv._run_install()
+            done = srv.current()
+            self.assertEqual(done["layout"], layout)
+            if expect_hint:
+                self.assertIn("fastboot -w", done["recovery_hint"])
+            else:
+                self.assertEqual(done["recovery_hint"], "")
+
+        ui_src = (REPO_ROOT / "scripts/builder/elden-ui/ui.c").read_text(encoding="utf-8")
+        self.assertIn("%c 槽未标记为启动成功", ui_src)
+        self.assertIn("Slot %c was not marked successful", ui_src)
+        self.assertIn('jstr(m, "slot")', ui_src)
+        self.assertIn('jstr(m, "recovery_hint")', ui_src)
+
+    def test_pitfall158_on_device_identity_generation_preservation_and_builder_staging(self) -> None:
+        """Pitfall #158: builder bundles elden_identity.py; on-device install generates DRID v2
+        EFI/DARWIN/IDENTITY.BIN; update self-heals when missing and preserves when present;
+        reinstall-macos rescues IDENTITY.BIN across ESP reformat without rotating ECID."""
+        ei = _load("elden_identity_p158", "scripts/elden_identity.py")
+
+        # 1. Installer builder must bundle scripts/elden_identity.py into stage_installer_modules & PYTHON_SMOKE
+        self.assertIn("elden_identity", BLD.PYTHON_SMOKE)
+        bld_src = (REPO_ROOT / "scripts/builder/elden-installer-build.py").read_text(encoding="utf-8")
+        self.assertIn('"scripts/elden_identity.py"', bld_src)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            BLD.stage_installer_modules(root, REPO_ROOT)
+            self.assertTrue((root / "opt/erhai/elden/scripts/elden_identity.py").is_file())
+
+        # 2. Direct _ensure_esp_identity invariants: generate, preserve, mismatch-refusal, corrupt-recovery
+        with tempfile.TemporaryDirectory() as td:
+            esp = Path(td) / "esp"
+            esp.mkdir()
+            act1, fp1 = ENG._ensure_esp_identity(esp)
+            self.assertEqual(act1, "generated")
+            id_path = esp / "EFI/DARWIN/IDENTITY.BIN"
+            bak_path = esp / "EFI/elden-installer/backup/IDENTITY.BIN"
+            self.assertTrue(id_path.is_file())
+            self.assertTrue(bak_path.is_file())
+            raw1 = id_path.read_bytes()
+            self.assertEqual(bak_path.read_bytes(), raw1)
+            ecid1, mac1, serial1, mlb1 = ei.unpack_identity(raw1)
+            self.assertEqual(fp1, ei.fingerprint(raw1))
+
+            # Repeat call preserves exact bytes (no ECID rotation)
+            act2, fp2 = ENG._ensure_esp_identity(esp)
+            self.assertEqual(act2, "preserved")
+            self.assertEqual(fp2, fp1)
+            self.assertEqual(id_path.read_bytes(), raw1)
+
+            # Conflicting staged identity must refuse to overwrite existing valid ESP identity
+            other_staged = Path(td) / "other-IDENTITY.BIN"
+            other_staged.write_bytes(ei.generate_identity())
+            with self.assertRaisesRegex(ValueError, "IDENTITY MISMATCH"):
+                ENG._ensure_esp_identity(esp, staged_identity=other_staged)
+            self.assertEqual(id_path.read_bytes(), raw1)
+
+            # Corrupt live IDENTITY.BIN recovers original ECID from backup instead of rotating
+            id_path.write_bytes(b"\x00" * 10)
+            act3, fp3 = ENG._ensure_esp_identity(esp)
+            self.assertEqual(act3, "restored_from_backup")
+            self.assertEqual(fp3, fp1)
+            self.assertEqual(id_path.read_bytes(), raw1)
+
+            # Non-empty corrupt live IDENTITY.BIN with NO backup refuses to silently rotate ECID
+            bak_path.unlink()
+            id_path.write_bytes(b"\x00" * 10)
+            with self.assertRaisesRegex(ValueError, "Refusing to silently rotate ECID"):
+                ENG._ensure_esp_identity(esp)
+
+        # 3. E2E install -> update (preserved) -> legacy update (self-heal) -> reinstall-macos (rescued across reformat)
+        with _OnDeviceE2EHarness() as h:
+            cfg_inst = h.make_cfg("install", "w-p158-install")
+            cfg_inst.layout = "macos"
+            res_inst = ENG.run_on_device_install(cfg_inst, ops=h.make_ops(cfg_inst))
+            self.assertTrue(res_inst["ok"])
+            self.assertEqual(res_inst["identity_action"], "generated")
+            id_file = h.esp_dir / "EFI/DARWIN/IDENTITY.BIN"
+            bak_file = h.esp_dir / "EFI/elden-installer/backup/IDENTITY.BIN"
+            self.assertTrue(id_file.is_file())
+            self.assertTrue(bak_file.is_file())
+            raw_inst = id_file.read_bytes()
+            ecid, mac, serial, mlb = ei.unpack_identity(raw_inst)
+            self.assertEqual(bak_file.read_bytes(), raw_inst)
+            self.assertEqual(res_inst["identity_fingerprint"], ei.fingerprint(raw_inst))
+            # Never leak raw secrets into return summary or state.json
+            summary_json = json.dumps(res_inst)
+            state_json = json.dumps(TAB.load_resumable_state(h.esp_dir))
+            for secret in (serial, mlb, ecid.hex(), mac.hex()):
+                self.assertNotIn(secret, summary_json)
+                self.assertNotIn(secret, state_json)
+
+            # Update mode preserves existing IDENTITY.BIN byte-for-byte
+            cfg_upd = h.make_cfg("update", "w-p158-update")
+            res_upd = ENG.run_on_device_install(cfg_upd, ops=h.make_ops(cfg_upd))
+            self.assertTrue(res_upd["ok"])
+            self.assertEqual(res_upd["identity_action"], "preserved")
+            self.assertEqual(id_file.read_bytes(), raw_inst)
+
+            # Reinstall-macos reformats ESP yet rescues and restores exact IDENTITY.BIN without rotating ECID
+            cfg_re = h.make_cfg("reinstall-macos", "w-p158-reinstall")
+            ops_re = h.make_ops(cfg_re)
+            res_re = ENG.run_on_device_install(cfg_re, ops=ops_re)
+            self.assertTrue(res_re["ok"])
+            self.assertEqual(ops_re.formatted_esp, 1)
+            self.assertEqual(res_re["identity_action"], "restored_from_staged")
+            self.assertEqual(id_file.read_bytes(), raw_inst)
+            self.assertEqual(bak_file.read_bytes(), raw_inst)
+
+            # Legacy installer upgrade: missing both live and backup IDENTITY.BIN self-heals on update
+            id_file.unlink()
+            bak_file.unlink()
+            cfg_heal = h.make_cfg("update", "w-p158-heal")
+            res_heal = ENG.run_on_device_install(cfg_heal, ops=h.make_ops(cfg_heal))
+            self.assertTrue(res_heal["ok"])
+            self.assertEqual(res_heal["identity_action"], "generated")
+            healed_raw = id_file.read_bytes()
+            ei.unpack_identity(healed_raw)
+            self.assertEqual(bak_file.read_bytes(), healed_raw)
+
+    def test_pitfall166_installer_ui_parity_source_stamp_and_nonblank_ppm(self) -> None:
+        import lzma
+
+        ui_dir = REPO_ROOT / "scripts/builder/elden-ui"
+        src_sha = BLD.compute_elden_ui_source_sha256(ui_dir)
+        self.assertRegex(src_sha, r"^[0-9a-f]{64}$")
+
+        srv_src = (REPO_ROOT / "scripts/installer/elden_setup_server.py").read_text(encoding="utf-8")
+        screens = BLD.extract_setup_server_screens(srv_src)
+        self.assertIn("diagnostics", screens)
+        self.assertTrue(
+            {"welcome", "layouts", "account", "wifi", "diagnostics", "confirm", "progress", "done", "error"} <= screens,
+            screens,
+        )
+
+        ui_c = (ui_dir / "ui.c").read_text(encoding="utf-8")
+        for sname in sorted(screens):
+            self.assertIn(f'"{sname}"', ui_c, f"ui.c missing screen branch {sname!r}")
+        self.assertIn("build_unknown_screen", ui_c)
+        self.assertIn("lv_obj_set_hidden", ui_c)
+
+        main_c = (ui_dir / "main.c").read_text(encoding="utf-8")
+        self.assertIn("ELDEN_UI_SRC_SHA256", main_c)
+        self.assertIn('"--version"', main_c)
+
+        def _make_valid_root(root: Path, *, ui_blob: bytes, sums_text: str) -> None:
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "init").write_text(BLD.generate_elden_init_script(900), encoding="utf-8")
+            (root / "lib/firmware").mkdir(parents=True, exist_ok=True)
+            (root / "bin").mkdir(parents=True, exist_ok=True)
+            (root / "bin/busybox").write_bytes(b"\x7fELF")
+            ui_dst = root / "opt/erhai/ui/erhai-installer-ui"
+            ui_dst.parent.mkdir(parents=True, exist_ok=True)
+            ui_dst.write_bytes(ui_blob)
+            BLD.stage_elden_runtime_files(root, REPO_ROOT)
+            BLD.stage_public_aosp_testkey(root, REPO_ROOT)
+            pb_dst = root / "opt/erhai/prebuilt.sha256"
+            pb_dst.parent.mkdir(parents=True, exist_ok=True)
+            pb_dst.write_text(sums_text, encoding="utf-8")
+
+        valid_ui = (
+            b"\x7fELF\x00"
+            + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens))
+            + f"ELDEN_UI_SRC_SHA256={src_sha}\x00".encode("ascii")
+        )
+        stale_ui = (
+            b"\x7fELF\x00"
+            + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens - {"diagnostics"}))
+        )
+        wrong_stamp_ui = (
+            b"\x7fELF\x00"
+            + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens))
+            + (b"ELDEN_UI_SRC_SHA256=" + b"0" * 64 + b"\x00")
+        )
+        sums_txt = "a" * 64 + "  elden-prebuilt-boot.tar.zst\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            sums_file = td_p / "PREBUILT-SHA256SUMS"
+            sums_file.write_text(sums_txt, encoding="utf-8")
+
+            good_root = td_p / "good"
+            _make_valid_root(good_root, ui_blob=valid_ui, sums_text=sums_txt)
+            self.assertEqual(
+                BLD.audit_installer_ui_and_parity(good_root, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file),
+                [],
+            )
+
+            stale_root = td_p / "stale"
+            _make_valid_root(stale_root, ui_blob=stale_ui, sums_text="b" * 64 + "  old.tar.zst\n")
+            errs = BLD.audit_installer_ui_and_parity(stale_root, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(any("diagnostics" in e for e in errs), errs)
+            self.assertTrue(any("ELDEN_UI_SRC_SHA256" in e for e in errs), errs)
+            self.assertTrue(any("PREBUILT_PARITY" in e for e in errs), errs)
+
+            wrong_root = td_p / "wrong"
+            _make_valid_root(wrong_root, ui_blob=wrong_stamp_ui, sums_text=sums_txt)
+            errs_w = BLD.audit_installer_ui_and_parity(wrong_root, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(any("mismatch" in e for e in errs_w), errs_w)
+
+            # untracked stamp MUST be rejected even when elden_repo=None
+            untracked_ui = (
+                b"\x7fELF\x00"
+                + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens))
+                + b"ELDEN_UI_SRC_SHA256=untracked\x00"
+            )
+            untracked_root = td_p / "untracked"
+            _make_valid_root(untracked_root, ui_blob=untracked_ui, sums_text=sums_txt)
+            errs_u = BLD.audit_installer_ui_and_parity(untracked_root, elden_repo=None)
+            self.assertTrue(any("untracked" in e for e in errs_u), errs_u)
+
+            # Expanded SCRIPT_PARITY: stale helper, multiboot module, board config, and /init MUST fail
+            drift_root = td_p / "drift"
+            _make_valid_root(drift_root, ui_blob=valid_ui, sums_text=sums_txt)
+            (drift_root / "opt/erhai/elden/scripts/elden-assemble-macos.py").write_text("# stale\n", encoding="utf-8")
+            (drift_root / "opt/erhai/elden/scripts/multiboot/gpt_planner.py").write_text("# stale\n", encoding="utf-8")
+            (drift_root / "opt/erhai/elden/boards/elden/board.toml").write_text("# stale\n", encoding="utf-8")
+            (drift_root / "init").write_text("#!/bin/sh\necho stale\n", encoding="utf-8")
+            errs_d = BLD.audit_installer_ui_and_parity(drift_root, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(any("scripts/elden-assemble-macos.py" in e for e in errs_d), errs_d)
+            self.assertTrue(any("scripts/multiboot/gpt_planner.py" in e for e in errs_d), errs_d)
+            self.assertTrue(any("boards/elden/board.toml" in e for e in errs_d), errs_d)
+            self.assertTrue(any("/init differs" in e for e in errs_d), errs_d)
+
+            # QEMU smoke screen coverage + non-fallback title assertions
+            self.assertEqual(BLD.verify_qemu_smoke_covers_server_screens(good_root), [])
+            smoke_frames = BLD.build_qemu_ui_smoke_frames()
+            self.assertTrue(all(lbl for _fn, _payload, lbl in smoke_frames))
+            self.assertEqual(smoke_frames[-1][2], "安装器界面版本不匹配")
+            self.assertTrue(all(lbl != "安装器界面版本不匹配" for _fn, _payload, lbl in smoke_frames[:-1]))
+            extra_srv_root = td_p / "extra_srv"
+            _make_valid_root(extra_srv_root, ui_blob=valid_ui, sums_text=sums_txt)
+            srv_copy = extra_srv_root / "opt/erhai/elden/scripts/installer/elden_setup_server.py"
+            srv_copy.write_text(srv_copy.read_text(encoding="utf-8") + '\n# {"screen": "brand_new_screen"}\n', encoding="utf-8")
+            self.assertEqual(BLD.verify_qemu_smoke_covers_server_screens(extra_srv_root), ["brand_new_screen"])
+            with self.assertRaisesRegex(RuntimeError, "UNCOVERED_SCREEN_IN_QEMU_SMOKE"):
+                BLD.run_qemu_ui_smoke(extra_srv_root, Path("/bin/false"), td_p / "shots")
+
+            # _parse_newc_cpio_to_dir MUST preserve leading dots on dotfiles (./.hidden -> .hidden)
+            dot_src = td_p / "dot_src"
+            dot_src.mkdir()
+            (dot_src / ".hidden_marker").write_text("ok\n", encoding="utf-8")
+            dot_cpio = td_p / "dot.cpio"
+            BLD.write_newc_cpio(dot_src, dot_cpio)
+            dot_out = td_p / "dot_out"
+            dot_out.mkdir()
+            BLD._parse_newc_cpio_to_dir(dot_cpio.read_bytes(), dot_out)
+            self.assertTrue((dot_out / ".hidden_marker").is_file())
+            self.assertFalse((dot_out / "hidden_marker").exists())
+
+            # Verify PPM non-blank detector: header/footer only (blank center) MUST fail
+            w, h = 3040, 1904
+            bg = bytes((0x0B, 0x0D, 0x12))
+            fg = bytes((0xF4, 0xF6, 0xFA))
+            hdr_band = fg * (w * 124)
+            blank_mid = bg * (w * (1820 - 124))
+            ftr_band = fg * (w * (h - 1820))
+            blank_ppm = td_p / "blank.ppm"
+            blank_ppm.write_bytes(f"P6\n{w} {h}\n255\n".encode("ascii") + hdr_band + blank_mid + ftr_band)
+            ok_b, ratio_b = BLD.verify_headless_ppm_nonblank(blank_ppm)
+            self.assertFalse(ok_b, f"Expected blank frame failure, got ratio={ratio_b}")
+            self.assertEqual(ratio_b, 0.0)
+
+            card_mid = bg * (w * 400) + fg * (w * 300) + bg * (w * (1820 - 124 - 700))
+            good_ppm = td_p / "good.ppm"
+            good_ppm.write_bytes(f"P6\n{w} {h}\n255\n".encode("ascii") + hdr_band + card_mid + ftr_band)
+            ok_g, ratio_g = BLD.verify_headless_ppm_nonblank(good_ppm)
+            self.assertTrue(ok_g, f"Expected non-blank frame pass, got ratio={ratio_g}")
+
+            # Verify audit_installer_image_file catches stale UI in both bootimg v2 and GKI v4 images
+            def _pack_cpio_xz(src_root: Path) -> bytes:
+                cpio_p = td_p / f"{src_root.name}.cpio"
+                BLD.write_newc_cpio(src_root, cpio_p)
+                return lzma.compress(cpio_p.read_bytes(), format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32)
+
+            def _make_gki_kernel(rd_xz: bytes) -> bytes:
+                k = bytearray(8192)
+                k[56:60] = b"ARMd"
+                return bytes(k) + rd_xz + b"\x00" * ((-len(rd_xz)) % 4096)
+
+            good_xz = _pack_cpio_xz(good_root)
+            stale_xz = _pack_cpio_xz(stale_root)
+
+            v2_good = td_p / "v2_good.img"
+            v2_good.write_bytes(BLD.write_v2_boot(b"K" * 4096, good_xz, b"D" * 512, b"rdinit=/init"))
+            rep_v2_good = BLD.audit_installer_image_file(v2_good, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(rep_v2_good["ok"], rep_v2_good)
+            self.assertTrue(rep_v2_good["prebuilt_sums_match"])
+
+            v2_stale = td_p / "v2_stale.img"
+            v2_stale.write_bytes(BLD.write_v2_boot(b"K" * 4096, stale_xz, b"D" * 512, b"rdinit=/init"))
+            rep_v2_stale = BLD.audit_installer_image_file(v2_stale, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertFalse(rep_v2_stale["ok"])
+            self.assertTrue(any("diagnostics" in e for e in rep_v2_stale["errors"]), rep_v2_stale["errors"])
+
+            v4_good = td_p / "v4_good.img"
+            v4_good.write_bytes(BLD.write_gki_v4_boot(_make_gki_kernel(good_xz)))
+            rep_v4_good = BLD.audit_installer_image_file(v4_good, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(rep_v4_good["ok"], rep_v4_good)
+            self.assertEqual(rep_v4_good["format"], "gki_v4")
+
+            v4_stale = td_p / "v4_stale.img"
+            v4_stale.write_bytes(BLD.write_gki_v4_boot(_make_gki_kernel(stale_xz)))
+            rep_v4_stale = BLD.audit_installer_image_file(v4_stale, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertFalse(rep_v4_stale["ok"])
+            self.assertTrue(any("diagnostics" in e for e in rep_v4_stale["errors"]), rep_v4_stale["errors"])
+
+    def test_pitfall167_installer_wifi_ath12k_retune_dhcp_and_scan_serialization(self) -> None:
+        """Pitfall #167: guard ath12k retune, harden erhai-net Wi-Fi/DHCP retries, serialize scan/connect & ignore double-taps."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            mod_dir = td_p / "lib/modules"
+            mod_dir.mkdir(parents=True)
+            ath_ko = mod_dir / "ath12k.ko"
+
+            # 1. ELF ath12k.ko without retune string must fail both guard and compliance audit
+            ath_ko.write_bytes(b"\x7fELF" + b"\x00" * 64 + b"ath12k_core_init\x00")
+            errs_bad = BLD.audit_ath12k_assoc_retune_guard(ath_ko)
+            self.assertEqual(len(errs_bad), 1)
+            self.assertIn("Pitfall #167", errs_bad[0])
+            comp_errs = BLD.audit_initramfs_compliance(td_p)
+            self.assertTrue(any("Pitfall #167" in e for e in comp_errs), comp_errs)
+
+            # 2. ELF ath12k.ko with retune marker passes; tiny non-ELF mock is skipped
+            ath_ko.write_bytes(b"\x7fELF" + b"\x00" * 64 + b"assoc retune: off-channel %u MHz for %u ms\x00")
+            self.assertEqual(BLD.audit_ath12k_assoc_retune_guard(ath_ko), [])
+            ath_ko.write_bytes(b"MOCK")
+            self.assertEqual(BLD.audit_ath12k_assoc_retune_guard(ath_ko), [])
+
+            # 3. patch_erhai_net_wifi_resilience is syntax-valid, idempotent, and satisfies parity gate
+            upstream_net = (
+                "#!/usr/bin/env python3\n"
+                "import ipaddress, json, os, re, socket, subprocess, sys, time, urllib.parse, urllib.request\n"
+                "from pathlib import Path\n"
+                "CTRL = Path('/run/wpa_supplicant')\n"
+                "CONF = Path('/run/erhai/wpa_supplicant.conf')\n"
+                "RESOLV = Path('/run/resolv.conf')\n"
+                "class Supplicant:\n"
+                "    def __init__(self, ifname):\n"
+                "        CONF.write_text(f'ctrl_interface={CTRL}\\nupdate_config=0\\n')\n"
+                "def connect(wpa, ssid, psk):\n"
+                "    pass\n"
+                "def by_address(url):\n"
+                "    return False\n"
+                "def set_clock():\n"
+                "    pass\n"
+                "def main():\n"
+                "    pass\n"
+            )
+            net_p = td_p / "erhai-net"
+            net_p.write_text(upstream_net, encoding="utf-8")
+            BLD.patch_erhai_net_clock_sync(net_p)
+            BLD.patch_erhai_net_wifi_resilience(net_p)
+            once_txt = net_p.read_text(encoding="utf-8")
+            # Idempotent second pass
+            BLD.patch_erhai_net_wifi_resilience(net_p)
+            twice_txt = net_p.read_text(encoding="utf-8")
+            self.assertEqual(once_txt, twice_txt)
+            compile(twice_txt, str(net_p), "exec")
+            for tok in ("sae_pwe=2", "'-B'", "hostname:elden", "SCAN freq=", "ieee80211w", "/run/erhai/net.log", "time.sleep(0.4)", "wpa.events.clear()"):
+                self.assertIn(tok, twice_txt, f"Patched erhai-net missing {tok!r}")
+
+            # 3b. Behavioral check on patched erhai-net: stale wpa.events do not poison legacy WPA2 retry,
+            # ATTACH is issued once, and 3rd DHCP attempt after off-channel nudge uses broadcast '-B'.
+            ns: dict = {}
+            exec(compile(twice_txt, str(net_p), "exec"), ns)
+
+            class _FakeSock:
+                def __init__(self) -> None:
+                    self.timeouts: list[float] = []
+
+                def settimeout(self, t: float) -> None:
+                    self.timeouts.append(t)
+
+            class _FakeWpa:
+                def __init__(self) -> None:
+                    self.ifname = "wlan0"
+                    self.sock = _FakeSock()
+                    self.events: list[str] = []
+                    self.cmds: list[str] = []
+                    self.attempt = 0
+                    self.state = "SCANNING"
+
+                def request(self, cmd: str) -> str:
+                    self.cmds.append(cmd)
+                    if cmd == "ADD_NETWORK":
+                        self.attempt += 1
+                        return str(self.attempt - 1)
+                    if cmd.startswith("SELECT_NETWORK"):
+                        if self.attempt == 1:
+                            # Inject TWO reject events so one remains stale after attempt 1 returns retry_legacy
+                            self.events.extend(["CTRL-EVENT-AUTH-REJECT status=1", "CTRL-EVENT-AUTH-REJECT stale"])
+                        else:
+                            self.state = "COMPLETED"
+                    return "OK"
+
+                def status(self) -> dict:
+                    return {"wpa_state": self.state, "freq": "5180"}
+
+                def event(self):
+                    return self.events.pop(0) if self.events else None
+
+            fake_wpa = _FakeWpa()
+            udhcpc_cmds: list[list[str]] = []
+
+            def _fake_subproc_run(cmd, **kwargs):
+                udhcpc_cmds.append(list(cmd))
+                # Fail attempts 1 & 2, succeed on attempt 3 after off-channel SCAN nudge
+                rc = 0 if len(udhcpc_cmds) >= 3 else 1
+                return subprocess.CompletedProcess(cmd, rc, stdout="lease ok" if rc == 0 else "no lease")
+
+            with (
+                mock.patch.object(ns["subprocess"], "run", side_effect=_fake_subproc_run),
+                mock.patch.object(ns["time"], "sleep", return_value=None),
+                mock.patch.dict(ns, {"check_names": lambda: None, "set_clock": lambda: None, "NET_LOG": td_p / "net.log"}),
+            ):
+                ns["connect"](fake_wpa, "HomeWiFi", "secret123")
+            self.assertEqual(fake_wpa.cmds.count("ATTACH"), 1)
+            self.assertTrue(any(c.startswith("SCAN freq=2412") for c in fake_wpa.cmds), fake_wpa.cmds)
+            self.assertEqual(len(udhcpc_cmds), 3)
+            self.assertNotIn("-B", udhcpc_cmds[0])
+            self.assertIn("-B", udhcpc_cmds[1])
+            self.assertIn("-B", udhcpc_cmds[2])
+
+            # 4. audit_installer_ui_and_parity catches unpatched bin/erhai-net and accepts patched one
+            ui_dir = REPO_ROOT / "scripts/builder/elden-ui"
+            src_sha = BLD.compute_elden_ui_source_sha256(ui_dir)
+            srv_src = (REPO_ROOT / "scripts/installer/elden_setup_server.py").read_text(encoding="utf-8")
+            screens = BLD.extract_setup_server_screens(srv_src)
+            ui_dst = td_p / "opt/erhai/ui/erhai-installer-ui"
+            ui_dst.parent.mkdir(parents=True, exist_ok=True)
+            ui_dst.write_bytes(
+                b"\x7fELF\x00"
+                + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens))
+                + f"ELDEN_UI_SRC_SHA256={src_sha}\x00".encode("ascii")
+            )
+            BLD.stage_elden_runtime_files(td_p, REPO_ROOT)
+            bin_net = td_p / "bin/erhai-net"
+            bin_net.parent.mkdir(parents=True, exist_ok=True)
+            bin_net.write_text(upstream_net, encoding="utf-8")
+            errs_unpatched = BLD.audit_installer_ui_and_parity(td_p, elden_repo=REPO_ROOT)
+            self.assertTrue(any("WIFI_PARITY" in e for e in errs_unpatched), errs_unpatched)
+            bin_net.write_text(twice_txt, encoding="utf-8")
+            self.assertEqual(BLD.audit_installer_ui_and_parity(td_p, elden_repo=REPO_ROOT), [])
+
+        # 5. EldenSetupServer serializes scan/connect, cancels in-flight scan, ignores duplicate connect, uses timeout=65.0
+        setup_mod = _load("elden_setup_server_p167", "scripts/installer/elden_setup_server.py")
+        msgs: list[dict] = []
+        srv = setup_mod.EldenSetupServer(
+            lambda line: msgs.append(json.loads(line)),
+            async_net=False,
+            clock_sync_fn=lambda force=False: {"ok": True},
+            device_probe_fn=lambda: {
+                "model": "TB322FC", "ram_gb": 16, "disk_gb": 512, "systems": ["android"],
+                "battery": 85, "charging": True, "unlocked": False, "fw_ok": True, "fw_count": 14, "installed": None,
+            },
+        )
+        srv.wifi_networks = [{"ssid": "CachedAP", "signal": 4, "secure": False}]
+        srv.send({"screen": "wifi", "networks": srv.wifi_networks})
+
+        # _do_scan skips while _connecting_ssid is active
+        srv._connecting_ssid = "HomeWiFi"
+        with mock.patch.object(srv, "_erhai_net") as m_net:
+            srv._do_scan()
+            m_net.assert_not_called()
+            srv._start_scan_async()
+            m_net.assert_not_called()
+        srv._connecting_ssid = None
+
+        # _start_connect_async cancels active scan proc and passes timeout=90.0
+        fake_proc = mock.MagicMock()
+        srv._scan_proc = fake_proc
+        observed_timeouts: list[float] = []
+
+        def _fake_erhai_net(*args, timeout=45.0):
+            if args and args[0] == "connect":
+                observed_timeouts.append(timeout)
+            return ""
+
+        with (
+            mock.patch.object(srv, "_erhai_net", side_effect=_fake_erhai_net),
+            mock.patch.object(srv, "_refresh_net_status_quick", return_value=True),
+        ):
+            srv._start_connect_async("HomeWiFi", "pw123456", "")
+        fake_proc.terminate.assert_called_once()
+        self.assertIsNone(srv._scan_proc)
+        self.assertEqual(observed_timeouts, [90.0])
+        self.assertIsNone(srv._connecting_ssid)
+
+        # Duplicate connect for same SSID while async net_worker is alive is ignored
+        srv.async_net = True
+        gate = threading.Event()
+        started = threading.Event()
+        calls: list[str] = []
+
+        def _slow_connect(*args, timeout=45.0):
+            if args and args[0] == "connect":
+                calls.append(args[1])
+                started.set()
+                gate.wait(2.0)
+            return ""
+
+        with (
+            mock.patch.object(srv, "_erhai_net", side_effect=_slow_connect),
+            mock.patch.object(srv, "_refresh_net_status_quick", return_value=True),
+        ):
+            srv._start_connect_async("HomeWiFi", "pw123456", "")
+            self.assertTrue(started.wait(1.0))
+            srv._start_connect_async("HomeWiFi", "pw123456", "")
+            gate.set()
+            assert srv.net_worker is not None
+            srv.net_worker.join(timeout=2.0)
+        self.assertEqual(calls, ["HomeWiFi"])
+        self.assertIsNone(srv._connecting_ssid)
+
+        # ui.c guards duplicate Connect taps while connecting
+        self.assertIn('jstr(cur, "connecting")', (REPO_ROOT / "scripts/builder/elden-ui/ui.c").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

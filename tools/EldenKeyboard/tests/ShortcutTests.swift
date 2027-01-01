@@ -5,6 +5,7 @@ private func checkToolbarVisibility() throws {
     let nine = Board.nine.rawValue, voice = Shortcut.voice.id
     // Legacy toolbars have no entries for the fixed tabs, even after customization.
     var old = Preferences()
+    old.order = Preferences.legacyTools
     old.order.swapAt(0, 1)
     old.hidden.insert("表情")
     old.auto = false
@@ -12,8 +13,7 @@ private func checkToolbarVisibility() throws {
     let saved = try JSONEncoder().encode(old)
     var prefs = try JSONDecoder().decode(Preferences.self, from: saved)
     precondition(prefs[showsTool: nine] && prefs[showsTool: voice])
-    precondition(prefs.toolbarLayouts(compact: false) == [.full, .nine])
-    precondition(prefs.toolbarLayouts(compact: true) == [.nine])
+    precondition(!Preferences.tools.contains("键盘"))
     precondition(prefs.voiceButtonTitle == "按住说")
 
     prefs[showsTool: voice] = false
@@ -27,7 +27,7 @@ private func checkToolbarVisibility() throws {
     let restored = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
     precondition(restored.hidden == old.hidden.union([nine, voice]))
     precondition(restored.order == old.order && restored.shortcuts == old.shortcuts && !restored.auto)
-    precondition(restored.voiceShortcut == tap && restored.toolbarLayouts(compact: false).isEmpty)
+    precondition(restored.voiceShortcut == tap)
 
     prefs.localVoice = true
     prefs.speechLanguage = "zh-Hant"
@@ -36,23 +36,24 @@ private func checkToolbarVisibility() throws {
     prefs = restored
     prefs[showsTool: voice] = true
     precondition(!prefs[showsTool: nine] && prefs[showsTool: voice])
-    for origin in [Board.full, .touch] {
-        prefs.board = origin
-        precondition(prefs.toolbarLayouts(compact: false).isEmpty && prefs.toolbarLayouts(compact: true).isEmpty)
-        prefs.board = .nine
-        for page in [Board.nine, .digits, .symbols] {
-            prefs.board = page
-            precondition(prefs.usesNineSize && prefs.toolbarLayouts(compact: false) == [origin])
-            precondition(prefs.toolbarLayouts(compact: true) == [origin])
-        }
-        prefs.board = .nine
-        prefs[showsTool: nine] = true
-        precondition(prefs.toolbarLayouts(compact: false) == [origin, .nine])
-        precondition(prefs.toolbarLayouts(compact: true) == [origin])
-        precondition(prefs.hidden == old.hidden && prefs.order == old.order && prefs.voiceShortcut == tap)
-        prefs[showsTool: nine] = false
+    prefs.migrateToolbar()
+    precondition(prefs.order == old.order.filter { $0 != "键盘" })
+    precondition(prefs.hidden == old.hidden && prefs.shortcuts == old.shortcuts)
+    precondition(prefs.voiceShortcut == tap)
+    for input in [Board.touch, .nine] {
+        prefs.selectLayout(.split, splitInput: input)
+        precondition(prefs.split && prefs.activeBoard == input)
+        prefs.selectPage(.symbols)
+        prefs.selectLayout(.split, splitInput: input)
+        precondition(prefs.activeBoard == input)
+        let saved = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
+        precondition(saved.board == .split && saved.activeLetters == input)
+        prefs.selectLayout(.full)
+        precondition(!prefs.split && prefs.activeBoard == .full)
+        prefs.board = .split
+        precondition(prefs.activeBoard == input)
     }
-    print("PASS toolbar defaults, independent toggles, persistence, previous layout and custom shortcuts")
+    print("PASS unified layout menu, saved split input and legacy shortcut migration")
 }
 
 @MainActor

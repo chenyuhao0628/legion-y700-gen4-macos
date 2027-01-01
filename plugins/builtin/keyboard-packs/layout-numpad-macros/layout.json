@@ -1,0 +1,10 @@
+{
+  "id": "org.elden.builtin.keyboard.layout.numpad_macros",
+  "name": "数字与快捷键",
+  "description": "独立数字键盘与符号分页。",
+  "presentation": "numpad",
+  "mapped_boards": [
+    "数字",
+    "符号"
+  ]
+}

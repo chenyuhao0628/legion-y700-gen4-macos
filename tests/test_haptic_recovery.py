@@ -8,7 +8,7 @@ import unittest
 
 class HapticRecovery(unittest.TestCase):
     def test_wake(self):
-        patch = (Path(__file__).resolve().parents[1] / "patches/v1.0.0-elden/07-haptics.patch").read_text()
+        patch = (Path(__file__).resolve().parents[1] / "patches/v1.1.0-elden/07-haptics.patch").read_text()
 
         def additions(name):
             body = patch.split("+++ b/drivers/soc/input/ErhaiButtons/" + name + "\n", 1)[1]
@@ -16,7 +16,7 @@ class HapticRecovery(unittest.TestCase):
                              if line.startswith("+"))
 
         driver = additions("ErhaiButtons.cpp")
-        fields = driver[driver.index("  IOLock *fHapticsLock"):driver.index("  IOReturn setProperties")]
+        fields = driver[driver.index("  IOLock *fHapticsLock"):driver.index("  IOReturn handleHapticPulse")] + "  IOReturn handleHapticPulse(OSNumber *num);\n"
         methods = driver[driver.index("void ErhaiButtons::initHaptics()"):]
         mock = additions("tests/elden_haptics_host.cpp").replace("int main()", "int controllerTests()")
         source = mock + r"""
@@ -40,6 +40,7 @@ struct OSObject {
   OSObject *getObject(const char *) { return this; }
   unsigned unsigned32BitValue() { return 2; }
 };
+using OSNumber = OSObject;
 using IOReturn = int;
 enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnNotReady, kIOReturnIOError };
 struct IOService {
@@ -47,14 +48,13 @@ struct IOService {
   void setProperty(const char *, unsigned, unsigned) { assert(!gActiveLock || !*gActiveLock); }
 };
 struct ErhaiButtons : IOService {
-  IOReturn setProperties(OSObject *);
 """ + fields + "};\n" + methods + r"""
 int main() {
   controllerTests();
   bool lock = false;
   ErhaiButtons d;
   OSObject request;
-  auto click = [&]() { int rc = d.setProperties(&request); assert(!lock); return rc; };
+  auto click = [&]() { int rc = d.handleHapticPulse(&request); assert(!lock); return rc; };
   assert(click() == kIOReturnNotReady);
   d.fHapticsLock = &lock;
   auto &bus = d.fHapticBus;

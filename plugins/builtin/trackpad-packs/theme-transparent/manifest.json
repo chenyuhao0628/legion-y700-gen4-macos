@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.trackpad.theme.transparent",
+  "name": "全透明隐形触控",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "几乎完全透明的触控区域，专注屏幕本身。",
+  "kind": "theme_pack",
+  "slot": "trackpad.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

@@ -26,16 +26,24 @@ class FactoryDockerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ota = root / 'elden-ota'
-            rel = 'EldenToolbox.app/Contents/Resources/Toolkit/tools/EldenOta/elden-ota'
-            item = dict(path='Applications/' + rel, source=str(ota), volume='Data')
-            ota.write_bytes(b'legacy')
-            with self.assertRaisesRegex(ValueError, 'elden-ota'):
-                factory.append_data([item], root)
+            meta = factory.metadata(CFG, {name: 'a' * 64 for name in factory.FILES})
             source = (ROOT / 'tools/EldenOta/elden-ota.swift').read_bytes()
-            ota.write_bytes(source)
-            factory.append_data([item], root)
-            with self.assertRaisesRegex(ValueError, 'elden-ota'):
-                factory.append_data([dict(item, link='/other')], root)
+            for folder, app in (('center', 'EldenCenter'), ('toolbox', 'EldenToolbox')):
+                with self.subTest(app=app):
+                    rel = f'{app}.app/Contents/Resources/Toolkit/tools/EldenOta/elden-ota'
+                    item = dict(path='Applications/' + rel, source=str(ota), volume='Data')
+                    ota.write_bytes(b'legacy')
+                    with self.assertRaisesRegex(ValueError, 'elden-ota'):
+                        factory.append_data([item], root)
+                    with tarfile.open(root / 'stale.tar', 'w') as archive:
+                        archive.add(ota, arcname=folder + '/' + rel)
+                    with tarfile.open(root / 'stale.tar') as archive:
+                        with self.assertRaisesRegex(ValueError, 'elden-ota'):
+                            factory.check_archive(CFG, dict(profile=BASE, docker=meta), 'userland', archive)
+                    ota.write_bytes(source)
+                    factory.append_data([item], root)
+                    with self.assertRaisesRegex(ValueError, 'elden-ota'):
+                        factory.append_data([dict(item, link='/other')], root)
 
     def test_boot_marker_on_a_read_boundary_requires_pairing(self):
         with tempfile.TemporaryDirectory() as tmp:

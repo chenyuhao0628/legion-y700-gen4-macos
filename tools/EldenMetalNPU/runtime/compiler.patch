@@ -19,14 +19,14 @@
          Value v;
 --- a/compiler/matrix.cpp
 +++ b/compiler/matrix.cpp
-@@ -119,7 +119,9 @@
+@@ -166,7 +166,9 @@
  template <unsigned pairs> Value multiplyPairs(const Call &c) {
      auto *b = c.b();
      llvm::Type *types[] = {c.operand(0)->getType(), c.operand(1)->getType(), c.operand(2)->getType(), c.call.getType()};
 -    const bool halves = llvm::all_of(types, [](llvm::Type *t) { return t->getScalarType()->isHalfTy(); });
-+    // Round once at the AIR result boundary, not at each individual
-+    // product inside a cooperative dot product. Keep the declared result.
++    // Retain packed factors across shuffles. Accumulate compute products
++    // in float until the final conversion to the declared AIR result.
 +    const bool halves = c.t.inPass() && llvm::all_of(types, [](llvm::Type *t) { return t->getScalarType()->isHalfTy(); });
      auto *between = halves ? types[0] : llvm::Type::getFloatTy(c.call.getContext());
-     nir_def *left = convertFloat(b, c.def(0), types[0], between), *right = convertFloat(b, c.def(1), types[1], between), *sum = convertFloat(b, c.def(2), types[2], between);
-     sum = product(c, pairs, 2, left, right, sum, [](nir_def *x, int) { return x; }, [&](auto... x) { return addFloats(b, x...); });
+     const Factor factors[] = {{c, 0}, {c, 1}};
+     nir_def *sum = product(c, pairs, 2, factors[0].held, factors[1].held, convertFloat(b, c.def(2), types[2], between),

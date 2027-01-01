@@ -1202,6 +1202,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       <div class="sidebar-tools">
         <button type="button" class="sidebar-btn" id="btn-open-mirror">镜像加速</button>
         <button type="button" class="sidebar-btn" id="btn-open-tools">工具与日志</button>
+        <button type="button" class="sidebar-btn" id="btn-sidebar-ai-report" style="grid-column: 1 / -1;">复制 AI 排障诊断包</button>
       </div>
     </aside>
 
@@ -1350,6 +1351,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               </button>
               <button type="button" class="btn" data-mode="clean_slot">清理系统分区与 A / B 引导</button>
               <button type="button" class="btn" data-mode="clean_gpt">清理脏分区表（恢复原厂 16 分区布局）</button>
+              <button type="button" class="btn" data-mode="repair_shared_data">修复旧版共享盘（解决切安卓 CrashDump）</button>
+              <button type="button" class="btn" data-mode="upgrade_stage0">修复进不去安卓 Recovery（无损升级双系统引导）</button>
             </div>
 
             <div id="win-note" class="callout hidden" style="margin-top: 12px; font-size: 12px; color: var(--text-2);">
@@ -1380,6 +1383,24 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <span style="font-size:12px; color:var(--text-2); line-height:1.6;">
                 当平板连续 2 次没正常进入 macOS（例如中途断电、强行关机或上次中断）时，开机保护会自动锁住 macOS 入口，点 macOS 就会立刻弹出 <code>'macOS' returned: Not Found</code>。<br>
                 <strong>接下来只需 2 步：</strong>① 确认下方已选好 9008 引导文件（以前装过会自动填好；没选过点「从线刷包目录导入」自动找）；② 把平板彻底关机，<strong>只按住「音量加」插长边口</strong>连电脑，亮绿灯后点右下角<strong>「一键自动检测并修复」</strong>，约 5 秒自动修好并重启！
+              </span>
+            </div>
+
+            <!-- Plain-language guide (ONLY shown in repair_shared_data!) -->
+            <div id="shared-data-guide" class="callout ok hidden" style="margin-bottom: 12px;">
+              <strong>5 秒无损修好切安卓 CrashDump，完全保留双系统与所有文件！</strong><br>
+              <span style="font-size:12px; color:var(--text-2); line-height:1.6;">
+                旧版多系统划出的跨系统共享盘（<code>shared_data</code>）误用了 <code>0700</code> 分区类型，会与 <code>modem_a</code> 冲突导致切回安卓触发 <code>remoteproc-spss</code> CrashDump。<br>
+                本工具<strong>仅修改这 1 个分区的 16 字节类型 GUID</strong>，只写 44 KiB GPT 主尾表，<code>sda1..sda15</code> 保护区、引导与双系统数据逐字节不动，修完逐字节回读校验并自动重启。
+              </span>
+            </div>
+
+            <!-- Plain-language guide (ONLY shown in upgrade_stage0!) -->
+            <div id="stage0-upgrade-guide" class="callout ok hidden" style="margin-bottom: 12px;">
+              <strong>10 秒无损升级双系统引导，彻底解决进不去安卓 Recovery！</strong><br>
+              <span style="font-size:12px; color:var(--text-2); line-height:1.6;">
+                旧版双系统开机分流引导会把 Fastboot 选择 <code>Recovery mode</code> 误判为普通开机并弹回双系统菜单，且平板机内 macOS 在线更新不会替换这一层。<br>
+                本工具会<strong>直接从平板当前活动槽备份并无损剥离原安卓内核</strong>（无需用户自备原厂引导），整套换入最新正式版双系统引导并按原签名模式重签回写，<strong>只改单个引导分区、完全不碰分区表与双系统数据</strong>，完成后逐字节回读并自动重启。
               </span>
             </div>
 
@@ -1726,6 +1747,26 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                 4. 如果点 macOS 后<strong>出现了白色进度条但跑完又重启</strong>（不再是秒报 Not Found），说明系统盘需要修复，请返回首页点「给新平板装系统」→ 在平板屏幕上选「更新 / 重装 macOS」。
               </span>
             </div>
+            <div id="shared-data-next-guide" class="callout ok hidden">
+              <strong>✓ 旧版共享盘已无损修复！平板正在自动重启</strong><br>
+              <span style="font-size:12px; color:var(--text-2); line-height:1.65;">
+                已仅修正 <code>shared_data</code> 的 16 字节分区类型并完成 44 KiB GPT 主尾表回读校验，原厂保护区与 macOS / Android 全部数据完好保留。现在可在开机菜单正常切回安卓，不再触发 <code>remoteproc-spss</code> CrashDump。
+              </span>
+            </div>
+            <div id="stage0-upgrade-next-guide" class="callout ok hidden">
+              <strong>✓ 双系统引导已无损升级！平板正在自动重启</strong><br>
+              <span style="font-size:12px; color:var(--text-2); line-height:1.65;">
+                已保留你原有的安卓内核并换入最新正式版双系统引导，完成 96 MiB 逐字节回读校验（分区表及 macOS / 安卓数据全部完好）。现在开机在双系统菜单进入 Fastboot 后选 <strong>Recovery mode</strong>，即可直接进入安卓原厂 Recovery。
+              </span>
+            </div>
+            <div id="pc-recovery-next-guide" class="callout warn hidden">
+              <strong>首次切回安卓必看 · 免盲按组合键进原厂 Recovery 两步法</strong><br>
+              <span style="font-size:12px; color:var(--text-2); line-height:1.65;">
+                安卓数据区缩小后，首次进入安卓前需在原厂 Recovery 执行一次 <strong>Wipe data/factory reset</strong>（若直接切安卓卡在拯救者动画，或因插着线 VBUS 导致手按组合键失败，请按下面两步走）：<br>
+                1. 先开机进入 macOS（或在开机 UniXNU 菜单选 Fastboot），在 macOS 终端运行 <code>sudo /usr/local/bin/boot-switch next fastboot &amp;&amp; sudo reboot</code>（通过硬件寄存器 100% 稳定停在 Fastboot 界面）；<br>
+                2. 在 Fastboot 界面按音量键选 <strong>Recovery mode</strong>、按电源键确认，进入联想原厂 Recovery 执行 <strong>Wipe data/factory reset</strong> 后重启即可正常进入安卓（若旧版双系统引导将 Recovery 弹回开机菜单，可先在菜单点一次 Android 试探直通，或按手册 §7.6.1 仅临时刷回原厂 boot 完成双清后再刷回双系统 boot，保留 macOS）；若新版 ZUXOS（如 Android 17 2.5.10.038）原厂 Recovery 报 <code>/metadata</code> 格式化失败或双清后仍卡开机动画，可在已解锁环境下进 Fastboot 执行 <code>fastboot -w</code>，或按排障手册重新初始化 userdata/metadata！
+              </span>
+            </div>
 
             <div class="card">
               <div class="card-head"><h3>即将执行的清单</h3></div>
@@ -1780,7 +1821,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <!-- Native Modal Sheet: Safety Confirmation -->
   <dialog id="dlg-confirm" aria-labelledby="dlg-confirm-title">
     <h3 id="dlg-confirm-title">开始写入平板前，请确认 3 项安全条件</h3>
-    <p id="android-resize-note" class="hidden">安卓分区缩小后，首次进入安卓前需在 Recovery 执行 Format data，清空安卓个人数据。请先备份照片和文件。</p>
+    <p id="android-resize-note" class="hidden">安卓分区缩小后，首次进入安卓前需在原厂 Recovery 执行 Format data（Wipe data/factory reset），清空安卓个人数据，请先备份照片和文件。若后续卡安卓动画或盲按按键失败，可先开机进 macOS 执行 <code>sudo /usr/local/bin/boot-switch next fastboot &amp;&amp; sudo reboot</code> 进 Fastboot，再用音量键选 Recovery mode 电源键确认（旧版引导若被弹回开机菜单，参见手册 §7.6.1 仅临时刷回原厂 boot 完成双清；若新版 ZUXOS 原厂 Recovery 报 <code>/metadata</code> 格式化错误或双清后仍卡开机动画，可在已解锁环境下进 Fastboot 执行 <code>fastboot -w</code> 或按排障手册重新初始化 userdata/metadata）。</p>
     <p id="clean-gpt-note" class="callout danger hidden"></p>
     <label class="check-label">
       <input type="checkbox" class="confirm-chk">
@@ -1843,6 +1884,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       <button type="button" class="btn primary sm" id="btn-tool-toolkit">同步状态中心到平板</button>
       <button type="button" class="btn sm" id="btn-tool-blackbox">拉取 macOS 黑匣子日志（仅已进 macOS 后用）</button>
       <button type="button" class="btn sm" id="btn-clean-cache">一键清理旧缓存（保留备份）</button>
+      <button type="button" class="btn sm" id="btn-tool-ai-report">复制 AI 排障诊断包</button>
       <button type="button" class="btn sm hidden" id="btn-tool-revert-com">一键切回原 COM 9008 驱动（给刷机匣/QFIL用）</button>
     </div>
     <div id="clean-cache-msg" class="callout ok hidden" style="margin-top:10px; margin-bottom:0;"></div>
@@ -1853,6 +1895,19 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     </div>
     <div class="dialog-actions">
       <button type="button" class="btn" id="btn-tools-close" autofocus>关闭</button>
+    </div>
+  </dialog>
+
+  <!-- Fallback Modal Sheet: Manual Copy for AI Diagnostic Prompt -->
+  <dialog id="dlg-ai-report" aria-labelledby="dlg-ai-report-title">
+    <h3 id="dlg-ai-report-title">已生成脱敏 AI 排障诊断包</h3>
+    <p id="ai-report-dlg-status" style="margin:0 0 8px; font-size:12.5px; color:var(--text-2);">
+      已自动隐藏本地路径、序列号与 IP，可直接全选复制并粘贴给 DeepSeek / ChatGPT / Claude / 豆包获取下一步操作。
+    </p>
+    <textarea id="txt-ai-report" readonly rows="14" style="width:100%; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; line-height:1.45; padding:8px; border-radius:8px; border:1px solid var(--divider); background:var(--field-bg); color:var(--text); resize:vertical;"></textarea>
+    <div class="dialog-actions">
+      <button type="button" class="btn" id="btn-ai-report-select">全选文本</button>
+      <button type="button" class="btn primary" id="btn-ai-report-close" autofocus>关闭</button>
     </div>
   </dialog>
 
@@ -1896,6 +1951,16 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         {{ id: 'prep', title: '连线并一键修复', sub: '自动识别并无损解除锁定' }},
         {{ id: 'run', title: '自动修复与重启', sub: '校验回读并自动开机' }},
       ],
+      repair_shared_data: [
+        {{ id: 'home', title: '选择操作', sub: '修复旧版共享盘' }},
+        {{ id: 'prep', title: '连线并检测', sub: '只读核验 0700 冲突' }},
+        {{ id: 'run', title: '无损修复与重启', sub: '仅写 44 KiB GPT 并回读' }},
+      ],
+      upgrade_stage0: [
+        {{ id: 'home', title: '选择操作', sub: '修复进不去安卓 Recovery' }},
+        {{ id: 'prep', title: '连线并检测备份', sub: '只读备份当前双系统引导' }},
+        {{ id: 'run', title: '无损升级与重启', sub: '仅写 96 MiB 引导并回读' }},
+      ],
       restore_android: [
         {{ id: 'home', title: '选择操作', sub: '点卡片直接开始' }},
         {{ id: 'prep', title: '原厂备份', sub: '引导与分区表' }},
@@ -1919,6 +1984,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       winDrvStickyError: false,
       coachActionKind: 'backup',
       firehoseCheck: null,
+      oemResign: null,
       jobRunning: false,
       jobMode: 'run', // 'run' | 'inline_backup'
       jobDone: false,
@@ -2039,6 +2105,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         $('backup-inline-box').classList.add('hidden');
         if (app.mode === 'clean_gpt') $('btn-next').textContent = '只读备份并查看清理范围 →';
         if (app.mode === 'reset_boot_guard') $('btn-next').textContent = '一键自动检测并修复 →';
+        if (app.mode === 'repair_shared_data') $('btn-next').textContent = '只读检测旧版共享盘 →';
+        if (app.mode === 'upgrade_stage0') $('btn-next').textContent = '只读检测并备份当前引导 →';
         refreshPrepVisibility();
         updateCoachBanners();
       }}
@@ -2056,6 +2124,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const isRes = app.mode === 'restore_android';
       const isDirect9008 = isDirect9008Tool();
       $('boot-guard-guide').classList.toggle('hidden', app.mode !== 'reset_boot_guard');
+      $('shared-data-guide').classList.toggle('hidden', app.mode !== 'repair_shared_data');
+      $('stage0-upgrade-guide').classList.toggle('hidden', app.mode !== 'upgrade_stage0');
       $('sec-firehose').classList.toggle('hidden', isUpd);
       $('sec-backups').classList.toggle('hidden', isUpd || isDirect9008);
       $('backup-row').classList.toggle('hidden', isDirect9008);
@@ -2074,6 +2144,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         clean_slot: ['清理系统分区与引导', '连接 9008 后，先备份分区表和两槽引导，再选择要移除的分区表项或备用引导。'],
         clean_gpt: ['清理脏分区表', '先读取本机主表和尾表，检查原厂保护区。下一步确认清空数据后才会写入。'],
         reset_boot_guard: ['进不去 macOS / 提示 Not Found？一键修复', '无需备份文件、不碰系统与个人数据，连上 9008 点一下就会自动检测、无损解除锁定并重启。'],
+        repair_shared_data: ['修复旧版 0700 共享盘（解决切安卓 CrashDump）', '只读备份本机主尾表并仅修正 shared_data 的 16 字节类型 GUID，保留双系统与全部数据。'],
+        upgrade_stage0: ['修复进不去安卓 Recovery（无损升级双系统引导）', '自动备份并保留原安卓内核，整套换入最新正式版双系统引导，仅写单个引导分区且不丢数据。'],
       }};
       $('prep-title').textContent = heads[app.mode][0];
       $('prep-desc').textContent = heads[app.mode][1];
@@ -2221,9 +2293,19 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           stepReady = canBackup;
           nextBlockReason = app.mode === 'reset_boot_guard'
             ? '第 2 步：平板彻底关机后只按住「音量加」插长边口连电脑（亮绿灯后自动解锁）'
-            : '等待平板进入 9008 模式…';
+            : (app.mode === 'repair_shared_data'
+                ? '第 2 步：平板彻底关机后只按住「音量加」插长边口连电脑（亮绿灯后自动解锁检测）'
+                : (app.mode === 'upgrade_stage0'
+                    ? '第 2 步：平板彻底关机后只按住「音量加」插长边口连电脑（亮绿灯后自动检测并备份当前引导）'
+                    : '等待平板进入 9008 模式…'));
           txt.textContent = canBackup
-            ? (app.mode === 'reset_boot_guard' ? '✓ 平板已连上！点右下角「一键自动检测并修复」，约 5 秒全自动完成且不丢数据。' : '已连接。点击下方按钮读取本机分区表。')
+            ? (app.mode === 'reset_boot_guard'
+                ? '✓ 平板已连上！点右下角「一键自动检测并修复」，约 5 秒全自动完成且不丢数据。'
+                : (app.mode === 'repair_shared_data'
+                    ? '✓ 平板已连上！点右下角「只读检测旧版共享盘」，核对无误后仅写 44 KiB GPT 无损修复。'
+                    : (app.mode === 'upgrade_stage0'
+                        ? '✓ 平板已连上！点右下角「只读检测并备份当前引导」，核对无误后 10 秒无损升级双系统引导。'
+                        : '已连接。点击下方按钮读取本机分区表。')))
             : nextBlockReason;
           dot.textContent = canBackup ? '✓' : '2';
         }} else if (unlockedFastbootOnly) {{
@@ -2251,6 +2333,29 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           txt.textContent = '原厂备份已就绪！现在按下方 3 步让平板进入 9008（亮绿灯后自动解锁「下一步」）。';
           dot.textContent = '3';
           nextBlockReason = '等待平板进入 9008 模式…';
+        }} else if (!unlocked && app.oemResign && app.oemResign.needed && app.mode === 'pc_install') {{
+          stepReady = false;
+          txt.textContent = '检测到 ZUXOS .259 / .358 联想正式签名：绿锁模式暂不支持电脑端离线全量组装，请点右侧「一键切换到平板 3K 触控安装器」（自动免降级完成）。';
+          dot.textContent = '!';
+          app.coachActionKind = 'switch_tablet_installer';
+          actBtn.textContent = '一键切换到平板 3K 触控安装器';
+          actBtn.disabled = false;
+          actBtn.classList.remove('hidden');
+          nextBlockReason = '绿锁 .259/.358 请改用平板 3K 触控安装器';
+        }} else if (!unlocked && app.oemResign && app.oemResign.needed && !app.oemResign.abl_ok) {{
+          const ablVal = $('inp-testkey-abl') ? $('inp-testkey-abl').value.trim() : '';
+          const ablLower = ablVal.toLowerCase();
+          const pickedFirehose = Boolean(
+            ablVal && ((fhVal && ablVal === fhVal) || ablLower.includes('firehose') || ablLower.includes('devprg'))
+          );
+          stepReady = false;
+          dot.textContent = '!';
+          txt.textContent = pickedFirehose
+            ? '选重了 9008 引导文件（prog_firehose_ddr.elf）！请在下方改选旧版 .073/.096/.138 的约 1 MB 绿锁 abl.elf / abl.img。'
+            : (app.oemResign.abl_msg
+                ? ('免降级签名链未就绪：' + app.oemResign.abl_msg)
+                : '检测到 ZUXOS .259 / .358 联想签名：请先在下方选取旧版 1 MB 绿锁 abl.elf（核验通过后自动亮绿灯）。');
+          nextBlockReason = pickedFirehose ? '请改选旧版 1 MB abl.elf（勿选 Firehose）' : '请先选取并核验旧版 1 MB 绿锁 abl.elf';
         }} else {{
           stepReady = true;
           txt.textContent = unlocked
@@ -2339,6 +2444,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         clean_slot: '核对清理范围…',
         clean_gpt: '清理脏分区表',
         reset_boot_guard: '一键重置启动保护并重启',
+        repair_shared_data: '一键无损修复旧版共享盘并重启',
+        upgrade_stage0: '一键无损升级双系统引导并重启',
       }};
 
       radar.classList.toggle('hidden', !need9008);
@@ -2476,7 +2583,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }}
 
     function isDirect9008Tool() {{
-      return isCleanup() || app.mode === 'reset_boot_guard';
+      return isCleanup() || app.mode === 'reset_boot_guard' || app.mode === 'repair_shared_data' || app.mode === 'upgrade_stage0';
     }}
 
     function collectConfig() {{
@@ -2484,7 +2591,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         return {{ mode: app.mode, firehose_path: $('inp-firehose').value.trim(),
           preview_id: app.cleanPreview?.job_id, target_slot: app.targetSlot, partition_numbers: app.partitionNumbers }};
       }}
-      if (app.mode === 'clean_gpt' || app.mode === 'reset_boot_guard') {{
+      if (app.mode === 'clean_gpt' || app.mode === 'reset_boot_guard' || app.mode === 'repair_shared_data' || app.mode === 'upgrade_stage0') {{
         return {{ mode: app.mode, firehose_path: $('inp-firehose').value.trim(), preview_id: app.cleanPreview?.job_id }};
       }}
       return {{
@@ -2587,6 +2694,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           app.jobDone ? '修复完成 · 平板正在自动重启' : '正在一键修复 macOS 启动保护',
           app.cleanPreview?.summary || '请先返回上一步连接 9008 并开始自动修复。',
         ],
+        repair_shared_data: [
+          app.jobDone ? '旧版共享盘修复完成 · 平板正在自动重启' : '确认无损修复旧版 0700 共享盘',
+          app.cleanPreview?.summary || '请先返回上一步连接 9008 完成只读检测。',
+        ],
+        upgrade_stage0: [
+          app.jobDone ? '双系统引导升级完成 · 平板正在自动重启' : '确认无损升级双系统引导（修复安卓 Recovery）',
+          app.cleanPreview?.summary || '请先返回上一步连接 9008 完成只读检测与备份。',
+        ],
       }};
       $('run-title').textContent = titles[cfg.mode][0];
       $('run-desc').textContent = titles[cfg.mode][1];
@@ -2597,6 +2712,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const nextPreview = $('tablet-next-preview');
       nextPreview.classList.toggle('hidden', cfg.mode !== 'tablet_installer');
       $('boot-guard-next-guide').classList.toggle('hidden', !(cfg.mode === 'reset_boot_guard' && app.jobDone));
+      $('shared-data-next-guide').classList.toggle('hidden', !(cfg.mode === 'repair_shared_data' && app.jobDone));
+      $('stage0-upgrade-next-guide').classList.toggle('hidden', !(cfg.mode === 'upgrade_stage0' && app.jobDone));
+      $('pc-recovery-next-guide').classList.toggle('hidden', !(cfg.mode === 'pc_install' && cfg.preset !== 'macos-only' && app.jobDone));
       if (cfg.mode === 'tablet_installer') {{
         nextPreview.className = 'callout ' + (unlockedFastbootOnly ? 'warn' : 'ok');
         nextPreview.innerHTML = unlockedFastbootOnly
@@ -2618,6 +2736,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         ['写入范围', '仅清零 8 MiB macos_nvram 启动保护计数分区，完成后逐字节回读校验并自动重启'],
         ['数据影响', '完全无损：不触碰原厂保护区、安卓数据、macOS 系统盘与个人文件、开机菜单或引导'],
         ['诊断快照备份', app.cleanPreview?.out_dir || '（尚未读取）'],
+      ] : cfg.mode === 'repair_shared_data' ? [
+        ['写入范围', '仅写入 LUN0 BackupGPT (20 KiB) + PrimaryGPT (24 KiB)，仅修改 shared_data 16 字节类型 GUID，完成后自动重启'],
+        ['数据影响', '完全无损：sda1..sda15 原厂保护区、boot 引导与双系统全部数据逐字节不动'],
+        ['原表诊断备份', app.cleanPreview?.out_dir || '（尚未读取）'],
+      ] : cfg.mode === 'upgrade_stage0' ? [
+        ['写入范围', '仅写入 LUN4 活动槽 boot（96 MiB），保留原安卓内核并整套换入最新正式版双系统引导，完成后逐字节回读并自动重启'],
+        ['数据影响', '完全无损：不触碰 LUN0 分区表、sda1..sda15 原厂保护区、安卓数据与 macOS 系统盘'],
+        ['原引导完整备份', app.cleanPreview?.out_dir || '（尚未读取）'],
       ] : [
         ['绿锁签名密钥', cfg.unlocked_bl ? (cfg.firehose_path ? '已解锁 Bootloader（9008 6 秒直刷）' : '已解锁 Bootloader（制备镜像，手动 Fastboot）') : '内置公开 AOSP 密钥（免下载）'],
       ];
@@ -2658,6 +2784,80 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }}
     }}
 
+    async function copyAiDiagnosticReport(triggerBtn, statusEl) {{
+      const origLabel = triggerBtn ? triggerBtn.textContent : '';
+      if (triggerBtn) {{
+        triggerBtn.disabled = true;
+        triggerBtn.textContent = '正在打包脱敏诊断信息…';
+      }}
+      try {{
+        const resp = await fetch('/api/ai-report', {{
+          cache: 'no-store',
+          headers: {{ 'X-Elden-Token': TOKEN }},
+        }});
+        const data = await resp.json().catch(() => ({{ error: resp.statusText }}));
+        if (!resp.ok) throw new Error(data.error || resp.statusText);
+        const text = String(data.prompt_text || '');
+        let copied = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+          try {{
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          }} catch (_e) {{}}
+        }}
+        if (!copied) {{
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          try {{ copied = document.execCommand('copy'); }} catch (_e) {{ copied = false; }}
+          document.body.removeChild(ta);
+        }}
+        const okHint = '已复制脱敏诊断包，可直接粘贴给 DeepSeek / ChatGPT / Claude / 豆包获取下一步操作';
+        if (copied) {{
+          if (statusEl) {{
+            statusEl.className = 'callout ok';
+            statusEl.classList.remove('hidden');
+            statusEl.textContent = '✓ ' + okHint;
+          }}
+          if (triggerBtn) {{
+            triggerBtn.textContent = '✓ 已复制诊断包（去问 AI）';
+            setTimeout(() => {{ triggerBtn.textContent = origLabel; }}, 3200);
+          }}
+          if (!statusEl && $('bottom-hint')) $('bottom-hint').textContent = '✓ ' + okHint;
+        }} else {{
+          $('txt-ai-report').value = text;
+          $('dlg-ai-report').showModal();
+          $('txt-ai-report').select();
+          if (triggerBtn) triggerBtn.textContent = origLabel;
+        }}
+      }} catch (err) {{
+        if (statusEl) {{
+          statusEl.className = 'callout danger';
+          statusEl.classList.remove('hidden');
+          statusEl.textContent = '生成诊断包失败：' + err.message;
+        }} else {{
+          alert('生成诊断包失败：' + err.message);
+        }}
+        if (triggerBtn) triggerBtn.textContent = origLabel;
+      }} finally {{
+        if (triggerBtn) triggerBtn.disabled = false;
+      }}
+    }}
+
+    function jumpToRepairSharedData() {{
+      app.mode = 'repair_shared_data';
+      goStepIndex(1);
+    }}
+
+    function jumpToUpgradeStage0() {{
+      app.mode = 'upgrade_stage0';
+      goStepIndex(1);
+    }}
+
     let inspectionId = 0;
     async function inspectSelectedFiles() {{
       const requestId = ++inspectionId;
@@ -2683,6 +2883,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         if (requestId !== inspectionId) return;
         const lines = [];
         let hasWarn = false;
+        let hasHighRisk = false;
+        let hasLegacyShared = false;
+        let hasLegacyStage0 = false;
         if (res.gpt) {{
           if (res.gpt.ok) {{
             app.skuGb = res.gpt.sku_gb;
@@ -2691,7 +2894,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             lines.push('存储 ' + res.gpt.sku_gb + ' GB，' + tables + '。识别到 ' + res.gpt.existing_systems.join(' / ') + ' 分区' + (res.gpt.shared ? '和共享分区' : '') + '。');
             if (res.gpt.legacy_shared_data) {{
               hasWarn = true;
-              lines.push('检测到旧版共享分区类型。电脑端已生成主表与尾表修复副本，请核对后再恢复。');
+              hasHighRisk = true;
+              hasLegacyShared = true;
+              lines.push('检测到旧版 0700 共享分区类型（会导致切回安卓触发 remoteproc-spss CrashDump），可直接点下方按钮 5 秒无损修复。');
             }}
             if (res.gpt.unknown_partitions && res.gpt.unknown_partitions.length) {{
               hasWarn = true;
@@ -2702,11 +2907,12 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             }} else {{
               lines.push('首次缩小安卓分区前请备份个人资料。缩容后需在 Recovery 完成数据初始化。');
             }}
-          }} else {{ hasWarn = true; lines.push('分区表异常：' + res.gpt.error); }}
+          }} else {{ hasWarn = true; hasHighRisk = true; lines.push('分区表异常：' + res.gpt.error); }}
         }}
         if (res.lun4) {{
-          if (!res.lun4.ok) {{ hasWarn = true; lines.push(res.lun4.error); }}
+          if (!res.lun4.ok) {{ hasWarn = true; hasHighRisk = true; lines.push(res.lun4.error); }}
           for (const [name, slot] of Object.entries(res.lun4.slots || {{}})) {{
+            if (slot.unbootable) hasHighRisk = true;
             const status = slot.unbootable ? '已标记不可启动' : (slot.successful ? '已记录启动成功' : '尚无启动成功标记');
             lines.push(name + (slot.active ? '（当前）' : '') + ' · ' + status + ' · 剩余尝试 ' + slot.retries + ' 次');
           }}
@@ -2724,8 +2930,18 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             const ct = res.boot.content;
             if (ct) {{
               lines.push(`引导内核体检：${{ct.label}}`);
+              if (ct.stage0_legacy_recovery) {{
+                hasWarn = true;
+                hasLegacyStage0 = true;
+                lines.push(`双系统引导提示：${{ct.advice}}`);
+              }}
+              if (ct.likely_rooted) {{
+                hasWarn = true;
+                lines.push(`Root / Ramdisk 提示：${{ct.advice}}`);
+              }}
               if (!ct.has_android_kernel) {{
                 hasWarn = true;
+                hasHighRisk = true;
                 let rescueHtml = `<strong>注意：当前选中的 boot_a.img 不含原厂安卓内核</strong><br>${{escapeHtml(ct.advice)}}`;
                 if (res.boot.auto_found_stock_boot) {{
                   rescueHtml += `<div style="margin-top:8px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">` +
@@ -2743,9 +2959,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                 }}
               }}
             }}
-          }} else {{ hasWarn = true; lines.push(`引导文件异常：${{res.boot.error}}`); }}
+          }} else {{ hasWarn = true; hasHighRisk = true; lines.push(`引导文件异常：${{res.boot.error}}`); }}
         }}
         const oemCard = $('oem-resign-card');
+        app.oemResign = (res && res.oem_resign) ? res.oem_resign : null;
         if (oemCard) {{
           const oem = res.oem_resign;
           const showOem = Boolean(oem && oem.needed && !$('chk-unlocked-bl').checked);
@@ -2755,7 +2972,20 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             if (oem.testkey_abl && !$('inp-testkey-abl').value.trim()) $('inp-testkey-abl').value = oem.testkey_abl;
             const st = $('oem-abl-status');
             if (st) {{
-              if (oem.abl_ok) {{
+              if (app.mode === 'pc_install') {{
+                st.style.color = 'var(--red)';
+                st.innerHTML = '✗ 电脑端全量离线组装（绿锁）暂不支持 .259/.358 自动重签，请切换「平板 3K 触控安装器」完成免降级安装。' +
+                  ' <button type="button" class="btn primary sm" id="btn-switch-tablet-installer" style="margin-left:6px;">一键切换到平板 3K 触控安装器</button>';
+                const swBtn = $('btn-switch-tablet-installer');
+                if (swBtn) {{
+                  swBtn.addEventListener('click', () => {{
+                    app.mode = 'tablet_installer';
+                    goStepIndex(1);
+                    inspectSelectedFiles();
+                  }});
+                }}
+                hasWarn = true;
+              }} else if (oem.abl_ok) {{
                 st.style.color = 'var(--green)';
                 st.textContent = '✓ ' + oem.abl_msg + ' — 现在可直接点右下角「下一步」执行免降级 6 秒刷入！';
               }} else if (oem.abl_msg) {{
@@ -2777,7 +3007,29 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         }}
         if (!lines.length) lines.push('请先选取至少一个备份文件后再体检。');
         box.className = 'callout ' + (hasWarn ? 'warn' : 'ok');
-        box.innerHTML = lines.map((l) => `<div>• ${{escapeHtml(l)}}</div>`).join('');
+        const headerBar = hasHighRisk
+          ? `<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap;"><strong>⚠️ 体检发现关键风险，请按提示处理</strong><button type="button" class="btn sm" id="btn-inspect-copy-ai">一键复制诊断信息问 AI</button></div>`
+          : '';
+        const repairBtns = [];
+        if (hasLegacyShared) {{
+          repairBtns.push('<button type="button" class="btn primary sm" id="btn-inspect-repair-shared">一键无损修复旧版共享盘（5 秒修好安卓崩溃，保留双系统）</button>');
+        }}
+        if (hasLegacyStage0) {{
+          repairBtns.push('<button type="button" class="btn primary sm" id="btn-inspect-upgrade-stage0">一键无损升级双系统引导（10 秒修好进不去安卓 Recovery）</button>');
+        }}
+        const repairAction = repairBtns.length
+          ? `<div style="margin-top:9px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">${{repairBtns.join('')}}</div>`
+          : '';
+        box.innerHTML = headerBar + lines.map((l) => `<div>• ${{escapeHtml(l)}}</div>`).join('') + repairAction;
+        if ($('btn-inspect-copy-ai')) {{
+          $('btn-inspect-copy-ai').addEventListener('click', (ev) => copyAiDiagnosticReport(ev.currentTarget, null));
+        }}
+        if ($('btn-inspect-repair-shared')) {{
+          $('btn-inspect-repair-shared').addEventListener('click', jumpToRepairSharedData);
+        }}
+        if ($('btn-inspect-upgrade-stage0')) {{
+          $('btn-inspect-upgrade-stage0').addEventListener('click', jumpToUpgradeStage0);
+        }}
       }} catch (err) {{
         if (requestId !== inspectionId) return;
         box.className = 'callout danger';
@@ -2801,7 +3053,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           ? '正在只读备份本机主表和尾表…'
           : (action === 'preview_reset_boot_guard'
               ? '正在只读读取分区表并定位启动保护分区…'
-              : '正在只读备份原厂分区表与引导…');
+              : (action === 'preview_repair_shared_data'
+                  ? '正在只读备份主尾表并检测旧版 0700 共享盘…'
+                  : (action === 'preview_upgrade_stage0'
+                      ? '正在只读备份活动槽引导并检测双系统引导版本…'
+                      : '正在只读备份原厂分区表与引导…')));
         $('backup-inline-prog').value = 8;
         $('backup-inline-pct').textContent = '8%';
         $('btn-backup-run').disabled = true;
@@ -2871,7 +3127,16 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                 }}
                 return;
               }}
-              msg.textContent = data.summary || '已备份本机引导和分区表，请核对下方体检结果。';
+              if (data.shared_data_repair) {{
+                msg.className = 'callout warn';
+                msg.innerHTML = `<div>${{escapeHtml(data.summary || '已备份本机引导和分区表，检测到旧版 0700 共享盘。')}}</div>` +
+                  `<div style="margin-top:8px;"><button type="button" class="btn primary sm" id="btn-backup-repair-shared">一键无损修复旧版共享盘（5 秒修好安卓崩溃，保留双系统）</button></div>`;
+                if ($('btn-backup-repair-shared')) {{
+                  $('btn-backup-repair-shared').addEventListener('click', jumpToRepairSharedData);
+                }}
+              }} else {{
+                msg.textContent = data.summary || '已备份本机引导和分区表，请核对下方体检结果。';
+              }}
               await reloadBootstrapQuiet(true);
               await inspectSelectedFiles();
             }} else if (data.status === 'cancelled') {{
@@ -2879,7 +3144,12 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               msg.textContent = '已中止备份。';
             }} else {{
               msg.classList.add('danger');
-              msg.textContent = '备份未完成：' + (data.error || '请确认平板处于 9008 后重试。');
+              msg.innerHTML = `<div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap;">` +
+                `<span>备份未完成：${{escapeHtml(data.error || '请确认平板处于 9008 后重试。')}}</span>` +
+                `<button type="button" class="btn sm" id="btn-backup-err-copy-ai">一键复制诊断信息问 AI</button></div>`;
+              if ($('btn-backup-err-copy-ai')) {{
+                $('btn-backup-err-copy-ai').addEventListener('click', (ev) => copyAiDiagnosticReport(ev.currentTarget, null));
+              }}
             }}
             updateCoachBanners();
           }}
@@ -2913,7 +3183,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               app.lastOutDir = data.out_dir;
               $('btn-open-out').classList.remove('hidden');
             }}
-            if (app.mode === 'clean_gpt' || (app.mode === 'clean_slot' && app.partitionNumbers.length)) {{
+            if (app.mode === 'clean_gpt' || app.mode === 'repair_shared_data' || (app.mode === 'clean_slot' && app.partitionNumbers.length)) {{
               $('inp-gpt0').value = '';
               $('inp-gpt0-bak').value = '';
             }}
@@ -2924,7 +3194,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             banner.textContent = '任务已手动中止，已生成的中间文件会安全保留。';
           }} else {{
             banner.classList.add('danger');
-            banner.innerHTML = `<strong>执行未完成</strong><br>${{escapeHtml(data.error || '请展开下方日志查看详情。')}}`;
+            banner.innerHTML = `<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">` +
+              `<strong>执行未完成</strong>` +
+              `<button type="button" class="btn sm" id="btn-job-err-copy-ai">一键复制诊断信息问 AI</button></div>` +
+              `<div>${{escapeHtml(data.error || '请展开下方日志查看详情。')}}</div>`;
+            if ($('btn-job-err-copy-ai')) {{
+              $('btn-job-err-copy-ai').addEventListener('click', (ev) => copyAiDiagnosticReport(ev.currentTarget, null));
+            }}
           }}
           if (app.mode === 'clean_slot' && !app.jobDone) renderSlotPicker();
           updateCoachBanners();
@@ -2954,6 +3230,16 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         $('clean-gpt-note').textContent = (app.cleanPreview?.summary || '') + '本操作完全无损，完成后将自动重启平板。';
         $('confirm-scope').textContent = '我已确认仅清零 8 MiB 启动保护分区并自动重启';
         $('btn-dlg-ok').textContent = '确认重置启动保护';
+      }} else if (action === 'repair_shared_data') {{
+        $('clean-gpt-note').classList.remove('hidden');
+        $('clean-gpt-note').textContent = (app.cleanPreview?.summary || '') + '仅写入 44 KiB GPT 主尾表修正 16 字节类型 GUID，完成后自动重启平板。';
+        $('confirm-scope').textContent = '我已确认仅修正旧版 shared_data 分区类型并自动重启';
+        $('btn-dlg-ok').textContent = '确认无损修复共享盘';
+      }} else if (action === 'upgrade_stage0') {{
+        $('clean-gpt-note').classList.remove('hidden');
+        $('clean-gpt-note').textContent = (app.cleanPreview?.summary || '') + '仅写入单个 96 MiB 活动槽引导并完成逐字节回读校验，完成后自动重启平板。';
+        $('confirm-scope').textContent = '我已确认仅无损升级活动槽双系统引导并自动重启';
+        $('btn-dlg-ok').textContent = '确认无损升级双系统引导';
       }}
       document.querySelectorAll('.confirm-chk').forEach((c) => {{ c.checked = false; }});
       $('btn-dlg-ok').disabled = true;
@@ -3115,7 +3401,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }} else if (isDirect9008Tool()) {{
         const prevAct = app.mode === 'clean_slot'
           ? 'preview_clean_slot'
-          : (app.mode === 'reset_boot_guard' ? 'preview_reset_boot_guard' : 'preview_clean_gpt');
+          : (app.mode === 'reset_boot_guard'
+              ? 'preview_reset_boot_guard'
+              : (app.mode === 'repair_shared_data'
+                  ? 'preview_repair_shared_data'
+                  : (app.mode === 'upgrade_stage0' ? 'preview_upgrade_stage0' : 'preview_clean_gpt')));
         startJob(prevAct, {{ dry_run: false }}, {{ inlineBackup: true }});
       }} else {{
         goStepIndex(app.stepIdx + 1);
@@ -3146,7 +3436,23 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }});
     ['inp-stock-boot', 'inp-gpt0', 'inp-gpt0-bak', 'inp-gpt4', 'inp-fw-dir', 'inp-upd-fw', 'inp-upd-disk', 'inp-upd-inv', 'inp-testkey-abl', 'inp-stock-vbmeta'].forEach((id) => {{
       if (!$(id)) return;
-      $(id).addEventListener('input', updateCoachBanners);
+      $(id).addEventListener('input', () => {{
+        if (id === 'inp-stock-boot' && !$(id).value.trim()) app.oemResign = null;
+        if (id === 'inp-testkey-abl' && app.oemResign) {{
+          const v = $(id).value.trim();
+          const fh = $('inp-firehose') ? $('inp-firehose').value.trim() : '';
+          const vl = v.toLowerCase();
+          if (v && ((fh && v === fh) || vl.includes('firehose') || vl.includes('devprg'))) {{
+            app.oemResign = Object.assign({{}}, app.oemResign, {{
+              abl_ok: false,
+              abl_msg: '你选成了 9008 引导文件（prog_firehose_ddr.elf）！这里需要选旧版 .073/.096/.138 的约 1 MB 绿锁 abl.elf / abl.img。',
+            }});
+            const st = $('oem-abl-status');
+            if (st) {{ st.style.color = 'var(--red)'; st.textContent = '✗ ' + app.oemResign.abl_msg; }}
+          }}
+        }}
+        updateCoachBanners();
+      }});
       $(id).addEventListener('change', () => {{
         updateCoachBanners();
         if (['inp-gpt0', 'inp-gpt0-bak', 'inp-gpt4', 'inp-stock-boot', 'inp-fw-dir', 'inp-testkey-abl', 'inp-stock-vbmeta'].includes(id)) {{
@@ -3298,6 +3604,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     $('btn-coach-action').addEventListener('click', () => {{
       if (app.coachActionKind === 'install_drv') {{
         runInstallWinDriver();
+      }} else if (app.coachActionKind === 'switch_tablet_installer') {{
+        app.mode = 'tablet_installer';
+        goStepIndex(1);
+        inspectSelectedFiles();
       }} else {{
         launchBackup();
       }}
@@ -3367,7 +3677,22 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }}
     }});
 
-    // Toolbox sheet
+    // Toolbox sheet & AI diagnostic report copy
+    if ($('btn-sidebar-ai-report')) {{
+      $('btn-sidebar-ai-report').addEventListener('click', (ev) => copyAiDiagnosticReport(ev.currentTarget, null));
+    }}
+    if ($('btn-tool-ai-report')) {{
+      $('btn-tool-ai-report').addEventListener('click', (ev) => copyAiDiagnosticReport(ev.currentTarget, $('clean-cache-msg')));
+    }}
+    if ($('btn-ai-report-select')) {{
+      $('btn-ai-report-select').addEventListener('click', () => {{
+        $('txt-ai-report').focus();
+        $('txt-ai-report').select();
+      }});
+    }}
+    if ($('btn-ai-report-close')) {{
+      $('btn-ai-report-close').addEventListener('click', () => $('dlg-ai-report').close());
+    }}
     $('btn-open-tools').addEventListener('click', () => $('dlg-tools').showModal());
     $('btn-tools-close').addEventListener('click', () => $('dlg-tools').close());
     $('btn-tool-toolkit').addEventListener('click', () => {{

@@ -35,6 +35,7 @@ namespace elden_unlock_sys {
 static constexpr const char *kBaseDir             = "/Library/Application Support/org.elden.EldenUnlock";
 static constexpr const char *kBackupDir           = "/Library/Application Support/org.elden.EldenUnlock/backup";
 static constexpr const char *kVaultPath           = "/Library/Application Support/org.elden.EldenUnlock/vault.json";
+static constexpr const char *kPrevHwUuidPath      = "/Library/Application Support/org.elden.EldenUnlock/prev_hw_uuid";
 static constexpr const char *kLockoutPath         = "/Library/Application Support/org.elden.EldenUnlock/lockout.json";
 static constexpr const char *kDisplayStatePath    = "/Library/Application Support/org.elden.EldenUnlock/display_state.json";
 static constexpr const char *kSockPath            = "/var/run/org.elden.unlock.sock";
@@ -142,6 +143,53 @@ inline bool loadVault(elden_unlock::VaultEnvelope &out) {
 
 inline bool saveVault(const elden_unlock::VaultEnvelope &v) {
     return writeTextFileAtomic(kVaultPath, elden_unlock::serializeVaultJson(v), 0600);
+}
+
+inline std::string loadPrevHardwareUuid() {
+    std::string raw;
+    if (!readTextFile(kPrevHwUuidPath, raw)) return "";
+    const size_t nl = raw.find_first_of("\r\n");
+    if (nl != std::string::npos) raw.resize(nl);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+        raw.pop_back();
+    }
+    size_t start = 0;
+    while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t')) {
+        ++start;
+    }
+    if (start > 0) raw.erase(0, start);
+    if (raw.size() < 8 || raw.size() > 64) return "";
+    return raw;
+}
+
+inline void clearPrevHardwareUuid() {
+    (void)unlink(kPrevHwUuidPath);
+}
+
+inline void markPrevHardwareUuidSlotMigrated(const std::string &prevUuid,
+                                             bool migratedPinSlot,
+                                             bool otherSlotEnabled) {
+    if (!otherSlotEnabled || prevUuid.empty()) {
+        clearPrevHardwareUuid();
+        return;
+    }
+    bool pinDone = migratedPinSlot;
+    bool patDone = !migratedPinSlot;
+    std::string raw;
+    if (readTextFile(kPrevHwUuidPath, raw)) {
+        const size_t nl = raw.find('\n');
+        if (nl != std::string::npos) {
+            const std::string meta = raw.substr(nl + 1);
+            if (meta.find("migrated:pin") != std::string::npos) pinDone = true;
+            if (meta.find("migrated:pattern") != std::string::npos) patDone = true;
+        }
+    }
+    if (pinDone && patDone) {
+        clearPrevHardwareUuid();
+        return;
+    }
+    std::string state = prevUuid + "\nmigrated:" + (pinDone ? "pin" : "pattern") + "\n";
+    (void)writeTextFileAtomic(kPrevHwUuidPath, state, 0600);
 }
 
 inline elden_unlock::LockoutState loadLockout() {

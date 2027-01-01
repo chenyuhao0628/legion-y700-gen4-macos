@@ -1,0 +1,18 @@
+{
+  "id": "org.elden.builtin.trackpad.gestures.default",
+  "name": "标准 macOS 手势",
+  "description": "单指点击、双指右键、三指切桌面与调度中心。",
+  "tap_to_click": true,
+  "two_finger_tap": "secondary_click",
+  "three_finger_tap": "none",
+  "three_finger_swipe_left": "space_right",
+  "three_finger_swipe_right": "space_left",
+  "three_finger_swipe_up": "mission_control",
+  "three_finger_swipe_down": "app_expose",
+  "four_finger_swipe_left": "none",
+  "four_finger_swipe_right": "none",
+  "four_finger_swipe_up": "none",
+  "four_finger_swipe_down": "none",
+  "pointer_speed_scale": 1.0,
+  "scroll_speed_scale": 1.0
+}

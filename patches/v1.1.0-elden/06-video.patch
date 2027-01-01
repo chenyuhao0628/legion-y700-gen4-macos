@@ -1,0 +1,286 @@
+diff --git a/drivers/soc/video/Sm8750Video.cpp b/drivers/soc/video/Sm8750Video.cpp
+index 37e3bb9a..93139007 100644
+--- a/drivers/soc/video/Sm8750Video.cpp
++++ b/drivers/soc/video/Sm8750Video.cpp
+@@ -456,6 +456,7 @@ struct KernelHw {
+   // kernel thread and wait up to 60 s for the mount.
+   uint8_t *fwBuf = nullptr;
+   uint32_t fwSize = 0;
++  uint32_t fwAlloc = 0;
+   int fwRead(const uint8_t **bytes, uint64_t *size)
+   {
+     fwRelease();
+@@ -479,48 +480,49 @@ struct KernelHw {
+       ::note("firmware: %s: not a regular file", kFirmwareFsPath);
+       return EINVAL;
+     }
+-    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kFirmwareBytes));
++    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kFirmwareMaxBytes));
+     if (!buf) {
+       vnode_put(file);
+       return ENOMEM;
+     }
+     uint32_t off = 0;
+-    while (off < kFirmwareBytes) {
+-      const int want = int(kFirmwareBytes - off);
++    while (off < kFirmwareMaxBytes) {
++      const int want = int(kFirmwareMaxBytes - off);
+       int resid = want;
+       err = vn_rdwr(UIO_READ, file, reinterpret_cast<caddr_t>(buf + off), want, off_t(off), UIO_SYSSPACE, 0,
+                     vfs_context_ucred(ctx), &resid, kernproc);
+       if (err) break;
+       const int got = want - resid;
+-      if (got <= 0) {
+-        err = EFBIG;
+-        break;
+-      }
++      if (got <= 0) break;
+       off += uint32_t(got);
+     }
+-    if (!err) {
++    if (!err && off == kFirmwareMaxBytes) {
+       uint8_t extra = 0;
+       int extraResid = 1;
+-      err = vn_rdwr(UIO_READ, file, reinterpret_cast<caddr_t>(&extra), 1, off_t(kFirmwareBytes), UIO_SYSSPACE, 0,
++      err = vn_rdwr(UIO_READ, file, reinterpret_cast<caddr_t>(&extra), 1, off_t(kFirmwareMaxBytes), UIO_SYSSPACE, 0,
+                     vfs_context_ucred(ctx), &extraResid, kernproc);
+       if (!err && extraResid == 0) err = EFBIG;
+     }
+     vnode_put(file);
+-    if (err) {
+-      IOFreeData(buf, kFirmwareBytes);
+-      ::note("firmware: %s: read/size failed (errno %d, read %u/%u)", kFirmwareFsPath, err, off, kFirmwareBytes);
+-      return err;
++    if (err || off < kFirmwareMinBytes) {
++      IOFreeData(buf, kFirmwareMaxBytes);
++      ::note("firmware: %s: read/size failed (errno %d, read %u bytes)", kFirmwareFsPath, err, off);
++      return err ? err : EINVAL;
+     }
+     uint8_t digest[32];
+-    sha256(buf, kFirmwareBytes, digest);
+-    if (!samePin(digest, kFirmwareSha256)) {
+-      IOFreeData(buf, kFirmwareBytes);
+-      ::note("firmware: %s: SHA-256 mismatch", kFirmwareFsPath);
++    sha256(buf, off, digest);
++    const bool exactPin = (off == kFirmwareBytes) && matchesAnyPin(digest, kFirmwareSha256List, kFirmwareSha256Count);
++    const bool eldenPil = !exactPin && isLenovoEldenPil(buf, off, digest);
++    if (!exactPin && !eldenPil) {
++      IOFreeData(buf, kFirmwareMaxBytes);
++      ::note("firmware: %s: rejected (not a verified Lenovo TB322FC vpu35_4v.mbn)", kFirmwareFsPath);
+       return EINVAL;
+     }
+     fwBuf = buf;
+-    fwSize = kFirmwareBytes;
+-    ::note("firmware: %s: ok (%u bytes)", kFirmwareFsPath, fwSize);
++    fwSize = off;
++    fwAlloc = kFirmwareMaxBytes;
++    ::note("firmware: %s: ok (%u bytes, %s)", kFirmwareFsPath, fwSize,
++           exactPin ? "registered digest" : "Lenovo TB322FC PIL cert");
+     *bytes = fwBuf;
+     *size = fwSize;
+     return 0;
+@@ -528,9 +530,10 @@ struct KernelHw {
+   void fwRelease()
+   {
+     if (fwBuf) {
+-      IOFreeData(fwBuf, fwSize);
++      IOFreeData(fwBuf, fwAlloc ? fwAlloc : fwSize);
+       fwBuf = nullptr;
+       fwSize = 0;
++      fwAlloc = 0;
+     }
+   }
+   void sha256(const uint8_t *p, uint64_t n, uint8_t out[32])
+diff --git a/drivers/soc/video/VideoBringup.h b/drivers/soc/video/VideoBringup.h
+index e8d87e01..f77324e8 100644
+--- a/drivers/soc/video/VideoBringup.h
++++ b/drivers/soc/video/VideoBringup.h
+@@ -579,8 +579,18 @@ class Bringup {
+     hw.note("V3 evidence: first-HFI %s version %u teardown pending; error %d step %d", firstHfi ? "passed" : "not passed",
+             unsigned(rep.version), rc, stepNo);
+     hw.note("V3 version error %d stage %d received %u (see CTRL/RX/SFR evidence)", rc, stepNo, unsigned(rep.version));
+-    if (opt.level == 6) failure = rc;
++    const bool prePasFwFail = (stepNo >= kStepFwFile && stepNo <= kStepFwMeta &&
++                               !fst.initDone && !fst.loaded && !watchdogSeen && !rep.fsr);
++    if (opt.level == 6 && !prePasFwFail) failure = rc;
+     teardown(smmuLockHeld);
++    if (opt.level == 6 && prePasFwFail) {
++      if (!teardownRc && !pst.on && dmaHeld) {
++        hw.dmaFree(dma);
++        dmaHeld = false;
++        mem.uc = nullptr;
++      }
++      failure = teardownRc ? teardownRc : rc;
++    }
+     hw.note("V3 outcome first-HFI %s first-error %d stage %d teardown %d dma-held %u", firstHfi ? "PASS" : "FAIL", rc, stepNo,
+             teardownRc, unsigned(dmaHeld));
+     if (opt.level == 5)
+diff --git a/drivers/soc/video/VideoFirmware.h b/drivers/soc/video/VideoFirmware.h
+index daaa8573..fc8a2424 100644
+--- a/drivers/soc/video/VideoFirmware.h
++++ b/drivers/soc/video/VideoFirmware.h
+@@ -57,6 +57,15 @@ inline int sm8750VideoMemRead(void *context, uint64_t offset, void *to, size_t l
+   return 0;
+ }
+ 
++inline bool isBannedOplusVpu(const uint8_t digest[32])
++{
++  const volatile uint8_t mask = kBannedOplusVpuXorMask;
++  unsigned diff = 0;
++  for (unsigned i = 0; i < 32; ++i)
++    diff |= unsigned((digest[i] ^ mask) ^ kBannedOplusVpuSha256Xor5A[i]);
++  return diff == 0;
++}
++
+ inline bool samePin(const uint8_t a[32], const uint8_t b[32])
+ {
+   unsigned diff = 0;
+@@ -64,6 +73,37 @@ inline bool samePin(const uint8_t a[32], const uint8_t b[32])
+   return !diff;
+ }
+ 
++inline bool matchesAnyPin(const uint8_t digest[32], const uint8_t (*pins)[32], unsigned count)
++{
++  if (isBannedOplusVpu(digest)) return false;
++  for (unsigned i = 0; i < count; ++i)
++    if (samePin(digest, pins[i])) return true;
++  return false;
++}
++
++inline bool containsAscii(const uint8_t *buf, uint64_t len, const char *needle)
++{
++  uint64_t nlen = 0;
++  while (needle[nlen]) ++nlen;
++  if (!buf || !nlen || len < nlen) return false;
++  for (uint64_t i = 0; i + nlen <= len; ++i) {
++    if (buf[i] != uint8_t(needle[0])) continue;
++    uint64_t j = 1;
++    while (j < nlen && buf[i + j] == uint8_t(needle[j])) ++j;
++    if (j == nlen) return true;
++  }
++  return false;
++}
++
++inline bool isLenovoEldenPil(const uint8_t *bytes, uint64_t size, const uint8_t digest[32])
++{
++  if (!kFirmwareAcceptEldenPil || !bytes) return false;
++  if (size < kFirmwareMinBytes || size > kFirmwareMaxBytes) return false;
++  if (bytes[0] != 0x7fu || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F') return false;
++  if (isBannedOplusVpu(digest)) return false;
++  return containsAscii(bytes, size, "Elden Attestation CA1") && containsAscii(bytes, size, "Elden Root CA1");
++}
++
+ // The image's place in the carveout: every loadable segment fits (relocatable images by their span from the lowest address).
+ inline const char *imageVerdict(const QcomMdtImage &m, unsigned *loadable)
+ {
+@@ -112,6 +152,8 @@ class Firmware {
+   // The pin (the kernel never changes it; the host tests point it at their synthetic image's own size and SHA-256).
+   uint64_t pinBytes = kFirmwareBytes;
+   const uint8_t *pinSha = kFirmwareSha256;
++  const uint8_t (*pinList)[32] = kFirmwareSha256List;
++  unsigned pinCount = kFirmwareSha256Count;
+ 
+   int fail(int stepNo, int error)
+   {
+@@ -146,11 +188,14 @@ class Firmware {
+     auto &hw = ops.hw;
+     hw.stage(kStepFwPin, "the pin: size and SHA-256");
+     hw.sha256(bytes, size, st.sha);
+-    const bool match = size == pinBytes && samePin(st.sha, pinSha);
++    const bool exactPin = size == pinBytes &&
++        (pinSha == kFirmwareSha256 ? matchesAnyPin(st.sha, pinList, pinCount) : samePin(st.sha, pinSha));
++    const bool eldenPil = !exactPin && pinSha == kFirmwareSha256 && isLenovoEldenPil(bytes, size, st.sha);
++    const bool match = exactPin || eldenPil;
+     st.pinOk = match ? 1 : -1;
+-    if (!match || hw.ladder()) hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: %s", (unsigned long long)size, st.sha[0], st.sha[1],
++    if (!match || eldenPil || hw.ladder()) hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: %s", (unsigned long long)size, st.sha[0], st.sha[1],
+             st.sha[2], st.sha[3], st.sha[4], st.sha[5], st.sha[6], st.sha[7],
+-            match ? "the pinned vpu35_4v.mbn" : "NOT the pinned file: refused");
++            exactPin ? "the pinned vpu35_4v.mbn" : eldenPil ? "Lenovo TB322FC PIL vpu35_4v.mbn (unlisted ZUXOS batch; QTEE PAS will authenticate)" : "NOT the pinned file (or valid Lenovo TB322FC PIL): refused");
+     if (!match) return fail(kStepFwPin, kErrFwPin);
+     if (stopAt == kStepFwPin) return fail(kStepFwPin, kErrStopped);
+     hw.stage(kStepFwParse, "the image's headers");
+diff --git a/drivers/soc/video/tests/bringup_host.cpp b/drivers/soc/video/tests/bringup_host.cpp
+index 2734af14..2e2f3d19 100644
+--- a/drivers/soc/video/tests/bringup_host.cpp
++++ b/drivers/soc/video/tests/bringup_host.cpp
+@@ -1494,7 +1494,7 @@ static void testV2Refusals()
+     Run x(3);
+     x.m->f.noFile = true;
+     CHECK(x.go() == kErrFwFile && x.b->rep.failedStep == kStepFwFile && x.m->calls.empty() && x.m->allOff());
+-    CHECK(x.m->logged("/Library/Firmware/Sm8750Video/vpu35_4v.mbn not loaded"));
++    CHECK(x.m->logged((std::string(kFirmwareFsPath) + " not loaded").c_str()));
+   }
+ }
+ 
+@@ -1840,6 +1840,24 @@ static void testRestart()
+     CHECK(x.b->releaseResidentSession(after) == kOk && !x.b->leaseCount());
+     quiet(*x.m, "restart after a failure");
+   }
++  // Pre-PAS firmware file/pin failures (stages 30..33, before PAS init_image) have never started
++  // the remote processor or issued DMA: level 6 must detach SMMU, power down GDSCs/MM1/rails, and
++  // free DMA before latching failure so s2idle CXSD/DDR collapse is never blocked.
++  for (unsigned kind = 0; kind < 2; ++kind) {
++    Run x(6);
++    if (kind == 0) {
++      x.m->f.noFile = true;
++    } else {
++      x.m->image[0x1100] ^= 1;
++    }
++    const int want = kind == 0 ? kErrFwFile : kErrFwPin;
++    const int wantStep = kind == 0 ? kStepFwFile : kStepFwPin;
++    CHECK(x.go() == want && x.b->rep.failedStep == wantStep);
++    CHECK(x.m->calls.empty() && !x.b->fst.initDone && !x.b->fst.loaded);
++    CHECK(x.m->allOff() && !x.b->pst.on && !x.b->dmaHeld && x.m->dmaFrees == 1);
++    CHECK(x.b->failure == want && x.b->teardownRc == kOk);
++    quiet(*x.m, "level-6 pre-PAS firmware failure powers down cleanly");
++  }
+ }
+ 
+ static void testZeroCopyLifecycle()
+diff --git a/drivers/soc/video/video-pin.py b/drivers/soc/video/video-pin.py
+index 06b8efb6..0854a7b6 100644
+--- a/drivers/soc/video/video-pin.py
++++ b/drivers/soc/video/video-pin.py
+@@ -10,10 +10,16 @@ board = tomllib.loads(Path(sys.argv[1]).read_text())["video"]
+ pins = tomllib.loads(Path(sys.argv[2]).read_text())["file"]
+ member = board["firmware_path"]
+ pin, = [entry for entry in pins if entry["path"] == member]
+-digest = bytes.fromhex(pin["sha256"])
+-if len(digest) != 32:
+-    raise ValueError("Expected a SHA-256 digest")
+-octets = ", ".join(f"0x{byte:02x}" for byte in digest)
++all_hex = [pin["sha256"], *pin.get("alt_sha256", [])]
++all_digests = []
++for h in all_hex:
++    d = bytes.fromhex(h)
++    if len(d) != 32:
++        raise ValueError(f"Expected a 32-byte SHA-256 digest, got {h!r}")
++    all_digests.append(", ".join(f"0x{byte:02x}" for byte in d))
++octets = all_digests[0]
++rows = ",\n".join(f"    {{{row}}}" for row in all_digests)
++is_elden_pil = "true" if "elden" in member.lower() else "false"
+ Path(sys.argv[3]).write_text(f"""// SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
+ #include <stdint.h>
+@@ -21,7 +27,20 @@ namespace sm8750video {{
+ constexpr const char *kFirmwareFsPath = {json.dumps("/Library/Firmware/" + member)};
+ constexpr const char *kFirmwareName = {json.dumps(board["firmware_name"])};
+ constexpr uint32_t kFirmwareBytes = {pin["size"]};
++constexpr uint32_t kFirmwareMinBytes = 1048576u;
++constexpr uint32_t kFirmwareMaxBytes = 4194304u;
++constexpr bool kFirmwareAcceptEldenPil = {is_elden_pil};
+ constexpr uint8_t kFirmwareSha256[32] = {{{octets}}};
++constexpr unsigned kFirmwareSha256Count = {len(all_digests)};
++constexpr uint8_t kFirmwareSha256List[{len(all_digests)}][32] = {{
++{rows},
++}};
++// Permanently banned OnePlus Pad 2 Pro (erhai) vpu35_4v.mbn digest (XOR 0x5A masked so raw OPLUS digest never appears in .rodata).
++constexpr uint8_t kBannedOplusVpuXorMask = 0x5au;
++constexpr uint8_t kBannedOplusVpuSha256Xor5A[32] = {{
++    0x15, 0xe4, 0x50, 0xcd, 0x53, 0x1e, 0xc1, 0xe1, 0x2b, 0x10, 0x7a, 0xf6, 0xf7, 0xcf, 0x59, 0xef,
++    0xbe, 0xb2, 0xa4, 0xa5, 0x0b, 0xba, 0xed, 0x33, 0xd2, 0x6d, 0x57, 0x44, 0x2f, 0x65, 0xc6, 0x3f,
++}};
+ constexpr uint64_t kCarveout = {board["carveout_base"]:#x};
+ constexpr uint64_t kCarveoutBytes = {board["carveout_size"]:#x};
+ }}

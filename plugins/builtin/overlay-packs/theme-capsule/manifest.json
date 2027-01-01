@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.overlay.theme.capsule",
+  "name": "灵动胶囊",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "屏幕顶部居中轻盈胶囊提示，默认不遮挡内容。",
+  "kind": "theme_pack",
+  "slot": "overlay.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

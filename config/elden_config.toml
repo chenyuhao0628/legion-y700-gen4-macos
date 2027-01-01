@@ -711,16 +711,22 @@ extra_boot_args = [
   "sm8750-video=6",
   "sm8750-video-vt=1",
   "elden-audio=2",
-  "elden-audio-atten=110",
+  "elden-audio-atten=53",
   "elden-audio-mic=1",
   "erhai-reset-cause-sdam=0x6e",
   "erhai-panic-record=0xc2200000",
 ]
+
+# Opt in on NT36536 builds only. Keep stock display-off power policy by default.
+[optional_boot_args.elden-double-tap]
+default = 0
+required_driver = "org.erhai.driver.ErhaiTouch"
+required_markers = ["EldenDoubleTapEnabled", "EldenDoubleTapMs", "Elden double tap"]
 
 # Fresh installs use the matching v1 release payload. No bare BOOT.BIN OTA.
 [gunyah_experiment]
 base_profile = "gpu_touch_wifi_usb_v017_dpuflip"
 bundle_id = "org.erhai.driver.Sm8750Gunyah"
 factory_default = true
-factory_abi = "elden-gh-abi-v1-358b04b21a2d755573071200"
+factory_abi = "elden-gh-abi-v1-924f5f392b68ca03bb0b6603"
 docker_engine = "29.10.2"

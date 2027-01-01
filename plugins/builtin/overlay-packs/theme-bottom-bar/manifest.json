@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.overlay.theme.bottom_bar",
+  "name": "极简底条",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "停靠在屏幕底部的紧凑提示条，观影和游戏零干扰。",
+  "kind": "theme_pack",
+  "slot": "overlay.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

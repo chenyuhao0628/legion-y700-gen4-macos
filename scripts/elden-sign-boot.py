@@ -598,6 +598,7 @@ def sign_boot(
     ref_path: Path | None,
     match_reference_rollback: bool = False,
     allow_unlocked: bool = False,
+    extra_props: dict[str, str] | None = None,
 ) -> dict:
     ref_props: dict[str, str] = {}
     if allow_unlocked:
@@ -620,6 +621,10 @@ def sign_boot(
         ref = parse_avb_boot(ref_path, expected_rollback_index=EXPECTED_ROLLBACK_INDEX, check_shim_payload=False)
         ref_props = dict(ref["props"])
         target_rb = EXPECTED_ROLLBACK_INDEX
+
+    if extra_props:
+        for k, v in extra_props.items():
+            ref_props[str(k)] = str(v)
 
     hashes, serialization, padding, _rsa = _require_cryptography()
     priv = serialization.load_pem_private_key(key_path.read_bytes(), password=None)

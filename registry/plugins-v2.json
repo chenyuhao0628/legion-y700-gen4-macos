@@ -1,0 +1,77 @@
+{
+  "schema_version": 2,
+  "feed_name": "EldenCenter 官方精选插件与样式源",
+  "updated_at": "2027-01-01",
+  "items": [
+    {
+      "id": "com.elden.example.keyboard-transparent-demo",
+      "name": "全透明玻璃键盘示例皮肤",
+      "version": "1.0.0",
+      "author": "Elden",
+      "description": "零代码键盘主题包模板，提供高透无边框玻璃风格与细线键帽，可通过 pack_eldenpack.py 一键打包分发。",
+      "kind": "theme_pack",
+      "slot": "keyboard.theme",
+      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/keyboard-transparent-demo.eldenpack",
+      "mirror_urls": [],
+      "sha256": "",
+      "capabilities": [],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "com.elden.example.keyboard-slot-demo",
+      "name": "示例软键盘插槽插件 (Python)",
+      "version": "1.0.0",
+      "author": "Elden Community",
+      "description": "展示如何基于 Broker v2（input.key_event + focus.observe）编写第三方可替换软键盘，并在密码框时由宿主自动兜底切回官方键盘。",
+      "kind": "slot_provider",
+      "slot": "slot.keyboard",
+      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/keyboard-slot-demo.eldenpack",
+      "mirror_urls": [],
+      "sha256": "",
+      "capabilities": ["input.key_event", "focus.observe"],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "com.elden.example.ime-shuangpin-demo",
+      "name": "小鹤双拼候选词示例引擎 (Python)",
+      "version": "1.0.0",
+      "author": "Elden Community",
+      "description": "Protocol v2.1 示例：基于 slot.keyboard.ime + ime.compose 提供可替换候选词引擎，密码框物理隔离不透传。",
+      "kind": "slot_provider",
+      "slot": "slot.keyboard.ime",
+      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/ime-shuangpin-demo.eldenpack",
+      "mirror_urls": [],
+      "sha256": "",
+      "capabilities": ["ime.compose"],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "com.elden.example.inline-monitor-demo",
+      "name": "内联状态监视示例 (Python)",
+      "version": "1.0.0",
+      "author": "Elden Community",
+      "description": "Protocol v2.1 示例：演示 EldenCenter 左侧栏内联页（embed: sidebar_inline）、多槽位菜单栏小组件与只读诊断项上报。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/inline-monitor-demo.eldenpack",
+      "mirror_urls": [],
+      "sha256": "",
+      "capabilities": ["telemetry.read", "ui.panel", "ui.statusbar", "diagnostics.read"],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "com.elden.example.python-minimal-card",
+      "name": "极简卡片模板 (Python)",
+      "version": "1.0.0",
+      "author": "Elden Community",
+      "description": "50 行零依赖 Python 3 控制中心小组件模板，演示 Broker 握手与声明式卡片交互。",
+      "kind": "extension",
+      "slot": "center.widget",
+      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/python-minimal-card.eldenpack",
+      "mirror_urls": [],
+      "sha256": "",
+      "capabilities": ["telemetry.read", "ui.card", "ui.overlay"],
+      "min_host_version": "2.4.0"
+    }
+  ]
+}

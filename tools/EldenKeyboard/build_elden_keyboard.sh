@@ -26,7 +26,7 @@ if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
 fi
 unset SDKROOT
-SDK="$(xcrun --sdk macosx --show-sdk-path)"
+SDK="${ELDEN_MACOS_SDK:-$(xcrun --sdk macosx --show-sdk-path)}"
 TARGET="${ELDEN_MACOS_TARGET:-arm64-apple-macos26.0}"
 
 rm -rf "$APP"
@@ -36,7 +36,8 @@ echo "[1/2] Compiling EldenKeyboard v3.4 (Full 6-Row Mac Liquid Glass + Kernel V
 source "$SCRIPT_DIR/../TinyASR/native.sh"
 cp "$tiny_src/LICENSE" "$APP/Contents/Resources/TinyASR-LICENSE.txt"
 swiftc "${tiny_flags[@]}" -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
-  "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/FocusPolicy.swift" "$SCRIPT_DIR/FocusProbe.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" "$SCRIPT_DIR/DoubaoVoice.swift" "$SCRIPT_DIR/ShortcutPad.swift" "$SCRIPT_DIR/NumberPad.swift" \
+  "$SCRIPT_DIR/../EldenPluginContract.swift" "$SCRIPT_DIR/KeyboardPackEngine.swift" \
+  "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/KeyClickPlayer.swift" "$SCRIPT_DIR/FocusPolicy.swift" "$SCRIPT_DIR/FocusProbe.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" "$SCRIPT_DIR/DoubaoVoice.swift" "$SCRIPT_DIR/ShortcutPad.swift" "$SCRIPT_DIR/NumberPad.swift" "$SCRIPT_DIR/WingGeometry.swift" "$SCRIPT_DIR/SplitKeyboard.swift" "$SCRIPT_DIR/SymbolPager.swift" \
   -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices -framework AVFoundation -framework IOKit \
   -o "$APP/Contents/MacOS/EldenKeyboard"
 # TinyASR's static archive leaves absolute build paths in Mach-O OSO entries.
@@ -78,7 +79,8 @@ PLIST
 
 cp "$SCRIPT_DIR/Pinyin.txt" "$SCRIPT_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
 
-SIGN_ID="${ELDEN_CODESIGN_ID:--}"
+source "$SCRIPT_DIR/../elden_codesign.sh"
+SIGN_ID="$(elden_find_local_signing_id)"
 echo "[2/2] Signing EldenKeyboard.app ($SIGN_ID)..."
 ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$ICON_DIR"' EXIT

@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.theme.transparent",
+  "name": "全透明极简",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "超低遮挡全透明面板与细线键帽边框，不挡底层内容。",
+  "kind": "theme_pack",
+  "slot": "keyboard.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

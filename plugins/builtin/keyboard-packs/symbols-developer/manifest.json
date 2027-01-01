@@ -1,0 +1,12 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.symbols.developer",
+  "name": "开发者编程与数学符号",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "面向终端、代码编写与公式排版的符号与表情扩展包。",
+  "kind": "layout_pack",
+  "slot": "keyboard.symbols",
+  "payload": "symbols.json",
+  "capabilities": []
+}

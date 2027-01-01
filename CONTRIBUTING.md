@@ -60,6 +60,17 @@ When opening a PR for a claimed task, include `Closes #<issue_number>` in the PR
 
 ---
 
+## Branches / 分支
+
+- **`dev`** is the default branch and the integration branch: open pull requests against `dev`. / **`dev`** 是默认分支和集成分支，PR 请以 `dev` 为目标分支。
+- **`main`** is the stable branch. Prereleases are built from `dev`; after the soak period and the [smoke test](docs/SMOKE_TEST.md), `dev` is merged into `main` and the stable release is published from `main`. / **`main`** 是稳定分支。测试版从 `dev` 发布；试用和[冒烟测试](docs/SMOKE_TEST.md)通过后，把 `dev` 合入 `main`，再从 `main` 发布正式版。详见[发版流程](docs/RELEASE_PROCESS.md)。
+
+## Review, Releases & Hardware Testing / 审查、发版与实机测试
+
+- [`docs/MAINTAINER_REVIEW.md`](docs/MAINTAINER_REVIEW.md) — PR review verdicts and merge criteria / PR 审查结论与合并标准
+- [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md) — dev/main branches, prerelease, stable promotion and rollback / dev 与 main 分支、测试版、转正式版与回滚
+- [`docs/SMOKE_TEST.md`](docs/SMOKE_TEST.md) — real-device checklist on TB322FC / TB322FC 实机冒烟测试清单
+
 ## Local Checks Before Opening a PR / 提交前本地自检
 
 ```bash

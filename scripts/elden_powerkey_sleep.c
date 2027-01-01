@@ -85,6 +85,8 @@ typedef struct {
 static volatile sig_atomic_t gStopping = 0;
 static volatile uint64_t gLatestPowerSeq = 0;
 static volatile uint64_t gWakeRescueGen = 0;
+static volatile uint64_t gLastPowerAckAtMs = 0;
+static volatile bool gLastPowerAckReadyForDisplaySleep = false;
 // A new desktop prelock publishes the preference for subsequent presses at loginwindow.
 static bool gLoginQuick = false;
 static CFRunLoopRef gMainRunLoop = NULL;
@@ -118,6 +120,12 @@ static void ack_kernel_sleep(uint64_t seq) {
   if (key_mode() == 2 && !is_console_at_loginwindow(NULL)) return;
   int v = (int)(seq & 0x7fffffffULL);
   (void)write_sysctl_int("machdep.sm8750_policy_sleep_ack", v);
+}
+
+static void ack_kernel_sleep_with_state(uint64_t seq, bool readyForDisplaySleep) {
+  __atomic_store_n(&gLastPowerAckReadyForDisplaySleep, readyForDisplaySleep, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLastPowerAckAtMs, now_ms(), __ATOMIC_RELEASE);
+  ack_kernel_sleep(seq);
 }
 
 static void on_exit_signal(int sig) {
@@ -360,7 +368,7 @@ static void *power_sleep_worker(void *arg) {
       quick_wake_window(svc, mySeq, t0);
     }
     if (is_seq_still_pending(svc, mySeq)) {
-      ack_kernel_sleep(mySeq);
+      ack_kernel_sleep_with_state(mySeq, true);
     }
     IOObjectRelease(svc);
     return NULL;
@@ -403,7 +411,7 @@ static void *power_sleep_worker(void *arg) {
 
   if (!eldenStatusAcked) {
     if (is_seq_still_pending(svc, mySeq)) {
-      ack_kernel_sleep(mySeq);
+      ack_kernel_sleep_with_state(mySeq, is_console_at_loginwindow(NULL));
     }
     IOObjectRelease(svc);
     return NULL;
@@ -425,7 +433,7 @@ static void *power_sleep_worker(void *arg) {
       usleep(20000);
       if (quick) quick_wake_window(svc, mySeq, t0);
       if (is_seq_still_pending(svc, mySeq)) {
-        ack_kernel_sleep(mySeq);
+        ack_kernel_sleep_with_state(mySeq, true);
       } else {
         notify_cancel_if_latest(mySeq);
       }
@@ -437,7 +445,7 @@ static void *power_sleep_worker(void *arg) {
 
   // Safety fallback if OFFCONSOLE did not arrive within 4.7 s: still allow sleep.
   if (is_seq_still_pending(svc, mySeq)) {
-    ack_kernel_sleep(mySeq);
+    ack_kernel_sleep_with_state(mySeq, is_console_at_loginwindow(NULL));
   }
   IOObjectRelease(svc);
   return NULL;
@@ -445,6 +453,27 @@ static void *power_sleep_worker(void *arg) {
 
 static void *sleep_display_now_legacy(void *arg) {
   const uint64_t gen = (uint64_t)(uintptr_t)arg;
+  const uint64_t lastAck = __atomic_load_n(&gLastPowerAckAtMs, __ATOMIC_ACQUIRE);
+  const bool fromPowerAck = (lastAck != 0) && (now_ms() - lastAck < 2500ULL);
+  if (fromPowerAck) {
+    // Under key_mode=1 (keep-running / display-only), power_sleep_worker ALREADY coordinated pre-lock.
+    // Never run a duplicate 4 s request_display_lock loop, and never fire pmset displaysleepnow mid-FUS
+    // (which wedges WindowServer into a permanent double-off-console black screen on macOS 27.3).
+    bool ready = __atomic_load_n(&gLastPowerAckReadyForDisplaySleep, __ATOMIC_ACQUIRE) ||
+                 is_console_at_loginwindow(NULL);
+    const uint64_t waitStart = now_ms();
+    while (!ready && current_display_request(gen) && now_ms() - waitStart < 800ULL) {
+      usleep(40000);
+      ready = is_console_at_loginwindow(NULL);
+    }
+    if (!ready) {
+      // Console is still mid-FUS after timeout: cancel curtain instead of wedging WindowServer black.
+      (void)notify_post(kNotifyCancel);
+      return NULL;
+    }
+    if (current_display_request(gen)) (void)display_sleep_now();
+    return NULL;
+  }
   if (request_display_lock(gen, "lock")) usleep(120000);
   if (current_display_request(gen)) (void)display_sleep_now();
   return NULL;

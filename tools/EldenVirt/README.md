@@ -1,15 +1,25 @@
 # Y700 四代原生 Gunyah 与 Docker Engine 实验
 
-适用主机为 TB322FC / elden，实机验收基线为 macOS 27.3（26C62）、v1.0.0-elden。
+适用主机为 TB322FC / elden，系统为 macOS 27.3（26C62）。当前构建使用上游 v1.1.0（`7e6ee045`）和 v1.1.2-elden 内核归档。下文的真机结果来自早期 v1.0.0-elden 配套。
 能启动容器的是 ARM64 Linux 来宾里的 Docker Engine。Y700 上的 macOS 使用原生 IOKit 驱动和用户态 VMM。
 此方案不使用 QEMU，不提供 Docker Desktop 所依赖的 Apple 虚拟化接口。
 
 **草稿评审中。** 实机曾在首次启用 VM 驱动后、启动来宾前保护复位。即便不开 Docker，驱动也随内核加载。
 旧版 2 GiB 来宾曾两次运行容器，后来三次在启动阶段失败。新版默认按需分配 1 GiB，保留显式的 2 GiB 模式。
 开发 Mac 的容器测试不能代替 Y700 的物理内存分配和借出验证。新版尚未完成整机新装和冷启动验收，详见[验证结论](#验证结论与边界)。
-已发布的旧包没有这份预装内容。与任务 #41 的关系见[研究记录](../../docs/VIRT_GUNYAH_RESEARCH.md)。
+普通 v1.1.2-elden 发布包没有这份预装内容。与任务 #41 的关系见[研究记录](../../docs/VIRT_GUNYAH_RESEARCH.md)。
 
 ## 已安装的 Y700 怎么用
+
+重刷普通发布版后，先检查当前系统是否还有完整配套。以下命令只查询状态。
+
+```sh
+ioreg -rc Sm8750Gunyah -d 1 | grep -E 'EldenGunyah(State|ABI)'
+test -x /Library/EldenDocker/docker && echo "Docker runtime present"
+command -v docker
+```
+
+驱动需显示 `vm-enabled`，且运行环境与驱动的 ABI 必须匹配。没有驱动时，CLI 和离线 pkg 都无法补上内核和引导器。保留现有系统盘的开发者应先以**本次刷机后的完整备份**核对基线，再依次验证下文的 probe、RM、VM。旧系统的备份不能用来替代新系统的基线。
 
 **使用本分支制作的普通版新装包**。VM 驱动已编入内核。Docker 入口是 `/usr/local/bin/docker`，指向
 `/Library/EldenDocker/docker`。使用包含 `/usr/local/bin` 的终端，或直接执行绝对路径。没有开机服务。
@@ -89,7 +99,7 @@ D=/Library/EldenDocker/docker
 
 ## 验证结论与边界
 
-[实测 #212 至 #214](../../config/experiments.jsonl) 在同一台平板的新终端中确认了命令、版本和停机状态。
+[实测 #230 至 #232](../../config/experiments.jsonl) 在同一台平板的新终端中确认了命令、版本和停机状态。
 旧版 2 GiB 来宾一次被 RM 拒绝 `MEM_APPEND`，已借出的内存和 VMID 都成功归还。
 另两次分别在分配到 899 MiB 和 490 MiB 后无法再取得所需的连续内存块，尚未申请 VMID。三次都没有进入 `VM_INIT`。
 以 2 MiB 块分配 1 GiB 只需 512 个块，单次 `MEM_LEND` 可容纳 512 个区间。碎片多时仍可能需要追加区间，或在借出前耗尽可用块。
@@ -98,12 +108,12 @@ D=/Library/EldenDocker/docker
 
 | 层次 | 目前的证据 |
 |---|---|
-| 原版 TB322FC | [只读记录 #205、#206](../../config/experiments.jsonl) 显示 VZ 不可用，原版启动器没传入 RM 属性，系统无 Sm8750Gunyah 和 VMM。 |
-| 真机 probe | [实测 #207](../../config/experiments.jsonl) 使用 EFI `fa0205d0` 和 BOOT `58e7b193`。重启后驱动和启动器 ABI 一致，RM 属性长 40 字节，驱动状态为 `handoff-ready`。全分区读回、10 个文件校验、FAT 检查和写租约关闭均通过。此次未调用 Gunyah。 |
-| 真机 rm | [实测 #208](../../config/experiments.jsonl) 使用同一 EFI 和 BOOT `408987df`。Gunyah API 检查和 GET_VMID 成功，队列中断随后被屏蔽。日志、系统注册表均确认 `rm-ready`。重启后全分区摘要与读回一致。该阶段不创建虚拟机。 |
-| 真机 vm 启动 | [实测 #209](../../config/experiments.jsonl) 使用同一 EFI 和 BOOT `02665398`。首次发布 `vm-enabled` 后，CPU 3 停留在空闲状态，系统保护复位一次。事发时尚未运行来宾。复位后仍为 `vm-enabled`。原因未定。 |
-| 真机只读 Linux | [实测 #210](../../config/experiments.jsonl) 守卫进入健康状态且八核计数均增长后，1 核、512 MiB 来宾进入 PID 1 并正常关机。磁盘摘要未变。VM_INIT、VM_START、两次内存回收、VMID 释放均返回成功。 |
-| 真机 Docker | [实测 #211](../../config/experiments.jsonl) 4 核、2 GiB 来宾运行 ARM64 Docker Engine 29.10.2。普通账户经私有 vsock 操作成功。两次启动用时 12.1 秒和 7.9 秒，均运行官方 hello-world。已验证 Alpine、本机 HTTP 转发和卷持久化。两次正常停机均耗时 5.7 秒，内存和 VMID 已归还。 |
+| 原版 TB322FC | [只读记录 #223、#224](../../config/experiments.jsonl) 显示 VZ 不可用，原版启动器没传入 RM 属性，系统无 Sm8750Gunyah 和 VMM。 |
+| 真机 probe | [实测 #225](../../config/experiments.jsonl) 使用 EFI `fa0205d0` 和 BOOT `58e7b193`。重启后驱动和启动器 ABI 一致，RM 属性长 40 字节，驱动状态为 `handoff-ready`。全分区读回、10 个文件校验、FAT 检查和写租约关闭均通过。此次未调用 Gunyah。 |
+| 真机 rm | [实测 #226](../../config/experiments.jsonl) 使用同一 EFI 和 BOOT `408987df`。Gunyah API 检查和 GET_VMID 成功，队列中断随后被屏蔽。日志、系统注册表均确认 `rm-ready`。重启后全分区摘要与读回一致。该阶段不创建虚拟机。 |
+| 真机 vm 启动 | [实测 #227](../../config/experiments.jsonl) 使用同一 EFI 和 BOOT `02665398`。首次发布 `vm-enabled` 后，CPU 3 停留在空闲状态，系统保护复位一次。事发时尚未运行来宾。复位后仍为 `vm-enabled`。原因未定。 |
+| 真机只读 Linux | [实测 #228](../../config/experiments.jsonl) 守卫进入健康状态且八核计数均增长后，1 核、512 MiB 来宾进入 PID 1 并正常关机。磁盘摘要未变。VM_INIT、VM_START、两次内存回收、VMID 释放均返回成功。 |
+| 真机 Docker | [实测 #229](../../config/experiments.jsonl) 4 核、2 GiB 来宾运行 ARM64 Docker Engine 29.10.2。普通账户经私有 vsock 操作成功。两次启动用时 12.1 秒和 7.9 秒，均运行官方 hello-world。已验证 Alpine、本机 HTTP 转发和卷持久化。两次正常停机均耗时 5.7 秒，内存和 VMID 已归还。 |
 | 文件配套 | 对比本机活动 BOOT，先逐字节重建 113,917,952 字节的原内核集合，再添加驱动。原命令行、ADT、信任缓存和种子盘保持不变。用真实 76,120 字节 ADT 加合成 RM 节点测试引导交接。 |
 | 开发 Mac 上的硬件虚拟化 | 使用 Hypervisor.framework 执行 ARM64 指令，复用本目录的设备树、MMIO、virtio 和磁盘代码。通过只读 PID 1、Docker 29.10.2、虚拟网卡回环、私有 vsock、4 路各 16 MiB 回传、96 MiB 数据卷重启校验和关机后的 ext4 检查。官方 hello-world 在无网卡的来宾中连续两次冷启动运行成功。 |
 | 尚待真机验证 | 宿主反复开机的稳定性、运行中休眠与恢复、vmnet 出网。旧版 elden Linux 的 [VM_INIT 0xA](https://github.com/xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux/blob/main/kernel/virtualization/archive/20261219-reports-old/gunyah-b15-iceland-rmdrv-20261113.md) 在此次测试中未出现。 |
@@ -123,7 +133,7 @@ Mac 和 Linux 组装命令加 `--no-docker` 可以使用原始引导配置。复
 工具要求和 `CACHE/base.tar.gz` 见下节。按第三步生成 `G/Image`、`G/build/.config` 和 `G/first.img` 即可，
 不需要创建第三步中的测试密钥和私有盘。固定的 Image 和配置摘要对应 Homebrew clang 23.1.6。
 `BASE_DIST` 指向已核验的同版本普通版预编译包目录，可替换为同版本构建输出并省略第一次 `hydrate`。
-需要随本分支重新构建工具箱，以免旧的 `elden-ota` 单独覆盖 VM 内核或启动器。
+需要随本分支重新构建 EldenCenter 或旧版 EldenToolbox。打包、归档校验和安装文件清单都会检查内嵌 `elden-ota` 的配套保护。
 工具箱构建还需要 Rust、Cargo 和项目要求的运行时及人脸组件。已有同版本人脸组件时可传 `--face-dir` 复用。
 
 ```bash
@@ -133,7 +143,7 @@ V="$PWD/tools/EldenVirt"
 P="$PWD/scripts/builder/elden-pack-prebuilt.py"
 W="$PWD/.build/docker-factory"
 mkdir -p "$W"
-export PROJECT_REVISION=4c19514fc7847b5dd0d81e6828c0347e28923fb3
+export PROJECT_REVISION=7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
 python3 "$V/stage.py" "$CACHE/base.tar.gz" "$W/src" --mode vm
 bash "$V/host-check.sh" "$W/src"
 python3 "$V/build_loader.py" --tree "$W/src" --cache "$CACHE/firmware" --fetch --output "$W/UniXNU.efi"
@@ -141,10 +151,11 @@ python3 "$P" hydrate --dist "$BASE_DIST" --out "$W/out"
 python3 "$V/build_factory.py" --tree "$W/src" --efi "$W/UniXNU.efi" \
     --image "$G/Image" --config "$G/build/.config" --cache "$CACHE" --fetch \
     --output "$W/out/factory-docker"
-(umask 022 && bash scripts/package_toolkit_release.sh --out "$W/kit" --upstream "$W/src")
-ditto -xk "$W"/kit/EldenToolbox-*-macos-arm64.zip "$W/apps"
+(umask 022 && bash scripts/package_toolkit_release.sh --version v1.1.2-elden-docker-local \
+    --out "$W/kit" --upstream "$W/src")
+ditto -xk "$W"/kit/EldenCenter-*-macos-arm64.zip "$W/apps"
 python3 "$P" pack --repo "$W/src" --out "$W/out" --dist "$W/dist" \
-    --toolbox-app "$W/apps/EldenToolbox.app"
+    --center-app "$W/apps/EldenCenter.app"
 python3 "$P" verify --dist "$W/dist" --require-current-drivers --toolkit-dir "$W/kit"
 python3 "$P" hydrate --dist "$W/dist" --out "$W/check"
 export ELDEN_FACTORY_INSTALL="$W/check/factory-docker/install"
@@ -156,7 +167,7 @@ export ELDEN_FIRST_IMG="$G/first.img"
 `--fetch` 仅补齐固定摘要的公开依赖，缓存齐全可去掉。离线测试只在临时目录生成身份并运行来宾。
 `pack` 对 v1 普通版要求完整的 `factory-docker` 目录。要生成不含 VM 的原始配置包，另选输出目录并加
 `--without-docker`。现有三个归档中的普通版文件仍用于旧盘。额外文件在独立目录，清单限定路径、摘要、
-权限、驱动与 EFI 交接版本，拒绝已初始化的磁盘和私钥。压缩下载量在本次打包中增加约 90 MB。
+权限、驱动与 EFI 交接版本，拒绝已初始化的磁盘和私钥。
 
 配套文件包含两个路径的 EFI 和两个路径的 BOOT.BIN。用 `scripts/verify_release.py --factory-docker`
 同时传入 `--boot-bin`、`--unixnu-efi` 和 `--esp-fat` 核对四份读回。机内安装器写后比对文件，失败时尝试回滚。
@@ -170,8 +181,8 @@ GNU make 4、GNU patch、LLVM、lld、dtc、zstd、mtools、Go、e2fsprogs、Ope
 使用不含空格的私有路径，输出目录必须是新目录。`CACHE`、`BACKUP` 是本机的绝对路径。
 `BACKUP` 须含这台机器的 `esp.fat` 和 `verified.json`，后者需记录来源、实际 LBA、扇区数、长度、读回状态和 SHA-256。
 `CACHE` 保留[固定版本](../../config/virt_research.toml)的缓存。缺失时可从
-[上游源码归档](https://codeload.github.com/yzddmr6/onepluspad-2pro-macos/tar.gz/4c19514fc7847b5dd0d81e6828c0347e28923fb3)取得 `base.tar.gz`，
-从 [elden 发布页](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/tag/v1.0.0-elden)取得 `elden-prebuilt-kernel.tar.zst`。
+[上游源码归档](https://codeload.github.com/yzddmr6/onepluspad-2pro-macos/tar.gz/7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0)取得 `base.tar.gz`，
+从 [elden 发布页](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/tag/v1.1.2-elden)取得 `elden-prebuilt-kernel.tar.zst`。
 脚本会核对摘要，并按仓库装配流程读取或获取 26C62 的 Apple 内核输入。
 
 ```bash
@@ -203,10 +214,13 @@ done
 `check_virt_live.py` 是上面唯一访问设备的命令，仅在获准时通过 USB DBG3 只读执行。已有受信备份时，离线构建可跳过它。
 `--fetch` 只用于补齐按摘要固定的公开源码。`build_loader.py` 只生成 ESP 上的 EFI 应用，不编写固件分区。
 
-`stage.py` 从固定的 `4c19514f` 应用当前 series 中的 elden 补丁和 [#858](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/858) 适配，
+`stage.py` 从固定的 `7e6ee045` 应用当前 series 中的 elden 补丁和 [#858](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/858) 适配，
 在独立树生成实验 profile，同步板级模块清单和显式构建列表。构建前复核暂存源码、模式和配套版本。
+配套标识覆盖当前补丁集、板级配置、引导交接和驱动接口。合并其他驱动补丁后，维护者应先检查所用源码和补丁，运行
+`python3 -c 'from tools.EldenVirt.stage import handoff_id; print(handoff_id())'` 得到新标识。
+更新 `config/elden_config.toml` 的 `gunyah_experiment.factory_abi` 后重新生成各模式的源码树、EFI、驱动和 VMM。不能把旧包的标识直接改成新值。
 `mac_driver.py` 使用 macOS arm64e 内核目标。错误的 iOS 目标会改变 IOKit 方法表长度。
-`verify_kc.py` 逐项核对实际链接后的链式指针属性、覆盖方法和本驱动代码段中的 HVC 条数。
+`scripts/elden_gunyah_kc.py` 逐项核对实际链接后的链式指针属性、覆盖方法和本驱动代码段中的 HVC 条数。
 
 | 配套 | IOService / IOUserClient 槽数 | HVC 指令数 | 本阶段只接受的状态 |
 |---|---|---|---|

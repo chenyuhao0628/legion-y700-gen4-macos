@@ -111,7 +111,7 @@ final class ShortcutPress {
                     !Task.isCancelled && valid() && (!shortcut.isVoice || current() == DoubaoVoice.sourceID)
                 }
                 guard ready() else { return }
-                guard let down = press() else { message("请授权辅助功能"); return }
+                guard let down = press() else { message("请授权系统与App保护覆盖"); return }
                 self?.output = down
                 if !shortcut.isHold {
                     try await Task.sleep(for: .milliseconds(35))

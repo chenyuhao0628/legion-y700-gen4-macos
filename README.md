@@ -8,7 +8,7 @@
 
 **免解 Bootloader · 保留原厂绿锁 · 多版 ZUXOS 自动兼容 · 随时一键无损回原厂安卓**
 
-[English](README.en.md) · [核心亮点](#为什么装它) · [功能支持一览](#支持状态分模块完整展示) · [配套工具](#好用的配套小工具) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [多系统教程](docs/MULTI_OS_GUIDE.zh.md) · [其他代数](#其他代数支持说明) · [任务看板](https://github.com/users/chenyuhao0628/projects/1) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错与黑匣子](docs/TROUBLESHOOTING.md) · [交流群：1139398175](#社区交流与反馈)
+[English](README.en.md) · [小白指南](docs/BEGINNER_GUIDE.md) · [核心亮点](#为什么装它) · [功能支持一览](#支持状态分模块完整展示) · [配套工具](#好用的配套小工具) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [多系统教程](docs/MULTI_OS_GUIDE.zh.md) · [其他代数](#其他代数支持说明) · [任务看板](https://github.com/users/chenyuhao0628/projects/1) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错与黑匣子](docs/TROUBLESHOOTING.md) · [交流群：1139398175](#社区交流与反馈)
 
 <table>
   <tr>
@@ -27,7 +27,7 @@
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="系统设置关于本机实机截图" width="88%" /><br/>
-  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · 最新正式版 <code>v1.0.5-elden</code>（实机基线 <code>b80c3c3f</code>）</sub>
+  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · 最新版 <code>v1.1.1-elden</code>（实机基线 <code>b80c3c3f</code>）</sub>
 </p>
 
 </div>
@@ -106,44 +106,36 @@
 
 ## 好用的配套小工具
 
-已装 macOS 的用户从 [最新发布页](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest) 下载 **EldenToolbox** 独立压缩包，解压后打开「组件与自启」→「一键对齐」，再按提示检查系统更新。新装用户可以直接打开内置工具箱，按需安装以下组件。
+已装 macOS 的用户从 [最新发布页](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest) 下载 **EldenCenter** 独立压缩包并点首页「一键安装并合并至系统」（旧版工具箱也可点「一键对齐」自动迁入），再点首页「系统更新」原生图形升级。新装用户直接打开内置 `EldenCenter` 即可。
 
-「更新下载源」可选官网镜像或 GitHub。
-
-- **[EldenStatus](tools/EldenStatus)**：菜单栏控制中心——一键切 60–165Hz 刷新率、电池/插电独立息屏与休眠策略、触控板模式、80%/旁路充电保护、解除固件限充、四档手电筒、旋转锁、双口功率温控及默认关闭的实验性 NPU 开关。
-- **[EldenKeyboard](tools/EldenKeyboard) `v3.4`**：专为 8.8 寸屏设计的 6 行液态玻璃软键盘，连实体键盘自动隐藏，兼容 Chrome/Edge/Electron/Spotlight。
-- **[EldenOta](tools/EldenOta)**：机内一键安全更新与自动回滚工具，日常升级不用再进 9008。
-- **[EldenPowerKeySleep](tools/EldenPowerKeySleep)**：电源键一键息屏与瞬时锁屏小工具，开启防休眠或接扩展坞时按电源键也能立刻关屏锁屏。
-- **[EldenUnlock](tools/EldenUnlock)**& **[EldenHaptics](tools/EldenHaptics)**：大按钮触控 PIN/图案锁屏与双线性马达震动工具。
-
-源码版键盘与 [EldenVoice](tools/EldenVoice) 支持 [TinyASR 离线语音](tools/TinyASR)。
+- **EldenCenter**（[tools/EldenCenter](tools/EldenCenter)）：全新统一单应用，整合菜单栏控制中心（60–165Hz、电池/插电独立休眠、触控板、80%/旁路充、手电筒、旋转锁、双口功率与实验性 NPU 开关）、设置与插件中心、6 行/双拇指分体软键盘、锁屏人脸设置及内置离线语音（[TinyASR](tools/TinyASR)）与旋转 HUD 插件；系统设置仅需授权一次并自动封签保权。
+- 可选源码工具：[桌面增强](tools/EldenDesktopExtras)（手势、内屏缩放、外接显示与色彩）和[横屏双系统菜单](tools/EldenLandscapePicker)（动画与图标，供开发者单独构建）。
+- **EldenOta**（[tools/EldenOta](tools/EldenOta)）：原生图形界面机内更新，5 源自动测速回退、联动同步配套软件，失败自动回滚。
+- **EldenPowerKeySleep**（[tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)）、**EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）& **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）：电源键瞬时锁屏守护、触控 PIN/手势/离线人脸锁屏与双线性马达震动 CLI。
 
 ---
 
 ## 开始前需要准备什么？
 
-- 一台 **联想拯救者 Y700 四代（`TB322FC`）** 与一根支持数据传输的 USB-C 线；
-- 一台电脑（**Mac 或 Linux / WSL2(KVM) 均可直接用预编译套装本地组装，免 Docker / Xcode / KDK 与源码编译**；Windows 也可配合 WSL2(KVM) / 云 Linux 或后续机内安装器完成）；
-- **关于容量、槽位与系统版本（已去硬编码）**：
-  - **12+256 / 16+512 / 16+1TB 与 A/B 槽通用**：前 15 个保护分区一致，首次安装用 `scripts/elden_gpt_carve.py` 自动切分；B 槽传入 `--slot b --gpt4 <原厂gpt_main4.bin>` 即可。
-  - **多版 ZUXOS 自动识别**：本机正版联想固件自动按证书链放行；`.259`/`.358` 等高版本优先推荐免降级 LUN4 重签方案（见 [首次安装指南](docs/FIRST_INSTALL.md) 与 [排错指南](docs/TROUBLESHOOTING.md#avb-rollback-index)），亦支持已解锁 BL。
-- 动手前备份本机原厂 `boot_a`（或 `boot_b`）、`vbmeta_a` 和分区表，刷写时保持电量 ≥ 50%；脚本写盘前会自动拦截危险操作，严防误碰原厂保护分区。
+- **Y700 四代（`TB322FC`）** + 数据线 + 一台电脑（**Win/Mac/Linux 通用**，新手直接走独立图形向导，免 Docker/Xcode/源码编译）；
+- **多容量 / A/B 槽 / 多版 ZUXOS 全兼容**：12+256 / 16+512 / 16+1TB 与 A/B 槽自动适配；支持免解 BL 留绿锁（`.259`/`.358` 支持免降级重签，详见 [小白指南](docs/BEGINNER_GUIDE.md) / [首次安装](docs/FIRST_INSTALL.md)），亦支持已解锁 BL；
+- 动手前备份原厂引导与分区表，电量 ≥ 50%，脚本与向导均内置防误写保护。
 
 ---
 
 ## 怎么上手？
 
-### 方式一（推荐 · 图形化向导）：双击一步一步完成
+### 方式一（推荐 · 普通玩家零命令行）：看 [小白指南](docs/BEGINNER_GUIDE.md) 直接下图形向导
 
-- **全平台图形向导**：Mac 双击 **[`Elden一键向导.command`](Elden一键向导.command)**、Windows 双击 **[`Elden一键向导.bat`](Elden一键向导.bat)**、Linux 运行 `python3 elden_gui.py`（加 `--cli` 切终端版）。已内置公开 AOSP 绿锁密钥免下载，支持实时 9008 检测、文件弹窗选路径、滑块调单/双/三系统比例、加速源测速与一键还原。
-- **零门槛装机路线**：在图形向导第 1 步直接选**「平板 3K 触控安装器（6 秒刷入）」**（Win/Mac/Linux 通用，免装 WSL2 与手动提固件），刷入后在平板屏幕选单/双/三系统并调比例、连 Wi-Fi 全自动装齐！
+- **Windows 新装**到 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest) 只下 **`EldenWizard-Windows-x64.zip`**，**Mac（M 芯片）**只下 **`EldenWizard-macOS-arm64.zip`**，**老用户升级**只下 **`EldenCenter-*-macos-arm64.zip`**（其余 `.img`/`.tar.zst` 自动拉取，不用手动下）。
+- 解压打开点**「给新平板装系统」**（支持 `.259`/`.358` 自动免降级、WinUSB 一键切驱动、测速与一键还原），6 秒刷入 3K 触控安装器，平板连 Wi-Fi 全自动装齐！源码版也可运行 `Elden一键向导.command`/`.bat` 或 `python3 elden_gui.py`。
 
 ### 方式二：交给 AI 助手带你完成
 
 在用 **Claude Code / Cursor / Codex / Antigravity / Gemini CLI**？把 **[AI 执行与排障手册](docs/AI_AGENT_PLAYBOOK.md)** 和下面这段话发给它：
 
 ```text
-请按 https://github.com/chenyuhao0628/legion-y700-gen4-macos 的 docs/AI_AGENT_PLAYBOOK.md 帮我的 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.0.5-elden / b80c3c3f）。
+请按 https://github.com/chenyuhao0628/legion-y700-gen4-macos 的 docs/AI_AGENT_PLAYBOOK.md 帮我的 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.1.1-elden / b80c3c3f）。
 先做只读体检与 9008 备份，确认容量/内存、A/B 槽、BL 状态与单/多系统需求，优先用根目录 python3 elden.py 向导完成干跑校验与安全刷写（严守 sda1..sda15 禁写红线）。
 ```
 
@@ -160,15 +152,15 @@
    python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video --require-audio
    ```
 2. **构建/组装 `BOOT.BIN`（三选一）**：
-   - **路线 A1（Mac · 用 Releases `v1.0.5-elden` 预编译包免 Linux/Docker/Xcode/KDK 本地组装）**：
+   - **路线 A1（Mac · 用 Releases `v1.1.1-elden` 预编译包免 Linux/Docker/Xcode/KDK 本地组装）**：
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-     git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3 && git apply <本仓库>/patches/v1.0.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
+     git checkout 7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0 && git apply <本仓库>/patches/v1.1.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
      # 1TB 用 --disk-size-mib 946609，512GB 用 458472，256GB 用 214415（以 elden_gpt_carve.py 输出为准；12GB 内存可加 --gpu-ws-reserve-mib 1024）
      sudo python3 <本仓库>/scripts/elden-assemble-macos.py \
        --prebuilt <预编译包目录> --upstream . --fw-dir <本地固件目录> --work /tmp/elden-work --disk-size-mib 458472
      ```
-   - **路线 A2（Linux / WSL2-KVM · 用 Releases `v1.0.5-elden` 预编译包免 Docker/Xcode/KDK/源码编译本地组装）**：
+   - **路线 A2（Linux / WSL2-KVM · 用 Releases `v1.1.1-elden` 预编译包免 Docker/Xcode/KDK/源码编译本地组装）**：
      ```bash
      sudo apt install -y qemu-system-x86 busybox-static cpio build-essential git zstd liblzfse1 python3-cryptography mtools dosfstools
      python3 <本仓库>/scripts/elden-assemble-linux.py \
@@ -177,7 +169,7 @@
    - **路线 B（Linux / Docker 从源码完整编译，仅二次开发内核/驱动时需要）**：
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
-     git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3 && git apply <本仓库>/patches/v1.0.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
+     git checkout 7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0 && git apply <本仓库>/patches/v1.1.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
      <本仓库>/scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip --rebuild-project
      ```
 3. **自动体检并写入启动分区**（256GB/自定义分区给 `flash_esp.sh` 加 `--custom-gpt`；已装好日常更新直接用 `ota_push.sh` 免 9008）：
@@ -213,7 +205,7 @@
 ## 常见疑问
 
 - **会变砖吗？不想玩了能回原厂安卓吗？**  
-  刷写前脚本会自动检查目标扇区和签名，严禁碰原厂保护分区；留好原厂 `boot_a`/`boot_b` 和分区表备份，随时跑一条 `restore_android_boot.sh` 即可无损回到原厂安卓。
+  刷写前向导与脚本会自动检查目标扇区和签名，严禁碰原厂保护分区；留好原厂备份文件夹，随时通过电脑图形向导即可一键无损回到原厂安卓（命令行用户也可跑 `restore_android_boot.sh`）。
 - **12+256、B 槽或更新的 ZUXOS 系统能装吗？**  
   都可以。内存开机自动识别，256GB 与自定义空间由脚本自动切分，B 槽传入本机 `gpt_main4.bin` 即可适配；不同 ZUXOS 版本的联想正版固件会自动识别放行，`.259`/`.358` 等高版本可直接走免降级重签方案（详见 [首次安装指南](docs/FIRST_INSTALL.md) 与 [排错指南](docs/TROUBLESHOOTING.md)）。
 - **为什么不直接提供打包好的 macOS 系统镜像？**  

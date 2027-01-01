@@ -1,0 +1,720 @@
+diff --git a/drivers/soc/input/ErhaiButtons/EldenHaptics.h b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
+new file mode 100644
+index 00000000..39414452
+--- /dev/null
++++ b/drivers/soc/input/ErhaiButtons/EldenHaptics.h
+@@ -0,0 +1,301 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Clean-room Dual Awinic AW86937 (ID 0x9370) Linear Haptics driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
++// Hardware contract (dtbo_51.dts fragment@31 + vendor_dtb_06.dts):
++//   I2C bus : QUPv3 SE6 (TLMM GPIO 56 SDA / GPIO 57 SCL), open-drain bit-bang with RAII pin restore
++//   Left    : 0x5A, reset GPIO 127, irq GPIO 99 (170 Hz LRA)
++//   Right   : 0x5B, reset GPIO 119, irq GPIO 95 (170 Hz LRA)
++// Safety invariants:
++//   - Boost voltage hard-capped at 7.0 V (PLAYCFG1[4:0] = 0x09, strictly <= stock 8.5 V)
++//   - Gain hard-capped at kMaxGain = 0x60 (75% full scale)
++//   - Single-shot SRAM playback ONLY (WAVCFG9 SEQ1LOOP = 0 -> auto-stops cleanly into hardware STANDBY)
++//   - Explicit standby() on s2idle sleep and shutdown (zero sleep drain)
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++
++namespace eldenhaptics {
++
++constexpr uint32_t kTlmmBase = 0x0f100000u;
++constexpr unsigned kSdaGpio = 56u;
++constexpr unsigned kSclGpio = 57u;
++constexpr unsigned kResetLeftGpio = 127u;
++constexpr unsigned kResetRightGpio = 119u;
++constexpr uint8_t kAddrLeft = 0x5au;
++constexpr uint8_t kAddrRight = 0x5bu;
++constexpr uint16_t kExpectedChipId = 0x9370u;
++
++// Hard safety ceilings
++constexpr uint8_t kBoost7000mV = 0x09u;   // AW8693x PLAYCFG1[4:0] = 7.0 V (stock DT allows 8.5 V)
++constexpr uint8_t kMaxGain = 0x60u;       // 96 / 128 = 75% max amplitude
++constexpr uint8_t kWaveCount = 3u;
++constexpr uint16_t kSramBase = 0x0800u;
++
++// AW86937 register map
++constexpr uint8_t kRegSysInt = 0x02u;
++constexpr uint8_t kRegPlayCfg1 = 0x06u;
++constexpr uint8_t kRegPlayCfg2 = 0x07u;
++constexpr uint8_t kRegPlayCfg3 = 0x08u;
++constexpr uint8_t kRegPlayCfg4 = 0x09u;
++constexpr uint8_t kRegWavCfg1 = 0x0au;
++constexpr uint8_t kRegWavCfg2 = 0x0bu;
++constexpr uint8_t kRegWavCfg9 = 0x12u;
++constexpr uint8_t kRegContCfg1 = 0x18u;
++constexpr uint8_t kRegContCfg5 = 0x1cu;
++constexpr uint8_t kRegContCfg10 = 0x21u;
++constexpr uint8_t kRegBaseAddrH = 0x2du;
++constexpr uint8_t kRegBaseAddrL = 0x2eu;
++constexpr uint8_t kRegGlbRd5 = 0x3fu;
++constexpr uint8_t kRegRamAddrH = 0x40u;
++constexpr uint8_t kRegRamAddrL = 0x41u;
++constexpr uint8_t kRegRamData = 0x42u;
++constexpr uint8_t kRegSysCtrl3 = 0x45u;
++constexpr uint8_t kRegSysCtrl4 = 0x46u;
++constexpr uint8_t kRegPwmCfg1 = 0x48u;
++constexpr uint8_t kRegPwmCfg3 = 0x4au;
++constexpr uint8_t kRegPwmCfg4 = 0x4bu;
++constexpr uint8_t kRegVbatCtrl = 0x4cu;
++constexpr uint8_t kRegDetCfg1 = 0x4du;
++constexpr uint8_t kRegDetCfg2 = 0x4eu;
++constexpr uint8_t kRegChipIdH = 0x57u;
++constexpr uint8_t kRegChipIdL = 0x58u;
++constexpr uint8_t kRegTmCfg = 0x5eu;
++
++// Verified AW86937 bitfields (stock haptic.ko aw8693x_auto_bst_enable/vbat_mode_config/bst_mode_config + dtbo_51.dts):
++//   PLAYCFG1 (0x06): [6:5] BST_MODE (0=BYPASS, 1=BOOST -> 0x20), [4:0] BST_VOUT_VREFSET (0x09 = 7.0 V cap)
++//   PLAYCFG3 (0x08): [4] AUTO_BST (0x10), [2] BRK_BST_MD (0x04), [1:0] PLAY_MODE (0=RAM, 3=STOP)
++//   CONTCFG10(0x21): aw8693x_cont_brk_time = 4 on TB322FC (AW86927 used 8)
++//   VBATCTRL (0x4c): [6] VBAT_MODE (0 = SW VBAT mode)
++//   DETCFG2  (0x4e): [2:0] D2S_GAIN (aw8693x_d2s_gain = 2 on TB322FC)
++constexpr uint8_t kPlayCfg1BstModeMask = 0x60u;
++constexpr uint8_t kPlayCfg1BstModeBoost = 0x20u;
++constexpr uint8_t kPlayCfg1VoutMask = 0x1fu;
++constexpr uint8_t kPlayCfg3PlayModeMask = 0x03u;
++constexpr uint8_t kPlayCfg3BrkBstMdMask = 0x04u;
++constexpr uint8_t kPlayCfg3AutoBstMask = 0x10u;
++constexpr uint8_t kContBrkTimeDefault = 0x04u;
++constexpr uint8_t kSysCtrl3StandbyMask = 0x20u;
++constexpr uint8_t kVbatModeMask = 0x40u;
++constexpr uint8_t kVbatModeSw = 0x00u;
++constexpr uint8_t kD2sGainMask = 0x07u;
++constexpr uint8_t kD2sGainDefault = 0x02u;
++
++// Open-math 24 kHz 170 Hz resonant Hanning-windowed LRA SRAM table (version 1 + 3 waves: 6ms / 12ms / 18ms)
++constexpr uint8_t kSramImage[] = {
++    0x01, 0x08, 0x0d, 0x08, 0x99, 0x08, 0x9a, 0x09, 0xb3, 0x09, 0xb4, 0x0b, 0x5a, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x02, 0x03, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09, 0x0a,
++    0x0c, 0x0d, 0x0f, 0x11, 0x13, 0x15, 0x17, 0x19, 0x1b, 0x1d, 0x20, 0x22, 0x24, 0x27, 0x29, 0x2b,
++    0x2d, 0x2f, 0x31, 0x33, 0x34, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3b, 0x3b, 0x3b, 0x3a, 0x3a,
++    0x39, 0x38, 0x37, 0x35, 0x33, 0x31, 0x2f, 0x2c, 0x29, 0x27, 0x23, 0x20, 0x1d, 0x19, 0x16, 0x12,
++    0x0e, 0x0a, 0x06, 0x02, 0xfe, 0xfa, 0xf6, 0xf2, 0xee, 0xeb, 0xe7, 0xe3, 0xe0, 0xdd, 0xda, 0xd7,
++    0xd4, 0xd2, 0xd0, 0xce, 0xcc, 0xca, 0xc9, 0xc8, 0xc7, 0xc7, 0xc7, 0xc7, 0xc7, 0xc7, 0xc8, 0xc9,
++    0xca, 0xcb, 0xcc, 0xce, 0xcf, 0xd1, 0xd3, 0xd5, 0xd7, 0xd9, 0xdb, 0xde, 0xe0, 0xe2, 0xe4, 0xe7,
++    0xe9, 0xeb, 0xed, 0xef, 0xf1, 0xf2, 0xf4, 0xf6, 0xf7, 0xf8, 0xfa, 0xfb, 0xfc, 0xfd, 0xfd, 0xfe,
++    0xfe, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x03, 0x04, 0x05,
++    0x05, 0x06, 0x06, 0x07, 0x08, 0x09, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0e, 0x0f, 0x10, 0x11,
++    0x12, 0x12, 0x13, 0x14, 0x15, 0x15, 0x16, 0x16, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17,
++    0x17, 0x16, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0e, 0x0d, 0x0b, 0x09, 0x08, 0x06, 0x03,
++    0x01, 0xff, 0xfc, 0xfa, 0xf7, 0xf4, 0xf2, 0xef, 0xec, 0xe9, 0xe6, 0xe3, 0xe0, 0xdc, 0xd9, 0xd6,
++    0xd3, 0xd0, 0xcd, 0xca, 0xc7, 0xc4, 0xc1, 0xbe, 0xbc, 0xb9, 0xb6, 0xb4, 0xb2, 0xb0, 0xae, 0xac,
++    0xaa, 0xa9, 0xa8, 0xa7, 0xa6, 0xa5, 0xa5, 0xa4, 0xa4, 0xa5, 0xa5, 0xa6, 0xa6, 0xa7, 0xa9, 0xaa,
++    0xac, 0xae, 0xb0, 0xb2, 0xb5, 0xb7, 0xba, 0xbd, 0xc1, 0xc4, 0xc8, 0xcb, 0xcf, 0xd3, 0xd7, 0xdc,
++    0xe0, 0xe4, 0xe9, 0xed, 0xf2, 0xf7, 0xfb, 0x00, 0x05, 0x09, 0x0e, 0x13, 0x17, 0x1c, 0x20, 0x24,
++    0x29, 0x2d, 0x31, 0x34, 0x38, 0x3c, 0x3f, 0x42, 0x45, 0x48, 0x4b, 0x4d, 0x50, 0x52, 0x54, 0x55,
++    0x57, 0x58, 0x59, 0x5a, 0x5a, 0x5b, 0x5b, 0x5b, 0x5a, 0x5a, 0x59, 0x58, 0x57, 0x56, 0x55, 0x53,
++    0x51, 0x4f, 0x4d, 0x4b, 0x49, 0x46, 0x44, 0x41, 0x3e, 0x3b, 0x38, 0x35, 0x32, 0x2f, 0x2c, 0x29,
++    0x26, 0x23, 0x20, 0x1d, 0x1a, 0x17, 0x14, 0x11, 0x0e, 0x0b, 0x09, 0x06, 0x04, 0x01, 0xff, 0xfd,
++    0xfb, 0xf9, 0xf7, 0xf5, 0xf3, 0xf2, 0xf1, 0xef, 0xee, 0xed, 0xec, 0xec, 0xeb, 0xea, 0xea, 0xea,
++    0xea, 0xe9, 0xe9, 0xea, 0xea, 0xea, 0xea, 0xeb, 0xeb, 0xec, 0xec, 0xed, 0xee, 0xee, 0xef, 0xf0,
++    0xf1, 0xf2, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf6, 0xf7, 0xf8, 0xf9, 0xf9, 0xfa, 0xfb, 0xfb, 0xfc,
++    0xfc, 0xfd, 0xfd, 0xfe, 0xfe, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x04, 0x04, 0x04,
++    0x05, 0x05, 0x06, 0x06, 0x07, 0x07, 0x07, 0x08, 0x08, 0x09, 0x09, 0x0a, 0x0a, 0x0a, 0x0b, 0x0b,
++    0x0b, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0b, 0x0b, 0x0a,
++    0x0a, 0x09, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0xff, 0xfe, 0xfc, 0xfb, 0xf9,
++    0xf8, 0xf6, 0xf4, 0xf3, 0xf1, 0xef, 0xed, 0xeb, 0xe9, 0xe7, 0xe5, 0xe3, 0xe1, 0xdf, 0xdd, 0xdb,
++    0xd9, 0xd7, 0xd6, 0xd4, 0xd2, 0xd0, 0xcf, 0xcd, 0xcc, 0xca, 0xc9, 0xc8, 0xc6, 0xc5, 0xc5, 0xc4,
++    0xc3, 0xc3, 0xc2, 0xc2, 0xc2, 0xc2, 0xc2, 0xc2, 0xc3, 0xc3, 0xc4, 0xc5, 0xc6, 0xc8, 0xc9, 0xcb,
++    0xcc, 0xce, 0xd0, 0xd3, 0xd5, 0xd8, 0xda, 0xdd, 0xe0, 0xe3, 0xe6, 0xea, 0xed, 0xf1, 0xf4, 0xf8,
++    0xfc, 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x19, 0x1d, 0x21, 0x25, 0x29, 0x2e, 0x32, 0x36, 0x3a,
++    0x3e, 0x41, 0x45, 0x49, 0x4c, 0x50, 0x53, 0x56, 0x59, 0x5c, 0x5e, 0x61, 0x63, 0x65, 0x67, 0x69,
++    0x6a, 0x6c, 0x6d, 0x6e, 0x6e, 0x6f, 0x6f, 0x6f, 0x6e, 0x6e, 0x6d, 0x6c, 0x6b, 0x69, 0x67, 0x65,
++    0x63, 0x61, 0x5e, 0x5b, 0x58, 0x55, 0x52, 0x4e, 0x4a, 0x46, 0x42, 0x3e, 0x39, 0x35, 0x30, 0x2b,
++    0x27, 0x22, 0x1d, 0x17, 0x12, 0x0d, 0x08, 0x03, 0xfd, 0xf8, 0xf3, 0xee, 0xe9, 0xe3, 0xde, 0xd9,
++    0xd5, 0xd0, 0xcb, 0xc7, 0xc2, 0xbe, 0xba, 0xb6, 0xb2, 0xaf, 0xab, 0xa8, 0xa5, 0xa2, 0x9f, 0x9d,
++    0x9b, 0x99, 0x97, 0x96, 0x94, 0x93, 0x93, 0x92, 0x92, 0x92, 0x92, 0x92, 0x93, 0x94, 0x95, 0x96,
++    0x98, 0x99, 0x9b, 0x9d, 0xa0, 0xa2, 0xa5, 0xa7, 0xaa, 0xae, 0xb1, 0xb4, 0xb8, 0xbb, 0xbf, 0xc3,
++    0xc7, 0xcb, 0xcf, 0xd3, 0xd7, 0xdb, 0xdf, 0xe3, 0xe8, 0xec, 0xf0, 0xf4, 0xf8, 0xfc, 0x00, 0x04,
++    0x08, 0x0b, 0x0f, 0x13, 0x16, 0x19, 0x1d, 0x20, 0x23, 0x25, 0x28, 0x2a, 0x2d, 0x2f, 0x31, 0x33,
++    0x35, 0x36, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3c, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3d, 0x3c,
++    0x3b, 0x3b, 0x3a, 0x39, 0x38, 0x36, 0x35, 0x34, 0x32, 0x31, 0x2f, 0x2d, 0x2b, 0x2a, 0x28, 0x26,
++    0x24, 0x22, 0x20, 0x1e, 0x1c, 0x1a, 0x18, 0x16, 0x14, 0x13, 0x11, 0x0f, 0x0d, 0x0b, 0x0a, 0x08,
++    0x06, 0x05, 0x03, 0x02, 0x01, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8, 0xf8, 0xf7, 0xf6,
++    0xf6, 0xf5, 0xf5, 0xf5, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf4, 0xf5, 0xf5, 0xf5,
++    0xf5, 0xf6, 0xf6, 0xf7, 0xf7, 0xf7, 0xf8, 0xf8, 0xf9, 0xf9, 0xf9, 0xfa, 0xfa, 0xfb, 0xfb, 0xfc,
++    0xfc, 0xfc, 0xfd, 0xfd, 0xfd, 0xfe, 0xfe, 0xfe, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++constexpr size_t kSramImageBytes = sizeof(kSramImage);
++
++struct PulseRequest {
++    uint8_t motorMask = 0; // bit0=left (0x5A), bit1=right (0x5B)
++    uint8_t wave = 0;      // 1=light 6ms, 2=medium 12ms, 3=heavy 18ms
++    uint8_t gain = 0;      // clamped to [1..kMaxGain]
++    bool valid = false;
++};
++
++// Decodes either shorthand (1/2/3 -> preset click on both motors) or packed (mask<<16)|(gain<<8)|wave.
++constexpr PulseRequest decodePulse(uint32_t raw) {
++    if (raw == 0u) return {};
++    if (raw <= kWaveCount) {
++        const uint8_t presets[4] = {0u, 0x38u, 0x4cu, 0x60u};
++        return {0x3u, uint8_t(raw), presets[raw], true};
++    }
++    const uint8_t wave = uint8_t(raw & 0xffu);
++    uint8_t gain = uint8_t((raw >> 8) & 0xffu);
++    uint8_t mask = uint8_t((raw >> 16) & 0x3u);
++    if (wave < 1u || wave > kWaveCount) return {};
++    if (mask == 0u) mask = 0x3u;
++    if (gain == 0u) gain = 0x40u;
++    if (gain > kMaxGain) gain = kMaxGain;
++    return {mask, wave, gain, true};
++}
++
++// Pure protocol driver parameterized on I2C + delay I/O (zero IOKit dependency for host ASan tests).
++template <class Io>
++class Aw86937Controller {
++    Io &io_;
++
++    bool updateBits(uint8_t addr, uint8_t reg, uint8_t mask, uint8_t value) {
++        uint8_t cur = 0;
++        if (!io_.readReg(addr, reg, cur)) return false;
++        const uint8_t next = uint8_t((cur & ~mask) | (value & mask));
++        return (next == cur) || io_.writeReg(addr, reg, next);
++    }
++
++    bool waitStandby(uint8_t addr) {
++        for (unsigned i = 0; i < 40u; ++i) {
++            uint8_t st = 0;
++            if (!io_.readReg(addr, kRegGlbRd5, st)) return false;
++            if ((st & 0x0fu) == 0u) return true;
++            io_.delayUs(1000u);
++        }
++        return false;
++    }
++
++    bool stopMotor(uint8_t addr) {
++        // AW8693x stop sequence: PLAY_MODE=3 (STOP), PLAYCFG4_STOP, wait STANDBY
++        if (!updateBits(addr, kRegPlayCfg3, 0x03u, 0x03u)) return false;
++        if (!io_.writeReg(addr, kRegPlayCfg4, 0x02u)) return false;
++        if (!waitStandby(addr)) return false;
++        // Toggle STANDBY clean
++        if (!updateBits(addr, kRegSysCtrl3, 0x20u, 0x20u)) return false;
++        return updateBits(addr, kRegSysCtrl3, 0x20u, 0x00u);
++    }
++
++public:
++    explicit Aw86937Controller(Io &io) : io_(io) {}
++
++    bool readChipId(uint8_t addr, uint16_t &idOut) {
++        uint8_t hi = 0, lo = 0;
++        if (!io_.readReg(addr, kRegChipIdH, hi) || !io_.readReg(addr, kRegChipIdL, lo)) return false;
++        idOut = uint16_t((uint16_t(hi) << 8) | lo);
++        return true;
++    }
++
++    bool initMotor(uint8_t addr, uint16_t &idOut) {
++        if (!readChipId(addr, idOut) || idOut != kExpectedChipId) return false;
++        // Zero gain first, stop any leftover state
++        if (!io_.writeReg(addr, kRegPlayCfg2, 0x00u)) return false;
++        if (!stopMotor(addr)) return false;
++
++        // Verified aw8693x_haptic_init analog + digital setup (stock haptic.ko + dtbo_51.dts)
++        if (!updateBits(addr, kRegSysCtrl4, 0x61u, 0x01u)) return false; // 24 kHz RAM + gain bypass
++        if (!updateBits(addr, kRegContCfg1, 0x80u, 0x00u)) return false;
++        if (!updateBits(addr, kRegContCfg5, 0x0fu, 0x08u)) return false;
++        if (!io_.writeReg(addr, kRegContCfg10, kContBrkTimeDefault)) return false;
++        if (!updateBits(addr, kRegPwmCfg1, 0x80u, 0x00u)) return false;
++        if (!io_.writeReg(addr, kRegPwmCfg3, 0xbfu)) return false;
++        if (!io_.writeReg(addr, kRegPwmCfg4, 0x32u)) return false;
++        if (!updateBits(addr, kRegVbatCtrl, kVbatModeMask, kVbatModeSw)) return false; // SW VBAT mode
++        if (!updateBits(addr, kRegDetCfg1, 0x70u, 0x30u)) return false;  // 4.2 V ref
++        if (!updateBits(addr, kRegDetCfg2, kD2sGainMask, kD2sGainDefault)) return false;
++
++        // Analog trim block under TMCFG unlock/lock
++        if (!io_.writeReg(addr, kRegTmCfg, 0x7du)) return false;
++        bool analogOk = updateBits(addr, 0x56u, 0x03u, 0x00u) &&
++                        io_.writeReg(addr, 0x6fu, 0x1cu) &&
++                        io_.writeReg(addr, 0x70u, 0x0eu) &&
++                        io_.writeReg(addr, 0x72u, 0x03u) &&
++                        io_.writeReg(addr, 0x77u, 0x80u) &&
++                        io_.writeReg(addr, 0x7du, 0x41u);
++        bool lockOk = io_.writeReg(addr, kRegTmCfg, 0x00u);
++        if (!analogOk || !lockOk) return false;
++
++        // Explicit BOOST mode with hard 7.0 V cap + disable AUTO_BST (bit 4) and BRK_BST_MD (bit 2) at idle
++        if (!updateBits(addr, kRegPlayCfg1, kPlayCfg1BstModeMask | kPlayCfg1VoutMask,
++                        kPlayCfg1BstModeBoost | kBoost7000mV)) return false;
++        if (!updateBits(addr, kRegPlayCfg3, kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask, 0x00u)) return false;
++
++        // Load & readback-verify 3 resonant 170 Hz click waveforms into SRAM @ 0x0800
++        if (!updateBits(addr, kRegSysCtrl3, 0x04u, 0x04u)) return false; // EN_RAMINIT=1
++        io_.delayUs(1200u);
++        bool ramOk = io_.writeReg(addr, kRegBaseAddrH, uint8_t(kSramBase >> 8)) &&
++                     io_.writeReg(addr, kRegBaseAddrL, uint8_t(kSramBase & 0xffu)) &&
++                     io_.writeReg(addr, kRegRamAddrH, uint8_t(kSramBase >> 8)) &&
++                     io_.writeReg(addr, kRegRamAddrL, uint8_t(kSramBase & 0xffu));
++        for (size_t off = 0; ramOk && off < kSramImageBytes; off += 16u) {
++            const size_t n = (kSramImageBytes - off < 16u) ? (kSramImageBytes - off) : 16u;
++            ramOk = io_.writeBlock(addr, kRegRamData, kSramImage + off, n);
++        }
++        if (ramOk) {
++            ramOk = io_.writeReg(addr, kRegRamAddrH, uint8_t(kSramBase >> 8)) &&
++                    io_.writeReg(addr, kRegRamAddrL, uint8_t(kSramBase & 0xffu));
++        }
++        uint8_t rb[16];
++        for (size_t off = 0; ramOk && off < kSramImageBytes; off += 16u) {
++            const size_t n = (kSramImageBytes - off < 16u) ? (kSramImageBytes - off) : 16u;
++            ramOk = io_.readBlock(addr, kRegRamData, rb, n);
++            for (size_t j = 0; ramOk && j < n; ++j) {
++                if (rb[j] != kSramImage[off + j]) ramOk = false;
++            }
++        }
++        bool disOk = updateBits(addr, kRegSysCtrl3, 0x04u, 0x00u); // EN_RAMINIT=0
++        if (!ramOk || !disOk) return false;
++
++        // Clear any latched status bits
++        uint8_t dummy = 0;
++        (void)io_.readReg(addr, kRegSysInt, dummy);
++        return true;
++    }
++
++    // Single-shot SRAM playback: wakes from STANDBY if parked, plays wave once (SEQ1LOOP=0).
++    bool playOnce(uint8_t addr, uint8_t wave, uint8_t gain) {
++        if (wave < 1u || wave > kWaveCount || gain == 0u) return false;
++        if (gain > kMaxGain) gain = kMaxGain;
++        // Ensure STANDBY bit (SYSCTRL3 bit 5) is cleared if standby() was called earlier
++        if (!updateBits(addr, kRegSysCtrl3, kSysCtrl3StandbyMask, 0x00u)) return false;
++        // Abort any in-flight click cleanly before triggering new one
++        if (!stopMotor(addr)) return false;
++        // Select RAM mode (PLAY_MODE=0), clear BRK_BST_MD (bit 2), enable AUTO_BST (bit 4) for 7.0V transient
++        if (!updateBits(addr, kRegPlayCfg3,
++                        kPlayCfg3PlayModeMask | kPlayCfg3BrkBstMdMask | kPlayCfg3AutoBstMask,
++                        kPlayCfg3AutoBstMask)) return false;
++        if (!updateBits(addr, kRegWavCfg1, 0x7fu, wave)) return false;
++        if (!updateBits(addr, kRegWavCfg2, 0x7fu, 0x00u)) return false;
++        // Single-shot ONLY (SEQ1LOOP = 0 -> 1 playback, never infinite!)
++        if (!updateBits(addr, kRegWavCfg9, 0xf0u, 0x00u)) return false;
++        if (!io_.writeReg(addr, kRegPlayCfg2, gain)) return false;
++        return io_.writeReg(addr, kRegPlayCfg4, 0x01u); // GO!
++    }
++
++    bool standby(uint8_t addr) {
++        (void)io_.writeReg(addr, kRegPlayCfg2, 0x00u);
++        (void)stopMotor(addr);
++        (void)updateBits(addr, kRegPlayCfg3, kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask, 0x00u);
++        return updateBits(addr, kRegSysCtrl3, kSysCtrl3StandbyMask, kSysCtrl3StandbyMask);
++    }
++};
++
++} // namespace eldenhaptics
+diff --git a/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp b/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
+index 153cdd88..e18475c5 100644
+--- a/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
++++ b/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
+@@ -36,6 +36,8 @@
+ #include "TouchRotation.h"
+ #include "../../../common/privilege/CallerPrivilege.h"
+ #include <Sm8750PowerContract.h>
++#include <Sm8750BitI2c.h>
++#include "EldenHaptics.h"
+ 
+ using namespace erhaibuttons;
+ using namespace sm8750spmi;
+@@ -50,6 +52,92 @@ namespace {
+ constexpr const char *kButtonsRotation = "erhai-buttons-rotation";
+ constexpr const char *kScreenshots = "erhai-buttons-screenshots";   // a count, and the one property change this service messages
+ 
++// ---- Dual AW86937 Linear Haptics (TLMM GPIO 56/57 bit-bang I2C, elden-haptics=1) ----
++struct HapticTlmmPin {
++  IOMemoryMap *map = nullptr;
++  volatile uint32_t *base = nullptr;
++  uint32_t savedCtl = 0, savedIo = 0, relCtl = 0;
++  bool open(uint32_t pa) {
++    if (base) return true;
++    IODeviceMemory *m = IODeviceMemory::withRange(pa, 4096u);
++    map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (m) m->release();
++    base = map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
++    return base != nullptr;
++  }
++  uint32_t rd(unsigned off) const { uint32_t v = base[off >> 2]; __asm__ volatile("dsb sy" ::: "memory"); return v; }
++  void wr(unsigned off, uint32_t v) const { base[off >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); }
++};
++
++struct HapticI2cAdapter {
++  HapticTlmmPin sda, scl, rstL, rstR;
++  sm8750i2c::BitI2c master;
++  bool busOpen = false;
++  static void drive(HapticTlmmPin &p, bool rel) { p.wr(0u, rel ? p.relCtl : (p.relCtl | 0x200u)); }
++  bool mapOnce() {
++    return sda.open(eldenhaptics::kTlmmBase + eldenhaptics::kSdaGpio * 0x1000u) &&
++           scl.open(eldenhaptics::kTlmmBase + eldenhaptics::kSclGpio * 0x1000u) &&
++           rstL.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetLeftGpio * 0x1000u) &&
++           rstR.open(eldenhaptics::kTlmmBase + eldenhaptics::kResetRightGpio * 0x1000u);
++  }
++  bool resetPinsHigh(uint8_t &maskOut) {
++    maskOut = 0;
++    if (!mapOnce()) return false;
++    auto checkPin = [](HapticTlmmPin &p) {
++      const uint32_t ctl = p.rd(0u), io = p.rd(4u);
++      return ((ctl & (15u << 2)) == 0u) && ((ctl & (1u << 9)) != 0u) && ((io & 2u) != 0u);
++    };
++    if (checkPin(rstL)) maskOut |= 1u;
++    if (checkPin(rstR)) maskOut |= 2u;
++    return maskOut != 0u;
++  }
++  bool acquire() {
++    if (!mapOnce()) return false;
++    sda.savedCtl = sda.rd(0u); sda.savedIo = sda.rd(4u) & 2u;
++    scl.savedCtl = scl.rd(0u); scl.savedIo = scl.rd(4u) & 2u;
++    sda.relCtl = (sda.savedCtl & ~0x3ffu) | 3u | ((sda.savedCtl & 0x800u) ? 0x1000u : 0u);
++    scl.relCtl = (scl.savedCtl & ~0x3ffu) | 3u | ((scl.savedCtl & 0x800u) ? 0x1000u : 0u);
++    if (!((sda.rd(4u) & 1u) && (scl.rd(4u) & 1u))) return false;
++    drive(sda, true); sda.wr(4u, 0u);
++    drive(scl, true); scl.wr(4u, 0u);
++    busOpen = true;
++    master.configure({
++      this,
++      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->sda, r); },
++      [](void *c, bool r) { drive(static_cast<HapticI2cAdapter *>(c)->scl, r); },
++      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->sda.rd(4u) & 1u); },
++      [](void *c) { return bool(static_cast<HapticI2cAdapter *>(c)->scl.rd(4u) & 1u); },
++      [](void *, unsigned us) { IODelay(us); },
++    }, 5u, 2000u);
++    IODelay(12u);
++    return true;
++  }
++  void release() {
++    if (!busOpen) return;
++    drive(scl, true); scl.wr(4u, scl.savedIo); scl.wr(0u, scl.savedCtl);
++    drive(sda, true); sda.wr(4u, sda.savedIo); sda.wr(0u, sda.savedCtl);
++    busOpen = false;
++  }
++  bool readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
++    return master.writeRead(addr, &reg, 1u, &out, 1u) == sm8750i2c::I2c::ok;
++  }
++  bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
++    uint8_t buf[2] = {reg, val};
++    return master.write(addr, buf, 2u) == sm8750i2c::I2c::ok;
++  }
++  bool writeBlock(uint8_t addr, uint8_t reg, const uint8_t *data, size_t n) {
++    if (n > 16u) return false;
++    uint8_t buf[17];
++    buf[0] = reg;
++    memcpy(buf + 1, data, n);
++    return master.write(addr, buf, unsigned(n + 1u)) == sm8750i2c::I2c::ok;
++  }
++  bool readBlock(uint8_t addr, uint8_t reg, uint8_t *data, size_t n) {
++    return master.writeRead(addr, &reg, 1u, data, unsigned(n)) == sm8750i2c::I2c::ok;
++  }
++  void delayUs(unsigned us) { IODelay(us); }
++};
++
+ struct Args {
+   uint32_t level;   // erhai-buttons
+ };
+@@ -222,6 +310,22 @@ class ErhaiButtons : public IOService {
+   IOLock *fLock = nullptr;
+   bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
+   uint32_t fSleeps = 0;
++  // Dual AW86937 linear haptics (elden-haptics=1)
++  IOLock *fHapticsLock = nullptr;
++  HapticI2cAdapter fHapticBus;
++  bool fHapticsEnabled = false;
++  uint8_t fHapticsReadyMask = 0;
++  uint16_t fHapticsIdL = 0, fHapticsIdR = 0;
++  uint32_t fHapticsPulses = 0, fHapticsErrors = 0;
++  bool fHapticsSleeping = false;
++  uint64_t fHapticsRetryMs = 0;
++  uint32_t fHapticsRetries = 0;
++  uint8_t restoreHapticsLocked();
++  void publishHapticsProperties(uint8_t resetMask, uint8_t readyMask, uint16_t idL, uint16_t idR,
++                                uint32_t retries, uint32_t pulses, uint32_t errs, bool logSummary);
++  void initHaptics();
++  void standbyHaptics();
++  IOReturn handleHapticPulse(OSNumber *num);
+ 
+   bool probeKeys();
+   bool publishButtons();
+@@ -273,6 +377,10 @@ bool ErhaiButtons::start(IOService *provider)
+   }
+   thread_deallocate(thread);
+   fRunning = true;
++  fHapticsEnabled = bootArg("elden-haptics", 0) == 1u;
++  setProperty("EldenHapticsEnabled", fHapticsEnabled ? kOSBooleanTrue : kOSBooleanFalse);
++  if (fHapticsEnabled) fHapticsLock = IOLockAlloc();
++  initHaptics();
+   registerService();
+   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
+   setProperty("erhai-buttons-stage", uint64_t(uint32_t(erhai_buttons_stage)), 32);
+@@ -501,7 +609,10 @@ void ErhaiButtons::keyThread(void *self, wait_result_t)
+ IOReturn ErhaiButtons::setProperties(OSObject *properties)
+ {
+   auto *dict = OSDynamicCast(OSDictionary, properties);
+-  auto *value = dict ? dict->getObject(kButtonsRotation) : nullptr;
++  if (!dict) return IOService::setProperties(properties);
++  if (auto *num = OSDynamicCast(OSNumber, dict->getObject("elden-haptic-pulse")))
++    return handleHapticPulse(num);
++  auto *value = dict->getObject(kButtonsRotation);
+   if (!value) return IOService::setProperties(properties);
+   auto *number = OSDynamicCast(OSNumber, value);
+   if (!number || dict->getCount() != 1) return kIOReturnBadArgument;
+@@ -632,6 +743,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+     }
+     const bool parked = fParked;
+     IOLockUnlock(fLock);
++    standbyHaptics();
+     fWentOff = true;
+     note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
+          parked ? "the key thread is parked (the kernel reads the power key while suspended)"
+@@ -645,6 +757,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+   __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
+   IOLockWakeup(fLock, &fSleepWanted, false);
+   IOLockUnlock(fLock);
++  if (fHapticsEnabled) initHaptics();
+   return sm8750power::kAckNow;
+ }
+ 
+@@ -691,3 +804,108 @@ void ErhaiButtons::describe(uint64_t seconds)
+   }
+   OSSafeReleaseNULL(interfaces);
+ }
++
++
++void ErhaiButtons::initHaptics()
++{
++  if (!fHapticsLock) return;
++  IOLockLock(fHapticsLock);
++  fHapticsSleeping = false;
++  fHapticsReadyMask = 0;
++  fHapticsIdL = fHapticsIdR = 0;
++  const uint8_t resetMask = restoreHapticsLocked();
++  const uint8_t readyMask = fHapticsReadyMask;
++  const uint16_t idL = fHapticsIdL, idR = fHapticsIdR;
++  const uint32_t retries = fHapticsRetries, pulses = fHapticsPulses, errs = fHapticsErrors;
++  IOLockUnlock(fHapticsLock);
++  publishHapticsProperties(resetMask, readyMask, idL, idR, retries, pulses, errs, true);
++}
++
++// Only probe missing motors. A busy bus or low reset pin during wake can
++// clear both ready bits. Subsequent clicks must still reach this path.
++uint8_t ErhaiButtons::restoreHapticsLocked()
++{
++  uint8_t resetMask = 0;
++  if (fHapticBus.resetPinsHigh(resetMask) && fHapticBus.acquire()) {
++    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
++    if (!(fHapticsReadyMask & 1u) && (resetMask & 1u) && ctrl.initMotor(eldenhaptics::kAddrLeft, fHapticsIdL)) fHapticsReadyMask |= 1u;
++    if (!(fHapticsReadyMask & 2u) && (resetMask & 2u) && ctrl.initMotor(eldenhaptics::kAddrRight, fHapticsIdR)) fHapticsReadyMask |= 2u;
++    fHapticBus.release();
++  }
++  fHapticsRetryMs = nowMs() + 500;
++  return resetMask;
++}
++
++void ErhaiButtons::publishHapticsProperties(uint8_t resetMask, uint8_t readyMask, uint16_t idL, uint16_t idR,
++                                            uint32_t retries, uint32_t pulses, uint32_t errs, bool logSummary)
++{
++  setProperty("EldenHapticsRetries", retries, 32);
++  setProperty("EldenHapticsResetMask", resetMask, 32);
++  setProperty("EldenHapticsReadyMask", readyMask, 32);
++  setProperty("EldenHapticsLeftID", idL, 32);
++  setProperty("EldenHapticsRightID", idR, 32);
++  setProperty("EldenHapticsPulses", pulses, 32);
++  setProperty("EldenHapticsErrors", errs, 32);
++  if (logSummary) {
++    IOLog("EldenHaptics: dual AW86937 ready mask=0x%x reset=0x%x id=0x%04x/0x%04x (7.0V cap, 3 SRAM waves)\n",
++          readyMask, resetMask, idL, idR);
++  }
++}
++
++void ErhaiButtons::standbyHaptics()
++{
++  if (!fHapticsLock) return;
++  IOLockLock(fHapticsLock);
++  fHapticsSleeping = true;
++  if (fHapticsReadyMask && fHapticBus.acquire()) {
++    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
++    if (fHapticsReadyMask & 1u) ctrl.standby(eldenhaptics::kAddrLeft);
++    if (fHapticsReadyMask & 2u) ctrl.standby(eldenhaptics::kAddrRight);
++    fHapticBus.release();
++  }
++  IOLockUnlock(fHapticsLock);
++}
++
++IOReturn ErhaiButtons::handleHapticPulse(OSNumber *num)
++{
++  if (!fHapticsLock) return kIOReturnNotReady;
++  const auto req = eldenhaptics::decodePulse(num->unsigned32BitValue());
++  if (!req.valid) return kIOReturnBadArgument;
++  bool ok = false, didRestore = false;
++  uint8_t resetMask = 0, readyMask = 0;
++  uint16_t idL = 0, idR = 0;
++  uint32_t retries = 0, pulses = 0, errs = 0;
++  IOLockLock(fHapticsLock);
++  if (fHapticsSleeping) {
++    IOLockUnlock(fHapticsLock);
++    return kIOReturnNotReady;
++  }
++  if ((req.motorMask & ~fHapticsReadyMask) && nowMs() >= fHapticsRetryMs) {
++    ++fHapticsRetries;
++    resetMask = restoreHapticsLocked();
++    didRestore = true;
++  }
++  const bool ready = (req.motorMask & fHapticsReadyMask) != 0;
++  if (ready && fHapticBus.acquire()) {
++    eldenhaptics::Aw86937Controller<HapticI2cAdapter> ctrl(fHapticBus);
++    const uint8_t mask = req.motorMask & fHapticsReadyMask;
++    bool okL = true, okR = true;
++    if (mask & 1u) okL = ctrl.playOnce(eldenhaptics::kAddrLeft, req.wave, req.gain);
++    if (mask & 2u) okR = ctrl.playOnce(eldenhaptics::kAddrRight, req.wave, req.gain);
++    fHapticBus.release();
++    ok = (mask != 0u) && okL && okR;
++  }
++  if (ok) ++fHapticsPulses; else ++fHapticsErrors;
++  readyMask = fHapticsReadyMask;
++  idL = fHapticsIdL; idR = fHapticsIdR;
++  retries = fHapticsRetries; pulses = fHapticsPulses; errs = fHapticsErrors;
++  IOLockUnlock(fHapticsLock);
++  if (didRestore) {
++    publishHapticsProperties(resetMask, readyMask, idL, idR, retries, pulses, errs, true);
++  } else {
++    setProperty("EldenHapticsPulses", pulses, 32);
++    setProperty("EldenHapticsErrors", errs, 32);
++  }
++  if (!ready) return kIOReturnNotReady;
++  return ok ? kIOReturnSuccess : kIOReturnIOError;
++}
+diff --git a/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
+new file mode 100644
+index 00000000..100c3f44
+--- /dev/null
++++ b/drivers/soc/input/ErhaiButtons/tests/elden_haptics_host.cpp
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++#include "EldenHaptics.h"
++
++using namespace eldenhaptics;
++
++struct MockMotor {
++    uint8_t regs[128] = {};
++    uint8_t sram[4096] = {};
++    uint16_t ramPtr = 0;
++    bool present = true;
++    unsigned goCount = 0;
++    MockMotor() {
++        regs[kRegChipIdH] = 0x93;
++        regs[kRegChipIdL] = 0x70;
++    }
++};
++
++struct MockBus {
++    MockMotor left, right;
++    MockMotor *dev(uint8_t addr) {
++        if (addr == kAddrLeft && left.present) return &left;
++        if (addr == kAddrRight && right.present) return &right;
++        return nullptr;
++    }
++    bool readReg(uint8_t addr, uint8_t reg, uint8_t &out) {
++        auto *m = dev(addr);
++        if (!m || reg >= 128) return false;
++        out = m->regs[reg];
++        return true;
++    }
++    bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
++        auto *m = dev(addr);
++        if (!m || reg >= 128) return false;
++        m->regs[reg] = val;
++        if (reg == kRegRamAddrH) m->ramPtr = uint16_t((uint16_t(val) << 8) | (m->ramPtr & 0xff));
++        if (reg == kRegRamAddrL) m->ramPtr = uint16_t((m->ramPtr & 0xff00) | val);
++        if (reg == kRegPlayCfg4 && (val & 1u)) ++m->goCount;
++        return true;
++    }
++    bool writeBlock(uint8_t addr, uint8_t reg, const uint8_t *buf, size_t n) {
++        auto *m = dev(addr);
++        if (!m || reg != kRegRamData || m->ramPtr + n > sizeof(m->sram)) return false;
++        std::memcpy(m->sram + m->ramPtr, buf, n);
++        m->ramPtr = uint16_t(m->ramPtr + n);
++        return true;
++    }
++    bool readBlock(uint8_t addr, uint8_t reg, uint8_t *buf, size_t n) {
++        auto *m = dev(addr);
++        if (!m || reg != kRegRamData || m->ramPtr + n > sizeof(m->sram)) return false;
++        std::memcpy(buf, m->sram + m->ramPtr, n);
++        m->ramPtr = uint16_t(m->ramPtr + n);
++        return true;
++    }
++    void delayUs(unsigned) {}
++};
++
++int main() {
++    // 1. Pulse decode & gain ceiling enforcement
++    {
++        auto p1 = decodePulse(1);
++        assert(p1.valid && p1.motorMask == 3 && p1.wave == 1 && p1.gain == 0x38);
++        auto pOver = decodePulse((1u << 16) | (0xffu << 8) | 2u);
++        assert(pOver.valid && pOver.motorMask == 1 && pOver.wave == 2 && pOver.gain == kMaxGain);
++        assert(!decodePulse(0).valid);
++        assert(!decodePulse((3u << 16) | (0x40u << 8) | 4u).valid);
++    }
++
++    // 2. Init + SRAM readback verify + 7.0V boost cap + AW86937 bitfields + single-shot click + standby
++    {
++        MockBus bus;
++        // Seed dirty initial state to prove initMotor clears BRK_BST_MD (bit 2), AUTO_BST (bit 4), and HW VBAT mode (bit 6)
++        bus.left.regs[kRegPlayCfg3] = 0x14u;
++        bus.left.regs[kRegVbatCtrl] = 0x40u;
++        bus.left.regs[kRegDetCfg2] = 0x07u;
++        Aw86937Controller<MockBus> ctrl(bus);
++        uint16_t idL = 0, idR = 0;
++        assert(ctrl.initMotor(kAddrLeft, idL) && idL == kExpectedChipId);
++        assert(ctrl.initMotor(kAddrRight, idR) && idR == kExpectedChipId);
++        assert((bus.left.regs[kRegPlayCfg1] & (kPlayCfg1BstModeMask | kPlayCfg1VoutMask)) ==
++               (kPlayCfg1BstModeBoost | kBoost7000mV));
++        assert((bus.right.regs[kRegPlayCfg1] & (kPlayCfg1BstModeMask | kPlayCfg1VoutMask)) ==
++               (kPlayCfg1BstModeBoost | kBoost7000mV));
++        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask)) == 0u);
++        assert((bus.left.regs[kRegVbatCtrl] & kVbatModeMask) == kVbatModeSw);
++        assert(bus.left.regs[kRegContCfg10] == kContBrkTimeDefault);
++        assert((bus.left.regs[kRegDetCfg2] & kD2sGainMask) == kD2sGainDefault);
++        assert(bus.left.regs[kRegTmCfg] == 0x00u);
++        assert((bus.left.regs[kRegSysCtrl3] & 0x04u) == 0u); // EN_RAMINIT off
++        assert(std::memcmp(bus.left.sram + kSramBase, kSramImage, kSramImageBytes) == 0);
++
++        // Single-shot click with over-max gain gets clamped to kMaxGain, sets AUTO_BST=bit4 (0x10),
++        // clears BRK_BST_MD=bit2 (0x04) & PLAY_MODE=0, and uses SEQ1LOOP=0
++        bus.left.regs[kRegPlayCfg3] = kPlayCfg3BrkBstMdMask; // dirty bit 2 must be cleared by playOnce
++        assert(ctrl.playOnce(kAddrLeft, 1, 0xfe));
++        assert(bus.left.goCount == 1);
++        assert(bus.left.regs[kRegPlayCfg2] == kMaxGain);
++        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3PlayModeMask | kPlayCfg3BrkBstMdMask | kPlayCfg3AutoBstMask)) ==
++               kPlayCfg3AutoBstMask);
++        assert((bus.left.regs[kRegWavCfg9] & 0xf0u) == 0u);
++        assert((bus.left.regs[kRegWavCfg1] & 0x7fu) == 1u);
++        assert((bus.left.regs[kRegWavCfg2] & 0x7fu) == 0u);
++
++        // Standby zeroes gain, clears AUTO_BST (bit 4) + BRK_BST_MD (bit 2), and sets STANDBY bit
++        assert(ctrl.standby(kAddrLeft));
++        assert(bus.left.regs[kRegPlayCfg2] == 0u);
++        assert((bus.left.regs[kRegPlayCfg3] & (kPlayCfg3AutoBstMask | kPlayCfg3BrkBstMdMask)) == 0u);
++        assert((bus.left.regs[kRegSysCtrl3] & kSysCtrl3StandbyMask) == kSysCtrl3StandbyMask);
++
++        // Subsequent playOnce() after standby() must clear SYSCTRL3 STANDBY (bit 5) before firing GO
++        assert(ctrl.playOnce(kAddrLeft, 2, 0x40));
++        assert((bus.left.regs[kRegSysCtrl3] & kSysCtrl3StandbyMask) == 0u);
++        assert(bus.left.goCount == 2);
++    }
++
++    // 3. Wrong Chip ID rejected
++    {
++        MockBus bus;
++        bus.left.regs[kRegChipIdH] = 0x12;
++        Aw86937Controller<MockBus> ctrl(bus);
++        uint16_t id = 0;
++        assert(!ctrl.initMotor(kAddrLeft, id));
++    }
++
++    std::puts("EldenHaptics AW86937 host tests: PASSED");
++    return 0;
++}

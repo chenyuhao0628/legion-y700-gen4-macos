@@ -25,10 +25,19 @@ ROTATION_ARG=""
 AUTOSTART_MODE="default"   # default | on | off
 DRY_RUN=0
 ASSUME_YES=0
+KEEP_LEGACY_APPS=0
+CENTER_INSTALLED_IN_RUN=0
+CENTER_FIRST_INSTALL=0
+LEGACY_TOOLBOX_WAS_RUNNING=0
+EXTERNAL_CENTER_SRC=""
+CENTER_SELF_UPDATE_UI=0
+LEGACY_AUTOSTART_PRESENT=0
 STATUS_INSTALLED_IN_RUN=0
 UNLOCK_INSTALLED_IN_RUN=0
+TCC_REFRESH_APPS=()
 
 ALL_TOOLS=(toolbox status keyboard powerkey ota haptics unlock)
+CENTER_ALL_TOOLS=(center powerkey ota haptics unlock)
 
 usage() {
   cat <<'EOF'
@@ -46,14 +55,19 @@ usage() {
   bash tools/install_elden_toolkit.sh --lock-rotation <on|off> # 可选开启或关闭自动旋转锁定
 
 选项:
-  --no-autostart   安装时仅拷贝程序/CLI，不注册或禁用开机自启（适合手动按需运行）
-  --autostart      安装时同时为应用级工具（EldenStatus / EldenKeyboard）注册登录自启
-  --yes            跳过确认提示
+  --no-autostart     安装时仅拷贝程序/CLI，不注册或禁用开机自启（适合手动按需运行）
+  --autostart        安装时同时为应用级工具（EldenStatus / EldenKeyboard）注册登录自启
+  --keep-legacy-apps 升级单权限宿主时不自动卸载旧版独立 EldenKeyboard.app / EldenPad.app
+  --yes              跳过确认提示
   --dry-run        仅打印将执行的安装/卸载命令，不修改系统文件
   -h, --help       显示本帮助
 
 可选工具代号与默认层级 / 自启策略:
-  toolbox   [应用级] EldenToolbox.app (/Applications)
+  center    [推荐·统一单 App] EldenCenter.app (/Applications) + elden-refreshd / elden-npud
+            · 整合状态栏控制中心、主设置/插件中心、软键盘、触控板、人脸解锁设置及官方内置插件（离线语音 + 旋转 HUD）
+            · 仅 1 个可见 App 与 1 套 TCC 权限身份（本机证书封签防升级掉权）；升级时自动安全清理旧版 5 个独立 App
+            · 快捷组合代号 center-all = center,powerkey,ota,haptics,unlock（一步装齐全部用户必需组件）
+  toolbox   [兼容旧版·应用级] EldenToolbox.app (/Applications)
             · 独立管理中心与权限设置页（实时检测未授权项并一键跳转系统设置、组件自启与排障，无后台常驻）
   status    [应用级 + 系统级] EldenStatus.app (/Applications) + elden-refreshd / elden-npud（NPU 默认关闭）
             · EldenStatus.app 默认不自启（加 --autostart 写入 ~/Library/LaunchAgents/org.elden.EldenStatus.plist）
@@ -84,6 +98,7 @@ while [ $# -gt 0 ]; do
     --lock-rotation) ACTION="lock-rotation"; ROTATION_ARG="${2:-}"; shift 2 ;;
     --no-autostart) AUTOSTART_MODE="off"; shift ;;
     --autostart) AUTOSTART_MODE="on"; shift ;;
+    --keep-legacy-apps) KEEP_LEGACY_APPS=1; shift ;;
     --yes) ASSUME_YES=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -108,6 +123,10 @@ fi
 APPS_DIR="${ELDEN_APPS_DIR:-/Applications}"
 RECEIPTS="/Library/Application Support/org.elden.Toolbox/Receipts"
 USER_AGENTS_DIR="$TARGET_HOME/Library/LaunchAgents"
+
+escape_ere() {
+  printf '%s' "$1" | sed 's/[][(){}.^$*+?|\\]/\\&/g'
+}
 
 run_cmd() {
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -157,6 +176,37 @@ install_user_app_bundle() {
   run_root chmod -R u+rwX,go+rX,go-w "$dst"
 }
 
+install_root_app_bundle() {
+  local src="$1"
+  local dst="$2"
+  # Root-owned bundle (required by elden-unlockd strict lstat root:wheel non-group-writable verification).
+  if [ "$DRY_RUN" -eq 1 ]; then
+    run_root mkdir -p "$dst"
+    run_root rsync -ac --no-owner --no-group --delete "$src/" "$dst/"
+    run_root chown -R root:wheel "$dst"
+    run_root chmod -R u+rwX,go+rX,go-w "$dst"
+    return 0
+  fi
+  local stage_dst="${dst}.stage.$$"
+  local old_dst="${dst}.old.$$"
+  run_root rm -rf "$stage_dst" "$old_dst"
+  run_root mkdir -p "$stage_dst"
+  run_root rsync -ac --no-owner --no-group "$src/" "$stage_dst/"
+  run_root chown -R root:wheel "$stage_dst"
+  run_root chmod -R u+rwX,go+rX,go-w "$stage_dst"
+  if [ -e "$dst" ]; then
+    run_root mv "$dst" "$old_dst"
+  fi
+  if ! run_root mv "$stage_dst" "$dst"; then
+    if [ -e "$old_dst" ]; then
+      run_root mv "$old_dst" "$dst" || true
+    fi
+    run_root rm -rf "$stage_dst"
+    return 1
+  fi
+  run_root rm -rf "$old_dst"
+}
+
 find_artifact() {
   # Search packaged toolkit layout first (tools/<Dir>/<name>), then local build/ outputs
   local rel_pkg="$1"
@@ -179,13 +229,18 @@ find_artifact() {
 write_user_app_agent() {
   local label="$1"
   local app_exec="$2"
+  local extra_arg="${3:-}"
   local dst="$USER_AGENTS_DIR/${label}.plist"
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[DRY-RUN][user:$TARGET_USER] write LaunchAgent $dst -> $app_exec"
+    echo "[DRY-RUN][user:$TARGET_USER] write LaunchAgent $dst -> $app_exec ${extra_arg}"
     return 0
   fi
   run_as_user mkdir -p "$USER_AGENTS_DIR"
   if [ ! -f "$dst" ]; then
+    local extra_xml=""
+    if [ -n "$extra_arg" ]; then
+      extra_xml="    <string>${extra_arg}</string>"
+    fi
     cat <<PLIST | run_as_user tee "$dst" >/dev/null
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -196,6 +251,7 @@ write_user_app_agent() {
   <key>ProgramArguments</key>
   <array>
     <string>${app_exec}</string>
+${extra_xml}
   </array>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
@@ -254,9 +310,252 @@ disable_system_daemon() {
   run_root launchctl disable "system/${label}" 2>/dev/null || true
 }
 
+queue_tcc_refresh_app() {
+  local app_path="$1"
+  local existing
+  [ -n "$app_path" ] || return 0
+  for existing in "${TCC_REFRESH_APPS[@]:-}"; do
+    if [ "$existing" = "$app_path" ]; then return 0; fi
+  done
+  TCC_REFRESH_APPS+=("$app_path")
+}
+
+extract_app_bundle_id() {
+  local app_path="$1"
+  local plist="$app_path/Contents/Info.plist"
+  local bid=""
+  [ -f "$plist" ] || return 1
+  if [ -x /usr/libexec/PlistBuddy ]; then
+    bid="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null || true)"
+  fi
+  if [ -z "$bid" ] && [ -x /usr/bin/defaults ]; then
+    bid="$(/usr/bin/defaults read "$plist" CFBundleIdentifier 2>/dev/null || true)"
+  fi
+  [[ "$bid" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  printf '%s\n' "$bid"
+}
+
+extract_app_csreq_hex() {
+  local app_path="$1"
+  local req_str tmp_req hex
+  req_str="$(/usr/bin/codesign -d -r- "$app_path" 2>&1 | /usr/bin/sed -n 's/^# designated => //p' | /usr/bin/head -n 1)"
+  [ -n "$req_str" ] || return 1
+  tmp_req="$(mktemp "${TMPDIR:-/tmp}/elden-csreq.XXXXXX")" || return 1
+  if ! /usr/bin/csreq -r="$req_str" -b "$tmp_req" >/dev/null 2>&1; then
+    rm -f "$tmp_req"
+    return 1
+  fi
+  hex="$(/usr/bin/od -An -tx1 "$tmp_req" 2>/dev/null | /usr/bin/tr -d ' \t\r\n' | /usr/bin/tr 'a-f' 'A-F')"
+  rm -f "$tmp_req"
+  [[ "$hex" =~ ^FADE0C00[0-9A-F]+$ ]] || return 1
+  printf '%s\n' "$hex"
+}
+
+discover_tcc_dbs() {
+  local db legacy_user p
+  if [ -n "${ELDEN_TCC_DBS:-}" ]; then
+    local IFS=':'
+    for db in $ELDEN_TCC_DBS; do
+      [ -f "$db" ] && printf 'test:%s\n' "$db"
+    done
+    return 0
+  fi
+  if [ -f "/Library/Application Support/com.apple.TCC/TCC.db" ]; then
+    printf 'system:%s\n' "/Library/Application Support/com.apple.TCC/TCC.db"
+  fi
+  legacy_user="$TARGET_HOME/Library/Application Support/com.apple.TCC/TCC.db"
+  if [ -f "$legacy_user" ]; then
+    printf 'user:%s\n' "$legacy_user"
+  fi
+  if [ -x /usr/sbin/lsof ] && [ "$TARGET_USER" != "root" ]; then
+    while IFS= read -r p; do
+      [ -f "$p" ] || continue
+      [ "$p" = "$legacy_user" ] && continue
+      printf 'user:%s\n' "$p"
+    done < <(/usr/sbin/lsof -Fn -a -c tccd -u "$TARGET_USER" 2>/dev/null | /usr/bin/sed -n 's/^n//p' | /usr/bin/grep '/TCC\.db$' | /usr/bin/sort -u || true)
+  fi
+}
+
+refresh_tcc_csreqs_after_install() {
+  [ "$(uname -s)" = Darwin ] || return 0
+  [ "${#TCC_REFRESH_APPS[@]}" -gt 0 ] || return 0
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN][root] refresh existing TCC grants (auth_value=2 only) for: ${TCC_REFRESH_APPS[*]}"
+    return 0
+  fi
+  if [ ! -x /usr/bin/codesign ] || [ ! -x /usr/bin/csreq ] || [ ! -x /usr/bin/sqlite3 ] || [ ! -x /usr/bin/od ]; then
+    return 0
+  fi
+  local dbs=() line
+  while IFS= read -r line; do
+    [ -n "$line" ] && dbs+=("$line")
+  done < <(discover_tcc_dbs)
+  [ "${#dbs[@]}" -gt 0 ] || return 0
+
+  local sys_changed=0 usr_changed=0 total_changed=0
+  local app_path bid hex entry kind db_path sql changed
+  for app_path in "${TCC_REFRESH_APPS[@]}"; do
+    [ -d "$app_path" ] || continue
+    bid="$(extract_app_bundle_id "$app_path" || true)"
+    hex="$(extract_app_csreq_hex "$app_path" || true)"
+    [ -n "$bid" ] && [ -n "$hex" ] || continue
+    sql="PRAGMA busy_timeout = 3000; UPDATE access SET csreq = X'${hex}', last_modified = CAST(strftime('%s','now') AS INTEGER) WHERE client = '${bid}' AND client_type = 0 AND auth_value = 2 AND (csreq IS NULL OR upper(hex(csreq)) != '${hex}'); SELECT changes();"
+    for entry in "${dbs[@]}"; do
+      kind="${entry%%:*}"
+      db_path="${entry#*:}"
+      if [ "$kind" = "test" ]; then
+        changed="$(/usr/bin/sqlite3 -batch -noheader -init /dev/null "$db_path" "$sql" 2>/dev/null | /usr/bin/tail -n 1 || true)"
+      else
+        changed="$(run_root /usr/bin/sqlite3 -batch -noheader -init /dev/null "$db_path" "$sql" 2>/dev/null | /usr/bin/tail -n 1 || true)"
+      fi
+      if [[ "$changed" =~ ^[1-9][0-9]*$ ]]; then
+        total_changed=$((total_changed + changed))
+        if [ "$kind" = "system" ]; then sys_changed=1; fi
+        if [ "$kind" = "user" ]; then usr_changed=1; fi
+      fi
+    done
+  done
+
+  if [ "$sys_changed" -eq 1 ]; then
+    run_root launchctl kickstart -k system/com.apple.tccd.system 2>/dev/null || true
+  fi
+  if [ "$usr_changed" -eq 1 ]; then
+    run_as_user launchctl kickstart -k "gui/${TARGET_UID}/com.apple.tccd" 2>/dev/null || true
+  fi
+  if [ "$total_changed" -gt 0 ]; then
+    echo "    [权限续期] 已同步 ${total_changed} 条既有 TCC 授权签名（仅延续已授权项，未新增权限）"
+  fi
+}
+
 install_tool() {
   local item="$1"
   case "$item" in
+    center)
+      echo "==> [center] 安装统一单 App EldenCenter.app（含软键盘/触控板/设置/人脸入口/内置插件）+ 系统守护..."
+      local app_src daemon_src plist_src npu_src
+      if [[ "$REPO_ROOT" == *EldenCenter.app/Contents/Resources/Toolkit ]]; then
+        app_src="$(cd "$REPO_ROOT/../../.." && pwd)"
+        if [ "$app_src" != "$APPS_DIR/EldenCenter.app" ]; then
+          EXTERNAL_CENTER_SRC="$app_src"
+        fi
+      else
+        app_src="$(find_artifact "EldenCenter/EldenCenter.app" "EldenCenter/build/EldenCenter.app")" || {
+          echo "ERROR: 找不到预编译的 EldenCenter.app，请运行 tools/EldenCenter/build_elden_center.sh" >&2
+          return 1
+        }
+      fi
+      if [ ! -d "$APPS_DIR/EldenCenter.app" ] && [ ! -f "$RECEIPTS/center.json" ]; then
+        CENTER_FIRST_INSTALL=1
+      fi
+      if [ "$KEEP_LEGACY_APPS" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
+        if [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ]; then
+          LEGACY_AUTOSTART_PRESENT=1
+        fi
+        local legacy_apps=(
+          "EldenStatus.app:org.elden.EldenStatus"
+          "EldenToolbox.app:org.elden.EldenToolbox"
+          "EldenKeyboard.app:org.elden.EldenKeyboard"
+          "EldenPad.app:org.elden.EldenPad"
+          "EldenUnlock.app:org.elden.EldenUnlock"
+          "ErhaiOSK.app:org.erhai.osk"
+          "ErhaiStatus.app:org.erhai.status"
+        )
+        local pair app_name bid
+        for pair in "${legacy_apps[@]}"; do
+          app_name="${pair%%:*}"
+          bid="${pair#*:}"
+          if [ -d "$APPS_DIR/$app_name" ]; then
+            echo "    [单 App 升级迁移] 先重置旧权限 $bid 再移除 $app_name..."
+            run_as_user /usr/bin/tccutil reset All "$bid" >/dev/null 2>&1 || run_root /usr/bin/tccutil reset All "$bid" >/dev/null 2>&1 || true
+          fi
+        done
+        disable_user_app_agent "org.elden.EldenStatus"
+        disable_user_app_agent "org.elden.EldenKeyboard"
+        disable_user_app_agent "org.erhai.osk"
+        disable_user_app_agent "org.erhai.status"
+        if [ "$DRY_RUN" -eq 0 ]; then
+          if run_as_user pgrep -x EldenToolbox >/dev/null 2>&1; then
+            LEGACY_TOOLBOX_WAS_RUNNING=1
+          fi
+          run_as_user pkill -x EldenStatus 2>/dev/null || true
+          run_as_user pkill -x EldenToolbox 2>/dev/null || true
+          run_as_user pkill -x EldenKeyboard 2>/dev/null || true
+          run_as_user pkill -x EldenPad 2>/dev/null || true
+          run_as_user pkill -x EldenUnlock 2>/dev/null || true
+        fi
+        for pair in "${legacy_apps[@]}"; do
+          app_name="${pair%%:*}"
+          [ -d "$APPS_DIR/$app_name" ] && run_root rm -rf "$APPS_DIR/$app_name"
+        done
+      fi
+
+      if [ "$app_src" != "$APPS_DIR/EldenCenter.app" ]; then
+        if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
+          local escaped_dst escaped_src
+          escaped_dst="$(escape_ere "$APPS_DIR/EldenCenter.app")"
+          escaped_src="$(escape_ere "$app_src")"
+          if [ "$ACTION" = update ] && \
+             run_as_user pgrep -f "^${escaped_dst}/Contents/Helpers/EldenCenter( |$)" >/dev/null 2>&1 && \
+             ! run_as_user pgrep -f "^${escaped_src}/Contents/(MacOS|Helpers)/" >/dev/null 2>&1; then
+            CENTER_SELF_UPDATE_UI=1
+            run_as_user pkill -f "^${escaped_dst}/Contents/Helpers/EldenUnlock( |$)" 2>/dev/null || true
+          else
+            run_as_user pkill -f "^${escaped_dst}/Contents/Helpers/(EldenCenter|EldenUnlock)( |$)" 2>/dev/null || true
+          fi
+        fi
+
+        install_root_app_bundle "$app_src" "$APPS_DIR/EldenCenter.app"
+        # When deployed offline from EldenToolbox.app's embedded tools/EldenCenter/EldenCenter.app,
+        # seed Contents/Resources/Toolkit from $REPO_ROOT (excluding nested tools/EldenCenter) so
+        # the installed EldenCenter.app stays self-contained for offline repairs and updates.
+        if [ ! -f "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit/tools/install_elden_toolkit.sh" ] && \
+           [ -f "$REPO_ROOT/tools/install_elden_toolkit.sh" ]; then
+          run_root mkdir -p "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit"
+          run_root rsync -ac --no-owner --no-group --exclude='/tools/EldenCenter' \
+            "$REPO_ROOT/" "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit/"
+          run_root chown -R root:wheel "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit"
+          run_root chmod -R u+rwX,go+rX,go-w "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit"
+        fi
+      else
+        # Manually dragged EldenCenter.app in /Applications has user uid (501), which causes
+        # elden-unlockd to reject settings changes as unauthorized; normalize ownership in place.
+        run_root chown -R root:wheel "$APPS_DIR/EldenCenter.app"
+        run_root chmod -R u+rwX,go+rX,go-w "$APPS_DIR/EldenCenter.app"
+      fi
+      if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
+        # shellcheck source=/dev/null
+        source "$SCRIPT_DIR/elden_codesign.sh"
+        local local_sign_id
+        local_sign_id="$(run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_ensure_local_signing_cert" 2>/dev/null | tail -n 1 || true)"
+        if [ -n "$local_sign_id" ] && [ "$local_sign_id" != "-" ]; then
+          run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_seal_sign_status_app '$APPS_DIR/EldenCenter.app' '$local_sign_id'" >/dev/null 2>&1 || true
+          echo "    [固定签名] 已使用本机证书 ($ELDEN_LOCAL_CERT_CN) 密封签名 EldenCenter.app、Helpers 与 BuiltinPlugins"
+        fi
+      fi
+      queue_tcc_refresh_app "$APPS_DIR/EldenCenter.app"
+      run_root rm -f "$RECEIPTS/status.json" "$RECEIPTS/keyboard.json" 2>/dev/null || true
+
+      daemon_src="$(find_artifact "EldenStatus/elden-refreshd" "EldenStatus/build/elden-refreshd" || true)"
+      npu_src="$(find_artifact "EldenStatus/elden-npud" "EldenStatus/build/elden-npud" || true)"
+      plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
+      run_root install -d -m 755 /usr/local/bin
+      if [ -n "${daemon_src:-}" ] && [ -e "$daemon_src" ]; then
+        run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
+        install_system_daemon_btm_safe "org.elden.refreshd" "$plist_src"
+      fi
+      local warmup_src
+      warmup_src="$(find_artifact "EldenStatus/elden-shader-warmup" "EldenStatus/build/elden-shader-warmup" || true)"
+      if [ -n "${warmup_src:-}" ] && [ -e "$warmup_src" ]; then
+        run_root install -o root -g wheel -m 755 "$warmup_src" /usr/local/bin/elden-shader-warmup
+      fi
+      if [ -n "${npu_src:-}" ] && [ -e "$npu_src" ]; then
+        run_root install -o root -g wheel -m 755 "$npu_src" /usr/local/bin/elden-npud
+        install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
+      fi
+      CENTER_INSTALLED_IN_RUN=1
+      echo "    [单 App 就绪] 所有功能已整合至 $APPS_DIR/EldenCenter.app，系统设置仅需为 EldenCenter 授权一次。"
+      ;;
+
     toolbox)
       echo "==> [toolbox] 安装 EldenToolbox.app（独立管理中心与权限设置页，应用级无后台常驻）..."
       local tb_src
@@ -268,8 +567,12 @@ install_tool() {
           return 1
         }
       fi
-      if [ "$tb_src" = "$APPS_DIR/EldenToolbox.app" ]; then return 0; fi
+      if [ "$tb_src" = "$APPS_DIR/EldenToolbox.app" ]; then
+        queue_tcc_refresh_app "$APPS_DIR/EldenToolbox.app"
+        return 0
+      fi
       install_user_app_bundle "$tb_src" "$APPS_DIR/EldenToolbox.app"
+      queue_tcc_refresh_app "$APPS_DIR/EldenToolbox.app"
       echo "    [提示] EldenToolbox.app 已装到 $APPS_DIR/EldenToolbox.app（可随时从启动台打开检查权限与组件）"
       ;;
 
@@ -290,7 +593,88 @@ install_tool() {
       }
       plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
 
+      # Upgrade migration: when installing single-permission microkernel EldenStatus.app (with hosted workers),
+      # reset legacy TCC grants BEFORE deleting old .app bundles (avoids LaunchServices OSStatus -10814 orphans),
+      # then unload legacy LaunchAgents and remove redundant standalone apps while preserving user preferences.
+      if [ "$KEEP_LEGACY_APPS" -eq 0 ] && [ -x "$app_src/Contents/Helpers/elden-kbd-worker" ] && [ "$(uname -s)" = Darwin ]; then
+        local manual_tcc_orphans=()
+        local legacy_found=0
+        if [ -d "$APPS_DIR/EldenStatus.app/Contents/PlugIns/EldenPad.app" ] || [ -d "$APPS_DIR/EldenPad.app" ]; then
+          legacy_found=1
+          echo "    [升级迁移] 清理旧版 EldenPad 权限记录（先于删包，防止孤儿残留）..."
+          if [ "$DRY_RUN" -eq 0 ]; then
+            if ! run_as_user /usr/bin/tccutil reset All org.elden.EldenPad >/dev/null 2>&1; then
+              if ! run_root /usr/bin/tccutil reset All org.elden.EldenPad >/dev/null 2>&1; then
+                manual_tcc_orphans+=("EldenPad (org.elden.EldenPad)")
+              fi
+            fi
+          fi
+        fi
+        if [ -d "$APPS_DIR/EldenKeyboard.app" ] || [ -f "$TARGET_HOME/Library/LaunchAgents/org.elden.EldenKeyboard.plist" ] || [ -f "/Library/LaunchAgents/org.elden.EldenKeyboard.plist" ]; then
+          legacy_found=1
+          echo "    [升级迁移] 清理旧版独立 EldenKeyboard 权限、自启项与冗余程序（保留个人键盘配置）..."
+          if [ "$DRY_RUN" -eq 0 ]; then
+            if [ -d "$APPS_DIR/EldenKeyboard.app" ]; then
+              if ! run_as_user /usr/bin/tccutil reset All org.elden.EldenKeyboard >/dev/null 2>&1; then
+                if ! run_root /usr/bin/tccutil reset All org.elden.EldenKeyboard >/dev/null 2>&1; then
+                  manual_tcc_orphans+=("EldenKeyboard (org.elden.EldenKeyboard)")
+                fi
+              fi
+            fi
+            disable_user_app_agent "org.elden.EldenKeyboard"
+            disable_user_app_agent "org.erhai.osk"
+            disable_user_app_agent "org.erhai.status"
+            run_as_user pkill -x EldenKeyboard 2>/dev/null || true
+            run_as_user pkill -x EldenPad 2>/dev/null || true
+            run_root rm -rf "$APPS_DIR/EldenKeyboard.app" "$APPS_DIR/EldenPad.app" "$APPS_DIR/ErhaiOSK.app" "$APPS_DIR/ErhaiStatus.app"
+          else
+            echo "    [DRY-RUN] tccutil reset All org.elden.EldenKeyboard && rm -rf $APPS_DIR/EldenKeyboard.app $APPS_DIR/EldenPad.app $APPS_DIR/ErhaiOSK.app $APPS_DIR/ErhaiStatus.app"
+          fi
+        fi
+        if [ -d "$APPS_DIR/ErhaiOSK.app" ] || [ -d "$APPS_DIR/ErhaiStatus.app" ]; then
+          legacy_found=1
+          if [ "$DRY_RUN" -eq 0 ]; then
+            [ -d "$APPS_DIR/ErhaiOSK.app" ] && { run_as_user /usr/bin/tccutil reset All org.erhai.osk >/dev/null 2>&1 || true; }
+            [ -d "$APPS_DIR/ErhaiStatus.app" ] && { run_as_user /usr/bin/tccutil reset All org.erhai.status >/dev/null 2>&1 || true; }
+            disable_user_app_agent "org.erhai.osk"
+            disable_user_app_agent "org.erhai.status"
+            run_root rm -rf "$APPS_DIR/ErhaiOSK.app" "$APPS_DIR/ErhaiStatus.app"
+          fi
+        fi
+        if [ "${#manual_tcc_orphans[@]}" -gt 0 ]; then
+          echo "    [强提示] 以下旧权限条目无法自动移除（旧包已提前删除）：${manual_tcc_orphans[*]}"
+          echo "             请打开「系统设置 → 隐私与安全性 → 系统与App保护覆盖」，选中上述旧条目并点击左下角「-」号手动移除（或打开 Elden 工具箱 → 权限与授权 按弹窗指引操作）。"
+        elif [ "$legacy_found" -eq 1 ]; then
+          echo "    [升级迁移] 旧版多余独立组件与旧权限已清理完毕，仅保留单权限宿主 EldenStatus。"
+        fi
+      fi
+
       install_user_app_bundle "$app_src" "$APPS_DIR/EldenStatus.app"
+      if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
+        # Stage 2: anchor EldenStatus.app + Contents/Helpers/* to a stable local certificate when
+        # available (or create one on-device) so future updates never invalidate TCC grants.
+        # shellcheck source=/dev/null
+        source "$SCRIPT_DIR/elden_codesign.sh"
+        local local_sign_id
+        local_sign_id="$(run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_ensure_local_signing_cert" 2>/dev/null | tail -n 1 || true)"
+        if [ -n "$local_sign_id" ] && [ "$local_sign_id" != "-" ]; then
+          run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_seal_sign_status_app '$APPS_DIR/EldenStatus.app' '$local_sign_id'" >/dev/null 2>&1 || true
+          echo "    [固定签名] 已使用本机证书 ($ELDEN_LOCAL_CERT_CN) 密封签名 EldenStatus.app 及其内置 Worker"
+        fi
+      fi
+      queue_tcc_refresh_app "$APPS_DIR/EldenStatus.app"
+      if [ -d "$APPS_DIR/EldenStatus.app/Contents/PlugIns/EldenPad.app" ]; then
+        queue_tcc_refresh_app "$APPS_DIR/EldenStatus.app/Contents/PlugIns/EldenPad.app"
+      fi
+      if [ -x "$APPS_DIR/EldenStatus.app/Contents/Helpers/elden-kbd-worker" ]; then
+        # Avoid duplicate keyboard instances when EldenStatus hosts elden-kbd-worker directly:
+        # bootout AND remove the legacy LaunchAgent plist so it never respawns after reboot.
+        if [ "$DRY_RUN" -eq 0 ]; then
+          disable_user_app_agent "org.elden.EldenKeyboard"
+          run_as_user pkill -x EldenKeyboard 2>/dev/null || true
+        fi
+        echo "    [单权限宿主] 触控板与悬浮键盘已内置托管于 EldenStatus.app，仅需为 EldenStatus 开启一次「系统与App保护覆盖」权限"
+      fi
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
       local warmup_src
@@ -305,6 +689,10 @@ install_tool() {
       ;;
 
     keyboard)
+      if [ "$KEEP_LEGACY_APPS" -eq 0 ] && [ -x "$APPS_DIR/EldenStatus.app/Contents/Helpers/elden-kbd-worker" ]; then
+        echo "==> [keyboard] 悬浮键盘已内置托管于 EldenStatus.app，自动跳过安装冗余独立版 EldenKeyboard.app（如需强制安装请加 --keep-legacy-apps）"
+        return 0
+      fi
       echo "==> [keyboard] 安装 EldenKeyboard.app（应用级）..."
       local kbd_src
       kbd_src="$(find_artifact "EldenKeyboard/EldenKeyboard.app" "EldenKeyboard/build/EldenKeyboard.app")" || {
@@ -312,8 +700,13 @@ install_tool() {
         return 1
       }
       install_user_app_bundle "$kbd_src" "$APPS_DIR/EldenKeyboard.app"
+      queue_tcc_refresh_app "$APPS_DIR/EldenKeyboard.app"
       if [ "$AUTOSTART_MODE" = "on" ]; then
-        write_user_app_agent "org.elden.EldenKeyboard" "$APPS_DIR/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
+        if [ -x "$APPS_DIR/EldenStatus.app/Contents/Helpers/elden-kbd-worker" ]; then
+          echo "    [提示] 悬浮键盘已由 EldenStatus.app 同包托管，跳过重复注册 org.elden.EldenKeyboard 登录自启"
+        else
+          write_user_app_agent "org.elden.EldenKeyboard" "$APPS_DIR/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
+        fi
       else
         echo "    [提示] EldenKeyboard.app 已装到 $APPS_DIR/EldenKeyboard.app（默认不自启，可随时在程序坞或 EldenStatus 菜单中打开）"
       fi
@@ -351,6 +744,23 @@ install_tool() {
         run_root install -o root -g wheel -m 755 "$mi_src" /usr/local/libexec/elden-macho-inventory
       fi
       local files="$REPO_ROOT/scripts/elden-ota-files.txt"
+      if [ ! -f "$files" ]; then
+        echo "ERROR: 找不到 OTA 文件清单: $files" >&2
+        return 1
+      fi
+      local missing_ota=() ota_rel
+      while IFS= read -r ota_rel || [ -n "$ota_rel" ]; do
+        ota_rel="${ota_rel#"${ota_rel%%[![:space:]]*}"}"
+        ota_rel="${ota_rel%"${ota_rel##*[![:space:]]}"}"
+        if [ -z "$ota_rel" ] || [[ "$ota_rel" == \#* ]]; then continue; fi
+        if [ ! -e "$REPO_ROOT/$ota_rel" ]; then
+          missing_ota+=("$ota_rel")
+        fi
+      done < "$files"
+      if [ "${#missing_ota[@]}" -gt 0 ]; then
+        echo "ERROR: 工具箱内置 OTA 清单缺少文件: ${missing_ota[*]}" >&2
+        return 1
+      fi
       run_root install -d -m 755 /opt/elden/repo
       run_root rsync -rltc --exclude=__pycache__ --exclude='*.pyc' --files-from="$files" "$REPO_ROOT/" /opt/elden/repo/
       run_root install -o root -g wheel -m 755 "$REPO_ROOT/scripts/elden-self-update.sh" /usr/local/bin/elden-self-update
@@ -407,9 +817,14 @@ install_tool() {
       run_root rsync -ac --delete "$admin_src/" /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
       run_root chmod -R u+rwX,go+rX,go-w /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
-      run_root rsync -ac --delete "$settings_src/" /Applications/EldenUnlock.app/
-      run_root chown -R root:wheel /Applications/EldenUnlock.app
-      run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
+      if [ "$KEEP_LEGACY_APPS" -eq 1 ] || { [ "$CENTER_INSTALLED_IN_RUN" -eq 0 ] && ! { [ "$DRY_RUN" -eq 0 ] && [ -x "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenUnlock" ]; }; }; then
+        run_root rsync -ac --delete "$settings_src/" /Applications/EldenUnlock.app/
+        run_root chown -R root:wheel /Applications/EldenUnlock.app
+        run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
+        queue_tcc_refresh_app /Applications/EldenUnlock.app
+      else
+        echo "    [单 App 整合] 人脸解锁设置已内置于 EldenCenter.app，跳过安装独立 EldenUnlock.app"
+      fi
       run_root rsync -ac --delete "$bundle_src/" /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root chmod -R 755 /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
@@ -456,15 +871,42 @@ install_tool() {
       ;;
 
     *)
-      echo "ERROR: 未知工具代号 '$item'（合法值: ${ALL_TOOLS[*]} runtime）" >&2
+      echo "ERROR: 未知工具代号 '$item'（合法值: center center-all ${ALL_TOOLS[*]} runtime）" >&2
       return 1
       ;;
   esac
 }
 
+reset_elden_power_sysctls() {
+  # Restore default CPU/GPU/thermal sysctls in case daemon termination bypassed its exit handler.
+  run_root /bin/sh -c 'for kv in \
+    kern.erhai_cpu.thermal_profile=0 \
+    kern.erhai_cpu.all_clusters=0 \
+    kern.erhai_cpu.cap0_khz=0 \
+    kern.erhai_cpu.cap1_khz=0 \
+    kern.erhai_cpu.min0_khz=0 \
+    kern.erhai_cpu.min1_khz=0 \
+    kern.erhai_cpu.down_rate_limit_us=1000 \
+    machdep.sm8750_gpu_min_mhz=0 \
+    machdep.sm8750_gpu_busy_target=750 \
+    machdep.sm8750_gpu_max_mhz=0; do
+    sysctl -w "$kv" >/dev/null 2>&1 || true
+  done'
+}
+
 uninstall_tool() {
   local item="$1"
   case "$item" in
+    center)
+      echo "==> [center] 卸载 EldenCenter.app 与 elden-refreshd / elden-npud（BTM 安全禁用自启）..."
+      disable_user_app_agent "org.elden.EldenCenter"
+      disable_system_daemon "org.elden.refreshd"
+      disable_system_daemon "org.elden.npud"
+      run_root rm -f /usr/local/bin/elden-npud
+      reset_elden_power_sysctls
+      run_root rm -rf "$APPS_DIR/EldenCenter.app"
+      run_root rm -f /usr/local/bin/elden-refreshd /usr/local/bin/elden-shader-warmup
+      ;;
     toolbox)
       echo "==> [toolbox] 卸载 EldenToolbox.app..."
       run_root rm -rf "$APPS_DIR/EldenToolbox.app"
@@ -475,8 +917,7 @@ uninstall_tool() {
       disable_system_daemon "org.elden.refreshd"
       disable_system_daemon "org.elden.npud"
       run_root rm -f /usr/local/bin/elden-npud
-      # Restore default CPU frequency ceilings in case daemon termination bypassed its exit handler.
-      run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
+      reset_elden_power_sysctls
       run_root rm -rf "$APPS_DIR/EldenStatus.app"
       run_root rm -f /usr/local/bin/elden-refreshd /usr/local/bin/elden-shader-warmup
       ;;
@@ -581,6 +1022,23 @@ set_autostart() {
   local mode="$1"  # on | off
   local item="$2"
   case "$item" in
+    center)
+      if [ "$mode" = "on" ]; then
+        write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
+        AUTOSTART_MODE="on"
+        if [ -x /usr/local/bin/elden-refreshd ]; then
+          install_system_daemon_btm_safe "org.elden.refreshd" "$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
+        fi
+        if [ -x /usr/local/bin/elden-npud ]; then
+          install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
+        fi
+      else
+        disable_user_app_agent "org.elden.EldenCenter"
+        disable_system_daemon "org.elden.refreshd"
+        disable_system_daemon "org.elden.npud"
+        reset_elden_power_sysctls
+      fi
+      ;;
     toolbox)
       echo "    [toolbox] EldenToolbox.app 为按需打开的独立管理中心，无后台自启项。"
       ;;
@@ -596,7 +1054,7 @@ set_autostart() {
         disable_user_app_agent "org.elden.EldenStatus"
         disable_system_daemon "org.elden.refreshd"
         disable_system_daemon "org.elden.npud"
-        run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
+        reset_elden_power_sysctls
       fi
       ;;
     keyboard)
@@ -650,6 +1108,12 @@ show_status() {
   echo "=== TB322FC (elden) 配套工具当前安装与自启状态 ==="
   printf "%-10s %-14s %-12s %-18s %s\n" "代号" "层级" "已安装" "开机/登录自启" "主要路径"
   printf "%-10s %-14s %-12s %-18s %s\n" "----" "----" "------" "-------------" "--------"
+
+  local ct_app="否" ct_auto="App:关"
+  [ -d "$APPS_DIR/EldenCenter.app" ] && ct_app="是"
+  [ -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && ct_auto="App:开"
+  [ -f /Library/LaunchDaemons/org.elden.refreshd.plist ] && ct_auto="${ct_auto}/Daemon:开" || ct_auto="${ct_auto}/Daemon:关"
+  printf "%-10s %-14s %-12s %-18s %s\n" "center" "统一单App" "$ct_app" "$ct_auto" "$APPS_DIR/EldenCenter.app + BuiltinPlugins"
 
   local tb_app="否"
   [ -d "$APPS_DIR/EldenToolbox.app" ] && tb_app="是"
@@ -735,6 +1199,10 @@ expand_items() {
     printf '%s\n' "${ALL_TOOLS[@]}"
     return 0
   fi
+  if [ "$raw" = "center-all" ]; then
+    printf '%s\n' "${CENTER_ALL_TOOLS[@]}"
+    return 0
+  fi
   local IFS=','
   for x in $raw; do
     x="$(echo "$x" | tr -d '[:space:]')"
@@ -744,7 +1212,25 @@ expand_items() {
 
 interactive_menu() {
   show_status
-  cat <<'MENU'
+  local has_center=0
+  if find_artifact "EldenCenter/EldenCenter.app" "EldenCenter/build/EldenCenter.app" >/dev/null 2>&1; then
+    has_center=1
+  fi
+  if [ "$has_center" -eq 1 ]; then
+    cat <<'MENU'
+
+请选择操作:
+  1) 推荐一键安装统一单 App 全家桶（EldenCenter.app + 电源键 + OTA + 震动 + 锁屏人脸服务）
+  2) 仅安装统一单 App 基础套件（EldenCenter.app + 电源键 + OTA，不含锁屏插件）
+  3) 自定义选择安装（输入代号，逗号分隔，如: center,powerkey,ota 或 center-all）
+  4) 卸载指定工具或全部卸载
+  5) 单独开启/关闭某工具的开机自启
+  6) 初始化屏幕方向（横屏 90° / 270° 或竖屏 0°，默认不锁定自动旋转）
+  7) 更新指定组件，保留当前自启设置
+  0) 退出
+MENU
+  else
+    cat <<'MENU'
 
 请选择操作:
   1) 推荐一键安装常用 5 件套（toolbox + status + keyboard + powerkey + ota，含安全自启）
@@ -756,10 +1242,25 @@ interactive_menu() {
   7) 更新指定组件，保留当前自启设置
   0) 退出
 MENU
+  fi
   read -r -p "输入序号 [0-7]: " choice
   case "$choice" in
-    1) ACTION="install"; ITEMS_ARG="toolbox,status,keyboard,powerkey,ota" ;;
-    2) ACTION="install"; ITEMS_ARG="all" ;;
+    1)
+      ACTION="install"
+      if [ "$has_center" -eq 1 ]; then
+        ITEMS_ARG="center-all"
+      else
+        ITEMS_ARG="toolbox,status,keyboard,powerkey,ota"
+      fi
+      ;;
+    2)
+      ACTION="install"
+      if [ "$has_center" -eq 1 ]; then
+        ITEMS_ARG="center,powerkey,ota"
+      else
+        ITEMS_ARG="all"
+      fi
+      ;;
     3)
       ACTION="install"
       read -r -p "输入要安装的工具代号（toolbox,status,keyboard,powerkey,ota,haptics,unlock 或 all）: " ITEMS_ARG
@@ -845,8 +1346,46 @@ for item in "${ITEMS[@]}"; do
   esac
 done
 
+if [ "$ACTION" = "install" ] || [ "$ACTION" = "update" ]; then
+  refresh_tcc_csreqs_after_install
+fi
+
 # Resolve the shared login agent once, after both tools are in place, including dry runs.
-if [ "$ACTION" = install ] && { [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; }; then
+if [ "$CENTER_INSTALLED_IN_RUN" -eq 1 ]; then
+  if [ "$ACTION" = install ]; then
+    if [ "$AUTOSTART_MODE" = "off" ]; then
+      echo "    [提示] 已跳过 EldenCenter 登录自启设置。"
+    else
+      write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
+      echo "    [提示] 已为 EldenCenter 开启登录自启（后台驻留菜单栏）。"
+    fi
+  elif [ "$ACTION" = update ]; then
+    if [ "$AUTOSTART_MODE" != "off" ] && [ ! -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && \
+       { [ "$AUTOSTART_MODE" = "on" ] || [ "$CENTER_FIRST_INSTALL" -eq 1 ] || [ "$LEGACY_AUTOSTART_PRESENT" -eq 1 ] || \
+         [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ]; }; then
+      write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
+      echo "    [提示] 已平滑迁移登录自启至 EldenCenter（后台驻留菜单栏）。"
+    elif [ "$CENTER_SELF_UPDATE_UI" -eq 1 ]; then
+      echo "    [就地更新] 保留当前 EldenCenter 管理窗口完成收尾，稍后重新打开应用即可加载新版进程。"
+    elif [ -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && [ "$DRY_RUN" -eq 0 ]; then
+      run_as_user launchctl kickstart -k "gui/${TARGET_UID}/org.elden.EldenCenter" 2>/dev/null || true
+    fi
+  fi
+  if [ "$LEGACY_TOOLBOX_WAS_RUNNING" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
+    echo "    [窗口切换] 正在拉起全新的 EldenCenter 管理中心窗口..."
+    run_as_user /usr/bin/open -a "$APPS_DIR/EldenCenter.app" >/dev/null 2>&1 || true
+  fi
+  if [ "$CENTER_SELF_UPDATE_UI" -eq 0 ] && [ -n "$EXTERNAL_CENTER_SRC" ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
+    echo "    [防双开切换] 正在关闭临时目录旧进程并切到 /Applications/EldenCenter.app..."
+    escaped_ext_src="$(escape_ere "$EXTERNAL_CENTER_SRC")"
+    (
+      sleep 0.4
+      run_as_user pkill -f "^${escaped_ext_src}/Contents/(MacOS|Helpers)/" 2>/dev/null || true
+      sleep 0.3
+      run_as_user /usr/bin/open -a "$APPS_DIR/EldenCenter.app" >/dev/null 2>&1 || true
+    ) >/dev/null 2>&1 &
+  fi
+elif [ "$ACTION" = install ] && { [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; }; then
   if [ "$AUTOSTART_MODE" = "off" ]; then
     echo "    [提示] 已跳过 EldenStatus 登录自启设置。"
   elif [ "$STATUS_INSTALLED_IN_RUN" -eq 0 ] && [ ! -d "$APPS_DIR/EldenStatus.app" ]; then

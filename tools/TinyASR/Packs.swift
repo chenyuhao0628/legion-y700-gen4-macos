@@ -78,19 +78,33 @@ struct SpeechPack: Identifiable {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try data.write(to: url(root), options: .atomic)
     }
-    func fetch(root: URL) async throws {
-        let hosts = ["https://dkaraush.github.io/tinyasr/models/",
+    var downloadURLs: [URL] {
+        let hosts = ["https://elden.0v0.live/downloads/tinyasr/\(sha256)/",
+                     "https://dkaraush.github.io/tinyasr/models/",
                      "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models/"]
-        for host in hosts {
+        return hosts.compactMap { URL(string: $0 + file + ".gz") }
+    }
+    func fetch(root: URL, downloadFile: (URLRequest) async throws -> (URL, URLResponse) = {
+        try await URLSession.shared.download(for: $0)
+    }) async throws {
+        let sources = downloadURLs
+        for source in sources {
+            try Task.checkCancellation()
             do {
-                let (temp, response) = try await URLSession.shared.download(from: URL(string: host + file + ".gz")!)
+                var request = URLRequest(url: source)
+                // Limit idle time on fallback-capable sources, not total transfer time.
+                if source != sources.last { request.timeoutInterval = 15 }
+                let (temp, response) = try await downloadFile(request)
                 defer { try? FileManager.default.removeItem(at: temp) }
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                 try install(temp, root: root)
                 return
             } catch {
                 try Task.checkCancellation()
-                if host == hosts.last { throw error }
+                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                if source == sources.last { throw error }
             }
         }
     }
@@ -126,7 +140,7 @@ struct SpeechPack: Identifiable {
                 }
                 status = "下载完成"
             } catch {
-                status = Task.isCancelled ? "已取消" : "下载失败 · " + error.localizedDescription
+                status = Task.isCancelled || error is CancellationError ? "已取消" : "下载失败 · " + error.localizedDescription
             }
         }
     }

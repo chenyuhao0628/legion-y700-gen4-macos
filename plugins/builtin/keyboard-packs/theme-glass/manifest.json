@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.theme.glass",
+  "name": "液态玻璃",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "默认原生液态玻璃质感，兼顾通透与清晰度。",
+  "kind": "theme_pack",
+  "slot": "keyboard.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

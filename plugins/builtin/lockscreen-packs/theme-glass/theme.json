@@ -1,0 +1,82 @@
+{
+  "id": "org.elden.builtin.lockscreen.theme.glass",
+  "name": "液态玻璃",
+  "description": "默认通透暗色液态玻璃锁屏，自然融入系统壁纸。",
+  "clock_font_design": "rounded",
+  "clock_scale": 1.0,
+  "clock_color": {
+    "r": 1.0,
+    "g": 1.0,
+    "b": 1.0,
+    "a": 1.0
+  },
+  "date_color": {
+    "r": 1.0,
+    "g": 1.0,
+    "b": 1.0,
+    "a": 0.92
+  },
+  "backdrop_dim_opacity": 0.0,
+  "backdrop_tint": {
+    "r": 0.0,
+    "g": 0.0,
+    "b": 0.0,
+    "a": 1.0
+  },
+  "key_shape": "circle",
+  "key_material": "glass",
+  "key_fill": {
+    "r": 0.0,
+    "g": 0.0,
+    "b": 0.0,
+    "a": 0.18
+  },
+  "key_border": {
+    "r": 1.0,
+    "g": 1.0,
+    "b": 1.0,
+    "a": 0.22
+  },
+  "key_text_color": {
+    "r": 1.0,
+    "g": 1.0,
+    "b": 1.0,
+    "a": 1.0
+  },
+  "pattern_node_color": {
+    "r": 1.0,
+    "g": 1.0,
+    "b": 1.0,
+    "a": 0.72
+  },
+  "pattern_active_color": {
+    "r": 1.0,
+    "g": 1.0,
+    "b": 1.0,
+    "a": 0.95
+  },
+  "pattern_line_color": {
+    "r": 1.0,
+    "g": 1.0,
+    "b": 1.0,
+    "a": 0.88
+  },
+  "pattern_error_color": {
+    "r": 1.0,
+    "g": 0.27,
+    "b": 0.23,
+    "a": 0.92
+  },
+  "face_tile_background": {
+    "r": 0.075,
+    "g": 0.067,
+    "b": 0.094,
+    "a": 0.94
+  },
+  "face_accent_color": {
+    "r": 1.0,
+    "g": 1.0,
+    "b": 1.0,
+    "a": 1.0
+  }
+}

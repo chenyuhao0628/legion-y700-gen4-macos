@@ -5,8 +5,10 @@ import Foundation
 enum ToolboxSection: String, CaseIterable, Identifiable {
     case overview
     case permissions
+    case plugins
     case tools
     case diagnostics
+    case hardware
 
     var id: String { rawValue }
 
@@ -14,8 +16,10 @@ enum ToolboxSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "总览与引导"
         case .permissions: return "权限与授权"
+        case .plugins: return "插件管理"
         case .tools: return "组件与自启"
         case .diagnostics: return "系统与排障"
+        case .hardware: return "我的设备"
         }
     }
 
@@ -23,8 +27,10 @@ enum ToolboxSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "square.grid.2x2"
         case .permissions: return "checkmark.shield"
+        case .plugins: return "puzzlepiece.extension"
         case .tools: return "shippingbox"
         case .diagnostics: return "wrench.and.screwdriver"
+        case .hardware: return "ipad"
         }
     }
 }
@@ -119,6 +125,7 @@ struct ToolRecord: Identifiable, Sendable {
     let extras: [String]
     var needsRepair = false
     var catalog: ComponentCatalog?
+    var autostartManagedByHost = false
 }
 
 enum PermissionStatus: String, Sendable, Equatable {
@@ -264,6 +271,47 @@ struct UnlockDaemonSnapshot: Decodable, Sendable {
     let username: String?
 }
 
+enum DeviceIdentityStatus: String, Sendable, Equatable {
+    case present
+    case missing
+    case notApplicable
+}
+
+enum DeviceIdentityInspector {
+    /// Inspect `ioreg -rd1 -c IOPlatformExpertDevice` output without root privileges.
+    /// DarwinLoader only publishes serial-number and mlb-serial-number when EFI/DARWIN/IDENTITY.BIN is valid.
+    static func evaluate(espLeaseReady: Bool, platformExpertOutput: String) -> DeviceIdentityStatus {
+        guard espLeaseReady else { return .notApplicable }
+        let serialPattern = #""IOPlatformSerialNumber"\s*=\s*"([^"]+)""#
+        guard let serialRange = platformExpertOutput.range(of: serialPattern, options: .regularExpression) else {
+            return .missing
+        }
+        let matched = String(platformExpertOutput[serialRange])
+        guard let eqIdx = matched.firstIndex(of: "="),
+              let firstQuote = matched[eqIdx...].firstIndex(of: "\""),
+              let lastQuote = matched.lastIndex(of: "\""),
+              lastQuote > firstQuote else {
+            return .missing
+        }
+        let serial = String(matched[matched.index(after: firstQuote)..<lastQuote])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if serial.count < 8 || serial.caseInsensitiveCompare("Unavailable") == .orderedSame {
+            return .missing
+        }
+
+        let mlbPattern = #""mlb-serial-number"\s*=\s*<[^>]+>"#
+        guard platformExpertOutput.range(of: mlbPattern, options: .regularExpression) != nil else {
+            return .missing
+        }
+        return .present
+    }
+}
+
+enum CenterInstallIssue: Equatable, Sendable {
+    case runningOutsideApplications(path: String)
+    case manuallyDraggedNotRootOwned
+}
+
 struct SystemHealthSnapshot: Sendable {
     let macOSVersion: String
     let sipSummary: String
@@ -274,6 +322,61 @@ struct SystemHealthSnapshot: Sendable {
     let toolkitScriptPath: String?
     let blackboxScriptPath: String?
     let restoreAuthDbPath: String?
+    var deviceIdentity: DeviceIdentityStatus = .notApplicable
+    var identityAutoHealedPendingReboot: Bool = false
+    var ensureIdentityOtaPath: String? = nil
+    var runningBundlePath: String = "/Applications/EldenCenter.app"
+    var centerInstallIssue: CenterInstallIssue? = nil
+}
+
+struct LegacyResidueInfo: Sendable, Equatable {
+    var hostedByStatus: Bool = false
+    var unifiedCenterInstalled: Bool = false
+    var legacyStatusApp: Bool = false
+    var legacyStatusAgent: Bool = false
+    var legacyToolboxApp: Bool = false
+    var legacyUnlockApp: Bool = false
+    var legacyKeyboardApp: Bool = false
+    var legacyKeyboardAgent: Bool = false
+    var legacyKeyboardRunning: Bool = false
+    var legacyPadApp: Bool = false
+    var legacyErhaiApps: [String] = []
+
+    var hasLegacyResidue: Bool {
+        if unifiedCenterInstalled {
+            return legacyStatusApp || legacyStatusAgent || legacyToolboxApp || legacyUnlockApp ||
+                legacyKeyboardApp || legacyKeyboardAgent || legacyKeyboardRunning ||
+                legacyPadApp || !legacyErhaiApps.isEmpty
+        }
+        return hostedByStatus && (legacyKeyboardApp || legacyKeyboardAgent || legacyKeyboardRunning || legacyPadApp || !legacyErhaiApps.isEmpty)
+    }
+
+    var primaryHostName: String {
+        unifiedCenterInstalled ? "EldenCenter" : "EldenStatus"
+    }
+
+    var residueItems: [String] {
+        var items: [String] = []
+        if unifiedCenterInstalled {
+            if legacyStatusApp { items.append("旧版 EldenStatus.app") }
+            if legacyStatusAgent { items.append("旧状态栏自启项") }
+            if legacyToolboxApp { items.append("独立版 EldenToolbox.app") }
+            if legacyUnlockApp { items.append("独立版 EldenUnlock.app") }
+        }
+        if legacyKeyboardApp { items.append("独立版 EldenKeyboard.app") }
+        if legacyKeyboardAgent { items.append("旧键盘开机自启项") }
+        if legacyKeyboardRunning { items.append("后台运行中的旧键盘进程") }
+        if legacyPadApp { items.append("独立版/旧嵌套 EldenPad.app") }
+        items.append(contentsOf: legacyErhaiApps)
+        return items
+    }
+}
+
+struct LegacyCleanupResult: Sendable, Equatable {
+    let ok: Bool
+    let cleanedItems: [String]
+    let manualTccRemovals: [String]
+    let message: String
 }
 
 struct ToolboxSnapshot: Sendable {
@@ -282,6 +385,7 @@ struct ToolboxSnapshot: Sendable {
     let permissions: [PermissionItem]
     let unlockStatus: UnlockDaemonSnapshot?
     let system: SystemHealthSnapshot
+    var legacyResidue: LegacyResidueInfo = LegacyResidueInfo()
 
     var installedCount: Int { tools.filter(\.installed).count }
     var runningCount: Int { tools.filter(\.running).count }
@@ -301,11 +405,14 @@ struct ToolboxSnapshot: Sendable {
 }
 
 struct PermissionEvaluationInput: Sendable {
+    var centerAppInstalled: Bool = false
     var keyboardInstalled: Bool = false
+    var keyboardHostedByStatus: Bool = false
     var keyboardProbe: AppPermissionProbe?
     var statusInstalled: Bool = false
     var statusProbe: AppPermissionProbe?
     var padInstalled: Bool = false
+    var padHostedByStatus: Bool = false
     var padProbe: AppPermissionProbe?
     var unlockInstalled: Bool = false
     var unlockPluginInstalled: Bool = false
@@ -345,17 +452,63 @@ enum PermissionEvaluator {
     static func evaluate(_ input: PermissionEvaluationInput) -> [PermissionItem] {
         var items: [PermissionItem] = []
 
-        // 1. EldenKeyboard Accessibility & PostEvent
+        let hostAppName = input.centerAppInstalled ? "EldenCenter" : "EldenStatus"
+        let hostAppPath = input.centerAppInstalled ? "/Applications/EldenCenter.app" : "/Applications/EldenStatus.app"
+        let hostBundleId = input.centerAppInstalled ? "org.elden.EldenCenter" : "org.elden.EldenStatus"
+        let hostToolTitle = input.centerAppInstalled ? "EldenCenter（统一主应用）" : "状态中心（统一宿主）"
+
+        // 0. Unified Microkernel Host Accessibility (when EldenCenter or EldenStatus hosts pad/keyboard workers)
+        if input.statusInstalled && (input.padHostedByStatus || input.keyboardHostedByStatus) {
+            var hostedNames: [String] = []
+            if input.keyboardHostedByStatus { hostedNames.append("悬浮键盘") }
+            if input.padHostedByStatus { hostedNames.append("触控板") }
+            if input.centerAppInstalled { hostedNames.append("全部插件") }
+            let impactText = "一次授权即可驱动状态栏、" + hostedNames.joined(separator: "与")
+            if let p = input.statusProbe, let ax = p.axTrusted, let post = p.postEvent {
+                items.append(PermissionItem(
+                    id: "status_accessibility",
+                    category: .privacy,
+                    toolName: hostToolTitle,
+                    title: "系统与App保护覆盖",
+                    status: (ax && post) ? .granted : .missing,
+                    required: true,
+                    impact: impactText,
+                    howToFix: "隐私与安全性 → 系统与App保护覆盖（仅需开启 \(hostAppName)）",
+                    target: .accessibility,
+                    revealPath: hostAppPath,
+                    tccResetService: "Accessibility",
+                    tccResetBundleId: hostBundleId
+                ))
+            } else {
+                items.append(PermissionItem(
+                    id: "status_accessibility",
+                    category: .privacy,
+                    toolName: hostToolTitle,
+                    title: "系统与App保护覆盖",
+                    status: .unknown,
+                    required: true,
+                    impact: impactText,
+                    howToFix: "隐私与安全性 → 系统与App保护覆盖（仅需开启 \(hostAppName)）",
+                    target: .accessibility,
+                    revealPath: hostAppPath,
+                    tccResetService: "Accessibility",
+                    tccResetBundleId: hostBundleId
+                ))
+            }
+        }
+
+        // 1. Standalone EldenKeyboard Accessibility & PostEvent (legacy layout only)
+        if !input.keyboardHostedByStatus {
         if !input.keyboardInstalled {
             items.append(PermissionItem(
                 id: "kb_accessibility",
                 category: .privacy,
                 toolName: "悬浮键盘",
-                title: "辅助功能",
+                title: "系统与App保护覆盖",
                 status: .notInstalled,
                 required: true,
                 impact: "聚焦自动弹出与拼音输入",
-                howToFix: "隐私与安全性 → 辅助功能",
+                howToFix: "隐私与安全性 → 系统与App保护覆盖",
                 target: .accessibility,
                 revealPath: nil
             ))
@@ -365,11 +518,11 @@ enum PermissionEvaluator {
                 id: "kb_accessibility",
                 category: .privacy,
                 toolName: "悬浮键盘",
-                title: "辅助功能",
+                title: "系统与App保护覆盖",
                 status: ok ? .granted : .missing,
                 required: true,
                 impact: "聚焦自动弹出与拼音输入",
-                howToFix: "隐私与安全性 → 辅助功能",
+                howToFix: "隐私与安全性 → 系统与App保护覆盖",
                 target: .keyboardRequestAccessibility,
                 revealPath: "/Applications/EldenKeyboard.app",
                 tccResetService: "Accessibility",
@@ -380,30 +533,32 @@ enum PermissionEvaluator {
                 id: "kb_accessibility",
                 category: .privacy,
                 toolName: "悬浮键盘",
-                title: "辅助功能",
+                title: "系统与App保护覆盖",
                 status: .unknown,
                 required: true,
                 impact: "聚焦自动弹出与拼音输入",
-                howToFix: "隐私与安全性 → 辅助功能",
+                howToFix: "隐私与安全性 → 系统与App保护覆盖",
                 target: .accessibility,
                 revealPath: "/Applications/EldenKeyboard.app",
                 tccResetService: "Accessibility",
                 tccResetBundleId: "org.elden.EldenKeyboard"
             ))
         }
+        }
 
-        // 2. EldenPad (embedded inside EldenStatus) Accessibility / PostEvent
+        // 2. Standalone EldenPad Accessibility / PostEvent (legacy nested .app layout only)
+        if !input.padHostedByStatus {
         let padPath = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
         if !input.padInstalled {
             items.append(PermissionItem(
                 id: "pad_post_event",
                 category: .privacy,
                 toolName: "虚拟触控板",
-                title: "辅助功能",
+                title: "系统与App保护覆盖",
                 status: .notInstalled,
                 required: false,
                 impact: "触控板指针移动与滚轮",
-                howToFix: "隐私与安全性 → 辅助功能",
+                howToFix: "隐私与安全性 → 系统与App保护覆盖",
                 target: .accessibility,
                 revealPath: nil
             ))
@@ -412,11 +567,11 @@ enum PermissionEvaluator {
                 id: "pad_post_event",
                 category: .privacy,
                 toolName: "虚拟触控板",
-                title: "辅助功能",
+                title: "系统与App保护覆盖",
                 status: post ? .granted : .missing,
                 required: true,
                 impact: "触控板指针移动与滚轮",
-                howToFix: "隐私与安全性 → 辅助功能",
+                howToFix: "隐私与安全性 → 系统与App保护覆盖",
                 target: .accessibility,
                 revealPath: padPath,
                 tccResetService: "Accessibility",
@@ -427,37 +582,38 @@ enum PermissionEvaluator {
                 id: "pad_post_event",
                 category: .privacy,
                 toolName: "虚拟触控板",
-                title: "辅助功能",
+                title: "系统与App保护覆盖",
                 status: .unknown,
                 required: true,
                 impact: "触控板指针移动与滚轮",
-                howToFix: "隐私与安全性 → 辅助功能",
+                howToFix: "隐私与安全性 → 系统与App保护覆盖",
                 target: .accessibility,
                 revealPath: padPath,
                 tccResetService: "Accessibility",
                 tccResetBundleId: "org.elden.EldenPad"
             ))
         }
+        }
 
-        // 3. EldenStatus Input Monitoring (global Ctrl+Cmd+Q lock monitor)
+        // 3. Host Input Monitoring (global Ctrl+Cmd+Q lock monitor)
         if input.statusInstalled {
             if let p = input.statusProbe, let listen = p.listenEvent {
                 items.append(PermissionItem(
                     id: "status_input_monitoring",
                     category: .privacy,
-                    toolName: "状态中心",
+                    toolName: hostAppName,
                     title: "输入监控",
                     status: listen ? .granted : .optional,
                     required: false,
                     impact: "外接键盘 Ctrl+Cmd+Q 快捷锁屏",
                     howToFix: "隐私与安全性 → 输入监控",
                     target: .inputMonitoring,
-                    revealPath: "/Applications/EldenStatus.app",
+                    revealPath: hostAppPath,
                     tccResetService: "ListenEvent",
-                    tccResetBundleId: "org.elden.EldenStatus"
+                    tccResetBundleId: hostBundleId
                 ))
             }
-            // 4. EldenStatus Automation (System Events shutdown/reboot dialog)
+            // 4. Host Automation (System Events shutdown/reboot dialog)
             if let p = input.statusProbe, let auto = p.automation {
                 let st: PermissionStatus
                 switch auto {
@@ -469,16 +625,16 @@ enum PermissionEvaluator {
                 items.append(PermissionItem(
                     id: "status_automation",
                     category: .privacy,
-                    toolName: "状态中心",
+                    toolName: hostAppName,
                     title: "自动化",
                     status: st,
                     required: st == .missing,
                     impact: "菜单栏关机与重启确认窗",
                     howToFix: "隐私与安全性 → 自动化",
                     target: .automation,
-                    revealPath: "/Applications/EldenStatus.app",
+                    revealPath: hostAppPath,
                     tccResetService: "AppleEvents",
-                    tccResetBundleId: "org.elden.EldenStatus"
+                    tccResetBundleId: hostBundleId
                 ))
             }
         }
@@ -514,6 +670,7 @@ enum PermissionEvaluator {
         }
 
         // 6. System Feature: EldenUnlock LoginWindow AuthDB Takeover
+        let unlockRevealPath = input.centerAppInstalled ? "/Applications/EldenCenter.app" : "/Applications/EldenUnlock.app"
         if !input.unlockInstalled && !input.unlockPluginInstalled {
             items.append(PermissionItem(
                 id: "unlock_authdb",
@@ -538,7 +695,7 @@ enum PermissionEvaluator {
                 impact: "启动 elden-unlockd 服务",
                 howToFix: "通用 → 登录项与扩展",
                 target: .loginItems,
-                revealPath: "/Applications/EldenUnlock.app"
+                revealPath: unlockRevealPath
             ))
         } else if let u = input.unlockStatus {
             let hasSecret = (u.pinEnabled == true) || (u.patternEnabled == true)
@@ -552,7 +709,7 @@ enum PermissionEvaluator {
                 impact: u.authdbEnabled == true ? "已接管锁屏与开机登录" : (hasSecret ? "开启后替代原生锁屏" : "设置数字或手势密码并接管锁屏"),
                 howToFix: "解锁设置",
                 target: .unlockApp,
-                revealPath: "/Applications/EldenUnlock.app"
+                revealPath: unlockRevealPath
             ))
 
             // 7. Face Unlock Status (if Face component installed)
@@ -568,7 +725,7 @@ enum PermissionEvaluator {
                     impact: enrolled ? (u.faceReady == true ? "唤醒前摄自动解锁" : "已录入，锁屏画一次手势激活") : "录入人脸用于唤醒解锁",
                     howToFix: "解锁设置",
                     target: .unlockApp,
-                    revealPath: "/Applications/EldenUnlock.app"
+                    revealPath: unlockRevealPath
                 ))
             }
 

@@ -1,0 +1,82 @@
+{
+  "id": "org.elden.builtin.lockscreen.theme.deep_dark",
+  "name": "深邃暗黑",
+  "description": "低眩光深色遮罩与圆角方块实体按键，适合夜间解锁。",
+  "clock_font_design": "monospaced",
+  "clock_scale": 0.96,
+  "clock_color": {
+    "r": 0.92,
+    "g": 0.95,
+    "b": 1.0,
+    "a": 0.96
+  },
+  "date_color": {
+    "r": 0.66,
+    "g": 0.74,
+    "b": 0.86,
+    "a": 0.9
+  },
+  "backdrop_dim_opacity": 0.58,
+  "backdrop_tint": {
+    "r": 0.02,
+    "g": 0.03,
+    "b": 0.05,
+    "a": 1.0
+  },
+  "key_shape": "rounded_square",
+  "key_material": "solid",
+  "key_fill": {
+    "r": 0.12,
+    "g": 0.14,
+    "b": 0.18,
+    "a": 0.92
+  },
+  "key_border": {
+    "r": 0.36,
+    "g": 0.44,
+    "b": 0.58,
+    "a": 0.36
+  },
+  "key_text_color": {
+    "r": 0.92,
+    "g": 0.95,
+    "b": 1.0,
+    "a": 0.98
+  },
+  "pattern_node_color": {
+    "r": 0.52,
+    "g": 0.64,
+    "b": 0.82,
+    "a": 0.78
+  },
+  "pattern_active_color": {
+    "r": 0.25,
+    "g": 0.68,
+    "b": 1.0,
+    "a": 0.96
+  },
+  "pattern_line_color": {
+    "r": 0.25,
+    "g": 0.68,
+    "b": 1.0,
+    "a": 0.9
+  },
+  "pattern_error_color": {
+    "r": 1.0,
+    "g": 0.3,
+    "b": 0.26,
+    "a": 0.96
+  },
+  "face_tile_background": {
+    "r": 0.05,
+    "g": 0.06,
+    "b": 0.09,
+    "a": 0.96
+  },
+  "face_accent_color": {
+    "r": 0.25,
+    "g": 0.68,
+    "b": 1.0,
+    "a": 1.0
+  }
+}

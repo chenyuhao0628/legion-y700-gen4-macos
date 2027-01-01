@@ -16,6 +16,13 @@
 #include "cJSON.h"
 #include "ui.h"
 
+#define ELDEN_STR_HELPER(x) #x
+#define ELDEN_STR(x) ELDEN_STR_HELPER(x)
+#ifndef ELDEN_UI_SRC_SHA256
+#define ELDEN_UI_SRC_SHA256 untracked
+#endif
+static const char ELDEN_UI_BUILD_STAMP[] = "ELDEN_UI_SRC_SHA256=" ELDEN_STR(ELDEN_UI_SRC_SHA256);
+
 #ifdef ERHAI_UI_DEVICE
 #include <linux/kd.h>
 #include <sys/ioctl.h>
@@ -243,7 +250,7 @@ static void headless_init(void)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: erhai-installer-ui [--headless] [--lang zh|en] [--font FILE]\n");
+    fprintf(stderr, "usage: erhai-installer-ui [--headless] [--lang zh|en] [--font FILE] [--version]\n");
     exit(2);
 }
 
@@ -257,6 +264,10 @@ int main(int argc, char **argv)
             lang = argv[++i];
         else if (!strcmp(argv[i], "--font") && i + 1 < argc)
             font = argv[++i];
+        else if (!strcmp(argv[i], "--version")) {
+            puts(ELDEN_UI_BUILD_STAMP);
+            return 0;
+        }
         else
             usage();
     }

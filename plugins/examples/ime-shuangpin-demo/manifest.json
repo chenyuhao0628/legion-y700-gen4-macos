@@ -1,0 +1,15 @@
+{
+  "api_version": 2,
+  "id": "com.elden.example.ime-shuangpin-demo",
+  "name": "小鹤双拼示例引擎 (Python)",
+  "version": "1.0.0",
+  "author": "Elden Community",
+  "description": "演示 Protocol v2.1 slot.keyboard.ime 输入法候选引擎插槽：通过 Broker 接收非密码按键串并返回双拼候选词（密码框物理隔离不透传）。",
+  "kind": "slot_provider",
+  "slot": "slot.keyboard.ime",
+  "entrypoint": "plugin.py",
+  "capabilities": [
+    "ime.compose"
+  ],
+  "min_host_version": "3.1.0"
+}

@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.trackpad.theme.default",
+  "name": "默认触控波纹",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "官方标准轻透触控板外观与柔和反馈波纹。",
+  "kind": "theme_pack",
+  "slot": "trackpad.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

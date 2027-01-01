@@ -35,6 +35,12 @@ highlights = [
   { summary = "防止休眠唤醒后重复切换登录会话，修复锁屏接管失败与黑屏问题", ref = "#30" },
   { summary = "支持 TinyASR 离线语音输入、多语言模型下载及中英文自动识别", ref = "#66" },
   { summary = "feat(updates): 支持公益站镜像下载、失败换源确认及客户端并发限制", ref = "#68" },
+  { summary = "test(tinyasr): 修复 macos-tools 中听写生命周期测试偶发失败", ref = "#89" },
+  { summary = "feat(device): 增加安装诊断、硬件标识与 Elden 设备管理", ref = "#75" },
+  { summary = "fix(keyboard): 修复 EldenKeyboard 按键音引擎持续占用音频输出导致息屏无法自动休眠", ref = "#84" },
+  { summary = "按渠道和版本标签匹配官网镜像与配套工具（#105）", ref = "#105" },
+  { summary = "feat(gpu): 移植 TurnipMetal 1.2.0，修复 Adreno 830 唤醒与休眠带宽处理", ref = "#127" },
+  { summary = "feat(center): 为 TinyASR 离线语音模型和官方插件商店接入官网镜像源", ref = "#129" },
 ]
 
 [[contributors]]
@@ -67,6 +73,9 @@ github = "LolveyRuby"
 roles = ["code"]
 highlights = [
   { summary = "外接实体键盘时暂停触控键盘自动弹出", ref = "#22" },
+  { summary = "feat(keyboard): 支持双拇指分体布局，统一布局切换并改进焦点显隐", ref = "#102" },
+  { summary = "feat(touch): opt in to NT36536 double-tap display wake on stable Elden", ref = "#115" },
+  { summary = "fix(keyboard): 按布局和横竖屏独立记忆键盘位置与大小", ref = "#116" },
 ]
 
 [[contributors]]
@@ -89,4 +98,45 @@ roles = ["code"]
 highlights = [
   { summary = "安装应用包时剥离构建机遗留的属主信息，并将属主设为目标用户", ref = "#56" },
   { summary = "perf(status,bench): admit eco touch boost floors, add Liquid Glass warmup stage, and fluidity benchmark", ref = "#73" },
+  { summary = "fix(screensharing,diag): add auto-login ScreensharingAgent check/heal helper and blackbox audit (#27)", ref = "#72" },
+  { summary = "fix(bench): avoid invoking macOS /usr/bin/python3 CLT stub", ref = "#78" },
+  { summary = "feat(picker): add opt-in minimal B&W theme, persistent settings sheet, and SCM EDL action", ref = "#58" },
+  { summary = "feat(pad): fix four-way rotation gestures, drag release, and multi-display isolation (#36)", ref = "#71" },
+  { summary = "fix(keyboard): add dismissed-input re-tap, dual-stage focus probe, and cold-boot unlock recovery", ref = "#81" },
+  { summary = "feat(dpu): add external VIG2/VIG3 QSEED4 scaling and optional NV12 scanout (#38)", ref = "#94" },
+  { summary = "fix(platform): dynamically report full physical DRAM size (12GB/16GB/24GB) via hw.memsize", ref = "#82" },
+  { summary = "feat(display): expand UBWC 5.0-safe HiDPI/1x modes and shorten About product name", ref = "#79" },
+  { summary = "feat(status,diag): add Wi-Fi low-latency toggle and LoginWindow VirtualDisplay deadlock guard (Pitfall #157)", ref = "#57" },
+  { summary = "perf(wifi): lower DP MSI coalescing, double TX ring/BSD queue, and add traffic-aware bgscan control", ref = "#80" },
+  { summary = "feat(usb,power): support dual USB-C concurrent charging and short-edge device mode", ref = "#91" },
+]
+
+[[contributors]]
+github = "keanrain"
+roles = ["code"]
+highlights = [
+  { summary = "feat(picker,multiboot): support [ui] rotation = 90 | 270 for 3K touch boot picker", ref = "#61" },
+]
+
+[[contributors]]
+name = "17691065702.love"
+roles = ["hw-test", "docs"]
+highlights = [
+  { summary = "完成 TB322FC 机内安装器 Apple ID 登录失败根因定位与真机修复验证（Pitfall #158），并完成两轮 Apple 生态（iCloud、钥匙串、AirDrop、IDS/BAA 边界）真机联调取证", ref = "" },
+]
+
+[[contributors]]
+github = "ssigpoy"
+roles = ["code"]
+highlights = [
+  { summary = "fix(pad): fallback external display lookup when WindowServer remaps IOMFBUUID", ref = "#77" },
+  { summary = "fix(pad): fix EldenCenter host check, external mirror master direction, and mirrored trackpad sensitivity", ref = "#120" },
+  { summary = "feat(keyboard): add opt-in touch/centered layouts, symbol sidebar, customizable toolbars, and visual settings", ref = "#126" },
+]
+
+[[contributors]]
+github = "BlissBabel"
+roles = ["code"]
+highlights = [
+  { summary = "新增可选桌面手势、显示缩放和横屏双系统开机主题", ref = "#128" },
 ]

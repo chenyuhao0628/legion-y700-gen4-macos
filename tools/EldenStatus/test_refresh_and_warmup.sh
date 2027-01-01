@@ -228,9 +228,9 @@ do {
     var r = ThermalReading()
     r.validState = true
     r.skinC = 36
-    r.xoC = 50
+    r.xoC = 62
     assert(tracker.update(r, now: 0) == .hot)
-    r.xoC = 40
+    r.xoC = 45
     assert(tracker.update(r, now: 2) == .hot)
     assert(tracker.update(ThermalReading(), now: 12) == .hot)
     assert(tracker.update(r, now: 14) == .hot)

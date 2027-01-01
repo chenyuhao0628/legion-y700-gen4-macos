@@ -87,30 +87,35 @@ struct EldenPinDigitKey: View {
     let letters: String
     let diameter: CGFloat
     let disabled: Bool
+    var theme: LockscreenThemeSpec = .glass
     let onTouchDown: () -> Void
 
     @State private var isPressed = false
 
     var body: some View {
+        let shapeRadius: CGFloat = theme.isRoundedSquareKeys ? diameter * 0.24 : diameter * 0.5
+        let keyColor = theme.keyTextColor.swiftUIColor
+        let baseFill = isPressed ? keyColor.opacity(0.28) : (theme.keyMaterial == "solid" ? theme.keyFill.swiftUIColor : Color.clear)
+        let shape = RoundedRectangle(cornerRadius: shapeRadius, style: .continuous)
         VStack(spacing: 1) {
             Text(digit)
-                .font(.system(size: diameter * 0.40, weight: .regular, design: .rounded))
-                .foregroundStyle(.white)
+                .font(.system(size: diameter * 0.40, weight: .regular, design: theme.resolvedFontDesign))
+                .foregroundStyle(keyColor)
                 .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
             if !letters.isEmpty {
                 Text(letters)
-                    .font(.system(size: max(9, diameter * 0.125), weight: .semibold, design: .rounded))
+                    .font(.system(size: max(9, diameter * 0.125), weight: .semibold, design: theme.resolvedFontDesign))
                     .tracking(1.2)
-                    .foregroundStyle(.white.opacity(0.68))
+                    .foregroundStyle(keyColor.opacity(0.68))
             }
         }
         .frame(width: diameter, height: diameter)
-        .background(Circle().fill(isPressed ? Color.white.opacity(0.28) : Color.clear))
-        .contentShape(Circle())
-        .glassEffect(.clear.tint(.black.opacity(0.18)).interactive(), in: Circle())
+        .background(shape.fill(baseFill))
+        .contentShape(shape)
+        .glassEffect(.clear.tint(theme.keyFill.swiftUIColor).interactive(), in: shape)
         .overlay(
-            Circle().strokeBorder(
-                Color.white.opacity(isPressed ? 0.65 : 0.22),
+            shape.strokeBorder(
+                isPressed ? keyColor.opacity(0.65) : theme.keyBorder.swiftUIColor,
                 lineWidth: isPressed ? 1.5 : 0.75
             )
         )
@@ -249,6 +254,7 @@ struct EldenUnlockRootView: View {
     @State private var nativePassword: String = ""
     @State private var isVerifying: Bool = false
     @State private var isUnlocked: Bool = false
+    @State private var lockTheme: LockscreenThemeSpec = .glass
     @State private var isErrorState: Bool = false
     @State private var shakeTrigger: CGFloat = 0
     @State private var bannerMessage: String = ""
@@ -550,6 +556,11 @@ struct EldenUnlockRootView: View {
 
             ZStack {
                 EldenLockBackdrop()
+                if lockTheme.clampedBackdropDim > 0 {
+                    lockTheme.backdropTint.swiftUIColor.opacity(lockTheme.clampedBackdropDim)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
                 Group {
                     if isLandscape {
                         landscapeLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
@@ -565,7 +576,7 @@ struct EldenUnlockRootView: View {
                 if mode == .pattern && !forceNative &&
                     (faceScanning || faceResultAt != nil) {
                     EldenFaceIndicator(side: indicatorSide(geo.size), inset: indicatorInset(geo.size),
-                                       resultAt: faceResultAt, matched: faceMatched)
+                                       resultAt: faceResultAt, matched: faceMatched, theme: lockTheme)
                         .padding(.top, indicatorInset(geo.size))
                         .opacity(leaving ? 0 : 1)
                         .allowsHitTesting(false)
@@ -574,6 +585,7 @@ struct EldenUnlockRootView: View {
         }
         .ignoresSafeArea()
         .onAppear {
+            lockTheme = LockscreenThemeLoader.load(username: status.username)
             if status.faceEnrolled && !status.faceReady { faceInfo = "请先画一次图案以启用人脸解锁" }
             watchingFace = true
             wakeForFace()
@@ -640,14 +652,14 @@ struct EldenUnlockRootView: View {
     private func clockHeader(compact: Bool) -> some View {
         VStack(spacing: compact ? 6 : 8) {
             Text(dateFormatter.string(from: now))
-                .font(.system(size: compact ? 18 : 20, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white.opacity(0.92))
+                .font(.system(size: compact ? 18 : 20, weight: .semibold, design: lockTheme.resolvedFontDesign))
+                .foregroundStyle(lockTheme.dateColor.swiftUIColor)
                 .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
 
             Text(timeFormatter.string(from: now))
-                .font(.system(size: compact ? 70 : 84, weight: .bold, design: .rounded))
+                .font(.system(size: (compact ? 70 : 84) * lockTheme.clampedClockScale, weight: .bold, design: lockTheme.resolvedFontDesign))
                 .monospacedDigit()
-                .foregroundStyle(.white)
+                .foregroundStyle(lockTheme.clockColor.swiftUIColor)
                 .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
 
             HStack(spacing: 8) {
@@ -740,7 +752,8 @@ struct EldenUnlockRootView: View {
                             let item = rows[r][c]
                             EldenPinDigitKey(
                                 digit: item.0, letters: item.1, diameter: btnDia,
-                                disabled: isVerifying || cooldownSec > 0 || forceNative
+                                disabled: isVerifying || cooldownSec > 0 || forceNative,
+                                theme: lockTheme
                             ) { handleDigit(item.0) }
                         }
                     }
@@ -756,7 +769,8 @@ struct EldenUnlockRootView: View {
                     }
                     EldenPinDigitKey(
                         digit: "0", letters: "", diameter: btnDia,
-                        disabled: isVerifying || cooldownSec > 0 || forceNative
+                        disabled: isVerifying || cooldownSec > 0 || forceNative,
+                        theme: lockTheme
                     ) { handleDigit("0") }
                     iconCircleKey(symbol: "delete.left", diameter: btnDia) {
                         if !enteredPin.isEmpty { enteredPin.removeLast() }
@@ -801,6 +815,7 @@ struct EldenUnlockRootView: View {
                 hideTrail: hidePattern,
                 isDisabled: isVerifying || cooldownSec > 0 || forceNative,
                 isError: isErrorState,
+                theme: lockTheme,
                 onBegin: { cancelFace() }
             ) { nodes in submitPattern(nodes) }
             .padding(14)

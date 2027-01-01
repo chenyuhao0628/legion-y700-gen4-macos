@@ -20,9 +20,9 @@ baseline_method = "GitHub API (repos/pulls/issues/contents) + upstream README/PR
 macos_repo = "legion-y700-gen4-macos"
 macos_repo_url = "https://github.com/chenyuhao0628/legion-y700-gen4-macos"
 upstream_repo = "yzddmr6/onepluspad-2pro-macos"
-upstream_pin = "4c19514fc7847b5dd0d81e6828c0347e28923fb3"
-upstream_pin_tag = "v1.0.0"
-macos_patch_series = "patches/v1.0.0-elden"
+upstream_pin = "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0"
+upstream_pin_tag = "v1.1.0"
+macos_patch_series = "patches/v1.1.0-elden"
 linux_repo = "xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux"
 linux_report_dir = "kernel/virtualization/archive/20261219-reports-old"
 linux_decision_date = "2026-10-25"
@@ -186,7 +186,7 @@ limits = [
 # ---------------------------------------------------------------------------
 [port]
 board_manifest = "boards/elden/modules.toml"
-patch_series = "patches/v1.0.0-elden/series"
+patch_series = "patches/v1.1.0-elden/series"
 required_reuse = [
   "drivers/soc/virt/Sm8750Gunyah.cpp",
   "drivers/soc/virt/GunyahAbi.h",
@@ -322,9 +322,9 @@ url = "https://github.com/quic/gunyah-resource-manager"
 
 # codeload tarball for elden.upstream_pin, before applying the elden patch series.
 [experimental_port]
-archive_sha256 = "ac06b07c2e76c954e1ebc8f2f6c29b1cfc091332f5258296e90da3c568462aab"
-kernel_release = "v1.0.0-elden"
-kernel_archive_sha256 = "d35c05e2d411ce39c5ded84bed2477c8e271b1ebc9cc58bd8acad4ed3f9dcd9f"
+archive_sha256 = "4ff0c3b69dec3031008b71ce72a4c09a346b7bf24bd869350406a9653400b9bc"
+kernel_release = "v1.1.2-elden"
+kernel_archive_sha256 = "f77c46f9581f851296cc0706c845cc01b0ff088ba5ed56ffad93ad779e831096"
 guest_linux_url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.196.tar.xz"
 guest_linux_sha256 = "b344a808ebdd09b5fe3395c21f26b11db7579f3d424e2688e49b75d93d202e5c"
 guest_image_sha256 = "a164b335f407b762d4aa1beba8a0e7df125fa808620d8e52e9ade4fb63aa0e81"

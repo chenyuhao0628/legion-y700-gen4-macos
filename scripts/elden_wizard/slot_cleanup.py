@@ -269,8 +269,10 @@ def _partition_info(
     owners = [s for s in SLOTS if roots[s] == number]
     owner = owners[0] if len(owners) == 1 else None
     protected = ""
-    if (type_guid in (gpt.GUID_EFI_SYSTEM, gpt.GUID_MACOS_NVRAM,
-                      uuid.UUID(GUID_ANDROID_USERDATA), uuid.UUID(GUID_MS_RESERVED))
+    if name == "shared_data" and type_guid == gpt.GUID_MS_BASIC_DATA:
+        protected = "旧版 0700 共享分区（请回首页点「修复旧版共享盘」无损修正类型，无需删除）"
+    elif (type_guid in (gpt.GUID_EFI_SYSTEM, gpt.GUID_MACOS_NVRAM,
+                        uuid.UUID(GUID_ANDROID_USERDATA), uuid.UUID(GUID_MS_RESERVED))
             or re.search(r"(^|[_-])(shared|share|userdata|metadata|super|persist|esp|nvram|efi)([_-]|$)", name, re.I)):
         protected = "共享或基础分区"
     elif type_guid == gpt.GUID_APPLE_APFS or name.lower() == "macos":
@@ -318,8 +320,10 @@ def inspect_backup(folder: Path) -> dict:
     reason = ""
     if not current:
         reason = "当前槽位不明确，保留引导"
-    elif status[f"boot_{current}"]["unbootable"] or not status[f"boot_{current}"]["successful"]:
-        reason = "请先用要保留的系统成功启动一次，再重新检测。"
+    elif status[f"boot_{current}"]["unbootable"]:
+        reason = "当前激活槽已标记为不可启动，为保留回退通道暂不清空备用槽引导（下方独立额外分区仍可按需移除）"
+    elif not status[f"boot_{current}"]["successful"]:
+        reason = "当前激活槽尚未记录安卓启动成功，为保留回退通道暂不清空备用槽引导（下方独立额外分区仍可按需移除）"
     elif kinds[current] in ("empty", "invalid", "elden_installer"):
         reason = "当前槽引导待确认，保留引导"
 

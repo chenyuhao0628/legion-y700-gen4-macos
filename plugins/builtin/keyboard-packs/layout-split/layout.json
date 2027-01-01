@@ -1,0 +1,9 @@
+{
+  "id": "org.elden.builtin.keyboard.layout.split",
+  "name": "分体双手拇指",
+  "description": "左右独立分体键盘，适合双手握持平板拇指输入。",
+  "presentation": "split",
+  "mapped_boards": [
+    "双拇指分体键盘"
+  ]
+}

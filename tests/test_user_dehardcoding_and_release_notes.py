@@ -320,8 +320,39 @@ class TestRealUserDehardcodingAndReleaseNotes(unittest.TestCase):
         self.assertIn("sm8750-gpu-mem-ws-reserve-mib=1024", boot_args)
         self.assertIn("elden-audio-atten=120", boot_args)
 
+        boot_args_58, _, allow_aw, _ = asm.compute_boot_args(
+            self.cfg,
+            "gpu_touch_wifi_usb_v017_dpuflip",
+            audio_atten=58,
+        )
+        self.assertIn("elden-audio-atten=58", boot_args_58)
+        self.assertTrue(allow_aw)
+
+        with self.assertRaises(ValueError):
+            asm.compute_boot_args(self.cfg, "gpu_touch_wifi_usb_v017_dpuflip", audio_atten=52)
         with self.assertRaises(ValueError):
             asm.compute_boot_args(self.cfg, "gpu_touch_wifi_usb_v017_dpuflip", audio_atten=50)
+
+        with tempfile.TemporaryDirectory() as td:
+            hyd = Path(td)
+            aw_dir = hyd / "native-kexts/ErhaiAudio"
+            aw_dir.mkdir(parents=True)
+            # Legacy open-loop Aw88461.o (no hagc=rms) auto-clamps default 58 -> 110, rejects explicit < 107
+            (aw_dir / "Aw88461.o").write_bytes(b"EldenAw88461: legacy open-loop object\x00")
+            clamped = asm.reconcile_boot_args_for_hydrated_audio(boot_args_58, hyd, allow_aw=True)
+            self.assertIn("elden-audio-atten=110", clamped)
+            self.assertNotIn("elden-audio-atten=58", clamped)
+            with self.assertRaises(ValueError):
+                asm.reconcile_boot_args_for_hydrated_audio(boot_args_58, hyd, allow_aw=True, explicit_audio_atten=58)
+
+            # Bare 'hagc=rms' without EldenAw88461 prefix does not qualify; full driver marker preserves 58
+            (aw_dir / "Aw88461.o").write_bytes(b"unrelated hagc=rms string\x00")
+            clamped_bare = asm.reconcile_boot_args_for_hydrated_audio(boot_args_58, hyd, allow_aw=True)
+            self.assertIn("elden-audio-atten=110", clamped_bare)
+
+            (aw_dir / "Aw88461.o").write_bytes(b"EldenAw88461: stereo running, hagc=rms\x00")
+            kept = asm.reconcile_boot_args_for_hydrated_audio(boot_args_58, hyd, allow_aw=True, explicit_audio_atten=58)
+            self.assertIn("elden-audio-atten=58", kept)
 
     def test_toolkit_wizard_entrypoints(self) -> None:
         with tempfile.TemporaryDirectory() as td:

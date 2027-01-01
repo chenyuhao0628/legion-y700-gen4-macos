@@ -1,0 +1,9 @@
+{
+  "id": "org.elden.builtin.keyboard.layout.full",
+  "name": "全尺寸 6 行 Mac",
+  "description": "包含功能键、数字键、方向键与修饰键的完整 Mac 键盘。",
+  "presentation": "full",
+  "mapped_boards": [
+    "完整键盘"
+  ]
+}

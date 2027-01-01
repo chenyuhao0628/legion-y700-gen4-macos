@@ -1,0 +1,10 @@
+{
+  "id": "org.elden.builtin.keyboard.layout.compact5",
+  "name": "精简 5 行",
+  "description": "触屏全拼与九宫格紧凑布局，占用更少纵向空间。",
+  "presentation": "compact",
+  "mapped_boards": [
+    "触屏全拼",
+    "九宫格"
+  ]
+}

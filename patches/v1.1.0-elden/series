@@ -1,0 +1,17 @@
+01-board-and-pins.patch
+02-display-dpu-backlight.patch
+03-touch-pen-vkbd.patch
+04-audio-aw88461-mic.patch
+05-power-charge-thermal.patch
+06-bluetooth.patch
+06-dp.patch
+06-gpu.patch
+06-turnipmetal-1.2.patch
+06-usb.patch
+06-video.patch
+06-wifi.patch
+07-camera.patch
+07-haptics.patch
+07-sdhc.patch
+07-ufs.patch
+08-build-tools-and-signing.patch

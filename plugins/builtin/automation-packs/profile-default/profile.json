@@ -1,0 +1,6 @@
+{
+  "id": "org.elden.builtin.automation.default",
+  "name": "手动模式（无自动规则）",
+  "description": "默认无自动规则。",
+  "rules": []
+}

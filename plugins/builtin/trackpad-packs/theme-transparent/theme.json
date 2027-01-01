@@ -1,0 +1,11 @@
+{
+  "id": "org.elden.builtin.trackpad.theme.transparent",
+  "name": "全透明隐形触控",
+  "description": "几乎完全透明的触控区域，专注屏幕本身。",
+  "opacity": 0.25,
+  "border_color": "#FFFFFF38",
+  "ripple_color": "#FFFFFF66",
+  "ripple_radius": 22,
+  "show_touch_feedback": true,
+  "floating_button_style": "circle"
+}

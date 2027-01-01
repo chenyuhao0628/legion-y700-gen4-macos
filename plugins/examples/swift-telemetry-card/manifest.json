@@ -1,0 +1,16 @@
+{
+  "id": "com.elden.example.swift-telemetry-card",
+  "name": "示例遥测卡片 (Swift)",
+  "version": "1.0.0",
+  "author": "Elden Community",
+  "description": "演示读取宿主遥测、注册控制中心原生卡片、动态状态栏标签与无焦点 HUD 浮层。",
+  "entrypoint": "swift-telemetry-card",
+  "capabilities": [
+    "telemetry.read",
+    "ui.statusbar",
+    "ui.card",
+    "ui.overlay"
+  ],
+  "min_host_version": "2.4.0",
+  "ui_placement": "home"
+}
