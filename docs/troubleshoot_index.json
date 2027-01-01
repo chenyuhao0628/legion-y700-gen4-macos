@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 237,
+    "total": 242,
     "troubleshooting": 38,
-    "pitfalls": 176,
+    "pitfalls": 181,
     "playbook": 23
   },
   "entries": [
@@ -5089,7 +5089,7 @@
       "section": "#176",
       "anchor": "",
       "start_line": 2463,
-      "end_line": 2475,
+      "end_line": 2476,
       "title": "Pitfall #176 [P1] plugin_store_lifecycle",
       "display_title": "plugin_store_lifecycle",
       "severity": "P1",
@@ -5102,6 +5102,119 @@
         "plugin_store_lifecycle"
       ],
       "excerpt": "Bind listings to the publishing repository, validate downloads, invalidate changed approvals and allow uninstall before approval. Each desktop plugin must start independently. The app library uses the primary screen when the gesture panel…"
+    },
+    {
+      "id": "pitfall:177",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#177",
+      "anchor": "",
+      "start_line": 2478,
+      "end_line": 2493,
+      "title": "Pitfall #177 [P1] elden_gunyah_handoff",
+      "display_title": "elden_gunyah_handoff",
+      "severity": "P1",
+      "subsystem": "elden_gunyah_handoff",
+      "pitfalls": [
+        177
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_gunyah_handoff"
+      ],
+      "excerpt": "TB322FC v1.0.0 loads Virtualization.framework but isSupported is false. IOUserEthernet alone does not provide a VM. An enumerated USB port can precede the diagnostic shell by tens of seconds. Verify both ABI markers, the 40-byte RM propert…"
+    },
+    {
+      "id": "pitfall:178",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#178",
+      "anchor": "",
+      "start_line": 2495,
+      "end_line": 2518,
+      "title": "Pitfall #178 [P0] elden_esp_gunyah_pair",
+      "display_title": "elden_esp_gunyah_pair",
+      "severity": "P0",
+      "subsystem": "elden_esp_gunyah_pair",
+      "pitfalls": [
+        178
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_esp_gunyah_pair"
+      ],
+      "excerpt": "The active TB322FC ESP can differ from the template LBA and contain a stale UNIXNU/BOOT.BIN after OTA. DBG3 nohup may fail before the updater starts. Never retry blindly. Compare the full readback and running geometry, update both EFI and…"
+    },
+    {
+      "id": "pitfall:179",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#179",
+      "anchor": "",
+      "start_line": 2520,
+      "end_line": 2531,
+      "title": "Pitfall #179 [P0] elden_vm_boot_health",
+      "display_title": "elden_vm_boot_health",
+      "severity": "P0",
+      "subsystem": "elden_vm_boot_health",
+      "pitfalls": [
+        179
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_vm_boot_health"
+      ],
+      "excerpt": "On TB322FC vm-enabled was visible before a guard reset (0x50, CPU 3 in retention idle). No guest was running. Before launching a guest check the current healthy milestone, stable boot session, watchdog pings and progress on all eight CPUs.…"
+    },
+    {
+      "id": "pitfall:180",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#180",
+      "anchor": "",
+      "start_line": 2533,
+      "end_line": 2544,
+      "title": "Pitfall #180 [P1] elden_factory_release_privacy",
+      "display_title": "elden_factory_release_privacy",
+      "severity": "P1",
+      "subsystem": "elden_factory_release_privacy",
+      "pitfalls": [
+        180
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_factory_release_privacy"
+      ],
+      "excerpt": "GOPATH pseudo-import names and TinyASR debug maps in EldenCenter voice and keyboard workers, EldenStatus and EldenKeyboard can disclose the builder's home directory in the userland archive. Build each single-file Go entry by filename with…"
+    },
+    {
+      "id": "pitfall:181",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#181",
+      "anchor": "",
+      "start_line": 2546,
+      "end_line": 2560,
+      "title": "Pitfall #181 [P1] elden_gunyah_guest_memory",
+      "display_title": "elden_gunyah_guest_memory",
+      "severity": "P1",
+      "subsystem": "elden_gunyah_guest_memory",
+      "pitfalls": [
+        181
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_gunyah_guest_memory",
+        "--memory-only",
+        "ELDEN_GUEST_MEMORY_UNAVAILABLE",
+        "test_docker_start_sizes_and_failure_advice"
+      ],
+      "excerpt": "A healthy TB322FC can exhaust contiguous blocks before VMID allocation (490 and 899 MiB in #234 and #233). A root-only console is a separate permission boundary. Request 1 GiB on demand, keep 2 GiB explicit and preallocation opt-in. Do not…"
     },
     {
       "id": "playbook:playbook",

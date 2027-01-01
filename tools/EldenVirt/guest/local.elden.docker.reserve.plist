@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Optional administrator-installed example. Only hold pristine RAM for one launch. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.elden.docker.reserve</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/EldenDocker/bin/erhai-virt</string>
+        <string>--reserve</string>
+        <string>on</string>
+    </array>
+</dict>
+</plist>

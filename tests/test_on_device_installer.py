@@ -574,6 +574,47 @@ class _OnDeviceE2EHarness:
 
 
 class TestPlanBOnDeviceInstaller(unittest.TestCase):
+    def test_gunyah_fallback_budget_includes_both_active_boot_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = dict(unixnu_efi=root / "loader", boot_bin=root / "boot", version_file=root / "version")
+            for key, path in inputs.items():
+                path.write_text(key)
+            size = inputs["boot_bin"].stat().st_size
+            for paired, copies, expect_prev in ((False, 2, True), (True, 2, False), (True, 3, True)):
+                esp = root / f"esp-{paired}-{copies}"
+                usage = mock.Mock(free=32 * 1024 * 1024 + copies * size)
+                with mock.patch.object(ENG.shutil, "disk_usage", return_value=usage):
+                    ENG._atomic_write_esp_payload(esp, dict(inputs, factory_docker=paired))
+                self.assertEqual((esp / "EFI/DARWIN/BOOT.PREV.BIN").exists(), expect_prev)
+                self.assertEqual((esp / "EFI/UniXNU/BOOT.BIN").exists(), paired)
+
+    def test_gunyah_esp_checks_every_copy_and_rolls_back_on_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            esp = root / "esp"
+            inputs = dict(unixnu_efi=root / "loader", boot_bin=root / "boot", version_file=root / "version")
+            for key, path in inputs.items():
+                path.write_text(key)
+            targets = {"EFI/BOOT/BOOTAA64.EFI": "unixnu_efi", "EFI/UniXNU/UniXNU.efi": "unixnu_efi",
+                       "EFI/UniXNU/BOOT.BIN": "boot_bin", "EFI/DARWIN/BOOT.BIN": "boot_bin",
+                       "EFI/DARWIN/VERSION": "version_file"}
+            for name in targets:
+                (esp / name).parent.mkdir(parents=True, exist_ok=True)
+                (esp / name).write_text("old-" + name)
+            digest = ENG._file_sha
+            def corrupt(path):
+                if path == esp / "EFI/UniXNU/BOOT.BIN":
+                    return b"wrong"
+                return digest(path)
+            with mock.patch.object(ENG, "_file_sha", side_effect=corrupt), self.assertRaisesRegex(RuntimeError, "readback"):
+                ENG._atomic_write_esp_payload(esp, dict(inputs, factory_docker=True))
+            for name in targets:
+                self.assertEqual((esp / name).read_text(), "old-" + name)
+            ENG._atomic_write_esp_payload(esp, dict(inputs, factory_docker=True))
+            for name, key in targets.items():
+                self.assertEqual((esp / name).read_text(), key)
+
     def test_liblp_super_parser_and_fs_detection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             img = Path(td) / "super.img"

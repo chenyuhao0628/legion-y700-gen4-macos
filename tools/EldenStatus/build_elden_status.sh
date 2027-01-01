@@ -100,6 +100,8 @@ if [ -f "$KB_DIR/EldenFullKeyboard.swift" ] && [ -f "$DIR/../TinyASR/native.sh" 
     -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices \
     -framework AVFoundation -framework IOKit \
     -o "$KBD_HELPER"
+  # Remove TinyASR archive paths from the Mach-O debug map before signing.
+  xcrun strip -S "$KBD_HELPER"
 fi
 
 # Seal-sign helpers FIRST, then the host .app bundle so CodeResources stays intact for tccd inheritance.

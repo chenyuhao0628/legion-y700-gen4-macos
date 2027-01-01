@@ -7,6 +7,8 @@ scripts/multiboot/boot_hook_elden.py
 scripts/elden_gpt_carve.py
 scripts/elden_identity.py
 scripts/elden-assemble-macos.py
+scripts/elden_docker.py
+scripts/elden_gunyah_kc.py
 tools/elden-airplay-fix.sh
 scripts/elden-sign-boot.py
 scripts/elden_sensor_pack.py

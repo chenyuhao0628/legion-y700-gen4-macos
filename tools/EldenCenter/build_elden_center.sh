@@ -150,6 +150,8 @@ if [ -f "$KB_DIR/EldenFullKeyboard.swift" ] && [ -f "$TOOLS_DIR/TinyASR/native.s
     -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices \
     -framework AVFoundation -framework IOKit \
     -o "$APP/Contents/Helpers/elden-kbd-worker"
+  # Remove TinyASR archive paths from the Mach-O debug map before signing.
+  xcrun strip -S "$APP/Contents/Helpers/elden-kbd-worker"
 fi
 
 echo "==> [5/7] Compiling official built-in sandboxed plugins into Contents/Resources/BuiltinPlugins..."
@@ -182,6 +184,8 @@ if [ -f "$VOICE_PLUGIN_SRC/main.swift" ] && [ -f "$TOOLS_DIR/TinyASR/native.sh" 
     "$VOICE_PLUGIN_SRC/main.swift" \
     -framework AVFoundation -framework Foundation \
     -o "$VOICE_DST/elden-voice-input"
+  # Remove TinyASR archive paths from the Mach-O debug map before signing.
+  xcrun strip -S "$VOICE_DST/elden-voice-input"
   chmod 755 "$VOICE_DST/elden-voice-input"
   cat > "$VOICE_DST/manifest.json" <<'JSON'
 {

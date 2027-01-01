@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<installer-gui-script minSpecVersion="2">
+    <title>EldenDocker · Y700 四代</title>
+    <options customize="never" hostArchitectures="arm64" rootVolumeOnly="true" />
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true" />
+    <welcome file="Welcome.html" mime-type="text/html" />
+    <conclusion file="Conclusion.html" mime-type="text/html" />
+    <choices-outline>
+        <line choice="default">
+            <line choice="command" />
+        </line>
+    </choices-outline>
+    <choice id="default" title="EldenDocker" />
+    <choice id="command" visible="false" title="Docker 命令">
+        <pkg-ref id="org.elden.docker.cli" />
+    </choice>
+    <pkg-ref id="org.elden.docker.cli" onConclusion="none">Command.pkg</pkg-ref>
+</installer-gui-script>

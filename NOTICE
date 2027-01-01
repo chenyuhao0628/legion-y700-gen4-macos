@@ -158,3 +158,19 @@ AirPlay receiver `receiverSupports444=false` and the MacBook extend-display
 helper are adapted from:
 https://github.com/MiaM1ku/Y700-5th-Gen-macOS/pull/41
 
+EldenVirt includes source and integration changes adapted from William Chan
+(luckyyyyy), onepluspad-2pro-macos PR #858, revision
+490580ff615646c17072fccf57d9bae7520f336d, BSD-2-Clause-Patent.
+https://github.com/yzddmr6/onepluspad-2pro-macos/pull/858
+The shared CPU QoS header is derived from the same project's UFS driver.
+GuestTree.h is adapted upstream from TongHuaQWQ/UniXNU-Gunyah, revision
+2ee68bdc, vmm/uke_fdt.h, BSD-2-Clause-Patent.
+https://github.com/TongHuaQWQ/UniXNU-Gunyah
+
+EldenVirt guest components
+The separate Linux 6.1.196 guest kernel is GPL-2.0-only with the
+Linux-syscall-note exception where applicable. Alpine Linux 3.25 and its
+packages (including Docker Engine) retain their individual licenses.
+The Darwin Docker CLI and crane include their upstream license files.
+See config/virt_research.toml and tools/EldenVirt/guest/alpine.sha256
+for the external inputs. No guest or third-party executables are in Git.

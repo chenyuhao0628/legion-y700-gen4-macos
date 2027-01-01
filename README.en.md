@@ -51,6 +51,8 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 ### System & Performance
 
+> [Docker Engine](tools/EldenVirt) is experimental. Manual start, 1 or 2 GiB. One boot triggered a guard reset.
+
 | Status | Module | Details |
 | :---: | --- | --- |
 | ✅ | **macOS System** | Native macOS 27.3 (26C62), ~16 s cold boot straight to desktop; runs native arm64 & ad-hoc signed apps |

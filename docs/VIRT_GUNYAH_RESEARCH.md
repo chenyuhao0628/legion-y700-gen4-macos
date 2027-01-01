@@ -1,36 +1,60 @@
 # macOS 宿主经 Gunyah 运行虚拟机：开源进展核对与起步方案（TB322FC / elden）
 
-> 核对日期：2026-12-29。硬件：联想拯救者 Y700 四代（TB322FC，SM8750，`elden`）。
+> 资料核对于 2026-12-29，实机结果更新于 2026-12-30。硬件为联想拯救者 Y700 四代（TB322FC，SM8750，`elden`）。
 > 范围：EL2 被原厂 Gunyah 占用时，macOS（XNU at EL1）经 Gunyah 资源管理器（RM）创建/运行子虚拟机，并为后续
 > Hypervisor.framework / Virtualization.framework 兼容做前置评估。
 > 结构化基线：[`config/virt_research.toml`](../config/virt_research.toml)；
 > 复查脚本：[`scripts/check_virt_upstream.py`](../scripts/check_virt_upstream.py)、
 > [`scripts/check_virt_port.py`](../scripts/check_virt_port.py)。
 
-## 1. 结论
+## 1. 当前结论
 
-1. **路线已从“调研”推进到“可审查实现”。** 上游 `yzddmr6/onepluspad-2pro-macos` 的 PR #858（设计 #859，维护者 2026-12-27 接受）
-   已在 SM8750（erhai，一加平板 2 Pro）上从 XNU 经 Gunyah RM 启动 4 vCPU / 2 GiB arm64 Linux 来宾到 shell，具备
-   virtio-mmio 控制台、磁盘和网络。截至 12-29 PR 仍为 open、mergeable，`dev` 分支尚未合入 `drivers/soc/virt`。
-2. **对 TB322FC 来说，起步动作是移植和验证 PR #858，而不是重写 Gunyah 驱动或先做 Hypervisor.framework 兼容。**
-   PR 的改动约 3300 行，绝大部分是通用代码（HVC/RM 传输、VM 生命周期、virtio 设备、VMM、FDT 生成）；板级差异只有
-   模块清单、驱动分组、内核保留项和启动器 FDT 节点转交。
-3. **唯一未定的硬门槛仍是联想固件 RM 是否接受同一建 VM 序列。** elden 主线 Linux 在 2026-10-24/25 曾把 RM 通道走到
-   `/dev/gunyah` 与 `GUNYAH_CREATE_VM`，但 `VM_INIT` 恒返回 `0xA MEM_INVALID`，随后裁决停止该线。PR #858 使用的是
-   更接近 AOSP 6.6 的顺序（`MEM_LEND + VM_CONFIG_IMAGE + VM_INIT + VM_START`，不单独发
-   `SET_FIRMWARE_MEM/SET_DEMAND_PAGING/SET_ADDRESS_LAYOUT`，不做 SCM 内存归属），与旧 harness 的请求形态未必相同；
-   这是最便宜、最值得先跑一次的对照实验。
-4. **Hypervisor.framework / Virtualization.framework 兼容不在 #858 范围内，也不应是第一步。** 现成资产是
-   `TongHuaQWQ/UniXNU-Gunyah` 的 `libGunyahHV` 与 `libGunyahVZ`（SM7675，仅覆盖子集且绑定其 kext）；
-   `Droid-VM/gunyah-kvm-bridge`（KVM API over Gunyah）和 `AnyLaySys/qemu-gunyah`（QEMU `-accel gunyah`）是后续
-   做“应用不改”或“改 QEMU”两条路线的参照。
+2026-12-29 从 `origin/main` 的 `9c54326` 分出 `feat/elden-docker-virt`。这条分支用板级原生驱动和用户态 VMM，
+通过固件 Gunyah 启动 ARM64 Linux，在来宾里运行 Docker Engine。构建、实机只读检查和分级验收见
+[配套与验证指南](../tools/EldenVirt/README.md)。这条路径不使用 QEMU，也不会使 Docker Desktop 的虚拟化接口自动可用。
 
-## 2. 核对方法
+- **为什么原版开不了**。实机 26C62 能加载 Virtualization.framework，但 `VZVirtualMachine.isSupported` 为假，
+  `kern.hv_support` 不存在。原版启动器未向 `/chosen` 传入 RM 队列，内核没有 Sm8750Gunyah 服务，也没有原生 VMM。
+  `kern.hv_vmm_present=0` 单独不能判定虚拟化能力。见 [Apple 支持判定](https://developer.apple.com/documentation/virtualization/vzvirtualmachine/issupported)
+  和 [Docker Desktop 虚拟机管理器](https://docs.docker.com/desktop/features/vmm/)。
+- **完成的部分**。已在本分支配套构建实验 EFI、三种 BOOT、原生 VMM 与 Linux 来宾。开发 Mac 已实跑 ARM64 Docker
+  容器、并发 I/O 与跨重启卷校验。2026-12-30 真机 `probe` 已验证启动器能把本次开机的 40 字节 RM 描述交给驱动，
+  交接版本和中断检查通过，状态为 `handoff-ready`。随后 `rm` 内核确认 Gunyah API，成功取回非零 VMID 并发布 `rm-ready`。
+- **真机运行结果**。2026-12-30 在 TB322FC 上先运行 1 核、512 MiB 的只读 Linux，再运行 4 核、2 GiB 的 Docker Engine 29.10.2。
+  两次独立启动来宾均能通过私有 vsock 使用官方 hello-world，验证了数据卷持久性、本机 HTTP 端口转发和关机后的资源回收。
+  初次启动宿主发生过一次保护复位。长期稳定性、带来宾休眠和来宾直接联网仍未验证。
+- **后续复测**。同一台平板安装[全局命令包](../tools/EldenVirt/pkg/README.md)后，新开的终端能查询版本和停机状态。
+  随后两次启动 2 GiB 来宾均在 `VM_INIT` 之前失败。第一次 RM 在 `MEM_APPEND` 返回 10，已借内存和 VMID 均已归还。
+  第二次只分配到 899 MiB 就无法再取得连续内存块，尚未申请 VMID。旧版 elden Linux 的 `0xA MEM_INVALID`
+  出现在 `VM_INIT`，与这次 RM 拒绝发生在不同阶段。现有证据无法确认拒绝原因或证明启动稳定。
+- **内存调整**。后续只读诊断记录到另一次启动在 490 / 2048 MiB 耗尽连续块。日志目录只允许管理员读取，
+  放宽权限不会解决分配失败。新配套默认按需 1 GiB，保留显式 2 GiB。一次性的 1 GiB 预留默认关闭，不会启动来宾。
+  完整 2 MiB 块足够时，1 GiB 最多需要 512 个区间，可在一条 `MEM_LEND` 内描述。碎片化时仍可能需要 `MEM_APPEND`。
+  参见[使用与验证边界](../tools/EldenVirt/README.md#内存选择和故障处理)。
 
-- 只读检查 GitHub API 与仓库原文：仓库头信息、分支头 SHA、PR 文件与提交列表、issue 正文与评论、README。
-- 只读本地仓库：`legion-y700-gen4-macos`（本仓，v1.0.0-elden 补丁系列）、同工作区参考克隆与
-  `lenovo-legion-y700-gen4-tb322fc-elden-linux` 的 Gunyah 报告（`kernel/virtualization/archive/20261219-reports-old/`）。
-- 本轮未做任何真机实验，因此不写 `config/experiments.jsonl`；`config/virt_research.toml` 只记录可复查的上游快照。
+### 与 [任务 #41](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/41) 的对应关系
+
+macOS 作为 Primary VM，经驱动与 RM 通信，由原厂 Gunyah 在 EL2 调度同层的 ARM64 Linux Secondary VM。
+没有嵌套虚拟化，保持原厂 Gunyah、TZ 和 XBL 不变。
+
+| 提案 | 已有证据与剩余问题 |
+|---|---|
+| Phase 0 可行性 | 实机支持本次普通 ARM64 来宾所需的 VMID、内存借还和 vCPU 执行。没有枚举全部 RM 权限。Apple 接口差异见第 5 节。 |
+| Phase 1 最小验证 | #227 至 #231 覆盖交接、RM、来宾执行、退出与资源回收。#229 曾在创建来宾前保护复位，#233、#234 又出现启动失败，新容量与稳定性仍待验收。 |
+| Phase 2 运行环境 | 使用原生 VMM 和 virtio 运行 Linux 与 Docker Engine。未移植 QEMU 或接入 UTM。容器可经 vsock 转发本机端口，来宾直接出网待验。 |
+| Phase 3 应用兼容 | Y700 上没有实现 Hypervisor.framework 或 Virtualization.framework 兼容层。开发 Mac 仅用前者测试设备模型。 |
+
+建议分开验收打包后的冷启动、来宾重复启停和异常回收、休眠唤醒、网络以及 Apple API 兼容。
+本分支的普通版预装提案属于发行集成，超出 #41 的初步验收范围。当前证据不足以将任务整体标为完成。
+
+## 2. 证据范围
+
+- 下表记录上游快照，各项目的实现与接口范围不代表本分支功能。上游移植基线和输入摘要见结构化配置。
+- [实验记录](../config/experiments.jsonl) #225、#226 是 TB322FC 原版只读基线，#227 是真机被动交接实测，#228 是 RM 查询实测。
+  #229 首次启动 vm 模式时，CPU 3 曾未退出空闲状态，触发启动守卫复位。当时没有来宾，不能确定触发原因。
+  #230 记录同一次恢复开机后的小来宾启动和内存归还，#231 记录 Docker、卷、端口转发和正常停机。
+  #232 验证命令安装和终端查找，#233、#234 记录三次启动失败与资源回收。复测期间未更换引导文件、VMM 或来宾配置。
+  开发 Mac 上的来宾、合成 RM 回包、真实 ADT 与 ESP 副本测试均单独标注。
 
 ## 3. 开源项目最新状态（2026-12-29）
 
@@ -77,35 +101,34 @@
 
 ## 4. TB322FC 的缺口与移植清单
 
-### 4.1 本仓现状
+### 4.1 标准配置和实验配置
 
-- `boards/elden/modules.toml` 没有 `Sm8750Gunyah`；`patches/v1.0.0-elden/series` 不含
-  `drivers/soc/virt` 或 `userland/virt`。
-- 本仓基线是上游 `4c19514f`（v1.0.0）；PR #858 基于新的 `dev`（核对时 `c19de4b5`）。合并前需要把上游往前
-  rebase，或在合入后按 series 顺序把 elden 补丁重放到新上游。
-- 现有 `refs` 里的 `onepluspad-2pro-macos` 克隆停在旧提交，只能读旧版本；不要作为最新依据。
+标准 `boards/elden/modules.toml`、板级补丁及 KNOWN_GOOD 保持不变。
+新装入口可从含 `docker` 清单的普通版预编译包派生 `gunyah_vm` 配置。设备记录基于 v1.0.0-elden。
+当前开发版使用 v1.1.3-elden 的内核归档，仅完成离线配套验证。[发行说明](../tools/EldenVirt/README.md)列出默认行为和退回选项。
+驱动移植源自 PR #858 的 `490580ff`，原始基线是 `4c19514f`（v1.0.0）。当前移植目标是 `7e6ee045`（v1.1.0）。
+`stage.py` 在独立目录先应用当前 series 中的 elden 补丁，再应用实验补丁和驱动代码。
+默认运行 `check_virt_port.py` 检查标准配置，实验树另传 `--tree` 和 `--strict`。
 
 ### 4.2 必须核对的两个 elden 特有门槛
 
-1. **固件 RM 序列**：先按 #858 的精确顺序重测。若仍 `VM_INIT = 0xA`，下一步才是复用 `UniXNU-Gunyah` 的
-   `Sm7675Scm.h`/SCM `MP_ASSIGN` 代码（elden 厂商 `gh_rm_drv.ko` 也带 `gh_feature_use_scm_assign` 特性）。
-   另外，`Droid-VM/edk2-gunyah` 在 tb322fc 的 Android 厂商栈上的 tested 记录说明固件本身允许子 VM，
-   旧结论“固件拒绝”并非最终定论。
-2. **启动器 FDT 是否已含 `/hypervisor` 节点**：stock Android 的 live FDT 里有；elden 主线 Linux 自己那份 DTB 没有，
-   当年靠外置 `dtbo.ko` 调 SIP `0x02000609` 取 hyp boot info，再把 DTBO[0] 用 `of_overlay_fdt_apply` 合并进来。
-   macOS 的 `DarwinLoader` 如果拿到的 FDT 已带该节点（ABL 合并过），40 字节提取可直接工作；否则需要在 UEFI/启动器里
-   复用同一个 SIP → HBI → DTBO 流程，只需几十行。
+1. **启动器输入**。旧 Linux 记录中，原厂 Android 运行时存在 `/hypervisor`，主线 Linux 的独立 DTB 缺少该节点。
+   实验 EFI 只解析引导阶段传入的 FDT。若 probe 报 `no-handoff`，先确认传入的是哪一份 FDT、固件是否已经应用 overlay。
+   不使用其他开机周期的 capability ID。当前未引入额外的固件调用。
+2. **RM 与内存归属**。先验证只查询 VMID 的阶段，再验证 `MEM_LEND`、`MEM_SHARE`、`VM_CONFIG_IMAGE`、
+   `VM_INIT` 和 `VM_START`。若明确拒绝，记录请求号、错误码与回收结果。若回包丢失，驱动会封锁后续请求，
+   避免把所有权未明的物理页重新交给 XNU。当前没有启用额外的 SCM 归属变更。
 
-### 4.3 移植落点（对应 PR #858）
+### 4.3 板级移植落点
 
-| PR #858 改动 | elden 侧动作 |
+| 组件 | 本分支处理 |
 |---|---|
-| `boot/darwin/{ErhaiMemoryFdt.c,DarwinLoader.c}` 转交 RM 节点 | 在现有 elden 启动器里加等价提取/转交；确认 FDT 来源；必要时加 SIP 0x02000609 DTBO 兜底 |
-| `drivers/soc/virt/*` | 原样复用；`boards/elden/modules.toml` 增加 `Sm8750Gunyah`；`boards/elden/` 名称与固件 pin 核对 |
-| `userland/virt/erhai-virt.c` 等 | 原样复用/改名；`userland/` 构建接入 elden 的 `tools/build` |
-| `tools/build`、`tools/build-support/drivers.py` 的 `virt` 组 | 在本仓 `patches/v1.0.0-elden` 的 build-tools 补丁中加同名 `virt` 组 |
-| `kernel/config/desktop-kc-keep.txt` 的 `IOUserEthernet` | 本仓 `01-board-and-pins.patch` 已为 USB 网卡保留了该项，无需重复添加 |
-| 主机测试 | 复用 #858 的 `drivers/soc/virt/tests/abi_host.cpp` 与 `userland/virt/tests/*`，或按其断言加本仓 `tests/` 包装 |
+| DarwinLoader 与 ErhaiMemoryFdt | 转交 40 字节 RM 队列描述和独立的配套版本标记，保留板级启动菜单与 Android 复位检查 |
+| Sm8750Gunyah | 区分 probe、RM 与 VM，验证中断、API、内存尺寸、桌面 XNU 的方法表和实际 HVC 指令 |
+| erhai-virt | 使用现有 IOKit 设备，验证就绪状态和配套版本，支持独占磁盘、控制台、vmnet 或私有 vsock |
+| 驱动构建 | 同时更新实验模块清单和显式构建列表，复用 IOUserEthernet，不变更标准发布模块 |
+| 主机验证 | ABI、RM 拒绝及超时、FDT、virtio、真实内核集合、EFI 与 FAT 副本、Swift 发布及回退 |
+| 来宾 | Linux 6.1.196、Alpine ARM64、Docker Engine、受限 SSH 命令和私有客户端 |
 
 ## 5. Hypervisor.framework / Virtualization.framework 兼容评估
 
@@ -118,22 +141,17 @@
     virtio 块/网络/文件系统/控制台/socket/图形、delegate 等子集；不支持 `VZMacOSBootLoader`、暂停/恢复；不是系统
     `Virtualization.framework` 的替代品，闭源应用注入仍需额外工作。
   - `Droid-VM/gunyah-kvm-bridge`：完整的 KVM ioctl 语义清单与可运行实现（Linux），可当“HVF 需要哪些语义”的对照表。
-  - `AnyLaySys/qemu-gunyah`：QEMU `-accel gunyah` 现成实现；与“内核 HVF API 映射”相比，这条路线只需改 QEMU/模拟器，
-    不碰 Apple 接口，是后续更可控的备选。
-- **两条候选路线**（PR #859 评论里由贡献者提出，均未调研）：① 在内核里提供 HVF 需要的接口并转到 Gunyah；
-  ② 给 QEMU 或 Android Emulator 写 Gunyah 后端；VZ 还涉及 `VZVirtualMachine.isSupported` 和虚拟机 XPC 服务，需单独评估。
+  - Apple 的 VZ 还涉及系统支持判定和虚拟机 XPC 服务。这里不替换系统框架，不向应用注入兼容层。
 
-## 6. 建议的起步阶段与放行判据
+## 6. 验收顺序
 
-1. **主机侧（零设备）**：等 #858 合入或跟踪其分支；先读 `drivers/soc/virt/*`、`userland/virt/*`、`boot/darwin` 三处；
-   按第 4.3 节列出 elden 移植补丁清单；在 GitHub 上开 design issue，附本文件、#858/#859 链接与 AndroMeld/Android Emulator 日志。
-2. **第一个设备窗（只读 + 最小 VM）**：启动器确认拿到 `gunyah-resource-manager` 节点 40 字节；运行
-   `python3 scripts/check_virt_port.py --tree <elden-source-tree>` 看清单；然后按 #858 的序列创建 1 vCPU / 512 MiB 来宾到串口 shell。
-   放行判据：`VM_START == 0`、guest 打印启动日志、VMM 退出后 `MEM_RECLAIM` 与 `DEALLOC_VMID` 成功、宿主锁定内存回到基线。
-3. **第二个设备窗（对齐 #858 的验收）**：4 vCPU / 2 GiB，virtio 磁盘 + 网络，跑 20 次开关机 / 10 次强杀 / 睡眠唤醒，
-   并与同机 Ubuntu GunyahVM 做 sysbench/fio 对照。完成后更新 `config/experiments.jsonl` 与 roadmap。
-4. **之后**：Docker-in-guest（先复用 #858 的 vmnet 网络 + SSH/Unix socket，或参考 `uke-docker` 的 CLI/端口转发）；
-   再评估 HVF/VZ 或 QEMU Gunyah 后端。GPU、vsock/9p、Windows 来宾不在近期范围。
+1. 完成[配套与验证指南](../tools/EldenVirt/README.md)里的离线校验。在主机验证日志和真机证据之间保持区分。
+2. 真机写入必须经过使用者确认，备份、分区与电量要求见仓库安全规则。依次验证 `handoff-ready`、`rm-ready`、
+   `vm-enabled`。不同阶段分别确认，每次用新读回的 ESP 制作下一份计划。
+3. 验证本次启动会话和看门狗状态，见 `check_virt_live.py --require-healthy`。按授权范围先运行
+   1 vCPU / 512 MiB 只读来宾，确认 PID 1、正常退出、两个内存区回收和 VMID 释放。
+4. 通过后先用 4 vCPU / 1 GiB 和专用来宾磁盘测试 Docker、容器和持久卷，正常退出后再测 2 GiB 和可选预留。单次成功只算功能验证，
+   后续还需多次开关机、异常退出和睡眠唤醒测试。
 
 ## 7. 复跑与维护
 

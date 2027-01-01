@@ -40,6 +40,9 @@ import zipfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
+sys.path.insert(0, str(SCRIPT_DIR.parent))
+import elden_docker
+
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
 DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"
 
@@ -325,10 +328,8 @@ def _scan_stream_for_host_paths(archive_name: str, member_name: str, stream, vio
         if not chunk:
             break
         window = tail + chunk
-        m = HOST_PATH_RE.search(window)
-        if m:
-            sample = window[m.start() : m.start() + 80].split(b"\0", 1)[0].decode("utf-8", "replace")
-            violations.append(f"{archive_name}:{member_name}: embeds build-host personal path {sample!r}")
+        if HOST_PATH_RE.search(window):
+            violations.append(f"{archive_name}:{member_name}: embeds build-host personal path")
             return
         tail = window[-128:]
 
@@ -748,7 +749,7 @@ def project_userland_sha256(items: list[tuple[str, Path, int | None]]) -> str:
     """Data:/Applications is only seeded on first install. OTA rebuilds Project."""
     digest = hashlib.sha256()
     for name, path, mode in sorted(items):
-        if name.startswith(("toolbox/", "center/")):
+        if name.startswith(("toolbox/", "center/", elden_docker.PREFIX)):
             continue
         if path.is_symlink():
             value = ("link", os.readlink(path))
@@ -821,6 +822,7 @@ def pack_prebuilt(
     profile_name: str,
     toolbox_app: Path | None = None,
     center_app: Path | None = None,
+    docker_dir: Path | None = None,
     reuse_verified_base: bool = False,
 ) -> dict:
     repo = Path(repo).resolve()
@@ -976,6 +978,23 @@ def pack_prebuilt(
         elif toolbox_app is not None:
             raise FileNotFoundError(f"Missing EldenToolbox.app executable in {tb_src}")
 
+    # Keep the stock payload intact for disk-preserving updates and recovery.
+    factory = {}
+    if docker_dir is not None:
+        if not upstream_version.startswith("1.") or profile_name != DEFAULT_PROFILE:
+            raise ValueError("Docker requires the v1 elden base profile")
+        if toolbox:
+            selected = center_src if center_src is not None else tb_src
+            elden_docker.check_updater((selected / elden_docker.OTA_SUFFIX).read_bytes())
+        factory["docker"] = elden_docker.add_to_archives(
+            docker_dir, cfg, profile_name, dict(boot=boot_items, kernel=kernel_items, userland=userland_items))
+        if current_release:
+            # The EFI selected on a fresh install must pass the same menu checks as
+            # the stock recovery loader before replacing any existing archive.
+            issues = []
+            _verify_elden_unixnu_efi((Path(docker_dir) / "UniXNU.efi").read_bytes(), issues, require_current=True)
+            if issues:
+                raise ValueError(elden_docker.PREFIX + ", ".join(issues))
     archives_meta: dict[str, dict] = {}
     for role, items in (("boot", boot_items), ("kernel", kernel_items), ("userland", userland_items)):
         filename = ARCHIVE_NAMES[role]
@@ -1014,6 +1033,7 @@ def pack_prebuilt(
     if (out / NPU_MARKER).exists():
         manifest["npu"] = {"abi": 1, "default_enabled": False}
     manifest.update(toolbox)
+    manifest.update(factory)
     manifest_path = dist / MANIFEST_NAME
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
@@ -1067,6 +1087,9 @@ def inject_toolbox_prebuilt(
 
     dist.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((base_dist / MANIFEST_NAME).read_text(encoding="utf-8"))
+
+    if "docker" in manifest:
+        elden_docker.check_updater((selected / elden_docker.OTA_SUFFIX).read_bytes())
 
     # Preserve boot & kernel archives 100% bit-for-bit identical to the hardware-verified baseline
     for role in ("boot", "kernel"):
@@ -1248,6 +1271,10 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
             tar_path = tmp_dir / f"{role}.tar"
             _zstd_decompress(dist / filename, tar_path)
             with tarfile.open(tar_path, "r") as tar:
+                try:
+                    elden_docker.check_archive(cfg, manifest, role, tar)
+                except (OSError, KeyError, TypeError, ValueError, tarfile.TarError) as exc:
+                    violations.append(f"{filename}: invalid Docker payload: {exc}")
                 if role == "userland" and toolkit_dir is not None:
                     try:
                         verify_toolkit_release(toolkit_dir, manifest, tar)
@@ -1357,10 +1384,12 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
                         boot_shim_data = sdata
                         if HOST_PATH_RE.search(sdata):
                             violations.append(f"{filename}:{member.name}: embeds build-host personal path")
-                    elif member.name == "UniXNU.efi":
-                        saw_unixnu = True
-                        udata = fobj.read()
-                        _verify_elden_unixnu_efi(udata, violations, require_current=require_current_drivers)
+                    elif member.name in ("UniXNU.efi", elden_docker.PREFIX + "UniXNU.efi"):
+                        if member.name == "UniXNU.efi":
+                            saw_unixnu = True
+                        issues = []
+                        _verify_elden_unixnu_efi(fobj.read(), issues, require_current=require_current_drivers)
+                        violations.extend(msg.replace("UniXNU.efi", member.name, 1) for msg in issues)
                     elif member.name == "boot-inputs/erhai-hw.dtb":
                         saw_hw_dtb = True
                         ddata = fobj.read()
@@ -1523,6 +1552,9 @@ def main() -> int:
     p_pack.add_argument("--dist", type=Path, required=True, help="Destination directory for .tar.zst + manifest + sums")
     p_pack.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p_pack.add_argument("--profile", default=DEFAULT_PROFILE)
+    docker = p_pack.add_mutually_exclusive_group()
+    docker.add_argument("--docker-dir", type=Path, help="Keyless factory inputs (default: OUT/factory-docker for v1)")
+    docker.add_argument("--without-docker", action="store_true", help="Pack the stock recovery variant")
     p_pack.add_argument("--toolbox-app", type=Path, default=None, help="Optional prebuilt EldenToolbox.app or EldenCenter.app to bundle into userland archive")
     p_pack.add_argument("--center-app", type=Path, default=None, help="Optional prebuilt unified EldenCenter.app to bundle into userland archive (preferred)")
 
@@ -1580,6 +1612,12 @@ def main() -> int:
             print(f"PASS ✅ Injected {injected_name} into {u['filename']} ({u['bytes']:,} B, sha256={u['sha256'][:12]}...)")
             return 0
         if args.cmd == "pack":
+            docker_dir = args.docker_dir
+            version = args.repo / "VERSION"
+            if (not args.without_docker and docker_dir is None and args.profile == DEFAULT_PROFILE
+                    and cfg.get("gunyah_experiment", {}).get("factory_default") is True
+                    and version.is_file() and version.read_text().strip().startswith("1.")):
+                docker_dir = args.out / "factory-docker"
             man = pack_prebuilt(
                 repo=args.repo,
                 out=args.out,
@@ -1588,6 +1626,7 @@ def main() -> int:
                 profile_name=args.profile,
                 toolbox_app=args.toolbox_app,
                 center_app=args.center_app,
+                docker_dir=docker_dir,
             )
             total = sum(a["bytes"] for a in man["archives"].values())
             print(f"PASS ✅ Packed compliant elden prebuilt release ({total:,} B total, profile={man['profile']}):")

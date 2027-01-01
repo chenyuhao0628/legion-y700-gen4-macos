@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import lzma
 from pathlib import Path
@@ -282,6 +283,61 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
                 PREBUILT._check_forbidden_path(PREBUILT.ARCHIVE_NAMES[role], name, errors, for_install=True)
                 self.assertTrue(errors)
 
+    def test_docker_menu_is_checked_separately_from_the_stock_loader(self) -> None:
+        docker = PREBUILT.elden_docker
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (repo / "VERSION").write_text("1.1.0\n")
+            for module, name, marker, _ in PREBUILT.DRIVER_MARKERS:
+                with (out / "native-kexts" / module / name).open("ab") as obj:
+                    obj.write(marker + b"\0")
+            bundle = root / "factory-docker"
+            bundle.mkdir()
+            efi = bundle / "UniXNU.efi"
+            header = bytearray(160)
+            header[:2] = b"MZ"
+            struct.pack_into("<I", header, 60, 64)
+            struct.pack_into("<6s14xH2xH", header, 64, b"PE\0\0\x64\xaa", 72, 0x20B)
+            struct.pack_into("<H", header, 64 + 24 + 68, 10)
+            abi = self.cfg["gunyah_experiment"]["factory_abi"].encode()
+            current = bytes(header) + (out / efi.name).read_bytes() + abi + b"\0elden-gunyah-abi\0gunyah-resource-manager\0"
+            dist = root / "dist"
+            args = dict(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile, docker_dir=bundle)
+            # Only the EFI is under test. Keep the real ABI, archive and digest checks.
+            with (mock.patch.dict(docker.FILES, {efi.name: "boot"}, clear=True),
+                  mock.patch.object(docker, "check_seed")):
+                efi.write_bytes(current.replace(b"remember_last\0", b"legacy_reader\0"))
+                PREBUILT.pack_prebuilt(**args, reuse_verified_base=True)
+                problems = PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True)
+                self.assertTrue(any("factory-docker/UniXNU.efi" in p and "remember_last" in p for p in problems), problems)
+                before = {p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}
+                efi.write_bytes(current.replace(b"Menu last-os write failed", b"old writer"))
+                with self.assertRaisesRegex(ValueError, "remember_last"):
+                    PREBUILT.pack_prebuilt(**args)
+                self.assertEqual({p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}, before)
+                efi.write_bytes(current)
+                PREBUILT.pack_prebuilt(**args)
+                self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
+
+    def test_docker_validates_the_selected_center_updater_before_packing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (repo / "VERSION").write_text("1.1.0\n")
+            center = out / "center/EldenCenter.app"
+            exe = center / "Contents/MacOS/EldenCenter"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"center")
+            ota = center / PREBUILT.TOOLBOX_KIT / "tools/EldenOta/elden-ota"
+            ota.parent.mkdir(parents=True)
+            ota.write_bytes(b"legacy")
+            with mock.patch.object(PREBUILT, "check_driver_objects", return_value=[]), \
+                    mock.patch.object(PREBUILT, "toolbox_metadata", return_value={"center_bundled": True}):
+                with self.assertRaisesRegex(ValueError, "elden-ota"):
+                    PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg,
+                                           profile_name=self.profile, docker_dir=root / "factory-docker")
+
     def test_verify_rejects_incomplete_factory_toolbox(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -439,6 +495,20 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             (out / "utilities/install/usr/local/bin/gop-shot").write_bytes(b"path=" + fake_home)
             with self.assertRaisesRegex(ValueError, "personal path"):
                 PREBUILT.pack_prebuilt(repo=repo, out=out, dist=root / "dist", cfg=self.cfg, profile_name=self.profile)
+
+    def test_factory_debug_paths_are_blocked_across_read_boundaries(self) -> None:
+        home = b"/" + b"Users/" + b"sample-build-account/"
+        for executable, tail in (("EldenKeyboard", b"libtinyasr.a(std.o)"),
+                                 ("elden-kbd-worker", b"libtinyasr.a(std.o)"),
+                                 ("elden-voice-input", b"libtinyasr.a(std.o)"),
+                                 ("elden-init", b"provision/main.go")):
+            with self.subTest(executable=executable):
+                data = b"\x00" * ((1 << 20) - 4) + home + tail + b"\x00"
+                issues = []
+                PREBUILT._scan_stream_for_host_paths("userland", executable, io.BytesIO(data), issues)
+                self.assertEqual(len(issues), 1)
+                self.assertIn(executable, issues[0])
+                self.assertNotIn("sample-build-account", issues[0])
 
     def test_rejects_oneplus_wcn7860_firmware_pitfall46(self) -> None:
         with tempfile.TemporaryDirectory() as td:

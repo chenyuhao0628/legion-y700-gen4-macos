@@ -722,3 +722,11 @@ extra_boot_args = [
 default = 0
 required_driver = "org.erhai.driver.ErhaiTouch"
 required_markers = ["EldenDoubleTapEnabled", "EldenDoubleTapMs", "Elden double tap"]
+
+# Fresh installs use the matching v1 release payload. No bare BOOT.BIN OTA.
+[gunyah_experiment]
+base_profile = "gpu_touch_wifi_usb_v017_dpuflip"
+bundle_id = "org.erhai.driver.Sm8750Gunyah"
+factory_default = true
+factory_abi = "elden-gh-abi-v1-f73308ea2280015e377854db"
+docker_engine = "29.10.2"

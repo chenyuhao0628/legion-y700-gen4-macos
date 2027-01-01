@@ -228,6 +228,11 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             self.assertIn("SHA-256 mismatch", r_sha.stderr)
 
             bad_cases = [
+                # Either marker alone requires a paired EFI and BOOT.BIN update (Pitfall #178).
+                ("gunyah_driver", base_head, base_adt, base_markers + ("org.erhai.driver.Sm8750Gunyah",),
+                 "Gunyah requires a matched UniXNU.efi and BOOT.BIN"),
+                ("gunyah_abi", base_head, base_adt, base_markers + ("elden-gh-abi-v1-" + "a" * 24,),
+                 "Gunyah requires a matched UniXNU.efi and BOOT.BIN"),
                 ("duplicate_sdhc", base_head + " elden-sdhc=1", base_adt, base_markers, "duplicate elden-sdhc"),
                 ("missing_sdhc", base_head, base_adt, tuple(m for m in base_markers if m != "EldenSdhc:"), "EldenSdhc:"),
                 ("low_atten", base_head.replace("elden-audio-atten=110", "elden-audio-atten=50"), base_adt, base_markers, "elden-audio-atten=50 < 107"),
@@ -408,7 +413,8 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
         # Exercise the production Swift read/choose/archive/write path on normal files.
         swift = root / "fixture.swift"
         harness = root / "fixture"
-        swift.write_text(OTA_SWIFT.read_text().rsplit("\nmain()", 1)[0] + """
+        # Exclude both CLI entry points, including the paired build's conditional.
+        swift.write_text(OTA_SWIFT.read_text().rsplit("\nfunc main() {", 1)[0] + """
 do {
     let files = try EspIdentities(URL(fileURLWithPath: CommandLine.arguments[1]))
     let staged = CommandLine.arguments.contains("staged") ? generateDridV2Identity() : nil

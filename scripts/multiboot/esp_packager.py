@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from .boot_hook_elden import load_prebuilt_boot_archive
@@ -395,11 +396,17 @@ def stage_multiboot_esp_and_kits(
         pb_members = load_prebuilt_boot_archive(prebuilt_boot_archive)
 
     # 1. Stage UniXNU.efi (both /EFI/BOOT/BOOTAA64.EFI and /EFI/UniXNU/UniXNU.efi)
-    unixnu_bytes: bytes | None = None
+    if __package__ == "scripts.multiboot":
+        from ..verify_release import requires_gunyah_pair
+    else:
+        from verify_release import requires_gunyah_pair
+    paired = boot_bin_path is not None and requires_gunyah_pair(boot_bin_path)
     if unixnu_efi_path is not None:
         unixnu_bytes = unixnu_efi_path.read_bytes()
-    elif "UniXNU.efi" in pb_members:
-        unixnu_bytes = pb_members["UniXNU.efi"]
+    else:
+        unixnu_bytes = pb_members.get("factory-docker/UniXNU.efi" if paired else "UniXNU.efi")
+    if paired != (b"elden-gh-abi-" in (unixnu_bytes or b"")):
+        raise ValueError("Multi-OS staging requires the matching Gunyah BOOT.BIN and UniXNU.efi together")
     if unixnu_bytes is not None:
         (esp_root / "EFI/BOOT/BOOTAA64.EFI").write_bytes(unixnu_bytes)
         (esp_root / "EFI/UniXNU/UniXNU.efi").write_bytes(unixnu_bytes)
@@ -419,10 +426,13 @@ def stage_multiboot_esp_and_kits(
     # 3. Stage optional macOS local artifacts (never redistributed in repo)
     if boot_bin_path is not None:
         shutil.copy2(boot_bin_path, esp_root / "EFI/DARWIN/BOOT.BIN")
+        if paired:
+            shutil.copy2(boot_bin_path, esp_root / "EFI/UniXNU/BOOT.BIN")
         # Seed BOOT.PREV.BIN alongside BOOT.BIN so 2 interrupted first boots never lock onto
         # "'macOS' returned: Not Found" (Pitfall #151); first OTA atomically replaces it.
         esp_mib = int(layout.get("by_name", {}).get("macos_esp", {}).get("size_mib", 1024))
-        if boot_bin_path.stat().st_size * 2 + 64 * 1024 * 1024 <= esp_mib * 1024 * 1024:
+        boot_copies = 3 if paired else 2
+        if boot_bin_path.stat().st_size * boot_copies + 64 * 1024 * 1024 <= esp_mib * 1024 * 1024:
             shutil.copy2(boot_bin_path, esp_root / "EFI/DARWIN/BOOT.PREV.BIN")
     if identity_bin_path is not None:
         shutil.copy2(identity_bin_path, esp_root / "EFI/DARWIN/IDENTITY.BIN")
@@ -512,6 +522,14 @@ def stage_multiboot_esp_and_kits(
         esp_mib = int(layout["by_name"]["macos_esp"]["size_mib"])
         esp_fat_path = out_dir / "esp.fat"
         build_fat32_image_4k(esp_root, esp_fat_path, size_mib=esp_mib)
+
+    if paired:
+        subprocess.run([
+            sys.executable, str(REPO_ROOT / "scripts/verify_release.py"), "--factory-docker",
+            "--boot-bin", str(esp_root / "EFI/DARWIN/BOOT.BIN"),
+            "--unixnu-efi", str(esp_root / "EFI/UniXNU/UniXNU.efi"),
+            *(["--esp-fat", str(esp_fat_path)] if esp_fat_path else []),
+        ], check=True)
 
     files_inventory = {}
     for p in sorted(esp_root.rglob("*")):

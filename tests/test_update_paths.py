@@ -489,7 +489,12 @@ class UpdatePaths(unittest.TestCase):
         catalog = package / "tools/components.json"
         good = json.dumps({"tag": tag}).encode()
         digest = hashlib.sha256(good).hexdigest()
-        with (mock.patch.object(su.subprocess, "run", return_value=mock.Mock(returncode=0)) as installer,
+        # An installed EldenStatus on the build Mac would request a service repair
+        # from the intentionally empty installer in this catalog-only fixture.
+        plan = partial(su.build_toolkit_sync_command, apps_dir=self.root / "Applications",
+                       unlock_plugin_dir=self.root / "UnlockPlugin.bundle")
+        with (mock.patch.object(su, "build_toolkit_sync_command", plan),
+              mock.patch.object(su.subprocess, "run", return_value=mock.Mock(returncode=0)) as installer,
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(ValueError, "缺少"):
                 sync()

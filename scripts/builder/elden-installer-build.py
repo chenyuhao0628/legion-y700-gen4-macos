@@ -304,6 +304,8 @@ ELDEN_STAGED_FILES = (
     "scripts/builder/elden-pack-prebuilt.py",
     "scripts/builder/elden-pack-linux-prebuilt.py",
     "scripts/elden-assemble-macos.py",
+    "scripts/elden_docker.py",
+    "scripts/elden_gunyah_kc.py",
     "scripts/elden_gpt_carve.py",
     "scripts/elden_identity.py",
     "scripts/elden_multiboot.py",

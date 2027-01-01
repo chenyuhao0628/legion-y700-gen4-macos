@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Make or verify a built-in-only Gunyah Docker guest config (Linux 6.1.y)."""
+import argparse
+from pathlib import Path
+import subprocess
+
+# root=/dev/vda, no initrd or loadable modules. Gunyah keeps guest RAM private.
+REQUIRED = """
+ARM64 ARM64_4K_PAGES SMP ARM_PSCI_FW ARM_GIC_V3 ARM_ARCH_TIMER
+OF OF_RESERVED_MEM SWIOTLB DMA_RESTRICTED_POOL VIRTIO_MENU VIRTIO
+VIRTIO_MMIO VIRTIO_CONSOLE VIRTIO_BLK VIRTIO_NET VSOCKETS VIRTIO_VSOCKETS VIRTIO_VSOCKETS_COMMON
+BLOCK BLK_DEV EXT4_FS EXT4_FS_POSIX_ACL EXT4_FS_SECURITY OVERLAY_FS
+TMPFS TMPFS_POSIX_ACL TMPFS_XATTR PROC_FS SYSFS DEVTMPFS DEVTMPFS_MOUNT
+TTY UNIX98_PTYS BINFMT_ELF BINFMT_SCRIPT MULTIUSER FUTEX EPOLL INOTIFY_USER
+POSIX_TIMERS POSIX_MQUEUE UNIX SYSVIPC MEMFD_CREATE KEYS FILE_LOCKING FHANDLE
+SECCOMP SECCOMP_FILTER BPF BPF_SYSCALL CGROUP_BPF
+NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS
+CGROUPS CGROUP_DEVICE CGROUP_PIDS CGROUP_SCHED FAIR_GROUP_SCHED CFS_BANDWIDTH
+CGROUP_CPUACCT CGROUP_FREEZER MEMCG SWAP CPUSETS BLK_CGROUP
+NET INET IPV6 PACKET NETDEVICES NET_CORE VETH BRIDGE BRIDGE_NETFILTER
+IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES IPV6_MULTIPLE_TABLES NET_SCHED NET_CLS_CGROUP
+IP_NF_RAW IP6_NF_RAW VXLAN MACVLAN DUMMY TUN VLAN_8021Q
+NETFILTER NETFILTER_ADVANCED NF_CONNTRACK NF_NAT NETFILTER_XTABLES
+NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_CONNTRACK NETFILTER_XT_MATCH_COMMENT
+NETFILTER_XT_MATCH_MULTIPORT NETFILTER_XT_MATCH_TCPMSS NETFILTER_XT_TARGET_MASQUERADE
+IP_NF_IPTABLES IP_NF_FILTER IP_NF_NAT IP_NF_TARGET_MASQUERADE IP_NF_MANGLE
+IP6_NF_IPTABLES IP6_NF_FILTER IP6_NF_NAT IP6_NF_TARGET_MASQUERADE
+NF_TABLES NF_TABLES_INET NFT_COMPAT NFT_CT NFT_MASQ NFT_NAT NF_TABLES_IPV4 NF_TABLES_IPV6 NFT_FIB_IPV4 NFT_FIB_IPV6 NFT_FIB_INET
+AUTOFS_FS SIGNALFD TIMERFD EVENTFD HIGH_RES_TIMERS NO_HZ_IDLE RSEQ SYSCTL
+NETFILTER_XT_MATCH_STATE NETFILTER_XT_TARGET_CHECKSUM NETFILTER_XT_NAT NETFILTER_XT_MATCH_MARK
+IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT NF_CONNTRACK_EVENTS NF_CONNTRACK_MARK
+NETFILTER_XT_MARK NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_PHYSDEV
+NF_TABLES_NETDEV NFT_LOG NFT_LIMIT NFT_REJECT NFT_REJECT_INET
+NETFILTER_XT_MATCH_LIMIT NETFILTER_XT_MATCH_IPRANGE CRYPTO_SHA256 CRYPTO_AES
+HVC_DRIVER RANDOM_TRUST_BOOTLOADER
+""".split()
+
+# Same Image can be tested on a development Mac. Gunyah uses only the MMIO devices.
+MAC_TEST = "PCI PCI_MSI PCI_HOST_GENERIC VIRTIO_PCI HW_RANDOM_VIRTIO SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE".split()
+
+
+def check(text):
+    lines = set(text.splitlines())
+    return [name for name in REQUIRED + MAC_TEST if f'CONFIG_{name}=y' not in lines]
+
+
+def configure(source, output):
+    output.mkdir(parents=True, exist_ok=False)
+    fragment = output / 'elden.config'
+    extra = ['NR_CPUS=8', 'MODULES=n', 'LOCALVERSION="-elden-guest"', 'DEBUG_INFO_NONE=y',
+             'SERIAL_8250=y', 'SERIAL_8250_CONSOLE=y', 'SERIAL_OF_PLATFORM=y',
+             'CPU_BIG_ENDIAN=n', 'ARM64_16K_PAGES=n', 'ARM64_64K_PAGES=n']
+    fragment.write_text(''.join(f'CONFIG_{name}=y\n' for name in REQUIRED + MAC_TEST)
+                        + ''.join(f'CONFIG_{entry}\n' for entry in extra))
+    subprocess.run(['make', '-C', source, 'ARCH=arm64', f'O={output}',
+                    f'KCONFIG_ALLCONFIG={fragment}', 'alldefconfig'], check=True)
+    return output / '.config'
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--check', type=Path)
+    action.add_argument('--configure', nargs=2, metavar=('LINUX_SOURCE', 'NEW_OUTPUT'), type=Path)
+    args = parser.parse_args()
+    config = args.check or configure(*(p.resolve() for p in args.configure))
+    missing = check(config.read_text())
+    if missing:
+        raise SystemExit('Missing built-ins after Kconfig resolution: ' + ', '.join(missing))
+    print(f'PASS {len(REQUIRED)} guest and {len(MAC_TEST)} Mac smoke-test built-ins')

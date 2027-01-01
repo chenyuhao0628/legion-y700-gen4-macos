@@ -31,6 +31,22 @@ class InstallerAssemblyTest(unittest.TestCase):
         import tablet
         cls.tablet = tablet
 
+    def test_factory_uses_embedded_board_and_private_driver_metadata(self):
+        import elden_docker
+
+        out = self.root / "factory"
+        desc = out / (elden_docker.DRIVER + ".json")
+        desc.parent.mkdir(parents=True)
+        desc.write_text('{"bundle":"org.erhai.driver.Sm8750Gunyah"}')
+        env = dict(os.environ, ELDEN_ALLOW_HAZARD="1")
+        elden_docker.link_env(env, out, self.src)
+        self.assertNotIn("ELDEN_ALLOW_HAZARD", env)
+        with patch.dict(os.environ, env, clear=True):
+            board = runpy.run_path(str(self.src / "tools/board.py"))
+        self.assertTrue(board["DTS"].is_file())
+        self.assertEqual((board["DRIVERS"] / desc.name).read_bytes(), desc.read_bytes())
+        self.assertFalse((self.src / "drivers/board/erhai" / desc.name).exists())
+
     def test_real_assembly_entry(self):
         root, ops, tablet = self.root, self.ops, self.tablet
         self.assertEqual(self.audit, [])
@@ -40,6 +56,8 @@ class InstallerAssemblyTest(unittest.TestCase):
         recipe.write_text(engine.render_user_recipe_toml("zh_CN", None))
         hydrated = root / "hydrated"
         (hydrated / "graphics").mkdir(parents=True)
+        # Emulate hydrate_prebuilt for a legacy release without the optional factory files.
+        (hydrated / "prebuilt-manifest.json").write_text(json.dumps({"profile": ops.cfg.profile}))
         for helper in ("adreno-firmware", "erhai-metal-probe"):
             (hydrated / "graphics" / helper).touch()
 
