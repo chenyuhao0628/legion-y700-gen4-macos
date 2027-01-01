@@ -450,7 +450,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 - (void)pushCard {
     if (!self.broker) return;
     [self.broker sendMethod:@"ui.card.set" params:@{
-        @"title": @"旋转模糊过渡（实验性）",
+        @"title": @"旋转模糊过渡",
         @"symbol": @"rotate.right",
         @"placement": @"plugins_page",
         @"items": @[

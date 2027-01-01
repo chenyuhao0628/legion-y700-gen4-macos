@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build (and optionally install) the experimental rotation-blur-transition plugin.
+# Build (and optionally install) the rotation-blur-transition plugin.
 #
 # Requirements:
 #   - macOS 15+ with Command Line Tools (clang), or

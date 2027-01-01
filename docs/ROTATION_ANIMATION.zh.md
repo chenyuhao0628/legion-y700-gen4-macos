@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# 屏幕方向旋转模糊过渡插件 `rotation-blur-transition`（TB322FC / macOS 27.3）— 实验性
+# 屏幕方向旋转模糊过渡插件 `rotation-blur-transition`（TB322FC / macOS 27.3）
 
-> **⚠️ 状态声明：本功能尚未经过大量测试。** 仅在 Y700 四代（TB322FC / `elden`）的 macOS 27.3 上做过有限的实机方向切换观察（0→90、90→180、180→0、270→0 等若干次），**不保证**在其它系统版本、多显示器、睡眠唤醒或上游内核/驱动更新后仍正常。可能出现动画不生效或短暂硬切；如遇问题请在插件管理中停用并反馈。请自行评估风险后使用。
+> 已在 Y700 四代（TB322FC / `elden`）的 macOS 27.3 + EldenCenter 3.0.0 上完成多方向切换与快速连续旋转实机验证（见第 5 节）。
 >
-> **插件化**：按评审意见，本功能已从独立 LaunchAgent 工具迁移为 **EldenCenter 进程插件**（Protocol v2 `extension` 风格，参照 `plugins/examples/rotation-hud`）。不再提供 `/Library/LaunchAgents` 或 `/usr/local/libexec` 的安装方式；默认不启用，用户需自行构建/安装并在插件管理中批准开启。
+> **插件化**：本功能是 **EldenCenter 进程插件**（Protocol v2 `extension` 风格，参照 `plugins/examples/rotation-hud`）。不提供 `/Library/LaunchAgents` 或 `/usr/local/libexec` 的安装方式；默认不启用，用户需自行构建/安装并在插件管理中批准开启。
 
 ## 1. 功能说明
 
@@ -52,7 +52,7 @@ bash plugins/examples/rotation-blur-transition/build.sh --install
 #     rotation-blur-transition
 ```
 
-1. 打开 EldenCenter / EldenToolbox 的「插件管理 / 插件与外观生态」页面，找到「旋转模糊过渡（实验性）」。
+1. 打开 EldenCenter / EldenToolbox 的「插件管理 / 插件与外观生态」页面，找到「旋转模糊过渡」。
 2. 阅读能力声明（`ui.card`）并**批准/启用**该插件。启用后它出现在扩展插件页的卡片中，可在此关闭/开启过渡、预览动画。
 3. 权限：需要 **屏幕录制** 授权（`SCShareableContent` / `SCScreenshotManager`）。未授权时不会抓帧、动画退化为系统原生切换；请按系统提示或到 系统设置 → 隐私与安全 → 屏幕录制 授权，然后重启 EldenCenter（或重新启用插件）。插件更新/重新构建后签名（cdhash）变化，可能需要在系统设置中重新确认。
 
@@ -70,7 +70,7 @@ bash plugins/examples/rotation-blur-transition/build.sh --install
 
 ## 5. 已知限制 / 实测数据
 
-- **尚未经过大量测试**（见顶部声明）；电池功耗对照仍待补充。**2027-01-01 插件版实机测试**（TB322FC / macOS 27.3 / EldenCenter 3.0.0）：
+- **2027-01-01 插件版实机测试**（TB322FC / macOS 27.3 / EldenCenter 3.0.0）：
   - 以用户插件安装到 `~/Library/Application Support/Elden/Plugins/rotation-blur-transition/`，批准后插件状态 `running`；宿主已有屏幕录制权限（responsible = `org.elden.EldenCenter`），`SCShareableContent`/`SCScreenshotManager` 正常返回 1520×952 单帧。
   - 用 `sm8750-rotated --set` 依次实机切换 270→90、90→0、0→90、90→180、180→270（以及 0.15 s 内 90→270 快速连续切换）：插件日志每次都有 `rotate A -> B`、`anim A -> B dur=0.45 tiny=47x29`、`hidden (fade complete, animating=1)`，随后 `cache: seeded 1520x952` 刷新新方向缓存；快速连续切换两次都被检测到，没有卡在旧遮罩。
   - 旋转结束、空闲后 `top -l 3 -s 2 -pid` 末次采样：CPU 约 1.2%，top MEM 约 7.8 MB（`ps` RSS 约 72 MB）。
@@ -78,4 +78,5 @@ bash plugins/examples/rotation-blur-transition/build.sh --install
 - 需要 EldenCenter 宿主运行在登录用户的 Aqua 图形会话中；无屏幕录制权限或截图失败时无动画（回退原生切换）。
 - 多显示器：主屏切换时已按上文重绑 `SCDisplay` 并清理旧帧；但其它屏幕上的旋转/排列变化未在实机充分验证。
 - 快速连续旋转、睡眠/唤醒临界状态刷新方向时，异步单帧抓取可能已是新方向画面；请勿依赖其作为高精度过渡。
+- 电池功耗对照（动画开启/关闭）与息屏唤醒恢复尚未实机测量。
 - 调试（不通过宿主，直接运行二进制）仍支持 `--demo` / `--red --demo` / `--record` / `--record-only`；调试录屏依赖 macOS 15+ 的 `SCRecordingOutput`，正常插件模式不创建任何采集流。
