@@ -358,7 +358,13 @@ assert(padResolveExternalDisplay(
     directLookup: { _ in .miss },
     candidates: { [builtIn, virtExt, dellExt] }
 ) == 2)
-print("external display resolution checks passed")
+assert(padHostIsRunning(hasRunningBundle: { $0 == "org.elden.EldenCenter" }))
+assert(padHostIsRunning(hasRunningBundle: { $0 == "org.elden.EldenStatus" }))
+assert(!padHostIsRunning(hasRunningBundle: { _ in false }))
+assert(padDesktopMirrorAction(panel: 1, monitor: 2, panelMirrors: 0, monitorMirrors: 0) == .mirrorPanelToMonitor)
+assert(padDesktopMirrorAction(panel: 1, monitor: 2, panelMirrors: 2, monitorMirrors: 0) == .none)
+assert(padDesktopMirrorAction(panel: 1, monitor: 2, panelMirrors: 0, monitorMirrors: 1) == .flipMonitorMirrorToPanel)
+print("external display resolution, host detection and mirror direction checks passed")
 
 // Protocol v2 trackpad theme & gesture packs + custom taps/swipes + safe mode fallback
 let midGestures = TrackpadGesturesSpec(

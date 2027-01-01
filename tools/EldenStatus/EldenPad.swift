@@ -575,6 +575,31 @@ func padResolveExternalDisplay(iomfbUUID: String,
     return serialMatches[0].isAsleep ? nil : serialMatches[0].id
 }
 
+let padHostBundleIdentifiers = ["org.elden.EldenCenter", "org.elden.EldenStatus"]
+
+func padHostIsRunning(
+    hasRunningBundle: (String) -> Bool = {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
+    }
+) -> Bool {
+    padHostBundleIdentifiers.contains(where: hasRunningBundle)
+}
+
+enum PadDesktopMirrorAction: Equatable {
+    case none
+    case mirrorPanelToMonitor
+    case flipMonitorMirrorToPanel
+}
+
+func padDesktopMirrorAction(panel: CGDirectDisplayID,
+                            monitor: CGDirectDisplayID,
+                            panelMirrors: CGDirectDisplayID,
+                            monitorMirrors: CGDirectDisplayID) -> PadDesktopMirrorAction {
+    if panelMirrors == monitor { return .none }
+    if monitorMirrors == panel { return .flipMonitorMirrorToPanel }
+    return .mirrorPanelToMonitor
+}
+
 final class PadDriver: NSObject, NSApplicationDelegate {
     private let externalOnly = CommandLine.arguments.contains("--external-only")
     private let externalPad = CommandLine.arguments.contains("--external-pad")
@@ -660,11 +685,23 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         monitor = externalID
         backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"))
         guard backlight != 0 else { return false }
-        // Keep all windows and the pointer on one desktop. WindowServer restores the
-        // previous layout when this helper releases the digitizer and exits.
-        if !mirrored {
+        // Keep all windows and the pointer on one desktop with the external monitor as
+        // primary. WindowServer restores the previous layout when this helper exits.
+        let mirrorAction = padDesktopMirrorAction(
+            panel: panel,
+            monitor: monitor,
+            panelMirrors: CGDisplayMirrorsDisplay(panel),
+            monitorMirrors: CGDisplayMirrorsDisplay(monitor)
+        )
+        if mirrorAction != .none {
             var config: CGDisplayConfigRef?
             guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+            if mirrorAction == .flipMonitorMirrorToPanel {
+                guard CGConfigureDisplayMirrorOfDisplay(config, monitor, kCGNullDirectDisplay) == .success else {
+                    CGCancelDisplayConfiguration(config)
+                    return false
+                }
+            }
             guard CGConfigureDisplayMirrorOfDisplay(config, panel, monitor) == .success else {
                 CGCancelDisplayConfiguration(config)
                 return false
@@ -792,7 +829,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
 
     @objc private func checkSession(_ timer: Timer) {
         guard allowed(),
-              !NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenStatus").isEmpty,
+              padHostIsRunning(),
               !desktop || refreshDesktop() else {
             stop()
             return
