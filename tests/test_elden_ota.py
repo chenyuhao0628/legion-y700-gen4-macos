@@ -204,6 +204,11 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             self.assertIn("SHA-256 mismatch", r_sha.stderr)
 
             bad_cases = [
+                # Either marker alone requires a paired EFI and BOOT.BIN update (Pitfall #170).
+                ("gunyah_driver", base_head, base_adt, base_markers + ("org.erhai.driver.Sm8750Gunyah",),
+                 "Gunyah requires a matched UniXNU.efi and BOOT.BIN"),
+                ("gunyah_abi", base_head, base_adt, base_markers + ("elden-gh-abi-v1-" + "a" * 24,),
+                 "Gunyah requires a matched UniXNU.efi and BOOT.BIN"),
                 ("duplicate_sdhc", base_head + " elden-sdhc=1", base_adt, base_markers, "duplicate elden-sdhc"),
                 ("missing_sdhc", base_head, base_adt, tuple(m for m in base_markers if m != "EldenSdhc:"), "EldenSdhc:"),
                 ("low_atten", base_head.replace("elden-audio-atten=110", "elden-audio-atten=50"), base_adt, base_markers, "elden-audio-atten=50 < 107"),
