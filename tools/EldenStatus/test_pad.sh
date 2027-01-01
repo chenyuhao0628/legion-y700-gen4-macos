@@ -364,7 +364,56 @@ assert(!padHostIsRunning(hasRunningBundle: { _ in false }))
 assert(padDesktopMirrorAction(panel: 1, monitor: 2, panelMirrors: 0, monitorMirrors: 0) == .mirrorPanelToMonitor)
 assert(padDesktopMirrorAction(panel: 1, monitor: 2, panelMirrors: 2, monitorMirrors: 0) == .none)
 assert(padDesktopMirrorAction(panel: 1, monitor: 2, panelMirrors: 0, monitorMirrors: 1) == .flipMonitorMirrorToPanel)
-print("external display resolution, host detection and mirror direction checks passed")
+// Keep built-in panel surface size consistent when mirrored onto a larger external monitor.
+assert(padOrientedSize(CGSize(width: 952, height: 1520), rotation: 0) == CGSize(width: 952, height: 1520))
+assert(padOrientedSize(CGSize(width: 952, height: 1520), rotation: 90) == CGSize(width: 1520, height: 952))
+assert(padOrientedSize(CGSize(width: 952, height: 1520), rotation: 180) == CGSize(width: 952, height: 1520))
+assert(padOrientedSize(CGSize(width: 952, height: 1520), rotation: 270) == CGSize(width: 1520, height: 952))
+assert(padSurfaceSize(
+    panelBounds: CGSize(width: 1351, height: 846),
+    panelMirrors: kCGNullDirectDisplay,
+    rotation: 90,
+    unrotatedPanelSize: CGSize(width: 952, height: 1520)
+) == CGSize(width: 1351, height: 846))
+assert(padSurfaceSize(
+    panelBounds: CGSize(width: 2560, height: 1440),
+    panelMirrors: 2,
+    rotation: 0,
+    unrotatedPanelSize: CGSize(width: 952, height: 1520)
+) == CGSize(width: 952, height: 1520))
+assert(padSurfaceSize(
+    panelBounds: CGSize(width: 2560, height: 1440),
+    panelMirrors: 2,
+    rotation: 90,
+    unrotatedPanelSize: CGSize(width: 846, height: 1351)
+) == CGSize(width: 1351, height: 846))
+assert(padSurfaceSize(
+    panelBounds: CGSize(width: 2560, height: 1440),
+    panelMirrors: 2,
+    rotation: 0,
+    unrotatedPanelSize: nil
+) == CGSize(width: 2560, height: 1440))
+let panelModes = [
+    PadPanelModeCandidate(width: 852, height: 1360, pixelWidth: 1704, pixelHeight: 2720, isNative: false),
+    PadPanelModeCandidate(width: 952, height: 1520, pixelWidth: 1904, pixelHeight: 3040, isNative: true),
+    PadPanelModeCandidate(width: 1904, height: 3040, pixelWidth: 1904, pixelHeight: 3040, isNative: true),
+]
+assert(padNativeUnrotatedPanelSize(
+    displayPixels: CGSize(width: 1904, height: 3040),
+    modes: panelModes,
+    rotation: 0
+) == CGSize(width: 952, height: 1520))
+assert(padNativeUnrotatedPanelSize(
+    displayPixels: CGSize(width: 3040, height: 1904),
+    modes: [],
+    rotation: 0
+) == CGSize(width: 1520, height: 952))
+assert(padNativeUnrotatedPanelSize(
+    displayPixels: nil,
+    modes: [PadPanelModeCandidate(width: 1520, height: 952, pixelWidth: 3040, pixelHeight: 1904, isNative: true)],
+    rotation: 90
+) == CGSize(width: 952, height: 1520))
+print("external display resolution, host detection, mirror direction and surface sizing checks passed")
 
 // Protocol v2 trackpad theme & gesture packs + custom taps/swipes + safe mode fallback
 let midGestures = TrackpadGesturesSpec(
