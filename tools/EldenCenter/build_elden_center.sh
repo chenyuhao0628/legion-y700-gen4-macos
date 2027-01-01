@@ -144,7 +144,7 @@ if [ -f "$KB_DIR/EldenFullKeyboard.swift" ] && [ -f "$TOOLS_DIR/TinyASR/native.s
   swiftc "${tiny_flags[@]}" -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
     "$TOOLS_DIR/EldenPluginContract.swift" "$KB_DIR/KeyboardPackEngine.swift" \
     "$KB_DIR/EldenFullKeyboard.swift" "$KB_DIR/KeyClickPlayer.swift" "$KB_DIR/FocusPolicy.swift" \
-    "$KB_DIR/FocusProbe.swift" "$KB_DIR/Lexicon.swift" "$KB_DIR/Preferences.swift" \
+    "$KB_DIR/FocusProbe.swift" "$KB_DIR/WindowAvoidance.swift" "$KB_DIR/Lexicon.swift" "$KB_DIR/Preferences.swift" \
     "$KB_DIR/DoubaoVoice.swift" "$KB_DIR/ShortcutPad.swift" "$KB_DIR/NumberPad.swift" \
     "$KB_DIR/WingGeometry.swift" "$KB_DIR/SplitKeyboard.swift" "$KB_DIR/SymbolPager.swift" \
     -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices \

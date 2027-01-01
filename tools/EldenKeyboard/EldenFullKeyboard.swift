@@ -1909,7 +1909,8 @@ private final class FullKeyboardCanvasView: NSView {
                 return nil
             }()
             let isChinActive = isChin && chinToolID != nil && (
-                (chinToolID == model.panel && !model.panel.isEmpty)
+                (chinToolID == WindowAvoidanceTool.id && model.windowFitted)
+                || (chinToolID == model.panel && !model.panel.isEmpty)
                 || (chinToolID == model.shortcutPress.id && model.shortcutPress.id != nil)
             )
             let bg: NSColor
@@ -2307,6 +2308,7 @@ private extension FullKeyboardCanvasView {
                     "滑行": "scribble", "设置": "gearshape", "声音": "speaker.wave.2", "振动": "waveform",
                     "键盘": "keyboard", "快捷键": "command", "收起": "keyboard.chevron.compact.down",
                     Shortcut.voice.id: "mic.fill",
+                    WindowAvoidanceTool.id: WindowAvoidanceTool.symbol,
                 ]
                 let chinKey: (String, String) -> KeyDef? = { prefix, id in
                     let keyID = "\(prefix)-\(id)"
@@ -2545,6 +2547,10 @@ private extension FullKeyboardCanvasView {
             case "声音": model.prefs.sounds.toggle()
             case "振动": model.prefs.haptics.toggle()
             case "自动弹": model.prefs.auto.toggle()
+            case "切换避让":
+                let modes = WindowAvoidanceMode.allCases
+                let cur = modes.firstIndex(of: model.prefs.effectiveWindowAvoidance) ?? 0
+                model.prefs.effectiveWindowAvoidance = modes[(cur + 1) % modes.count]
             case "原生中文": model.prefs.builtinPinyin = !model.prefs.usesBuiltinPinyin
             case "数字行": model.prefs.numberRow.toggle()
             case "切换全键盘风格":
@@ -2954,14 +2960,19 @@ private final class KeyboardGrip: NSView {
             let delta = CGPoint(x: point.x - drag.point.x, y: point.y - drag.point.y)
             let frame = KeyboardGeometry.resized(drag.frame, corner: corner, delta: delta, in: drag.limit,
                                                  nine: nine, touch: touch, previewHeight: previewHeight)
-            if keyboard.frame != frame { keyboard.setFrame(frame, display: false) }
+            if keyboard.frame != frame {
+                keyboard.setFrame(frame, display: false)
+                onChange?()
+            }
             return
         }
+        let oldFrame = keyboard.frame
         let x = drag.frame.minX + point.x - drag.point.x
         let y = drag.frame.minY + point.y - drag.point.y
         keyboard.setFrameOrigin(CGPoint(
             x: max(drag.limit.minX, min(x, drag.limit.maxX - drag.frame.width)),
             y: max(drag.limit.minY, min(y, drag.limit.maxY - drag.frame.height))))
+        if keyboard.frame != oldFrame { onChange?() }
     }
 
     func end() {
@@ -3137,6 +3148,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private let model = KeyboardState()
     private var settings: NSWindow?
     private var lastEditor: AXUIElement?
+    private let windowAvoidance = WindowAvoidanceController()
     private var shortcutPress: ShortcutPress { model.shortcutPress }
     private var noticeTask: Task<Void, Never>?
 
@@ -3204,6 +3216,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     private var managedByHost: Bool { CommandLine.arguments.contains("--managed-by-host") }
     private var parentDeathSource: DispatchSourceProcess?
+    private var sigtermSource: DispatchSourceSignal?
 
     private func restartKeyboard() {
         guard !model.restarting, !screenLocked else { return }
@@ -3329,6 +3342,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             placement.record(frame, in: limit.insetBy(dx: -8, dy: -8),
                              resized: resized, previewHeight: previewHeight)
             savePlacement()
+            positionGrip()
+            if panel.isVisible && model.previewText == nil && !screenLocked && !model.prefs.split {
+                windowAvoidance.keyboardFrameDidChange(
+                    panel: panel, grip: gripPanel, mode: model.prefs.effectiveWindowAvoidance
+                )
+            }
         }
     }
 
@@ -3463,6 +3482,16 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func activeApplicationChanged(_ notification: Notification) {
+        if model.previewText == nil {
+            let app = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+                ?? NSWorkspace.shared.frontmostApplication
+            windowAvoidance.noteActiveApplication(app)
+            if panel.isVisible && !screenLocked && !model.prefs.split {
+                windowAvoidance.applyAutomaticIfNeeded(
+                    panel: panel, grip: gripPanel, mode: model.prefs.effectiveWindowAvoidance
+                )
+            }
+        }
         if screenLocked && !Self.isLoginWindowOrLockedSession() {
             onScreenUnlocked()
         }
@@ -3748,6 +3777,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             showPanel()
             return
         }
+        installTerminationSignalHandler()
         buildPanel()
         buildLockPill()
         buildStatusItem()
@@ -3878,9 +3908,32 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         checkFocus()
     }
 
+    private func installTerminationSignalHandler() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.handleTerminationSignal()
+        }
+        source.resume()
+        sigtermSource = source
+    }
+
+    private func handleTerminationSignal() {
+        sigtermSource?.cancel()
+        sigtermSource = nil
+        shortcutPress.stop()
+        if model.previewText == nil {
+            windowAvoidance.restoreAllSynchronously(expandOnHide: model.prefs.effectiveExpandWindowOnHide)
+        }
+        exit(0)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         shortcutPress.stop()
         if model.previewText != nil { return }
+        windowAvoidance.restoreAllSynchronously(expandOnHide: model.prefs.effectiveExpandWindowOnHide)
         cancelClickFollowUp(clearRetap: true)
         if let monitor = clickMonitor {
             NSEvent.removeMonitor(monitor)
@@ -4142,6 +4195,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             case "切换全拼尺寸": self?.toggleTouchCompactSize()
             case "输入源提示":
                 if let name = self?.model.sourceName { self?.shortcutNotice("输入源：" + name) }
+            case WindowAvoidanceTool.id: self?.fitFrontmostWindowManually()
             default: break
             }
         }
@@ -4180,6 +4234,19 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 || prefs.fuzzy != previous.fuzzy || prefs.glide != previous.glide
             {
                 cv.switchPage()
+            }
+            if prefs.effectiveWindowAvoidance != previous.effectiveWindowAvoidance,
+               self.model.previewText == nil, !self.screenLocked, self.panel.isVisible, !prefs.split
+            {
+                if prefs.effectiveWindowAvoidance == .off {
+                    self.windowAvoidance.keyboardDidHide(
+                        panel: self.panel, mode: .off, expandOnHide: prefs.effectiveExpandWindowOnHide
+                    )
+                } else {
+                    self.windowAvoidance.applyAutomaticIfNeeded(
+                        panel: self.panel, grip: self.gripPanel, mode: prefs.effectiveWindowAvoidance
+                    )
+                }
             }
             if !self.model.secure && (
                 prefs.geometryLayout != previous.geometryLayout
@@ -4264,6 +4331,15 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             view.toolTip = "拖动调整键盘大小"
             view.autoresizingMask = [corner.left ? .maxXMargin : .minXMargin,
                                      corner.top ? .minYMargin : .maxYMargin]
+            view.onChange = { [weak self] in
+                guard let self else { return }
+                self.positionGrip()
+                if self.panel.isVisible && self.model.previewText == nil && !self.screenLocked && !self.model.prefs.split {
+                    self.windowAvoidance.keyboardFrameDidChange(
+                        panel: self.panel, grip: self.gripPanel, mode: self.model.prefs.effectiveWindowAvoidance
+                    )
+                }
+            }
             view.onCommit = commit
             corners.append(view)
             content.addSubview(view)
@@ -4292,9 +4368,32 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         handle.contentView = grip
         gripPanel = handle
         grip.onCommit = commit
-        grip.onRelease = { [weak self] in
-            self?.positionGrip()
+        grip.onChange = { [weak self] in
+            guard let self else { return }
+            self.positionGrip()
+            if self.panel.isVisible && self.model.previewText == nil && !self.screenLocked && !self.model.prefs.split {
+                self.windowAvoidance.keyboardFrameDidChange(
+                    panel: self.panel, grip: self.gripPanel, mode: self.model.prefs.effectiveWindowAvoidance
+                )
+            }
         }
+        grip.onRelease = { [weak self] in
+            guard let self else { return }
+            self.positionGrip()
+            if self.model.previewText == nil && !self.screenLocked && !self.model.prefs.split {
+                self.windowAvoidance.keyboardFrameDidChange(
+                    panel: self.panel, grip: self.gripPanel, mode: self.model.prefs.effectiveWindowAvoidance
+                )
+            }
+        }
+        windowAvoidance.onActiveWindowFittedChanged = { [weak self] fitted in
+            guard let self else { return }
+            if self.model.windowFitted != fitted {
+                self.model.windowFitted = fitted
+                self.canvas?.redraw()
+            }
+        }
+        windowAvoidance.noteActiveApplication(NSWorkspace.shared.frontmostApplication)
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(positionGrip), name: name, object: p)
         }
@@ -4382,10 +4481,15 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func refit() {
-        fitPanel(animate: false)
+        fitPanel(animate: false, notifyWindowAvoidance: false)
+        if model.previewText == nil && !screenLocked && !model.prefs.split {
+            windowAvoidance.screenParametersDidChange(
+                panel: panel, grip: gripPanel, mode: model.prefs.effectiveWindowAvoidance
+            )
+        }
     }
 
-    private func fitPanel(animate: Bool) {
+    private func fitPanel(animate: Bool, notifyWindowAvoidance: Bool = true) {
         guard let panel, let screen = panel.screen ?? NSScreen.main else { return }
         if grip.dragging { grip.end() }
         for view in corners where view.dragging { view.end() }
@@ -4416,7 +4520,25 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             panel.setFrame(frame, display: true, animate: motion)
         }
         positionGrip()
+        if notifyWindowAvoidance && panel.isVisible && model.previewText == nil && !screenLocked {
+            windowAvoidance.keyboardFrameDidChange(
+                panel: panel, grip: gripPanel, mode: model.prefs.effectiveWindowAvoidance
+            )
+        }
         if screenLocked { showLockPill() }
+    }
+
+    private func fitFrontmostWindowManually() {
+        guard model.previewText == nil, !screenLocked, panel.isVisible else { return }
+        if model.prefs.split {
+            shortcutNotice("分体键盘浮于两侧，无需避让窗口")
+            return
+        }
+        windowAvoidance.toggleFitFrontmostWindow(
+            panel: panel, grip: gripPanel, expandOnHide: model.prefs.effectiveExpandWindowOnHide
+        ) { [weak self] feedback in
+            self?.shortcutNotice(feedback.message)
+        }
     }
 
     private func showPanel() {
@@ -4440,6 +4562,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             gripPanel.orderFrontRegardless()
         }
         updateIcon()
+        if model.previewText == nil && !screenLocked && !model.prefs.split {
+            windowAvoidance.noteActiveApplication(NSWorkspace.shared.frontmostApplication)
+            windowAvoidance.applyAutomaticIfNeeded(
+                panel: panel, grip: gripPanel, mode: model.prefs.effectiveWindowAvoidance
+            )
+        }
         if model.previewText == nil && !CGPreflightPostEventAccess() && trustPollTimer == nil {
             trustPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
@@ -4462,6 +4590,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         canvas.cleanup()
         if grip.dragging { grip.end() }
         for corner in corners where corner.dragging { corner.end() }
+        if model.previewText == nil {
+            windowAvoidance.keyboardDidHide(
+                panel: panel, mode: model.prefs.effectiveWindowAvoidance,
+                expandOnHide: model.prefs.effectiveExpandWindowOnHide
+            )
+        }
         for (wing, bar) in handles {
             if bar.parent != nil { wing.removeChildWindow(bar) }
             bar.orderOut(nil)
