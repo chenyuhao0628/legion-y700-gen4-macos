@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v1.1.1-elden"
+VERSION="v1.1.3-elden"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 NPU=0
@@ -56,7 +56,7 @@ if (manifest.get("upstream_commit") != "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
         manifest.get("npu") != {"abi": 1, "default_enabled": False}):
     raise SystemExit("Expected matching pack-npu archives in --out")
 PYTHON
-  if [ "$VERSION" = "v1.1.1-elden" ]; then VERSION=v1.1.1-elden-toolkit-npu; fi
+  if [ "$VERSION" = "v1.1.3-elden" ]; then VERSION=v1.1.3-elden-toolkit-npu; fi
 fi
 if [[ "$VERSION" == v0.17.* ]]; then
   if [ "$NPU" -eq 1 ]; then
@@ -157,6 +157,12 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     "$STAGE/tools/EldenUnlock/test_elden_unlock_core.dSYM" \
     "$STAGE/tools/EldenUnlock/test_admin_mechanism" \
     "$STAGE/tools/EldenUnlock/test_admin_mechanism.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_unlock_mechanism" \
+    "$STAGE/tools/EldenUnlock/test_unlock_mechanism.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_unlock_daemon" \
+    "$STAGE/tools/EldenUnlock/test_unlock_daemon.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_lockscreen_theme" \
+    "$STAGE/tools/EldenUnlock/test_lockscreen_theme.dSYM" \
     "$STAGE/tools/EldenUnlock/test_display_state" \
     "$STAGE/tools/EldenUnlock/test_display_state.dSYM" \
     "$STAGE/tools/EldenUnlock/test_admin_policy" \
@@ -168,6 +174,7 @@ fi
 echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnostics, board & subsystem patches..."
 cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/elden_codesign.sh" "$STAGE/tools/"
+cp "$REPO_ROOT/tools/EldenLockSwitch.h" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/EldenCenter/org.elden.EldenCenter.plist" "$STAGE/tools/EldenCenter/"
 cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
 cp "$REPO_ROOT/tools/EldenOta/elden-self-update.py" "$STAGE/tools/EldenOta/"
@@ -205,12 +212,15 @@ for sc in \
   elden_resign_testkey_chain.py \
   elden_runtime.py \
   elden_sensor_pack.py \
+  pack_eldenpack.py \
+  create_plugin_repo.py \
   prepare_stage2b.py \
   gui_assets.py \
   ota_push.sh \
   patch_invariants.py \
   verify_release.py \
   split_elden_patch.py \
+  stage_esp.sh \
   tablet_selfcheck.py \
   restore_android_boot.sh
 do
@@ -218,6 +228,7 @@ do
 done
 cp "$REPO_ROOT/scripts/builder/elden-compile-driver.sh" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/builder/elden-pack-boot.sh" "$STAGE/scripts/builder/"
+cp "$REPO_ROOT/scripts/builder/elden_build.py" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/builder/elden-pack-prebuilt.py" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/installer/"*.py "$STAGE/scripts/installer/"
 cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"
@@ -241,7 +252,8 @@ cp "$REPO_ROOT/docs/plugin-development.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/USB_HOST_DEBUG_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/AI_AGENT_PLAYBOOK.md" "$STAGE/docs/"
 mkdir -p "$STAGE/plugins"
-cp -R "$REPO_ROOT/plugins/examples" "$STAGE/plugins/"
+cp -R "$REPO_ROOT/plugins/template" "$STAGE/plugins/"
+cp -R "$REPO_ROOT/tools/EldenLandscapePicker" "$STAGE/tools/"
 mkdir -p "$STAGE/.agents/skills"
 cp -R "$REPO_ROOT/.agents/skills/elden-installer" "$STAGE/.agents/skills/"
 cp "$REPO_ROOT/docs/THIRD_PARTY_ANDROID_PORTS.md" "$STAGE/docs/"
@@ -266,13 +278,13 @@ bash tools/install_elden_toolkit.sh                  # 中文交互式菜单
 bash tools/install_elden_toolkit.sh --status         # 查看安装层级与自启状态
 bash tools/install_elden_toolkit.sh --install center-all
 \`\`\`
-- \`tools/EldenCenter/EldenCenter.app\`（推荐·统一单 App）+ \`elden-refreshd\` / \`elden-npud\`：整合状态栏控制中心、主设置与插件管理中心、6 行/双拇指分体软键盘、虚拟触控板、锁屏与人脸设置入口以及官方内置沙盒插件（离线语音输入与屏幕旋转方向 HUD）；在系统设置仅需授权一次，升级时用本机证书重新封签保留已有权限
+- \`tools/EldenCenter/EldenCenter.app\`（推荐·统一单 App）+ \`elden-refreshd\` / \`elden-npud\`：整合状态栏控制中心、主设置与插件管理中心、6 行/双拇指分体软键盘、虚拟触控板、锁屏与人脸设置入口以及内置插件（离线语音输入和旋转提示）；在系统设置仅需授权一次，升级时用本机证书重新封签保留已有权限
 - \`tools/EldenToolbox/EldenToolbox.app\` / \`tools/EldenStatus/EldenStatus.app\` / \`tools/EldenKeyboard/EldenKeyboard.app\`（兼容旧版分体包）：供存量旧版用户过渡与兼容排查；在旧版工具箱中点击「一键对齐」或执行机内「系统更新」均可自动平滑迁入 \`EldenCenter.app\`
 - \`tools/EldenOta/elden-ota\`（系统级 CLI）+ \`elden-self-update.py\` + \`org.elden.boot-healthy.plist\`：免 9008 机内原生 GUI 一键更新（5 源并发测速自动回退 + 联动同步配套软件 + 自动回滚备份）
 - \`tools/EldenHaptics/elden-haptic\`（系统级 CLI，无自启）：免 sudo 双线性马达震动反馈命令行工具
 - \`tools/EldenUnlock/\`（强系统级锁屏插件，默认不改 AuthorizationDB）：触控 PIN/图案/离线人脸解锁插件（内置 \`Face/\` 人脸识别组件）+ 1 秒还原脚本 \`restore_authdb.sh\`
 - \`tools/EldenPowerKeySleep/elden-powerkey-sleep\`（系统级 LaunchDaemon，默认自启）+ \`install_powerkey_sleep.sh\`：电源键息屏/瞬时锁屏守护进程
-- \`plugins/examples/\` + \`docs/plugin-development.md\`：官方插件示例（离线语音、旋转 HUD、遥测卡片）与扩展插件开发指南
+- \`plugins/template/\` + \`docs/plugin-development.md\`：插件仓库模板与扩展插件开发指南
 - \`docs/BEGINNER_GUIDE.md\` + \`docs/TROUBLESHOOTING.md\` + \`scripts/elden_kb.py\`：零命令行小白快速上手指南与离线排障知识库检索工具
 - \`scripts/collect_blackbox_logs.sh\`：黑匣子日志一键采集与脱敏脚本（读取 \`machdep.sm8750_last_reset\` / \`last_panic\` / \`last_console\` 三大硬件黑匣子 + \`dmesg\` + 硬件遥测）
 - \`scripts/elden_sensor_pack.py\`：TB322FC 传感器配置包（\`EFI/DARWIN/erhai-sensors.pack\`）生成与校验脚本（从本机 \`vendor_a\` 与可选 \`persist\` 打包，解决首次装机后自动旋转与自动亮度不工作）
@@ -305,13 +317,13 @@ cp -r <本工具包目录>/boards/elden boards/
 ## English Quick Guide
 
 ### 1. Included Pre-Built macOS arm64 Utilities (\`tools/\`)
-- \`tools/EldenCenter/EldenCenter.app\` (Recommended unified single app) + \`elden-refreshd\` / \`elden-npud\`: All-in-one menu bar control center, management & plugin hub, 6-row & split-thumb virtual keyboard, virtual trackpad, lockscreen/face settings UI, and built-in sandboxed plugins (offline TinyASR voice input & rotation HUD) with a single macOS privacy permission identity
+- \`tools/EldenCenter/EldenCenter.app\` (Recommended unified single app) + \`elden-refreshd\` / \`elden-npud\`: All-in-one menu bar control center, management & plugin hub, 6-row & split-thumb virtual keyboard, virtual trackpad, lockscreen/face settings UI, and built-in plugins (offline TinyASR voice input and rotation HUD) with a single macOS privacy permission identity
 - \`tools/EldenToolbox/EldenToolbox.app\` / \`tools/EldenStatus/EldenStatus.app\` / \`tools/EldenKeyboard/EldenKeyboard.app\`: Legacy split bundles retained for smooth one-click migration into \`EldenCenter.app\`
 - \`tools/EldenOta/elden-ota\` + \`elden-self-update.py\` + \`org.elden.boot-healthy.plist\`: Native GUI on-device updater with 5-source speed probe/failover, companion software sync, and automatic fallback boot backup
 - \`tools/EldenHaptics/elden-haptic\`: Zero-sudo dual AW86937 linear haptics CLI
 - \`tools/EldenUnlock/\`: PIN/pattern/offline face touch lockscreen AuthorizationPlugin (with built-in \`Face/\` worker & models) + 1-second \`restore_authdb.sh\` recovery
 - \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`: Power-key display-sleep & instant-lock daemon
-- \`plugins/examples/\` + \`docs/plugin-development.md\`: Sample sandboxed plugins and developer guide
+- \`plugins/template/\` + \`docs/plugin-development.md\`: GitHub template and developer guide
 - \`docs/BEGINNER_GUIDE.md\` + \`docs/TROUBLESHOOTING.md\` + \`scripts/elden_kb.py\`: Beginner quick-start guide and offline troubleshooting index
 - \`docs/FIRST_INSTALL.md\`: End-to-end first-time EDL 9008 install & reproducible stage2b packaging guide (including \`elden_sensor_pack.py\` for auto-rotation & ALS, GKI v4 boot signing, \`.259/.358\` LUN4 zero-downgrade \`elden_resign_testkey_chain.py\`, \`elden_gpt_carve.py\`, and \`prepare_stage2b.py\`)
 - \`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\`: Multi-OS coexistence spec & CLI toolkit (Android / macOS / Mainline Linux Tier 1 presets plus opt-in experimental iPadOS / WOA planning, 4K LUN0 GPT planner, \`unixnu.toml\` menu builder, single-\`boot_a\` Stage 0 hook/unhook, and offline \`doctor\`)
@@ -468,7 +480,7 @@ EOF
 
 On an existing macOS 27.3 installation, download the standalone **EldenCenter** zip (or choose **组件与自启 → 一键对齐** in your existing Toolbox) to smoothly migrate into the unified **EldenCenter** app while keeping your permissions, autostart, and lockscreen settings. Then open **系统更新** to update the system through the new native graphical updater with automatic mirror speed selection and companion software sync. For a first installation, download **EldenWizard** for your computer and back up Android data before repartitioning.
 
-This release introduces the unified single-app **EldenCenter** with a sandboxed plugin hub (including built-in offline voice input and rotation HUD), replaces the terminal updater with a native graphical updater with 5-source auto-failover, adds lossless one-click dual-boot stage0 upgrades, brings dual USB-C concurrent charging with short-edge PC data mode, adds a split-thumb floating keyboard layout, adds boot-menu last-OS memory with a 10-second timeout and settings page, upgrades the underlying drivers to v1.1.0, and seamlessly migrates existing PIN, gesture, face unlock, and admin face grants when activating a permanent device identity.
+This release introduces the unified single-app **EldenCenter** with a plugin hub (including built-in offline voice input and rotation HUD), replaces the terminal updater with a native graphical updater with 5-source auto-failover, adds lossless one-click dual-boot stage0 upgrades, brings dual USB-C concurrent charging with short-edge PC data mode, adds a split-thumb floating keyboard layout, adds boot-menu last-OS memory with a 10-second timeout and settings page, upgrades the underlying drivers to v1.1.0, and seamlessly migrates existing PIN, gesture, face unlock, and admin face grants when activating a permanent device identity.
 
 The macOS 27.3 kernel payload builds on the system verified against hardware baseline \`b80c3c3f\` with the v1.1.0 driver updates included. Full end-to-end hardware regression testing for this release is pending.
 

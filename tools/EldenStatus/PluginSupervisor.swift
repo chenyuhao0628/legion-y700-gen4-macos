@@ -74,9 +74,9 @@ final class PluginOverlayHUD {
     private var panel: NSPanel?
     private var dismissTask: DispatchWorkItem?
 
-    func show(_ spec: EldenPluginOverlaySpec) {
+    func show(_ spec: EldenPluginOverlaySpec, routeToProvider: Bool = true) {
         guard !Self.isSessionLockedOrOffConsole() else { return }
-        if !PluginSupervisor.shared.slotManager.isSafeModeActive,
+        if routeToProvider, !PluginSupervisor.shared.slotManager.isSafeModeActive,
            PluginSupervisor.shared.dispatchSlotEvent(
                slot: .slotOverlayHud,
                event: "slot.overlay.hud.show",
@@ -302,6 +302,7 @@ final class PluginSupervisor {
     var pointerEventHandler: ((EldenPluginPointerEventRequest) -> Bool)?
     var focusProvider: (() -> EldenFocusObservation)?
     var displayProvider: (() -> EldenDisplayObservation)?
+    private var lastBuiltinRotation: Int?
 
     /// SlotManager dependency & optional test override for the 3.0s startup handshake timeout.
     var slotManager: SlotManager = .shared
@@ -329,6 +330,7 @@ final class PluginSupervisor {
     private var started = false
     private var pendingUIUpdateWork: DispatchWorkItem?
     private var pendingSnapshotWork: DispatchWorkItem?
+    private var lastPublishedPlugins: [String: EldenPluginRuntimeEntry] = [:]
     private let socketQueue = DispatchQueue(label: "org.elden.PluginBroker", qos: .utility)
 
     var socketURL: URL { socketURLOverride ?? EldenPluginPaths.brokerSocketFile }
@@ -423,6 +425,8 @@ final class PluginSupervisor {
         started = true
         // Never allow a dying plugin socket to terminate the host via SIGPIPE.
         Darwin.signal(SIGPIPE, SIG_IGN)
+        let display = displayProvider?() ?? Self.collectCurrentDisplayObservation()
+        lastBuiltinRotation = display.displays.first(where: \.isBuiltin)?.rotationDeg
         ensurePluginDirectories()
         startSocketServer()
         DistributedNotificationCenter.default().addObserver(
@@ -552,6 +556,7 @@ final class PluginSupervisor {
         // Stop plugins removed from disk.
         for (id, m) in managed where !activeIds.contains(id) {
             slotManager.markHandshakeCompleted(for: id)
+            slotManager.clearFault(for: id)
             stopManagedPlugin(m, clearUI: true)
             managed.removeValue(forKey: id)
         }
@@ -561,7 +566,8 @@ final class PluginSupervisor {
             let existing = managed[plugin.id]
 
             // If manifest/files changed, restart cleanly under new validation.
-            if let ex = existing, ex.plugin.manifestDigest != plugin.manifestDigest {
+            if let ex = existing, ex.plugin.manifestDigest != plugin.manifestDigest ||
+                ex.plugin.directoryURL != plugin.directoryURL || ex.plugin.source != plugin.source {
                 slotManager.markHandshakeCompleted(for: plugin.id)
                 stopManagedPlugin(ex, clearUI: true)
                 managed.removeValue(forKey: plugin.id)
@@ -601,7 +607,6 @@ final class PluginSupervisor {
                 continue
             }
 
-            // Safe mode skips all non-builtin executable plugins immediately.
             if safeMode && plugin.source != .builtin {
                 slotManager.markHandshakeCompleted(for: plugin.id)
                 stopManagedPlugin(entry, clearUI: true)
@@ -695,15 +700,16 @@ final class PluginSupervisor {
         return slotManager.resolvedProviderId(for: slot, discovered: discoveredAll, trustStore: store)
     }
 
+    private func connectedProvider(for slot: EldenPluginSlot) -> ManagedPlugin? {
+        let id = activeSlotProviderId(for: slot)
+        guard id != slot.defaultBuiltinId, let entry = managed[id],
+              entry.state == .running, entry.clientFD >= 0 else { return nil }
+        return entry
+    }
+
     @discardableResult
     func dispatchSlotEvent(slot: EldenPluginSlot, event: String, params: [String: Any] = [:]) -> Bool {
-        let activeId = activeSlotProviderId(for: slot)
-        guard activeId != slot.defaultBuiltinId,
-              let entry = managed[activeId],
-              entry.state == .running,
-              entry.clientFD >= 0 else {
-            return false
-        }
+        guard let entry = connectedProvider(for: slot) else { return false }
         sendJSON(["event": event, "params": params], to: entry.clientFD)
         return true
     }
@@ -734,6 +740,11 @@ final class PluginSupervisor {
 
     /// Broadcasts display layout and orientation changes to subscribed `display.observe` plugins.
     func broadcastDisplay(_ obs: EldenDisplayObservation) {
+        if let rotation = obs.displays.first(where: \.isBuiltin)?.rotationDeg, rotation != lastBuiltinRotation {
+            lastBuiltinRotation = rotation
+            dispatchSlotEvent(slot: .slotOverlayRotation, event: "slot.overlay.rotation.show",
+                              params: ["rotation_deg": rotation])
+        }
         let payload: [String: Any] = ["event": "display.changed", "params": obs.toDictionary()]
         for entry in managed.values where entry.state == .running && entry.clientFD >= 0 && entry.capabilities.contains(.displayObserve) && entry.subscribedDisplay {
             sendJSON(payload, to: entry.clientFD)
@@ -805,6 +816,10 @@ final class PluginSupervisor {
         proc.currentDirectoryURL = entry.plugin.directoryURL
 
         var env = ProcessInfo.processInfo.environment
+        if FileManager.default.isExecutableFile(atPath: "/opt/elden/python/bin/python3") {
+            env["PATH"] = "/opt/elden/python/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        }
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["ELDEN_BROKER_SOCK"] = socketURL.path
         env["ELDEN_PLUGIN_ID"] = entry.plugin.id
         env["ELDEN_PLUGIN_TOKEN"] = entry.token
@@ -863,7 +878,7 @@ final class PluginSupervisor {
                                     for: slot, discovered: self.discoveredAll, trustStore: store
                                 )
                                 if activeId == entry.plugin.id {
-                                    self.spawnPlugin(entry)
+                                    self.reloadPlugins()
                                 }
                             }
                         }
@@ -887,7 +902,7 @@ final class PluginSupervisor {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak entry] in
                         guard let self, let entry, self.started, !entry.intentionallyStopped, !entry.breaker.faulted else { return }
                         if entry.process?.isRunning != true {
-                            self.spawnPlugin(entry)
+                            self.reloadPlugins()
                         }
                     }
                 }
@@ -928,6 +943,7 @@ final class PluginSupervisor {
 
     private func stopManagedPlugin(_ entry: ManagedPlugin, clearUI: Bool) {
         entry.intentionallyStopped = true
+        entry.token = ""
         entry.handshakeCompleted = false
         entry.subscribedFocus = false
         entry.subscribedDisplay = false
@@ -1250,12 +1266,13 @@ final class PluginSupervisor {
             }
             clientAuthTimers.removeValue(forKey: fd)?.cancel()
             entry.clientFD = fd
+            entry.token = ""
             entry.handshakeCompleted = true
             entry.lastHeartbeatAt = Date().timeIntervalSince1970
             clientPluginByFD[fd] = pluginId
             slotManager.markHandshakeCompleted(for: pluginId)
             reply(id: reqId, ok: true, result: [
-                "host_version": "3.1.0",
+                "host_version": EldenPluginPaths.hostVersion,
                 "api_version": 2,
                 "capabilities": entry.capabilities.map(\.rawValue).sorted(),
                 "slot": entry.plugin.manifest.slot ?? "",
@@ -1337,7 +1354,10 @@ final class PluginSupervisor {
             if let pData = try? JSONSerialization.data(withJSONObject: params),
                let spec = try? JSONDecoder().decode(EldenPluginOverlaySpec.self, from: pData) {
                 entry.lastOverlayAt = nowMono
-                PluginOverlayHUD.shared.show(spec)
+                let builtinRotation = entry.plugin.id == EldenPluginSlot.slotOverlayRotation.defaultBuiltinId
+                if !builtinRotation || connectedProvider(for: .slotOverlayRotation) == nil {
+                    PluginOverlayHUD.shared.show(spec, routeToProvider: entry.plugin.manifest.parsedSlot != .slotOverlayHud)
+                }
                 reply(id: reqId, ok: true, to: fd)
             } else {
                 reply(id: reqId, ok: false, error: "invalid_overlay_schema", to: fd)
@@ -1999,8 +2019,19 @@ final class PluginSupervisor {
         )
         let dir = runtimeFileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(snap) {
-            try? data.write(to: runtimeFileURL, options: .atomic)
+        do {
+            try JSONEncoder().encode(snap).write(to: runtimeFileURL, options: .atomic)
+            let changed = entries.count != lastPublishedPlugins.count || entries.contains { id, entry in
+                let prior = lastPublishedPlugins[id]
+                return prior?.state != entry.state || prior?.panelTitle != entry.panelTitle || prior?.faultReason != entry.faultReason
+            }
+            lastPublishedPlugins = entries
+            if changed && runtimeSnapshotFileOverride == nil {
+                DistributedNotificationCenter.default().postNotificationName(
+                    EldenPluginPaths.runtimeChangedNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+            }
+        } catch {
+            NSLog("[PluginSupervisor] runtime snapshot: %@", error.localizedDescription)
         }
     }
 }

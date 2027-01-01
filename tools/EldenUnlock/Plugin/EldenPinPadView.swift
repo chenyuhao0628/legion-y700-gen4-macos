@@ -237,13 +237,59 @@ struct EldenUnlockRootView: View {
     let onUpdatePrefs: (String, String, Bool) -> Void
     let onFetchStatus: (@escaping (String) -> Void) -> Void
 
-    @State private var leaving = false
+    private enum Handoff {
+        case submitting, accepted, waiting, retrying, retryFailed
 
-    private func handleTransition(_ event: String?) -> Bool {
-        guard event == "unlock_fade" else { return false }
-        withAnimation(.easeInOut(duration: 0.18)) { leaving = true }
+        var canRetry: Bool { self == .waiting || self == .retryFailed }
+
+        var message: String {
+            switch self {
+            case .submitting, .accepted: return "正在解锁…"
+            case .waiting: return "正在等待系统响应…"
+            case .retrying: return "正在重新登录…"
+            case .retryFailed: return "暂时无法重新登录，请稍后重试"
+            }
+        }
+    }
+
+    @State private var handoff: Handoff?
+
+    private func handleTransition(_ ok: Bool, _ event: String?) -> Bool {
+        if event == "handoff_waiting" {
+            if handoff == .accepted { handoff = .waiting }
+            return true
+        }
+        guard handoff == nil || handoff == .submitting else { return true }
+        if event == "unlock_fade" {
+            handoff = .submitting
+            return true
+        }
+
+        isVerifying = false
+        guard ok || event == "handoff_failed" else {
+            handoff = nil
+            return false
+        }
+        enteredPin = ""
+        nativePassword = ""
+        watchingFace = false
+        faceScanning = false
+        faceMatched = false
+        faceResultAt = nil
+        faceInfo = ""
+        handoff = ok ? .accepted : nil
+        bannerMessage = ok ? "" : "系统未能完成解锁，请重试"
         return true
     }
+
+    private func requestLogin() {
+        guard handoff?.canRetry == true else { return }
+        handoff = .retrying
+        onVerifyPattern("handoff:retry") { ok, _, _, _, _, _ in
+            if !ok, handoff == .retrying { handoff = .retryFailed }
+        }
+    }
+
     @State private var now: Date = Date()
     @State private var status: EldenUnlockStatusModel
     @State private var mode: EldenUnlockMode
@@ -253,7 +299,6 @@ struct EldenUnlockRootView: View {
     @State private var enteredPin: String = ""
     @State private var nativePassword: String = ""
     @State private var isVerifying: Bool = false
-    @State private var isUnlocked: Bool = false
     @State private var lockTheme: LockscreenThemeSpec = .glass
     @State private var isErrorState: Bool = false
     @State private var shakeTrigger: CGFloat = 0
@@ -340,7 +385,7 @@ struct EldenUnlockRootView: View {
     }
 
     private func handleDigit(_ d: String) {
-        guard !isVerifying, !isUnlocked, cooldownSec <= 0, !forceNative else { return }
+        guard !isVerifying, handoff == nil, cooldownSec <= 0, !forceNative else { return }
         guard enteredPin.count < status.pinLength else { return }
         enteredPin.append(d)
         if enteredPin.count == status.pinLength { submitPin(enteredPin) }
@@ -349,9 +394,7 @@ struct EldenUnlockRootView: View {
     private func submitPin(_ pin: String) {
         isVerifying = true
         onVerifyPin(pin) { ok, errCode, failCnt, cdRem, triesLeft, forceNat in
-            if handleTransition(errCode) { return }
-            isVerifying = false
-            if ok { isUnlocked = true; bannerMessage = ""; return }
+            if handleTransition(ok, errCode) { return }
             enteredPin = ""
             handleAuthFailure(errCode: errCode, failCnt: Int(failCnt), cdRem: Int(cdRem),
                               triesLeft: Int(triesLeft), forceNat: forceNat)
@@ -367,12 +410,13 @@ struct EldenUnlockRootView: View {
     @State private var faceEpoch = 0
 
     private func cancelFace() {
+        guard handoff == nil || handoff == .submitting else { return }
+        faceEpoch += 1
         faceResultAt = nil
         faceMatched = false
         faceTried = true
         if faceScanning {
-            leaving = false
-            faceEpoch += 1
+            handoff = nil
             faceScanning = false
             faceInfo = ""
             onVerifyPattern("face:cancel") { _,_,_,_,_,_ in }
@@ -393,7 +437,7 @@ struct EldenUnlockRootView: View {
     }
 
     private func tryFace() {
-        guard status.faceReady, !faceScanning, !isVerifying, !isUnlocked, cooldownSec == 0,
+        guard status.faceReady, !faceScanning, !isVerifying, handoff == nil, cooldownSec == 0,
               !forceNative, mode == .pattern else { return }
         faceTried = true
         faceScanning = true
@@ -404,21 +448,15 @@ struct EldenUnlockRootView: View {
         let current = faceEpoch
         onVerifyPattern("face:match") { ok,err,_,_,_,_ in
             guard current == faceEpoch else { return }
-            if handleTransition(err) { return }
+            if handleTransition(ok, err) { return }
             if err == "face_matched" {
                 faceMatched = true
                 faceResultAt = Date()
                 return
             }
             faceScanning = false
-            if ok {
-                isUnlocked = true
-                faceInfo = ""
-                return
-            }
             faceMatched = false
             faceResultAt = nil
-            leaving = false
             faceFailure(err)
             guard err != "face_cancel" else { return }
             faceResultAt = Date()
@@ -433,11 +471,12 @@ struct EldenUnlockRootView: View {
 
     // Quick second power presses may restore the panel without a workspace wake.
     private func checkDisplay() {
-        guard watchingFace, status.faceReady, !facePollPending, !faceScanning, !isVerifying, !isUnlocked else {return}
+        guard watchingFace, status.faceReady, !facePollPending, !faceScanning, !isVerifying, handoff == nil else {return}
         facePollPending = true
+        let current = faceEpoch
         onFetchStatus { json in
             facePollPending = false
-            guard watchingFace, !faceScanning, !isVerifying, !isUnlocked,
+            guard current == faceEpoch, watchingFace, !faceScanning, !isVerifying, handoff == nil,
                   let data = json.data(using:.utf8),
                   let values = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
                   let lit = values["faceVisible"] as? Bool else {return}
@@ -460,7 +499,7 @@ struct EldenUnlockRootView: View {
 
     @ViewBuilder
     private var faceControls: some View {
-        if status.faceAvailable && mode == .pattern && !forceNative && !isUnlocked {
+        if status.faceAvailable && mode == .pattern && !forceNative {
             HStack(spacing:10) {
                 if faceScanning {
                     pillButton(symbol:"xmark",title:"停止识别") { cancelFace() }
@@ -472,15 +511,13 @@ struct EldenUnlockRootView: View {
     }
 
     private func submitPattern(_ nodes: [Int]) {
-        guard !isVerifying, !isUnlocked, cooldownSec <= 0, !forceNative else { return }
+        guard !isVerifying, handoff == nil, cooldownSec <= 0, !forceNative else { return }
         if nodes.count < 4 { triggerErrorShake("至少连接 4 个点"); return }
         let patStr = nodes.map(String.init).joined(separator: "-")
         isVerifying = true
         cancelFace()
         onVerifyPattern(patStr) { ok, errCode, failCnt, cdRem, triesLeft, forceNat in
-            if handleTransition(errCode) { return }
-            isVerifying = false
-            if ok { isUnlocked = true; bannerMessage = ""; return }
+            if handleTransition(ok, errCode) { return }
             faceInfo = ""
             if errCode?.hasPrefix("face_") == true { faceFailure(errCode); return }
             handleAuthFailure(errCode: errCode, failCnt: Int(failCnt), cdRem: Int(cdRem),
@@ -489,20 +526,13 @@ struct EldenUnlockRootView: View {
     }
 
     private func submitNativePassword() {
-        guard !isVerifying, !nativePassword.isEmpty else { return }
+        guard !isVerifying, handoff == nil, !nativePassword.isEmpty else { return }
         isVerifying = true
         let pw = nativePassword
         onVerifyNative(status.username, pw) { ok, errCode, _, _, _, _ in
-            if handleTransition(errCode) { return }
-            isVerifying = false
-            if ok {
-                isUnlocked = true
-                nativePassword = ""
-                bannerMessage = ""
-            } else {
-                nativePassword = ""
-                triggerErrorShake("系统密码错误，请重试")
-            }
+            if handleTransition(ok, errCode) { return }
+            nativePassword = ""
+            triggerErrorShake("系统密码错误，请重试")
         }
     }
 
@@ -568,8 +598,14 @@ struct EldenUnlockRootView: View {
                         portraitLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
                     }
                 }
-                .opacity(leaving ? 0 : 1)
-                .allowsHitTesting(!leaving)
+                .opacity(handoff == nil ? 1 : 0)
+                .disabled(isVerifying || handoff != nil)
+                .allowsHitTesting(handoff == nil)
+
+                if let handoff {
+                    handoffCard(handoff)
+                        .transition(.opacity)
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .overlay(alignment: .top) {
@@ -578,10 +614,11 @@ struct EldenUnlockRootView: View {
                     EldenFaceIndicator(side: indicatorSide(geo.size), inset: indicatorInset(geo.size),
                                        resultAt: faceResultAt, matched: faceMatched, theme: lockTheme)
                         .padding(.top, indicatorInset(geo.size))
-                        .opacity(leaving ? 0 : 1)
+                        .opacity(handoff == nil ? 1 : 0)
                         .allowsHitTesting(false)
                 }
             }
+            .animation(handoff == nil ? nil : .easeInOut(duration: 0.18), value: handoff != nil)
         }
         .ignoresSafeArea()
         .onAppear {
@@ -619,7 +656,7 @@ struct EldenUnlockRootView: View {
             }
             .padding(.horizontal, handedness == .center ? 24 : 30)
             Spacer(minLength: 18)
-            bottomActionBar.disabled(isVerifying)
+            bottomActionBar
                 .padding(.bottom, max(28, geo.size.height * 0.035))
         }
     }
@@ -644,7 +681,7 @@ struct EldenUnlockRootView: View {
             }
             .padding(.horizontal, 32)
             Spacer(minLength: 12)
-            bottomActionBar.disabled(isVerifying).padding(.bottom, 22)
+            bottomActionBar.padding(.bottom, 22)
         }
     }
 
@@ -663,7 +700,7 @@ struct EldenUnlockRootView: View {
                 .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
 
             HStack(spacing: 8) {
-                Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
+                Image(systemName: "lock.fill")
                     .font(.system(size: 13, weight: .semibold))
                 Text(status.username)
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
@@ -673,6 +710,29 @@ struct EldenUnlockRootView: View {
             .padding(.vertical, 6)
             .glassEffect(.clear.tint(.black.opacity(0.18)), in: Capsule())
         }
+    }
+
+    private func handoffCard(_ state: Handoff) -> some View {
+        VStack(spacing: 14) {
+            if !state.canRetry {
+                ProgressView().controlSize(.regular).tint(.white)
+            }
+            Text(state.message)
+                .font(.system(size: 16, weight: .medium, design: .rounded))
+                .foregroundStyle(.white)
+            if state.canRetry {
+                Button(action: requestLogin) {
+                    Text("重新登录")
+                        .frame(minWidth: 112, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.glassProminent)
+                .focusEffectDisabled()
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 24)
+        .glassEffect(.clear.tint(.black.opacity(0.18)), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
     @ViewBuilder
@@ -694,20 +754,7 @@ struct EldenUnlockRootView: View {
                 .transition(.opacity)
             }
 
-            if isUnlocked {
-                VStack(spacing: 14) {
-                    Image(systemName: "lock.open.fill")
-                        .font(.system(size: 36, weight: .semibold))
-                        .foregroundStyle(.white)
-                    ProgressView().controlSize(.regular).tint(.white)
-                    Text("已解锁，正在进入桌面...")
-                        .font(.system(size: 15, weight: .medium, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.92))
-                }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 24)
-                .glassEffect(.clear.tint(.black.opacity(0.18)), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            } else if mode == .pin {
+            if mode == .pin {
                 pinPadContent(btnDia: btnDia, keyGap: keyGap)
             } else if mode == .pattern {
                 patternContent(geo: geo)

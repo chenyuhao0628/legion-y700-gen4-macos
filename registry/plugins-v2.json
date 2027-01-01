@@ -1,77 +1,131 @@
 {
   "schema_version": 2,
   "feed_name": "EldenCenter 官方精选插件与样式源",
-  "updated_at": "2027-01-01",
+  "updated_at": "2027-01-02",
   "items": [
     {
-      "id": "com.elden.example.keyboard-transparent-demo",
-      "name": "全透明玻璃键盘示例皮肤",
+      "id": "io.github.chenyuhao0628.elden-desktop-windows",
+      "name": "窗口管理增强",
       "version": "1.0.0",
-      "author": "Elden",
-      "description": "零代码键盘主题包模板，提供高透无边框玻璃风格与细线键帽，可通过 pack_eldenpack.py 一键打包分发。",
-      "kind": "theme_pack",
-      "slot": "keyboard.theme",
-      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/keyboard-transparent-demo.eldenpack",
+      "author": "BlissBabel",
+      "description": "切换应用时自动铺满或全屏，支持台前调度和 Steam。首次使用请按提示允许辅助功能，在菜单栏随时暂停。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-windows/releases/download/v1.0.0/plugin.eldenpack",
       "mirror_urls": [],
-      "sha256": "",
+      "sha256": "e526b362d36c9f121800f48bcff027a1e32d4f2c897426479b8407ea89dec032",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-gestures",
+      "name": "全面屏手势",
+      "version": "1.0.0",
+      "author": "BlissBabel",
+      "description": "在屏幕底部轻点、长按或滑动，切换应用、显示桌面或呼出键盘。可自定义手势和内屏缩放。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-gestures/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "0c460b62fe30f1452d8a18a06d43575aa598d155fe72df2f9c65618823abfab0",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-library",
+      "name": "触控应用库",
+      "version": "1.0.0",
+      "author": "BlissBabel",
+      "description": "用大图标浏览、翻页和启动应用。可以单独从侧栏打开，也可配合全面屏手势使用。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-library/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "0c13447e9ac6df5637239136aa3c3d80f5b02e1c983c96b29bbc7e9f1cf8dcb3",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-display",
+      "name": "外接显示增强",
+      "version": "1.0.0",
+      "author": "BlissBabel",
+      "description": "连接外屏后切换扩展、镜像和仅外屏，调整 HiDPI 缩放。请先在 EldenCenter 选择双屏。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-display/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "4c35d6176573680aef5db9a9d17ae39f26d64190055e831ac6ee9a63d2024900",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-color",
+      "name": "内屏色彩",
+      "version": "1.0.0",
+      "author": "BlissBabel",
+      "description": "在内屏预览和切换 P3、sRGB、鲜艳模式，支持恢复系统原色。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-color/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "43892989fee807624679c736520f07ad34549b7ecb4a673f2fc00f3ee1234d35",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-tone",
+      "name": "智能原彩",
+      "version": "1.0.0",
+      "author": "BlissBabel",
+      "description": "按环境光和时段调整内屏原彩强度。前摄辅助默认关闭，可在面板里单独开启。适用于 macOS 27.3（26C62）。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-tone/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "d028e9c1a31344fb30c0545e7619d79235f36f55a341caa4722d3bc99b40a648",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-keyboard-phone",
+      "name": "手机式触屏键盘",
+      "version": "1.0.0",
+      "author": "ssigpoy",
+      "description": "大空格、独立符号和数字页，底栏可切换输入法、选择、复制、粘贴或收起。请使用 v1.1.3 或更高版本。",
+      "kind": "layout_pack",
+      "slot": "keyboard.layout",
+      "download_url": "https://github.com/chenyuhao0628/elden-keyboard-phone/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "27205759076883d9880b1c388ce47b4b64a48c4be8fea6df96d6ecc63fedc16c",
       "capabilities": [],
       "min_host_version": "3.1.0"
     },
     {
-      "id": "com.elden.example.keyboard-slot-demo",
-      "name": "示例软键盘插槽插件 (Python)",
+      "id": "io.github.chenyuhao0628.elden-keyboard-centered",
+      "name": "居中全尺寸键盘",
       "version": "1.0.0",
-      "author": "Elden Community",
-      "description": "展示如何基于 Broker v2（input.key_event + focus.observe）编写第三方可替换软键盘，并在密码框时由宿主自动兜底切回官方键盘。",
-      "kind": "slot_provider",
-      "slot": "slot.keyboard",
-      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/keyboard-slot-demo.eldenpack",
+      "author": "ssigpoy",
+      "description": "调整两侧功能键宽度，让字母区居中，保留六行按键、长按和方向键。请使用 v1.1.3 或更高版本。",
+      "kind": "layout_pack",
+      "slot": "keyboard.layout",
+      "download_url": "https://github.com/chenyuhao0628/elden-keyboard-centered/releases/download/v1.0.0/plugin.eldenpack",
       "mirror_urls": [],
-      "sha256": "",
-      "capabilities": ["input.key_event", "focus.observe"],
+      "sha256": "f888b64997e2966e5385a269c3c00b1d38039faa69d5f3c83a71fb7059cc4a00",
+      "capabilities": [],
       "min_host_version": "3.1.0"
-    },
-    {
-      "id": "com.elden.example.ime-shuangpin-demo",
-      "name": "小鹤双拼候选词示例引擎 (Python)",
-      "version": "1.0.0",
-      "author": "Elden Community",
-      "description": "Protocol v2.1 示例：基于 slot.keyboard.ime + ime.compose 提供可替换候选词引擎，密码框物理隔离不透传。",
-      "kind": "slot_provider",
-      "slot": "slot.keyboard.ime",
-      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/ime-shuangpin-demo.eldenpack",
-      "mirror_urls": [],
-      "sha256": "",
-      "capabilities": ["ime.compose"],
-      "min_host_version": "3.1.0"
-    },
-    {
-      "id": "com.elden.example.inline-monitor-demo",
-      "name": "内联状态监视示例 (Python)",
-      "version": "1.0.0",
-      "author": "Elden Community",
-      "description": "Protocol v2.1 示例：演示 EldenCenter 左侧栏内联页（embed: sidebar_inline）、多槽位菜单栏小组件与只读诊断项上报。",
-      "kind": "extension",
-      "slot": "center.page",
-      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/inline-monitor-demo.eldenpack",
-      "mirror_urls": [],
-      "sha256": "",
-      "capabilities": ["telemetry.read", "ui.panel", "ui.statusbar", "diagnostics.read"],
-      "min_host_version": "3.1.0"
-    },
-    {
-      "id": "com.elden.example.python-minimal-card",
-      "name": "极简卡片模板 (Python)",
-      "version": "1.0.0",
-      "author": "Elden Community",
-      "description": "50 行零依赖 Python 3 控制中心小组件模板，演示 Broker 握手与声明式卡片交互。",
-      "kind": "extension",
-      "slot": "center.widget",
-      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/python-minimal-card.eldenpack",
-      "mirror_urls": [],
-      "sha256": "",
-      "capabilities": ["telemetry.read", "ui.card", "ui.overlay"],
-      "min_host_version": "2.4.0"
     }
   ]
 }

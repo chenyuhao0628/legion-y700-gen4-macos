@@ -645,7 +645,7 @@ def check_gunyah_abi(prof: dict, data: bytes, name: str) -> list[str]:
             or data.count(b"elden-gh-abi-") != data.count(abi.encode() + b"\0")
             or abi.encode() + b"\0" not in data
             or b"elden-gunyah-abi\0" not in data or b"gunyah-resource-manager\0" not in data):
-        return [f"{name} missing or mismatched Gunyah loader ABI (Pitfall #169)"]
+        return [f"{name} missing or mismatched Gunyah loader ABI (Pitfall #177)"]
     return []
 
 

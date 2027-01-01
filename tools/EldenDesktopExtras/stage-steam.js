@@ -26,7 +26,7 @@ function switchWindow(){
     var main=client()
     if(!main || frontID()!==id)return
     lastID=id
-    if(id==="local.y700guide.steamstage"){
+    if(id===$.NSBundle.mainBundle.bundleIdentifier.js){
         wasSteam=true
         var child=$.NSRunningApplication.runningApplicationsWithBundleIdentifier(helper).firstObject
         if(main.hidden) main.unhide
@@ -82,8 +82,9 @@ function run(){
 }
 function idle(){
     var main=client()
-    var controllers=$.NSRunningApplication.runningApplicationsWithBundleIdentifier("local.y700guide.fullscreen")
-    var prefs=$.NSUserDefaults.standardUserDefaults.persistentDomainForName("local.y700guide.fullscreen")
+    var owner=$.NSBundle.mainBundle.bundleIdentifier.js==="org.elden.desktop.steamstage" ? "org.elden.desktop.windows" : "local.y700guide.fullscreen"
+    var controllers=$.NSRunningApplication.runningApplicationsWithBundleIdentifier(owner)
+    var prefs=$.NSUserDefaults.standardUserDefaults.persistentDomainForName(owner)
     var paused=prefs && !prefs.isNil() && ObjC.unwrap(prefs.objectForKey("PauseAutomatic"))
     if(!main || !enabled() || !win || !win.isVisible || !Number(controllers.count) || paused ||
        Number($.NSScreen.screens.count)!==1)

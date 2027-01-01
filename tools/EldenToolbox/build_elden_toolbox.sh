@@ -39,7 +39,7 @@ mkdir -p "$OUT_DIR"
 if [ "$SKIP_TESTS" -eq 0 ]; then
   echo "==> [0/3] Running host unit tests (EldenToolbox permission & routing engine)..."
   swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" \
-    "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/../EldenPluginContract.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" \
+    "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/../EldenPluginContract.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" "$SCRIPT_DIR/PluginStore.swift" \
     "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/ToolboxScanner.swift" "$SCRIPT_DIR/DeviceConnect.swift" "$SCRIPT_DIR/tests/test_elden_toolbox.swift" \
     -framework Security -o "$OUT_DIR/test_elden_toolbox"
   "$OUT_DIR/test_elden_toolbox"
@@ -50,7 +50,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "==> [1/3] Compiling EldenToolbox.app..."
 swiftc -parse-as-library -whole-module-optimization -target "$TARGET" -sdk "$SDK" -O \
-  "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/../EldenPluginContract.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" \
+  "$SCRIPT_DIR/../SystemUpdate.swift" "$SCRIPT_DIR/../EldenPluginContract.swift" "$SCRIPT_DIR/ToolboxUpdates.swift" "$SCRIPT_DIR/PluginStore.swift" \
   "$SCRIPT_DIR/ToolboxModels.swift" "$SCRIPT_DIR/ToolboxScanner.swift" "$SCRIPT_DIR/DeviceConnect.swift" "$SCRIPT_DIR/EldenToolboxApp.swift" \
   -framework AppKit -framework SwiftUI -framework Foundation -framework Security \
   -o "$APP/Contents/MacOS/EldenToolbox"

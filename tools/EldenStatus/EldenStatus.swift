@@ -1381,6 +1381,13 @@ private final class HelperSupervisor: NSObject {
     private var padProc: Process?
     private var padOnExit: (() -> Void)?
     private var thirdPartyPadActive = false
+    private var padDesired = false
+    private var padSuspended = false
+    private var padCrashTimes: [TimeInterval] = []
+    private var padRespawnWork: DispatchWorkItem?
+    private static let padMaxRespawnsInWindow = 3
+    private static let padRespawnWindowSec: TimeInterval = 60.0
+    private static let padRespawnDelaySec: TimeInterval = 0.6
     private var kbdProc: Process?
     private var centerUIProc: Process?
     private var unlockUIProc: Process?
@@ -1508,18 +1515,59 @@ private final class HelperSupervisor: NSObject {
         return isStandaloneKeyboardRunning
     }
 
+    static func isPadSessionEligible() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return session[kCGSessionOnConsoleKey as String] as? Bool == true
+            && session[kCGSessionLoginDoneKey as String] as? Bool == true
+            && session["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
+    private func terminatePadProcessOnly() {
+        padRespawnWork?.cancel()
+        padRespawnWork = nil
+        padOnExit = nil
+        if let p = padProc {
+            padProc = nil
+            if p.isRunning { p.terminate() }
+        }
+        for legacy in NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenPad") {
+            legacy.terminate()
+        }
+    }
+
     @discardableResult
-    func startPad(arguments: [String] = [], onExit: (() -> Void)? = nil) -> Bool {
-        stopPad()
-        if arguments.isEmpty && !SlotManager.shared.isSafeModeActive {
+    func startPad(arguments: [String] = [], auto: Bool = false, onExit: (() -> Void)? = nil) -> Bool {
+        let isBuiltinInteractivePad = arguments.isEmpty
+        if !isBuiltinInteractivePad {
+            // Desktop display modes (--external-pad / --external-only) own their own reconcile/retry loop.
+            stopPad()
+        } else {
+            padRespawnWork?.cancel()
+            padRespawnWork = nil
+            if !auto {
+                padCrashTimes.removeAll()
+            }
+            if thirdPartyPadActive {
+                thirdPartyPadActive = false
+                _ = PluginSupervisor.shared.dispatchSlotEvent(slot: .slotTrackpad, event: "slot.trackpad.hide")
+            }
+            terminatePadProcessOnly()
+        }
+        if isBuiltinInteractivePad && !SlotManager.shared.isSafeModeActive {
             let activePadId = PluginSupervisor.shared.activeSlotProviderId(for: .slotTrackpad)
             if activePadId != EldenPluginSlot.slotTrackpad.defaultBuiltinId,
                PluginSupervisor.shared.dispatchSlotEvent(slot: .slotTrackpad, event: "slot.trackpad.show") {
+                padDesired = false
+                padSuspended = false
                 thirdPartyPadActive = true
                 return true
             }
         }
         if let worker = padWorkerURL {
+            if isBuiltinInteractivePad {
+                padDesired = true
+                padSuspended = false
+            }
             let proc = Process()
             proc.executableURL = worker
             proc.arguments = arguments
@@ -1530,6 +1578,8 @@ private final class HelperSupervisor: NSObject {
                     let cb = self.padOnExit
                     self.padOnExit = nil
                     cb?()
+                    guard isBuiltinInteractivePad, self.padDesired, !self.padSuspended else { return }
+                    self.handleUnexpectedPadExit(status: terminated.terminationStatus)
                 }
             }
             do {
@@ -1538,6 +1588,9 @@ private final class HelperSupervisor: NSObject {
                 padOnExit = onExit
                 return true
             } catch {
+                if isBuiltinInteractivePad && !auto {
+                    padDesired = false
+                }
                 NSLog("[HelperSupervisor] failed to spawn elden-pad-worker: %@", error.localizedDescription)
                 return false
             }
@@ -1556,19 +1609,81 @@ private final class HelperSupervisor: NSObject {
         return false
     }
 
+    private func handleUnexpectedPadExit(status: Int32) {
+        guard padDesired, !padSuspended, !DesktopController.shared.ownsPointer else { return }
+        // If lock/sleep happened right before host lifecycle callbacks arrived, defer to resumePadIfNeeded()
+        // instead of counting an expected stop toward the crash breaker.
+        guard Self.isPadSessionEligible(), CGDisplayIsAsleep(CGMainDisplayID()) == 0 else {
+            NSLog("[HelperSupervisor] elden-pad-worker exited (%d) while session inactive/asleep; deferring resume", status)
+            return
+        }
+        guard CGPreflightPostEventAccess() else {
+            padDesired = false
+            NSLog("[HelperSupervisor] elden-pad-worker exited (%d) without post-event access; returning to direct touch", status)
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        padCrashTimes = padCrashTimes.filter { now - $0 < Self.padRespawnWindowSec }
+        padCrashTimes.append(now)
+        if padCrashTimes.count <= Self.padMaxRespawnsInWindow {
+            NSLog("[HelperSupervisor] elden-pad-worker exited unexpectedly (%d); respawning (%d/%d)",
+                  status, padCrashTimes.count, Self.padMaxRespawnsInWindow)
+            padRespawnWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.padRespawnWork = nil
+                    guard self.padDesired, !self.padSuspended, !self.isPadRunning,
+                          !DesktopController.shared.ownsPointer,
+                          Self.isPadSessionEligible(),
+                          CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+                    guard CGPreflightPostEventAccess() else {
+                        self.padDesired = false
+                        return
+                    }
+                    _ = self.startPad(auto: true)
+                }
+            }
+            padRespawnWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.padRespawnDelaySec, execute: work)
+        } else {
+            padDesired = false
+            NSLog("[HelperSupervisor] elden-pad-worker faulted (>%d exits in %.0fs); circuit breaker tripped",
+                  Self.padMaxRespawnsInWindow, Self.padRespawnWindowSec)
+        }
+    }
+
+    func suspendPad() {
+        padSuspended = true
+        padRespawnWork?.cancel()
+        padRespawnWork = nil
+        if padDesired && padOnExit == nil {
+            terminatePadProcessOnly()
+        }
+    }
+
+    func resumePadIfNeeded() {
+        padSuspended = false
+        guard padDesired, !isPadRunning, !DesktopController.shared.ownsPointer else { return }
+        guard Self.isPadSessionEligible(), CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        guard CGPreflightPostEventAccess() else {
+            padDesired = false
+            return
+        }
+        padRespawnWork?.cancel()
+        padRespawnWork = nil
+        _ = startPad(auto: true)
+    }
+
     func stopPad() {
-        padOnExit = nil
+        padDesired = false
+        padSuspended = false
+        padCrashTimes.removeAll()
         if thirdPartyPadActive {
             thirdPartyPadActive = false
             _ = PluginSupervisor.shared.dispatchSlotEvent(slot: .slotTrackpad, event: "slot.trackpad.hide")
         }
-        if let p = padProc {
-            padProc = nil
-            if p.isRunning { p.terminate() }
-        }
-        for legacy in NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenPad") {
-            legacy.terminate()
-        }
+        terminatePadProcessOnly()
     }
 
     func startManagedKeyboardIfEligible(show: Bool = false, bypassSlotOverride: Bool = false) {
@@ -1870,6 +1985,7 @@ final class StatusPopoverController: NSViewController {
     private var barFieldValues = [NSTextField]()
     private var barFieldToggles = [NSSwitch]()
     private let quickWakeSwitch = NSSwitch()
+    private let quickWakeNote = Theme.label("", size: 11, color: .secondaryLabelColor)
     private let axStatusLabel = Theme.label("", size: 11.5, color: .secondaryLabelColor)
     private let axGrantBtn = NSButton(title: "去授权", target: nil, action: nil)
     private let daemonStatusLabel = Theme.label("", size: 11.5, color: .secondaryLabelColor)
@@ -1890,17 +2006,27 @@ final class StatusPopoverController: NSViewController {
     private var lastAppliedCenterThemeId: String = ""
     var onAppearanceChange: ((NSAppearance?) -> Void)?
     private var caffeinateProc: Process?
+    private var pendingPadStartWork: DispatchWorkItem?
 
     @objc private func pointerChanged(_ sender:NSSegmentedControl) {
         guard !DesktopController.shared.ownsPointer else { return }
+        pendingPadStartWork?.cancel()
+        pendingPadStartWork = nil
         if sender.selectedSegment == 0 {
             HelperSupervisor.shared.stopPad()
         } else if !HelperSupervisor.shared.isPadRunning {
             dismiss?()
-            DispatchQueue.main.asyncAfter(deadline:.now()+0.25) {
-                guard !DesktopController.shared.ownsPointer else { return }
-                _ = HelperSupervisor.shared.startPad()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    self?.pendingPadStartWork = nil
+                    guard !DesktopController.shared.ownsPointer else { return }
+                    guard HelperSupervisor.isPadSessionEligible(),
+                          CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+                    _ = HelperSupervisor.shared.startPad()
+                }
             }
+            pendingPadStartWork = work
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.25, execute: work)
         }
     }
 
@@ -3121,11 +3247,9 @@ final class StatusPopoverController: NSViewController {
         daemonIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
         let daemonRow = Theme.row([daemonIcon, Theme.label("后台电源服务", size: 12.5),
                                    Theme.spacer(), daemonStatusLabel, daemonGrantBtn], spacing: 6)
-        let quickWakeBlock = makeCompactSwitchRow(
+        let quickWakeBlock = makeSwitchBlock(
             "锁屏后快速回亮", symbol: "moon.zzz.fill",
-            toggle: quickWakeSwitch,
-            subtitle: "锁屏后短暂延迟深睡，方便立刻点亮",
-            tooltip: "锁定后短暂延迟进入深度睡眠，方便误锁时立刻按电源键秒亮。",
+            toggle: quickWakeSwitch, note: quickWakeNote,
             action: #selector(quickWakeChanged(_:))
         )
         let permCard = PanelSection(rows: [
@@ -3889,7 +4013,7 @@ final class StatusPopoverController: NSViewController {
                 barFieldToggles[i].isEnabled = prefs.layout.enabled.count > 1 || !prefs.layout.enabled.contains(kind)
             }
         }
-        quickWakeSwitch.state = StatusPreferences.quickWake ? .on : .off
+        StatusPreferences.refreshQuickWake(quickWakeSwitch, note: quickWakeNote)
         let layout = EldenPopoverLayout.load()
         switch layout.parsedDensity {
         case .auto: layoutDensitySeg.selectedSegment = 0
@@ -4675,12 +4799,10 @@ final class StatusPopoverController: NSViewController {
 //    (screensDidSleep / willSleep / macOS T+6.15 s LWScreenLock preheat). Doing so either
 //    traps WindowServer's layer=2147483646 black sleep shield on the desktop or freezes
 //    FUSServer mid-switch into s2idle (waking to desktop for ~9 s before jumping to lockscreen).
-// 2. Power-key press (Plan A): elden-powerkey-sleep holds Sm8750Policy kIOPMSleepNow via a
-//    5 s kernel watchdog and posts Darwin "org.elden.powerkey.prelock". We immediately invoke
-//    SACSwitchToLoginWindow() while awake so macOS smoothly transitions to the Liquid Glass
-//    EldenUnlock lockscreen, then write "OFFCONSOLE <seq>" inside sessionDidResignActiveNotification
-//    (exact FUSServer sessionWentOffConsole completion) so kernel proceeds cleanly into s2idle state=3.
-// 3. Lock on sleep is permanent. The legacy shared flag is ignored.
+// 2. Power-key prelock holds a cancellable kernel request while Aqua submits FUS.
+//    OFFCONSOLE confirms the session resigned. The bridge also waits for the current
+//    EldenUnlock UI to be visible before blanking or acknowledging the request.
+// 3. A cancelled sleep can still finish its already-submitted switch.
 // 4. Fallback (non-power-key idle sleep): tracks display sleep vs system sleep separately so
 //    dark wake (didWake while display is still asleep) never consumes pendingLockAfterSleep,
 //    checks CGSSessionScreenIsLocked on wake/startup to rescue native LWDefaultScreenLockUI,
@@ -4720,12 +4842,17 @@ final class EldenLockManager: NSObject {
     }()
 
     private var cachedAuthDBEnabled: Bool?
+    var quickWakeLockAvailable: Bool { cachedAuthDBEnabled == true }
     private var state = EldenLockWakeState() {
         didSet {
             // Both paths must agree on when a new request is safe. In particular,
             // a timeout with another session present is not permission for ctl to retry.
             if !state.switchInFlight && !state.waitingForUnlock, let gate = switchGate {
-                eldenFinishSwitch(gate.fileDescriptor)
+                if state.switchedForCurrentLock {
+                    eldenFinishSwitch(gate.fileDescriptor)
+                } else {
+                    eldenClearSwitch(gate.fileDescriptor)
+                }
                 switchGate = nil
             }
         }
@@ -4866,10 +4993,18 @@ final class EldenLockManager: NSObject {
         workspaceObservers.append(
             wsnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
+                    if Self.isSessionOnConsole() {
+                        let fd = eldenTryLockSwitch()
+                        if fd >= 0 {
+                            eldenClearSwitch(fd)
+                            close(fd)
+                        }
+                    }
                     self?.dismissLockingHud(animated: false)
                     self?.finishReturnCover(animated: true)
                     self?.resetAllStateOnSessionReturn()
                     self?.primeCacheAsync()
+                    self?.schedulePostUnlockShieldAudit()
                 }
             }
         )
@@ -5104,11 +5239,13 @@ final class EldenLockManager: NSObject {
                 // Never leak the shared login-switch gate after retries exhaust; otherwise
                 // wake rescue (`elden-unlock-ctl rescue-native-lock`) stays blocked with BUSY forever.
                 if let gate = self.switchGate {
-                    eldenFinishSwitch(gate.fileDescriptor)
+                    // Preserve a submitted switch while another session is still starting.
+                    if !self.state.waitingForUnlock { eldenFinishSwitch(gate.fileDescriptor) }
                     self.switchGate = nil
                 }
                 if onConsole && !locked && !self.switchedForCurrentLock {
                     DesktopController.shared.resume()
+                    HelperSupervisor.shared.resumePadIfNeeded()
                 }
             }
         }
@@ -5138,6 +5275,7 @@ final class EldenLockManager: NSObject {
                     switchGate = gate
                     cancelWakeChecks()
                     DesktopController.shared.restore()
+                    HelperSupervisor.shared.suspendPad()
                     // Dispatch off MainActor: SACSwitchToLoginWindow() can block up to 30s if logind stalls,
                     // which would freeze EldenStatus and delay writing PRELOCK ack to elden-powerkey-sleep.
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -5151,6 +5289,7 @@ final class EldenLockManager: NSObject {
         }
         if allowNativeFallback && Self.isSessionOnConsole() {
             DesktopController.shared.restore()
+            HelperSupervisor.shared.suspendPad()
             Self.sacLockScreenImmediateFn?()
             armSwitchVerifyTimeout()
             return true
@@ -5310,7 +5449,26 @@ final class EldenLockManager: NSObject {
             }
         }
         hudTimeoutWork = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.2, execute: timeout)
+        // Match kDeferWatchdogMs (10 s) so activePrelockSeq survives slow FUS handoffs (#110).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.2, execute: timeout)
+    }
+
+    private func schedulePostUnlockShieldAudit() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            guard Self.isSessionOnConsole(), !Self.isMainDisplayAsleep() else { return }
+            guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return }
+            for w in list {
+                let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+                let layer = (w[kCGWindowLayer as String] as? NSNumber)?.int64Value ?? 0
+                if owner == "Window Server" && layer == 2_147_483_646 {
+                    let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0
+                    let num = (w[kCGWindowNumber as String] as? NSNumber)?.int64Value ?? 0
+                    NSLog("[EldenStatus] WARNING: residual WindowServer sleep shield detected after unlock (wid=%lld layer=%lld alpha=%.2f)",
+                          num, layer, alpha)
+                    break
+                }
+            }
+        }
     }
 
     private func dismissLockingHud(animated: Bool = false) {
@@ -5342,13 +5500,22 @@ final class EldenLockManager: NSObject {
         }
     }
 
+    private static func pendingPowerKeySeq() -> UInt64 {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Policy"))
+        guard service != 0 else { return 0 }
+        defer { IOObjectRelease(service) }
+        let key = "sm8750-policy-power-sleep-pending" as CFString
+        let value = IORegistryEntryCreateCFProperty(service, key, nil, 0)?.takeRetainedValue()
+        return (value as? NSNumber)?.uint64Value ?? 0
+    }
+
     private func handlePowerKeyPrelock() {
         let seqStr = (try? String(contentsOfFile: Self.reqPath, encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
         let seq = UInt64(seqStr) ?? 0
 
-        guard Self.isSessionOnConsole(), !state.isSleeping, !Self.isMainDisplayAsleep(),
-              resolveAuthDBEnabled() else { return }
+        guard seq != 0, Self.isSessionOnConsole(), !state.isSleeping, !Self.isMainDisplayAsleep(),
+              resolveAuthDBEnabled(), Self.pendingPowerKeySeq() == seq else { return }
 
         // PRELOCK promises that this process submitted the handoff and owns verification.
         // On contention leave the sequence unacknowledged for the bridge fallback.
@@ -5361,18 +5528,18 @@ final class EldenLockManager: NSObject {
         }
         guard state.switchInFlight, switchGate != nil else { return }
         state.onPowerKeyPrelockStarted()
-        if seq != 0 {
-            activePrelockSeq = seq
-            let option = StatusPreferences.quickWake ? " QUICK" : ""
-            Self.writeSharedState(Self.ackPath, "PRELOCK \(seq)\(option)\n")
-        }
+        activePrelockSeq = seq
+        let option = StatusPreferences.quickWake ? " QUICK" : ""
+        Self.writeSharedState(Self.ackPath, "PRELOCK \(seq)\(option)\n")
     }
 
     private func handlePowerKeyCancel() {
+        if activePrelockSeq != 0 && Self.pendingPowerKeySeq() == activePrelockSeq { return }
         dismissLockingHud(animated: true)
         cancelWakeChecks()
         state.onPowerKeyCancelOrTimeout()
-        activePrelockSeq = 0
+        // The next press may have to wait for this OFFCONSOLE.
+        if !state.switchInFlight { activePrelockSeq = 0 }
         resumeDeferredSwitchVerifyIfNeeded()
         resumeDesktopIfUnlocked()
     }
@@ -5383,6 +5550,7 @@ final class EldenLockManager: NSObject {
             if state.waitingForUnlock && !Self.isSoleDesktop() { return }
             state.onNativeUnlock()
             DesktopController.shared.resume()
+            HelperSupervisor.shared.resumePadIfNeeded()
         }
     }
 
@@ -5454,6 +5622,7 @@ final class EldenLockManager: NSObject {
 
     @objc private func handleScreenIsLocked(_ note: Notification) {
         DesktopController.shared.restore()
+        HelperSupervisor.shared.suspendPad()
         // CRITICAL (macOS 27.3 ARM): loginwindow always broadcasts com.apple.screenIsLocked ~6.15 s
         // into display-sleep even when sysadminctl -screenLock is off. NEVER invoke SACSwitchToLoginWindow()
         // during sleep transition (causes mid-s2idle frozen FUS switch or stuck black shield).
@@ -5574,7 +5743,32 @@ fileprivate final class StatusPreferences: NSObject {
     private var values = [NSTextField]()
     private var toggles = [NSSwitch]()
     private var snapshot = EldenSnapshot()
+    private let quick = NSSwitch()
+    private let quickNote = Theme.label("", size: 12, color: .secondaryLabelColor)
     static var quickWake: Bool { UserDefaults.standard.object(forKey:"QuickWake") as? Bool ?? true }
+
+    static func refreshQuickWake(_ toggle: NSSwitch, note: NSTextField) {
+        func readPolicy(_ key: String) -> Int32? {
+            var value: Int32 = 0
+            var size = MemoryLayout.size(ofValue: value)
+            return sysctlbyname(key, &value, &size, nil, 0) == 0 ? value : nil
+        }
+
+        let reason: String?
+        if readPolicy("machdep.sm8750_policy_sleep_protocol") != 2 {
+            reason = "请先更新系统并重启，启用电源键快速回亮。"
+        } else if (readPolicy("machdep.sm8750_policy_sleep_defer") ?? 0) <= 0 {
+            reason = "请在「组件与自启」中启用电源键服务。"
+        } else if !EldenLockManager.shared.quickWakeLockAvailable {
+            reason = "请先在解锁设置中启用触控锁屏。"
+        } else {
+            reason = nil
+        }
+        toggle.isEnabled = reason == nil
+        toggle.state = toggle.isEnabled && quickWake ? .on : .off
+        note.stringValue = reason ?? "锁屏后短暂延迟深睡，方便再次按电源键亮屏。"
+        toggle.toolTip = note.stringValue
+    }
 
     var isVisible: Bool { window?.isVisible == true }
     func show() {
@@ -5587,6 +5781,7 @@ fileprivate final class StatusPreferences: NSObject {
     func update(_ s: EldenSnapshot) {
         guard window != nil else { return }
         snapshot = s
+        Self.refreshQuickWake(quick, note: quickNote)
         preview.attributedStringValue = layout.title(s)
         for (i,kind) in layout.order.enumerated() {
             labels[i].stringValue = kind.label
@@ -5640,13 +5835,12 @@ fileprivate final class StatusPreferences: NSObject {
         }
         add(PanelSection(rows:rows,spacing:5))
         add(Theme.label("用上下箭头调整顺序，列表顶部的项目显示在最左侧。",size:12,color:.secondaryLabelColor))
-        let quick = NSSwitch()
-        quick.state = Self.quickWake ? .on : .off
+        Self.refreshQuickWake(quick, note: quickNote)
         quick.target = self
         quick.action = #selector(changeWake(_:))
         quick.setAccessibilityLabel("快速回亮")
         add(PanelSection(rows:[Theme.row([Theme.icon("moon.zzz.fill"),Theme.label("快速回亮"),Theme.spacer(),quick]),
-            Theme.label("锁定后短暂延迟系统睡眠，方便再次按电源键亮屏。",size:12,color:.secondaryLabelColor)],spacing:6))
+            quickNote],spacing:6))
         let w = NSWindow(contentRect:NSRect(origin:.zero,size:stack.fittingSize),
                          styleMask:[.titled,.closable],backing:.buffered,defer:false)
         w.title = "EldenStatus 设置"
@@ -6506,6 +6700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func padAccessDenied(_ notification: Notification) {
         DesktopController.shared.padAccessDenied()
+        HelperSupervisor.shared.stopPad()
         guard !showingPadAlert, sessionActive, !displaySleeping else { return }
         showingPadAlert = true
         defer { showingPadAlert = false }
@@ -6608,7 +6803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // If user interactively double-clicked EldenCenter.app (not LaunchAgent --background), open main UI window.
         if HelperSupervisor.shared.centerUIURL != nil && !CommandLine.arguments.contains("--background") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                HelperSupervisor.shared.openCenterUI()
+                HelperSupervisor.shared.openCenterUI(section: EldenStatusMain.initialSection)
             }
         }
         panelVC.onRequestShowBootSwitch = { [weak self] in
@@ -6765,8 +6960,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let wasSleeping = displaySleeping
         displaySleeping = displaySleep
-        if displaySleep { DesktopController.shared.restore() }
-        else if sessionActive { DesktopController.shared.resume() }
+        if displaySleep {
+            DesktopController.shared.restore()
+            HelperSupervisor.shared.suspendPad()
+        } else if sessionActive {
+            DesktopController.shared.resume()
+            HelperSupervisor.shared.resumePadIfNeeded()
+        }
         rescheduleTimer()
         if !displaySleeping && sessionActive {
             refresh()
@@ -6778,8 +6978,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let wasActive = sessionActive
         if !active { powerHold.reset(); closePanel(); cancelDaemonRefreshSync() }
         sessionActive = active
-        if !active { DesktopController.shared.restore() }
-        else if !displaySleeping { DesktopController.shared.resume() }
+        if !active {
+            DesktopController.shared.restore()
+            HelperSupervisor.shared.suspendPad()
+        } else if !displaySleeping {
+            DesktopController.shared.resume()
+            HelperSupervisor.shared.resumePadIfNeeded()
+        }
         rescheduleTimer()
         if !displaySleeping && sessionActive {
             refresh()
@@ -7236,6 +7441,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
 @main
 struct EldenStatusMain {
+    static var initialSection: String? {
+        guard let index = CommandLine.arguments.firstIndex(of: "--section"),
+              index + 1 < CommandLine.arguments.count else { return nil }
+        return CommandLine.arguments[index + 1]
+    }
+
     private static func ensureSystemEventsRunning(timeoutSec: TimeInterval = 1.5) {
         let bid = "com.apple.systemevents"
         if !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty {
@@ -7328,7 +7539,7 @@ struct EldenStatusMain {
                 let noteName = hasCenterUI ? "org.elden.EldenCenter.openCenterUI" : "org.elden.EldenStatus.toggle"
                 DistributedNotificationCenter.default().postNotificationName(
                     NSNotification.Name(noteName),
-                    object: nil,
+                    object: hasCenterUI ? initialSection : nil,
                     userInfo: nil,
                     deliverImmediately: true
                 )

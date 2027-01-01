@@ -33,7 +33,7 @@ BIN="$OUT_DIR/elden-powerkey-sleep"
 
 clang -O2 -arch arm64 -mmacosx-version-min=15.0 \
   -Wall -Wextra -Werror \
-  -framework CoreFoundation -framework IOKit -framework SystemConfiguration \
+  -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework SystemConfiguration \
   "$SRC" -o "$BIN"
 
 codesign --force --sign - "$BIN"

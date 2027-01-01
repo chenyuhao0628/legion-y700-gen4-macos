@@ -29,7 +29,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_CONFIG = REPO_ROOT / "config/elden_config.toml"
 VERIFY_SCRIPT = SCRIPT_DIR / "verify_release.py"
-PATCH_PATH = REPO_ROOT / "patches/v0.17.0-elden"
 DEFAULT_DBG3_DEV = os.environ.get("ELDEN_DBG3_DEV", "/dev/cu.usbmodemERHAIDBG3")
 
 
@@ -66,17 +65,21 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
         rep.fail("elden_config.toml", f"missing at {cfg_path}")
         return
     cfg = tomllib.loads(cfg_path.read_text())
+    version = cfg.get("hosts", {}).get("upstream_version")
+    if not version:
+        version = tomllib.loads(DEFAULT_CONFIG.read_text())["hosts"]["upstream_version"]
+    patch_path = REPO_ROOT / f"patches/v{version}-elden"
     rep.ok("elden_config.toml", f"parsed cleanly ({len(cfg['profiles'])} profiles)")
 
-    if PATCH_PATH.is_dir() and (PATCH_PATH / "series").is_file():
+    if patch_path.is_dir() and (patch_path / "series").is_file():
         import importlib.util
         _spec = importlib.util.spec_from_file_location("verify_release", VERIFY_SCRIPT)
         assert _spec and _spec.loader
         _vr = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(_vr)
-        ptxt = _vr.load_elden_patch_text(PATCH_PATH)
-        patch_count = len(list(PATCH_PATH.glob("*.patch")))
-        rep.ok("source patch series", f"{PATCH_PATH.name} ({patch_count} files, {len(ptxt.encode('utf-8'))} B)")
+        ptxt = _vr.load_elden_patch_text(patch_path)
+        patch_count = len(list(patch_path.glob("*.patch")))
+        rep.ok("source patch series", f"{patch_path.name} ({patch_count} files, {len(ptxt.encode('utf-8'))} B)")
         m_nt = re.search(r"diff --git a/drivers/board/erhai/touch/Nt36536\.cpp.*?(?=\ndiff --git |\Z)", ptxt, re.S)
         if m_nt:
             added = [l[1:] for l in m_nt.group(0).splitlines() if l.startswith("+") and not l.startswith("+++") and not l[1:].lstrip().startswith("//")]
@@ -154,7 +157,7 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
         else:
             rep.ok("EldenChargeLimit 0x31 prop=10 & thermal guards", "PE_parse_boot_argn + 13A restore + 45C/42C thermal hold present")
     else:
-        rep.fail("source patch snapshot", f"missing or empty: {PATCH_PATH}")
+        rep.fail("source patch snapshot", f"missing or empty: {patch_path}")
 
     stage2b = workdir / "stage2b"
     if not stage2b.is_dir():
@@ -205,23 +208,14 @@ def run_offline_checks(rep: Report, cfg_path: Path, workdir: Path, check_builder
 
     if check_builder:
         print("=== [BUILD HOST CHECK] ===")
-        hosts = cfg["hosts"]
-        build_ssh = os.environ.get("ELDEN_BUILD_HOST", hosts["build_ssh"])
-        repo_dir = os.environ.get("ELDEN_REPO", hosts["repo_dir"])
-        out_dir = os.environ.get("ELDEN_OUT", hosts["out_dir"])
-        docker_img = os.environ.get("ELDEN_DOCKER_IMG", hosts["docker_image"])
-        cmd = (
-            f"set -e; "
-            f"grep -Eq 'ELDEN_SAFETY_GUARD_V[12]' {repo_dir}/tools/build-support/collection.py && echo GUARD_OK; "
-            f"test -f {out_dir}/desktop/volumes/disk.img && stat -c 'DISK_OK %s' {out_dir}/desktop/volumes/disk.img; "
-            f"docker image inspect {docker_img} >/dev/null 2>&1 && echo DOCKER_OK"
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "builder/elden_build.py"), "--config", str(cfg_path), "--check-host"],
+            capture_output=True, text=True,
         )
-        p = subprocess.run(["ssh", "-o", "ConnectTimeout=5", build_ssh, cmd], capture_output=True, text=True)
-        if p.returncode == 0 and all(k in p.stdout for k in ("GUARD_OK", "DISK_OK", "DOCKER_OK")):
-            disk_line = [l for l in p.stdout.splitlines() if l.startswith("DISK_OK")][0]
-            rep.ok(f"build host ({build_ssh}) integrity", f"guard + locked docker + {disk_line}")
+        if proc.returncode:
+            rep.fail("build host integrity", proc.stderr.strip())
         else:
-            rep.fail(f"build host ({build_ssh}) integrity", (p.stdout + p.stderr).strip()[:200])
+            rep.ok("build host integrity", f"v{version} · {proc.stdout.strip()}")
 
 
 def parse_and_assert_pre_sleep_safety(boot_args: str, sleep_sysctl: str) -> tuple[bool, str]:
@@ -412,7 +406,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         ("PEN", "ioreg -rc ErhaiTouch -d 1 | grep -E 'EldenPenEnabled|EldenPenRangeDrops' | head -n 4"),
         ("TOUCH_DMA", "ioreg -rc ErhaiTouchHID | grep -E 'TouchSpiMode|TouchSpiReadMeanUs|TouchLastReloadMs|TouchDmaFails' | head -n 6"),
         ("CHG_CTRL", "ioreg -rc ErhaiPower -d 1 | grep -E 'EldenChargeCtrlEnabled|EldenChargeWritesFailed' | head -n 4"),
-        ("OTA_GUARD", "ls /Library/LaunchAgents/org.*.boot-healthy.plist 2>/dev/null | head -n 2; ioreg -rc ErhaiBootMailbox -d 1 | grep -c ErhaiBootMailbox"),
+        ("OTA_GUARD", "find /Library/LaunchAgents /System/Library/LaunchAgents -name 'org.*.boot-healthy.plist' 2>/dev/null; ioreg -rc ErhaiBootMailbox -d 1 | grep -c ErhaiBootMailbox"),
         ("GPU_PERF", "sysctl -n machdep.sm8750_gpu_recovery 2>/dev/null; ioreg -rc Sm8750Gpu -d 1 | grep -E 'llcc-island|gpu-suspend' | head -n 4"),
         ("REFRESHD", "pgrep -x elden-refreshd >/dev/null&&echo REFRESHD_UP||echo REFRESHD_DOWN;cat /Users/Shared/elden-refresh.json 2>/dev/null||true"),
         ("REFRESHD_WS", "plutil -p /Library/Preferences/com.apple.windowserver.displays.plist|grep -E '(Current|Unmirror)Info|\"(Hz|UUID)\"'"),

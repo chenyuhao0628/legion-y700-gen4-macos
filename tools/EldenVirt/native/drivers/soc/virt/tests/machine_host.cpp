@@ -181,7 +181,7 @@ int main()
   reservedBytes = max_mem / 2 - small;
   assert(vm.allocate(small, shared) == kIOReturnNoResources && vm.takeDown());
   assert(reservedBytes == max_mem / 2 - small && !allocated && calls.empty());
-  for (unsigned limit : {490, 899}) {  // #232 and #231, before any RPC
+  for (unsigned limit : {490, 899}) {  // #234 and #233, before any RPC
     partialLimit = uint64_t(limit) << 20;
     for (uint64_t size : {small, ram}) {
       restart(0, Fragmented);

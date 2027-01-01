@@ -2310,20 +2310,172 @@ guards = [
 id = 168
 workspace_ids = []
 severity = "P1"
-subsystem = "secure_token_ecid_mismatch_and_boot_auto_heal"
+subsystem = "ota_gui_scan_authorization"
 enforcement = "automated_guard"
-summary = "When /chosen/unique-chip-id (EFI/DARWIN/IDENTITY.BIN) changes after a software SecureToken was issued, Preboot secureaccesstoken.plist (EFT1) and the APFS unlock record (EFV1) fail KeyStoreStandIn fvValidateBlob outer device HMAC with 0xe00002bc (kAksError). LocalAuthentication then loses Volume Owner status so Privacy & Security 'Open Anyway' rejects the user's valid password even though ShadowHash succeeds (ODNoError) and relogin alone cannot re-grant while stale records remain. Fix: add FileVault-off-guarded `elden-ota heal-secure-token` verifying EFT1/EFV1 outer FV-DMAC HMACs against /chosen/unique-chip-id and clearing mismatched records via APFSVolumeRemoveUnlockRecord + dscl + opendirectoryd restart, plus one-shot boot auto-heal in elden-refreshd (both missing IDENTITY.BIN ensure-identity and heal-secure-token) with pending-reboot state awareness in EldenToolbox."
+summary = "GUI staging failed at `export-scan` with 'sudo: a terminal is required to read the password' on a missing or mismatched scan cache. Use macOS authorization for the read-only export, validate the scan before reuse, and authorize the final write separately."
 guards = [
-  "tools/EldenOta/elden-ota.swift::token:func verifyFvDeviceMac(",
-  "tools/EldenOta/elden-ota.swift::token:func cmdHealSecureToken(",
-  "tools/EldenOta/elden-ota.swift::token:APFSVolumeRemoveUnlockRecord",
-  "tools/EldenStatus/elden-refreshd.swift::token:func scheduleBootSelfHealIfNeeded()",
-  "tools/EldenToolbox/ToolboxScanner.swift::token:func isIdentityAutoHealedThisBoot(",
-  "test_elden_ota.py::test_pitfall168_secure_token_hmac_heal_and_boot_auto_heal",
+  "tools/EldenOta/elden-self-update.py::export_scan_for_gui",
+  "test_update_paths.py::test_pitfall168_gui_scan_authorization",
+  "test_update_paths.py::test_legacy_scan_export_cannot_mix_previous_install",
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:scanCancel.primaryAction == .retryFull",
 ]
 
 [[pitfalls]]
 id = 169
+workspace_ids = []
+severity = "P1"
+subsystem = "builder_layout"
+enforcement = "automated_guard"
+summary = "A matching VERSION could hide stale board patches, a different upstream revision or an old Sm8750Policy object. Check the source against the pinned checkout and patch series, verify the policy in build outputs, and validate both local and remote BOOT.BIN manifests before staging. Use the same build inputs from the developer workspace and the packaged toolkit."
+guards = [
+  "scripts/builder/elden_build.py::build_settings",
+  "scripts/builder/elden_build.py::check_version",
+  "scripts/builder/elden_build.py::check_source",
+  "scripts/builder/elden_build.py::check_policy",
+  "scripts/builder/elden_build.py::check_boot_manifest",
+  "scripts/builder/elden-compile-driver.sh::token:--check-version",
+  "scripts/builder/elden-pack-boot.sh::token:--check-version",
+  "scripts/stage_esp.sh::token:elden_build.py",
+  "test_verify_release.py::test_builder_layout_and_version_guard",
+  "test_verify_release.py::test_builder_source_and_policy_provenance",
+  "test_verify_release.py::test_builder_local_manifest_guard",
+]
+
+[[pitfalls]]
+id = 170
+workspace_ids = []
+severity = "P1"
+subsystem = "secure_token_ecid_mismatch_and_boot_auto_heal"
+enforcement = "automated_guard"
+summary = "After a device identity change, a stale SecureToken can cause Open Anyway to reject a valid password. Only repair confirmed mismatches on an unencrypted volume after a complete inspection. Preserve disabled accounts. Record pending login separately from failure and confirm the same accounts have valid records and Volume Owner status before reporting success. Bind the boot check to the boot session, device identity and volume group so restarting refreshd only resumes verification."
+guards = [
+  "tools/EldenOta/elden-ota.swift::token:func verifyFvDeviceMac(",
+  "tools/EldenOta/elden-ota.swift::token:func cmdHealSecureToken(",
+  "tools/EldenOta/elden-ota.swift::token:func inspectSecureToken(",
+  "tools/EldenOta/elden-ota.swift::token:func performSecureTokenCleanup(",
+  "tools/EldenStatus/elden-refreshd.swift::token:verify-secure-token",
+  "tools/EldenStatus/elden-refreshd.swift::token:func scheduleBootSelfHealIfNeeded()",
+  "tools/EldenToolbox/ToolboxScanner.swift::token:func isIdentityAutoHealedThisBoot(",
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:func testBootDiagnostics(",
+  "test_elden_ota.py::test_pitfall170_secure_token_hmac_heal_and_boot_auto_heal",
+]
+
+[[pitfalls]]
+id = 171
+workspace_ids = []
+severity = "P0"
+subsystem = "powerkey_fus_sleep_race_black_shield"
+enforcement = "automated_guard"
+summary = "A power-key sleep or display blank during Fast User Switching or unlock can leave the WindowServer sleep shield over a working desktop. With protocol 2, require the current touch login screen to settle before ACK, cancel on unlock or timeout, and correlate the display event with the originating press. Old kernels use native sleep. Share the transition check with refreshd and commit manual blanking and timer actions only after execution."
+guards = [
+  "patches/v1.1.0-elden/05-power-charge-thermal.patch::token:sm8750_policy_sleep_protocol",
+  "patches/v1.0.0-elden/05-power-charge-thermal.patch::token:sm8750_policy_sleep_protocol",
+  "tools/EldenLockSwitch.h::token:eldenIsTransitionActiveAt",
+  "scripts/elden_powerkey_sleep.c::token:cancel_kernel_sleep",
+  "scripts/elden_powerkey_sleep.c::token:org.elden.powerkey-sleep",
+  "tools/EldenStatus/SleepService.swift::token:isFusOrUnlockTransitionActive",
+  "tools/EldenUnlock/elden-unlockd.mm::token:writeUnlockPhase",
+  "tools/EldenUnlock/Plugin/EldenUnlockMechanism.mm::token:ui_shown",
+  "tools/EldenStatus/EldenStatus.swift::token:machdep.sm8750_policy_sleep_protocol",
+  "tools/EldenPowerKeySleep/test_powerkey_bridge.sh::token:run_power_worker(",
+  "tools/EldenStatus/test_sleep_policy.sh::token:isFusOrUnlockTransitionActive(",
+  "tools/EldenStatus/test_sleep_policy.sh::token:func testDeferredSleepRequests(",
+  "scripts/collect_blackbox_logs.sh::token:powerkey-lock-sleep.txt",
+  "test_verify_release.py::test_pitfall171_powerkey_fus_transition_fence_and_safe_cancel_guard",
+]
+
+[[pitfalls]]
+id = 172
+workspace_ids = []
+severity = "P0"
+subsystem = "factory_center_uninitialized_and_missing_daemon_plist_update_trap"
+enforcement = "automated_guard"
+summary = "A factory EldenCenter with only its bundled settings and OTA helper still needs first-run installation. Detect actual component files, receipts, launchd jobs and user choices in the GUI, installer and OTA planner. Repair missing registrations without re-enabling disabled services or login items. Keep the active management window until completion and report service startup failures separately from file installation."
+guards = [
+  "tools/EldenToolbox/ToolboxModels.swift::token:case factoryPreinstalledUninitialized",
+  "tools/EldenToolbox/ToolboxScanner.swift::token:func autostartOnCommand(",
+  "tools/EldenToolbox/ToolboxUpdates.swift::token:static func planShellCommand(",
+  "tools/EldenUnlock/Settings/UnlockService.swift::token:static func classifyConnectFailure(",
+  "tools/install_elden_toolkit.sh::token:format_launchd_autostart_state",
+  "tools/EldenOta/elden-self-update.py::build_toolkit_sync_command",
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:factoryPreinstalledUninitialized",
+  "test_toolkit_setup_and_blackbox.py::test_pitfall172_status_disabled_overrides_and_nonfatal_btm_bootstrap",
+  "test_toolkit_setup_and_blackbox.py::test_pitfall172_toolkit_repair_preserves_services_and_finishes_batches",
+  "test_toolkit_setup_and_blackbox.py::test_pitfall172_unlock_page_routes_through_host",
+  "test_update_paths.py::test_ota_linked_toolkit_sync_parse_extract_and_command",
+]
+
+[[pitfalls]]
+id = 173
+workspace_ids = []
+severity = "P1"
+subsystem = "legacy_identity_update_recovery"
+enforcement = "automated_guard"
+summary = "A nonempty legacy identity can block OTA before the new updater is installed. Component alignment, computer updates and the touch installer must recover a matching backup or replace only an invalid MAC after verifying the original record. Preserve damaged records and allow system updates without silently rotating ECID."
+guards = [
+  "scripts/elden_identity.py::recover_identity",
+  "scripts/installer/elden_on_device_engine.py::_ensure_esp_identity",
+  "tools/EldenOta/elden-ota.swift::token:struct EspIdentities",
+  "tools/install_elden_toolkit.sh::token:ensure-identity --for-update",
+  "scripts/ota_push.sh::token:--repair-identity",
+  "test_elden_ota.py::test_update_recovers_identity_without_rotating_ecid",
+  "test_on_device_installer.py::test_update_repairs_legacy_mac_and_preserves_unrecoverable_identity",
+  "test_update_paths.py::test_computer_update_uses_verified_repair_tool_on_legacy_tablet",
+]
+
+[[pitfalls]]
+id = 174
+workspace_ids = []
+severity = "P0"
+subsystem = "unlock_wake_and_authorization_handoff"
+enforcement = "automated_guard"
+summary = "A wake can leave the login window covered. Restore focus only for the current on-console prompt. Failed context writes or result submission must restore input and the matching sleep phase. After an accepted result, request a new invocation for retry. Ignore callbacks from retired windows."
+guards = [
+  "tools/EldenUnlock/Plugin/EldenUnlockMechanism.mm::token:NSWorkspaceScreensDidWakeNotification",
+  "tools/EldenUnlock/Plugin/EldenUnlockMechanism.mm::token:RequestInterrupt",
+  "tools/EldenUnlock/Plugin/EldenPinPadView.swift::token:handoff_waiting",
+  "tools/EldenUnlock/elden-unlockd.mm::token:handoff_failed",
+  "tools/EldenUnlock/tests/test_unlock_mechanism.mm::token:checkWakeFocus",
+  "tools/EldenUnlock/tests/test_unlock_daemon.mm::token:handoff_failed",
+  "tools/EldenUnlock/build_elden_unlock.sh::token:test_unlock_mechanism",
+  "tools/EldenUnlock/build_elden_unlock.sh::token:test_unlock_daemon",
+  "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
+  "test_toolkit_setup_and_blackbox.py::test_blackbox_wake_handoff_log_window",
+]
+
+[[pitfalls]]
+id = 175
+workspace_ids = []
+severity = "P1"
+subsystem = "unixnu_menu_build_and_prebuilt_selection"
+enforcement = "automated_guard"
+summary = "Shared last-OS helpers must compile under the loader's unused-function checks. New v1 prebuilts must contain the configured boot menu reader and writer even when a stale cached EFI exists. Compare Android boot fields from direct and menu starts without inferring recovery from unreadable fields."
+guards = [
+  "scripts/builder/elden-pack-prebuilt.py::_select_unixnu_efi",
+  "scripts/multiboot/android_boot.py::boot_fields",
+  "test_prebuilt_and_macos_assembly.py::test_last_os_helpers_compile_unused_in_loader",
+  "test_prebuilt_and_macos_assembly.py::test_current_boot_menu_prefers_capable_efi_and_keeps_legacy_install",
+  "test_android_boot.py::test_collect_direct_and_menu_boots",
+  "test_android_boot.py::test_restricted_proc_and_failed_adb_never_infer_missing_key",
+]
+
+[[pitfalls]]
+id = 176
+workspace_ids = []
+severity = "P1"
+subsystem = "plugin_store_lifecycle"
+enforcement = "automated_guard"
+summary = "Bind listings to the publishing repository, validate downloads, invalidate changed approvals and allow uninstall before approval. Each desktop plugin must start independently. The app library uses the primary screen when the gesture panel is absent."
+guards = [
+  "tools/EldenToolbox/PluginStore.swift::token:static func matches(",
+  "tools/EldenPluginContract.swift::token:static func uninstall(",
+  "tools/EldenStatus/test_plugin_system.sh::token:desktop bridge, panel launch",
+  "test_desktop_extras.py::test_desktop_display_and_gestures",
+  "test_pack_eldenpack.py::test_pitfall176_community_store_contract",
+]
+
+[[pitfalls]]
+id = 177
 workspace_ids = []
 severity = "P1"
 subsystem = "elden_gunyah_handoff"
@@ -2340,11 +2492,11 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 170
+id = 178
 workspace_ids = []
 severity = "P0"
 subsystem = "elden_esp_gunyah_pair"
-summary = "The active TB322FC ESP can differ from the template LBA and contain a stale UNIXNU/BOOT.BIN after OTA. DBG3 nohup may fail before the updater starts. Never retry blindly. Compare the full readback and running geometry, update both EFI and both BOOT paths together, check the handoff ABI and linked IOKit slots, and start with the passive probe. Check the paired updater in both EldenCenter and legacy EldenToolbox."
+summary = "The active TB322FC ESP can differ from the template LBA and contain a stale UNIXNU/BOOT.BIN after OTA. DBG3 nohup may fail before the updater starts. Never retry blindly. Compare the full readback and running geometry, update both EFI and both BOOT paths together, check the handoff ABI and linked IOKit slots, and start with the passive probe. Check the paired updater in both EldenCenter and legacy EldenToolbox. Check the current boot menu in both the recovery and factory EFI files."
 enforcement = "script_and_live"
 guards = [
   "scripts/check_virt_live.py::confirm_backup",
@@ -2352,6 +2504,7 @@ guards = [
   "scripts/elden_docker.py::check_updater",
   "test_factory_docker.py::test_factory_cannot_bundle_an_updater_that_splits_the_pair",
   "test_prebuilt_and_macos_assembly.py::test_docker_validates_the_selected_center_updater_before_packing",
+  "test_prebuilt_and_macos_assembly.py::test_docker_menu_is_checked_separately_from_the_stock_loader",
   "test_factory_docker.py::test_multiboot_selects_the_right_pair_and_checks_both_copies",
   "test_on_device_installer.py::test_gunyah_esp_checks_every_copy_and_rolls_back_on_mismatch",
   "tools/EldenVirt/prepare_esp.py::transition",
@@ -2364,7 +2517,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 171
+id = 179
 workspace_ids = []
 severity = "P0"
 subsystem = "elden_vm_boot_health"
@@ -2377,7 +2530,7 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 172
+id = 180
 workspace_ids = []
 severity = "P1"
 subsystem = "elden_factory_release_privacy"
@@ -2390,11 +2543,11 @@ guards = [
 ]
 
 [[pitfalls]]
-id = 173
+id = 181
 workspace_ids = []
 severity = "P1"
 subsystem = "elden_gunyah_guest_memory"
-summary = "A healthy TB322FC can exhaust contiguous blocks before VMID allocation (490 and 899 MiB in #232 and #231). A root-only console is a separate permission boundary. Request 1 GiB on demand, keep 2 GiB explicit and preallocation opt-in. Do not retry automatically. On explicit MEM_APPEND refusal after MEM_LEND check reclamation of the first parcel and VMID. Never reuse pages with uncertain ownership."
+summary = "A healthy TB322FC can exhaust contiguous blocks before VMID allocation (490 and 899 MiB in #234 and #233). A root-only console is a separate permission boundary. Request 1 GiB on demand, keep 2 GiB explicit and preallocation opt-in. Do not retry automatically. On explicit MEM_APPEND refusal after MEM_LEND check reclamation of the first parcel and VMID. Never reuse pages with uncertain ownership."
 enforcement = "script_and_live"
 guards = [
   "tools/EldenVirt/host-check.sh::token:--memory-only",

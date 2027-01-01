@@ -1467,31 +1467,38 @@ private func isEldenEspDiskPresent() -> Bool {
     return true
 }
 
-private func runBootHealOta(_ args: [String]) {
-    let otaPath = "/usr/local/bin/elden-ota"
-    guard FileManager.default.isExecutableFile(atPath: otaPath) else { return }
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: otaPath)
-    p.arguments = args
-    p.standardOutput = FileHandle.nullDevice
+private func runBootHealOta(_ args: [String]) -> Int32 {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/local/bin/elden-ota")
+    process.arguments = args
+    process.standardOutput = FileHandle.nullDevice
     do {
-        try p.run()
-        p.waitUntilExit()
-        if p.terminationStatus != 0 {
-            fputs("[refreshd] elden-ota \(args[0]) exited \(p.terminationStatus)\n", stderr)
+        try process.run()
+        process.waitUntilExit()
+        let status = process.terminationStatus
+        if status != 0 {
+            fputs("[refreshd] elden-ota \(args[0]) exited \(status)\n", stderr)
         }
+        return status
     } catch {
-        fputs("[refreshd] Failed to start elden-ota: \(error)\n", stderr)
+        fputs("[refreshd] Unable to launch elden-ota \(args[0]): \(error)\n", stderr)
+        return -1
     }
 }
 
-/// One-shot non-blocking boot self-heal (runs off the refresh hot path, root only):
-///   1. If EldenEspDisk is present and /chosen/unique-chip-id is absent (legacy missing IDENTITY.BIN),
-///      silently run `elden-ota ensure-identity` once per boot so Apple ID / Serial / MLB self-heal
-///      without requiring manual user confirmation clicks.
-///   2. If /chosen/unique-chip-id is present and /defaults/no-effaceable-storage == 1, clear any stale
-///      pending-reboot marker and run `elden-ota heal-secure-token` once per boot so mismatched EFT1/EFV1
-///      software SecureToken blobs (which break Privacy & Security "Open Anyway") self-heal automatically.
+// Exit 75 means the directory has not reissued a verified token yet. Use a
+// separate read-only command so even an older OTA binary cannot repeat cleanup.
+private func scheduleTokenVerification(_ delays: ArraySlice<Double>) {
+    guard let delay = delays.first else { return }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+        if runBootHealOta(["verify-secure-token"]) == 75 {
+            scheduleTokenVerification(delays.dropFirst())
+        }
+    }
+}
+
+/// The root OTA journal binds the boot check to the current identity and volume.
+/// Restarting refreshd can resume verification without replaying cleanup.
 private func scheduleBootSelfHealIfNeeded() {
     guard geteuid() == 0 else { return }
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
@@ -1508,15 +1515,17 @@ private func scheduleBootSelfHealIfNeeded() {
                markerBoot == curBoot {
                 return
             }
-            runBootHealOta(["ensure-identity"])
+            _ = runBootHealOta(["ensure-identity"])
             return
         }
-        unlink(kIdentityAutoHealedMarkerPath)
+        if unlink(kIdentityAutoHealedMarkerPath) != 0 && errno != ENOENT {
+            fputs("[refreshd] Could not clear pending identity marker (errno=\(errno))\n", stderr)
+        }
         if let noEff = readIODeviceTreeProperty(path: "IODeviceTree:/defaults", key: "no-effaceable-storage"),
            noEff.count >= 4 {
             let v = UInt32(noEff[0]) | (UInt32(noEff[1]) << 8) | (UInt32(noEff[2]) << 16) | (UInt32(noEff[3]) << 24)
-            if v == 1 {
-                runBootHealOta(["heal-secure-token"])
+            if v == 1 && runBootHealOta(["boot-secure-token"]) == 75 {
+                scheduleTokenVerification([15, 45, 120, 600])
             }
         }
     }
@@ -1734,14 +1743,17 @@ while gTerminateRequested == 0 {
     // Apply the panel decision before slower audio, transfer and dock probes.
     if sleepDue || wasOn != cachedDisplayOn {
         lastSleepCheck = uptime
-        let pending = policyService.property("sm8750-policy-power-sleep-pending" as CFString, optional: true) as? NSNumber
+        func transitionPending() -> Bool {
+            let pending = policyService.property("sm8750-policy-power-sleep-pending" as CFString, optional: true) as? NSNumber
+            return (pending?.uint64Value ?? 0) != 0 || SleepService.isFusOrUnlockTransitionActive()
+        }
         let sample = SleepSample(time: now, uptime: uptime, displayOn: cachedDisplayOn,
             plugged: cachedBattery.externalConnected, percent: cachedBattery.percent,
-            idle: idleTimes.sleep, docked: dockActive(),
-            keyPending: pending?.uint32Value ?? 0 != 0)
+            idle: idleTimes.sleep, docked: dockActive(), keyPending: transitionPending())
         var lpmChanged = false
         autoreleasepool {
-            lpmChanged = sleepService.tick(sample, configVersion: fileMtime(SleepSettings.url.path))
+            lpmChanged = sleepService.tick(sample, configVersion: fileMtime(SleepSettings.url.path),
+                                           transitionPending: transitionPending, dockActive: dockActive)
         }
         if lpmChanged { lastPowerCheck = 0 }
     }

@@ -42,7 +42,7 @@ BOOT_PARTITION_BYTES = 100_663_296  # 96 MiB (24,576 x 4096 B)
 MAX_PAYLOAD_BYTES = BOOT_PARTITION_BYTES - 65_536
 
 DEFAULT_RELEASE_URL = (
-    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.1.1-elden"
+    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.1.3-elden"
 )
 
 # Strictly banned patterns inside the zero-proprietary-firmware initramfs staging tree
@@ -1936,7 +1936,7 @@ def main() -> int:
     ap.add_argument("--elden-repo", type=Path, default=REPO_ROOT, help="legion-y700-gen4-macos repo path")
     ap.add_argument("--audit-image", type=Path, default=None, help="Unpack and audit a built elden-installer.img or elden-installer-gki-v4.img")
     ap.add_argument("--prebuilt-sums", type=Path, default=None, help="Expected PREBUILT-SHA256SUMS file for --audit-image")
-    ap.add_argument("--version", default="v1.1.1-elden")
+    ap.add_argument("--version", default="v1.1.3-elden")
     ap.add_argument("--release-url", default=DEFAULT_RELEASE_URL)
     ap.add_argument("--session-seconds", type=int, default=1800)
     ap.add_argument("--aosp-testkey", type=Path, default=None, help="Public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...; defaults to <elden-repo>/keys/aosp_testkey_rsa4096.pem)")

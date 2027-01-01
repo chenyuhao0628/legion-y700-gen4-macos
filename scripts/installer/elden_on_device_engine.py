@@ -797,66 +797,58 @@ def _atomic_write_bytes(dst: Path, data: bytes) -> None:
     os.replace(tmp, dst)
 
 
-def _read_valid_identity(path: Path) -> bytes | None:
-    """Return validated 64-byte DRID v2 IDENTITY.BIN bytes if path exists and is valid, else None."""
-    if not path.is_file():
-        return None
+def _read_identity(path: Path) -> bytes | None:
     try:
-        raw = path.read_bytes()
-        ei.unpack_identity(raw)
-        return raw
-    except (OSError, ValueError):
+        return path.read_bytes()
+    except FileNotFoundError:
         return None
 
 
-def _ensure_esp_identity(esp_root: Path, staged_identity: Path | None = None) -> tuple[str, str]:
-    """Ensure a valid DRID v2 EFI/DARWIN/IDENTITY.BIN exists on macos_esp without ever rotating an existing ECID.
+def _write_identity(path: Path, data: bytes) -> None:
+    _atomic_write_bytes(path, data)
+    if path.read_bytes() != data:
+        raise RuntimeError("IDENTITY.BIN readback mismatch after write")
 
-    Strict anti-rotation precedence:
-      1. Existing valid EFI/DARWIN/IDENTITY.BIN on esp_root
-      2. Staged valid IDENTITY.BIN rescued before ESP reformat (reinstall-macos)
-      3. Existing valid backup at EFI/elden-installer/backup/IDENTITY.BIN
-      4. Newly generated 64-byte DRID v2 record (fresh install or legacy installer self-heal)
 
-    Returns (action, sha256_prefix_12) and never logs or returns raw ECID/MAC/Serial/MLB.
-    """
+def _ensure_esp_identity(
+    esp_root: Path, staged_identity: Path | None = None, *, updating: bool = False,
+) -> tuple[str, str]:
+    """Recover a tablet's identity before installing BOOT.BIN, including after an ESP reformat."""
     esp_path = esp_root / IDENTITY_REL
     bak_path = esp_root / IDENTITY_BACKUP_REL
+    live = _read_identity(esp_path)
+    backup = _read_identity(bak_path)
+    staged = staged_identity.read_bytes() if staged_identity is not None else None
+    if live and staged and live != staged:
+        raise ValueError("IDENTITY MISMATCH: refusing to replace the live identity with a different staged record.")
 
-    esp_data = _read_valid_identity(esp_path)
-    staged_data = _read_valid_identity(staged_identity) if staged_identity is not None else None
-    bak_data = _read_valid_identity(bak_path)
-
-    if esp_data is not None and staged_data is not None and esp_data != staged_data:
-        raise ValueError(
-            f"IDENTITY MISMATCH: {esp_path} ({ei.fingerprint(esp_data)}) != "
-            f"{staged_identity} ({ei.fingerprint(staged_data)}). Refusing to overwrite ECID."
-        )
-
-    if esp_data is not None:
-        action, data = "preserved", esp_data
-    elif staged_data is not None:
-        action, data = "restored_from_staged", staged_data
-    elif bak_data is not None:
-        action, data = "restored_from_backup", bak_data
+    primary = live or staged
+    recovered = ei.recover_identity(primary, backup)
+    if recovered is not None:
+        action, data = recovered
+        if action == "preserved" and not live:
+            action = "restored_from_staged"
+    elif primary or backup:
+        if not updating:
+            raise ValueError("Invalid IDENTITY.BIN and no usable backup. Refusing to silently rotate ECID.")
+        # A reinstall has already reformatted the ESP. Put even an unreadable record back.
+        if staged and not live:
+            _write_identity(esp_path, staged)
+        print("[WARN] 设备身份文件损坏，已保留原件并继续更新系统。", file=sys.stderr)
+        return "deferred", ei.fingerprint(primary or backup)
     else:
-        if esp_path.is_file() and esp_path.stat().st_size > 0:
-            raise ValueError(
-                f"Existing {esp_path} is non-empty ({esp_path.stat().st_size} B) but not a valid DRID v2 record, "
-                "and no valid backup exists. Refusing to silently rotate ECID."
-            )
         action, data = "generated", ei.generate_identity()
 
-    if esp_data != data:
-        _atomic_write_bytes(esp_path, data)
-        readback = esp_path.read_bytes()
-        ei.unpack_identity(readback)
-        if readback != data:
-            raise RuntimeError("IDENTITY.BIN readback mismatch after write")
-
-    if bak_data != data:
-        _atomic_write_bytes(bak_path, data)
-
+    # Archive both displaced records before either atomic rename, including a stale backup.
+    for original in (primary, backup):
+        if original and original != data:
+            archive = bak_path.parent / "identity-originals" / (ei.fingerprint(original) + ".bin")
+            if _read_identity(archive) != original:
+                _write_identity(archive, original)
+    if live != data:
+        _write_identity(esp_path, data)
+    if backup != data:
+        _write_identity(bak_path, data)
     return action, ei.fingerprint(data)
 
 
@@ -1136,7 +1128,7 @@ def run_on_device_install(
                         backup = saved_bak
                     if (esp_ro / "EFI/DARWIN/erhai-sensors.pack").is_file():
                         shutil.copyfile(esp_ro / "EFI/DARWIN/erhai-sensors.pack", saved_sensors_pack)
-                    rescued_id = _read_valid_identity(esp_ro / IDENTITY_REL) or _read_valid_identity(esp_ro / IDENTITY_BACKUP_REL)
+                    rescued_id = _read_identity(esp_ro / IDENTITY_REL)
                     if rescued_id is not None:
                         saved_identity.write_bytes(rescued_id)
                 saved_state = ti.load_resumable_state(esp_ro)
@@ -1489,6 +1481,7 @@ def run_on_device_install(
                 identity_action, identity_fp = _ensure_esp_identity(
                     esp_rw,
                     staged_identity=saved_identity if (cfg.mode == "reinstall-macos" and saved_identity.is_file()) else None,
+                    updating=cfg.mode in ("update", "reinstall-macos"),
                 )
                 _atomic_write_esp_payload(esp_rw, assembled)
             if cfg.mode == "update":

@@ -841,23 +841,29 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             elif ws_patch.is_file():
                 errors.append(f"DRIFT: missing public subsystem patch directory patches/{ver}-elden/")
 
-        for rel_ws, rel_pub in (
-            ("elden-9008/scripts/patch_invariants.py", "scripts/patch_invariants.py"),
-            ("elden-9008/scripts/verify_release.py", "scripts/verify_release.py"),
-            ("elden-9008/scripts/elden_identity.py", "scripts/elden_identity.py"),
-            ("elden-9008/watch_qdl.py", "scripts/watch_qdl.py"),
-            ("elden-9008/tools/EldenKeyboard/EldenFullKeyboard.swift", "tools/EldenKeyboard/EldenFullKeyboard.swift"),
-            ("elden-9008/tools/EldenKeyboard/build_elden_keyboard.sh", "tools/EldenKeyboard/build_elden_keyboard.sh"),
-            ("elden-9008/tools/EldenStatus/LockWakeState.swift", "tools/EldenStatus/LockWakeState.swift"),
-            ("elden-9008/tools/EldenStatus/EldenStatus.swift", "tools/EldenStatus/EldenStatus.swift"),
-            ("elden-9008/tools/EldenStatus/elden-refreshd.swift", "tools/EldenStatus/elden-refreshd.swift"),
-            ("elden-9008/tools/EldenStatus/build_elden_status.sh", "tools/EldenStatus/build_elden_status.sh"),
-            ("elden-9008/scripts/elden_powerkey_sleep.c", "scripts/elden_powerkey_sleep.c"),
-        ):
+        shared_files = [
+            "scripts/patch_invariants.py", "scripts/verify_release.py", "scripts/elden_identity.py",
+            "scripts/elden_gpt_carve.py", "scripts/elden_powerkey_sleep.c",
+            "tools/EldenLockSwitch.h", "tools/EldenLockBackdrop.swift", "tools/EldenPluginContract.swift",
+            "tools/SystemUpdate.swift", "tools/EldenIcon.swift", "tools/elden_codesign.sh",
+            "tools/TinyASR/native.sh", "tools/EldenMetalNPU/runtime/npud.cpp",
+            "tools/EldenKeyboard/build_elden_keyboard.sh", "tools/EldenKeyboard/Pinyin.txt",
+            "tools/EldenKeyboard/Lexicon-LICENSE.txt", "tools/EldenStatus/build_elden_status.sh",
+            "tools/EldenOta/build_elden_ota.sh", "tools/EldenOta/elden-ota.swift",
+            "tools/EldenOta/elden-self-update.py",
+        ]
+        for component in ("EldenStatus", "EldenKeyboard"):
+            shared_files.extend(p.relative_to(repo_root).as_posix()
+                                for p in sorted((repo_root / "tools" / component).glob("*.swift")))
+        pairs = [(f"elden-9008/{rel}", rel) for rel in shared_files]
+        pairs.append(("elden-9008/watch_qdl.py", "scripts/watch_qdl.py"))
+        for name in ("elden_build.py", "elden-compile-driver.sh", "elden-pack-boot.sh", "patch_collection_guard.py"):
+            pairs.append((f"elden-9008/scripts/z2/{name}", f"scripts/builder/{name}"))
+        for rel_ws, rel_pub in pairs:
             pw, pp = ws_root / rel_ws, repo_root / rel_pub
             if not pw.is_file() or not pp.is_file():
                 errors.append(f"DRIFT: missing pair {rel_ws} <-> {rel_pub}")
-            elif pw.read_text(errors="replace") != pp.read_text(errors="replace"):
+            elif not pw.samefile(pp) and pw.read_bytes() != pp.read_bytes():
                 errors.append(f"DRIFT: {rel_ws} differs from public {rel_pub}")
 
     return errors, stats

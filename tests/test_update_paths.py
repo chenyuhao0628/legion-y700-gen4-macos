@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from functools import partial
 import hashlib
 import http.client
 import importlib.util
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -487,7 +489,12 @@ class UpdatePaths(unittest.TestCase):
         catalog = package / "tools/components.json"
         good = json.dumps({"tag": tag}).encode()
         digest = hashlib.sha256(good).hexdigest()
-        with (mock.patch.object(su.subprocess, "run", return_value=mock.Mock(returncode=0)) as installer,
+        # An installed EldenStatus on the build Mac would request a service repair
+        # from the intentionally empty installer in this catalog-only fixture.
+        plan = partial(su.build_toolkit_sync_command, apps_dir=self.root / "Applications",
+                       unlock_plugin_dir=self.root / "UnlockPlugin.bundle")
+        with (mock.patch.object(su, "build_toolkit_sync_command", plan),
+              mock.patch.object(su.subprocess, "run", return_value=mock.Mock(returncode=0)) as installer,
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(ValueError, "缺少"):
                 sync()
@@ -738,6 +745,38 @@ class UpdatePaths(unittest.TestCase):
             apply_idx = next(i for i, c in enumerate(cmds) if "apply" in c)
             self.assertLess(id_idx, apply_idx)
             self.assertIn("--force-battery", cmds[id_idx])
+            self.assertIn("--for-update", cmds[id_idx])
+
+    def test_computer_update_uses_verified_repair_tool_on_legacy_tablet(self):
+        from elden_wizard import updates
+
+        state = self.su.WizardState(work_dir=str(self.work))
+        out = self.work / "out"
+        tools = out / "center/EldenCenter.app/Contents/Resources/Toolkit/tools"
+        ota = tools / "EldenOta/elden-ota"
+        ota.parent.mkdir(parents=True)
+        ota.write_bytes(b"fixture --repair-identity")
+        digest = hashlib.sha256(ota.read_bytes()).hexdigest()
+        catalog = json.dumps({"executables": {"ota": digest}}).encode()
+        (tools / "components.json").write_bytes(catalog)
+        (out / "prebuilt-manifest.json").write_text(json.dumps({
+            "toolbox_components_sha256": hashlib.sha256(catalog).hexdigest(),
+        }))
+        boot = self.work / "release/BOOT.BIN"
+        boot.parent.mkdir()
+        boot.write_bytes(b"fixture")
+        run = mock.Mock()
+        for channel in ("ssh", "dbg3"):
+            updates.push_update(state, boot, channel=channel, host="tablet", reboot=True, run=run, dry_run=False)
+            cmd = run.call_args.args[0]
+            self.assertIn(str(ota), cmd)
+            self.assertIn(digest, cmd)
+            self.assertEqual("--dbg3" in cmd, channel == "dbg3")
+        run.reset_mock()
+        ota.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "OTA"):
+            updates.push_update(state, boot, channel="ssh", host="tablet", reboot=True, run=run, dry_run=False)
+        run.assert_not_called()
 
     def test_menu_repair_matches_running_release_and_only_applies_uefi(self):
         su = self.su
@@ -822,6 +861,83 @@ class UpdatePaths(unittest.TestCase):
             self.assertIsNone(su.migration_blocker(manifest, live))
             su.RUNNING_SUMS.with_name("prebuilt-manifest.json").write_text('{"release_tag":"v1.0.10-elden"}')
             self.assertIn("本机系统", su.migration_blocker(manifest, live))
+
+    def test_pitfall168_gui_scan_authorization(self):
+        su = self.su
+        ota = self.root / "elden-ota"
+        ota.touch()
+        args = ["--work-dir", str(self.work), "--stage-only", "--gui-progress", "--mirror", "direct"]
+        resolve = partial(su.resolve_scan_anchor_dir, ota_bin=ota)
+        with (mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="0"),
+              mock.patch.object(su, "resolve_scan_anchor_dir", resolve),
+              mock.patch.object(su, "collect_local_tablet_firmware", return_value={}),
+              mock.patch.object(su, "probe_live_tablet_root_disk", return_value={"root_uuid": "A"}),
+              mock.patch.object(su, "verified_prebuilt") as download,
+              mock.patch.object(su.console, "run_cmd") as run,
+              mock.patch.object(os, "geteuid", return_value=501),
+              mock.patch.object(subprocess, "run") as auth,
+              contextlib.redirect_stderr(io.StringIO())):
+            for error, expected in [("User canceled. (-128)", "用户已取消"), ("diskutil failed", "diskutil failed")]:
+                auth.return_value = subprocess.CompletedProcess([], 1, stderr=error)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(su.main(args), 1)
+                events = [json.loads(line.removeprefix(su.GUI_PROGRESS_PREFIX))
+                          for line in out.getvalue().splitlines() if line.startswith(su.GUI_PROGRESS_PREFIX)]
+                self.assertEqual(events[-2]["step"], 2)
+                self.assertIn("授权", events[-2]["title"])
+                self.assertEqual(events[-1]["kind"], "error")
+                self.assertIn(expected, events[-1]["message"])
+                self.assertFalse((self.work / su.STAGED_APPLY_NAME).exists())
+            command = auth.call_args.args[0]
+            self.assertEqual(command[:2], ["/usr/bin/osascript", "-e"])
+            self.assertIn("with administrator privileges", command[2])
+            self.assertIn("export-scan", command[3])
+            self.assertNotIn(str(self.work), command[3])
+            self.assertNotIn("apply", command[3])
+            run.assert_not_called()
+            download.assert_not_called()
+
+            auth.reset_mock()
+            options = dict(explicit_scan_dir=None, cache_scan_dir=self.work / "scan")
+            resolve(gui=True, dry_run=True, **options)
+            self.assertTrue(run.call_args.kwargs["dry_run"])
+            with self.assertRaises(FileNotFoundError):
+                resolve(**options)
+            self.assertEqual(run.call_args.args[0][:-1], ["sudo", str(ota), "export-scan"])
+            with mock.patch.object(os, "geteuid", return_value=0), self.assertRaises(FileNotFoundError):
+                resolve(gui=True, **options)
+            self.assertEqual(run.call_args.args[0][:-1], [str(ota), "export-scan"])
+            auth.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.geteuid() != 0, "macOS user session")
+    def test_gui_scan_export_handoff_and_cache_hit(self):
+        su = self.su
+        ota = self.root / "ota ' fixture"
+        ota.write_text("""#!/bin/sh
+test "$1" = export-scan || exit 1
+echo '{"main":{"volumes":[{"role":1,"uuid":"A"}]}}' > "$2/disk.json"
+echo '{"records":[{}]}' > "$2/root-inventory.json"
+echo fixture > "$2/apple.trustcache"
+""")
+        ota.chmod(0o755)
+        run = subprocess.run
+
+        def without_admin(command, **kwargs):
+            # Run the real AppleScript handoff as the test user, with no password dialog.
+            tool, flag, script, shell = command
+            script = script.split(" with prompt")[0] + "\nend run"
+            self.assertNotIn("administrator privileges", script)
+            return run([tool, flag, script, shell], **kwargs)
+
+        cache = self.work / "scan"
+        with (mock.patch.object(subprocess, "run", side_effect=without_admin) as auth,
+              mock.patch.object(su.console, "run_cmd", side_effect=AssertionError("interactive sudo"))):
+            for _ in range(2):
+                result = su.resolve_scan_anchor_dir(explicit_scan_dir=None, cache_scan_dir=cache,
+                                                    ota_bin=ota, root_uuid="A", gui=True)
+                self.assertEqual(result, cache.resolve())
+                self.assertEqual((cache / "apple.trustcache").read_text(), "fixture\n")
+            auth.assert_called_once()
 
     def test_legacy_scan_export_cannot_mix_previous_install(self):
         su = self.su
@@ -988,7 +1104,7 @@ class UpdatePaths(unittest.TestCase):
         pkg = self.root / "pkg/legion-y700-gen4-macos-toolkit-v1.0.6-elden-macos-arm64"
         (pkg / "tools/EldenCenter/EldenCenter.app/Contents/MacOS").mkdir(parents=True)
         (pkg / "tools/EldenCenter/EldenCenter.app/Contents/MacOS/EldenCenter").write_bytes(b"CENTER")
-        (pkg / "tools/install_elden_toolkit.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        shutil.copy2(ROOT / "tools/install_elden_toolkit.sh", pkg / "tools")
         archive = self.root / "legion-y700-gen4-macos-toolkit-v1.0.6-elden-macos-arm64.tar.gz"
         with tarfile.open(archive, "w:gz") as tf:
             tf.add(pkg, arcname=pkg.name)
@@ -999,15 +1115,54 @@ class UpdatePaths(unittest.TestCase):
         apps_dir = self.root / "Apps"
         apps_dir.mkdir()
         unlock_dir = self.root / "UnlockPlugin.bundle"
-        cmd_first = su.build_toolkit_sync_command(extracted, apps_dir=apps_dir, unlock_plugin_dir=unlock_dir)
-        self.assertIn("--install", cmd_first)
-        self.assertIn("center,powerkey,ota,haptics", cmd_first)
+        receipts_dir = self.root / "Receipts"
+        daemons_dir = self.root / "LaunchDaemons"
+        receipts_dir.mkdir()
+        daemons_dir.mkdir()
 
+        def plan():
+            cmd = su.build_toolkit_sync_command(
+                extracted, apps_dir=apps_dir, unlock_plugin_dir=unlock_dir,
+                receipts_dir=receipts_dir, daemons_dir=daemons_dir,
+            )
+            return cmd[cmd.index("--yes") + 1:]
+
+        self.assertEqual(plan(), ["--install", "powerkey,ota,haptics,center"])
+
+        # Pitfall #172: a factory image contains the host and OTA receipt only.
         (apps_dir / "EldenCenter.app").mkdir()
+        (receipts_dir / "ota.json").write_text("{}")
+        self.assertEqual(plan(), ["--install", "powerkey,ota,haptics,unlock,center"])
+
+        # Once initialized, uninstalled components stay absent even with leftover BTM plists.
+        (receipts_dir / "center.json").write_text("{}")
+        (daemons_dir / "org.elden.refreshd.plist").touch()
+        (daemons_dir / "org.elden.powerkey-sleep.plist").touch()
+        self.assertEqual(plan(), ["--repair", "ota,center"])
         unlock_dir.mkdir()
-        cmd_upd = su.build_toolkit_sync_command(extracted, apps_dir=apps_dir, unlock_plugin_dir=unlock_dir)
-        self.assertIn("--update", cmd_upd)
-        self.assertIn("center,powerkey,ota,haptics,unlock", cmd_upd)
+        (receipts_dir / "powerkey.json").touch()
+        (receipts_dir / "haptics.json").touch()
+        self.assertEqual(plan(), ["--update", "powerkey,haptics", "--repair", "ota,unlock,center"])
+        (daemons_dir / "org.elden.npud.plist").touch()
+        self.assertEqual(plan(), ["--repair", "ota,unlock", "--update", "powerkey,haptics,center"])
+        (daemons_dir / "org.elden.unlockd.plist").touch()
+        for rel in ("Library/LaunchAgents/org.elden.boot-healthy.plist",
+                    "Library/LaunchAgents/org.erhai.boot-healthy.plist",
+                    "System/Library/LaunchAgents/org.erhai.boot-healthy.plist"):
+            agent = self.root / rel
+            agent.parent.mkdir(parents=True, exist_ok=True)
+            agent.touch()
+            self.assertEqual(plan(), ["--update", "powerkey,ota,haptics,unlock,center"])
+            agent.unlink()
+        (receipts_dir / "org.elden.boot-healthy.no-autostart").touch()
+        (daemons_dir / "org.elden.npud.plist").unlink()
+        (receipts_dir / "org.elden.npud.no-autostart").touch()
+        self.assertEqual(plan(), ["--update", "powerkey,ota,haptics,unlock,center"])
+        (receipts_dir / "org.elden.npud.no-autostart").unlink()
+        self.assertEqual(plan(), ["--update", "powerkey,ota,haptics,unlock", "--repair", "center"])
+        (extracted / "tools/install_elden_toolkit.sh").write_text("--repair-services)\n")
+        with self.assertRaisesRegex(RuntimeError, "新版 EldenCenter"):
+            plan()
 
         # Reject path-traversal archive
         bad_tar = self.root / "bad.tar.gz"
@@ -1027,6 +1182,12 @@ class UpdatePaths(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag="v1.0.6-elden"))
             srun.assert_called_once()
+        with (mock.patch.object(su.subprocess, "run", return_value=mock.Mock(returncode=3)),
+              mock.patch.object(su, "emit_gui_event") as events,
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertFalse(su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag="v1.0.6-elden"))
+            self.assertEqual(events.call_args.args, ("warn",))
+            self.assertIn("系统已写入，组件文件已安装", events.call_args.kwargs["message"])
         args_skip = mock.MagicMock(skip_toolkit=True, toolkit_archive=archive)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(su.sync_release_toolkit(state, args_skip, prebuilt_dir=self.root, resolved_tag="v1.0.6-elden"))
@@ -1199,6 +1360,36 @@ class UpdatePaths(unittest.TestCase):
             self.assertEqual(rc, 0)
             run_cmd.assert_called_once()
             self.assertEqual((self.work / "pending-restart").read_text(), "test-session-1")
+
+            # Background service failure after the system write must reach the success screen.
+            package = self.root / "toolkit"
+            (package / "tools").mkdir(parents=True)
+            shutil.copy2(ROOT / "tools/install_elden_toolkit.sh", package / "tools")
+            args.toolkit_archive = self.root / "toolkit.tar.gz"
+            with tarfile.open(args.toolkit_archive, "w:gz") as archive:
+                archive.add(package, arcname="toolkit")
+            args.skip_toolkit = False
+            su.write_staged_apply_manifest(self.work, {
+                "mode": "system", "boot_bin": str(boot_bin), "boot_sha256": good_sha,
+                "release_tag": "v1.1.0-elden", "prebuilt_dir": str(self.work),
+                "skip_toolkit": False, "update_uefi": False, "force_battery": False,
+            })
+            status_file.write_text("")
+            with (mock.patch.object(su, "ota_supports_ensure_identity", return_value=True),
+                  mock.patch.object(su, "boot_session", return_value="test-session-2"),
+                  mock.patch.object(su.console, "run_cmd") as write_boot,
+                  mock.patch.object(su.subprocess, "run", return_value=mock.Mock(returncode=3)) as installer,
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+                self.assertEqual(su.run_apply_staged(state, args), 0)
+            installer.assert_called_once()
+            commands = [call.args[0] for call in write_boot.call_args_list]
+            self.assertEqual(len(commands), 2)
+            self.assertEqual(commands[0][-2:], ["ensure-identity", "--for-update"])
+            self.assertIn("apply", commands[1])
+            events = [json.loads(line.split(" ", 1)[1]) for line in status_file.read_text().splitlines()]
+            self.assertEqual([event["kind"] for event in events[-2:]], ["warn", "done"])
+            self.assertIn("系统已写入，组件文件已安装", events[-2]["message"])
+            self.assertEqual((self.work / "pending-restart").read_text(), "test-session-2")
 
             # Verify Pre-release discovery via GitHub API and mirrored HTML fallback
             api_payload = json.dumps([

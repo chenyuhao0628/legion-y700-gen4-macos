@@ -27,7 +27,7 @@ NSView *EldenCreateUnlockRootView(
     void (^onVerifyNative)(NSString *username, NSString *password, EldenUnlockVerifyCallback done),
     void (^onUpdatePrefs)(NSString *defaultMode, NSString *handedness, BOOL hidePattern),
     void (^onFetchStatus)(EldenUnlockStatusCallback done)
-);
+) NS_RETURNS_RETAINED;
 
 #ifdef __cplusplus
 }

@@ -9,14 +9,16 @@
 #   ./scripts/builder/elden-pack-boot.sh --profile gpu_touch_wifi_usb_v017_dpuflip [--rebuild-project] [--verbose]
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().parent)' "${BASH_SOURCE[0]}")"
+if [[ -n "${ELDEN_ENV_SCRIPT:-}" ]]; then
+  source "$ELDEN_ENV_SCRIPT"
+fi
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-PROFILE="gpu_touch_wifi_usb_v017_dpuflip"
+PROFILE=""
 REBUILD_PROJECT=0
 VERBOSE_BOOT=0
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
-ENV_SCRIPT="${ELDEN_ENV_SCRIPT:-}"
 
 need_arg() { [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }; }
 
@@ -36,34 +38,33 @@ done
 
 [[ -f "$CONFIG" ]] || { echo "ERROR: config not found: $CONFIG" >&2; exit 1; }
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v1.0.0}"
-OUT="${ELDEN_OUT:-/data/elden-macos/out-v1.0.0}"
-REL="${ELDEN_REL:-/data/elden-macos/elden-v1.0.0-release}"
-ROOT_UUID="${ELDEN_ROOT_UUID:-}"
-if [[ -z "$ROOT_UUID" && -f "$OUT/desktop/volumes/disk.json" ]]; then
-  ROOT_UUID="$(python3 -c 'import json, sys; d = json.loads(open(sys.argv[1]).read()); print(next(v["uuid"] for v in d["main"]["volumes"] if v["role"] == 1))' "$OUT/desktop/volumes/disk.json")"
-fi
-if [[ -z "$ROOT_UUID" ]]; then
-  echo "ERROR: could not determine APFS System volume UUID. Set ELDEN_ROOT_UUID=<uuid> or ensure $OUT/desktop/volumes/disk.json exists." >&2
-  exit 1
-fi
-
-if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
-  # shellcheck disable=SC1090
-  source "$ENV_SCRIPT"
-fi
-cd "$REPO"
-# The build host can receive a plain copy of the pinned source without Git metadata.
-if [[ ! -e .git ]]; then
-  case "$(<VERSION)" in
-    1.1.0) export PROJECT_REVISION="${PROJECT_REVISION:-7e6ee045c7da}" ;;
-    1.0.0) export PROJECT_REVISION="${PROJECT_REVISION:-4c19514fc784}" ;;
-  esac
-fi
-
+settings="$(python3 -B "$SCRIPT_DIR/elden_build.py" --config "$CONFIG" --check-version --profile "$PROFILE")"
+eval "$settings"
+PROFILE="${PROFILE:-$DEFAULT_PROFILE}"
 ROOT_IMAGE="${ELDEN_ROOT_IMAGE:-$OUT/desktop/volumes/disk.img}"
-[[ -f "$OUT/builder/out/k27/kernel.macho" ]] || { echo "Missing v1.0.0 Elden kernel in $OUT" >&2; exit 1; }
+ROOT_UUID="${ELDEN_ROOT_UUID:-}"
 [[ -f "$ROOT_IMAGE" ]] || { echo "Missing system image: $ROOT_IMAGE" >&2; exit 1; }
+if [[ -z "$ROOT_UUID" ]]; then
+  ROOT_UUID="$(python3 - "$ROOT_IMAGE" "$OUT" <<'PY'
+import json, sys
+from pathlib import Path
+layout = Path(sys.argv[1]).resolve().with_name("disk.json")
+if not layout.is_file():
+    layout = Path(sys.argv[2]) / "desktop/volumes/disk.json"
+volumes = json.loads(layout.read_text())["main"]["volumes"]
+print(next(v["uuid"] for v in volumes if v["role"] == 1))
+PY
+)"
+fi
+exec 9<"$OUT"
+flock -n 9 || { echo "Build already running in $OUT" >&2; exit 1; }
+for input in builder/out/k27/kernel.macho driver-inputs/desktop_collection.bin desktop/volumes/scratch-disk.img; do
+  [[ -s "$OUT/$input" ]] || { echo "Missing build input: $OUT/$input" >&2; exit 1; }
+done
+export PROJECT_REVISION="${BUILD_REVISION:0:12}"
+export PYTHONDONTWRITEBYTECODE=1
+cd "$REPO"
+echo "[1/5] Elden v$BUILD_VERSION: $REPO -> $OUT -> $REL"
 
 # Pitfall #46 & #47 guard: block missing boards/elden/gop.toml and unadapted OnePlus prebuilt userland binaries
 python3 - "$CONFIG" "$OUT" <<'PY'
@@ -97,60 +98,31 @@ if rot_inst.is_file():
         )
 PY
 
-eval "$(python3 - "$CONFIG" "$PROFILE" "$VERBOSE_BOOT" <<'PY'
-import shlex, sys, tomllib
-cfg_path, prof_name, verbose_cli = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
-with open(cfg_path, "rb") as f:
-    cfg = tomllib.load(f)
-if prof_name not in cfg["profiles"]:
-    sys.exit(f"Unknown profile {prof_name}; available: {sorted(cfg['profiles'])}")
-prof = cfg["profiles"][prof_name]
-mods = list(prof["modules"])
-# Align link order with boards/elden/modules.toml when present (v0.17.0+ Sm8750Gpu -> Sm8750Thermal -> NativeUfs).
+profile_args="$(python3 - "$CONFIG" "$PROFILE" "$VERBOSE_BOOT" "$REPO_ROOT" <<'PY'
+import runpy, shlex, sys, tomllib
 from pathlib import Path
-_mt = Path("boards/elden/modules.toml")
-if _mt.is_file():
-    _ord = {m: i for i, m in enumerate(tomllib.loads(_mt.read_text()).get("modules", []))}
-    mods.sort(key=lambda m: _ord.get(m, len(_ord)))
-elif "Sm8750Thermal" in mods and "NativeUfs" in mods:
-    ti, ui = mods.index("Sm8750Thermal"), mods.index("NativeUfs")
-    if ti > ui:
-        mods.pop(ti)
-        mods.insert(ui, "Sm8750Thermal")
-banned = set(cfg["modules"]["banned_module_names"])
-allow_aw88461 = bool(prof.get("require_elden_aw88461", False))
-if not allow_aw88461:
-    banned |= set(cfg["modules"].get("audio_opt_in_modules", ["ErhaiAudio", "ErhaiAudioOutput"]))
-hit = sorted(banned.intersection(mods))
-if hit:
-    sys.exit(f"REFUSING TO BUILD: profile '{prof_name}' contains banned module(s): {hit}")
-builtin_val = "1" if prof.get("builtin_display", True) else "0"
-# Desktop profiles default to graphics console (no -v), matching upstream onepluspad-2pro-macos
-# tools/build desktop boot_arguments(): -v forces kPETextMode which scrolls the 22.1 MiB uncached
-# WC framebuffer (~0.6-0.7 s/line) on 1904x3040 panels while pstore-console + ERHAIDBG1 remain
-# active without -v. Pass --verbose (or set verbose_boot = true) only for early text debugging.
-use_verbose = verbose_cli or bool(prof.get("verbose_boot", prof_name == "minimal_9"))
-base_args = (["-v"] if use_verbose else []) + [
-    "sheng-smp=1", "pstore-console=0xc2000000", "pstore-console-size=0x200000",
-    "vm_compressor=4", "droidvm-timebase-hz=24000000", "native-ufs-root=1",
-    "offline-apfs-load=1", "rootauth=0", "panic_on_crash_disabled=1", "acm_fastsim=1",
-    "data-persist=2", "stdio-log=apfs_boot_util", f"native-gop-display-builtin={builtin_val}",
-    "sm8750-rtc=1", "sm8750-rtc-sdam-offset=0xb0",
-]
-extra = prof.get("extra_boot_args", [])
-guard_s = int(prof.get("boot_guard_s", 300))
-tail = [f"erhai-boot-guard={guard_s}", "erhai-boot-guard-exec=WindowServer", "erhai-reset-to=normal"]
-boot_args = " ".join(base_args + extra + tail)
+
+cfg = tomllib.loads(Path(sys.argv[1]).read_text())
+profile = sys.argv[2]
+if profile not in cfg["profiles"]:
+    sys.exit(f"Unknown profile {profile}; available: {sorted(cfg['profiles'])}")
+assembly = runpy.run_path(str(Path(sys.argv[4]) / "scripts/elden-assemble-macos.py"))
+boot_args, mods, allow_aw, portrait = assembly["compute_boot_args"](cfg, profile, sys.argv[3] == "1")
+# Follow board order (Sm8750Thermal before NativeUfs) even for a custom profile.
+module_file = Path("boards/elden/modules.toml")
+if module_file.is_file():
+    order = {m: i for i, m in enumerate(tomllib.loads(module_file.read_text())["modules"])}
+    mods.sort(key=lambda m: order.get(m, len(order)))
+elif "Sm8750Thermal" in mods and "NativeUfs" in mods and mods.index("Sm8750Thermal") > mods.index("NativeUfs"):
+    mods.remove("Sm8750Thermal")
+    mods.insert(mods.index("NativeUfs"), "Sm8750Thermal")
 print(f"ELDEN_MODULES_CSV={shlex.quote(','.join(mods))}")
 print(f"BOOT_ARGS={shlex.quote(boot_args)}")
-banned_bundles = list(cfg["modules"]["banned_bundle_ids"])
-if not allow_aw88461:
-    banned_bundles.extend(cfg["modules"].get("audio_opt_in_bundle_ids", ["org.erhai.driver.ErhaiAudio", "org.erhai.driver.ErhaiAudioOutput"]))
-print(f"BANNED_BUNDLES_CSV={shlex.quote(','.join(banned_bundles))}")
-print(f"ELDEN_AUDIO_AW88461={'1' if allow_aw88461 else '0'}")
-print(f"ELDEN_HIDPI_PORTRAIT={'0' if 'native-gop-display-rotate=90' in extra else '1'}")
+print(f"ELDEN_AUDIO_AW88461={'1' if allow_aw else '0'}")
+print(f"ELDEN_HIDPI_PORTRAIT={int(portrait)}")
 PY
 )"
+eval "$profile_args"
 
 echo "[2/5] Linking kernelcollection-elden.bin (profile=$PROFILE)..."
 ERHAI_BOARD=elden \
@@ -158,6 +130,9 @@ ELDEN_AUDIO_AW88461="$ELDEN_AUDIO_AW88461" \
 ELDEN_MODULES="$ELDEN_MODULES_CSV" \
 PYTHONDONTWRITEBYTECODE=1 \
 python3 tools/build-support/collection.py "$OUT" --persistent-data
+if [[ ",$ELDEN_MODULES_CSV," == *,Sm8750Policy,* ]]; then
+  python3 -B "$SCRIPT_DIR/elden_build.py" --check-policy "$OUT/kernelcollection-persistent.bin"
+fi
 
 mkdir -p "$OUT/elden-release"
 cp "$OUT/kernelcollection-persistent.bin" "$OUT/elden-release/kernelcollection-elden.bin"
@@ -341,7 +316,9 @@ DTB_ARGS=()
 if python3 -c 'import tomllib; from pathlib import Path; b=tomllib.loads(Path("boards/elden/board.toml").read_text()); raise SystemExit(0 if b.get("boot", {}).get("device_tree") else 1)'; then
   DTB_ARGS=(--dtb "$OUT/boot-inputs/erhai-abl.dtb")
 fi
-RAW_ESP_BOOT="$REL/boot-elden-esp-raw.img"
+STAGED="$(mktemp -d "$REL/.pack-XXXXXXXX")"
+trap 'rm -rf "$STAGED"' EXIT
+RAW_ESP_BOOT="$STAGED/boot-elden-esp-raw.img"
 ERHAI_BOARD=elden PYTHONDONTWRITEBYTECODE=1 python3 tools/boot-build-kc.py \
   --kc "$OUT/elden-release/kernelcollection-elden.bin" \
   --fd "$FD_IMG" \
@@ -358,7 +335,7 @@ ERHAI_BOARD=elden PYTHONDONTWRITEBYTECODE=1 python3 tools/boot-build-kc.py \
   --project-image "$OUT/desktop/volumes/scratch-project.img" \
   --boot-args "$BOOT_ARGS" \
   --output "$RAW_ESP_BOOT" \
-  --esp-bundle "$REL/BOOT.BIN"
+  --esp-bundle "$STAGED/BOOT.BIN"
 
 # Pitfall #70 (Issue #8): upstream boot-build-kc.py writes Android Boot Header v2 (+ erhai-abl.dtb),
 # whereas TB322FC locked-BL ABL requires GKI v4 (header_version=4, header_size=1584, zero embedded DTB).
@@ -368,28 +345,43 @@ if [[ -f "$SIGN_BOOT_SCRIPT" ]]; then
 fi
 
 echo "[5/5] Verifying BOOT.BIN and writing BOOT.BIN.manifest.json..."
-python3 - "$REL/BOOT.BIN" "$REL/BOOT.BIN.manifest.json" "$PROFILE" "$BOOT_ARGS" "$BANNED_BUNDLES_CSV" <<'PY'
-import datetime, hashlib, json, re, sys
+python3 - "$REPO_ROOT/scripts" "$STAGED/BOOT.BIN" "$PROFILE" "$BUILD_VERSION" "$CONFIG" \
+  "$UPSTREAM_COMMIT" "$BUILD_REVISION" "$SOURCE_STAMP" <<'PY'
+import datetime, hashlib, json, sys, tomllib
 from pathlib import Path
 
-boot_p, man_p, profile, boot_args, banned_csv = sys.argv[1:6]
-data = Path(boot_p).read_bytes()
-banned = [b for b in banned_csv.split(",") if b]
-leaked = [b for b in banned if b.encode("ascii") in data]
-if leaked:
-    sys.exit(f"FAIL: banned bundle(s) leaked into BOOT.BIN: {leaked}")
+scripts, boot_path, profile, version, config, pin, revision, stamp = sys.argv[1:]
+sys.path.insert(0, scripts)
+import verify_release
+from builder.elden_build import check_policy
 
-drivers = sorted(set(m.decode("ascii") for m in re.findall(rb"org\.erhai\.driver\.[A-Za-z0-9_]+", data)))
-sha = hashlib.sha256(data).hexdigest()
+boot = Path(boot_path)
+config_data = Path(config).read_bytes()
+errors, warnings, info = verify_release.check_boot_bin(boot, tomllib.loads(config_data.decode()), profile)
+for message in warnings:
+    print(f"[WARN] {message}")
+if errors:
+    sys.exit("\n".join(errors))
+if "org.erhai.driver.Sm8750Policy" in info["drivers"]:
+    check_policy(boot)
+
 manifest = {
     "built_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "upstream_version": version,
+    "upstream_commit": pin,
+    "source_revision": revision,
+    "source_stamp": stamp,
+    "config_sha256": hashlib.sha256(config_data).hexdigest(),
     "profile": profile,
-    "size_bytes": len(data),
-    "sha256": sha,
-    "driver_count": len(drivers),
-    "drivers": drivers,
-    "boot_args": boot_args,
+    "size_bytes": info["size"],
+    "sha256": info["sha256"],
+    "driver_count": len(info["drivers"]),
+    "drivers": info["drivers"],
+    "boot_args": info["boot_args"],
 }
-Path(man_p).write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
-print(f"PASS ✅ BOOT.BIN ({len(data):,} B, sha256={sha[:12]}..., {len(drivers)} drivers)")
+boot.with_suffix(".BIN.manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+print(f"PASS ✅ BOOT.BIN ({info['size']:,} B, sha256={info['sha256'][:12]}..., {len(info['drivers'])} drivers)")
 PY
+mv -f "$RAW_ESP_BOOT" "$REL/"
+mv -f "$STAGED/BOOT.BIN.manifest.json" "$REL/"
+mv -f "$STAGED/BOOT.BIN" "$REL/"

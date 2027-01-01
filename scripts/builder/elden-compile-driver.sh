@@ -117,10 +117,12 @@ if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-REPO="${ELDEN_REPO:-/data/elden-macos/onepluspad-2pro-macos-v1.0.0}"
-OUT="${ELDEN_OUT:-/data/elden-macos/out-v1.0.0}"
-INP="${ELDEN_INP:-/data/elden-macos/inputs}"
-DOCKER_IMG="${ELDEN_DOCKER_IMG:-erhai-macos-build:72bd104aabefd5bd}"
+SCRIPT_DIR="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().parent)' "${BASH_SOURCE[0]}")"
+if [[ -n "${ELDEN_ENV_SCRIPT:-}" ]]; then
+  source "$ELDEN_ENV_SCRIPT"
+fi
+settings="$(python3 -B "$SCRIPT_DIR/elden_build.py" --config "${ELDEN_CONFIG:-$SCRIPT_DIR/../../config/elden_config.toml}" --check-version --source-only)"
+eval "$settings"
 BOARD="${ERHAI_BOARD:-elden}"
 
 [[ -d "$REPO" ]] || { echo "ERROR: repo not found: $REPO" >&2; exit 1; }
@@ -134,13 +136,20 @@ docker image inspect "$DOCKER_IMG" >/dev/null 2>&1 || {
   exit 1
 }
 
+exec 9<"$OUT"
+flock -n 9 || { echo "Build already running in $OUT" >&2; exit 1; }
 OBJ_DIR="$OUT/native-kexts/$DRIVER"
-BEFORE_MARKER="$(date +%s)"
+STAGED="$(mktemp -d "$OUT/.compile-XXXXXXXX")"
+trap 'rm -rf "$STAGED"' EXIT
+if [[ -d "$OUT/native-kexts/include" ]]; then
+  cp -a "$OUT/native-kexts/include" "$STAGED/"
+fi
 
 echo "[elden-compile-driver] Compiling $DRIVER (ERHAI_BOARD=$BOARD) inside locked image $DOCKER_IMG (with -i)..."
 docker run --rm -i --platform linux/amd64 --network none \
   --user "$(id -u):$(id -g)" \
-  -v "$OUT:/build" \
+  -v "$OUT:/build:ro" \
+  -v "$STAGED:/build/native-kexts" \
   -v "$REPO:/project:ro" \
   -v "$INP/MacOSX26.1.sdk:/macos-sdk:ro" \
   -w /build/builder \
@@ -164,7 +173,13 @@ driver = os.environ["DRIVER_NAME"]
 cpps = [Path("/project") / p for p in os.environ["CPP_LIST"].split() if p.strip()]
 desc = Path("/project") / os.environ["DESC_REL"]
 
-if driver == "Sm8750Wifi":
+if driver == "ErhaiTouch" and cpps == [desc.parent / "Nt36536.cpp"] and desc.name == "ErhaiTouch.json":
+    runpy.run_path(str(desc.parent / "compile.py"))
+elif driver == "Sm8750Policy":
+    if desc != Path("/project/drivers/common/policy/Sm8750Policy.json") or cpps != [desc.with_suffix("") / "Sm8750Policy.cpp"]:
+        raise SystemExit("Sm8750Policy requires drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp and Sm8750Policy.json")
+    d["policy_driver"]()
+elif driver == "Sm8750Wifi":
     wifi_work = Path("/build/wifi")
     board_hdr = wifi_work / "ErhaiWifiBoard.h"
     if not board_hdr.is_file():
@@ -183,10 +198,19 @@ else:
 print(f"Compiled {driver}: {[p.name for p in cpps]}")
 PY
 
-FRESH_COUNT=$(find "$OBJ_DIR" -maxdepth 2 -name '*.o' -newermt "@$((BEFORE_MARKER - 1))" | wc -l)
-if [[ "$FRESH_COUNT" -lt 1 ]]; then
-  echo "FAIL: no .o files updated under $OBJ_DIR (silent compile no-op detected)!" >&2
+if [[ ! -s "$STAGED/$DRIVER.json" || ! -s "$STAGED/$DRIVER/objects.json" ]] || ! compgen -G "$STAGED/$DRIVER/*.o" >/dev/null; then
+  echo "FAIL: incomplete compiler output for $DRIVER" >&2
   exit 1
 fi
-echo "PASS ✅ Updated $FRESH_COUNT object file(s) under $OBJ_DIR:"
+if [[ "$DRIVER" == Sm8750Policy ]]; then
+  python3 -B "$SCRIPT_DIR/elden_build.py" --check-policy "$STAGED/$DRIVER/Sm8750Policy.o"
+fi
+mkdir -p "$OUT/native-kexts"
+if [[ -d "$OBJ_DIR" ]]; then mv "$OBJ_DIR" "$STAGED/previous"; fi
+if ! mv "$STAGED/$DRIVER" "$OBJ_DIR" || ! mv "$STAGED/$DRIVER.json" "$OBJ_DIR.json"; then
+  if [[ -d "$OBJ_DIR" ]]; then mv "$OBJ_DIR" "$STAGED/failed"; fi
+  if [[ -d "$STAGED/previous" ]]; then mv "$STAGED/previous" "$OBJ_DIR"; fi
+  exit 1
+fi
+echo "PASS ✅ Updated $DRIVER under $OBJ_DIR:"
 ls -lh "$OBJ_DIR"/*.o

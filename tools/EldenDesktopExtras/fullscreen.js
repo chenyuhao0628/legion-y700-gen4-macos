@@ -10,7 +10,7 @@ var pending, target, verification, attempts=0, handled={}
 var stageAtSwitch=false, pressWaits=0
 var lastFront=0, steamLaunch=0
 var steamID="com.valvesoftware.steam", steamHelper=steamID+".helper"
-var steamStage="local.y700guide.steamstage"
+var steamStage=typeof eldenRole === "undefined" ? "local.y700guide.steamstage" : "org.elden.desktop.steamstage"
 var prefs=$.NSUserDefaults.standardUserDefaults
 var blocked=["com.apple.finder","com.apple.systempreferences","com.apple.loginwindow",
     "com.apple.dock","com.apple.MissionControl","com.apple.ScreenSaver.Engine","com.apple.Terminal"]
@@ -263,6 +263,7 @@ function action(fn){return {types:["void",["id"]],implementation:fn}}
 ObjC.registerSubclass({name:"Y700FullScreenActions",superclass:"NSObject",methods:{
     "activate:":action(activate),"attempt:":action(attempt),"toggle:":action(toggle),
     "settings:":action(bringSettings),"stop:":action(stop),
+    "openMenu:":action(function(){if (!locked()) statusItem.button.performClick(null)}),
     "finish:":action(function(){stop();$.NSApplication.sharedApplication.terminate(null)})
 }})
 function run(){
@@ -284,7 +285,9 @@ function run(){
     automatic=item("自动铺满 / 全屏","toggle:")
     automatic.state=prefs.boolForKey("PauseAutomatic") ? 0 : 1
     item("窗口控制授权…","settings:")
-    item("退出窗口控制","finish:")
+    if (typeof eldenRole === "undefined") item("退出窗口控制","finish:")
+    else $.NSDistributedNotificationCenter.defaultCenter.addObserverSelectorNameObject(
+        observer, "openMenu:", $("org.elden.desktop.reopen.windows"), $())
     statusItem.menu=menu
     var nc=workspace.notificationCenter
     nc.addObserverSelectorNameObject(observer,"activate:",$.NSWorkspaceDidActivateApplicationNotification,null)

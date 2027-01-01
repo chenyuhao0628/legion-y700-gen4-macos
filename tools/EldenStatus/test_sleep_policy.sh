@@ -349,7 +349,118 @@ do {
     assert(pmPowerNap == 1 && mdDisabled == false && recovered.powerNapDisabled == false && recovered.spotlightDisabled == false)
 }
 
-print("PASS sleep profiles, blank, lock, background, delayed and timed sleep, low battery, transfers, peripherals, plugged-only keep-alive, dark LPM & PowerNap/Spotlight controls")
+func testDeferredSleepRequests() {
+    var policy = SleepPolicy()
+    var cfg = SleepSettings()
+    var sample = SleepSample(time: 100, uptime: 100, displayOn: true, plugged: false, percent: 60, idle: 0)
+    var blanks = 0, sleeps = 0
+    func step(_ at: Double, blocked: Bool = false, reject: Bool = false) -> SleepDecision {
+        sample.time = at
+        sample.uptime = at
+        return policy.evaluate(cfg, sample, blankDisplay: { hold in
+            assert(!sample.keyPending)
+            assert(hold == cfg.keepRunning)
+            guard !blocked else { return .deferred }
+            blanks += 1
+            return reject ? .rejected : .accepted
+        }, requestSleep: {
+            assert(!sample.keyPending)
+            guard !blocked else { return .deferred }
+            sleeps += 1
+            return reject ? .rejected : .accepted
+        })
+    }
+
+    cfg.displayRequest = 100
+    sample.keyPending = true
+    assert(step(100).action == .none && policy.handledDisplay == nil)
+    sample.keyPending = false
+    assert(step(100.7).action == .blank && policy.handledDisplay == 100)
+    assert(step(101.2).action == .none && blanks == 1)
+
+    // The handoff can start after the sample, just before pmset or IOPMSleepSystem.
+    cfg.displayRequest = 102
+    assert(step(102, blocked: true).action == .none && policy.handledDisplay == 100)
+    policy = SleepPolicy(handledDisplay: policy.handledDisplay)
+    assert(step(102.5).action == .blank && policy.handledDisplay == 102)
+    assert(step(103).action == .none && blanks == 2)
+    cfg.displayRequest = 104
+    assert(step(104, blocked: true).action == .none)
+    assert(step(109.1).action == .none && blanks == 2)
+    cfg.displayRequest = 110
+    sample.displayOn = false
+    sample.keyPending = true
+    assert(step(110).action == .none)
+    sample.displayOn = true
+    sample.keyPending = false
+    assert(step(111).action == .none && blanks == 2)
+
+    cfg.keepRunning = true
+    cfg.sleepAt = 120
+    assert(step(120, blocked: true).action == .none && policy.timerState == .blanking)
+    assert(step(120.5).action == .blank && blanks == 3)
+    sample.displayOn = false
+    assert(step(121).action == .none && policy.timerState == .dark)
+    let deferred = step(123, blocked: true)
+    assert(deferred.action == .none && deferred.hold && policy.timerState == .dark && sleeps == 0)
+    assert(step(123.5).action == .sleep && policy.timerState == .requested)
+    assert(step(124).action == .none && sleeps == 1)
+    cfg.sleepAt = 127
+    policy = SleepPolicy()
+    assert(step(127).action == .none)
+    assert(step(129, blocked: true).action == .none && policy.timerState == .dark)
+    policy = SleepPolicy(handledTimer: policy.handledTimer, timerState: policy.timerState)
+    assert(step(130).action == .none && step(132, reject: true).action == .none)
+    assert(policy.timerState == .failed && step(133).action == .none && sleeps == 2)
+    cfg.sleepAt = 135
+    assert(step(135, blocked: true).action == .none && policy.timerState == .dark)
+    sample.docked = true
+    assert(step(136).action == .none && policy.timerState == .docked)
+    sample.docked = false
+    assert(step(137).action == .none && sleeps == 2)
+    cfg.sleepAt = 140
+    assert(step(140, blocked: true).action == .none)
+    assert(step(170).action == .none && policy.timerState == .expired && sleeps == 2)
+    sample.displayOn = true
+    cfg.displayRequest = 171
+    assert(step(171, reject: true).action == .none && blanks == 4)
+    assert(step(172).action == .none && blanks == 4)
+}
+testDeferredSleepRequests()
+
+// Use the daemon's imported lock protocol against real handoff and phase files.
+do {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-fence-\(getpid())")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fus = dir.appendingPathComponent("fus-handoff").path
+    let phase = dir.appendingPathComponent("unlock-phase").path
+    func pending(_ now: UInt64) -> Bool {
+        SleepService.isFusOrUnlockTransitionActive(handoffPath: fus, phasePath: phase, nowMs: now)
+    }
+
+    try "IDLE 10000\n".write(toFile: fus, atomically: true, encoding: .utf8)
+    try "DESKTOP 10000\n".write(toFile: phase, atomically: true, encoding: .utf8)
+    assert(!pending(10100))
+    try "PENDING 10000 2147483647\n".write(toFile: fus, atomically: true, encoding: .utf8)
+    assert(pending(15000) && pending(24999) && !pending(25000))
+
+    try "IDLE 26000 25200\n".write(toFile: fus, atomically: true, encoding: .utf8)
+    assert(pending(26100))  // DESKTOP is from the previous switch.
+    try "SHOWN 25100\n".write(toFile: phase, atomically: true, encoding: .utf8)
+    assert(pending(27000))
+    try "INVOKE 30000\n".write(toFile: phase, atomically: true, encoding: .utf8)
+    assert(pending(35000))
+    try "SHOWN 35000\n".write(toFile: phase, atomically: true, encoding: .utf8)
+    assert(pending(35449) && !pending(35450))
+    try "UNLOCKING 36000\n".write(toFile: phase, atomically: true, encoding: .utf8)
+    assert(pending(37000))
+    try "DESKTOP 37200\n".write(toFile: phase, atomically: true, encoding: .utf8)
+    assert(!pending(37250))
+}
+
+print("PASS sleep profiles, blank, lock, background, delayed and timed sleep, low battery, transfers, peripherals, plugged-only keep-alive, dark LPM, PowerNap/Spotlight & FUS transition fence")
 TEST
-swiftc "$tmp/main.swift" ../EldenKeyboard/FocusPolicy.swift SleepPolicy.swift SleepService.swift -o "$tmp/test"
+swiftc -import-objc-header ../EldenLockSwitch.h \
+    "$tmp/main.swift" ../EldenKeyboard/FocusPolicy.swift SleepPolicy.swift SleepService.swift -o "$tmp/test"
 "$tmp/test"

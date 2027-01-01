@@ -646,7 +646,7 @@ index 7809bab..9b0e5d2 100644
      CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
      if (Ids == NULL) {
 diff --git a/firmware/boot-manager/ErhaiGuardStore.h b/firmware/boot-manager/ErhaiGuardStore.h
-index 49a0941..1e909b3 100644
+index 49a0941..8d83131 100644
 --- a/firmware/boot-manager/ErhaiGuardStore.h
 +++ b/firmware/boot-manager/ErhaiGuardStore.h
 @@ -12,6 +12,7 @@
@@ -675,7 +675,7 @@ index 49a0941..1e909b3 100644
 +}
 +
 +/* Read the remembered last-started OS from macos_nvram slot 2 (0 when absent/uninitialized/corrupt). */
-+STATIC boot_guard_u8
++static inline boot_guard_u8
 +ErhaiLastOsRead(VOID)
 +{
 +    struct boot_guard_io Io;
@@ -695,7 +695,7 @@ index 49a0941..1e909b3 100644
 +}
 +
 +/* Persist the started OS to macos_nvram slot 2; skips redundant writes when unchanged. */
-+STATIC EFI_STATUS
++static inline EFI_STATUS
 +ErhaiLastOsWrite(boot_guard_u8 Os)
 +{
 +    if (!boot_last_os_is_valid_id(Os)) {

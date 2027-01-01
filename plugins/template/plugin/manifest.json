@@ -1,0 +1,14 @@
+{
+  "api_version": 2,
+  "id": "io.github.example.glass-keys",
+  "name": "玻璃键盘",
+  "version": "1.0.0",
+  "author": "example",
+  "description": "半透明键帽和细边框",
+  "kind": "theme_pack",
+  "slot": "keyboard.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": [],
+  "min_host_version": "3.1.0"
+}

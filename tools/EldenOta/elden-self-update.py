@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -216,6 +217,44 @@ def collect_local_tablet_firmware(fw_root: Path, out_dir: Path) -> dict[str, Pat
     return {name: out_dir / name for name in sources}
 
 
+SCAN_FILES = ("apple.trustcache", "VERSION", "root-inventory.json", "disk.json")
+
+
+def export_scan_for_gui(ota_bin: Path, destination: Path) -> None:
+    emit_gui_event("step", step=2, total=5, stage="anchor", title="授权读取本机装机记录",
+                   detail="请在系统弹窗中确认。此次只读取启动分区，写入更新时会单独请求授权。", percent=15)
+    # Keep the privileged exporter out of the user's writable cache. Only hand
+    # the private directory to the caller once the read-only export succeeds.
+    command = f"""set -e
+scan=$(/usr/bin/mktemp -d /private/tmp/elden-ota-scan.XXXXXXXX)
+trap '/bin/rm -rf "$scan"' EXIT
+{shlex.quote(str(ota_bin))} export-scan "$scan" >/dev/null
+/usr/sbin/chown -R {os.geteuid()} "$scan"
+trap - EXIT
+echo "$scan"
+"""
+    script = """on run argv
+    do shell script (item 1 of argv) with prompt "系统更新需要从启动分区只读获取本机装机记录。" with administrator privileges
+end run"""
+    result = subprocess.run(["/usr/bin/osascript", "-e", script, command], capture_output=True, text=True)
+    if result.returncode:
+        detail = result.stderr.strip()
+        if "(-128)" in detail:
+            raise RuntimeError("用户已取消读取本机装机记录的授权。")
+        raise RuntimeError(f"读取启动分区失败（export-scan）：{detail or result.returncode}")
+
+    path = result.stdout.strip()
+    if not re.fullmatch(r"/private/tmp/elden-ota-scan\.[a-zA-Z0-9]{8}", path):
+        raise RuntimeError("读取启动分区失败（export-scan）：未返回有效的临时目录。")
+    exported = Path(path)
+    try:
+        for name in SCAN_FILES:
+            if (exported / name).is_file():
+                shutil.copyfile(exported / name, destination / name)
+    finally:
+        shutil.rmtree(exported)
+
+
 def resolve_scan_anchor_dir(
     *,
     explicit_scan_dir: Path | None,
@@ -223,6 +262,7 @@ def resolve_scan_anchor_dir(
     ota_bin: Path = ELDEN_OTA_BIN,
     dry_run: bool = False,
     root_uuid: str = "",
+    gui: bool = False,
 ) -> Path:
     """Ensure disk.json + root-inventory.json (+ optional apple.trustcache) exist locally."""
     required = ("disk.json", "root-inventory.json")
@@ -248,18 +288,22 @@ def resolve_scan_anchor_dir(
         return cache_scan_dir.resolve()
 
     if ota_bin.is_file():
-        prefix = ["sudo"] if os.geteuid() != 0 else []
+        needs_admin = os.geteuid() != 0
+        prefix = ["sudo"] if needs_admin and not gui else []
         if dry_run:
             console.run_cmd([*prefix, str(ota_bin), "export-scan", str(cache_scan_dir)], dry_run=True)
             return cache_scan_dir.resolve()
         # Never combine a partial ESP export with a stale inventory or trustcache.
         cache_scan_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache_scan_dir) as tmp:
-            console.run_cmd([*prefix, str(ota_bin), "export-scan", tmp])
             exported = Path(tmp)
+            if gui and needs_admin:
+                export_scan_for_gui(ota_bin, exported)
+            else:
+                console.run_cmd([*prefix, str(ota_bin), "export-scan", tmp])
             if matches(exported):
                 (cache_scan_dir / "disk.json").unlink(missing_ok=True)
-                for name in ("apple.trustcache", "VERSION", "root-inventory.json", "disk.json"):
+                for name in SCAN_FILES:
                     dst = cache_scan_dir / name
                     if (exported / name).is_file():
                         (exported / name).replace(dst)
@@ -695,7 +739,7 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
 
     emit_gui_event("step", step=5, total=5, stage="apply", title="写入系统启动区", detail="正在校验设备身份标识与电池状态…", percent=82)
     if ota_supports_ensure_identity(ELDEN_OTA_BIN):
-        id_cmd = [*ota_prefix, "ensure-identity"]
+        id_cmd = [*ota_prefix, "ensure-identity", "--for-update"]
         if force_battery:
             id_cmd.append("--force-battery")
         console.run_cmd(id_cmd, dry_run=args.dry_run)
@@ -887,31 +931,92 @@ def build_toolkit_sync_command(
     *,
     apps_dir: Path = Path("/Applications"),
     unlock_plugin_dir: Path = Path("/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle"),
+    receipts_dir: Path | None = None,
+    daemons_dir: Path | None = None,
     dry_run: bool = False,
 ) -> list[str]:
-    """Construct the install_elden_toolkit.sh command to sync companion software alongside firmware OTA."""
+    """Sync enrolled components, repairing missing registrations without changing login choices."""
     installer = toolkit_root / "tools/install_elden_toolkit.sh"
     has_center = (toolkit_root / "tools/EldenCenter/EldenCenter.app/Contents/MacOS/EldenCenter").is_file()
+    root = apps_dir.parent
+    receipts = receipts_dir or root / "Library/Application Support/org.elden.Toolbox/Receipts"
+    daemons = daemons_dir or root / "Library/LaunchDaemons"
+    center_exists = (apps_dir / "EldenCenter.app").is_dir()
+    center_receipt = (receipts / "center.json").is_file()
+    initialized = center_receipt or (root / "usr/local/bin/elden-refreshd").is_file()
+    factory = has_center and center_exists and not initialized
+    enrolled = {
+        "powerkey": (root / "usr/local/libexec/elden-powerkey-sleep").is_file(),
+        "ota": (root / "usr/local/bin/elden-ota").is_file() or (root / "usr/local/bin/elden-self-update").is_file(),
+        "haptics": (root / "usr/local/bin/elden-haptic").is_file(),
+        "unlock": (
+            unlock_plugin_dir.is_dir()
+            or (root / "usr/local/bin/elden-unlock-ctl").is_file()
+            or (root / "Library/Security/SecurityAgentPlugins/EldenAdmin.bundle").is_dir()
+            or (apps_dir / "EldenUnlock.app").is_dir()
+        ),
+    }
+    items = [
+        item for item, present in enrolled.items()
+        if present or (receipts / f"{item}.json").is_file() or factory
+        or (not initialized and item != "unlock")
+    ]
     if has_center:
-        items = ["center", "powerkey", "ota", "haptics"]
-        if unlock_plugin_dir.is_dir():
-            items.append("unlock")
-        mode = "--update" if (apps_dir / "EldenCenter.app").is_dir() else "--install"
+        items.append("center")
     else:
-        items = ["powerkey", "ota", "haptics"]
-        if (apps_dir / "EldenStatus.app").is_dir():
-            items.insert(0, "status")
-        if (apps_dir / "EldenToolbox.app").is_dir():
-            items.insert(0, "toolbox")
-        if (apps_dir / "EldenKeyboard.app").is_dir():
-            items.append("keyboard")
-        if unlock_plugin_dir.is_dir():
-            items.append("unlock")
-        mode = "--update"
+        for item, app in (("status", "EldenStatus"), ("keyboard", "EldenKeyboard"), ("toolbox", "EldenToolbox")):
+            if (apps_dir / f"{app}.app").is_dir():
+                items.append(item)
 
-    cmd = ["/bin/bash", str(installer), "--yes", mode, ",".join(items)]
+    labels = {
+        "center": ("org.elden.refreshd", "org.elden.npud"),
+        "status": ("org.elden.refreshd", "org.elden.npud"),
+        "powerkey": ("org.elden.powerkey-sleep",),
+        "unlock": ("org.elden.unlockd",),
+    }
+
+    def needs_registration(item: str) -> bool:
+        if item == "ota":
+            return not any(path.is_file() for path in (
+                root / "Library/LaunchAgents/org.elden.boot-healthy.plist",
+                root / "Library/LaunchAgents/org.erhai.boot-healthy.plist",
+                root / "System/Library/LaunchAgents/org.erhai.boot-healthy.plist",
+                receipts / "org.elden.boot-healthy.no-autostart",
+            ))
+        return any(
+            not (daemons / f"{label}.plist").is_file() and not (receipts / f"{label}.no-autostart").is_file()
+            for label in labels.get(item, ())
+        )
+
+    batches: dict[str, list[str]] = {}
+    for item in items:
+        if item == "center" and not center_receipt and not center_exists:
+            mode = "--install"
+        elif not initialized and (has_center or (item in enrolled and not enrolled[item])):
+            mode = "--install"
+        elif needs_registration(item):
+            mode = "--repair"
+        else:
+            mode = "--update"
+        batches.setdefault(mode, []).append(item)
+
+    if not batches:
+        return []
+    modern = "--install|--repair|--update)" in installer.read_text(encoding="utf-8")
+    if "--repair" in batches and not modern:
+        raise RuntimeError("配套工具包版本较旧，无法保留自启设置并修复服务。请下载新版 EldenCenter，在「组件与自启」中修复。")
+    prefix = ["/bin/bash", str(installer), "--yes"]
     if dry_run:
-        cmd.append("--dry-run")
+        prefix.append("--dry-run")
+    # Replacing the running host finishes last even when it needs repair.
+    ordered = sorted(batches.items(), key=lambda pair: "center" in pair[1])
+    if len(ordered) > 1 and not modern:
+        commands = [shlex.join([*prefix, mode, ",".join(batch)]) for mode, batch in ordered]
+        cmd = ["/bin/bash", "-c", " && ".join(commands)]
+    else:
+        cmd = prefix
+        for mode, batch in ordered:
+            cmd.extend([mode, ",".join(batch)])
     if os.geteuid() != 0:
         cmd = ["sudo", *cmd]
     return cmd
@@ -1010,7 +1115,14 @@ def sync_release_toolkit(
         tk_root = safe_extract_tar_gz(archive_path, Path(td))
         verify_toolkit_catalog(tk_root, resolved_tag, expected_catalog_sha256)
         cmd = build_toolkit_sync_command(tk_root, dry_run=False)
+        if not cmd:
+            return False
         proc = subprocess.run(cmd, check=False)
+        if proc.returncode == 3:
+            message = "系统已写入，组件文件已安装，部分后台服务尚未启动。请在「登录项与扩展」允许后台运行后到 EldenCenter 组件页重试。"
+            print(console.c_yellow(f"  [WARN] [5b/5] {message}"), file=sys.stderr)
+            emit_gui_event("warn", message=message)
+            return False
         if proc.returncode != 0:
             raise RuntimeError(f"配套软件安装脚本退出码 {proc.returncode}")
     print(console.c_green("  [5b/5] 已联动同步 EldenCenter 配套软件并用本机证书重新封签（原有权限保留）。"))
@@ -1070,7 +1182,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         print(console.c_green(f"  [1/5] 已自动收集本机 10 个专有固件（来源：{fw_src}）"))
 
     # 2. Resolve scan anchor (disk.json + root-inventory.json + apple.trustcache) & calibrate to live sda19 seed
-    emit_gui_event("step", step=2, total=5, stage="anchor", title="核实系统盘锚点", detail="正在校对本机 APFS 系统盘容量与唯一指纹…", percent=15)
+    emit_gui_event("step", step=2, total=5, stage="anchor", title="核对本机装机记录", detail="正在核对本机 APFS 系统盘容量与标识…", percent=15)
     cache_scan = work_root / "scan"
     live_disk = probe_live_tablet_root_disk()
     if not live_disk and writing:
@@ -1080,6 +1192,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         cache_scan_dir=cache_scan,
         dry_run=args.dry_run,
         root_uuid=live_disk["root_uuid"] if live_disk else "",
+        gui=args.gui_progress,
     )
     if live_disk is not None and not args.dry_run:
         scan_dir = calibrate_scan_dir_for_live_tablet(scan_dir, work_root / "scan-calibrated", live_disk)
@@ -1202,7 +1315,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         apply_cmd.append("--force-battery")
 
     if ota_supports_ensure_identity(ELDEN_OTA_BIN):
-        id_cmd = [*ota_prefix, "ensure-identity"]
+        id_cmd = [*ota_prefix, "ensure-identity", "--for-update"]
         if args.force_battery:
             id_cmd.append("--force-battery")
         console.run_cmd(id_cmd, dry_run=args.dry_run)

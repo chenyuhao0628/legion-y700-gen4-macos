@@ -87,7 +87,7 @@ private struct KeyDef {
     let fnVk: CGKeyCode?
     let sfSymbol: String?
     let activeSfSymbol: String?
-    let weight: CGFloat
+    var weight: CGFloat
     let action: KeyAction
     let style: KeyStyle
     let repeatable: Bool
@@ -2137,8 +2137,14 @@ private extension FullKeyboardCanvasView {
     ]
 
     private static func convertDeclarativeRows(_ customRows: [[KeyboardDeclarativeKey]]) -> [[KeyDef]] {
-        customRows.compactMap { row in
+        let builtin = FullMacLayout.rows.flatMap { $0 }
+        return customRows.compactMap { row in
             let converted: [KeyDef] = row.compactMap { item in
+                // Preserve long presses, media keys and Fn when a layout only rearranges native keys.
+                if item.inheritBuiltin == true, var key = builtin.first(where: { $0.id == item.id }) {
+                    if item.weight != nil { key.weight = item.clampedWeight }
+                    return key
+                }
                 let style: KeyStyle
                 switch (item.style ?? "normal").lowercased() {
                 case "function": style = .function
@@ -3748,6 +3754,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             showPanel()
             return
         }
+        model.reloadPacks()
         buildPanel()
         buildLockPill()
         buildStatusItem()

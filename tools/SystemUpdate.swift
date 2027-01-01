@@ -204,6 +204,21 @@ struct OtaErrorDiagnosis: Equatable, Sendable {
             )
         }
 
+        if lower.contains("export-scan") {
+            let legacySudo = lower.contains("sudo")
+            return OtaErrorDiagnosis(
+                title: "未能读取本机装机记录",
+                explanation: legacySudo
+                    ? "旧版更新工具需要在终端输入密码，系统更新窗口无法接收。"
+                    : "未能从启动分区读取装机记录，系统盘校验已暂停。",
+                suggestion: legacySudo
+                    ? "请先在「组件与自启」更新机内 OTA 更新工具，再重新检查系统更新。"
+                    : "请点「重新尝试」并在系统弹窗中确认授权。如果仍然失败，请复制报错与日志。",
+                rawDetail: clean,
+                primaryAction: .retryFull
+            )
+        }
+
         if exitCode == 69
             || lower.contains("timed out")
             || lower.contains("timeout")
@@ -412,7 +427,7 @@ private final class OtaUpdateViewModel: ObservableObject {
         }
         return [
             OtaStepItem(id: 1, title: "收集本机硬件固件", subtitle: "读取本机 10 份专有固件"),
-            OtaStepItem(id: 2, title: "核实系统盘锚点", subtitle: "比对本机容量与唯一指纹"),
+            OtaStepItem(id: 2, title: "核对本机装机记录", subtitle: "核对系统盘容量与标识"),
             OtaStepItem(id: 3, title: "下载预编译与驱动补丁", subtitle: "实时校验 SHA-256 完整性"),
             OtaStepItem(id: 4, title: "本地组装并门禁校验", subtitle: "无盘构建 BOOT.BIN 并核对全量切片"),
             OtaStepItem(id: 5, title: "授权写入并同步组件", subtitle: "保留回滚槽位并同步 EldenCenter"),
@@ -589,7 +604,7 @@ private final class OtaUpdateViewModel: ObservableObject {
         activeMirrorLabel = ""
         lastStructuredError = nil
         stageHeadline = repairMenu ? "准备修复启动菜单…" : "开始准备系统更新…"
-        stageDetail = "正在启动本机校验与下载流程（免终端、免密码）"
+        stageDetail = "正在准备本机校验与下载…"
 
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
             phase = .running
@@ -703,7 +718,7 @@ private final class OtaUpdateViewModel: ObservableObject {
             args.append("--update-uefi")
         }
 
-        appendLog("▶ 阶段一（免权限下载与本地校验）：\(Self.executable) \(args.joined(separator: " "))")
+        appendLog("▶ 阶段一（本机校验与下载）：\(Self.executable) \(args.joined(separator: " "))")
 
         let exitCode = await runStreamingProcess(executable: Self.executable, arguments: args)
         if isCancelling || Task.isCancelled { return }
@@ -1408,7 +1423,7 @@ private struct OtaUpdateSheetView: View {
             HStack(spacing: 8) {
                 Image(systemName: "shield.checkered")
                     .foregroundStyle(Color.accentColor)
-                Text("下载与本地组装全程免密码可视化；写入前自动校验本机系统盘并保留上一版回滚槽位。")
+                Text("首次读取装机记录时可能需要管理员授权。更新包校验通过后，会单独请求写入授权并保留上一版用于回滚。")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }

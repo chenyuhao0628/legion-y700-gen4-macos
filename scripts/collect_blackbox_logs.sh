@@ -16,6 +16,7 @@ set -euo pipefail
 
 OUT_DIR=""
 MINUTES=10
+LOCK_MINUTES=60
 SKIP_SYSTEM_LOG=0
 SANITIZE=1
 DRY_RUN=0
@@ -30,7 +31,7 @@ usage() {
 
 选项:
   --out <目录>       指定输出目录（默认: ~/Desktop/elden-blackbox-YYYYMMDD-HHMMSS）
-  --minutes <分钟>   采集最近 N 分钟的统一系统日志 `log show`（默认: 10）
+  --minutes <分钟>   设置日志采集时长（默认系统日志 10 分钟，锁屏和唤醒日志 60 分钟）
   --skip-system-log  跳过耗时的 `log show`，仅秒采黑匣子 + dmesg + 版本/硬件状态
   --no-sanitize      关闭自动脱敏（默认会脱敏序列号、私网 IP、MAC 地址与用户名路径）
   --dry-run          仅预览采集项和输出位置（隐藏个人路径），不实际写盘
@@ -41,7 +42,7 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT_DIR="${2:-}"; shift 2 ;;
-    --minutes) MINUTES="${2:-10}"; shift 2 ;;
+    --minutes) MINUTES="${2:-10}"; LOCK_MINUTES="$MINUTES"; shift 2 ;;
     --skip-system-log) SKIP_SYSTEM_LOG=1; shift ;;
     --no-sanitize) SANITIZE=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -297,6 +298,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   7. diagnostic-reports.txt    <- 最近 WindowServer / panic 崩溃报告列表 + 第三方 LoginWindow LaunchAgent 审计 (Pitfall #157)
   8. system-log.txt            <- $( [ "$SKIP_SYSTEM_LOG" -eq 1 ] && echo "已跳过 (--skip-system-log)" || echo "log show --last ${MINUTES}m --style compact" )
   9. screen-sharing.txt        <- Screen Sharing: screensharingd / ScreensharingAgent, launchctl print / print-disabled, autoLoginUser (boolean)
+ 10. powerkey-lock-sleep.txt   <- $( [ "$SKIP_SYSTEM_LOG" -eq 1 ] && echo "已跳过 (--skip-system-log)" || echo "最近 ${LOCK_MINUTES} 分钟电源键、解锁交接与显示休眠日志" )
 EOF
   exit 0
 fi
@@ -373,6 +375,15 @@ echo "==> [3/6] 采集关键硬件状态遥测 (电源/双口USB/传感器/温�
   fi
   echo "=== machdep.sm8750_wifi_ps ==="
   sysctl -n machdep.sm8750_wifi_ps 2>&1 || true
+  echo "=== powerkey / FUS transition state ==="
+  sysctl machdep.sm8750_policy_key_mode machdep.sm8750_policy_sleep_defer \
+    machdep.sm8750_policy_sleep_protocol machdep.sm8750_policy_sleep_ack \
+    machdep.sm8750_policy_sleep_cancel 2>&1 || true
+  for f in /Users/Shared/elden-powerkey-req /Users/Shared/elden-powerkey-ack /Users/Shared/elden-fus-handoff /var/run/elden-unlock-phase; do
+    if [ -r "$f" ]; then
+      printf '%s: %s\n' "$f" "$(tr '\n' ' ' < "$f")"
+    fi
+  done
   echo "=== pmset -g ==="
   pmset -g 2>&1 || true
 } | sanitize_stream > "$OUT_DIR/hardware-telemetry.txt"
@@ -390,6 +401,13 @@ echo "==> [4/6] 检查最近的 WindowServer / 系统崩溃报告..."
 if [ "$SKIP_SYSTEM_LOG" -eq 0 ]; then
   echo "==> [5/6] 采集最近 ${MINUTES} 分钟系统日志 (log show)..."
   { log show --last "${MINUTES}m" --style compact 2>&1 || true; } | sanitize_stream > "$OUT_DIR/system-log.txt"
+  # A forced restart may go through Android before the user can collect the preceding login.
+  lock_events='subsystem == "org.elden.powerkey-sleep" OR process IN {"elden-unlockd", "elden-refreshd"}
+    OR eventMessage CONTAINS "[EldenUnlockPlugin]" OR eventMessage CONTAINS "[EldenStatus]"
+    OR eventMessage CONTAINS "Sm8750Policy" OR eventMessage CONTAINS "_CGXPackagesSetWindowConstraints"
+    OR eventMessage CONTAINS "Display reconfiguration"'
+  { log show --last "${LOCK_MINUTES}m" --style compact --predicate "$lock_events" 2>&1 || true; } |
+    sanitize_stream > "$OUT_DIR/powerkey-lock-sleep.txt"
 else
   echo "==> [5/6] 已跳过 system-log (--skip-system-log)"
 fi

@@ -68,8 +68,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>EldenCenter</string>
   <key>CFBundleDisplayName</key><string>EldenCenter</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>3.0.0</string>
-  <key>CFBundleVersion</key><string>300</string>
+  <key>CFBundleShortVersionString</key><string>3.1.0</string>
+  <key>CFBundleVersion</key><string>310</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSAppleEventsUsageDescription</key><string>显示重启或关机确认窗口，以及在确认系统更新时请求管理员授权写入启动区。</string>
   <key>NSMicrophoneUsageDescription</key><string>按住语音按钮或使用语音插件时录音，使用 TinyASR 在本机转成文字。</string>
@@ -120,7 +120,7 @@ swiftc -O -target arm64-apple-macos15.0 -sdk "$SDK" \
 
 echo "==> [2/7] Compiling hosted EldenCenter UI (management & plugin center)..."
 swiftc -parse-as-library -whole-module-optimization -target "$TARGET" -sdk "$SDK" -O \
-  "$TOOLS_DIR/SystemUpdate.swift" "$TOOLS_DIR/EldenPluginContract.swift" "$TB_DIR/ToolboxUpdates.swift" \
+  "$TOOLS_DIR/SystemUpdate.swift" "$TOOLS_DIR/EldenPluginContract.swift" "$TB_DIR/ToolboxUpdates.swift" "$TB_DIR/PluginStore.swift" \
   "$TB_DIR/ToolboxModels.swift" "$TB_DIR/ToolboxScanner.swift" "$TB_DIR/DeviceConnect.swift" "$TB_DIR/EldenToolboxApp.swift" \
   -framework AppKit -framework SwiftUI -framework Foundation -framework Security \
   -o "$APP/Contents/Helpers/EldenCenter"
@@ -135,7 +135,7 @@ swiftc -O -parse-as-library -target "$TARGET" -sdk "$SDK" \
 
 echo "==> [4/7] Compiling hosted elden-pad-worker & elden-kbd-worker..."
 swiftc -O -target arm64-apple-macos15.0 -sdk "$SDK" \
-  "$STATUS_DIR/EldenPad.swift" -o "$APP/Contents/Helpers/elden-pad-worker"
+  -parse-as-library "$TOOLS_DIR/EldenPluginContract.swift" "$STATUS_DIR/EldenPad.swift" -o "$APP/Contents/Helpers/elden-pad-worker"
 
 if [ -f "$KB_DIR/EldenFullKeyboard.swift" ] && [ -f "$TOOLS_DIR/TinyASR/native.sh" ]; then
   source "$TOOLS_DIR/TinyASR/native.sh"

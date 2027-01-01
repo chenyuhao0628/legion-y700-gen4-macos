@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <math.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <string>
@@ -80,7 +81,9 @@ bool daemonRpc(const std::string &reqJson, std::string &respJson) {
     }
     secureZero(buf, sizeof(buf));
     close(fd);
-    return !respJson.empty();
+    if (respJson.find('\n') != std::string::npos) return true;
+    secureZeroString(respJson);
+    return false;
 }
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
@@ -349,20 +352,41 @@ struct EldenUnlockPluginCtx {
     const AuthorizationCallbacks *callbacks;
 };
 
-struct EldenUnlockMechCtx {
-    EldenUnlockPluginCtx *plugin;
+// SecurityAgent can invoke the same mechanism again. Each invocation owns its
+// window and work items until its last queued callback has drained.
+struct UnlockInvocation : std::enable_shared_from_this<UnlockInvocation> {
+    const AuthorizationCallbacks *callbacks;
     AuthorizationEngineRef engine;
-    char mechId[64];
+    const uint64_t uiEpoch = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    std::atomic_bool retired{false};
+    std::atomic_uint attempt{0};
+    std::atomic_bool touchAcquired{false};
+
+    // Main queue only.
     EldenUnlockWindow * __strong window;
     NSMutableArray<NSWindow *> * __strong shieldWindows;
     id __strong screenObserver;
-    bool reconfigCallbackRegistered;
-    std::shared_ptr<std::atomic_uint> epoch=std::make_shared<std::atomic_uint>(0);
-    bool completed;
-    bool touchAcquired;
-    DisplayAlignState targetDisplayState;
-    uint32_t realignRetries;
-    uint32_t scaleRealignRetries;
+    id __strong focusObserver;
+    NSMutableArray * __strong wakeObservers;
+    bool reconfigCallbackRegistered = false;
+    bool completed = false;
+    bool waiting = false;
+    unsigned faceAttempt = 0;
+    unsigned wakeSequence = 0;
+    bool recoveredResign = false;
+
+    bool current(unsigned token) const {
+        return !retired && token == attempt;
+    }
+};
+
+using Invocation = std::shared_ptr<UnlockInvocation>;
+
+struct EldenUnlockMechCtx {
+    const AuthorizationCallbacks *callbacks;
+    AuthorizationEngineRef engine;
+    char mechId[64];
+    Invocation current;
 };
 
 static void teardownShieldWindowsOnMain(NSMutableArray<NSWindow *> *shields) {
@@ -394,8 +418,8 @@ static void logScreensSnapshot(const char *tag, NSScreen *chosenPrimary) {
     }
 }
 
-static void rebuildShieldWindowsOnMain(EldenUnlockMechCtx *m, NSScreen *primaryScreen) {
-    if (!m || m->completed) return;
+static void rebuildShieldWindowsOnMain(const Invocation &m, NSScreen *primaryScreen) {
+    if (m->retired || m->completed) return;
     if (!m->shieldWindows) {
         m->shieldWindows = [NSMutableArray array];
     } else {
@@ -432,20 +456,44 @@ static void rebuildShieldWindowsOnMain(EldenUnlockMechCtx *m, NSScreen *primaryS
     }
 }
 
-static void relayoutAllUnlockWindowsOnMain(EldenUnlockMechCtx *m, const char *reason) {
-    if (!m || m->completed || !m->window) return;
-    NSScreen *pScr = selectPrimaryUnlockScreen();
-    NSRect f = currentPrimaryUnlockFrame(pScr);
-    logScreensSnapshot(reason, pScr);
-    [m->window setFrame:f display:YES];
-    m->window.contentView.frame = NSMakeRect(0, 0, f.size.width, f.size.height);
-    rebuildShieldWindowsOnMain(m, pScr);
+static bool loginSessionOnConsole() {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (![session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue]) return false;
+    struct stat console{};
+    return (stat("/dev/console", &console) == 0 && console.st_uid == 0) ||
+           [session[@"CGSSessionScreenIsLocked"] boolValue];
+}
+
+static void restoreUnlockFocusOnMain(const Invocation &m, const char *reason) {
+    EldenUnlockWindow *window = m->window;
+    if (m->retired || m->completed || !window.contentView || window.attachedSheet || NSApp.modalWindow ||
+        (NSApp.keyWindow && NSApp.keyWindow != window) || !loginSessionOnConsole()) return;
+
+    if (window.level != NSScreenSaverWindowLevel + 12) window.level = NSScreenSaverWindowLevel + 12;
+    const bool visible = window.isVisible && (window.occlusionState & NSWindowOcclusionStateVisible);
+    if (visible && window.isKeyWindow && NSApp.active) return;
+    pluginLog("UI refocus reason=%s ui=%llu visible=%d key=%d active=%d", reason,
+              (unsigned long long)m->uiEpoch, visible, window.isKeyWindow, NSApp.active);
     [NSApp activateIgnoringOtherApps:YES];
-    [m->window makeKeyAndOrderFront:nil];
-    [m->window orderFrontRegardless];
-    pluginLog("%s done: primary actual=%s shields=%lu",
-              reason, [NSStringFromRect(m->window.frame) UTF8String],
-              static_cast<unsigned long>(m->shieldWindows.count));
+    [window makeKeyAndOrderFront:nil];
+    [window orderFrontRegardless];
+}
+
+static void relayoutAllUnlockWindowsOnMain(const Invocation &m, const char *reason, bool checkOnly = false) {
+    if (m->retired || m->completed || !m->window) return;
+    NSScreen *screen = selectPrimaryUnlockScreen();
+    if (!screen) return;
+    NSRect frame = currentPrimaryUnlockFrame(screen);
+    const NSUInteger count = [NSScreen screens].count;
+    const bool layoutChanged = !NSEqualRects(m->window.frame, frame) ||
+                               m->shieldWindows.count + 1 != count;
+    if (!checkOnly || layoutChanged) {
+        logScreensSnapshot(reason, screen);
+        [m->window setFrame:frame display:YES];
+        m->window.contentView.frame = NSMakeRect(0, 0, frame.size.width, frame.size.height);
+        rebuildShieldWindowsOnMain(m, screen);
+    }
+    if (!CGDisplayIsAsleep(screenDisplayID(screen))) restoreUnlockFocusOnMain(m, reason);
 }
 
 static void eldenDisplayReconfigCallback(CGDirectDisplayID display,
@@ -453,109 +501,401 @@ static void eldenDisplayReconfigCallback(CGDirectDisplayID display,
                                          void *userInfo) {
     (void)display;
     if (flags & kCGDisplayBeginConfigurationFlag) return;
-    EldenUnlockMechCtx *m = static_cast<EldenUnlockMechCtx *>(userInfo);
-    if (!m) return;
+    auto m = static_cast<UnlockInvocation *>(userInfo)->shared_from_this();
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!m->completed && m->window) {
-            relayoutAllUnlockWindowsOnMain(m, "CGDisplayReconfig");
-        }
+        relayoutAllUnlockWindowsOnMain(m, "CGDisplayReconfig");
     });
 }
 
-static void releaseTouchAsync(EldenUnlockMechCtx *m) {
-    if (!m || !m->touchAcquired) return;
-    m->touchAcquired = false;
+static void observeUnlockWindow(Invocation m) {
+    m->reconfigCallbackRegistered =
+        CGDisplayRegisterReconfigurationCallback(eldenDisplayReconfigCallback, m.get()) == kCGErrorSuccess;
+    m->screenObserver = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) {
+            relayoutAllUnlockWindowsOnMain(m, "DidChangeScreenParameters");
+        }];
+    // Some short panel wakes deliver no workspace wake. Retry a lost activation
+    // once, without competing with another system sheet or the desktop.
+    m->focusObserver = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSApplicationDidResignActiveNotification object:NSApp
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) {
+            if (m->retired || m->completed || m->recoveredResign) return;
+            m->recoveredResign = true;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                if (!NSApp.active) relayoutAllUnlockWindowsOnMain(m, "ResignActive", true);
+            });
+        }];
+
+    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    m->wakeObservers = [NSMutableArray array];
+    for (NSNotificationName name in @[NSWorkspaceScreensDidWakeNotification, NSWorkspaceDidWakeNotification,
+                                      NSWorkspaceSessionDidBecomeActiveNotification]) {
+        id observer = [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *note) {
+                if (m->retired || m->completed) return;
+                m->recoveredResign = false;
+                unsigned sequence = ++m->wakeSequence;
+                pluginLog("UI wake ui=%llu event=%s", (unsigned long long)m->uiEpoch, note.name.UTF8String);
+                // The panel and the login session can return in either order.
+                for (int delay : {0, 350, 900}) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        if (sequence == m->wakeSequence)
+                            relayoutAllUnlockWindowsOnMain(m, "Wake", true);
+                    });
+                }
+            }];
+        [m->wakeObservers addObject:observer];
+    }
+}
+
+static void releaseTouchAsync(const Invocation &m) {
+    if (!m->touchAcquired.exchange(false)) return;
+    const uint64_t uiEpoch = m->uiEpoch;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         std::string resp;
-        daemonRpc("{\"cmd\":\"touch_release\"}", resp);
+        daemonRpc("{\"cmd\":\"touch_release\",\"uiEpoch\":" + std::to_string(uiEpoch) + "}", resp);
     });
 }
 
-static void teardownUnlockWindow(EldenUnlockMechCtx *m) {
-    if (!m) return;
+static void teardownUnlockWindow(const Invocation &m) {
     if (m->reconfigCallbackRegistered) {
-        CGDisplayRemoveReconfigurationCallback(eldenDisplayReconfigCallback, m);
+        CGDisplayRemoveReconfigurationCallback(eldenDisplayReconfigCallback, m.get());
         m->reconfigCallbackRegistered = false;
     }
-    EldenUnlockWindow *win = m->window;
-    NSMutableArray<NSWindow *> *shields = m->shieldWindows;
-    id obs = m->screenObserver;
-    m->window = nil;
-    m->shieldWindows = nil;
-    m->screenObserver = nil;
-    if (!win && !shields && !obs) return;
-
-    void (^closeBlock)(void) = ^{
-        if (obs) [[NSNotificationCenter defaultCenter] removeObserver:obs];
-        teardownShieldWindowsOnMain(shields);
-        if (win) {
-            [win orderOut:nil];
-            [win close];
-        }
-    };
-    if ([NSThread isMainThread]) closeBlock();
-    else dispatch_async(dispatch_get_main_queue(), closeBlock);
-}
-
-static void completeUnlock(EldenUnlockMechCtx *m,
-                           const std::string &username,
-                           std::string &password,
-                           const char *providerTag) {
-    if (!m || m->completed) {
-        secureZeroString(password);
-        return;
+    if (m->screenObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:m->screenObserver];
+        m->screenObserver = nil;
     }
-    m->completed = true;
-    releaseTouchAsync(m);
-
-    AuthorizationValue uv = { username.size() + 1, const_cast<char *>(username.c_str()) };
-    AuthorizationValue pv = { password.size() + 1, const_cast<char *>(password.c_str()) };
-    OSStatus rcU = m->plugin->callbacks->SetContextValue(
-        m->engine, kAuthorizationEnvironmentUsername, kAuthorizationContextFlagExtractable, &uv);
-    OSStatus rcP = m->plugin->callbacks->SetContextValue(
-        m->engine, kAuthorizationEnvironmentPassword, kAuthorizationContextFlagExtractable, &pv);
-
-    secureZeroString(password);
-    pluginLog("Unlock completed via provider=%s user=%s setUserRc=%d setPassRc=%d",
-              providerTag, username.c_str(), (int)rcU, (int)rcP);
-    m->plugin->callbacks->SetResult(m->engine, kAuthorizationResultAllow);
+    if (m->focusObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:m->focusObserver];
+        m->focusObserver = nil;
+    }
+    for (id observer in m->wakeObservers)
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:observer];
+    m->wakeObservers = nil;
+    teardownShieldWindowsOnMain(m->shieldWindows);
+    [m->window orderOut:nil];
+    [m->window close];
+    m->window = nil;
 }
 
-static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
-    EldenUnlockMechCtx *m = static_cast<EldenUnlockMechCtx *>(inMechanism);
-    pluginLog("INVOKE mech=%s pid=%d uid=%u", m->mechId, getpid(), getuid());
+static std::string attemptFields(const Invocation &m, unsigned token) {
+    return ",\"uiEpoch\":" + std::to_string(m->uiEpoch) + ",\"attempt\":" + std::to_string(token);
+}
 
+static void rollbackHandoff(const Invocation &m, unsigned token) {
+    const std::string fields = attemptFields(m, token);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        std::string response;
+        daemonRpc("{\"cmd\":\"handoff_failed\"" + fields + "}", response);
+    });
+}
+
+static void requestNewLogin(Invocation m, EldenUnlockVerifyCallback done) {
+    if (m->retired || !m->completed || !m->waiting) return;
+    OSStatus rc = errAuthorizationInternal;
+    if (loginSessionOnConsole() && m->callbacks->RequestInterrupt) {
+        m->waiting = false;
+        rc = m->callbacks->RequestInterrupt(m->engine);
+        if (rc != noErr) m->waiting = true;
+    }
+    pluginLog("Handoff interrupt ui=%llu rc=%d", (unsigned long long)m->uiEpoch, (int)rc);
+    if (!m->retired && done) done(rc == noErr, nil, 0, 0, 0, NO);
+    if (rc == noErr) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (m->retired) return;
+            pluginLog("Handoff interrupt still pending ui=%llu", (unsigned long long)m->uiEpoch);
+            m->waiting = true;
+            if (done) done(NO, nil, 0, 0, 0, NO);
+        });
+    }
+}
+
+static bool completeUnlock(Invocation m, const std::string &username, std::string &password,
+                           const char *provider, unsigned token, EldenUnlockVerifyCallback done) {
+    if (!m->current(token) || m->completed) {
+        secureZeroString(password);
+        return false;
+    }
+
+    AuthorizationValue uv = {username.size() + 1, const_cast<char *>(username.c_str())};
+    AuthorizationValue pv = {password.size() + 1, const_cast<char *>(password.c_str())};
+    const char *step = "username";
+    OSStatus rc = m->callbacks->SetContextValue(
+        m->engine, kAuthorizationEnvironmentUsername, kAuthorizationContextFlagExtractable, &uv);
+    if (rc == noErr && !m->retired) {
+        step = "password";
+        rc = m->callbacks->SetContextValue(
+            m->engine, kAuthorizationEnvironmentPassword, kAuthorizationContextFlagExtractable, &pv);
+    }
+    secureZeroString(password);
+    if (m->retired) return false;
+    if (rc == noErr) {
+        step = "result";
+        rc = m->callbacks->SetResult(m->engine, kAuthorizationResultAllow);
+    }
+    pluginLog("Handoff ui=%llu attempt=%u provider=%s step=%s rc=%d",
+              (unsigned long long)m->uiEpoch, token, provider, step, (int)rc);
+    if (m->retired) return false;
+    if (rc != noErr) {
+        if (done) {
+            rollbackHandoff(m, token);
+            done(NO, @"handoff_failed", 0, 0, 0, NO);
+            relayoutAllUnlockWindowsOnMain(m, "HandoffFailed", true);
+        }
+        return false;
+    }
+
+    m->completed = true;
+    for (EldenUnlockShieldWindow *shield in m->shieldWindows) shield.primaryUnlockWindow = nil;
+    releaseTouchAsync(m);
+    if (done) {
+        done(YES, nil, 0, 0, 0, NO);
+        // Only the engine can start another invocation after accepting Allow.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (!m->current(token)) return;
+            m->waiting = true;
+            pluginLog("Handoff waiting ui=%llu login=%d visible=%d key=%d",
+                      (unsigned long long)m->uiEpoch, loginSessionOnConsole(), m->window.isVisible, m->window.isKeyWindow);
+            done(NO, @"handoff_waiting", 0, 0, 0, NO);
+        });
+    }
+    return true;
+}
+
+static NSView *createUnlockView(Invocation m, NSString *initialJson) {
+    auto makeVerifyBlock = ^(const char *rpcCmd, const char *providerTag) {
+        return ^(NSString *secret, EldenUnlockVerifyCallback done) {
+            if (m->retired || m->completed) return;
+            const unsigned token = ++m->attempt;
+            const bool face = strcmp(rpcCmd, "verify_face") == 0;
+            m->faceAttempt = face ? token : 0;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                if (!m->current(token)) return;
+                std::string req = std::string("{\"cmd\":\"") + rpcCmd + "\"" + attemptFields(m, token) +
+                                  ",\"secret\":\"" + json_detail::escape(secret.UTF8String ?: "") + "\"}";
+
+                std::string resp;
+                bool rpcOk = daemonRpc(req, resp);
+                secureZeroString(req);
+
+                bool ok = false;
+                std::string errCode = "daemon_unreachable";
+                std::string user = kDefaultUser;
+                __block std::string pass;
+                uint64_t failCnt = 0, cdRem = 0, triesLeft = 0;
+                bool forceNative = !rpcOk;
+
+                if (rpcOk) {
+                    (void)json_detail::findJsonBool(resp, "ok", ok);
+                    (void)json_detail::findJsonString(resp, "error", errCode);
+                    (void)json_detail::findJsonString(resp, "username", user);
+                    (void)json_detail::findJsonString(resp, "password", pass);
+                    (void)json_detail::findJsonU64(resp, "failCount", failCnt);
+                    (void)json_detail::findJsonU64(resp, "cooldownRemaining", cdRem);
+                    (void)json_detail::findJsonU64(resp, "triesUntilNextLock", triesLeft);
+                    (void)json_detail::findJsonBool(resp, "forceNativePassword", forceNative);
+                }
+                secureZeroString(resp);
+
+                if (!rpcOk || (ok && pass.empty())) rollbackHandoff(m, token);
+                if (errCode == "expired") errCode = "handoff_failed";
+                // Recheck the panel during the face animation. Manual entry
+                // submits in the same main queue turn as its fade.
+                if (ok && !pass.empty() && face) {
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        if (m->current(token) && done) done(NO, @"face_matched", 0, 0, 5, NO);
+                    });
+                    constexpr double kDrawSeconds = 0.15;
+                    constexpr double kHoldSeconds = 0.50;
+                    const double fadeStart = NSDate.date.timeIntervalSince1970 + kDrawSeconds + kHoldSeconds;
+                    double deadline = fadeStart;
+                    bool fading = false;
+                    const double started = NSProcessInfo.processInfo.systemUptime;
+                    for (;;) {
+                        double left = deadline - NSDate.date.timeIntervalSince1970;
+                        if (left > 0) usleep(static_cast<useconds_t>(std::min(left, 0.08) * 1e6));
+                        if (!m->current(token)) {
+                            secureZeroString(pass);
+                            return;
+                        }
+                        bool visible=false, ready=false, manual=true;
+                        std::string state;
+                        if (!daemonRpc(R"({"cmd":"status"})", state) ||
+                            !json_detail::findJsonBool(state, "faceVisible", visible) || !visible ||
+                            !json_detail::findJsonBool(state, "faceReady", ready) || !ready ||
+                            !json_detail::findJsonBool(state, "forceNativePassword", manual) || manual ||
+                            NSProcessInfo.processInfo.systemUptime - started > 1.1 ||
+                            NSDate.date.timeIntervalSince1970 > deadline + 0.45) {
+                            ok = false;
+                            errCode = "face_cancel";
+                            rollbackHandoff(m, token);
+                            break;
+                        }
+                        if (NSDate.date.timeIntervalSince1970 >= deadline) {
+                            if (fading) break;
+                            dispatch_sync(dispatch_get_main_queue(), ^{
+                                if (m->current(token) && done) done(NO, @"unlock_fade", 0, 0, 5, NO);
+                            });
+                            fading = true;
+                            deadline = NSDate.date.timeIntervalSince1970 + 0.18;
+                        }
+                    }
+                }
+                if (ok && !pass.empty()) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (m->current(token)) {
+                            m->faceAttempt = 0;
+                            if (!face && done) done(NO, @"unlock_fade", 0, 0, 5, NO);
+                        }
+                        completeUnlock(m, user, pass, providerTag, token, done);
+                    });
+                } else {
+                    secureZeroString(pass);
+                    NSString *nsErr = [NSString stringWithUTF8String:errCode.c_str()];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!m->current(token)) return;
+                        m->faceAttempt = 0;
+                        if (done) {
+                            done(NO, nsErr,
+                                 static_cast<uint32_t>(failCnt),
+                                 static_cast<uint32_t>(cdRem),
+                                 static_cast<uint32_t>(triesLeft),
+                                 forceNative ? YES : NO);
+                        }
+                    });
+                }
+            });
+        };
+    };
+
+    auto onVerifyPin = makeVerifyBlock("verify_pin", "pin");
+    auto pattern = makeVerifyBlock("verify_pattern", "pattern");
+    auto face = makeVerifyBlock("verify_face", "face");
+    auto onVerifyPattern = ^(NSString *value, EldenUnlockVerifyCallback done) {
+        if ([value isEqualToString:@"handoff:retry"]) {
+            requestNewLogin(m, done);
+        } else if ([value isEqualToString:@"face:cancel"]) {
+            if (!m->faceAttempt || !m->current(m->faceAttempt)) return;
+            const unsigned token = ++m->attempt;
+            rollbackHandoff(m, m->faceAttempt);
+            m->faceAttempt = 0;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                std::string reply;
+                daemonRpc("{\"cmd\":\"face_cancel\"" + attemptFields(m, token) + "}", reply);
+            });
+        } else if ([value isEqualToString:@"face:match"]) face(@"", done);
+        else pattern(value, done);
+    };
+
+    auto onVerifyNative = ^(NSString *username, NSString *password, EldenUnlockVerifyCallback done) {
+        if (m->retired || m->completed) return;
+        const unsigned token = ++m->attempt;
+        std::string uStr = (username && username.length > 0) ? [username UTF8String] : kDefaultUser;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!m->current(token)) return;
+            __block std::string pStr = password.UTF8String ?: "";
+            std::string req = "{\"cmd\":\"verify_native\"" + attemptFields(m, token) + ",\"username\":\"" +
+                              json_detail::escape(uStr) + "\",\"password\":\"" +
+                              json_detail::escape(pStr) + "\"}";
+            std::string resp;
+            bool rpcOk = daemonRpc(req, resp);
+            secureZeroString(req);
+
+            bool ok = false;
+            std::string error;
+            if (rpcOk) {
+                (void)json_detail::findJsonBool(resp, "ok", ok);
+                (void)json_detail::findJsonString(resp, "error", error);
+            }
+            secureZeroString(resp);
+
+            // System password entry remains available when the helper is down.
+            if (ok || !rpcOk) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (m->current(token) && done) done(NO, @"unlock_fade", 0, 0, 5, NO);
+                    completeUnlock(m, uStr, pStr, rpcOk ? "native_password" : "native_direct_fallback", token, done);
+                });
+            } else {
+                secureZeroString(pStr);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!m->current(token)) return;
+                    if (done) done(NO, error == "wrong_password" ? @"wrong_password" : @"handoff_failed",
+                                   0, 0, 0, NO);
+                });
+            }
+        });
+    };
+
+    auto onUpdatePrefs = ^(NSString *defaultMode, NSString *handedness, BOOL hidePattern) {
+        std::string dm = defaultMode ? [defaultMode UTF8String] : "pin";
+        std::string hd = handedness ? [handedness UTF8String] : "center";
+        bool hp = hidePattern ? true : false;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            std::string req = "{\"cmd\":\"set_prefs\",\"defaultMode\":\"" +
+                              json_detail::escape(dm) + "\",\"handedness\":\"" +
+                              json_detail::escape(hd) + "\",\"hidePattern\":" +
+                              (hp ? "true" : "false") + "}";
+            std::string resp;
+            daemonRpc(req, resp);
+        });
+    };
+
+    auto onFetchStatus = ^(EldenUnlockStatusCallback done) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            std::string resp;
+            if (!daemonRpc("{\"cmd\":\"status\"}", resp)) resp = "{}";
+            NSString *ns = [NSString stringWithUTF8String:resp.c_str()] ?: @"{}";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!m->retired && !m->completed && done) done(ns);
+            });
+        });
+    };
+
+    return EldenCreateUnlockRootView(
+        initialJson, onVerifyPin, onVerifyPattern, onVerifyNative, onUpdatePrefs, onFetchStatus);
+}
+
+static void startUnlock(Invocation m) {
     // 0. Optional cold-boot dev auto-login fast path (only when autologin=1 boot-arg + autoLoginUser active)
     {
         std::string autoResp;
-        bool rpcOk = false;
-        for (int attempt = 0; attempt < 40; ++attempt) {
-            if (access(kDaemonSockPath, F_OK) == 0 &&
-                daemonRpc("{\"cmd\":\"try_boot_autologin\"}", autoResp)) {
-                rpcOk = true;
-                break;
-            }
+        for (int attempt = 0; attempt < 40 && !m->retired; ++attempt) {
+            if (access(kDaemonSockPath, F_OK) == 0) break;
             usleep(100000);
         }
-        if (rpcOk) {
+        if (m->retired) return;
+        if (daemonRpc("{\"cmd\":\"try_boot_autologin\",\"uiEpoch\":" +
+                      std::to_string(m->uiEpoch) + "}", autoResp)) {
             bool ok = false;
-            std::string user, pass;
+            std::string user;
+            __block std::string pass;
             (void)json_detail::findJsonBool(autoResp, "ok", ok);
             (void)json_detail::findJsonString(autoResp, "username", user);
             (void)json_detail::findJsonString(autoResp, "password", pass);
             secureZeroString(autoResp);
             if (ok && !user.empty() && !pass.empty()) {
-                completeUnlock(m, user, pass, "boot_autologin");
-                return noErr;
+                __block bool accepted = false;
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    accepted = completeUnlock(m, user, pass, "boot_autologin", 0, nil);
+                });
+                if (accepted) return;
             }
             secureZeroString(pass);
         }
     }
 
     // 1. Notify daemon (arms audiomxd UID-0 spin guard & touch hook)
+    if (m->retired) return;
     std::string acqResp;
-    if (daemonRpc("{\"cmd\":\"touch_acquire\"}", acqResp)) {
-        m->touchAcquired = true;
+    if (daemonRpc("{\"cmd\":\"touch_acquire\",\"uiEpoch\":" + std::to_string(m->uiEpoch) + "}", acqResp)) {
+        bool ok = false;
+        m->touchAcquired = json_detail::findJsonBool(acqResp, "ok", ok) && ok;
+    }
+    if (m->retired) {
+        releaseTouchAsync(m);
+        return;
     }
 
     // 2. Fetch status JSON (safe fallback to Touch QWERTY native password if daemon is down)
@@ -582,13 +922,10 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
             savedDisplay.rotationLocked   = locked;
         }
     }
-    m->targetDisplayState = savedDisplay;
-    m->realignRetries = 0u;
-    m->scaleRealignRetries = 0u;
-
     NSString *initialJson = [NSString stringWithUTF8String:statusResp.c_str()] ?: @"{}";
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (m->retired) return;
         // Strictly align rotation & HiDPI ONLY on the built-in TB322FC panel (never mutate external DP monitors).
         CGDirectDisplayID panelDisp = findBuiltinPanelDisplayID();
         uint32_t liveDeg = (panelDisp != kCGNullDirectDisplay) ? readLiveDisplayRotationDeg(panelDisp) : 0u;
@@ -598,8 +935,7 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
 
         if (savedDisplay.hasSaved && panelDisp != kCGNullDirectDisplay && CGDisplayIsBuiltin(panelDisp)) {
             if (targetDeg != liveDeg) {
-                CGError rotErr = callSLSSetDisplayRotation(panelDisp, targetDeg);
-                if (rotErr == 1014) m->realignRetries = 2u;
+                callSLSSetDisplayRotation(panelDisp, targetDeg);
             }
             uint32_t curScaleMilli = readLiveEffectiveScaleMilli(panelDisp);
             int32_t scaleDiff = static_cast<int32_t>(curScaleMilli) - static_cast<int32_t>(targetScaleMilli);
@@ -608,6 +944,7 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
             }
         }
 
+        if (m->retired) return;
         NSScreen *primaryScreen = selectPrimaryUnlockScreen();
         NSRect scrFrame = currentPrimaryUnlockFrame(primaryScreen);
         EldenUnlockWindow *win = [[EldenUnlockWindow alloc]
@@ -626,193 +963,7 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
                                  NSWindowCollectionBehaviorStationary |
                                  NSWindowCollectionBehaviorFullScreenAuxiliary;
 
-        auto epoch=m->epoch;
-        auto makeVerifyBlock = ^(const char *rpcCmd, const char *providerTag) {
-            return ^(NSString *secret, EldenUnlockVerifyCallback done) {
-                const unsigned token=++*epoch;
-                std::string secStr = secret ? [secret UTF8String] : "";
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    std::string req = std::string("{\"cmd\":\"") + rpcCmd +
-                                      "\",\"secret\":\"" + json_detail::escape(secStr) + "\"}";
-                    std::string sCopy = secStr;
-                    secureZeroString(sCopy);
-
-                    std::string resp;
-                    bool rpcOk = daemonRpc(req, resp);
-                    secureZeroString(req);
-
-                    bool ok = false;
-                    std::string errCode = "daemon_unreachable";
-                    std::string user = kDefaultUser;
-                    std::string pass;
-                    uint64_t failCnt = 0, cdRem = 0, triesLeft = 0;
-                    bool forceNative = !rpcOk;
-
-                    if (rpcOk) {
-                        (void)json_detail::findJsonBool(resp, "ok", ok);
-                        (void)json_detail::findJsonString(resp, "error", errCode);
-                        (void)json_detail::findJsonString(resp, "username", user);
-                        (void)json_detail::findJsonString(resp, "password", pass);
-                        (void)json_detail::findJsonU64(resp, "failCount", failCnt);
-                        (void)json_detail::findJsonU64(resp, "cooldownRemaining", cdRem);
-                        (void)json_detail::findJsonU64(resp, "triesUntilNextLock", triesLeft);
-                        (void)json_detail::findJsonBool(resp, "forceNativePassword", forceNative);
-                    }
-                    secureZeroString(resp);
-
-                    // Face-only progress event. The main queue stays responsive to sleep,
-                    // cancellation and manual input. Keep the original secret on this worker.
-                    if (ok && !pass.empty() && strcmp(rpcCmd, "verify_face") == 0) {
-                        dispatch_sync(dispatch_get_main_queue(), ^{
-                            if (token == epoch->load() && done) done(NO, @"face_matched", 0, 0, 5, NO);
-                        });
-                        constexpr double kDrawSeconds = 0.15;
-                        constexpr double kHoldSeconds = 0.50;
-                        const double fadeStart = NSDate.date.timeIntervalSince1970 + kDrawSeconds + kHoldSeconds;
-                        double deadline = fadeStart;
-                        bool fading = false;
-                        const double started = NSProcessInfo.processInfo.systemUptime;
-                        for (;;) {
-                            double left = deadline - NSDate.date.timeIntervalSince1970;
-                            if (left > 0) usleep(static_cast<useconds_t>(std::min(left, 0.08) * 1e6));
-                            if (token != epoch->load()) { secureZeroString(pass); return; }
-                            bool visible=false, ready=false, manual=true;
-                            std::string state;
-                            if (!daemonRpc(R"({"cmd":"status"})", state) ||
-                                !json_detail::findJsonBool(state, "faceVisible", visible) || !visible ||
-                                !json_detail::findJsonBool(state, "faceReady", ready) || !ready ||
-                                !json_detail::findJsonBool(state, "forceNativePassword", manual) || manual ||
-                                NSProcessInfo.processInfo.systemUptime - started > 1.1 ||
-                                NSDate.date.timeIntervalSince1970 > deadline + 0.45) {
-                                ok = false;
-                                errCode = "face_cancel";
-                                break;
-                            }
-                            if (NSDate.date.timeIntervalSince1970 >= deadline) {
-                                if (fading) break;
-                                dispatch_sync(dispatch_get_main_queue(), ^{
-                                    if (token == epoch->load() && done) done(NO, @"unlock_fade", 0, 0, 5, NO);
-                                });
-                                fading = true;
-                                deadline = NSDate.date.timeIntervalSince1970 + 0.18;
-                            }
-                        }
-                    }
-                    if (ok && !pass.empty() && strcmp(rpcCmd, "verify_face") != 0) {
-                        dispatch_sync(dispatch_get_main_queue(), ^{
-                            if (token == epoch->load() && done) done(NO, @"unlock_fade", 0, 0, 5, NO);
-                        });
-                        usleep(180000);
-                    }
-                    if (ok && !pass.empty()) {
-                        std::string passMove = std::move(pass);
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            if (token!=epoch->load()) return;
-                            if (done) done(YES, nil, 0, 0, 5, NO);
-                            std::string pLocal = passMove;
-                            completeUnlock(m, user, pLocal, providerTag);
-                        });
-                        secureZeroString(passMove);
-                    } else {
-                        secureZeroString(pass);
-                        NSString *nsErr = [NSString stringWithUTF8String:errCode.c_str()];
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            if (token!=epoch->load()) return;
-                            if (done) {
-                                done(NO, nsErr,
-                                     static_cast<uint32_t>(failCnt),
-                                     static_cast<uint32_t>(cdRem),
-                                     static_cast<uint32_t>(triesLeft),
-                                     forceNative ? YES : NO);
-                            }
-                        });
-                    }
-                });
-            };
-        };
-
-        auto onVerifyPin = makeVerifyBlock("verify_pin", "pin");
-        auto pattern=makeVerifyBlock("verify_pattern","pattern");
-        auto face=makeVerifyBlock("verify_face","face");
-        auto onVerifyPattern=^(NSString *value,EldenUnlockVerifyCallback done) {
-            if([value isEqualToString:@"face:cancel"]) {
-                ++*epoch;
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-                    std::string reply;
-                    daemonRpc(R"({"cmd":"face_cancel"})",reply);
-                });
-            } else if([value isEqualToString:@"face:match"]) face(@"",done);
-            else pattern(value,done);
-        };
-
-        auto onVerifyNative = ^(NSString *username, NSString *password, EldenUnlockVerifyCallback done) {
-            const unsigned token=++*epoch;
-            std::string uStr = (username && username.length > 0) ? [username UTF8String] : kDefaultUser;
-            std::string pStr = password ? [password UTF8String] : "";
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                std::string req = "{\"cmd\":\"verify_native\",\"username\":\"" +
-                                  json_detail::escape(uStr) + "\",\"password\":\"" +
-                                  json_detail::escape(pStr) + "\"}";
-                std::string resp;
-                bool rpcOk = daemonRpc(req, resp);
-                secureZeroString(req);
-
-                bool ok = false;
-                if (rpcOk) (void)json_detail::findJsonBool(resp, "ok", ok);
-                secureZeroString(resp);
-
-                // Even if elden-unlockd is dead, pass credentials to builtin:authenticate so user is NEVER locked out
-                if (ok || !rpcOk) {
-                    if (ok) {
-                        dispatch_sync(dispatch_get_main_queue(), ^{
-                            if (token == epoch->load() && done) done(NO, @"unlock_fade", 0, 0, 5, NO);
-                        });
-                        usleep(180000);
-                    }
-                    std::string pLocal = pStr;
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (token!=epoch->load()) return;
-                        if (done) done(YES, nil, 0, 0, 5, NO);
-                        std::string pPass = pLocal;
-                        completeUnlock(m, uStr, pPass, rpcOk ? "native_password" : "native_direct_fallback");
-                    });
-                    secureZeroString(pLocal);
-                } else {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (token!=epoch->load()) return;
-                        if (done) done(NO, @"wrong_password", 0, 0, 0, YES);
-                    });
-                }
-            });
-        };
-
-        auto onUpdatePrefs = ^(NSString *defaultMode, NSString *handedness, BOOL hidePattern) {
-            std::string dm = defaultMode ? [defaultMode UTF8String] : "pin";
-            std::string hd = handedness ? [handedness UTF8String] : "center";
-            bool hp = hidePattern ? true : false;
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                std::string req = "{\"cmd\":\"set_prefs\",\"defaultMode\":\"" +
-                                  json_detail::escape(dm) + "\",\"handedness\":\"" +
-                                  json_detail::escape(hd) + "\",\"hidePattern\":" +
-                                  (hp ? "true" : "false") + "}";
-                std::string resp;
-                daemonRpc(req, resp);
-            });
-        };
-
-        auto onFetchStatus = ^(EldenUnlockStatusCallback done) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                std::string resp;
-                if (!daemonRpc("{\"cmd\":\"status\"}", resp)) resp = "{}";
-                NSString *ns = [NSString stringWithUTF8String:resp.c_str()] ?: @"{}";
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (done) done(ns);
-                });
-            });
-        };
-
-        NSView *rootView = EldenCreateUnlockRootView(
-            initialJson, onVerifyPin, onVerifyPattern, onVerifyNative, onUpdatePrefs, onFetchStatus);
+        NSView *rootView = createUnlockView(m, initialJson);
         rootView.frame = NSMakeRect(0, 0, scrFrame.size.width, scrFrame.size.height);
         rootView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         win.contentView = rootView;
@@ -821,68 +972,82 @@ static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
         logScreensSnapshot("UI SHOW INIT", primaryScreen);
         rebuildShieldWindowsOnMain(m, primaryScreen);
 
-        if (!m->reconfigCallbackRegistered) {
-            if (CGDisplayRegisterReconfigurationCallback(eldenDisplayReconfigCallback, m) == kCGErrorSuccess) {
-                m->reconfigCallbackRegistered = true;
-            }
+        observeUnlockWindow(m);
+
+        // SecurityAgentHelper can move on-console after the window appears.
+        for (int delay : {350, 900}) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                relayoutAllUnlockWindowsOnMain(m, "PostOnConsole", true);
+            });
         }
 
-        m->screenObserver = [[NSNotificationCenter defaultCenter]
-            addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification * _Nonnull note) {
-            (void)note;
-            relayoutAllUnlockWindowsOnMain(m, "DidChangeScreenParameters");
-        }];
-
-        // Re-verify placement right after SecurityAgentHelper moves on-console (kCGSDisplayMovedOnConsoleInternal ~280ms).
-        __weak EldenUnlockWindow *weakWin = win;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (!weakWin) return;
-            relayoutAllUnlockWindowsOnMain(m, "PostOnConsole350ms");
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (!weakWin) return;
-            relayoutAllUnlockWindowsOnMain(m, "PostOnConsole900ms");
-        });
-
+        if (m->retired) return;
         [NSApp activateIgnoringOtherApps:YES];
         [win makeKeyAndOrderFront:nil];
         [win orderFrontRegardless];
-        pluginLog("UI SHOWN target=%s actual=%s shields=%lu rot=%u effScale=%u",
+        pluginLog("UI SHOWN ui=%llu target=%s actual=%s shields=%lu rot=%u effScale=%u",
+                  (unsigned long long)m->uiEpoch,
                   [NSStringFromRect(scrFrame) UTF8String],
                   [NSStringFromRect(win.frame) UTF8String],
                   static_cast<unsigned long>(m->shieldWindows.count),
                   (panelDisp != kCGNullDirectDisplay) ? readLiveDisplayRotationDeg(panelDisp) : 0u,
                   (panelDisp != kCGNullDirectDisplay) ? readLiveEffectiveScaleMilli(panelDisp) : 0u);
+        // A queued orderFront can outlive this mechanism. Check the actual touch
+        // window before reporting readiness or hiding the native input keyboard.
+        const uint64_t uiEpoch = m->uiEpoch;
+        for (int delayMs : {0, 700, 1800}) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                EldenUnlockWindow *visibleWindow = m->window;
+                if (m->retired || m->completed || !visibleWindow.isVisible || !visibleWindow.contentView) return;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    std::string resp;
+                    daemonRpc("{\"cmd\":\"ui_shown\",\"uiEpoch\":" + std::to_string(uiEpoch) + "}", resp);
+                });
+            });
+        }
     });
+}
 
-    return errAuthorizationSuccess;
+static void retireInvocation(Invocation m) {
+    if (!m) return;
+    m->retired = true;
+    releaseTouchAsync(m);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        teardownUnlockWindow(m);
+    });
+}
+
+static OSStatus eldenMechInvoke(AuthorizationMechanismRef inMechanism) {
+    auto *mech = static_cast<EldenUnlockMechCtx *>(inMechanism);
+    auto m = std::make_shared<UnlockInvocation>();
+    m->callbacks = mech->callbacks;
+    m->engine = mech->engine;
+    retireInvocation(std::atomic_exchange(&mech->current, m));
+    pluginLog("INVOKE mech=%s pid=%d ui=%llu", mech->mechId, getpid(), (unsigned long long)m->uiEpoch);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        startUnlock(m);
+    });
+    return noErr;
 }
 
 static OSStatus eldenMechDeactivate(AuthorizationMechanismRef inMechanism) {
-    EldenUnlockMechCtx *m = static_cast<EldenUnlockMechCtx *>(inMechanism);
+    auto *mech = static_cast<EldenUnlockMechCtx *>(inMechanism);
+    auto m = std::atomic_exchange(&mech->current, Invocation{});
+    retireInvocation(m);
+    const auto callbacks = mech->callbacks;
+    const auto engine = mech->engine;
     dispatch_async(dispatch_get_main_queue(), ^{
-        ++*m->epoch;
-        releaseTouchAsync(m);
-        teardownUnlockWindow(m);
-        m->plugin->callbacks->DidDeactivate(m->engine);
+        if (m) pluginLog("DEACTIVATE ui=%llu", (unsigned long long)m->uiEpoch);
+        callbacks->DidDeactivate(engine);
     });
-    return errAuthorizationSuccess;
+    return noErr;
 }
 
 static OSStatus eldenMechDestroy(AuthorizationMechanismRef inMechanism) {
-    EldenUnlockMechCtx *m = static_cast<EldenUnlockMechCtx *>(inMechanism);
-    m->completed = true;
-    ++*m->epoch;
-    releaseTouchAsync(m);
-    teardownUnlockWindow(m);
-    // Defer free onto main queue so any already-queued reconfig/screenObserver block finishes before delete.
-    dispatch_async(dispatch_get_main_queue(), ^{
-        delete m;
-    });
-    return errAuthorizationSuccess;
+    auto *mech = static_cast<EldenUnlockMechCtx *>(inMechanism);
+    retireInvocation(std::atomic_exchange(&mech->current, Invocation{}));
+    delete mech;
+    return noErr;
 }
 
 static OSStatus eldenMechCreate(AuthorizationPluginRef inPlugin,
@@ -890,11 +1055,8 @@ static OSStatus eldenMechCreate(AuthorizationPluginRef inPlugin,
                                 AuthorizationMechanismId mechanismId,
                                 AuthorizationMechanismRef *outMechanism) {
     EldenUnlockMechCtx *m = new EldenUnlockMechCtx();
-    m->plugin = static_cast<EldenUnlockPluginCtx *>(inPlugin);
+    m->callbacks = static_cast<EldenUnlockPluginCtx *>(inPlugin)->callbacks;
     m->engine = inEngine;
-    m->reconfigCallbackRegistered = false;
-    m->completed = false;
-    m->touchAcquired = false;
     strlcpy(m->mechId, mechanismId ? mechanismId : "", sizeof(m->mechId));
     *outMechanism = m;
     return errAuthorizationSuccess;

@@ -11,6 +11,7 @@ import lzma
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import tarfile
 import tempfile
 import tomllib
@@ -82,6 +83,7 @@ def _fake_unixnu_efi(
             )
         )
         parts.append(b"Menu android request written\x00Menu android failed: SDAM2 read-back\x00")
+    parts.append(b"remember_last\0Menu last-os write failed\n\0")
     parts.append(b"\x00" * 32)
     return b"".join(parts)
 
@@ -281,6 +283,43 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
                 PREBUILT._check_forbidden_path(PREBUILT.ARCHIVE_NAMES[role], name, errors, for_install=True)
                 self.assertTrue(errors)
 
+    def test_docker_menu_is_checked_separately_from_the_stock_loader(self) -> None:
+        docker = PREBUILT.elden_docker
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            (repo / "VERSION").write_text("1.1.0\n")
+            for module, name, marker, _ in PREBUILT.DRIVER_MARKERS:
+                with (out / "native-kexts" / module / name).open("ab") as obj:
+                    obj.write(marker + b"\0")
+            bundle = root / "factory-docker"
+            bundle.mkdir()
+            efi = bundle / "UniXNU.efi"
+            header = bytearray(160)
+            header[:2] = b"MZ"
+            struct.pack_into("<I", header, 60, 64)
+            struct.pack_into("<6s14xH2xH", header, 64, b"PE\0\0\x64\xaa", 72, 0x20B)
+            struct.pack_into("<H", header, 64 + 24 + 68, 10)
+            abi = self.cfg["gunyah_experiment"]["factory_abi"].encode()
+            current = bytes(header) + (out / efi.name).read_bytes() + abi + b"\0elden-gunyah-abi\0gunyah-resource-manager\0"
+            dist = root / "dist"
+            args = dict(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile, docker_dir=bundle)
+            # Only the EFI is under test. Keep the real ABI, archive and digest checks.
+            with (mock.patch.dict(docker.FILES, {efi.name: "boot"}, clear=True),
+                  mock.patch.object(docker, "check_seed")):
+                efi.write_bytes(current.replace(b"remember_last\0", b"legacy_reader\0"))
+                PREBUILT.pack_prebuilt(**args, reuse_verified_base=True)
+                problems = PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True)
+                self.assertTrue(any("factory-docker/UniXNU.efi" in p and "remember_last" in p for p in problems), problems)
+                before = {p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}
+                efi.write_bytes(current.replace(b"Menu last-os write failed", b"old writer"))
+                with self.assertRaisesRegex(ValueError, "remember_last"):
+                    PREBUILT.pack_prebuilt(**args)
+                self.assertEqual({p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}, before)
+                efi.write_bytes(current)
+                PREBUILT.pack_prebuilt(**args)
+                self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
+
     def test_docker_validates_the_selected_center_updater_before_packing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -323,9 +362,10 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             PREBUILT.pack_prebuilt(**args)
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg), [])
             issues = PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True)
-            self.assertEqual(len(issues), 7, issues)
+            self.assertEqual(len(issues), 10, issues)
             for feature in ("#46", "#48", "#50", "Wi-Fi TX recovery", "Wi-Fi HE peer negotiation",
-                            "AWDL packet preparation", "hidden AWDL service"):
+                            "AWDL packet preparation", "hidden AWDL service", "sleep protocol v2",
+                            "safe sleep cancellation", "display sleep request sequence"):
                 self.assertIn(feature, " ".join(issues))
 
             (repo / "VERSION").write_text("1.0.0\n")
@@ -350,8 +390,93 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Wi-Fi HE peer negotiation"):
                 PREBUILT.pack_prebuilt(**args)
             wifi.write_bytes(b"Sm8750WifiTxRecoveryV2\0Sm8750WifiHePeerV1")
+            policy = out / "native-kexts/Sm8750Policy/Sm8750Policy.o"
+            policy.write_bytes(b"sm8750_policy_sleep_cancel\0")
+            with self.assertRaisesRegex(ValueError, "sleep protocol v2"):
+                PREBUILT.pack_prebuilt(**args)
+            PREBUILT.pack_prebuilt(**args, reuse_verified_base=True)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, for_install=True), [])
+            policy.write_bytes(b"sm8750_policy_sleep_protocol\0sm8750_policy_sleep_cancel\0sm8750-policy-display-sleep-request\0")
             PREBUILT.pack_prebuilt(**args)
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
+
+    def test_current_boot_menu_prefers_capable_efi_and_keeps_legacy_install(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            for module, name, marker, _ in PREBUILT.DRIVER_MARKERS:
+                with (out / "native-kexts" / module / name).open("ab") as obj:
+                    obj.write(marker + b"\0")
+            dist = root / "dist"
+            args = dict(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
+            built = out / "UniXNU.efi"
+            cached = out / "elden-release/UniXNU.efi"
+            current = built.read_bytes()
+            cached.write_bytes(current.replace(b"remember_last\0", b"old_menu\0"))
+            built.write_bytes(current.replace(b"Menu last-os write failed", b"old writer"))
+
+            # A kernel-only rebuild reuses a verified boot archive. A new menu must pass the release check.
+            (repo / "VERSION").write_text("1.1.0\n")
+            PREBUILT.pack_prebuilt(**args, reuse_verified_base=True)
+            legacy = root / "legacy"
+            PREBUILT.hydrate_prebuilt(dist, legacy, self.cfg)
+            self.assertEqual((legacy / built.name).read_bytes(), cached.read_bytes())
+            issues = PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True)
+            self.assertEqual(len(issues), 1, issues)
+            self.assertIn("remember_last", issues[0])
+
+            previous = {p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}
+            with self.assertRaisesRegex(ValueError, "remember_last"):
+                PREBUILT.pack_prebuilt(**args)
+            self.assertEqual({p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}, previous)
+            built.write_bytes(current)
+            PREBUILT.pack_prebuilt(**args)
+            PREBUILT.hydrate_prebuilt(dist, root / "new", self.cfg)
+            self.assertEqual((root / "new" / built.name).read_bytes(), current)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required for EFI header checks")
+    def test_last_os_helpers_compile_unused_in_loader(self) -> None:
+        # DarwinLoader includes the same guard header as the menu, but never calls the last-OS functions.
+        loader = """
+            #include <stddef.h>
+            #include <string.h>
+            #define STATIC static
+            #define VOID void
+            #define BOOT_LAST_OS_SLOT 2
+            #define BOOT_GUARD_SLOT_BYTES 4096
+            #define EFI_ERROR(status) ((status) != 0)
+            #define ZeroMem(p, n) memset(p, 0, n)
+            enum { FALSE, EFI_SUCCESS = 0, EFI_UNSUPPORTED, EFI_INVALID_PARAMETER };
+            typedef unsigned char UINT8, boot_guard_u8, BOOLEAN;
+            typedef unsigned int boot_guard_u32, EFI_STATUS;
+            typedef unsigned long long EFI_LBA;
+            struct boot_guard_io { void *ctx; };
+            typedef struct {
+                struct { unsigned BlockSize, MediaId; EFI_LBA LastBlock; } *Media;
+                EFI_STATUS (*ReadBlocks)(void *, unsigned, EFI_LBA, size_t, void *);
+                EFI_STATUS (*WriteBlocks)(void *, unsigned, EFI_LBA, size_t, void *);
+            } EFI_BLOCK_IO_PROTOCOL;
+            EFI_STATUS ErhaiGuardInit(struct boot_guard_io *);
+            int boot_last_os_is_valid_id(boot_guard_u8);
+            int boot_last_os_decode(UINT8 *, boot_guard_u8 *, boot_guard_u32 *);
+            int boot_last_os_encode(boot_guard_u8, boot_guard_u32, UINT8 *);
+            #include "ErhaiGuardStore.h"
+        """
+        with tempfile.TemporaryDirectory() as td:
+            for version in ("v1.0.0-elden", "v1.1.0-elden"):
+                with self.subTest(version=version):
+                    patch = (REPO_ROOT / "patches" / version / "08-build-tools-and-signing.patch").read_text()
+                    section = patch.split("+++ b/firmware/boot-manager/ErhaiGuardStore.h\n", 1)[1].split("diff --git", 1)[0]
+                    additions = "\n".join(line[1:] for line in section.splitlines() if line.startswith("+"))
+                    self.assertIn("ErhaiLastOsRead(", additions)
+                    self.assertIn("ErhaiLastOsWrite(", additions)
+                    (Path(td) / "ErhaiGuardStore.h").write_text(additions + "\n")
+                    result = subprocess.run(
+                        ["clang", "-x", "c", "-std=c11", "-Wall", "-Werror", "-fsyntax-only", "-"],
+                        input=loader, cwd=td, text=True, capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_rejects_compile_time_acf_or_aw88261_in_audio_object(self) -> None:
         with tempfile.TemporaryDirectory() as td:

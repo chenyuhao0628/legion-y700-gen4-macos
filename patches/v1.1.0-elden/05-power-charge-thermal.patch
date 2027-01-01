@@ -744,7 +744,7 @@ index 0000000..1801e52
 +    return 0;
 +}
 diff --git a/drivers/common/policy/Sm8750Policy/Policy.h b/drivers/common/policy/Sm8750Policy/Policy.h
-index 70f11fc..eb46de5 100644
+index 70f11fc..a2d4361 100644
 --- a/drivers/common/policy/Sm8750Policy/Policy.h
 +++ b/drivers/common/policy/Sm8750Policy/Policy.h
 @@ -57,6 +57,15 @@ constexpr const char *kDisplayMessagesKey = "sm8750-display-power-messages";
@@ -752,7 +752,7 @@ index 70f11fc..eb46de5 100644
  // Thresholds of the power key (ErhaiButtons measures the press).
  constexpr uint32_t kLongPressMs = 1500;
 +constexpr uint32_t kSleepDeferMinMs = 500;
-+constexpr uint32_t kSleepDeferMaxMs = 6000;
++constexpr uint32_t kSleepDeferMaxMs = 10000;
 +inline uint32_t clampSleepDeferMs(uint32_t ms)
 +{
 +  if (ms == 0) return 0;
@@ -783,7 +783,7 @@ index 70f11fc..eb46de5 100644
  struct Action {
    Kind kind;
    uint32_t value;      // root: the message; thermalProfile: the mode; gpuCeiling: kHz (0 clears); userActive: unused
-@@ -165,18 +178,30 @@ class Engine {
+@@ -165,18 +178,34 @@ class Engine {
    // Sm8750Gpu keeps a slot for us (seen in an input or in the slot a write went to); once seen, for the rest of the boot.
    bool gpuOwnSlot() const { return ownSlot_; }
    bool profileUnsupported() const { return profileUnsupported_; }
@@ -792,7 +792,7 @@ index 70f11fc..eb46de5 100644
    // After any input change (and on the tick): brings what IOPMrootDomain, Sm8750Thermal and Sm8750Gpu were told in line with the
    // inputs. Each action is sent (or, at level 1, logged) in order; then gpuDone / profileDone for the calls to other drivers.
 -  Actions step(const Inputs &in, uint64_t nowMs)
-+  Actions step(const Inputs &in, uint64_t nowMs, uint32_t ackSeq = 0)
++  Actions step(const Inputs &in, uint64_t nowMs, uint32_t ackSeq = 0, uint32_t cancelSeq = 0)
    {
      Actions out;
      if (in.lid == Lid::open) seenOpen_ = true;
@@ -808,16 +808,20 @@ index 70f11fc..eb46de5 100644
        screen_ = in.screen;
      }
 +    if (deferPendingSeq_ != 0 && deferPendingSeq_ == in.publishedSleepSeq) {
-+      // QuickWake blanks the panel before the ACK. The worker may see both edges in one turn.
-+      if (in.screen == Screen::off) deferSawOff_ = true;
-+      const bool cycled = in.displayMessages - deferDisplayMessages_ >= 2;
-+      if (in.screen == Screen::on && (deferSawOff_ || cycled)) clearDeferredSleep();
-+      else ackDeferredSleep(in, ackSeq, nowMs, out);
++      if (cancelSeq != 0 && cancelSeq == deferPendingSeq_) {
++        clearDeferredSleep();
++      } else {
++        // QuickWake blanks the panel before the ACK. The worker may see both edges in one turn.
++        if (in.screen == Screen::off) deferSawOff_ = true;
++        const bool cycled = in.displayMessages - deferDisplayMessages_ >= 2;
++        if (in.screen == Screen::on && (deferSawOff_ || cycled)) clearDeferredSleep();
++        else ackDeferredSleep(in, ackSeq, nowMs, out);
++      }
 +    }
      const View v = view(c_, in, seenOpen_);
      if (sm8750policy::gpuOwnSlot(in.gpuClients)) ownSlotSeen();
      const bool allow = v.close == Close::sleep;
-@@ -248,16 +273,45 @@ class Engine {
+@@ -248,16 +277,45 @@ class Engine {
  
    // The power key's short press (ErhaiButtons's "sm8750-policy-power-key"): sleep now with the display on (or not known), a display
    // wake with it off; without system sleep, or at level 1, or for a long press, macOS's own power key (ErhaiButtons's HID usage).
@@ -865,7 +869,7 @@ index 70f11fc..eb46de5 100644
      out.add(Kind::root, kSleepNow, "power key");
      return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
    }
-@@ -292,9 +346,44 @@ class Engine {
+@@ -292,9 +350,47 @@ class Engine {
      if (c_.thermalOwnsGpu && !ownSlot_ && (gpuWritten_ || gpuHeld_)) return Tick::gpuShared;
      return Tick::none;
    }
@@ -893,25 +897,28 @@ index 70f11fc..eb46de5 100644
 +  }
 +  void ackDeferredSleep(const Inputs &in, uint32_t seq, uint64_t nowMs, Actions &out)
 +  {
-+    const bool ready = seq == deferPendingSeq_;
-+    if (!ready && nowMs < deferDeadlineMs_) return;
++    // An expired request can never authorize sleep, even if a blocked bridge ACKs late.
++    if (nowMs >= deferDeadlineMs_) {
++      clearDeferredSleep();
++      return;
++    }
++    if (seq != deferPendingSeq_) return;
 +    // Keep the original action through a charger change. A new hold can still veto sleep.
 +    const uint32_t mode = deferKeyMode_ ? deferKeyMode_ : (in.keyMode ? 1u : 0u);
 +    clearDeferredSleep();
 +    if (mode != 0) {
-+      // Only a completed lock may leave the display lit. A missed ACK still blanks it.
-+      if (in.screen != Screen::off && !(ready && mode == 2)) {
++      if (in.screen != Screen::off && mode != 2) {
 +        __atomic_store_n(&displaySleepReqMs_, nowMs ? nowMs : 1ULL, __ATOMIC_RELEASE);
 +        out.add(Kind::displaySleep, 0, "power key (display only)");
 +      }
 +      return;
 +    }
-+    out.add(Kind::root, kSleepNow, ready ? "power key (lock-ready ack)" : "power key (defer watchdog timeout)");
++    out.add(Kind::root, kSleepNow, "power key (lock-ready ack)");
 +  }
    void ownSlotSeen()
    {
      if (ownSlot_) return;
-@@ -333,6 +422,13 @@ class Engine {
+@@ -333,6 +429,13 @@ class Engine {
    bool ownSlot_ = false;                        // Sm8750Gpu's slot 1 is ours (kGpuClientPolicy)
    Screen screen_ = Screen::unknown;
    uint64_t screenOffMs_ = 0;
@@ -926,7 +933,7 @@ index 70f11fc..eb46de5 100644
  };
  
 diff --git a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
-index 328f911..d83deae 100644
+index 328f911..3279d8c 100644
 --- a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
 +++ b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
 @@ -57,6 +57,7 @@
@@ -948,21 +955,28 @@ index 328f911..d83deae 100644
  // Post-mortem breadcrumb: 1 started, 2 running.
  volatile int32_t sm8750_policy_stage = 0;
  }
-@@ -162,6 +167,9 @@ int numberProperty(IOService *s, const char *key)
+@@ -162,6 +167,10 @@ int numberProperty(IOService *s, const char *key)
  // ---------------------------------------------------------------------------------------------------------------- sysctls
  volatile uint32_t gLidArm;
  volatile uint32_t gLpm;                 // machdep.sm8750_policy_lpm
-+volatile uint32_t gSleepDeferMs;        // machdep.sm8750_policy_sleep_defer (0=off, 500..6000 ms)
++volatile uint32_t gSleepDeferMs;        // machdep.sm8750_policy_sleep_defer (0=off, 500..10000 ms)
 +volatile uint32_t gSleepAckSeq;         // machdep.sm8750_policy_sleep_ack (root writes seq to trigger sleep)
++volatile uint32_t gSleepCancelSeq;      // machdep.sm8750_policy_sleep_cancel (root writes seq to safely abort deferred sleep)
 +volatile uint32_t gKeyMode;
  IOLock *gStatusLock;
  char gStatus[640] = "starting\n";
  void kickFromSysctl();
-@@ -200,7 +208,43 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+@@ -200,7 +209,62 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
  
  // machdep.sm8750_policy (read only) and machdep.sm8750_policy_lpm (root writes), registered at start. Filled in at run time rather
  // than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e.
 -struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm;
++int sysctlSleepProtocol(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int version = 2;  // Deferred requests expire without sleep; display events carry their originating request.
++  return sysctl_handle_int(oidp, &version, 0, req);
++}
++
 +int sysctlSleepDefer(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 +{
 +  int v = int(__atomic_load_n(&gSleepDeferMs, __ATOMIC_ACQUIRE));
@@ -989,6 +1003,19 @@ index 328f911..d83deae 100644
 +  return 0;
 +}
 +
++int sysctlSleepCancel(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++  int v = int(__atomic_load_n(&gSleepCancelSeq, __ATOMIC_ACQUIRE));
++  const int err = sysctl_handle_int(oidp, &v, 0, req);
++  if (err || !req->newptr) return err;
++  if (v < 0) return EINVAL;
++  if (v > 0) {
++    __atomic_store_n(&gSleepCancelSeq, uint32_t(v), __ATOMIC_RELEASE);
++    kickFromSysctl();
++  }
++  return 0;
++}
++
 +int sysctlKeyMode(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 +{
 +  int mode = int(__atomic_load_n(&gKeyMode, __ATOMIC_ACQUIRE));
@@ -999,11 +1026,11 @@ index 328f911..d83deae 100644
 +  return 0;
 +}
 +
-+struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm, gOidSleepDefer, gOidSleepAck, gOidKeyMode;
++struct sysctl_oid gOidStatus, gOidLpm, gOidLidArm, gOidSleepProtocol, gOidSleepDefer, gOidSleepAck, gOidSleepCancel, gOidKeyMode;
  
  }  // namespace
  
-@@ -234,13 +278,15 @@ class Sm8750Policy : public IOService {
+@@ -234,13 +298,15 @@ class Sm8750Policy : public IOService {
   public:
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
@@ -1021,7 +1048,11 @@ index 328f911..d83deae 100644
  
    static void threadMain(void *self, wait_result_t);
    static bool published(void *target, void *ref, IOService *service, IONotifier *notifier);
-@@ -254,13 +300,18 @@ class Sm8750Policy : public IOService {
+@@ -251,16 +317,22 @@ class Sm8750Policy : public IOService {
+   void adoptDisplay(IOService *service);
+   IOService *copyDisplay(bool *marked);
+   Inputs gather(bool readProfiles);
++  uint32_t requestDisplaySleep(uint32_t powerSeq);
    void perform(const Actions &a, const Inputs &in, bool fromThread);
    Result call(const char *service, const char *function, uint32_t value);
    Result gpuCall(uint32_t khz, uint32_t *client);
@@ -1041,7 +1072,7 @@ index 328f911..d83deae 100644
    uint32_t fPending = 0;
    IOService *fKeyboard = nullptr, *fPowerSource = nullptr, *fGpu = nullptr;   // retained once found
    // NativeGopDisplay (the panel's): retained once found, its messages listened to; one with sm8750-display-power-messages replaces
-@@ -277,6 +328,7 @@ class Sm8750Policy : public IOService {
+@@ -277,6 +349,7 @@ class Sm8750Policy : public IOService {
    uint32_t fWakeMask = 0;
    // Counters.
    uint32_t fInputChanges = 0, fRootSent = 0, fUserActive = 0, fProfileCalls = 0, fGpuCalls = 0, fKeys = 0, fKbdWakes = 0, fChanges = 0;
@@ -1049,7 +1080,7 @@ index 328f911..d83deae 100644
    Inputs fLast;
    bool fHaveLast = false;
    View fLastView;
-@@ -317,9 +369,11 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -317,9 +390,11 @@ bool Sm8750Policy::start(IOService *provider)
  {
    if (!IOService::start(provider)) return false;
    fLock = IOLockAlloc();
@@ -1062,19 +1093,25 @@ index 328f911..d83deae 100644
      note("FAILED: no lock");
      return false;
    }
-@@ -377,17 +431,27 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -377,17 +452,33 @@ bool Sm8750Policy::start(IOService *provider)
    fillOid(gOidLpm, "sm8750_policy_lpm", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlLpm, "I",
            "Sm8750Policy: macOS Low Power Mode (0/1), mirrored by erhai-thermald");
    fillOid(gOidLidArm,"sm8750_policy_lid_arm",CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,sysctlLidArm,"I","Explicit lid sleep gate; physical polarity observation first");
++  fillOid(gOidSleepProtocol, "sm8750_policy_sleep_protocol", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, sysctlSleepProtocol, "I",
++          "Sm8750Policy: power-key sleep handshake version");
 +  fillOid(gOidSleepDefer, "sm8750_policy_sleep_defer", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlSleepDefer, "I",
 +          "Sm8750Policy: power-key pre-lock sleep defer watchdog in ms (0=off)");
 +  fillOid(gOidSleepAck, "sm8750_policy_sleep_ack", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlSleepAck, "I",
 +          "Sm8750Policy: ack deferred power-key sleep sequence");
++  fillOid(gOidSleepCancel, "sm8750_policy_sleep_cancel", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlSleepCancel, "I",
++          "Sm8750Policy: safely cancel deferred power-key sleep sequence without sleeping");
    sysctl_register_oid(&gOidLidArm);
    sysctl_register_oid(&gOidStatus);
    sysctl_register_oid(&gOidLpm);
++  sysctl_register_oid(&gOidSleepProtocol);
 +  sysctl_register_oid(&gOidSleepDefer);
 +  sysctl_register_oid(&gOidSleepAck);
++  sysctl_register_oid(&gOidSleepCancel);
 +  fillOid(gOidKeyMode, "sm8750_policy_key_mode", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlKeyMode, "I",
 +          "Short power key after lock: 0 sleep, 1 display off, 2 stay lit");
 +  sysctl_register_oid(&gOidKeyMode);
@@ -1092,7 +1129,7 @@ index 328f911..d83deae 100644
      IOService::addMatchingNotification(gIOPublishNotification, match, &Sm8750Policy::published, this, reinterpret_cast<void *>(ref));
      match->release();
    }
-@@ -399,6 +463,8 @@ bool Sm8750Policy::start(IOService *provider)
+@@ -399,6 +490,8 @@ bool Sm8750Policy::start(IOService *provider)
      if (r != kIOReturnSuccess) note("scheduled wakes: not registered (%#x)", r);
      OSSafeReleaseNULL(settings[0]);
    }
@@ -1101,7 +1138,7 @@ index 328f911..d83deae 100644
    registerService();
    kick(kService);   // the first turn, whatever is published yet
    thread_t t = nullptr;
-@@ -428,6 +494,12 @@ bool Sm8750Policy::published(void *target, void *ref, IOService *service, IONoti
+@@ -428,6 +521,12 @@ bool Sm8750Policy::published(void *target, void *ref, IOService *service, IONoti
      self->kick(kDisplay);
      return true;
    }
@@ -1114,7 +1151,7 @@ index 328f911..d83deae 100644
    IOService **slot = which == kRefKeyboard ? &self->fKeyboard : which == kRefPower ? &self->fPowerSource : nullptr;
    if (slot && !*slot) {
      service->retain();
-@@ -464,6 +536,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService
+@@ -464,6 +563,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService
      self->kick(kPower);
      return kIOReturnSuccess;
    }
@@ -1125,7 +1162,7 @@ index 328f911..d83deae 100644
    return kIOReturnUnsupported;
  }
  
-@@ -543,12 +619,15 @@ Inputs Sm8750Policy::gather(bool readProfiles)
+@@ -543,12 +646,15 @@ Inputs Sm8750Policy::gather(bool readProfiles)
        display = copyDisplay(&marked);
      }
    }
@@ -1142,7 +1179,7 @@ index 328f911..d83deae 100644
    if (!readProfiles) return in;
    in.lpm = __atomic_load_n(&gLpm, __ATOMIC_ACQUIRE) != 0;
    // Sm8750Gpu's slots (published before its service is: a service found has the property, or never will).
-@@ -592,6 +671,103 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
+@@ -592,6 +698,113 @@ Result Sm8750Policy::gpuCall(uint32_t khz, uint32_t *client)
    return r == kIOReturnSuccess ? Result::taken : Result::unsupported;
  }
  
@@ -1243,19 +1280,27 @@ index 328f911..d83deae 100644
 +  return sm8750power::kAckNow;
 +}
 +
++uint32_t Sm8750Policy::requestDisplaySleep(uint32_t powerSeq)
++{
++  const uint32_t seq = __atomic_add_fetch(&fDisplaySleepSeq, 1u, __ATOMIC_ACQ_REL);
++  // One property keeps the event and its origin together even if notifications coalesce.
++  setProperty("sm8750-policy-display-sleep-request", (uint64_t(seq) << 32) | powerSeq, 64);
++  setProperty("sm8750-policy-display-sleep-seq", uint64_t(seq), 32);
++  messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-display-sleep-seq"));
++  return seq;
++}
++
  void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
  {
    IOPMrootDomain *root = getPMRootDomain();
-@@ -600,15 +776,46 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+@@ -600,15 +813,42 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
      const sm8750policy::Action &x = a.a[i];
      switch (x.kind) {
        case Kind::root:
 +        if (x.value == kIOPMSleepNow && usbHostOrDpDockActive()) {
 +          (void)syncUsbSleepHold(true);
 +          if (fConfig.act) {
-+            const uint32_t seq = __atomic_add_fetch(&fDisplaySleepSeq, 1u, __ATOMIC_ACQ_REL);
-+            setProperty("sm8750-policy-display-sleep-seq", uint64_t(seq), 32);
-+            messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-display-sleep-seq"));
++            const uint32_t seq = requestDisplaySleep(in.publishedSleepSeq);
 +            note("root domain: downgraded kIOPMSleepNow to display-only sleep seq=%u (USB host / DP dock active; %s)", seq, x.why);
 +          }
 +          break;
@@ -1279,9 +1324,7 @@ index 328f911..d83deae 100644
 +        // Hand off via sm8750-policy-display-sleep-seq so elden-powerkey-sleep blanks cleanly
 +        // through SkyLight (_SLSDisplayManagerRequestDisplaysIdle via pmset displaysleepnow).
 +        if (fConfig.act) {
-+          const uint32_t seq = __atomic_add_fetch(&fDisplaySleepSeq, 1u, __ATOMIC_ACQ_REL);
-+          setProperty("sm8750-policy-display-sleep-seq", uint64_t(seq), 32);
-+          messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-display-sleep-seq"));
++          const uint32_t seq = requestDisplaySleep(in.publishedSleepSeq);
 +          note("display sleep seq=%u (%s): userspace bridge", seq, x.why);
 +        } else {
 +          note("display sleep (%s): would signal userspace bridge", x.why);
@@ -1294,7 +1337,7 @@ index 328f911..d83deae 100644
        case Kind::thermalProfile: {
          ++fProfileCalls;
          const Result r = fConfig.act ? call("Sm8750Thermal", "sm8750-thermal-profile", x.value) : Result::taken;
-@@ -651,7 +858,7 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
+@@ -651,7 +891,7 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
    (void)in;
  }
  
@@ -1303,7 +1346,7 @@ index 328f911..d83deae 100644
  {
    IOLockLock(gStatusLock);
    snprintf(gStatus, sizeof gStatus,
-@@ -664,8 +871,7 @@ void Sm8750Policy::describe(const Inputs &in, const View &v)
+@@ -664,8 +904,7 @@ void Sm8750Policy::describe(const Inputs &in, const View &v)
             fEngine.gpuOwnSlot() ? ", client 1" : fEngine.gpuHeld() ? ", Sm8750Thermal holds the slot" : ", shared slot",
             v.keyboardWake ? 1u : 0u, v.keyboardLatch ? 1u : 0u, __atomic_load_n(&fRootSent, __ATOMIC_RELAXED),
             __atomic_load_n(&fUserActive, __ATOMIC_RELAXED), fProfileCalls, fGpuCalls, __atomic_load_n(&fKeys, __ATOMIC_RELAXED),
@@ -1313,7 +1356,7 @@ index 328f911..d83deae 100644
    IOLockUnlock(gStatusLock);
  }
  
-@@ -706,6 +912,7 @@ void Sm8750Policy::run()
+@@ -706,6 +945,7 @@ void Sm8750Policy::run()
  {
    sm8750_policy_stage = 2;
    uint32_t tick = 0, clamshellSeen = 0;
@@ -1321,11 +1364,12 @@ index 328f911..d83deae 100644
    for (;;) {
      IOLockLock(fLock);
      while (!fPending) {
-@@ -721,8 +928,10 @@ void Sm8750Policy::run()
+@@ -721,8 +961,11 @@ void Sm8750Policy::run()
      fPending = 0;
      IOLockUnlock(fLock);
  
 +    const uint32_t ackSeq = __atomic_exchange_n(&gSleepAckSeq, 0u, __ATOMIC_ACQ_REL);
++    const uint32_t cancelSeq = __atomic_exchange_n(&gSleepCancelSeq, 0u, __ATOMIC_ACQ_REL);
      const uint64_t now = nowMs();
 -    const Inputs in = gather(true);
 +    Inputs in = gather(true);
@@ -1333,14 +1377,14 @@ index 328f911..d83deae 100644
      const bool inputsChanged = !fHaveLast || in.lid != fLast.lid || in.attached != fLast.attached || in.power != fLast.power ||
                                 in.screen != fLast.screen || in.lpm != fLast.lpm || in.thermal != fLast.thermal ||
                                 in.gpuClients != fLast.gpuClients;
-@@ -739,7 +948,23 @@ void Sm8750Policy::run()
+@@ -739,7 +982,26 @@ void Sm8750Policy::run()
          note("Sm8750Gpu publishes no sm8750-gpu-ceiling-clients (one shared slot): Power Saver's ceiling is never written over "
               "Sm8750Thermal's passive one (breadcrumb read, a 5 s tick while ours is in, put back after a race)");
      }
 -    const Actions a = fEngine.step(in, now);
 +    IOLockLock(fEngineLock);
 +    const uint32_t hadPendingBefore = fEngine.deferPendingSeq();
-+    const Actions a = fEngine.step(in, now, ackSeq);
++    const Actions a = fEngine.step(in, now, ackSeq, cancelSeq);
 +    const uint32_t pending = fEngine.deferPendingSeq();
 +    IOLockUnlock(fEngineLock);
 +    // One writer for both properties: an older completion cannot overwrite a newer key press.
@@ -1351,14 +1395,17 @@ index 328f911..d83deae 100644
 +        setProperty("sm8750-policy-power-sleep-seq", uint64_t(pending), 32);
 +        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-power-sleep-seq"));
 +        note("power sleep defer seq=%u", pending);
-+      } else if (!hadPendingBefore) {
++      } else if (!hadPendingBefore || ackSeq != hadPendingBefore || cancelSeq == hadPendingBefore) {
++        if (cancelSeq != 0 && cancelSeq == hadPendingBefore) {
++          note("power sleep defer seq=%u cancelled by userspace (safe abort)", cancelSeq);
++        }
 +        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-policy-power-sleep-pending"));
 +      }
 +    }
      perform(a, in, true);
      // gpio95 rising since the last turn: a display wake if the rules allow it.
      const uint32_t rises = __atomic_load_n(&fStatusRises, __ATOMIC_ACQUIRE);
-@@ -767,10 +992,14 @@ void Sm8750Policy::run()
+@@ -767,10 +1029,14 @@ void Sm8750Policy::run()
               v.closeWhy, profileName(v.profile), v.profileWhy, v.gpuKhz / 1000, v.keyboardWake ? "on" : "off",
               v.keyboardLatch ? "on" : "off");
      publishView(v, in);
@@ -1375,7 +1422,7 @@ index 328f911..d83deae 100644
      if (fEngine.tickWhy(in) == Engine::Tick::displayPoll && !fConfig.displayTick && !fDisplayPollLogged) {
        fDisplayPollLogged = true;   // once a boot
        note("keyboard wake: NativeGopDisplay sends no display-power messages (%s): its sm8750-display-power is read every %u ms while "
-@@ -790,7 +1019,12 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
+@@ -790,7 +1056,12 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
      Actions out;
      const char *why = "";
      const uint32_t held = uint32_t(uintptr_t(param1));
@@ -1390,7 +1437,7 @@ index 328f911..d83deae 100644
      if (logged(n))
        note("power key: short press (%u ms), display %s: %s%s", held, screenName(in.screen), why,
 diff --git a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
-index a0c5f6a..b1753a3 100644
+index a0c5f6a..8b85db1 100644
 --- a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
 +++ b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
 @@ -1,3 +1,4 @@
@@ -1418,7 +1465,7 @@ index a0c5f6a..b1753a3 100644
                      else CHECK(k == Key::sleep && str(out) == "root:kIOPMSleepNow");
                      Actions longPress;
                      CHECK(e.powerKey(in, 1500, longPress, &why) == Key::passThrough && longPress.n == 0);
-@@ -695,8 +698,132 @@ static void wakeDates()
+@@ -695,8 +698,133 @@ static void wakeDates()
    CHECK(wakeSecond(0, 0, 0, 0, 0, 0) == 0);
  }
  
@@ -1454,7 +1501,7 @@ index a0c5f6a..b1753a3 100644
 +
 +  const uint32_t expired = blank(20000);
 +  CHECK(run(e, in, 24999).empty());
-+  CHECK(run(e, in, 25000) == "root:kIOPMSleepNow");
++  CHECK(run(e, in, 25000).empty());
 +  CHECK(e.deferPendingSeq() == 0 && e.tickMs(in, 25000) == 0);
 +  CHECK(e.step(in, 25001, expired).n == 0);
 +
@@ -1474,7 +1521,7 @@ index a0c5f6a..b1753a3 100644
 +  CHECK(run(e, in, 55000).empty() && e.deferPendingSeq() == 0);
 +
 +  const uint32_t simultaneous = blank(60000);
-+  CHECK(str(e.step(in, 65000, simultaneous)) == "root:kIOPMSleepNow");
++  CHECK(e.step(in, 65000, simultaneous).n == 0 && !e.deferPendingSeq());
 +  CHECK(e.step(in, 65001, simultaneous).n == 0);
 +
 +  // The key handler can sample the lit panel before the worker consumes the previous wake notification.
@@ -1519,8 +1566,9 @@ index a0c5f6a..b1753a3 100644
 +    CHECK(str(e.step(in, 400, in.publishedSleepSeq)) == (mode == 1 ? "displaySleep" : ""));
 +    CHECK(!e.deferPendingSeq() && !e.step(in, 5200).n);
 +    CHECK(press(6000) == Key::sleep);
-+    CHECK(str(e.step(in, 11000)) == "displaySleep");
-+    CHECK(press(11100) == Key::wakeDisplay);
++    CHECK(!e.step(in, 11000).n && !e.deferPendingSeq());
++    CHECK(press(11100) == Key::sleep);
++    CHECK(press(11200) == Key::wakeDisplay);
 +    CHECK(press(12000) == Key::sleep);
 +    uint32_t stale = in.publishedSleepSeq;
 +    CHECK(press(12100) == Key::wakeDisplay);
@@ -1551,7 +1599,7 @@ index a0c5f6a..b1753a3 100644
    table();
    coverOnBattery();
    coverRecovery();
-@@ -714,10 +841,106 @@ int main()
+@@ -714,10 +842,129 @@ int main()
    parse();
    resolve();
    wakeDates();
@@ -1596,8 +1644,10 @@ index a0c5f6a..b1753a3 100644
 +    assert(out.n == 1 && out.a[0].kind == Kind::userActive);
 +    (void)"powerKeyTransitionAntiDoubleSleep";
 +  }
-+  // Pre-lock deferred power-key sleep state machine (elden Plan A): defer -> ack, watchdog fallback, double-press cancel
++  // Pre-lock deferred power-key sleep state machine (elden Plan A): defer -> ack, safe cancel, 10s watchdog cancellation, double-press cancel
 +  {
++    assert(clampSleepDeferMs(10000) == 10000);
++    assert(clampSleepDeferMs(15000) == 10000);
 +    Config cfg{};
 +    cfg.act = true;
 +    cfg.powerKey = true;
@@ -1605,17 +1655,17 @@ index a0c5f6a..b1753a3 100644
 +    Inputs in{};
 +    in.screen = Screen::on;
 +    in.sleepOn = true;
-+    in.sleepDeferMs = 4000;
++    in.sleepDeferMs = 10000;
 +    Actions out;
 +    const char *why = "";
 +
-+    // 1. Power press with defer armed -> Kind::deferSleep(1), tickMs <= 4000
++    // 1. Power press with 10s defer armed -> Kind::deferSleep(1), tickMs <= 10000
 +    assert(e.powerKey(in, 90, out, &why, 10000) == Key::sleep);
 +    assert(str(out) == "deferSleep:1");
 +    in.publishedSleepSeq = e.deferPendingSeq();
 +    assert(e.deferPendingSeq() == 1);
-+    assert(e.tickMs(in, 10000) == 4000);
-+    assert(e.tickMs(in, 13000) == 1000);
++    assert(e.tickMs(in, 10000) == 10000);
++    assert(e.tickMs(in, 13000) == 7000);
 +
 +    // 2. Stale ack ignored, matching ack fires kIOPMSleepNow immediately
 +    (void)run(e, in, 13000);
@@ -1625,34 +1675,55 @@ index a0c5f6a..b1753a3 100644
 +    assert(e.deferPendingSeq() == 0);
 +    assert(e.tickMs(in, 13000) == 0);
 +
-+    // 3. Watchdog timeout fallback when userspace hangs
++    // 3. Watchdog cancels at 10s when userspace hangs (neither ack nor cancel)
 +    out = {};
 +    assert(e.powerKey(in, 90, out, &why, 20000) == Key::sleep);
 +    assert(str(out) == "deferSleep:2");
 +    in.publishedSleepSeq = e.deferPendingSeq();
-+    Actions early = e.step(in, 23999);
++    Actions early = e.step(in, 29999);
 +    assert(str(early).find("kIOPMSleepNow") == std::string::npos);
 +    assert(e.deferPendingSeq() == 2);
-+    Actions expired = e.step(in, 24000);
-+    assert(str(expired).find("root:kIOPMSleepNow") != std::string::npos);
++    Actions expired = e.step(in, 30000);
++    assert(expired.n == 0);
 +    assert(e.deferPendingSeq() == 0);
 +
 +    // 4. Rapid double-press cancels deferred sleep cleanly
 +    out = {};
-+    assert(e.powerKey(in, 90, out, &why, 30000) == Key::sleep);
++    assert(e.powerKey(in, 90, out, &why, 40000) == Key::sleep);
 +    assert(str(out) == "deferSleep:3");
 +    in.publishedSleepSeq = e.deferPendingSeq();
 +    out = {};
-+    assert(e.powerKey(in, 90, out, &why, 30500) == Key::wakeDisplay);
++    assert(e.powerKey(in, 90, out, &why, 40500) == Key::wakeDisplay);
 +    assert(str(out) == "user");
 +    assert(e.deferPendingSeq() == 0);
 +    // Late ack for cancelled seq=3 must be ignored
-+    assert(e.step(in, 31000, 3).n == 0);
++    assert(e.step(in, 41000, 3).n == 0);
 +
-+    // 5. Defer disabled (0) keeps stock immediate kIOPMSleepNow
++    // 5. Userspace safe cancel (sm8750_policy_sleep_cancel) aborts deferred sleep WITHOUT kIOPMSleepNow or displaySleep across keyMode=0,1,2
++    for (uint32_t mode : {0u, 1u, 2u}) {
++      in.keyMode = mode;
++      out = {};
++      const uint64_t tStart = 50000 + uint64_t(mode) * 20000;
++      assert(e.powerKey(in, 90, out, &why, tStart) == Key::sleep);
++      const uint32_t cseq = e.deferPendingSeq();
++      assert(cseq != 0);
++      in.publishedSleepSeq = cseq;
++      // Stale cancelSeq ignored
++      assert(e.step(in, tStart + 5000, 0, cseq + 99).n == 0);
++      assert(e.deferPendingSeq() == cseq);
++      // Matching cancelSeq clears pending with zero sleep/blank actions
++      Actions cancelled = e.step(in, tStart + 9600, 0, cseq);
++      assert(cancelled.n == 0);
++      assert(e.deferPendingSeq() == 0);
++      // Subsequent tick past original 10s deadline must NOT fire watchdog sleep
++      assert(e.step(in, tStart + 10500).n == 0);
++    }
++    in.keyMode = 0;
++
++    // 6. Defer disabled (0) keeps stock immediate kIOPMSleepNow
 +    in.sleepDeferMs = 0;
 +    out = {};
-+    assert(e.powerKey(in, 90, out, &why, 40000) == Key::sleep);
++    assert(e.powerKey(in, 90, out, &why, 120000) == Key::sleep);
 +    assert(str(out) == "root:kIOPMSleepNow");
 +    assert(e.deferPendingSeq() == 0);
 +  }

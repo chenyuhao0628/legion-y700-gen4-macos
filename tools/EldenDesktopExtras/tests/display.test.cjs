@@ -15,6 +15,7 @@ function environment() {
     const ObjC = { import() {}, bindFunction() {}, registerSubclass() {}, unwrap: $, castRefToObject: $ }
     const host = { running: true, name: 'EldenCenter', mode: 0 }
     $.NSHomeDirectory = () => ''
+    $.NSBundle = { mainBundle: { bundlePath: { stringByDeletingLastPathComponent: '/plugin' } } }
     $.NSRunningApplication = {
         runningApplicationsWithBundleIdentifier: id => ({ count: Number(host.running && id === 'org.elden.' + host.name) })
     }
@@ -51,6 +52,26 @@ function displayPanel() {
     ctx.matchingMode = () => 1
     return ctx
 }
+
+test('standalone library chooses a screen without a gesture panel', () => {
+    const ctx = environment()
+    const code = source('tablet')
+    ctx.panel = undefined
+    ctx.$.NSScreen = { screens: { firstObject: { name: 'tablet' } } }
+    vm.runInContext(code.slice(code.indexOf('function tabletScreen()'), code.indexOf('function switchHeight()')), ctx)
+    assert.equal(ctx.tabletScreen().name, 'tablet')
+    ctx.panel = { screen: { name: 'strip' } }
+    assert.equal(ctx.tabletScreen().name, 'strip')
+})
+
+test('display plugin reads bundled resources but stores rollback state outside the package', () => {
+    const ctx = environment()
+    ctx.eldenRole = "color"
+    vm.runInContext(source("Display") + "\n" + source("layout"), ctx)
+    assert.equal(ctx.folder, '/plugin/profiles/')
+    assert.equal(ctx.toneTool, '/plugin/tone.sh')
+    assert.equal(ctx.layoutHome(), '/Library/Application Support/EldenDesktopExtras/')
+})
 
 test('only the running display controller can block layout and HiDPI transactions', () => {
     const ctx = displayPanel()

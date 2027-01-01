@@ -21,23 +21,27 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 ACTION=""
 ITEMS_ARG=""
+BATCH_ACTIONS=()
+BATCH_ITEMS=()
+SERVICE_FAILURES=()
 ROTATION_ARG=""
 AUTOSTART_MODE="default"   # default | on | off
 DRY_RUN=0
 ASSUME_YES=0
 KEEP_LEGACY_APPS=0
-CENTER_INSTALLED_IN_RUN=0
+CENTER_ACTION=""
+CENTER_SELECTED=0
 CENTER_FIRST_INSTALL=0
 LEGACY_TOOLBOX_WAS_RUNNING=0
 EXTERNAL_CENTER_SRC=""
 CENTER_SELF_UPDATE_UI=0
 LEGACY_AUTOSTART_PRESENT=0
-STATUS_INSTALLED_IN_RUN=0
-UNLOCK_INSTALLED_IN_RUN=0
+STATUS_NEW_INSTALL=0
+UNLOCK_NEW_INSTALL=0
 TCC_REFRESH_APPS=()
 
 ALL_TOOLS=(toolbox status keyboard powerkey ota haptics unlock)
-CENTER_ALL_TOOLS=(center powerkey ota haptics unlock)
+CENTER_ALL_TOOLS=(powerkey ota haptics unlock center)
 
 usage() {
   cat <<'EOF'
@@ -48,6 +52,7 @@ usage() {
   bash tools/install_elden_toolkit.sh --status                # 查看 7 套工具当前安装层级与自启状态
   bash tools/install_elden_toolkit.sh --install <清单|all>    # 安装指定工具（逗号分隔，如 status,keyboard,powerkey）
   bash tools/install_elden_toolkit.sh --update <清单>         # 更新指定组件，保留用户和系统自启设置
+  bash tools/install_elden_toolkit.sh --repair <清单>         # 修复文件并补齐缺失的服务配置，保留自启选择
   bash tools/install_elden_toolkit.sh --uninstall <清单|all>  # 卸载指定工具（安全清理 LaunchAgent/Daemon）
   bash tools/install_elden_toolkit.sh --autostart-on <清单>   # 为指定工具开启开机/登录自启
   bash tools/install_elden_toolkit.sh --autostart-off <清单>  # 为指定工具关闭开机/登录自启
@@ -63,6 +68,7 @@ usage() {
   -h, --help       显示本帮助
 
 可选工具代号与默认层级 / 自启策略:
+  自启开关：center、status 仅控制登录时启动应用，refreshd、npud 分别控制刷新率和 NPU 后台服务。
   center    [推荐·统一单 App] EldenCenter.app (/Applications) + elden-refreshd / elden-npud
             · 整合状态栏控制中心、主设置/插件中心、软键盘、触控板、人脸解锁设置及官方内置插件（离线语音 + 旋转 HUD）
             · 仅 1 个可见 App 与 1 套 TCC 权限身份（本机证书封签防升级掉权）；升级时自动安全清理旧版 5 个独立 App
@@ -82,15 +88,21 @@ usage() {
             · 无后台进程，永不自启
   unlock    [强系统级] EldenUnlock.app + EldenUnlockPlugin.bundle (/Library/Security/SecurityAgentPlugins) + elden-unlockd (LaunchDaemon) + 内置人脸识别组件 (Face/)
             · 部署设置应用、插件、守护进程与离线人脸识别组件（如工具包已内置），不自动修改 AuthorizationDB；卸载时自动先调用 restore_authdb.sh 还原原生锁屏
-            · 若系统已安装 EldenStatus.app 且未指定 --no-autostart，将联动开启 EldenStatus 登录自启，避免自动息屏后落入原生锁屏
+            · 首次同时安装 EldenStatus 和解锁组件时开启登录自启，可用 --no-autostart 跳过
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --status) ACTION="status"; shift ;;
-    --install) ACTION="install"; ITEMS_ARG="${2:-}"; shift 2 ;;
-    --update) ACTION="update"; ITEMS_ARG="${2:-}"; shift 2 ;;
+    --install|--repair|--update)
+      ACTION="${1#--}"
+      ITEMS_ARG="${2:-}"
+      [ -n "$ITEMS_ARG" ] || { echo "ERROR: $1 缺少组件清单" >&2; exit 2; }
+      BATCH_ACTIONS+=("$ACTION")
+      BATCH_ITEMS+=("$ITEMS_ARG")
+      shift 2
+      ;;
     --uninstall) ACTION="uninstall"; ITEMS_ARG="${2:-}"; shift 2 ;;
     --autostart-on) ACTION="autostart-on"; ITEMS_ARG="${2:-}"; shift 2 ;;
     --autostart-off) ACTION="autostart-off"; ITEMS_ARG="${2:-}"; shift 2 ;;
@@ -121,8 +133,11 @@ if [ "$TARGET_USER" != "$(id -un)" ]; then
   TARGET_HOME="$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory | cut -d ' ' -f 2-)"
 fi
 APPS_DIR="${ELDEN_APPS_DIR:-/Applications}"
-RECEIPTS="/Library/Application Support/org.elden.Toolbox/Receipts"
+RECEIPTS="${ELDEN_RECEIPTS_DIR:-/Library/Application Support/org.elden.Toolbox/Receipts}"
 USER_AGENTS_DIR="$TARGET_HOME/Library/LaunchAgents"
+SYSTEM_DAEMONS_DIR="${ELDEN_LAUNCHD_DAEMONS_DIR:-/Library/LaunchDaemons}"
+AGENTS_DIR="${ELDEN_LAUNCHD_AGENTS_DIR:-/Library/LaunchAgents}"
+SYSTEM_AGENTS_DIR="${ELDEN_SYSTEM_AGENTS_DIR:-/System/Library/LaunchAgents}"
 
 escape_ere() {
   printf '%s' "$1" | sed 's/[][(){}.^$*+?|\\]/\\&/g'
@@ -261,14 +276,22 @@ ${extra_xml}
 </plist>
 PLIST
     run_as_user chmod 644 "$dst"
-    run_as_user launchctl enable "gui/${TARGET_UID}/${label}" 2>/dev/null || true
-    run_as_user launchctl bootstrap "gui/${TARGET_UID}" "$dst" 2>/dev/null || true
-  else
-    # Pitfall #59 BTM-safe: keep existing plist in place and kickstart
-    run_as_user launchctl enable "gui/${TARGET_UID}/${label}" 2>/dev/null || true
-    run_as_user launchctl kickstart -k "gui/${TARGET_UID}/${label}" 2>/dev/null || \
-      run_as_user launchctl bootstrap "gui/${TARGET_UID}" "$dst" 2>/dev/null || true
   fi
+  local target="gui/${TARGET_UID}/${label}"
+  if ! run_as_user launchctl enable "$target"; then
+    service_failed "$label"
+  elif [ "$label" = org.elden.EldenCenter ] && [ "$CENTER_SELF_UPDATE_UI" -eq 1 ]; then
+    echo "    [就地更新] 当前管理窗口继续运行，重新打开应用后加载新版。"
+  elif launchctl print "$target" >/dev/null 2>&1; then
+    run_as_user launchctl kickstart -k "$target" || service_failed "$label"
+  else
+    run_as_user launchctl bootstrap "gui/${TARGET_UID}" "$dst" || service_failed "$label"
+  fi
+}
+
+service_failed() {
+  SERVICE_FAILURES+=("$1")
+  echo "    [服务未就绪] $1。请在「系统设置 → 通用 → 登录项与扩展」允许后台运行，再到组件页重试。" >&2
 }
 
 disable_user_app_agent() {
@@ -278,28 +301,170 @@ disable_user_app_agent() {
   run_as_user launchctl disable "gui/${TARGET_UID}/${label}" 2>/dev/null || true
 }
 
-install_system_daemon_btm_safe() {
-  local label="$1"
-  local plist_src="$2"
-  local plist_dst="/Library/LaunchDaemons/${label}.plist"
-  if [ "$ACTION" = update ]; then
-    if launchctl print "system/$label" >/dev/null 2>&1; then
-      run_root launchctl kickstart -k "system/$label"
+# An absent plist is intentional only if the user opted out or launchd has an override.
+# Receipts describe installed files independently of per-service registration.
+skip_registration() {
+  local label="$1" plist="$2" marker="$RECEIPTS/$1.no-autostart"
+  if [ "$AUTOSTART_MODE" = off ]; then
+    if [ ! -f "$plist" ]; then
+      run_root install -d -m 755 "$RECEIPTS" || exit 1
+      run_root touch "$marker" || exit 1
     fi
+    echo "    [自启已跳过] $label"
     return 0
   fi
-  if [ "$AUTOSTART_MODE" = "off" ]; then
-    echo "    [自启已跳过] 未注册系统守护进程 ${label}（如需后续启用请运行 --autostart-on）"
+  if [ "$ACTION" = autostart-on ]; then return 1; fi
+  if [ ! -f "$plist" ] && [ -f "$marker" ]; then
+    echo "    [保留关闭] $label"
     return 0
   fi
-  if [ ! -f "$plist_dst" ]; then
-    run_root install -o root -g wheel -m 644 "$plist_src" "$plist_dst"
-    run_root launchctl enable "system/${label}" 2>/dev/null || true
-    run_root launchctl bootstrap system "$plist_dst"
+  return 1
+}
+
+daemon_running() {
+  local job
+  job="$(launchctl print "$1" 2>/dev/null)" || return 1
+  daemon_job_running "$job" && daemon_has_program "$job" "$2"
+}
+
+daemon_job_running() {
+  # The job has nested resource coalitions with their own state fields.
+  [ "$(awk '$1 == "state" && $2 == "=" {print $3; exit}' <<< "$1")" = running ]
+}
+
+daemon_has_program() {
+  local program
+  program="$(sed -n 's/^[[:space:]]*program = //p' <<< "$1" | head -n 1)"
+  [ "$program" = "$2" ]
+}
+
+wait_for_daemon() {
+  local attempt
+  for attempt in {1..15}; do
+    if daemon_running "$1" "$2"; then
+      sleep 0.2
+      if daemon_running "$1" "$2"; then return 0; fi
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+install_system_daemon_btm_safe() {
+  local label="$1" plist_src="$2"
+  local plist_dst="${SYSTEM_DAEMONS_DIR}/${label}.plist" target="system/$1"
+  local overrides program job changed=0
+  if skip_registration "$label" "$plist_dst"; then return 0; fi
+  if [ "$ACTION" != autostart-on ] && [ "$DRY_RUN" -eq 0 ]; then
+    if ! overrides="$(launchctl print-disabled system)"; then
+      service_failed "$label"
+      return 0
+    fi
+    if launchd_label_is_disabled "$overrides" "$label"; then
+      echo "    [保留关闭] $label"
+      return 0
+    fi
+  fi
+  if [ "$ACTION" = update ] && [ "$DRY_RUN" -eq 1 ]; then return 0; fi
+  if [ "$ACTION" = update ] && ! launchctl print "$target" >/dev/null 2>&1; then
+    if [ -f "$plist_dst" ]; then service_failed "$label"; fi
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 0 ]; then
+    program="$(plutil -extract ProgramArguments.0 raw "$plist_src")"
+    if [ -L "$plist_dst" ] || [ "$(plutil -extract Label raw "$plist_src")" != "$label" ]; then
+      echo "ERROR: 启动配置异常 $plist_dst" >&2
+      return 1
+    fi
+  fi
+  # Pitfall #59: repair in place, preserving the existing plist inode and BTM identity.
+  if [ "$ACTION" != update ]; then
+    if [ ! -f "$plist_dst" ]; then
+      run_root install -o root -g wheel -m 644 "$plist_src" "$plist_dst"
+    elif ! cmp -s "$plist_src" "$plist_dst"; then
+      run_root cp "$plist_src" "$plist_dst"
+      changed=1
+    fi
+  fi
+  if [ "$ACTION" = install ] || [ "$ACTION" = autostart-on ]; then
+    if ! run_root launchctl enable "$target"; then
+      service_failed "$label"
+      return 0
+    fi
+    if [ -f "$RECEIPTS/$label.no-autostart" ]; then run_root rm -f "$RECEIPTS/$label.no-autostart"; fi
+  fi
+  if job="$(launchctl print "$target" 2>/dev/null)"; then
+    if [ "$ACTION" = repair ] && [ "$DRY_RUN" -eq 0 ] && ! daemon_has_program "$job" "$program"; then
+      changed=1
+    fi
+    if [ "$changed" -eq 0 ]; then
+      if ! run_root launchctl kickstart -k "$target" || { [ "$DRY_RUN" -eq 0 ] && ! wait_for_daemon "$target" "$program"; }; then
+        service_failed "$label"
+      fi
+      return 0
+    fi
+    if ! run_root launchctl bootout "$target"; then
+      service_failed "$label"
+      return 0
+    fi
+  fi
+  # launchd may have picked up the new plist before bootstrap. Check the actual job.
+  run_root launchctl bootstrap system "$plist_dst" || echo "    [检查启动状态] $target" >&2
+  if [ "$DRY_RUN" -eq 0 ] && ! wait_for_daemon "$target" "$program"; then
+    service_failed "$label"
+  fi
+}
+
+register_boot_healthy() {
+  local label=org.elden.boot-healthy
+  local dst="$AGENTS_DIR/$label.plist"
+  if [ -f "$SYSTEM_AGENTS_DIR/org.erhai.boot-healthy.plist" ] || [ -f "$AGENTS_DIR/org.erhai.boot-healthy.plist" ]; then
+    if [ "$ACTION" = autostart-on ]; then
+      run_as_user launchctl enable "gui/$TARGET_UID/org.erhai.boot-healthy" || service_failed org.erhai.boot-healthy
+    fi
+    echo "    系统已内置启动健康打卡。"
+    return 0
+  fi
+  if skip_registration "$label" "$dst"; then return 0; fi
+  if [ "$ACTION" != autostart-on ] && [ "$DRY_RUN" -eq 0 ]; then
+    local overrides
+    if ! overrides="$(launchctl print-disabled "gui/$TARGET_UID")"; then
+      service_failed "$label"
+      return 0
+    fi
+    if launchd_label_is_disabled "$overrides" "$label"; then return 0; fi
+  fi
+  if [ ! -f "$dst" ]; then
+    run_root install -o root -g wheel -m 644 "$SCRIPT_DIR/EldenOta/$label.plist" "$dst"
+  fi
+  if [ "$ACTION" != repair ]; then
+    if run_as_user launchctl enable "gui/${TARGET_UID}/$label"; then
+      run_root rm -f "$RECEIPTS/$label.no-autostart"
+    else
+      service_failed "$label"
+    fi
+  fi
+}
+
+launchd_label_is_disabled() {
+  local overrides="$1"
+  local label="$2"
+  printf '%s\n' "$overrides" | grep -Eq "\"${label}\"[[:space:]]*=>[[:space:]]*(disabled|true)"
+}
+
+format_launchd_autostart_state() {
+  local plist_path="$1"
+  local overrides="$2"
+  local label="$3"
+  local on_text="${4:-开}"
+  local off_text="${5:-关}"
+  local disabled_text="${6:-已禁用}"
+  if [ ! -f "$plist_path" ]; then
+    printf '%s' "$off_text"
+  elif launchd_label_is_disabled "$overrides" "$label"; then
+    printf '%s' "$disabled_text"
   else
-    # Pitfall #59 BTM-safe: never unlink/recreate existing plist on in-place update
-    run_root launchctl enable "system/${label}" 2>/dev/null || true
-    run_root launchctl kickstart -k "system/${label}" 2>/dev/null || run_root launchctl bootstrap system "$plist_dst"
+    printf '%s' "$on_text"
   fi
 }
 
@@ -433,6 +598,8 @@ install_tool() {
     center)
       echo "==> [center] 安装统一单 App EldenCenter.app（含软键盘/触控板/设置/人脸入口/内置插件）+ 系统守护..."
       local app_src daemon_src plist_src npu_src
+      daemon_src="$(find_artifact "EldenStatus/elden-refreshd" "EldenStatus/build/elden-refreshd")" || return 1
+      npu_src="$(find_artifact "EldenStatus/elden-npud" "EldenStatus/build/elden-npud")" || return 1
       if [[ "$REPO_ROOT" == *EldenCenter.app/Contents/Resources/Toolkit ]]; then
         app_src="$(cd "$REPO_ROOT/../../.." && pwd)"
         if [ "$app_src" != "$APPS_DIR/EldenCenter.app" ]; then
@@ -444,14 +611,18 @@ install_tool() {
           return 1
         }
       fi
-      if [ ! -d "$APPS_DIR/EldenCenter.app" ] && [ ! -f "$RECEIPTS/center.json" ]; then
+      if [ ! -f "$RECEIPTS/center.json" ] && [ ! -x /usr/local/bin/elden-refreshd ]; then
         CENTER_FIRST_INSTALL=1
       fi
+      login_overrides="$(launchctl print-disabled "gui/$TARGET_UID" 2>/dev/null || true)"
       if [ "$KEEP_LEGACY_APPS" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
-        if [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ]; then
-          LEGACY_AUTOSTART_PRESENT=1
-        fi
-        local legacy_apps=(
+        local legacy_label
+        for legacy_label in org.elden.EldenStatus org.elden.EldenKeyboard; do
+          if [ -f "$USER_AGENTS_DIR/$legacy_label.plist" ] && ! launchd_label_is_disabled "$login_overrides" "$legacy_label"; then
+            LEGACY_AUTOSTART_PRESENT=1
+          fi
+        done
+        legacy_apps=(
           "EldenStatus.app:org.elden.EldenStatus"
           "EldenToolbox.app:org.elden.EldenToolbox"
           "EldenKeyboard.app:org.elden.EldenKeyboard"
@@ -469,41 +640,26 @@ install_tool() {
             run_as_user /usr/bin/tccutil reset All "$bid" >/dev/null 2>&1 || run_root /usr/bin/tccutil reset All "$bid" >/dev/null 2>&1 || true
           fi
         done
-        disable_user_app_agent "org.elden.EldenStatus"
-        disable_user_app_agent "org.elden.EldenKeyboard"
-        disable_user_app_agent "org.erhai.osk"
-        disable_user_app_agent "org.erhai.status"
-        if [ "$DRY_RUN" -eq 0 ]; then
-          if run_as_user pgrep -x EldenToolbox >/dev/null 2>&1; then
-            LEGACY_TOOLBOX_WAS_RUNNING=1
+        for legacy_label in org.elden.EldenStatus org.elden.EldenKeyboard org.erhai.osk org.erhai.status; do
+          if [ -f "$USER_AGENTS_DIR/$legacy_label.plist" ] && ! launchd_label_is_disabled "$login_overrides" "$legacy_label"; then
+            disable_user_app_agent "$legacy_label"
           fi
-          run_as_user pkill -x EldenStatus 2>/dev/null || true
-          run_as_user pkill -x EldenToolbox 2>/dev/null || true
-          run_as_user pkill -x EldenKeyboard 2>/dev/null || true
-          run_as_user pkill -x EldenPad 2>/dev/null || true
-          run_as_user pkill -x EldenUnlock 2>/dev/null || true
-        fi
-        for pair in "${legacy_apps[@]}"; do
-          app_name="${pair%%:*}"
-          [ -d "$APPS_DIR/$app_name" ] && run_root rm -rf "$APPS_DIR/$app_name"
         done
       fi
 
-      if [ "$app_src" != "$APPS_DIR/EldenCenter.app" ]; then
-        if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
-          local escaped_dst escaped_src
-          escaped_dst="$(escape_ere "$APPS_DIR/EldenCenter.app")"
-          escaped_src="$(escape_ere "$app_src")"
-          if [ "$ACTION" = update ] && \
-             run_as_user pgrep -f "^${escaped_dst}/Contents/Helpers/EldenCenter( |$)" >/dev/null 2>&1 && \
-             ! run_as_user pgrep -f "^${escaped_src}/Contents/(MacOS|Helpers)/" >/dev/null 2>&1; then
-            CENTER_SELF_UPDATE_UI=1
-            run_as_user pkill -f "^${escaped_dst}/Contents/Helpers/EldenUnlock( |$)" 2>/dev/null || true
-          else
-            run_as_user pkill -f "^${escaped_dst}/Contents/Helpers/(EldenCenter|EldenUnlock)( |$)" 2>/dev/null || true
-          fi
+      if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
+        local escaped_dst escaped_src
+        escaped_dst="$(escape_ere "$APPS_DIR/EldenCenter.app")"
+        escaped_src="$(escape_ere "$app_src")"
+        if run_as_user pgrep -f "^(${escaped_dst}|${escaped_src})/Contents/Helpers/EldenCenter( |$)" >/dev/null 2>&1; then
+          # Let the active manager verify the result and hand off to the installed host.
+          CENTER_SELF_UPDATE_UI=1
         fi
-
+        if [ -n "$EXTERNAL_CENTER_SRC" ] && ! run_as_user pgrep -f "^${escaped_src}/Contents/(MacOS|Helpers)/" >/dev/null 2>&1; then
+          EXTERNAL_CENTER_SRC=""
+        fi
+      fi
+      if [ "$app_src" != "$APPS_DIR/EldenCenter.app" ]; then
         install_root_app_bundle "$app_src" "$APPS_DIR/EldenCenter.app"
         # When deployed offline from EldenToolbox.app's embedded tools/EldenCenter/EldenCenter.app,
         # seed Contents/Resources/Toolkit from $REPO_ROOT (excluding nested tools/EldenCenter) so
@@ -535,25 +691,18 @@ install_tool() {
       queue_tcc_refresh_app "$APPS_DIR/EldenCenter.app"
       run_root rm -f "$RECEIPTS/status.json" "$RECEIPTS/keyboard.json" 2>/dev/null || true
 
-      daemon_src="$(find_artifact "EldenStatus/elden-refreshd" "EldenStatus/build/elden-refreshd" || true)"
-      npu_src="$(find_artifact "EldenStatus/elden-npud" "EldenStatus/build/elden-npud" || true)"
-      plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
       run_root install -d -m 755 /usr/local/bin
-      if [ -n "${daemon_src:-}" ] && [ -e "$daemon_src" ]; then
-        run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
-        install_system_daemon_btm_safe "org.elden.refreshd" "$plist_src"
-      fi
+      run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
+      install_system_daemon_btm_safe "org.elden.refreshd" "$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
       local warmup_src
       warmup_src="$(find_artifact "EldenStatus/elden-shader-warmup" "EldenStatus/build/elden-shader-warmup" || true)"
       if [ -n "${warmup_src:-}" ] && [ -e "$warmup_src" ]; then
         run_root install -o root -g wheel -m 755 "$warmup_src" /usr/local/bin/elden-shader-warmup
       fi
-      if [ -n "${npu_src:-}" ] && [ -e "$npu_src" ]; then
-        run_root install -o root -g wheel -m 755 "$npu_src" /usr/local/bin/elden-npud
-        install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
-      fi
-      CENTER_INSTALLED_IN_RUN=1
-      echo "    [单 App 就绪] 所有功能已整合至 $APPS_DIR/EldenCenter.app，系统设置仅需为 EldenCenter 授权一次。"
+      run_root install -o root -g wheel -m 755 "$npu_src" /usr/local/bin/elden-npud
+      install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
+      CENTER_ACTION="$ACTION"
+      echo "    [已安装] $APPS_DIR/EldenCenter.app"
       ;;
 
     toolbox)
@@ -685,7 +834,9 @@ install_tool() {
       install_system_daemon_btm_safe "org.elden.refreshd" "$plist_src"
       run_root install -o root -g wheel -m 755 "$npu_src" /usr/local/bin/elden-npud
       install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
-      STATUS_INSTALLED_IN_RUN=1
+      if [ "$ACTION" = install ] && { [ "$AUTOSTART_MODE" = on ] || [ ! -f "$RECEIPTS/status.json" ]; }; then
+        STATUS_NEW_INSTALL=1
+      fi
       ;;
 
     keyboard)
@@ -764,18 +915,13 @@ install_tool() {
       run_root install -d -m 755 /opt/elden/repo
       run_root rsync -rltc --exclude=__pycache__ --exclude='*.pyc' --files-from="$files" "$REPO_ROOT/" /opt/elden/repo/
       run_root install -o root -g wheel -m 755 "$REPO_ROOT/scripts/elden-self-update.sh" /usr/local/bin/elden-self-update
-      if [ "$ACTION" = update ]; then return 0; fi
-      if [ "$AUTOSTART_MODE" = "off" ]; then
-        echo "    [自启已跳过] 仅安装 /usr/local/bin/elden-ota，未安装 boot-healthy LaunchAgent"
-      elif [ -f /System/Library/LaunchAgents/org.erhai.boot-healthy.plist ] || [ -f /Library/LaunchAgents/org.erhai.boot-healthy.plist ]; then
-        echo "    [已跳过重复项] 检测到系统镜像已自带 org.erhai.boot-healthy.plist，无需重复安装 org.elden.boot-healthy.plist"
-      else
-        if [ ! -f /Library/LaunchAgents/org.elden.boot-healthy.plist ]; then
-          run_root install -o root -g wheel -m 644 "$plist_src" /Library/LaunchAgents/org.elden.boot-healthy.plist
-        fi
-        run_as_user launchctl enable "gui/${TARGET_UID}/org.elden.boot-healthy"
-        echo "    [已安装] /Library/LaunchAgents/org.elden.boot-healthy.plist（登录时一次性打卡后即退出，非常驻）"
+      # Old system updaters check identity before downloading their replacement.
+      # Component alignment is the first point where the new CLI is available.
+      if [ "$DRY_RUN" -eq 1 ] || /usr/sbin/ioreg -r -c EldenEspDisk -d 1 | grep -q EldenEspDisk; then
+        run_root /usr/local/bin/elden-ota ensure-identity --for-update ||
+          echo "[提示] 设备身份检查未完成，系统更新时会自动重试。" >&2
       fi
+      if [ "$ACTION" != update ]; then register_boot_healthy; fi
       ;;
 
     haptics)
@@ -817,7 +963,7 @@ install_tool() {
       run_root rsync -ac --delete "$admin_src/" /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
       run_root chmod -R u+rwX,go+rX,go-w /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
-      if [ "$KEEP_LEGACY_APPS" -eq 1 ] || { [ "$CENTER_INSTALLED_IN_RUN" -eq 0 ] && ! { [ "$DRY_RUN" -eq 0 ] && [ -x "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenUnlock" ]; }; }; then
+      if [ "$KEEP_LEGACY_APPS" -eq 1 ] || { [ "$CENTER_SELECTED" -eq 0 ] && ! { [ "$DRY_RUN" -eq 0 ] && [ -x "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenUnlock" ]; }; }; then
         run_root rsync -ac --delete "$settings_src/" /Applications/EldenUnlock.app/
         run_root chown -R root:wheel /Applications/EldenUnlock.app
         run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
@@ -850,7 +996,7 @@ install_tool() {
         echo "    [提示] 当前目录未包含预编译人脸识别组件（EldenUnlock/Face/elden-face），已跳过人脸组件安装。"
       fi
       install_system_daemon_btm_safe "org.elden.unlockd" "$plist_src"
-      UNLOCK_INSTALLED_IN_RUN=1
+      if [ "$ACTION" = install ]; then UNLOCK_NEW_INSTALL=1; fi
       echo "    [安全提示] 已部署但未替换系统锁屏；需先通过 'sudo /usr/local/bin/elden-unlock-ctl backup-authdb' 备份后再按需启用。"
       ;;
 
@@ -1025,18 +1171,20 @@ set_autostart() {
     center)
       if [ "$mode" = "on" ]; then
         write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
-        AUTOSTART_MODE="on"
-        if [ -x /usr/local/bin/elden-refreshd ]; then
-          install_system_daemon_btm_safe "org.elden.refreshd" "$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
-        fi
-        if [ -x /usr/local/bin/elden-npud ]; then
-          install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
-        fi
       else
         disable_user_app_agent "org.elden.EldenCenter"
-        disable_system_daemon "org.elden.refreshd"
-        disable_system_daemon "org.elden.npud"
-        reset_elden_power_sysctls
+      fi
+      ;;
+    refreshd|npud)
+      if [ "$mode" = on ]; then
+        if [ "$DRY_RUN" -eq 0 ] && [ ! -x "/usr/local/bin/elden-$item" ]; then
+          echo "ERROR: 缺少 elden-$item，请先修复状态中心。" >&2
+          return 1
+        fi
+        install_system_daemon_btm_safe "org.elden.$item" "$SCRIPT_DIR/EldenStatus/org.elden.$item.plist"
+      else
+        disable_system_daemon "org.elden.$item"
+        if [ "$item" = refreshd ]; then reset_elden_power_sysctls; fi
       fi
       ;;
     toolbox)
@@ -1045,16 +1193,8 @@ set_autostart() {
     status)
       if [ "$mode" = "on" ]; then
         write_user_app_agent "org.elden.EldenStatus" "$APPS_DIR/EldenStatus.app/Contents/MacOS/EldenStatus"
-        AUTOSTART_MODE="on"
-        install_system_daemon_btm_safe "org.elden.refreshd" "$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
-        if [ -x /usr/local/bin/elden-npud ]; then
-          install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
-        fi
       else
         disable_user_app_agent "org.elden.EldenStatus"
-        disable_system_daemon "org.elden.refreshd"
-        disable_system_daemon "org.elden.npud"
-        reset_elden_power_sysctls
       fi
       ;;
     keyboard)
@@ -1066,6 +1206,10 @@ set_autostart() {
       ;;
     powerkey)
       if [ "$mode" = "on" ]; then
+        if [ "$DRY_RUN" -eq 0 ] && [ ! -x /usr/local/libexec/elden-powerkey-sleep ]; then
+          echo "ERROR: 未检测到已安装的 /usr/local/libexec/elden-powerkey-sleep，请先运行 --install powerkey。" >&2
+          return 1
+        fi
         AUTOSTART_MODE="on"
         install_system_daemon_btm_safe "org.elden.powerkey-sleep" "$SCRIPT_DIR/EldenPowerKeySleep/org.elden.powerkey-sleep.plist"
       else
@@ -1073,15 +1217,8 @@ set_autostart() {
       fi
       ;;
     ota)
-      if [ -f /System/Library/LaunchAgents/org.erhai.boot-healthy.plist ] || [ -f /Library/LaunchAgents/org.erhai.boot-healthy.plist ]; then
-        echo "    系统已内置启动健康打卡。"
-        return 0
-      fi
       if [ "$mode" = "on" ]; then
-        if [ ! -f /Library/LaunchAgents/org.elden.boot-healthy.plist ]; then
-          run_root install -o root -g wheel -m 644 "$SCRIPT_DIR/EldenOta/org.elden.boot-healthy.plist" /Library/LaunchAgents/org.elden.boot-healthy.plist
-        fi
-        run_as_user launchctl enable "gui/${TARGET_UID}/org.elden.boot-healthy" 2>/dev/null || true
+        register_boot_healthy
       else
         disable_user_app_agent "org.elden.boot-healthy"
       fi
@@ -1091,6 +1228,10 @@ set_autostart() {
       ;;
     unlock)
       if [ "$mode" = "on" ]; then
+        if [ "$DRY_RUN" -eq 0 ] && ! run_root test -x "/Library/Application Support/org.elden.EldenUnlock/elden-unlockd"; then
+          echo "ERROR: 未检测到已安装的 elden-unlockd，请先运行 --install unlock。" >&2
+          return 1
+        fi
         AUTOSTART_MODE="on"
         install_system_daemon_btm_safe "org.elden.unlockd" "$SCRIPT_DIR/EldenUnlock/org.elden.unlockd.plist"
       else
@@ -1106,55 +1247,66 @@ set_autostart() {
 
 show_status() {
   echo "=== TB322FC (elden) 配套工具当前安装与自启状态 ==="
-  printf "%-10s %-14s %-12s %-18s %s\n" "代号" "层级" "已安装" "开机/登录自启" "主要路径"
-  printf "%-10s %-14s %-12s %-18s %s\n" "----" "----" "------" "-------------" "--------"
+  printf "%-10s %-14s %-12s %-20s %s\n" "代号" "层级" "已安装" "开机/登录自启" "主要路径"
+  printf "%-10s %-14s %-12s %-20s %s\n" "----" "----" "------" "-------------" "--------"
 
-  local ct_app="否" ct_auto="App:关"
+  local user_overrides="" sys_overrides=""
+  user_overrides="$(launchctl print-disabled "gui/${TARGET_UID}" 2>/dev/null || true)"
+  sys_overrides="$(launchctl print-disabled system 2>/dev/null || true)"
+
+  local ct_app="否" ct_app_auto ct_daemon_auto ct_auto
   [ -d "$APPS_DIR/EldenCenter.app" ] && ct_app="是"
-  [ -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && ct_auto="App:开"
-  [ -f /Library/LaunchDaemons/org.elden.refreshd.plist ] && ct_auto="${ct_auto}/Daemon:开" || ct_auto="${ct_auto}/Daemon:关"
-  printf "%-10s %-14s %-12s %-18s %s\n" "center" "统一单App" "$ct_app" "$ct_auto" "$APPS_DIR/EldenCenter.app + BuiltinPlugins"
+  ct_app_auto="$(format_launchd_autostart_state "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" "$user_overrides" "org.elden.EldenCenter" "App:开" "App:关" "App:已禁用")"
+  ct_daemon_auto="$(format_launchd_autostart_state "${SYSTEM_DAEMONS_DIR}/org.elden.refreshd.plist" "$sys_overrides" "org.elden.refreshd" "Daemon:开" "Daemon:关" "Daemon:已禁用")"
+  ct_auto="${ct_app_auto}/${ct_daemon_auto}"
+  printf "%-10s %-14s %-12s %-20s %s\n" "center" "统一单App" "$ct_app" "$ct_auto" "$APPS_DIR/EldenCenter.app + BuiltinPlugins"
 
   local tb_app="否"
   [ -d "$APPS_DIR/EldenToolbox.app" ] && tb_app="是"
-  printf "%-10s %-14s %-12s %-18s %s\n" "toolbox" "应用级" "$tb_app" "无(按需打开)" "$APPS_DIR/EldenToolbox.app"
+  printf "%-10s %-14s %-12s %-20s %s\n" "toolbox" "应用级" "$tb_app" "无(按需打开)" "$APPS_DIR/EldenToolbox.app"
 
-  local st_app="否" st_auto="App:关"
+  local st_app="否" st_app_auto st_daemon_auto st_auto
   [ -d "$APPS_DIR/EldenStatus.app" ] && st_app="是"
-  [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] && st_auto="App:开"
-  [ -f /Library/LaunchDaemons/org.elden.refreshd.plist ] && st_auto="${st_auto}/Daemon:开" || st_auto="${st_auto}/Daemon:关"
-  printf "%-10s %-14s %-12s %-18s %s\n" "status" "应用+系统级" "$st_app" "$st_auto" "$APPS_DIR/EldenStatus.app + elden-refreshd + elden-npud"
+  st_app_auto="$(format_launchd_autostart_state "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" "$user_overrides" "org.elden.EldenStatus" "App:开" "App:关" "App:已禁用")"
+  st_daemon_auto="$(format_launchd_autostart_state "${SYSTEM_DAEMONS_DIR}/org.elden.refreshd.plist" "$sys_overrides" "org.elden.refreshd" "Daemon:开" "Daemon:关" "Daemon:已禁用")"
+  st_auto="${st_app_auto}/${st_daemon_auto}"
+  printf "%-10s %-14s %-12s %-20s %s\n" "status" "应用+系统级" "$st_app" "$st_auto" "$APPS_DIR/EldenStatus.app + elden-refreshd + elden-npud"
 
-  local kb_app="否" kb_auto="关"
+  local kb_app="否" kb_auto
   [ -d "$APPS_DIR/EldenKeyboard.app" ] && kb_app="是"
-  [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ] && kb_auto="开"
-  printf "%-10s %-14s %-12s %-18s %s\n" "keyboard" "应用级" "$kb_app" "$kb_auto" "$APPS_DIR/EldenKeyboard.app"
+  kb_auto="$(format_launchd_autostart_state "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" "$user_overrides" "org.elden.EldenKeyboard" "开" "关" "已禁用")"
+  printf "%-10s %-14s %-12s %-20s %s\n" "keyboard" "应用级" "$kb_app" "$kb_auto" "$APPS_DIR/EldenKeyboard.app"
 
-  local pk_bin="否" pk_auto="关"
+  local pk_bin="否" pk_auto
   [ -x /usr/local/libexec/elden-powerkey-sleep ] && pk_bin="是"
-  [ -f /Library/LaunchDaemons/org.elden.powerkey-sleep.plist ] && pk_auto="开(系统级)"
-  printf "%-10s %-14s %-12s %-18s %s\n" "powerkey" "系统级" "$pk_bin" "$pk_auto" "/usr/local/libexec/elden-powerkey-sleep"
+  pk_auto="$(format_launchd_autostart_state "${SYSTEM_DAEMONS_DIR}/org.elden.powerkey-sleep.plist" "$sys_overrides" "org.elden.powerkey-sleep" "开(系统级)" "关" "已禁用(系统级)")"
+  printf "%-10s %-14s %-12s %-20s %s\n" "powerkey" "系统级" "$pk_bin" "$pk_auto" "/usr/local/libexec/elden-powerkey-sleep"
 
   local ota_bin="否" ota_auto="关"
   [ -x /usr/local/bin/elden-ota ] && ota_bin="是"
-  if [ -f /Library/LaunchAgents/org.elden.boot-healthy.plist ]; then
-    ota_auto="开(elden一次性)"
-  elif [ -f /System/Library/LaunchAgents/org.erhai.boot-healthy.plist ] || [ -f /Library/LaunchAgents/org.erhai.boot-healthy.plist ]; then
-    ota_auto="系统内置(erhai)"
+  if [ -f "$AGENTS_DIR/org.elden.boot-healthy.plist" ]; then
+    ota_auto="$(format_launchd_autostart_state "$AGENTS_DIR/org.elden.boot-healthy.plist" "$user_overrides" "org.elden.boot-healthy" "开(elden一次性)" "关" "已禁用")"
   fi
-  printf "%-10s %-14s %-12s %-18s %s\n" "ota" "系统级CLI" "$ota_bin" "$ota_auto" "/usr/local/bin/elden-ota"
+  if [ -f "$SYSTEM_AGENTS_DIR/org.erhai.boot-healthy.plist" ] || [ -f "$AGENTS_DIR/org.erhai.boot-healthy.plist" ]; then
+    if ! launchd_label_is_disabled "$user_overrides" org.erhai.boot-healthy; then
+      ota_auto="系统内置(erhai)"
+    elif [ "$ota_auto" = 关 ]; then
+      ota_auto="已禁用"
+    fi
+  fi
+  printf "%-10s %-14s %-12s %-20s %s\n" "ota" "系统级CLI" "$ota_bin" "$ota_auto" "/usr/local/bin/elden-ota"
 
   local hap_bin="否"
   [ -x /usr/local/bin/elden-haptic ] && hap_bin="是"
-  printf "%-10s %-14s %-12s %-18s %s\n" "haptics" "系统级CLI" "$hap_bin" "无(纯CLI)" "/usr/local/bin/elden-haptic"
+  printf "%-10s %-14s %-12s %-20s %s\n" "haptics" "系统级CLI" "$hap_bin" "无(纯CLI)" "/usr/local/bin/elden-haptic"
 
-  local ul_bin="否" ul_auto="关"
+  local ul_bin="否" ul_auto
   [ -d /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle ] && ul_bin="是"
   if [ "$ul_bin" = "是" ] && [ -x "/Library/Application Support/org.elden.EldenUnlock/Face/elden-face" ]; then
     ul_bin="是(+人脸)"
   fi
-  [ -f /Library/LaunchDaemons/org.elden.unlockd.plist ] && ul_auto="Daemon:开"
-  printf "%-10s %-14s %-12s %-18s %s\n" "unlock" "强系统级" "$ul_bin" "$ul_auto" "/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle"
+  ul_auto="$(format_launchd_autostart_state "${SYSTEM_DAEMONS_DIR}/org.elden.unlockd.plist" "$sys_overrides" "org.elden.unlockd" "Daemon:开" "关" "Daemon:已禁用")"
+  printf "%-10s %-14s %-12s %-20s %s\n" "unlock" "强系统级" "$ul_bin" "$ul_auto" "/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle"
 
   if [ -x /opt/erhai/libexec/sm8750-rotated ]; then
     local locked_val
@@ -1274,7 +1426,7 @@ MENU
     5)
       read -r -p "输入 on(开启自启) 或 off(关闭自启): " sw
       [ "$sw" = "on" ] && ACTION="autostart-on" || ACTION="autostart-off"
-      read -r -p "输入工具代号（status,keyboard,powerkey,ota,unlock）: " ITEMS_ARG
+      read -r -p "输入工具代号（center,status,keyboard,refreshd,npud,powerkey,ota,unlock）: " ITEMS_ARG
       ;;
     6)
       ACTION="init-rotation"
@@ -1314,10 +1466,22 @@ if [ -z "$ITEMS_ARG" ]; then
   exit 2
 fi
 
+if [ "${#BATCH_ACTIONS[@]}" -eq 0 ]; then
+  BATCH_ACTIONS=("$ACTION")
+  BATCH_ITEMS=("$ITEMS_ARG")
+elif [ "$ACTION" != install ] && [ "$ACTION" != update ] && [ "$ACTION" != repair ]; then
+  echo "ERROR: 安装、修复和更新不能与其他操作混用。" >&2
+  exit 2
+fi
 ITEMS=()
-while IFS= read -r line; do
-  [ -n "$line" ] && ITEMS+=("$line")
-done < <(expand_items "$ITEMS_ARG")
+ACTIONS=()
+for index in "${!BATCH_ITEMS[@]}"; do
+  while IFS= read -r line; do
+    if [ "$line" = center ]; then CENTER_SELECTED=1; fi
+    ITEMS+=("$line")
+    ACTIONS+=("${BATCH_ACTIONS[$index]}")
+  done < <(expand_items "${BATCH_ITEMS[$index]}")
+done
 
 if [ "$ASSUME_YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ -t 0 ]; then
   echo "即将执行: $ACTION -> ${ITEMS[*]} (自启策略: $AUTOSTART_MODE)"
@@ -1328,9 +1492,11 @@ if [ "$ASSUME_YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ -t 0 ]; then
   fi
 fi
 
-for item in "${ITEMS[@]}"; do
+for index in "${!ITEMS[@]}"; do
+  item="${ITEMS[$index]}"
+  ACTION="${ACTIONS[$index]}"
   case "$ACTION" in
-    install|update)
+    install|repair|update)
       install_tool "$item"
       if [ "$item" != toolbox ] && [ "$item" != runtime ] && [ -f "$SCRIPT_DIR/components.json" ]; then
         run_root install -d -m 755 "$RECEIPTS"
@@ -1346,36 +1512,42 @@ for item in "${ITEMS[@]}"; do
   esac
 done
 
-if [ "$ACTION" = "install" ] || [ "$ACTION" = "update" ]; then
+if [ "$ACTION" = install ] || [ "$ACTION" = repair ] || [ "$ACTION" = update ]; then
   refresh_tcc_csreqs_after_install
 fi
 
-# Resolve the shared login agent once, after both tools are in place, including dry runs.
-if [ "$CENTER_INSTALLED_IN_RUN" -eq 1 ]; then
-  if [ "$ACTION" = install ]; then
-    if [ "$AUTOSTART_MODE" = "off" ]; then
-      echo "    [提示] 已跳过 EldenCenter 登录自启设置。"
-    else
-      write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
-      echo "    [提示] 已为 EldenCenter 开启登录自启（后台驻留菜单栏）。"
-    fi
-  elif [ "$ACTION" = update ]; then
-    if [ "$AUTOSTART_MODE" != "off" ] && [ ! -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && \
-       { [ "$AUTOSTART_MODE" = "on" ] || [ "$CENTER_FIRST_INSTALL" -eq 1 ] || [ "$LEGACY_AUTOSTART_PRESENT" -eq 1 ] || \
-         [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ]; }; then
-      write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
-      echo "    [提示] 已平滑迁移登录自启至 EldenCenter（后台驻留菜单栏）。"
-    elif [ "$CENTER_SELF_UPDATE_UI" -eq 1 ]; then
-      echo "    [就地更新] 保留当前 EldenCenter 管理窗口完成收尾，稍后重新打开应用即可加载新版进程。"
-    elif [ -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && [ "$DRY_RUN" -eq 0 ]; then
-      run_as_user launchctl kickstart -k "gui/${TARGET_UID}/org.elden.EldenCenter" 2>/dev/null || true
+# Only initialize login on first install or an enabled legacy migration.
+if [ -n "$CENTER_ACTION" ]; then
+  if [ "$KEEP_LEGACY_APPS" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
+    # A legacy toolbox can be the source of the embedded installer. Retire it only
+    # after copying all payloads and receipts. Limit termination to the old bundles.
+    for pair in "${legacy_apps[@]}"; do
+      app_name="${pair%%:*}"
+      if [ ! -d "$APPS_DIR/$app_name" ]; then continue; fi
+      pattern="^$(escape_ere "$APPS_DIR/$app_name")/Contents/"
+      if [ "$DRY_RUN" -eq 0 ]; then
+        if [ "$app_name" = EldenToolbox.app ] && run_as_user pgrep -f "$pattern" >/dev/null 2>&1; then
+          LEGACY_TOOLBOX_WAS_RUNNING=1
+        fi
+        run_as_user pkill -f "$pattern" 2>/dev/null || true
+      fi
+      run_root rm -rf "$APPS_DIR/$app_name"
+    done
+  fi
+  label=org.elden.EldenCenter
+  if [ "$AUTOSTART_MODE" != off ] && ! launchd_label_is_disabled "${login_overrides:-}" "$label"; then
+    if [ "$CENTER_ACTION" = install ] && { [ "$CENTER_FIRST_INSTALL" -eq 1 ] || [ "$AUTOSTART_MODE" = on ] ||
+         { [ "$LEGACY_AUTOSTART_PRESENT" -eq 1 ] && [ ! -f "$USER_AGENTS_DIR/$label.plist" ]; }; }; then
+      write_user_app_agent "$label" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
+    elif [ "$CENTER_SELF_UPDATE_UI" -eq 0 ] && [ -f "$USER_AGENTS_DIR/$label.plist" ] && launchctl print "gui/$TARGET_UID/$label" >/dev/null 2>&1; then
+      run_as_user launchctl kickstart -k "gui/$TARGET_UID/$label" || service_failed "$label"
     fi
   fi
   if [ "$LEGACY_TOOLBOX_WAS_RUNNING" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
     echo "    [窗口切换] 正在拉起全新的 EldenCenter 管理中心窗口..."
     run_as_user /usr/bin/open -a "$APPS_DIR/EldenCenter.app" >/dev/null 2>&1 || true
   fi
-  if [ "$CENTER_SELF_UPDATE_UI" -eq 0 ] && [ -n "$EXTERNAL_CENTER_SRC" ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
+  if [ "$CENTER_SELF_UPDATE_UI" -eq 0 ] && [ -n "$EXTERNAL_CENTER_SRC" ] && [ "${#SERVICE_FAILURES[@]}" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
     echo "    [防双开切换] 正在关闭临时目录旧进程并切到 /Applications/EldenCenter.app..."
     escaped_ext_src="$(escape_ere "$EXTERNAL_CENTER_SRC")"
     (
@@ -1385,18 +1557,18 @@ if [ "$CENTER_INSTALLED_IN_RUN" -eq 1 ]; then
       run_as_user /usr/bin/open -a "$APPS_DIR/EldenCenter.app" >/dev/null 2>&1 || true
     ) >/dev/null 2>&1 &
   fi
-elif [ "$ACTION" = install ] && { [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; }; then
-  if [ "$AUTOSTART_MODE" = "off" ]; then
-    echo "    [提示] 已跳过 EldenStatus 登录自启设置。"
-  elif [ "$STATUS_INSTALLED_IN_RUN" -eq 0 ] && [ ! -d "$APPS_DIR/EldenStatus.app" ]; then
-    echo "    [提示] 安装 EldenStatus 后可在自动息屏唤醒时切回触控锁屏。"
-  elif [ "$AUTOSTART_MODE" = "on" ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ] ||
-       [ -d /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle ]; then
+elif [ "$STATUS_NEW_INSTALL" -eq 1 ] && [ "$AUTOSTART_MODE" != off ]; then
+  login_overrides="$(launchctl print-disabled "gui/$TARGET_UID" 2>/dev/null || true)"
+  if ! launchd_label_is_disabled "$login_overrides" org.elden.EldenStatus &&
+       { [ "$AUTOSTART_MODE" = on ] || [ "$UNLOCK_NEW_INSTALL" -eq 1 ] ||
+         [ -d /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle ]; }; then
     write_user_app_agent "org.elden.EldenStatus" "$APPS_DIR/EldenStatus.app/Contents/MacOS/EldenStatus"
-    echo "    [提示] 已为 EldenStatus 开启登录自启。"
-  else
-    echo "    [提示] 如需登录时显示菜单栏，请运行 --autostart-on status。"
   fi
+fi
+
+if [ "${#SERVICE_FAILURES[@]}" -gt 0 ]; then
+  echo "服务未就绪：${SERVICE_FAILURES[*]}。请在「登录项与扩展」允许后台运行后回到组件页重试。" >&2
+  exit 3
 fi
 
 echo "DONE ✅ 操作完成 ($ACTION: ${ITEMS[*]})"

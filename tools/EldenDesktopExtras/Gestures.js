@@ -267,6 +267,7 @@ ObjC.registerSubclass({name:"Y700GestureActions",superclass:"NSObject",methods:{
     "restore:":method(function(){
         gestureSave(function(doc){ doc.gesture.items = core.defaults().gesture.items })
     }),
+    "reopen:":method(reopen),
     "active:":method(function(){ gestureSync(); updateScale() }),
     "screen:":method(updateScale),
     "scale:":method(function(sender){ requestScale(Number(sender.tag)) }),
@@ -286,6 +287,10 @@ ObjC.registerSubclass({name:"Y700GestureActions",superclass:"NSObject",methods:{
 function run() {
     var app = $.NSApplication.sharedApplication
     gestureController = $.Y700GestureActions.alloc.init
+    if (typeof eldenRole !== "undefined") {
+        $.NSDistributedNotificationCenter.defaultCenter.addObserverSelectorNameObject(
+            gestureController, "reopen:", $("org.elden.desktop.reopen.gestures"), $())
+    }
     var screen = $.NSScreen.mainScreen
     if (!screen || screen.isNil()) screen = $.NSScreen.screens.firstObject
     var visible = screen && !screen.isNil() ? screen.visibleFrame : $.NSMakeRect(0,0,430,700)

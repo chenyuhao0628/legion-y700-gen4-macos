@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sys
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -98,13 +99,55 @@ class TestPackEldenpack(unittest.TestCase):
             with self.assertRaises(pack_eldenpack.PackValidationError):
                 pack_eldenpack.validate_package_dir(d_caps)
 
+    def test_pitfall176_community_store_contract(self):
+        import create_plugin_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "frost"
+            create_plugin_repo.create("Community/Frost", repo)
+            self.assertTrue((repo / ".github/workflows/release.yml").is_file())
+            args = [sys.executable, "pack_eldenpack.py", "plugin", "--github", "Community/Frost", "--tag", "v1.0.0"]
+            subprocess.run(args, cwd=repo, check=True, capture_output=True)
+            index = json.loads((repo / "dist/elden-plugin.json").read_text())
+            self.assertEqual(index["id"], "io.github.community.frost")
+            self.assertEqual(index["sha256"], hashlib.sha256((repo / "dist/plugin.eldenpack").read_bytes()).hexdigest())
+            self.assertEqual(index["download_url"], "https://github.com/Community/Frost/releases/download/v1.0.0/plugin.eldenpack")
+            for owner, tag in [("Other/Frost", "v1.0.0"), ("Community/Frost", "v1.0.1")]:
+                result = subprocess.run([*args[:4], owner, "--tag", tag], cwd=repo, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+            plugin = repo / "plugin"
+            manifest_path = plugin / "manifest.json"
+            original = json.loads(manifest_path.read_text())
+            for override in ({"id": "ORG.ELDEN.BUILTIN.bad"}, {"id": "io.github.other.frost"},
+                             {"min_host_version": 3}, {"api_version": True}):
+                manifest_path.write_text(json.dumps(original | override))
+                with self.assertRaises(pack_eldenpack.PackValidationError):
+                    pack_eldenpack.validate_package_dir(plugin)
+            code = dict(id=index["id"], name="Demo", version="1", entrypoint="main")
+            (plugin / "main").touch()
+            for fields in ({}, {"kind": "extension", "slot": "center.page", "api_version": 2},
+                           {"kind": "widget", "slot": "menubar.widget", "api_version": 2}):
+                manifest_path.write_text(json.dumps(code | fields))
+                pack_eldenpack.validate_package_dir(plugin)
+            for cap in ("input.secure_field", "input.pointer_event", "input.key_event", "ime.compose", "unknown"):
+                manifest_path.write_text(json.dumps(code | {"capabilities": [cap]}))
+                with self.assertRaises(pack_eldenpack.PackValidationError):
+                    pack_eldenpack.validate_package_dir(plugin)
+
     def test_official_registry_json_valid(self):
         reg_path = REPO_ROOT / "registry/plugins-v2.json"
         data = json.loads(reg_path.read_text(encoding="utf-8"))
         self.assertEqual(data["schema_version"], 2)
-        self.assertGreaterEqual(len(data["items"]), 3)
+        ids = [item["id"] for item in data["items"]]
+        self.assertTrue(ids)
+        self.assertEqual(len(ids), len(set(ids)))
         for item in data["items"]:
-            self.assertTrue(item["download_url"].startswith("https://"))
+            self.assertNotIn(".example.", item["id"])
+            self.assertRegex(item["sha256"], r"^[0-9a-f]{64}$")
+            repository = item["id"].removeprefix("io.github.").replace(".", "/", 1)
+            self.assertEqual(item["download_url"],
+                             f"https://github.com/{repository}/releases/download/v{item['version']}/plugin.eldenpack")
 
 
 if __name__ == "__main__":

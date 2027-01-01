@@ -542,6 +542,8 @@ inline void terminateRootAssistiveControl() {
 }
 
 inline void suppressLoginWindowAssistiveKeyboard() {
+    // All callers, including delayed callbacks, must confirm the active login mechanism first.
+    if (!isAuthDbEnabled()) return;
     // Kill first (SIGKILL) so Assistive Control cannot write virtualKeyboardOnOff=1 back on exit.
     terminateRootAssistiveControl();
 
@@ -634,14 +636,16 @@ inline bool enableAuthDb(std::string &errMsg) {
             errMsg = "security authorizationdb write system.login.console failed";
             return false;
         }
+        if (!isAuthDbEnabled()) {
+            errMsg = "Touch login is not active after updating system.login.console";
+            return false;
+        }
         setAutoLogin(false);
         (void)runTask(@"/usr/bin/defaults",
                       @[@"delete", @"/Library/Preferences/com.apple.loginwindow", @"autoLoginUserScreenLocked"],
                       nil, nil);
-        suppressLoginWindowAssistiveKeyboard();
-        const bool enabled = isAuthDbEnabled();
-        if (enabled) (void)notify_post(kNotifyAuthDbChanged);
-        return enabled;
+        (void)notify_post(kNotifyAuthDbChanged);
+        return true;
     }
 }
 

@@ -83,6 +83,20 @@ var workspace = $.NSWorkspace.sharedWorkspace
 var files = $.NSFileManager.defaultManager
 var home = ObjC.unwrap($.NSHomeDirectory())
 var root = home + "/Library/Application Support/EldenDesktopExtras/"
+var desktopRole = typeof eldenRole === "undefined" ? "" : eldenRole
+function openDesktopPlugin(role) {
+    var id = "io.github.chenyuhao0628.elden-desktop-" + role
+    var runtime = home + "/Library/Application Support/Elden/plugin_runtime.json"
+    try {
+        var state = JSON.parse(ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(runtime,4,$())))
+        if (state.plugins[id] && state.plugins[id].state === "running") {
+            $.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately(
+                $("org.elden.PluginSupervisor.openPanel"), $(id), $.NSDictionary.dictionary, true)
+            return true
+        }
+    } catch (error) {}
+    return false
+}
 
 function locked() {
     try {
@@ -359,7 +373,7 @@ function buildMenu() {
     item("显示桌面","goDesktop:","macwindow")
     item("应用库","library:","square.grid.2x2")
     item("窗口控制","corners:","macwindow")
-    item("自动全屏","fullMode:","arrow.up.left.and.arrow.down.right").state=1
+    if (!desktopRole) item("自动全屏","fullMode:","arrow.up.left.and.arrow.down.right").state=1
     item("文字光标唤起键盘","inputMode:","keyboard").state=1
     item("手势与窗口","controls:","rectangle.split.2x1")
     item("手势设置…","gestureSettings:","hand.draw")
@@ -375,6 +389,11 @@ function buildMenu() {
 
 function openColors() {
     if (sleeping || locked()) return
+    if (desktopRole) {
+        if (!openDesktopPlugin("color") && !openDesktopPlugin("display"))
+            workspace.openURL($.NSURL.URLWithString("x-apple.systempreferences:com.apple.Displays-Settings.extension"))
+        return
+    }
     var path = home + "/Library/Application Support/EldenDesktopExtras/Y700 色彩面板.app"
     if (files.fileExistsAtPath(path)) openPath(path)
 }
@@ -724,7 +743,8 @@ var dock = (function(){
 })()
 
 function tabletScreen(){
-    var screen=panel.screen
+    // The standalone library has no gesture strip panel.
+    var screen = panel && panel.screen
     return screen && (!screen.isNil || !screen.isNil()) ? screen : $.NSScreen.screens.firstObject
 }
 function switchHeight(){
@@ -935,8 +955,10 @@ var library=(function(){
                 else if(dir==="/Applications" && files.fileExistsAtPath(path+"/"+name+".app")) paths.push(path+"/"+name+".app")
             })
         })
-        paths.push(home+"/Library/Application Support/EldenDesktopExtras/Y700 色彩面板.app")
-        paths.push(root+"Y700 手势.app")
+        if (!desktopRole) {
+            paths.push(root+"Y700 色彩面板.app")
+            paths.push(root+"Y700 手势.app")
+        }
         var result=[]
         favorites.concat(paths).forEach(function(path){
             if(!path || seen[path] || paths.indexOf(path)===-1 || !files.fileExistsAtPath(path)) return
@@ -1105,6 +1127,11 @@ var library=(function(){
     function open(){
         if (sleeping || locked()) return
         var touch = gesturePrefs().libraryTouch
+        if (desktopRole === "strip") {
+            if (touch && openDesktopPlugin("library")) return
+            return openPath("/System/Applications/Apps.app")
+        }
+        if (desktopRole === "library") touch = true
         if (visible()) {
             close()
             if (touch) return
@@ -1980,8 +2007,10 @@ function frontChanged(notification) {
         if (notification && Number(app.activationPolicy)===0) {
             library.close()
             corners.close()
-            windowTools.activate(app)
-            stageFit.activate()
+            if (!desktopRole) {
+                windowTools.activate(app)
+                stageFit.activate()
+            }
         }
     }
     if (!secure && app && Number(app.activationPolicy) === 0) {
@@ -2146,7 +2175,9 @@ ObjC.registerSubclass({
         "scale225:":method(function(){ stage.requestScale(1) }),
         "scale250:":method(function(){ stage.requestScale(2) }),
         "gestureSettings:":method(function(){
-            if (!locked() && !sleeping) openPath(home + "/Library/Application Support/EldenDesktopExtras/Y700 手势.app")
+            if (locked() || sleeping) return
+            if (desktopRole) openDesktopPlugin("gestures")
+            else openPath(root + "Y700 手势.app")
         }),
         "gestureSync:":method(checkGestureSettings),
         "stageFit:":method(stageFit.attempt),
@@ -2229,6 +2260,17 @@ ObjC.registerSubclass({
 function run() {
     var app = $.NSApplication.sharedApplication
     app.setActivationPolicy(1)
+    if (desktopRole === "library") {
+        strip = $.Y700StripView.alloc.initWithFrame($.NSMakeRect(0,0,1,1))
+        var distributed = $.NSDistributedNotificationCenter.defaultCenter
+        distributed.addObserverSelectorNameObject(strip,"library:",$("org.elden.desktop.reopen.library"),$())
+        distributed.addObserverSelectorNameObject(strip,"closeLibrary:",$("com.apple.screenIsLocked"),$())
+        var notifications = workspace.notificationCenter
+        notifications.addObserverSelectorNameObject(strip,"closeLibrary:",$.NSWorkspaceScreensDidSleepNotification,$())
+        notifications.addObserverSelectorNameObject(strip,"closeLibrary:",$.NSWorkspaceActiveSpaceDidChangeNotification,$())
+        library.open()
+        return
+    }
     var bounds = $.NSMakeRect(0, 0, 320, 20)
     panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(bounds, 128, 2, false)
     panel.opaque = false
@@ -2239,6 +2281,10 @@ function run() {
     strip = $.Y700StripView.alloc.initWithFrame(bounds)
     buildHandle()
     buildMenu()
+    if (desktopRole) {
+        $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(
+            strip, "sleep:", $.NSApplicationWillTerminateNotification, $())
+    }
     gestureWatch = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(
         1,strip,"gestureSync:",null,true)
     $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(strip, "changed:",

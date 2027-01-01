@@ -5,6 +5,34 @@ import CryptoKit
 
 @main
 struct TestEldenToolbox {
+    static func testBootDiagnostics() throws {
+        let systemAgent = "/System/Library/LaunchAgents/org.erhai.boot-healthy.plist"
+        let disabled = #""org.erhai.boot-healthy" => disabled"#
+        precondition(ToolboxScanner.bootAgentState(overrides: "", exists: { $0 == systemAgent }) == .enabled)
+        precondition(ToolboxScanner.bootAgentState(overrides: disabled, exists: { $0 == systemAgent }) == .disabled)
+        precondition(ToolboxScanner.bootAgentState(overrides: "", exists: { _ in false }) == .missing)
+        precondition(ToolboxScanner.bootAgentState(overrides: "", exists: { $0.hasSuffix(".no-autostart") }) == .disabled)
+
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let (rc, output) = ToolboxScanner.runCapture("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])
+        let boot = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        precondition(rc == 0 && !boot.isEmpty)
+        func check(_ session: String, _ phase: String) throws -> String? {
+            let record: [String: Any] = ["boot_session_uuid": session, "status": phase, "pending_reboot": true]
+            try JSONSerialization.data(withJSONObject: record).write(to: marker)
+            return ToolboxScanner.secureTokenStatusThisBoot(markerPath: marker.path)
+        }
+        let stale = try check("previous", "healthy")
+        precondition(stale == nil && !ToolboxScanner.isIdentityAutoHealedThisBoot(markerPath: marker.path))
+        let pending = try check(boot, "pending_login")
+        precondition(pending == "等待重新登录后复核" && ToolboxScanner.isIdentityAutoHealedThisBoot(markerPath: marker.path))
+        let failed = try check(boot, "failed")
+        precondition(failed?.contains("失败") == true)
+        let healthy = try check(boot, "healthy")
+        precondition(healthy == "已通过卷所有者核验")
+    }
+
     static func testAutostart() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let plist = folder.appendingPathComponent("fixture.plist")
@@ -119,6 +147,34 @@ struct TestEldenToolbox {
             hostedByCenter: true, runningBundlePath: "/Applications/EldenCenter.app",
             centerInstalled: true, centerBinaryUid: 0, centerBinaryMode: 0o755
         ) == nil)
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/Applications/EldenCenter.app",
+            centerInstalled: true, centerBinaryUid: 0, centerBinaryMode: 0o755,
+            centerReceiptExists: false, refreshdExists: false
+        ) == .factoryPreinstalledUninitialized)
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/Applications/EldenCenter.app",
+            centerInstalled: true, centerBinaryUid: 0, centerBinaryMode: 0o755,
+            centerReceiptExists: true, refreshdExists: false
+        ) == nil)
+        for service in SystemDaemon.allCases {
+            precondition(ToolboxScanner.autostartOnCommand(script: "/kit", service: service)
+                == "/bin/bash '/kit' --yes --autostart-on \(service.installerItem)")
+            let job = "state = running\nprogram = \(service.program)"
+            let disabled = "\"\(service.rawValue)\" => disabled"
+            precondition(service.health(overrides: "", status: 0, output: job,
+                                        plistExists: true, optedOut: false) == .running)
+            precondition(service.health(overrides: disabled, status: 0, output: job,
+                                        plistExists: true, optedOut: false) == .disabled)
+            precondition(service.health(overrides: "", status: 113, output: "",
+                                        plistExists: false, optedOut: true) == .disabled)
+            precondition(service.health(overrides: "", status: 113, output: "",
+                                        plistExists: false, optedOut: false) == .unregistered)
+            precondition(service.health(overrides: "", status: 0, output: "state = waiting\n" + job,
+                                        plistExists: true, optedOut: false) == .stopped)
+            precondition(service.health(overrides: "", status: 0, output: "program = /legacy\n" + job,
+                                        plistExists: true, optedOut: false) == .wrongProgram)
+        }
     }
 
     static func testReleasePagination() async throws {
@@ -370,12 +426,46 @@ struct TestEldenToolbox {
             hostedByCenter: false, centerZipDigest: nil, bundledHasCenter: true, codes: [.status, .ota], uninstall: false, aligning: true))
         precondition(!ComponentPackage.shouldUseUnifiedCenter(
             hostedByCenter: true, centerZipDigest: fakeDigest, codes: [.status], uninstall: true, aligning: false))
-        precondition(!ComponentPackage.isUpdateAction(
-            aligning: true, firstInstalled: true, migratingFromLegacy: true, centerInstalledOnDisk: false))
-        precondition(ComponentPackage.isUpdateAction(
-            aligning: true, firstInstalled: true, migratingFromLegacy: true, centerInstalledOnDisk: true))
-        precondition(ComponentPackage.isUpdateAction(
-            aligning: true, firstInstalled: false, migratingFromLegacy: false, centerInstalledOnDisk: false))
+        let installer = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: installer) }
+        try "--install|--repair|--update)".write(to: installer, atomically: true, encoding: .utf8)
+        let prefix = "/bin/bash '\(installer.path)' --yes"
+        func planned(_ tools: [ToolRecord], initialize: Bool = false) throws -> String {
+            try ComponentPackage.planShellCommand(script: installer.path, tools: tools, uninstall: false,
+                                                 unifiedCenter: true, initializeCenter: initialize)
+        }
+        let factory = [row(.toolbox, catalog: target), row(.status, catalog: target, damaged: true),
+                       row(.keyboard, catalog: target), row(.unlock, installed: false),
+                       row(.powerkey, installed: false), row(.ota, catalog: target),
+                       row(.haptics, installed: false)]
+        let first = AlignmentPlan(factory, target: target, initializeCenter: true)
+        precondition(first.changes.map(\.code) == [.status, .unlock, .powerkey, .haptics])
+        let firstCmd = try planned(first.changes, initialize: true)
+        precondition(firstCmd == prefix + " --install unlock,powerkey,haptics,center")
+        var initialized = factory
+        initialized[1].needsRepair = false
+        initialized[5].installed = false
+        precondition(AlignmentPlan(initialized, target: target, centerInstalled: true).changes.isEmpty)
+        var status = initialized[1]
+        status.services = [.refresh: .disabled, .npu: .disabled]
+        precondition(target.status(for: status) == .current && status.verificationError == nil)
+        status.services[.npu] = .unregistered
+        precondition(target.status(for: status) == .repair && status.verificationError != nil)
+        let repair = try planned([status, row(.toolbox, catalog: rebuilt)])
+        precondition(repair == prefix + " --repair center")
+        status.services[.npu] = .stopped
+        precondition(status.verificationError?.contains("NPU") == true)
+        let mixed = try planned([row(.ota, installed: false), row(.unlock, damaged: true),
+                                 row(.toolbox, catalog: rebuilt)])
+        precondition(mixed == prefix + " --install ota --repair unlock --update center")
+        let updated = try planned([row(.ota, catalog: rebuilt), row(.toolbox, catalog: rebuilt)])
+        precondition(updated == prefix + " --update ota,center")
+        let repairLast = try planned([status, row(.ota, catalog: rebuilt), row(.powerkey, installed: false)])
+        precondition(repairLast == prefix + " --install powerkey --update ota --repair center")
+        try "--repair-services)".write(to: installer, atomically: true, encoding: .utf8)
+        precondition((try? planned([status])) == nil)
+        let oldUpdate = try planned([row(.ota, catalog: rebuilt)])
+        precondition(oldUpdate == prefix + " --update ota")
         records[1].catalog = target
         let retry = AlignmentPlan(records, target: target)
         precondition(retry.changes.map(\.code) == [.keyboard, .ota, .toolbox])
@@ -516,6 +606,7 @@ struct TestEldenToolbox {
 
     @MainActor
     static func main() async throws {
+        try testBootDiagnostics()
         try await testDeviceConnect()
         try await testDownloads()
         try await testReleasePagination()
@@ -568,6 +659,10 @@ struct TestEldenToolbox {
             )
         )
 
+        var oldKernel = snap.system
+        precondition(oldKernel.powerkeyStatus == "需更新系统并重启")
+        oldKernel.powerkeyProtocol = 2
+        precondition(oldKernel.powerkeyStatus == "已就绪")
         let byId = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
         precondition(byId["kb_accessibility"]?.status == .missing)
         precondition(byId["kb_accessibility"]?.target == .keyboardRequestAccessibility)
@@ -613,6 +708,28 @@ struct TestEldenToolbox {
         let cleanItems = PermissionEvaluator.evaluate(clean)
         precondition(cleanItems.allSatisfy { $0.status == .granted })
 
+        // 3b. Three-state daemon diagnostics (Pitfall #172: missing plist vs disabled vs BTM stalled)
+        var missingPlistInput = clean
+        missingPlistInput.unlockDaemonRunning = false
+        missingPlistInput.unlockDaemonPlistExists = false
+        missingPlistInput.missingDaemonPlistLabels = ["elden-unlockd", "elden-refreshd"]
+        let missingMap = Dictionary(uniqueKeysWithValues: PermissionEvaluator.evaluate(missingPlistInput).map { ($0.id, $0) })
+        precondition(missingMap["unlock_authdb"]?.status == .missing)
+        precondition(missingMap["unlock_authdb"]?.target == .toolsPage)
+        precondition(missingMap["btm_login_items"]?.status == .missing)
+        precondition(missingMap["btm_login_items"]?.target == .toolsPage)
+
+        var disabledDaemonInput = clean
+        disabledDaemonInput.unlockDaemonRunning = false
+        disabledDaemonInput.unlockDaemonPlistExists = true
+        disabledDaemonInput.unlockDaemonDisabled = true
+        disabledDaemonInput.disabledDaemonLabels = ["elden-unlockd"]
+        let disabledMap = Dictionary(uniqueKeysWithValues: PermissionEvaluator.evaluate(disabledDaemonInput).map { ($0.id, $0) })
+        precondition(disabledMap["unlock_authdb"]?.status == .optional)
+        precondition(disabledMap["unlock_authdb"]?.target == .enableDaemon(.unlock))
+        precondition(disabledMap["btm_login_items"]?.status == .optional)
+        precondition(disabledMap["btm_login_items"]?.target == .toolsPage)
+
         // 4. DeviceIdentityInspector (Pitfall #158 zero-root detection)
         precondition(DeviceIdentityInspector.evaluate(espLeaseReady: false, platformExpertOutput: "") == .notApplicable)
         let validPe = """
@@ -642,6 +759,12 @@ struct TestEldenToolbox {
 
         let cancelDiag = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "execution error: User canceled. (-128)", currentSource: .official, stagedReady: true)
         precondition(cancelDiag.primaryAction == .retryApplyOnly)
+        let scanCancel = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "用户已取消读取本机装机记录的授权。", currentSource: .direct, stagedReady: false)
+        precondition(scanCancel.title.contains("取消") && scanCancel.primaryAction == .retryFull)
+        let scanError = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "读取启动分区失败（export-scan）：diskutil timed out", currentSource: .direct, stagedReady: false)
+        precondition(scanError.title == "未能读取本机装机记录" && scanError.primaryAction == .retryFull)
+        let oldScan = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "Command ['sudo', '/usr/local/bin/elden-ota', 'export-scan', 'tmp'] returned non-zero exit status 1.", currentSource: .direct, stagedReady: false)
+        precondition(oldScan.suggestion.contains("机内 OTA 更新工具"))
         let netDiag = OtaErrorDiagnosis.diagnose(exitCode: 69, rawMessage: "official: timed out", currentSource: .official, stagedReady: false)
         precondition(netDiag.primaryAction == .switchMirror(.direct))
         let battDiag = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "\u{001B}[31mERROR: battery 32% < 50%\u{001B}[0m", currentSource: .direct, stagedReady: true)
@@ -681,11 +804,80 @@ struct TestEldenToolbox {
         if let repoRoot = repoCandidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("registry/plugins-v2.json").path) }) {
             let regData = try Data(contentsOf: repoRoot.appendingPathComponent("registry/plugins-v2.json"))
             let catalog = try JSONDecoder().decode(EldenStoreCatalog.self, from: regData)
-            precondition(catalog.schemaVersion == 2 && catalog.items.count >= 5)
+            precondition(catalog.schemaVersion == 2 && !catalog.items.isEmpty)
 
             let emptyDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-tb-empty-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: emptyDir) }
+            precondition(catalog.items.allSatisfy(PluginStore.valid))
+            precondition(!catalog.items.contains { $0.id.hasPrefix("com.elden.example.") })
+            let generated = emptyDir.appendingPathComponent("generated")
+            let creator = Process()
+            creator.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            creator.arguments = ["python3", "scripts/create_plugin_repo.py", "Community/Frost", generated.path]
+            creator.currentDirectoryURL = repoRoot
+            try creator.run()
+            creator.waitUntilExit()
+            precondition(creator.terminationStatus == 0)
+            let packer = Process()
+            packer.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            packer.arguments = ["python3", "pack_eldenpack.py", "plugin", "--github", "Community/Frost", "--tag", "v1.0.0"]
+            packer.currentDirectoryURL = generated
+            packer.standardOutput = FileHandle.nullDevice
+            try packer.run()
+            packer.waitUntilExit()
+            precondition(packer.terminationStatus == 0)
+            let metadata = try Data(contentsOf: generated.appendingPathComponent("dist/elden-plugin.json"))
+            let search = Data(#"{"incomplete_results":false,"total_count":2,"items":[{"full_name":"Community/Frost"},{"full_name":"Other/Frost"}]}"#.utf8)
+            let cache = emptyDir.appendingPathComponent("cache")
+            let discovery = PluginStore(cacheDir: cache) { url in
+                if url.host == "api.github.com" {
+                    precondition(url.absoluteString.contains("elden-plugin"))
+                    return search
+                }
+                if url.host == "github.com" {
+                    precondition(url.path.hasSuffix("/releases/latest/download/elden-plugin.json"))
+                    return metadata
+                }
+                return regData
+            }
+            var onlyOfficial = feedStore
+            onlyOfficial.discoverGitHub = false
+            let fallbackStore = PluginStore(cacheDir: cache) { url in
+                if url.host == "elden.0v0.live" { return Data("invalid".utf8) }
+                precondition(url.absoluteString == EldenPluginFeedStore.officialFeedURL)
+                return regData
+            }
+            let fallbackResult = await fallbackStore.load(onlyOfficial, force: true)
+            precondition(fallbackResult.listings.count == catalog.items.count)
+            let results = await discovery.load(feedStore, force: true)
+            precondition(results.failures.isEmpty && results.listings.count == catalog.items.count + 1)
+            let frost = results.listings.last!
+            precondition(frost.feedName == "Community/Frost" && frost.id == "io.github.community.frost")
+            let pluginRoot = emptyDir.appendingPathComponent("Plugins")
+            let installed = try EldenPackInstaller.install(packURL: generated.appendingPathComponent("dist/plugin.eldenpack"),
+                                                            destinationDir: pluginRoot, listing: frost.item).get()
+            precondition(installed.pluginId == frost.id && installed.slot == .keyboardTheme)
+            var noGitHub = feedStore
+            noGitHub.discoverGitHub = false
+            let offline = PluginStore(cacheDir: cache) { _ in throw PluginStore.FetchError.rateLimited }
+            let retained = await offline.load(feedStore, force: true)
+            precondition(retained.failures.count == 2 && retained.listings.map(\.id) == results.listings.map(\.id))
+            let optedOut = await offline.load(noGitHub, force: false)
+            precondition(optedOut.failures.isEmpty && optedOut.listings.count == catalog.items.count)
+            let legacy = try JSONDecoder().decode(EldenPluginFeedStore.self, from: Data(#"{"version":2,"feeds":[]}"#.utf8))
+            precondition(legacy.githubEnabled)
+            let discovered = EldenPluginDiscovery.discoverAll(builtinDir: cache, adminDir: cache, userDir: pluginRoot)
+            let theme = discovered.first!
+            var disabled = EldenPluginTrustStore()
+            disabled.setEnabled(theme, enabled: false)
+            let trust = emptyDir.appendingPathComponent("plugin_state.json")
+            try disabled.save(to: trust)
+            precondition(EldenPluginDiscovery.enabledPacks(builtinDir: cache, adminDir: cache, userDir: pluginRoot).isEmpty)
+            try EldenPackInstaller.uninstall(theme, directory: pluginRoot, trustURL: trust,
+                                             slotURL: emptyDir.appendingPathComponent("slot_state.json"))
+            precondition(EldenPluginTrustStore.load(from: trust).records.isEmpty)
+            print("PASS: generated GitHub template, topic discovery, repository binding, cache, install, disable and removal")
             var totalBuiltinPacks = 0
             for group in ["keyboard-packs", "center-packs", "overlay-packs", "trackpad-packs", "lockscreen-packs", "automation-packs"] {
                 let gDir = repoRoot.appendingPathComponent("plugins/builtin/\(group)", isDirectory: true)

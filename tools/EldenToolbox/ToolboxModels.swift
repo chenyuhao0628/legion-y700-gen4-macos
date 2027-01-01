@@ -114,6 +114,65 @@ enum ToolCode: String, CaseIterable, Identifiable {
     }
 }
 
+enum SystemDaemon: String, CaseIterable, Sendable {
+    case refresh = "org.elden.refreshd"
+    case npu = "org.elden.npud"
+    case powerKey = "org.elden.powerkey-sleep"
+    case unlock = "org.elden.unlockd"
+
+    var installerItem: String {
+        switch self {
+        case .refresh: return "refreshd"
+        case .npu: return "npud"
+        case .powerKey: return "powerkey"
+        case .unlock: return "unlock"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .refresh: return "刷新率"
+        case .npu: return "NPU"
+        case .powerKey: return "电源键"
+        case .unlock: return "解锁"
+        }
+    }
+
+    var program: String {
+        switch self {
+        case .refresh: return "/usr/local/bin/elden-refreshd"
+        case .npu: return "/usr/local/bin/elden-npud"
+        case .powerKey: return "/usr/local/libexec/elden-powerkey-sleep"
+        case .unlock: return "/Library/Application Support/org.elden.EldenUnlock/elden-unlockd"
+        }
+    }
+
+    enum Health: String, Sendable {
+        case running = "运行中"
+        case disabled = "已停用"
+        case unregistered = "缺少启动配置"
+        case unloaded = "未加载"
+        case stopped = "已加载，未运行"
+        case wrongProgram = "加载路径过期"
+        case noReply = "服务无响应"
+
+        var needsRepair: Bool { self != .running && self != .disabled }
+    }
+
+    func health(overrides: String, status: Int32, output: String, plistExists: Bool, optedOut: Bool) -> Health {
+        if optedOut && !plistExists || ToolboxScanner.agentDisabled(rawValue, overrides: overrides) {
+            return .disabled
+        }
+        guard plistExists else { return .unregistered }
+        guard status == 0 else { return .unloaded }
+        let fields = output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard fields.first(where: { $0.hasPrefix("program = ") }) == "program = \(program)" else {
+            return .wrongProgram
+        }
+        return fields.first(where: { $0.hasPrefix("state = ") }) == "state = running" ? .running : .stopped
+    }
+}
+
 struct ToolRecord: Identifiable, Sendable {
     var id: String { code.rawValue }
     let code: ToolCode
@@ -126,6 +185,24 @@ struct ToolRecord: Identifiable, Sendable {
     var needsRepair = false
     var catalog: ComponentCatalog?
     var autostartManagedByHost = false
+    var services: [SystemDaemon: SystemDaemon.Health] = [:]
+    var bootAgentMissing = false
+    var bootAgentDisabled = false
+
+    var requiresRepair: Bool {
+        needsRepair || bootAgentMissing || services.values.contains(where: \.needsRepair)
+    }
+
+    var verificationError: String? {
+        if !installed || needsRepair { return "\(code.displayName) 文件仍不完整。" }
+        if bootAgentMissing { return "启动健康检查尚未注册。" }
+        let failures = SystemDaemon.allCases.compactMap { service -> String? in
+            guard let health = services[service], health.needsRepair else { return nil }
+            return "\(service.displayName)服务\(health.rawValue)"
+        }
+        guard !failures.isEmpty else { return nil }
+        return "文件已安装，" + failures.joined(separator: "、") + "。请在「登录项与扩展」允许后台运行后重试。"
+    }
 }
 
 enum PermissionStatus: String, Sendable, Equatable {
@@ -176,6 +253,8 @@ enum SettingsTarget: Equatable, Sendable {
     case loginItems
     case unlockApp
     case keyboardRequestAccessibility
+    case toolsPage
+    case enableDaemon(SystemDaemon)
 
     var systemSettingsURLString: String? {
         switch self {
@@ -189,7 +268,7 @@ enum SettingsTarget: Equatable, Sendable {
             return "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
         case .loginItems:
             return "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
-        case .unlockApp:
+        case .unlockApp, .toolsPage, .enableDaemon:
             return nil
         }
     }
@@ -202,6 +281,8 @@ enum SettingsTarget: Equatable, Sendable {
         case .camera: return "去授权"
         case .loginItems: return "去开启"
         case .unlockApp: return "去设置"
+        case .toolsPage: return "去修复"
+        case .enableDaemon: return "开启服务"
         }
     }
 }
@@ -310,6 +391,7 @@ enum DeviceIdentityInspector {
 enum CenterInstallIssue: Equatable, Sendable {
     case runningOutsideApplications(path: String)
     case manuallyDraggedNotRootOwned
+    case factoryPreinstalledUninitialized
 }
 
 struct SystemHealthSnapshot: Sendable {
@@ -322,11 +404,21 @@ struct SystemHealthSnapshot: Sendable {
     let toolkitScriptPath: String?
     let blackboxScriptPath: String?
     let restoreAuthDbPath: String?
+    var powerkeyProtocol = 0
+    var secureTokenStatus: String?
     var deviceIdentity: DeviceIdentityStatus = .notApplicable
     var identityAutoHealedPendingReboot: Bool = false
     var ensureIdentityOtaPath: String? = nil
     var runningBundlePath: String = "/Applications/EldenCenter.app"
     var centerInstallIssue: CenterInstallIssue? = nil
+    var initializeCenter = false
+
+    var powerkeyStatus: String {
+        if powerkeyProtocol != 2 {
+            return espLeaseReady ? "需更新系统并重启" : "未检测到支持的驱动"
+        }
+        return powerkeyDeferMs > 0 ? "已就绪" : "电源键服务未启用"
+    }
 }
 
 struct LegacyResidueInfo: Sendable, Equatable {
@@ -390,6 +482,24 @@ struct ToolboxSnapshot: Sendable {
     var installedCount: Int { tools.filter(\.installed).count }
     var runningCount: Int { tools.filter(\.running).count }
 
+    func verificationError(for changed: [ToolRecord], uninstall: Bool = false, target: ComponentCatalog? = nil) -> String? {
+        var codes = Set(changed.map(\.code))
+        if legacyResidue.unifiedCenterInstalled && !uninstall && !codes.isDisjoint(with: [.toolbox, .keyboard]) {
+            codes.insert(.status)
+        }
+        for tool in tools where codes.contains(tool.code) {
+            if uninstall {
+                if tool.installed { return "\(tool.code.displayName) 仍在系统中。" }
+                continue
+            }
+            if let error = tool.verificationError { return error }
+            if let target, target.status(for: tool).action != nil {
+                return "\(tool.code.displayName) 的版本仍未对齐，请刷新后重试。"
+            }
+        }
+        return nil
+    }
+
     var actionRequiredPermissions: [PermissionItem] {
         permissions.filter { $0.status.needsAttention }.sorted(by: PermissionEvaluator.sortOrder)
     }
@@ -417,12 +527,16 @@ struct PermissionEvaluationInput: Sendable {
     var unlockInstalled: Bool = false
     var unlockPluginInstalled: Bool = false
     var unlockDaemonRunning: Bool = false
+    var unlockDaemonPlistExists: Bool = true
+    var unlockDaemonDisabled: Bool = false
     var unlockStatus: UnlockDaemonSnapshot?
     var sudoPamEnabled: Bool = false
     var adminBundleInstalled: Bool = false
     var adminAnyActive: Bool = false
     var faceComponentInstalled: Bool = false
     var btmStalledLabels: [String] = []
+    var missingDaemonPlistLabels: [String] = []
+    var disabledDaemonLabels: [String] = []
 }
 
 enum PermissionEvaluator {
@@ -639,8 +753,22 @@ enum PermissionEvaluator {
             }
         }
 
-        // 5. Background Login Items (BTM)
-        if !input.btmStalledLabels.isEmpty {
+        // 5. Background Login Items (BTM) & System Daemon Registration
+        if !input.missingDaemonPlistLabels.isEmpty {
+            let joined = input.missingDaemonPlistLabels.joined(separator: "、")
+            items.append(PermissionItem(
+                id: "btm_login_items",
+                category: .privacy,
+                toolName: "后台服务",
+                title: "系统守护未注册",
+                status: .missing,
+                required: true,
+                impact: "缺少自启配置：\(joined)（请到「组件与自启」页修复）",
+                howToFix: "组件与自启 → 修复",
+                target: .toolsPage,
+                revealPath: nil
+            ))
+        } else if !input.btmStalledLabels.isEmpty {
             let joined = input.btmStalledLabels.joined(separator: "、")
             items.append(PermissionItem(
                 id: "btm_login_items",
@@ -652,6 +780,19 @@ enum PermissionEvaluator {
                 impact: "未运行：\(joined)",
                 howToFix: "通用 → 登录项与扩展",
                 target: .loginItems,
+                revealPath: nil
+            ))
+        } else if !input.disabledDaemonLabels.isEmpty {
+            items.append(PermissionItem(
+                id: "btm_login_items",
+                category: .privacy,
+                toolName: "后台服务",
+                title: "后台自启已关闭",
+                status: .optional,
+                required: false,
+                impact: "已关闭：" + input.disabledDaemonLabels.joined(separator: "、"),
+                howToFix: "组件与自启 → 开启后台服务",
+                target: .toolsPage,
                 revealPath: nil
             ))
         } else {
@@ -681,22 +822,50 @@ enum PermissionEvaluator {
                 required: false,
                 impact: "接管锁屏与开机登录界面",
                 howToFix: "在组件页安装",
-                target: .unlockApp,
+                target: .toolsPage,
                 revealPath: nil
             ))
         } else if !input.unlockDaemonRunning {
-            items.append(PermissionItem(
-                id: "unlock_authdb",
-                category: .systemFeature,
-                toolName: "触控锁屏",
-                title: "解锁后台服务",
-                status: .missing,
-                required: true,
-                impact: "启动 elden-unlockd 服务",
-                howToFix: "通用 → 登录项与扩展",
-                target: .loginItems,
-                revealPath: unlockRevealPath
-            ))
+            if !input.unlockDaemonPlistExists && !input.unlockDaemonDisabled {
+                items.append(PermissionItem(
+                    id: "unlock_authdb",
+                    category: .systemFeature,
+                    toolName: "触控锁屏",
+                    title: "解锁后台服务",
+                    status: .missing,
+                    required: true,
+                    impact: "elden-unlockd 尚未注册，请到「组件与自启」页修复触控锁屏",
+                    howToFix: "组件与自启 → 修复",
+                    target: .toolsPage,
+                    revealPath: unlockRevealPath
+                ))
+            } else if input.unlockDaemonDisabled {
+                items.append(PermissionItem(
+                    id: "unlock_authdb",
+                    category: .systemFeature,
+                    toolName: "触控锁屏",
+                    title: "解锁后台服务",
+                    status: .optional,
+                    required: false,
+                    impact: "elden-unlockd 开机自启已关闭，开启后即可设置触控锁屏",
+                    howToFix: "开启解锁后台服务",
+                    target: .enableDaemon(.unlock),
+                    revealPath: unlockRevealPath
+                ))
+            } else {
+                items.append(PermissionItem(
+                    id: "unlock_authdb",
+                    category: .systemFeature,
+                    toolName: "触控锁屏",
+                    title: "解锁后台服务",
+                    status: .missing,
+                    required: true,
+                    impact: "启动 elden-unlockd 服务",
+                    howToFix: "通用 → 登录项与扩展",
+                    target: .loginItems,
+                    revealPath: unlockRevealPath
+                ))
+            }
         } else if let u = input.unlockStatus {
             let hasSecret = (u.pinEnabled == true) || (u.patternEnabled == true)
             items.append(PermissionItem(

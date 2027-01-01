@@ -244,12 +244,18 @@ func testCrossProcessSwitchGate() throws {
     let submitted = try probe(true)
     let refused = try probe(true)
     assert(submitted == 0 && refused == 3)
+    // The submitting process has already exited, but its SAC request can still run.
+    assert(eldenIsFusOrUnlockTransitionActive())
     let reopened = eldenTryLockSwitch()
     assert(reopened >= 0 && eldenSwitchPending(reopened))
     assert(!eldenBeginSwitch(reopened, false))
     assert(eldenBeginSwitch(reopened, true))
     eldenFinishSwitch(reopened)
     assert(!eldenSwitchPending(reopened))
+    // Off-console can arrive before the first plugin callback.
+    assert(eldenIsFusOrUnlockTransitionActive())
+    eldenClearSwitch(reopened)
+    assert(!eldenIsFusOrUnlockTransitionActive())
     close(reopened)
 }
 try testCrossProcessSwitchGate()
@@ -257,8 +263,11 @@ try testCrossProcessSwitchGate()
 print("PASS: lock wake, slow handoff, bounded recovery and cross-process exclusion")
 TESTS
 
-# Keep synthetic pending records out of the running desktop's gate.
-sed "s|/org.elden.login-switch.lock|/${tmp##*/}/test.lock|" ../EldenLockSwitch.h > "$tmp/EldenLockSwitch.h"
+# Keep synthetic pending records out of the running desktop's gate & shared handoff file.
+sed -e "s|/org.elden.login-switch.lock|/${tmp##*/}/test.lock|" \
+    -e "s|/Users/Shared/elden-fus-handoff|$tmp/test-fus-handoff|" \
+    -e "s|/var/run/elden-unlock-phase|$tmp/test-unlock-phase|" \
+    ../EldenLockSwitch.h > "$tmp/EldenLockSwitch.h"
 clang++ -std=c++17 -Wall -Wextra -Werror -I"$tmp" -x c++ - -o "$tmp/probe" <<'CPP'
 #include "EldenLockSwitch.h"
 int main(int argc, char **) {
@@ -270,3 +279,6 @@ int main(int argc, char **) {
 CPP
 swiftc -import-objc-header "$tmp/EldenLockSwitch.h" LockWakeState.swift "$tmp/main.swift" -o "$tmp/test_lock_manager"
 "$tmp/test_lock_manager" "$tmp/probe"
+
+# Also run cross-component powerkey bridge & safe-cancel C harness (#110 / #130).
+bash ../EldenPowerKeySleep/test_powerkey_bridge.sh

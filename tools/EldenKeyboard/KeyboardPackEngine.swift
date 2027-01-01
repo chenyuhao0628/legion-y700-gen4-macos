@@ -341,12 +341,14 @@ struct KeyboardDeclarativeKey: Codable, Equatable, Sendable {
     let text: String?
     let modifier: String?
     let repeatable: Bool?
+    var inheritBuiltin: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, label, symbol, weight, style, text, modifier, repeatable
         case shiftLabel = "shift_label"
         case subLabel = "sub_label"
         case actionType = "action_type"
+        case inheritBuiltin = "inherit_builtin"
         case keyCode = "key_code"
     }
 
@@ -785,7 +787,7 @@ enum KeyboardPackRegistry {
         var shortcutsById: [String: LoadedShortcutsPack] = [KeyboardShortcutsPackSpec.defaultId: LoadedShortcutsPack(spec: .defaultSpec, source: .builtin)]
         var shortcutOrder: [String] = [KeyboardShortcutsPackSpec.defaultId]
 
-        let discovered = EldenPluginDiscovery.discoverAll(
+        let discovered = EldenPluginDiscovery.enabledPacks(
             builtinDir: builtinDir,
             adminDir: adminDir,
             userDir: userDir
@@ -881,10 +883,11 @@ enum KeyboardPackRegistry {
             enabledLayoutIds = KeyboardLayoutSpec.defaultEnabledLayoutIds
         } else {
             var validSaved = slotStore.enabledLayouts.filter { layoutsById[$0] != nil }
-            if !validSaved.isEmpty, let activeLayoutId, !validSaved.contains(activeLayoutId) {
+            if validSaved.isEmpty { validSaved = KeyboardLayoutSpec.defaultEnabledLayoutIds }
+            if let activeLayoutId, !validSaved.contains(activeLayoutId) {
                 validSaved.append(activeLayoutId)
             }
-            enabledLayoutIds = validSaved.isEmpty ? KeyboardLayoutSpec.defaultEnabledLayoutIds : validSaved
+            enabledLayoutIds = validSaved
         }
 
         let activeLexiconId = (!safeMode ? slotStore.activeSlots[EldenPluginSlot.keyboardLexicon.rawValue] : nil)

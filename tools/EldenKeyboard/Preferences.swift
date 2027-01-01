@@ -627,7 +627,7 @@ struct Preferences: Codable, Equatable {
     var geometryChanged: (() -> Void)?
     var geometryLayout: String {
         if secure { return prefs.split ? "split.secure" : "single." + Board.full.rawValue }
-        if let id = activeCustomLayoutId, !prefs.split { return "custom." + id }
+        if let id = activeCustomLayoutId, board == .full { return "custom." + id }
         return prefs.geometryLayout
     }
     var customLayoutChanged: (() -> Void)?
@@ -636,7 +636,7 @@ struct Preferences: Codable, Equatable {
     private var lastAppliedSymbolsId: String = KeyboardSymbolsPackSpec.defaultId
     var activeTheme: LoadedTheme { packSnapshot.activeTheme }
     var activeCustomLayout: KeyboardLayoutSpec? {
-        guard !secure, let cid = activeCustomLayoutId else { return nil }
+        guard !secure, board == .full, panel.isEmpty, let cid = activeCustomLayoutId else { return nil }
         return packSnapshot.customGridLayouts().first(where: { $0.id == cid })?.spec
     }
     // A single value follows the keyboard across layouts, including panel rebuilds.
@@ -753,7 +753,8 @@ struct Preferences: Codable, Equatable {
                     prefs.board = targetBoard
                 }
             }
-        } else if snap.activeLayoutId == nil {
+        } else if snap.activeLayoutId == nil, lastAppliedLayoutSlotId != nil {
+            activeCustomLayoutId = nil
             lastAppliedLayoutSlotId = nil
         }
         let lexChanged = snap.activeLexiconId != lastAppliedLexiconId

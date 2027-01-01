@@ -894,6 +894,10 @@ func requireStandaloneEsp(_ volume: URL) throws {
 
 func withMountedEsp<T>(_ dev: EspDeviceInfo, writable: Bool, body: (URL) throws -> T) throws -> T {
     if writable && geteuid() != 0 { throw OtaError.rootRequired }
+    // refreshd and the updater can both run during login. Serialize before the forced unmount.
+    let lock = Darwin.open("/var/run/elden-ota-esp.lock", O_RDWR | O_CREAT | O_EXLOCK | O_CLOEXEC, 0o600)
+    guard lock >= 0 else { throw OtaError.commandFailed("ESP lock: \(posixErrnoString(errno))") }
+    defer { Darwin.close(lock) }
     _ = runCmd("/usr/sbin/diskutil", ["unmount", "force", dev.devPath])
 
     var leaseArmed = false
@@ -1065,6 +1069,7 @@ struct ApplyOptions {
     let allowNoBackup: Bool
     let forceBattery: Bool
     let keepScreenLock: Bool
+    let repairIdentity: Bool
 }
 
 func cmdApply(_ bootPath: String, opts: ApplyOptions) throws {
@@ -1084,6 +1089,9 @@ func cmdApply(_ bootPath: String, opts: ApplyOptions) throws {
                 + "Update scan/disk.json size_mib to \(liveMib) and re-assemble."
             )
         }
+    }
+    if opts.repairIdentity {
+        try cmdEnsureIdentity(fromFile: nil, forceBattery: opts.forceBattery, updating: true)
     }
     let newSize = ((try? FileManager.default.attributesOfItem(atPath: srcUrl.path)[.size]) as? NSNumber)?.uint64Value ?? 0
     let dev = try findEldenEspDevice()
@@ -1461,7 +1469,7 @@ private func isUpperAsciiAlnum(_ byte: UInt8) -> Bool {
     (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A)
 }
 
-func validateDridV2Identity(_ data: Data) throws {
+private func validateDridCore(_ data: Data) throws {
     let bytes = [UInt8](data)
     guard bytes.count == dridIdentityBytes, Data(bytes.prefix(4)) == dridMagic else {
         throw OtaError.verificationFailed("Not a valid 64-byte DRID identity record")
@@ -1487,10 +1495,6 @@ func validateDridV2Identity(_ data: Data) throws {
     guard ecid.contains(where: { $0 != 0 }) else {
         throw OtaError.verificationFailed("ECID must be 8 non-zero bytes")
     }
-    let mac = Data(bytes[16..<22])
-    guard (mac[0] & 1) == 0, mac.contains(where: { $0 != 0 }), mac != dridPlaceholderMac else {
-        throw OtaError.verificationFailed("Wi-Fi MAC must be a valid non-placeholder unicast address")
-    }
     guard bytes[28..<38].allSatisfy(isUpperAsciiAlnum) else {
         throw OtaError.verificationFailed("serial must be 10 uppercase ASCII alphanumeric chars")
     }
@@ -1499,16 +1503,37 @@ func validateDridV2Identity(_ data: Data) throws {
     }
 }
 
-func generateDridV2Identity() -> Data {
-    var ecid = [UInt8](repeating: 0, count: 8)
-    while ecid.allSatisfy({ $0 == 0 }) {
-        arc4random_buf(&ecid, ecid.count)
+private func validDridMac(_ data: Data) -> Bool {
+    let mac = data[16..<22]
+    return data[16] & 1 == 0 && mac.contains(where: { $0 != 0 }) && mac != dridPlaceholderMac
+}
+
+func validateDridV2Identity(_ data: Data) throws {
+    try validateDridCore(data)
+    guard validDridMac(data) else {
+        throw OtaError.verificationFailed("Wi-Fi MAC must be a valid non-placeholder unicast address")
     }
+}
+
+private func randomDridMac() -> [UInt8] {
     var mac = [UInt8](repeating: 0, count: 6)
     repeat {
         arc4random_buf(&mac, mac.count)
         mac[0] = (mac[0] | 0x02) & ~0x01
     } while mac.allSatisfy({ $0 == 0 }) || Data(mac) == dridPlaceholderMac
+    return mac
+}
+
+private func withDridChecksum(_ body: Data) -> Data {
+    var crc = crc32Ieee(body).littleEndian
+    return body + withUnsafeBytes(of: &crc) { Data($0) }
+}
+
+func generateDridV2Identity() -> Data {
+    var ecid = [UInt8](repeating: 0, count: 8)
+    while ecid.allSatisfy({ $0 == 0 }) {
+        arc4random_buf(&ecid, ecid.count)
+    }
 
     func randomToken(_ count: Int) -> [UInt8] {
         var raw = [UInt8](repeating: 0, count: count)
@@ -1522,20 +1547,12 @@ func generateDridV2Identity() -> Data {
     body.append(dridMagic)
     body.append(contentsOf: [0x02, 0x00, 0x00, 0x00])
     body.append(contentsOf: ecid)
-    body.append(contentsOf: mac)
+    body.append(contentsOf: randomDridMac())
     body.append(contentsOf: [UInt8](repeating: 0, count: 6))
     body.append(contentsOf: randomToken(10))
     body.append(contentsOf: randomToken(17))
     body.append(contentsOf: [UInt8](repeating: 0, count: 5))
-    let crc = crc32Ieee(body)
-    body.append(contentsOf: [
-        UInt8(crc & 0xFF),
-        UInt8((crc >> 8) & 0xFF),
-        UInt8((crc >> 16) & 0xFF),
-        UInt8((crc >> 24) & 0xFF),
-    ])
-    try! validateDridV2Identity(body)
-    return body
+    return withDridChecksum(body)
 }
 
 private func writeAtomicallyToEsp(_ data: Data, dst: URL) throws -> String {
@@ -1552,6 +1569,9 @@ private func writeAtomicallyToEsp(_ data: Data, dst: URL) throws -> String {
         throw OtaError.verificationFailed("Uncached readback mismatch for \(dst.lastPathComponent)")
     }
     try atomicReplaceFile(from: tmp, to: dst)
+    guard try sha256Hex(file: dst, noCache: true) == expectedSha else {
+        throw OtaError.verificationFailed("Post-rename readback mismatch for \(dst.lastPathComponent)")
+    }
     return readbackSha
 }
 
@@ -1563,119 +1583,120 @@ func cmdVerifyIdentity(_ path: String) throws {
     print("PASS: \(url.lastPathComponent) is a valid 64-byte DRID v2 identity (sha256=\(sha.prefix(12)))")
 }
 
-func cmdEnsureIdentity(fromFile: String?, forceBattery: Bool) throws {
+private func readIdentityFile(_ url: URL) throws -> Data? {
+    do {
+        return try Data(contentsOf: url)
+    } catch CocoaError.fileReadNoSuchFile {
+        return nil
+    }
+}
+
+private func identityFingerprint(_ data: Data) -> String {
+    SHA256.hash(data: data).prefix(6).map { String(format: "%02x", $0) }.joined()
+}
+
+private func sameDridCore(_ a: Data, _ b: Data) -> Bool {
+    a[8..<16] == b[8..<16] && a[28..<55] == b[28..<55]
+}
+
+private struct EspIdentities {
+    let primaryURL: URL
+    let backupURL: URL
+    let primary: Data?
+    let backup: Data?
+
+    init(_ root: URL) throws {
+        primaryURL = root.appendingPathComponent("EFI/DARWIN/IDENTITY.BIN")
+        backupURL = root.appendingPathComponent("EFI/elden-installer/backup/IDENTITY.BIN")
+        primary = try readIdentityFile(primaryURL)
+        backup = try readIdentityFile(backupURL)
+    }
+
+    // Only a record whose original checksum, version, ECID, serial and MLB all
+    // verify can supply identity fields. Never bless damaged data with a new CRC.
+    func recover() -> (String, Data)? {
+        var repair: Data?
+        for (action, record) in [("preserved", primary), ("restored_from_backup", backup)] {
+            guard let record, (try? validateDridCore(record)) != nil else { continue }
+            if let repair, !sameDridCore(repair, record) { continue }
+            if validDridMac(record) { return (action, record) }
+            repair = record
+        }
+        guard let repair else { return nil }
+        var body = repair.prefix(60)
+        body.replaceSubrange(16..<22, with: randomDridMac())
+        return ("repaired_mac", withDridChecksum(body))
+    }
+
+    func sync(staged: Data?, updating: Bool) throws -> (String, String) {
+        let action: String
+        let chosen: Data
+        if let (source, recovered) = recover() {
+            if let staged, staged != recovered && !(source == "repaired_mac" && sameDridCore(staged, recovered)) {
+                throw OtaError.safetyCheckFailed("IDENTITY MISMATCH: --from-file conflicts with the recoverable device identity.")
+            }
+            action = source
+            chosen = staged ?? recovered
+        } else if let staged {
+            action = "installed_from_file"
+            chosen = staged
+        } else if primary?.isEmpty == false || backup?.isEmpty == false {
+            guard updating else {
+                throw OtaError.safetyCheckFailed("Invalid IDENTITY.BIN and no usable backup. Refusing to silently rotate ECID.")
+            }
+            return ("deferred", "")
+        } else {
+            action = "generated"
+            chosen = generateDridV2Identity()
+        }
+
+        try validateDridV2Identity(chosen)
+        for record in [primary, backup].compactMap({ $0 }) where !record.isEmpty && record != chosen {
+            let archive = backupURL.deletingLastPathComponent()
+                .appendingPathComponent("identity-originals/\(identityFingerprint(record)).bin")
+            if try readIdentityFile(archive) != record {
+                _ = try writeAtomicallyToEsp(record, dst: archive)
+            }
+        }
+        if primary != chosen {
+            _ = try writeAtomicallyToEsp(chosen, dst: primaryURL)
+        }
+        if backup != chosen {
+            _ = try writeAtomicallyToEsp(chosen, dst: backupURL)
+        }
+        return (action, identityFingerprint(chosen))
+    }
+}
+
+func cmdEnsureIdentity(fromFile: String?, forceBattery: Bool, updating: Bool = false) throws {
     guard geteuid() == 0 else { throw OtaError.rootRequired }
     try checkBatterySafe(forceBattery: forceBattery)
-
-    var stagedData: Data? = nil
-    if let path = fromFile {
-        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-        let raw = try Data(contentsOf: url)
+    let staged = try fromFile.map { path in
+        let raw = try Data(contentsOf: URL(fileURLWithPath: path).resolvingSymlinksInPath())
         try validateDridV2Identity(raw)
-        stagedData = raw
+        return raw
     }
-
     let dev = try findEldenEspDevice()
-    var resultAction = ""
-    var resultSha = ""
-
-    func readValid(_ url: URL) -> Data? {
-        guard FileManager.default.fileExists(atPath: url.path),
-              let raw = try? Data(contentsOf: url) else { return nil }
-        do {
-            try validateDridV2Identity(raw)
-            return raw
-        } catch {
-            return nil
-        }
+    // Re-read under the write lease if anything changed or needs repair.
+    let synced = try withMountedEsp(dev, writable: false) { root -> String? in
+        let files = try EspIdentities(root)
+        guard let live = files.primary, live == files.backup, staged == nil || staged == live,
+              (try? validateDridV2Identity(live)) != nil else { return nil }
+        return identityFingerprint(live)
+    }
+    let (resultAction, resultSha) = try synced.map { ("preserved", $0) } ?? withMountedEsp(dev, writable: true) { root in
+        try renewEspRwLease(seconds: 120)
+        return try EspIdentities(root).sync(staged: staged, updating: updating)
     }
 
-    // Fast read-only check first: avoid arming an RW lease when IDENTITY.BIN & backup are already valid and synced.
-    var alreadySynced = false
-    try withMountedEsp(dev, writable: false) { mnt in
-        let idDst = mnt.appendingPathComponent("EFI/DARWIN/IDENTITY.BIN")
-        let bakDst = mnt.appendingPathComponent("EFI/elden-installer/backup/IDENTITY.BIN")
-        let espData = readValid(idDst)
-        let bakData = readValid(bakDst)
-        if let espData, let stagedData, espData != stagedData {
-            throw OtaError.safetyCheckFailed(
-                "IDENTITY MISMATCH: existing EFI/DARWIN/IDENTITY.BIN differs from --from-file. "
-                + "Refusing to overwrite ECID (would reset Keychain/BT/Apple ID)."
-            )
-        }
-        if let espData, bakData == espData {
-            resultAction = "preserved"
-            resultSha = SHA256.hash(data: espData).map { String(format: "%02x", $0) }.joined()
-            alreadySynced = true
-        }
-    }
-
-    if !alreadySynced {
-        try withMountedEsp(dev, writable: true) { mnt in
-            let fm = FileManager.default
-            let idDst = mnt.appendingPathComponent("EFI/DARWIN/IDENTITY.BIN")
-            let bakDst = mnt.appendingPathComponent("EFI/elden-installer/backup/IDENTITY.BIN")
-
-            let espData = readValid(idDst)
-            let bakData = readValid(bakDst)
-
-            if let espData, let stagedData, espData != stagedData {
-                throw OtaError.safetyCheckFailed(
-                    "IDENTITY MISMATCH: existing EFI/DARWIN/IDENTITY.BIN differs from --from-file. "
-                    + "Refusing to overwrite ECID (would reset Keychain/BT/Apple ID)."
-                )
-            }
-
-            let chosen: Data
-            if let espData {
-                resultAction = "preserved"
-                chosen = espData
-            } else if let stagedData {
-                resultAction = "installed_from_file"
-                chosen = stagedData
-            } else if let bakData {
-                resultAction = "restored_from_backup"
-                chosen = bakData
-            } else {
-                if fm.fileExists(atPath: idDst.path) {
-                    let sz = ((try? fm.attributesOfItem(atPath: idDst.path)[.size]) as? NSNumber)?.uint64Value ?? 0
-                    if sz > 0 {
-                        throw OtaError.safetyCheckFailed(
-                            "Existing EFI/DARWIN/IDENTITY.BIN (\(sz) B) is invalid/corrupt and no valid backup or --from-file was provided. "
-                            + "Refusing to silently rotate ECID."
-                        )
-                    }
-                }
-                resultAction = "generated"
-                chosen = generateDridV2Identity()
-            }
-
-            let chosenSha = SHA256.hash(data: chosen).map { String(format: "%02x", $0) }.joined()
-            if espData != chosen {
-                try renewEspRwLease(seconds: 120)
-                _ = try writeAtomicallyToEsp(chosen, dst: idDst)
-                let finalSha = try sha256Hex(file: idDst, noCache: true)
-                guard finalSha == chosenSha else {
-                    throw OtaError.verificationFailed("Post-rename F_NOCACHE readback mismatch for IDENTITY.BIN")
-                }
-                resultSha = finalSha
-            } else {
-                resultSha = chosenSha
-            }
-
-            if bakData != chosen {
-                try renewEspRwLease(seconds: 120)
-                _ = try writeAtomicallyToEsp(chosen, dst: bakDst)
-            }
-        }
-    }
-
-    if resultAction == "preserved" {
-        print("PASS: EFI/DARWIN/IDENTITY.BIN already present and valid (preserved, sha256=\(resultSha.prefix(12))).")
+    if resultAction == "deferred" {
+        fputs("[WARN] 设备身份文件损坏，已保留原件并继续更新系统。\n", stderr)
+    } else if resultAction == "preserved" {
+        print("PASS: EFI/DARWIN/IDENTITY.BIN already present and valid (preserved, sha256=\(resultSha)).")
     } else {
         preservePrevHardwareUuidForEldenUnlock()
-        writeIdentityAutoHealedMarker(action: resultAction)
-        print("PASS: EFI/DARWIN/IDENTITY.BIN written (\(resultAction), sha256=\(resultSha.prefix(12)), fsck_msdos -n OK). Reboot for DarwinLoader to apply Serial/MLB/ECID.")
+        try writeIdentityAutoHealedMarker(action: resultAction)
+        print("PASS: EFI/DARWIN/IDENTITY.BIN written (\(resultAction), sha256=\(resultSha), fsck_msdos -n OK). Reboot for DarwinLoader to apply Serial/MLB/ECID.")
     }
 }
 
@@ -1691,30 +1712,21 @@ func currentBootSessionUUID() -> String? {
     return s.isEmpty ? nil : s
 }
 
-func writeSharedMarkerJSON(_ path: String, payload: [String: Any]) {
-    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
-    let tmp = "\(path).tmp.\(UUID().uuidString)"
-    let fd = Darwin.open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-    guard fd >= 0 else {
-        fputs("[WARN] Could not create state marker: \(posixErrnoString(errno))\n", stderr)
-        return
-    }
-    fchmod(fd, 0o644)
-    let ok = data.withUnsafeBytes { raw -> Bool in
-        guard let base = raw.baseAddress else { return false }
-        return Darwin.write(fd, base, raw.count) == raw.count
-    }
-    let synced = Darwin.fsync(fd) == 0
-    Darwin.close(fd)
-    if !ok || !synced || Darwin.rename(tmp, path) != 0 {
-        fputs("[WARN] Failed to save state marker \(path)\n", stderr)
-        Darwin.unlink(tmp)
-    }
+func writeSharedMarkerJSON(_ path: String, payload: [String: Any]) throws {
+    let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    let tmp = URL(fileURLWithPath: "\(path).tmp.\(UUID().uuidString)")
+    try data.write(to: tmp, options: .withoutOverwriting)
+    defer { Darwin.unlink(tmp.path) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: tmp.path)
+    try fullSyncFile(tmp)
+    try atomicReplaceFile(from: tmp, to: URL(fileURLWithPath: path))
 }
 
-func writeIdentityAutoHealedMarker(action: String) {
-    guard let bootUUID = currentBootSessionUUID() else { return }
-    writeSharedMarkerJSON(kIdentityAutoHealedMarkerPath, payload: [
+func writeIdentityAutoHealedMarker(action: String) throws {
+    guard let bootUUID = currentBootSessionUUID() else {
+        throw OtaError.sysctlFailed("Cannot identify current boot for pending IDENTITY.BIN")
+    }
+    try writeSharedMarkerJSON(kIdentityAutoHealedMarkerPath, payload: [
         "action": action,
         "boot_session_uuid": bootUUID,
         "pending_reboot": true,
@@ -1834,7 +1846,7 @@ final class APFSUnlockOps {
     }
 }
 
-struct DataVolumeSecurityInfo {
+struct DataVolumeSecurityInfo: Equatable {
     let bsdName: String
     let volumeGroupUUID: String
     let fileVaultOff: Bool
@@ -1874,21 +1886,25 @@ func parseDataVolumeLocalCryptoUsers(_ res: CmdResult, localIDs: Set<UUID>) thro
     }
     var out: [UUID] = []
     for u in users {
-        let typ = u["APFSCryptoUserType"] as? String ?? ""
-        if !typ.isEmpty && typ != "LocalOpenDirectory" { continue }
         guard let uuidStr = u["APFSCryptoUserUUID"] as? String, let parsed = UUID(uuidString: uuidStr) else {
             throw OtaError.commandFailed("Invalid APFS user UUID")
         }
-        // Older diskutil output can omit the type. Resolve it against local directory UUIDs.
-        if typ.isEmpty && !localIDs.contains(parsed) {
-            throw OtaError.commandFailed("Cannot determine APFS user type")
+        // diskutil can omit the type. A positive local directory match is required.
+        if let type = u["APFSCryptoUserType"] as? String, !type.isEmpty, type != "LocalOpenDirectory" {
+            guard !localIDs.contains(parsed) else {
+                throw OtaError.commandFailed("Conflicting APFS and directory user types")
+            }
+            continue
+        }
+        guard localIDs.contains(parsed), !out.contains(parsed) else {
+            throw OtaError.commandFailed("Unresolved or duplicate local APFS user")
         }
         out.append(parsed)
     }
     return out
 }
 
-struct LocalHumanUser {
+struct LocalHumanUser: Equatable {
     let name: String
     let generatedUUID: UUID
     let hasSecureTokenTag: Bool
@@ -1897,11 +1913,14 @@ struct LocalHumanUser {
 
 func listLocalHumanUsers() throws -> [LocalHumanUser] {
     let res = runCmd("/usr/bin/dscl", [".", "-list", "/Users", "UniqueID"])
-    guard res.code == 0 else { throw OtaError.commandFailed("Cannot enumerate local accounts") }
+    guard res.code == 0, !res.out.isEmpty else { throw OtaError.commandFailed("Cannot enumerate local accounts") }
     var out: [LocalHumanUser] = []
     for line in res.out.split(separator: "\n") {
         let parts = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard parts.count >= 2, let uid = Int(parts[1]), uid >= 500, uid < 65000 else { continue }
+        guard parts.count == 2, let uid = Int(parts[1]) else {
+            throw OtaError.commandFailed("Invalid local account list")
+        }
+        guard uid >= 500, uid < 65000 else { continue }
         let name = parts[0]
         if name.hasPrefix("_") || name == "nobody" || name == "daemon" { continue }
         let guidRes = runCmd("/usr/bin/dscl", [".", "-read", "/Users/\(name)", "GeneratedUID"])
@@ -1909,7 +1928,9 @@ func listLocalHumanUsers() throws -> [LocalHumanUser] {
             .replacingOccurrences(of: "GeneratedUID:", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let authRes = runCmd("/usr/bin/dscl", [".", "-read", "/Users/\(name)", "AuthenticationAuthority"])
-        guard guidRes.code == 0, let uuid = UUID(uuidString: guidStr), authRes.code == 0 else {
+        guard guidRes.code == 0, let uuid = UUID(uuidString: guidStr),
+              !out.contains(where: { $0.generatedUUID == uuid }),
+              authRes.code == 0, authRes.out.hasPrefix("AuthenticationAuthority:") else {
             throw OtaError.commandFailed("Incomplete local account metadata")
         }
         let authStr = authRes.out
@@ -1923,140 +1944,112 @@ func listLocalHumanUsers() throws -> [LocalHumanUser] {
     return out
 }
 
-/// Recover stale KeyStoreStandIn software SecureToken records
-/// (e.g. after IDENTITY.BIN activation / ECID change or legacy missing no-effaceable-storage Pitfall #79).
-/// Fails closed if FileVault is enabled.
-func cmdHealSecureToken(dryRun: Bool) throws {
-    if !dryRun && geteuid() != 0 {
-        throw OtaError.rootRequired
+// The text report associates Volume Owner with the preceding APFS user UUID.
+// A recovery key or another account's owner bit cannot prove a local re-grant.
+func parseVolumeOwners(_ result: CmdResult) throws -> Set<UUID> {
+    guard result.code == 0 else { throw OtaError.commandFailed("Cannot inspect APFS volume owners") }
+    var owners = Set<UUID>()
+    var current: UUID?
+    for line in result.out.split(separator: "\n") {
+        let fields = line.split(whereSeparator: \.isWhitespace)
+        if let header = fields.first, header.hasPrefix("+") {
+            current = fields.last.flatMap { UUID(uuidString: String($0)) }
+        } else if let current, fields.suffix(3) == ["Volume", "Owner:", "Yes"] {
+            owners.insert(current)
+        }
     }
-    guard hasNoEffaceableStorageFlag() else {
-        print("SKIP: /defaults/no-effaceable-storage != 1 (not healing SecureToken on legacy ADT).")
-        return
-    }
-    guard let chipId = readUniqueChipId() else {
-        print("SKIP: /chosen/unique-chip-id absent (IDENTITY.BIN not active yet).")
-        return
-    }
-    let vol = try resolveUnencryptedDataVolume()
-    guard vol.fileVaultOff else {
-        throw OtaError.safetyCheckFailed("Refusing to modify SecureToken on encrypted/FileVault volume \(vol.bsdName)")
-    }
-    let devKey = deriveKeyStoreDeviceKey(uniqueChipId: chipId)
+    return owners
+}
 
-    guard let ops = APFSUnlockOps() else {
-        throw OtaError.commandFailed("APFS unlock record API unavailable")
+func readIfPresent(_ url: URL) throws -> Data? {
+    do {
+        return try Data(contentsOf: url)
+    } catch CocoaError.fileReadNoSuchFile {
+        return nil
     }
-    let humanUsers = try listLocalHumanUsers()
-    let list = runCmd("/usr/sbin/diskutil", ["apfs", "listUsers", "/System/Volumes/Data", "-plist"])
-    let cryptoUsers = try parseDataVolumeLocalCryptoUsers(list, localIDs: Set(humanUsers.map(\.generatedUUID)))
-    var staleUnlockUUIDs: [UUID] = []
-    var validUnlockUUIDs: Set<UUID> = []
+}
 
-    for uuid in cryptoUsers {
-        let blob = try ops.get(bsdName: vol.bsdName, uuid: uuid)
+struct SecureTokenInspection: Equatable {
+    var staleAccess: Data?
+    var staleUsers: [LocalHumanUser] = []
+    var staleRecords: [UUID: Data] = [:]
+    var pendingUsers = Set<UUID>()
+    var validOwners = Set<UUID>()
+
+    var needsCleanup: Bool { staleAccess != nil || !staleUsers.isEmpty }
+    var healthy: Bool { !needsCleanup && pendingUsers.isEmpty && !validOwners.isEmpty }
+}
+
+func inspectSecureToken(users: [LocalHumanUser], apfsList: CmdResult, owners: Set<UUID>,
+                        access: Data?, deviceKey: Data, pending: Set<UUID>,
+                        getRecord: ((UUID) throws -> Data)?) throws -> SecureTokenInspection {
+    guard let getRecord else { throw OtaError.commandFailed("APFS unlock record API unavailable") }
+    let ids = try parseDataVolumeLocalCryptoUsers(apfsList, localIDs: Set(users.map(\.generatedUUID)))
+    var valid = Set<UUID>()
+    var result = SecureTokenInspection()
+    for id in ids {
+        let blob = try getRecord(id)
         guard isSupportedTokenBlob(blob, expectedType: 2) else {
             throw OtaError.safetyCheckFailed("Unrecognized APFS unlock record")
         }
-        if verifyFvDeviceMac(blob: blob, expectedType: 2, devKey: devKey) {
-            validUnlockUUIDs.insert(uuid)
+        if verifyFvDeviceMac(blob: blob, expectedType: 2, devKey: deviceKey) {
+            valid.insert(id)
         } else {
-            staleUnlockUUIDs.append(uuid)
+            result.staleRecords[id] = blob
         }
     }
 
-    let tokenPath = "/System/Volumes/Preboot/\(vol.volumeGroupUUID)/var/db/secureaccesstoken.plist"
-    let fm = FileManager.default
-    let tokenURL = URL(fileURLWithPath: tokenPath)
-    var staleAccessTokenReason: String?
-    var staleToken: Data?
-    if fm.fileExists(atPath: tokenPath) {
-        let raw = try Data(contentsOf: tokenURL)
-        guard let plist = try PropertyListSerialization.propertyList(from: raw, options: [], format: nil) as? [String: Any],
-              let tokBlob = plist["SecureAccessToken"] as? Data,
-              isSupportedTokenBlob(tokBlob, expectedType: 1) else {
+    let stale = Set(result.staleRecords.keys)
+    let active = users.filter { !$0.hasDisabledSecureTokenTag }
+    let activeIDs = Set(active.map(\.generatedUUID))
+    let tagged = Set(active.filter(\.hasSecureTokenTag).map(\.generatedUUID))
+    result.staleUsers = active.filter { stale.contains($0.generatedUUID) }
+    if let access {
+        guard let plist = try PropertyListSerialization.propertyList(from: access, options: [], format: nil) as? [String: Any],
+              let token = plist["SecureAccessToken"] as? Data,
+              isSupportedTokenBlob(token, expectedType: 1) else {
             throw OtaError.safetyCheckFailed("Unrecognized Preboot token")
         }
-        if !verifyFvDeviceMac(blob: tokBlob, expectedType: 1, devKey: devKey) {
-            staleAccessTokenReason = "device_hmac_mismatch"
-        } else if fvBlobFlags(tokBlob) == 0 && validUnlockUUIDs.isEmpty {
-            staleAccessTokenReason = "orphan_bound_token"
-        }
-        if staleAccessTokenReason != nil { staleToken = raw }
-    }
-
-    let staleUUIDSet = Set(staleUnlockUUIDs)
-    var staleTagUsers: [String] = []
-    var disabledTagUsers: [String] = []
-    for u in humanUsers {
-        if u.hasDisabledSecureTokenTag {
-            disabledTagUsers.append(u.name)
-        }
-        if u.hasSecureTokenTag {
-            let isMismatched = staleUUIDSet.contains(u.generatedUUID)
-            let hasNoValidRecord = !validUnlockUUIDs.contains(u.generatedUUID)
-            if isMismatched || (staleAccessTokenReason != nil && hasNoValidRecord) {
-                staleTagUsers.append(u.name)
+        if verifyFvDeviceMac(blob: token, expectedType: 1, devKey: deviceKey) {
+            if fvBlobFlags(token) == 0 {
+                result.validOwners = valid.intersection(tagged).intersection(owners)
             }
+        } else if !activeIDs.isEmpty && valid.isEmpty && stale.isSubset(of: activeIDs) {
+            // The token is shared. Preserve it if another user still has a valid or protected record.
+            result.staleAccess = access
         }
     }
+    let expected = pending.union(tagged).union(stale.intersection(activeIDs))
+    result.pendingUsers = expected.subtracting(result.validOwners)
+    return result
+}
 
-    let needsHeal = (staleAccessTokenReason != nil) || !staleUnlockUUIDs.isEmpty || !staleTagUsers.isEmpty || !disabledTagUsers.isEmpty
-    if !needsHeal {
-        print("PASS: SecureToken healthy on \(vol.bsdName) (validUsers=\(validUnlockUUIDs.count), EFT1/EFV1 device HMAC OK).")
-        return
+func performSecureTokenCleanup(_ inspection: SecureTokenInspection,
+                               backup: (Data) throws -> Void,
+                               recheck: () throws -> SecureTokenInspection,
+                               removeTag: (String) -> Int32,
+                               removeRecord: (UUID) throws -> Int32,
+                               removeAccess: (Data) throws -> Void,
+                               restartDirectory: () -> Int32) throws {
+    guard inspection.needsCleanup else { return }
+    if let raw = inspection.staleAccess { try backup(raw) }
+    guard try recheck() == inspection else {
+        throw OtaError.verificationFailed("SecureToken state changed during inspection")
     }
-
-    let summary = "accessToken=\(staleAccessTokenReason ?? "ok"), staleUnlockRecords=\(staleUnlockUUIDs.count), staleTags=\(staleTagUsers.count), disabledTags=\(disabledTagUsers.count)"
-    if dryRun {
-        print("WOULD_HEAL: \(summary)")
-        return
-    }
-
-    let currentVolume = try resolveUnencryptedDataVolume()
-    guard currentVolume.fileVaultOff, currentVolume.bsdName == vol.bsdName,
-          currentVolume.volumeGroupUUID == vol.volumeGroupUUID else {
-        throw OtaError.safetyCheckFailed("Data volume or encryption state changed during inspection")
-    }
-    if let staleToken {
-        let backup = URL(fileURLWithPath: "/var/root/secureaccesstoken.plist.bak.\(UUID().uuidString)")
-        try backupStaleToken(staleToken, source: tokenURL, backup: backup)
-        print("INFO: Backed up stale Preboot token to \(backup.path)")
-    }
-
-    // Keep the mismatched records available for the next retry if a directory update fails.
-    for user in staleTagUsers {
-        let rc = runCmd("/usr/bin/dscl", [".", "-delete", "/Users/\(user)", "AuthenticationAuthority", ";SecureToken;"])
-        guard rc.code == 0 else { throw OtaError.commandFailed("Failed to clear stale token tag") }
-    }
-    for user in disabledTagUsers {
-        let rc = runCmd("/usr/bin/dscl", [".", "-delete", "/Users/\(user)", "AuthenticationAuthority", ";DisabledTags;SecureToken"])
-        guard rc.code == 0 else { throw OtaError.commandFailed("Failed to clear legacy disabled tag") }
-    }
-
-    for uuid in staleUnlockUUIDs {
-        let rc = ops.remove(bsdName: vol.bsdName, uuid: uuid)
+    // Keep the mismatched record as evidence for retries if the tag update fails.
+    for user in inspection.staleUsers {
+        if user.hasSecureTokenTag && removeTag(user.name) != 0 {
+            throw OtaError.commandFailed("Failed to clear stale token tag")
+        }
+        let rc = try removeRecord(user.generatedUUID)
         guard rc == 0 else {
             throw OtaError.commandFailed("APFSVolumeRemoveUnlockRecord failed (rc=\(rc))")
         }
     }
-    if let staleToken {
-        guard try Data(contentsOf: tokenURL) == staleToken else {
-            throw OtaError.verificationFailed("Preboot token changed during repair")
-        }
-        try fm.removeItem(at: tokenURL)
-    }
-
-    guard runCmd("/usr/bin/killall", ["opendirectoryd"]).code == 0 else {
+    if let raw = inspection.staleAccess { try removeAccess(raw) }
+    guard restartDirectory() == 0 else {
         throw OtaError.commandFailed("Failed to refresh opendirectoryd")
     }
-    writeSharedMarkerJSON(kSecureTokenHealedMarkerPath, payload: [
-        "boot_session_uuid": currentBootSessionUUID() ?? "",
-        "healed": true,
-        "reason": summary,
-        "timestamp": Int(Date().timeIntervalSince1970),
-    ])
-    print("PASS: Healed mismatched SecureToken state (\(summary)); opendirectoryd restarted for automatic re-grant on next login/unlock.")
 }
 
 func backupStaleToken(_ data: Data, source: URL, backup: URL) throws {
@@ -2065,6 +2058,143 @@ func backupStaleToken(_ data: Data, source: URL, backup: URL) throws {
     try fullSyncFile(backup)
     guard try Data(contentsOf: backup) == data, try Data(contentsOf: source) == data else {
         throw OtaError.verificationFailed("Token changed or backup verification failed")
+    }
+}
+
+enum SecureTokenMode { case manual, boot, verify, dryRun }
+
+private let tokenStateURL = URL(fileURLWithPath: "/var/root/elden-secure-token.json")
+
+struct SecureTokenState: Codable {
+    enum Phase: String, Codable { case cleaning, pendingLogin = "pending_login", healthy, failed }
+    let boot: String
+    let identity: String
+    var phase: Phase
+    var pendingUsers: Set<UUID>
+
+    static func resume(_ previous: SecureTokenState?, mode: SecureTokenMode, boot: String,
+                       identity: String) -> (state: SecureTokenState, verifyOnly: Bool, skip: Bool) {
+        let prior = previous?.identity == identity ? previous : nil
+        let sameBoot = mode == .boot && prior?.boot == boot
+        let state = SecureTokenState(boot: boot, identity: identity, phase: .pendingLogin,
+                                     pendingUsers: prior?.pendingUsers ?? [])
+        return (state, mode == .verify || sameBoot, sameBoot && prior?.phase == .healthy)
+    }
+
+    var publicStatus: [String: Any] {
+        ["boot_session_uuid": boot, "identity": identity, "status": phase.rawValue,
+         "healed": phase == .healthy, "pending_users": pendingUsers.count,
+         "timestamp": Int(Date().timeIntervalSince1970)]
+    }
+
+    func save() throws {
+        // Only the private journal contains account IDs or controls a subsequent repair.
+        try JSONEncoder().encode(self).write(to: tokenStateURL, options: .atomic)
+        try fullSyncFile(tokenStateURL)
+        try writeSharedMarkerJSON(kSecureTokenHealedMarkerPath, payload: publicStatus)
+    }
+}
+
+/// A boot check may clean once per boot and device/volume identity. Follow-up checks
+/// can confirm a re-grant but never repeat a partially completed cleanup.
+func cmdHealSecureToken(mode: SecureTokenMode) throws -> Int32 {
+    let dryRun = mode == .dryRun
+    guard dryRun || geteuid() == 0 else { throw OtaError.rootRequired }
+    guard hasNoEffaceableStorageFlag(), let chipId = readUniqueChipId() else {
+        print("SKIP: SecureToken requires an active device identity and no-effaceable-storage = 1.")
+        return 0
+    }
+    guard let boot = currentBootSessionUUID() else {
+        throw OtaError.sysctlFailed("Cannot identify current boot for SecureToken inspection")
+    }
+    var lock: Int32 = -1
+    defer { if lock >= 0 { Darwin.close(lock) } }
+    if !dryRun {
+        lock = Darwin.open("/var/run/elden-secure-token.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lock >= 0, flock(lock, LOCK_EX) == 0 else {
+            throw OtaError.commandFailed("Cannot lock SecureToken inspection")
+        }
+    }
+
+    let vol = try resolveUnencryptedDataVolume()
+    guard vol.fileVaultOff else {
+        throw OtaError.safetyCheckFailed("Refusing to modify SecureToken on encrypted/FileVault volume \(vol.bsdName)")
+    }
+    let identity = SHA256.hash(data: chipId + Data(vol.volumeGroupUUID.utf8)).map { String(format: "%02x", $0) }.joined()
+    let previous = try readIfPresent(tokenStateURL).map { try JSONDecoder().decode(SecureTokenState.self, from: $0) }
+    let check = SecureTokenState.resume(previous, mode: mode, boot: boot, identity: identity)
+    var state = check.state
+    if check.skip {
+        print("SKIP: SecureToken already verified this boot.")
+        return 0
+    }
+
+    do {
+        let deviceKey = deriveKeyStoreDeviceKey(uniqueChipId: chipId)
+        let tokenURL = URL(fileURLWithPath: "/System/Volumes/Preboot/\(vol.volumeGroupUUID)/var/db/secureaccesstoken.plist")
+        guard let ops = APFSUnlockOps() else { throw OtaError.commandFailed("APFS unlock record API unavailable") }
+        func inspect() throws -> SecureTokenInspection {
+            let users = try listLocalHumanUsers()
+            let args = ["apfs", "listUsers", "/System/Volumes/Data"]
+            return try inspectSecureToken(
+                users: users, apfsList: runCmd("/usr/sbin/diskutil", args + ["-plist"]),
+                owners: parseVolumeOwners(runCmd("/usr/sbin/diskutil", args)),
+                access: readIfPresent(tokenURL), deviceKey: deviceKey, pending: state.pendingUsers,
+                getRecord: { try ops.get(bsdName: vol.bsdName, uuid: $0) })
+        }
+
+        let inspection = try inspect()
+        state.pendingUsers = inspection.pendingUsers
+        if inspection.healthy {
+            state.phase = .healthy
+            if !dryRun { try state.save() }
+            print("PASS: SecureToken healthy on \(vol.bsdName) (validUsers=\(inspection.validOwners.count), EFT1/EFV1 and Volume Owner verified).")
+            return 0
+        }
+        if inspection.needsCleanup {
+            if dryRun {
+                print("WOULD_HEAL: mismatchedAccessToken=\(inspection.staleAccess != nil), staleUnlockRecords=\(inspection.staleUsers.count)")
+                return 0
+            }
+            guard !check.verifyOnly else {
+                throw OtaError.verificationFailed("SecureToken mismatch remains after the boot check")
+            }
+            state.phase = .cleaning
+            try state.save()
+            try performSecureTokenCleanup(inspection, backup: { raw in
+                let backup = URL(fileURLWithPath: "/var/root/secureaccesstoken.plist.bak.\(UUID().uuidString)")
+                try backupStaleToken(raw, source: tokenURL, backup: backup)
+            }, recheck: {
+                guard try resolveUnencryptedDataVolume() == vol else {
+                    throw OtaError.safetyCheckFailed("Data volume or encryption state changed during inspection")
+                }
+                return try inspect()
+            }, removeTag: { name in
+                runCmd("/usr/bin/dscl", [".", "-delete", "/Users/\(name)", "AuthenticationAuthority", ";SecureToken;"]).code
+            }, removeRecord: { id in
+                guard try ops.get(bsdName: vol.bsdName, uuid: id) == inspection.staleRecords[id] else {
+                    throw OtaError.verificationFailed("APFS record changed during repair")
+                }
+                return ops.remove(bsdName: vol.bsdName, uuid: id)
+            }, removeAccess: { raw in
+                guard try Data(contentsOf: tokenURL) == raw else {
+                    throw OtaError.verificationFailed("Preboot token changed during repair")
+                }
+                try FileManager.default.removeItem(at: tokenURL)
+            }, restartDirectory: {
+                runCmd("/usr/bin/killall", ["opendirectoryd"]).code
+            })
+        }
+        state.phase = .pendingLogin
+        if !dryRun { try state.save() }
+        print("PENDING: SecureToken awaits login and verified Volume Owner status (pendingUsers=\(state.pendingUsers.count)).")
+        return 75
+    } catch {
+        if !dryRun {
+            state.phase = .failed
+            do { try state.save() } catch { fputs("ERROR: Cannot record SecureToken failure: \(error)\n", stderr) }
+        }
+        throw error
     }
 }
 
@@ -2098,37 +2228,108 @@ func cmdSelfTestSecureToken() throws {
           !verifyFvDeviceMac(blob: Data(repeating: 0, count: 127), expectedType: 1, devKey: keyA) else {
         throw OtaError.verificationFailed("SecureToken EFT1/EFV1 HMAC self-test failed")
     }
+    print("PASS: elden-ota SecureToken EFT1/EFV1 HMAC self-test OK.")
+
+    let account = UUID(), other = UUID()
+    let active = LocalHumanUser(name: "fixture", generatedUUID: account, hasSecureTokenTag: true, hasDisabledSecureTokenTag: false)
+    let disabled = LocalHumanUser(name: "fixture", generatedUUID: account, hasSecureTokenTag: true, hasDisabledSecureTokenTag: true)
+    let cleared = LocalHumanUser(name: "fixture", generatedUUID: account, hasSecureTokenTag: false, hasDisabledSecureTokenTag: false)
     let off = CmdResult(code: 0, out: "FileVault is Off.\n")
     let plain = ["FileVault": false, "Encryption": false]
-    let localID = UUID()
-    let userList = try PropertyListSerialization.data(
-        fromPropertyList: ["Users": [["APFSCryptoUserUUID": localID.uuidString]]], format: .xml, options: 0)
-    let legacy = CmdResult(code: 0, out: String(decoding: userList, as: UTF8.self))
+    let failed = CmdResult(code: 1, out: "")
+    func plist(_ value: Any) throws -> Data {
+        try PropertyListSerialization.data(fromPropertyList: value, format: .xml, options: 0)
+    }
+    func list(_ ids: [UUID]) throws -> CmdResult {
+        let data = try plist(["Users": ids.map { ["APFSCryptoUserUUID": $0.uuidString] }])
+        return CmdResult(code: 0, out: String(decoding: data, as: UTF8.self))
+    }
+    let one = try list([account]), none = try list([])
+    let currentToken = try plist(["SecureAccessToken": eftA])
+    let staleToken = try plist(["SecureAccessToken": makeBlob(magic: "EFT1", type: 1, key: keyB)])
+    let staleRecord = makeBlob(magic: "EFV1", type: 2, key: keyB)
+    let ownerText = "+-- \(account)\n|   Volume Owner: Yes\n+-- \(other)\n    Volume Owner: No\n"
+    let owners = try parseVolumeOwners(CmdResult(code: 0, out: ownerText))
+    func inspect(_ user: LocalHumanUser, _ rows: CmdResult, _ token: Data?, _ ownerIDs: Set<UUID>,
+                 pending: Set<UUID> = [], get: ((UUID) throws -> Data)?) throws -> SecureTokenInspection {
+        try inspectSecureToken(users: [user], apfsList: rows, owners: ownerIDs, access: token,
+                               deviceKey: keyA, pending: pending, getRecord: get)
+    }
+    let valid: (UUID) -> Data = { _ in efvA }
+    let stale: (UUID) -> Data = { _ in staleRecord }
     guard isUnencryptedDataVolume(off, plain),
-          !isUnencryptedDataVolume(CmdResult(code: 1, out: off.out), plain),
-          !isUnencryptedDataVolume(CmdResult(code: 0, out: "FileVault is On."), plain),
+          !isUnencryptedDataVolume(failed, plain),
           !isUnencryptedDataVolume(off, [:]),
-          !isUnencryptedDataVolume(off, ["FileVault": false, "Encryption": true]),
           !isUnencryptedDataVolume(off, ["FileVault": true, "Encryption": false]),
-          try parseDataVolumeLocalCryptoUsers(legacy, localIDs: [localID]) == [localID],
-          (try? parseDataVolumeLocalCryptoUsers(legacy, localIDs: [])) == nil,
-          (try? parseDataVolumeLocalCryptoUsers(CmdResult(code: 1, out: ""), localIDs: [])) == nil,
-          (try? parseDataVolumeLocalCryptoUsers(CmdResult(code: 0, out: "unreadable"), localIDs: [])) == nil else {
-        throw OtaError.verificationFailed("SecureToken inspection guard self-test failed")
+          !isUnencryptedDataVolume(off, ["FileVault": false, "Encrypted": true]),
+          (try? inspect(active, failed, currentToken, [], get: valid)) == nil,
+          (try? inspect(active, CmdResult(code: 0, out: "invalid"), currentToken, [], get: valid)) == nil,
+          (try? inspect(active, list([other]), currentToken, [], get: valid)) == nil,
+          (try? inspect(active, none, currentToken, [], get: nil)) == nil,
+          (try? inspect(active, one, currentToken, []) { _ in throw OtaError.commandFailed("fixture") }) == nil,
+          (try? inspect(active, one, currentToken, []) { _ in Data() }) == nil,
+          (try? inspect(active, one, Data(), [], get: valid)) == nil,
+          (try? parseVolumeOwners(failed)) == nil else {
+        throw OtaError.verificationFailed("SecureToken incomplete inspection accepted")
     }
-    let fm = FileManager.default
-    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try fm.createDirectory(at: dir, withIntermediateDirectories: false)
-    defer { try? fm.removeItem(at: dir) }
-    let source = dir.appendingPathComponent("source")
-    let backup = dir.appendingPathComponent("backup")
-    try eftA.write(to: source)
-    try backupStaleToken(eftA, source: source, backup: backup)
-    guard (try? backupStaleToken(efvA, source: source, backup: backup)) == nil,
-          try Data(contentsOf: source) == eftA, try Data(contentsOf: backup) == eftA else {
-        throw OtaError.verificationFailed("SecureToken backup guard self-test failed")
+    print("PASS: SecureToken inspection failures blocked.")
+
+    let cleanup = try inspect(active, one, staleToken, [], get: stale)
+    let waiting = try inspect(cleared, none, nil, [], pending: cleanup.pendingUsers, get: valid)
+    let recovered = try inspect(active, one, currentToken, owners, pending: waiting.pendingUsers, get: valid)
+    let unresolved = try [
+        inspect(active, none, currentToken, [], get: valid),
+        inspect(active, none, nil, [], get: valid),
+        inspect(disabled, one, staleToken, [], get: stale),
+        inspect(cleared, none, nil, [], get: valid),
+        inspect(active, one, nil, owners, get: valid),
+        inspect(active, one, currentToken, [other], get: valid),
+        inspect(active, one, currentToken, owners, pending: [other], get: valid),
+        inspect(cleared, one, currentToken, owners, get: valid),
+        waiting,
+    ]
+    guard owners == [account], cleanup.staleUsers == [active], cleanup.staleAccess == staleToken,
+          waiting.pendingUsers == [account], unresolved.allSatisfy({ !$0.healthy && !$0.needsCleanup }),
+          recovered.healthy, recovered.validOwners == [account] else {
+        throw OtaError.verificationFailed("SecureToken re-grant verification failed")
     }
-    print("PASS: elden-ota SecureToken EFT1/EFV1 HMAC self-test OK. Inspection and backup guards OK.")
+    print("PASS: SecureToken pending login and same-user Volume Owner verified.")
+
+    let steps = ["backup", "recheck", "tag", "record", "access", "restart"]
+    for failure in 0...steps.count {
+        var calls: [String] = []
+        func step(_ name: String) -> Int32 {
+            calls.append(name)
+            return calls.count == failure + 1 ? 1 : 0
+        }
+        let applied: Void? = try? performSecureTokenCleanup(cleanup, backup: { _ in
+            if step("backup") != 0 { throw OtaError.commandFailed("fixture") }
+        }, recheck: {
+            step("recheck") == 0 ? cleanup : recovered
+        }, removeTag: { _ in step("tag") }, removeRecord: { _ in step("record") }, removeAccess: { _ in
+            if step("access") != 0 { throw OtaError.commandFailed("fixture") }
+        }, restartDirectory: { step("restart") })
+        guard (applied != nil) == (failure == steps.count), calls == Array(steps.prefix(failure + 1)) else {
+            throw OtaError.verificationFailed("SecureToken cleanup failed to stop at step \(failure)")
+        }
+    }
+    print("PASS: SecureToken partial cleanup stopped at every failed step.")
+
+    for phase in [SecureTokenState.Phase.cleaning, .failed, .pendingLogin, .healthy] {
+        let previous = SecureTokenState(boot: "boot", identity: "device", phase: phase,
+                                        pendingUsers: phase == .healthy ? [] : [account])
+        let restart = SecureTokenState.resume(previous, mode: .boot, boot: "boot", identity: "device")
+        let reboot = SecureTokenState.resume(previous, mode: .boot, boot: "next", identity: "device")
+        let changed = SecureTokenState.resume(previous, mode: .boot, boot: "boot", identity: "other")
+        let verify = SecureTokenState.resume(nil, mode: .verify, boot: "boot", identity: "device")
+        guard previous.publicStatus["healed"] as? Bool == (phase == .healthy),
+              restart.verifyOnly, restart.skip == (phase == .healthy),
+              !reboot.verifyOnly, reboot.state.pendingUsers == previous.pendingUsers,
+              !changed.verifyOnly, changed.state.pendingUsers.isEmpty, verify.verifyOnly else {
+            throw OtaError.verificationFailed("SecureToken boot journal replayed a cleanup")
+        }
+    }
+    print("PASS: SecureToken boot and identity replay checks OK.")
 }
 
 func readCurrentPlatformUuid() -> String? {
@@ -2181,9 +2382,9 @@ func printUsage() {
       elden-ota verify <BOOT.BIN> [--expected-sha256 <hex>]
       elden-ota verify-identity <IDENTITY.BIN>
       elden-ota clear-attempts
-      sudo elden-ota ensure-identity [--from-file <IDENTITY.BIN>] [--force-battery]
+      sudo elden-ota ensure-identity [--from-file <IDENTITY.BIN>] [--for-update] [--force-battery]
       sudo elden-ota heal-secure-token [--dry-run]
-      sudo elden-ota apply <BOOT.BIN> [--expected-sha256 <hex>] [--reboot] [--allow-no-backup] [--force-battery] [--keep-screen-lock]
+      sudo elden-ota apply <BOOT.BIN> [--expected-sha256 <hex>] [--repair-identity] [--reboot] [--allow-no-backup] [--force-battery] [--keep-screen-lock]
       sudo elden-ota apply-uefi <UniXNU.efi> [--expected-sha256 <hex>] [--touch-fw <touch.bin>] [--force-battery]
       sudo elden-ota export-scan <out-dir>
       sudo elden-ota save-scan <scan-dir> [--force-battery]
@@ -2228,13 +2429,15 @@ func main() {
         case "ensure-identity":
             try cmdEnsureIdentity(
                 fromFile: flag("--from-file"),
-                forceBattery: rest.contains("--force-battery")
+                forceBattery: rest.contains("--force-battery"),
+                updating: rest.contains("--for-update")
             )
         case "heal-secure-token":
-            guard rest.isEmpty || rest == ["--dry-run"] else {
-                throw OtaError.usage("heal-secure-token [--dry-run]")
-            }
-            try cmdHealSecureToken(dryRun: rest.contains("--dry-run"))
+            exit(try cmdHealSecureToken(mode: rest.contains("--dry-run") ? .dryRun : .manual))
+        case "boot-secure-token":
+            exit(try cmdHealSecureToken(mode: .boot))
+        case "verify-secure-token":
+            exit(try cmdHealSecureToken(mode: .verify))
         case "--self-test-secure-token":
             try cmdSelfTestSecureToken()
         case "clear-attempts":
@@ -2248,7 +2451,8 @@ func main() {
                 doReboot: rest.contains("--reboot"),
                 allowNoBackup: rest.contains("--allow-no-backup"),
                 forceBattery: rest.contains("--force-battery"),
-                keepScreenLock: rest.contains("--keep-screen-lock")
+                keepScreenLock: rest.contains("--keep-screen-lock"),
+                repairIdentity: rest.contains("--repair-identity")
             )
             try cmdApply(path, opts: opts)
         case "apply-uefi":

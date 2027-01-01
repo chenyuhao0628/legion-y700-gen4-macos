@@ -582,8 +582,15 @@ def _scan_unixnu_android_sdam_arm64(data: bytes) -> dict[str, bool]:
     }
 
 
-def _verify_elden_unixnu_efi(data: bytes, violations: list[str]) -> None:
-    """Reject OnePlus erhai UniXNU.efi (Pitfall #71/#75) or stale UniXNU.efi missing SDAM2 Android action (Pitfall #85)."""
+def _verify_elden_unixnu_efi(data: bytes, violations: list[str], *, require_current: bool = False) -> None:
+    """Check board and Android support, plus the current menu contract for new releases."""
+    if HOST_PATH_RE.search(data):
+        violations.append("UniXNU.efi: embeds build-host personal path")
+    if require_current and (b"remember_last\0" not in data or b"Menu last-os write failed" not in data):
+        violations.append(
+            "UniXNU.efi: missing remember_last config reader or last-OS writer, "
+            "rebuild the Elden boot manager with the current firmware patch"
+        )
     if ERHAI_RAMOOPS_BASE_U64 in data or ERHAI_RAMOOPS_CONSOLE_U64 in data:
         violations.append(
             "UniXNU.efi (Pitfall #71): embeds OnePlus erhai ramoops 0xAFFF00000; "
@@ -623,6 +630,24 @@ def _verify_elden_unixnu_efi(data: bytes, violations: list[str]) -> None:
         violations.append(
             "UniXNU.efi (Pitfall #85): missing gRT->ResetSystem(EfiResetCold=0) call sequence in Android/reboot action"
         )
+
+
+def _select_unixnu_efi(out: Path, *, require_current: bool) -> Path:
+    # A cached elden-release menu can predate the firmware just built in $OUT.
+    rejected = []
+    for path in (out / "elden-release/UniXNU.efi", out / "UniXNU.efi"):
+        if not path.is_file():
+            continue
+        if not require_current:
+            return path
+        issues = []
+        _verify_elden_unixnu_efi(path.read_bytes(), issues, require_current=True)
+        if not issues:
+            return path
+        rejected.append(f"{path.relative_to(out)}: " + ", ".join(issues))
+    if rejected:
+        raise ValueError("No compatible Elden boot menu:\n  - " + "\n  - ".join(rejected))
+    raise FileNotFoundError(f"Missing required boot artifact for prebuilt: {out / 'UniXNU.efi'}")
 
 
 def _verify_elden_hw_dtb(data: bytes, violations: list[str]) -> None:
@@ -684,7 +709,7 @@ def pack_npu(args, cfg):
         if subprocess.check_output(["nm", "-gU", binary], text=True).split()[-1] != "_OBJC_CLASS_$_TurnipMetalDevice":
             raise ValueError("unexpected Metal principal")
         result = pack_prebuilt(repo=args.repo, out=out, dist=work / "dist",
-                               cfg=cfg, profile_name=base["profile"])
+                               cfg=cfg, profile_name=base["profile"], reuse_verified_base=True)
         (work / "dist").rename(dest)
         return result
 
@@ -698,6 +723,9 @@ DRIVER_MARKERS = (
     ("Sm8750Wifi", "Sm8750Wifi.o", b"Sm8750WifiHePeerV1", "Wi-Fi HE peer negotiation"),
     ("Sm8750AirLink", "Sm8750SkywalkQueues.o", b"Sm8750SkywalkPacketPool", "AWDL packet preparation"),
     ("Sm8750AirLink", "Sm8750AirLinkInterface.o", b"HiddenInterface", "hidden AWDL service"),
+    ("Sm8750Policy", "Sm8750Policy.o", b"sm8750_policy_sleep_protocol", "sleep protocol v2"),
+    ("Sm8750Policy", "Sm8750Policy.o", b"sm8750_policy_sleep_cancel", "safe sleep cancellation"),
+    ("Sm8750Policy", "Sm8750Policy.o", b"sm8750-policy-display-sleep-request", "display sleep request sequence"),
 )
 
 
@@ -795,6 +823,7 @@ def pack_prebuilt(
     toolbox_app: Path | None = None,
     center_app: Path | None = None,
     docker_dir: Path | None = None,
+    reuse_verified_base: bool = False,
 ) -> dict:
     repo = Path(repo).resolve()
     out = Path(out).resolve()
@@ -814,8 +843,11 @@ def pack_prebuilt(
         raise ValueError(f"Profile {profile_name!r} contains banned modules: {hit}")
 
     upstream_version = (repo / "VERSION").read_text().strip() if (repo / "VERSION").is_file() else "0.17.0"
+    current_release = upstream_version.startswith("1.") and not reuse_verified_base
     if upstream_version.startswith("1."):
-        issues = check_driver_objects(modules, lambda path: (out / path).read_bytes())
+        # A paired NPU build retains the verified base release's menu and sleep driver.
+        checked = [m for m in modules if m != "Sm8750Policy"] if reuse_verified_base else modules
+        issues = check_driver_objects(checked, lambda path: (out / path).read_bytes())
         if issues:
             raise ValueError("Stale kernel drivers:\n  - " + "\n  - ".join(issues))
 
@@ -832,9 +864,7 @@ def pack_prebuilt(
     if not shim_src.is_file():
         shim_src = out / "boot-inputs/esp-shim.bin"
     abl_dtb_src = out / "boot-inputs/erhai-abl.dtb"
-    unixnu_src = out / "elden-release/UniXNU.efi"
-    if not unixnu_src.is_file():
-        unixnu_src = out / "UniXNU.efi"
+    unixnu_src = _select_unixnu_efi(out, require_current=current_release)
 
     required_boot = [
         ("erhai-esp.fd", fd_src, 0o644),
@@ -958,6 +988,13 @@ def pack_prebuilt(
             elden_docker.check_updater((selected / elden_docker.OTA_SUFFIX).read_bytes())
         factory["docker"] = elden_docker.add_to_archives(
             docker_dir, cfg, profile_name, dict(boot=boot_items, kernel=kernel_items, userland=userland_items))
+        if current_release:
+            # The EFI selected on a fresh install must pass the same menu checks as
+            # the stock recovery loader before replacing any existing archive.
+            issues = []
+            _verify_elden_unixnu_efi((Path(docker_dir) / "UniXNU.efi").read_bytes(), issues, require_current=True)
+            if issues:
+                raise ValueError(elden_docker.PREFIX + ", ".join(issues))
     archives_meta: dict[str, dict] = {}
     for role, items in (("boot", boot_items), ("kernel", kernel_items), ("userland", userland_items)):
         filename = ARCHIVE_NAMES[role]
@@ -1004,7 +1041,7 @@ def pack_prebuilt(
     sums = "".join(f"{sha256_file(dist / name)}  {name}\n" for name in sum_files)
     (dist / SUMS_NAME).write_text(sums)
 
-    violations = verify_prebuilt_dist(dist, cfg)
+    violations = verify_prebuilt_dist(dist, cfg, require_current_drivers=current_release)
     if violations:
         raise ValueError("Prebuilt compliance gate failed:\n  - " + "\n  - ".join(violations))
     return manifest
@@ -1347,12 +1384,12 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
                         boot_shim_data = sdata
                         if HOST_PATH_RE.search(sdata):
                             violations.append(f"{filename}:{member.name}: embeds build-host personal path")
-                    elif member.name == "UniXNU.efi":
-                        saw_unixnu = True
-                        udata = fobj.read()
-                        _verify_elden_unixnu_efi(udata, violations)
-                        if HOST_PATH_RE.search(udata):
-                            violations.append(f"{filename}:{member.name}: embeds build-host personal path")
+                    elif member.name in ("UniXNU.efi", elden_docker.PREFIX + "UniXNU.efi"):
+                        if member.name == "UniXNU.efi":
+                            saw_unixnu = True
+                        issues = []
+                        _verify_elden_unixnu_efi(fobj.read(), issues, require_current=require_current_drivers)
+                        violations.extend(msg.replace("UniXNU.efi", member.name, 1) for msg in issues)
                     elif member.name == "boot-inputs/erhai-hw.dtb":
                         saw_hw_dtb = True
                         ddata = fobj.read()
@@ -1545,7 +1582,7 @@ def main() -> int:
     p_ver.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p_ver.add_argument("--toolkit-dir", type=Path, help="Compare the toolkit tarball, standalone ZIP and factory app")
     p_ver.add_argument("--require-current-drivers", action="store_true",
-                       help="Check v1 display, audio, Bluetooth, Wi-Fi and AirLink objects before release")
+                       help="Check the v1 boot menu, sleep, display, audio, Bluetooth, Wi-Fi and AirLink objects before release")
     p_ver.add_argument("--for-install", action="store_true",
                        help="Check an existing download for installation, excluding utilities discarded during hydration")
 

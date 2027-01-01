@@ -42,23 +42,7 @@ cp tone.sh tone.js ambient.command "$stage/"
 cat layout.js guard.js > "$stage/guard.js"
 chmod 700 "$stage/tone.sh" "$stage/ambient.command"
 
-compile() {
-    local source="$1" output="$2" suffix="$3" icon="$4"
-    osacompile -l JavaScript -s -o "$output" "$source.js"
-    local plist="$output/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c 'Delete :CFBundleIdentifier' "$plist" 2>/dev/null || true
-    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string local.y700guide.$suffix" "$plist"
-    if [[ -n "$icon" ]]; then
-        cp "icons/$icon.icns" "$output/Contents/Resources/applet.icns"
-        /usr/libexec/PlistBuddy -c 'Delete :CFBundleIconFile' "$plist" 2>/dev/null || true
-        /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string applet.icns' "$plist"
-    fi
-    plutil -lint "$plist" >/dev/null
-}
-seal() {
-    codesign --force --sign - "$1"
-    codesign --verify --deep --strict "$1"
-}
+source "$here/compile.sh"
 
 cat Display.js layout.js > "$stage/Display.js"
 compile "$stage/Display" "$stage/Y700 色彩面板.app" display Display

@@ -192,8 +192,39 @@ private struct UnlockHome: View {
                     AdminSettings(state:s,refresh:refresh)
                     if !result.isEmpty { Label(result, systemImage:"checkmark.circle.fill").foregroundStyle(.green) }
                 } else {
-                    Label(s.vaultCorrupt == true ? "无法读取原有配置，已停止更改。" : s.message,
-                          systemImage:"exclamationmark.triangle")
+                    Section {
+                        Label(s.vaultCorrupt == true ? "无法读取原有配置，已停止更改。" : s.message,
+                              systemImage:"exclamationmark.triangle")
+                            .fixedSize(horizontal: false, vertical: true)
+                        if s.error == "unlock_not_installed" || s.error == "daemon_not_registered" || s.error == "daemon_not_running" {
+                            HStack(spacing: 10) {
+                                Button("打开 EldenCenter 组件页") {
+                                    let host = URL(fileURLWithPath: "/Applications/EldenCenter.app")
+                                    if UnlockWindowDelegate.hostedBareHelper ||
+                                        NSWorkspace.shared.runningApplications.contains(where: { $0.bundleURL == host }) {
+                                        DistributedNotificationCenter.default().postNotificationName(
+                                            NSNotification.Name("org.elden.EldenCenter.openCenterUI"),
+                                            object: "tools", userInfo: nil, deliverImmediately: true
+                                        )
+                                    } else {
+                                        let config = NSWorkspace.OpenConfiguration()
+                                        config.arguments = ["--section", "tools"]
+                                        NSWorkspace.shared.openApplication(at: host, configuration: config)
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                if s.error == "daemon_not_running" {
+                                    Button("打开登录项与扩展") {
+                                        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+                                            NSWorkspace.shared.open(url)
+                                        }
+                                    }
+                                }
+                                Button("刷新") { refresh() }
+                            }
+                            .padding(.top, 4)
+                        }
+                    }
                 }
             } else { ProgressView("正在读取解锁设置…") }
         }

@@ -96,7 +96,7 @@ struct AutomationPackRegistry {
     ) -> [LoadedProfile] {
         var byId: [String: LoadedProfile] = [AutomationProfileSpec.defaultId: LoadedProfile(spec: .defaultProfile, source: .builtin)]
         var order: [String] = [AutomationProfileSpec.defaultId]
-        let discovered = EldenPluginDiscovery.discoverAll(
+        let discovered = EldenPluginDiscovery.enabledPacks(
             builtinDir: builtinDir, adminDir: adminDir, userDir: userDir
         )
         let decoder = JSONDecoder()

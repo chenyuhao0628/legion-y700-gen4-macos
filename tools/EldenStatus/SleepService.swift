@@ -401,6 +401,14 @@ final class SleepService {
     private var errorUntil: TimeInterval = 0
     private static let keyControl = "machdep.sm8750_policy_key_mode"
 
+    static func isFusOrUnlockTransitionActive(
+        handoffPath: String = ELDEN_FUS_HANDOFF_PATH,
+        phasePath: String = ELDEN_UNLOCK_PHASE_PATH,
+        nowMs: UInt64 = eldenMonotonicMs()
+    ) -> Bool {
+        eldenIsTransitionActiveAt(handoffPath, phasePath, nowMs, true, nil, 0)
+    }
+
     init() {
         let last = SleepReport.read()
         policy = SleepPolicy(handledTimer: last?.lastTimer, timerState: last?.timerState,
@@ -427,7 +435,8 @@ final class SleepService {
 
     /// Returns true if dark-screen Low Power Mode transitioned so caller can re-evaluate clocks immediately.
     @discardableResult
-    func tick(_ sample: SleepSample, configVersion version: Double) -> Bool {
+    func tick(_ sample: SleepSample, configVersion version: Double,
+              transitionPending: () -> Bool, dockActive: () -> Bool) -> Bool {
         var s = sample
         if version != configVersion {
             configVersion = version
@@ -466,7 +475,43 @@ final class SleepService {
         s.keyboardOrMouse = pollInputs && peripherals.connected
         report.peripheral = s.keyboardOrMouse
         if settings.idleDue(s) { s.displayBusy = displayHeld() }
-        let decision = policy.evaluate(settings, s, otherSleepHold: otherSleepHold)
+        func fail(_ reason: String) {
+            report.error = reason
+            actionError = reason
+            errorUntil = s.uptime + 15
+        }
+        func blankDisplay(keepRunning: Bool) -> SleepPolicy.Submission {
+            hold(keepRunning)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+            process.arguments = ["displaysleepnow"]
+            guard !transitionPending() else { return .deferred }
+            do {
+                try process.run()
+                process.waitUntilExit()
+                guard process.terminationStatus == 0 else {
+                    fail("系统拒绝息屏")
+                    return .rejected
+                }
+                return .accepted
+            } catch {
+                fail("无法执行息屏")
+                return .rejected
+            }
+        }
+        func requestSleep() -> SleepPolicy.Submission {
+            let port = IOPMFindPowerManagement(kIOMainPortDefault)
+            defer { if port != 0 { IOServiceClose(port) } }
+            guard !dockActive(), !transitionPending() else { return .deferred }
+            hold(false)
+            guard port != 0, IOPMSleepSystem(port) == kIOReturnSuccess else {
+                fail("系统拒绝休眠")
+                return .rejected
+            }
+            return .accepted
+        }
+        let decision = policy.evaluate(settings, s, otherSleepHold: otherSleepHold,
+                                       blankDisplay: blankDisplay, requestSleep: requestSleep)
         if let current = readSysctlInt32(Self.keyControl) {
             report.keyMode = ShortPress(rawValue: current)
             if !s.keyPending && current != decision.key.rawValue {
@@ -480,39 +525,14 @@ final class SleepService {
         report.darkLowPowerActive = bgPower.darkLowPowerActive
         report.powerNapDisabled = bgPower.powerNapDisabled
         report.spotlightDisabled = bgPower.spotlightDisabled
-        func fail(_ reason: String) {
-            report.error = reason
-            actionError = reason
-            errorUntil = s.uptime + 15
-        }
         if decision.action == .wake {
             let code = IOPMAssertionDeclareUserActivity("Elden 键鼠唤亮" as CFString, kIOPMUserActiveLocal, &activity)
             if code != kIOReturnSuccess { fail("键鼠唤亮失败") }
-        }
-        if decision.action == .blank {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-            process.arguments = ["displaysleepnow"]
-            do {
-                try process.run()
-                process.waitUntilExit()
-                if process.terminationStatus != 0 { fail("系统拒绝息屏") }
-            } catch { fail("无法执行息屏") }
         }
         report.lastTimer = policy.handledTimer
         report.lastDisplay = policy.handledDisplay
         report.timerState = policy.timerState
         publish(at: s.uptime)
-        if decision.action == .sleep {
-            let port = IOPMFindPowerManagement(kIOMainPortDefault)
-            defer { if port != 0 { IOServiceClose(port) } }
-            if port == 0 || IOPMSleepSystem(port) != kIOReturnSuccess {
-                policy.sleepRejected(at: s.uptime)
-                report.timerState = policy.timerState
-                fail("系统拒绝休眠")
-                publish(at: s.uptime)
-            }
-        }
         return lpmChanged
     }
 

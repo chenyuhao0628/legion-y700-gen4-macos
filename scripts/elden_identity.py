@@ -45,13 +45,13 @@ _VALID_ASCII = frozenset(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 PLACEHOLDER_WIFI_MAC = bytes.fromhex("025049414e01")
 
 
-def _check_ecid_mac(ecid: bytes, mac: bytes) -> None:
-    if len(ecid) != 8 or not any(ecid):
-        raise ValueError("ECID must be 8 non-zero bytes")
-    if len(mac) != 6 or (mac[0] & 1) or not any(mac):
-        raise ValueError("Wi-Fi MAC must be a 6-byte unicast non-zero address")
-    if mac == PLACEHOLDER_WIFI_MAC:
-        raise ValueError("Wi-Fi MAC must not be the shared build placeholder")
+def _valid_mac(mac: bytes) -> bool:
+    return len(mac) == 6 and not (mac[0] & 1) and any(mac) and mac != PLACEHOLDER_WIFI_MAC
+
+
+def _check_mac(mac: bytes) -> None:
+    if not _valid_mac(mac):
+        raise ValueError("Wi-Fi MAC must be a non-placeholder, non-zero unicast address")
 
 
 def _check_token(value: str | bytes, length: int, label: str) -> bytes:
@@ -67,7 +67,9 @@ def _random_token(length: int) -> str:
 
 def pack_identity(ecid: bytes, mac: bytes, serial: str | bytes, mlb: str | bytes) -> bytes:
     """Pack a 64-byte version 2 DRID IDENTITY.BIN record."""
-    _check_ecid_mac(ecid, mac)
+    if len(ecid) != 8 or not any(ecid):
+        raise ValueError("ECID must be 8 non-zero bytes")
+    _check_mac(mac)
     serial_bytes = _check_token(serial, SERIAL_LEN, "serial")
     mlb_bytes = _check_token(mlb, MLB_LEN, "MLB")
     body = (
@@ -84,8 +86,8 @@ def pack_identity(ecid: bytes, mac: bytes, serial: str | bytes, mlb: str | bytes
     return body + struct.pack("<I", crc)
 
 
-def unpack_identity(data: bytes) -> tuple[bytes, bytes, str, str]:
-    """Validate and unpack (ecid, mac, serial, mlb); raises ValueError if invalid."""
+def _identity_fields(data: bytes) -> tuple[bytes, bytes, str, str]:
+    """Verify the original checksum and every field except the replaceable MAC."""
     if len(data) != IDENTITY_BYTES or data[:4] != MAGIC:
         raise ValueError("Not a valid 64-byte DRID identity record")
     ver, reserved = struct.unpack_from("<HH", data, 4)
@@ -97,10 +99,25 @@ def unpack_identity(data: bytes) -> tuple[bytes, bytes, str, str]:
         raise ValueError(f"CRC-32 mismatch (got 0x{actual_crc:08x}, expected 0x{expected_crc:08x})")
     ecid = bytes(data[8:16])
     mac = bytes(data[16:22])
-    _check_ecid_mac(ecid, mac)
+    if not any(ecid):
+        raise ValueError("ECID must be 8 non-zero bytes")
     serial = _check_token(data[28:38], SERIAL_LEN, "serial").decode("ascii")
     mlb = _check_token(data[38:55], MLB_LEN, "MLB").decode("ascii")
     return ecid, mac, serial, mlb
+
+
+def unpack_identity(data: bytes) -> tuple[bytes, bytes, str, str]:
+    fields = _identity_fields(data)
+    _check_mac(fields[1])
+    return fields
+
+
+def _random_mac() -> bytes:
+    while True:
+        mac = bytearray(secrets.token_bytes(6))
+        mac[0] = (mac[0] | 0x02) & ~0x01
+        if mac != PLACEHOLDER_WIFI_MAC:
+            return bytes(mac)
 
 
 def generate_identity() -> bytes:
@@ -108,12 +125,30 @@ def generate_identity() -> bytes:
     ecid = bytes(8)
     while not any(ecid):
         ecid = secrets.token_bytes(8)
-    while True:
-        mac = bytearray(secrets.token_bytes(6))
-        mac[0] = (mac[0] | 0x02) & ~0x01
-        if any(mac) and bytes(mac) != PLACEHOLDER_WIFI_MAC:
-            break
-    return pack_identity(ecid, bytes(mac), _random_token(SERIAL_LEN), _random_token(MLB_LEN))
+    return pack_identity(ecid, _random_mac(), _random_token(SERIAL_LEN), _random_token(MLB_LEN))
+
+
+def recover_identity(primary: bytes | None, backup: bytes | None) -> tuple[str, bytes] | None:
+    """Only trust a MAC repair after validating the unmodified DRID record."""
+    repair = None
+    for action, raw in (("preserved", primary), ("restored_from_backup", backup)):
+        if not raw:
+            continue
+        try:
+            ecid, mac, serial, mlb = _identity_fields(raw)
+        except ValueError:
+            continue
+        core = (ecid, serial, mlb)
+        if repair is not None and core != repair:
+            # A different tablet's backup must never replace a recoverable live identity.
+            continue
+        if _valid_mac(mac):
+            return action, raw
+        repair = core
+    if repair is not None:
+        ecid, serial, mlb = repair
+        return "repaired_mac", pack_identity(ecid, _random_mac(), serial, mlb)
+    return None
 
 
 def read_from_esp(esp_fat: Path) -> bytes | None:
@@ -148,11 +183,11 @@ def write_to_esp(esp_fat: Path, data: bytes) -> None:
 
 def _write_private_file(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
 
 
 def fingerprint(data: bytes) -> str:
@@ -171,13 +206,29 @@ def ensure_identity(store_path: Path, esp_fat: Path | None = None, create_if_mis
     esp_data: bytes | None = None
     if esp_fat is not None and esp_fat.is_file():
         esp_data = read_from_esp(esp_fat)
-        if esp_data is not None:
-            unpack_identity(esp_data)
 
     store_data: bytes | None = None
     if store_path.is_file():
         store_data = store_path.read_bytes()
-        unpack_identity(store_data)
+
+    # A host store may belong to another tablet. Permit only a MAC-only
+    # difference with intact checksums on both sides, never a change of device.
+    records = [raw for raw in (esp_data, store_data) if raw is not None]
+    fields = [_identity_fields(raw) for raw in records]
+    if any(not _valid_mac(mac) for _, mac, _, _ in fields):
+        if len({(ecid, serial, mlb) for ecid, _, serial, mlb in fields}) != 1:
+            raise ValueError("IDENTITY MISMATCH: refusing to replace the host or ESP identity")
+        _, chosen = recover_identity(esp_data, store_data)
+        for raw in records:
+            if raw != chosen:
+                _write_private_file(store_path.parent / "identity-originals" / (fingerprint(raw) + ".bin"), raw)
+        if store_data != chosen:
+            _write_private_file(store_path, chosen)
+        if esp_fat is not None and esp_fat.is_file() and esp_data != chosen:
+            write_to_esp(esp_fat, chosen)
+            if read_from_esp(esp_fat) != chosen:
+                raise RuntimeError("IDENTITY.BIN readback mismatch after repair")
+        return "repaired_mac", chosen
 
     if esp_data is not None and store_data is not None:
         if esp_data != store_data:

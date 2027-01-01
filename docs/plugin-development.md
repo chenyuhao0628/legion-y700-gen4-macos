@@ -6,7 +6,7 @@
 
 ## 1. 总体架构：微内核宿主 + 三层开放生态
 
-`EldenCenter.app` 作为唯一持有 TCC 系统权限的微内核宿主，通过 **Broker v2**（本地 `0600` Unix Domain Socket + 单次启动随机令牌 + `getpeereid` 校验）托管全部功能插槽；官方内置实现与社区扩展遵循同一套公开契约，且宿主始终保留官方默认实现作为秒级兜底。
+`EldenCenter.app` 通过 **Broker v2**（本地 `0600` Unix Domain Socket + 单次启动随机令牌 + `getpeereid` 校验）托管全部功能插槽；官方内置实现与社区扩展遵循同一套公开契约，且宿主始终保留官方默认实现作为秒级兜底。
 
 | 层级 | `kind` | 是否执行代码 | 适用场景 | 审批策略 |
 |---|---|---|---|---|
@@ -73,6 +73,8 @@
 {"id":"1","method":"hello","params":{"plugin_id":"...","token":"..."}}
 ```
 
+旋转提示提供方通过握手后，内屏方向改变时会收到 `slot.overlay.rotation.show` 和 `rotation_deg`。通用浮层提供方收到 `slot.overlay.hud.show` 后可以调用 `ui.overlay.show` 交给宿主绘制。
+
 ### 能力列表（`capabilities`）
 
 | 能力 | 风险 | 对应 RPC / 事件 | 说明 |
@@ -89,11 +91,43 @@
 | `input.key_event` | 高 | `input.key_event` | 仅对激活的 `slot.keyboard` 开放，60/s 令牌桶流控；锁屏拦截；密码框默认拦截并切回官方键盘 |
 | `input.secure_field` | 高（默认关） | 需用户在信任页显式单独勾选 | 仅对激活的 `slot.keyboard` 生效，清单或入口摘要变更自动收回 |
 | `input.pointer_event` | 高 | `input.pointer_event` | 仅对激活的 `slot.trackpad` 开放，240/s 令牌桶流控；NaN/Inf 拦截；锁屏拦截 |
+| `ime.compose` | 高 | `ime.compose` | 已选输入法提供候选，密码框停用 |
+| `diagnostics.read` | 低 | `diagnostics.report` | 上报最多八项插件健康检查 |
 | `system.control` | 高 | `system.control.invoke` | 白名单硬件控制：`torch.set`、`refresh.set`、`performance.set`、`keyboard.toggle/show/hide`、`trackpad.toggle`、`rotation.lock`、`brightness.set`、`volume.set`、`volume.mute`、`wifi_low_latency.set`、`sleep_save.set`、`screen.lock`、`system.sleep`、`boot.switch_prompt`（锁屏全拦截） |
 
 ---
 
 ## 4. 打包 `.eldenpack` 与发布社区源
+
+### 系统与插件的分工
+
+系统修复、兼容性和基础能力升级随系统构建。可选布局、外观、交互偏好、新控件和独立面板通过插件分发。大型面板声明 `center.page` 和 `ui.panel`，握手后通过 `ui.panel.set` 注册侧栏入口。使用独立窗口时处理 `ui.panel.open`，停用时关闭所属窗口和后台进程。
+
+官方分发也采用一插件一仓库。发布后从对应版本读取 `elden-plugin.json`，校验下载包并把条目同步至主仓库 `main` 的 `registry/plugins-v2.json`。这样支持官方源的旧版本也能直接安装。
+
+### 从模板发布到平板插件广场
+
+在开发机上生成独立仓库。把示例中的 `Community/Frost` 换成实际的 GitHub 所有者和仓库名。
+
+```bash
+python3 scripts/create_plugin_repo.py Community/Frost ./Frost
+cd Frost
+python3 pack_eldenpack.py plugin --github Community/Frost --tag v1.0.0
+```
+
+1. 修改 `plugin/`，保持清单和主题中的 ID 一致。ID 为小写 `io.github.community.frost`。每个仓库发布一个插件。宿主接口版本为 `3.1.0`，清单使用 `api_version: 2`。
+2. 把生成目录的内容推到公开、未归档的 GitHub 仓库，添加 Topic `elden-plugin`。标签 `v1.0.0` 必须匹配清单 `version`。生成器已附带打包器和 Linux 发布工作流。
+3. 推送版本标签后，工作流会把 `dist/elden-plugin.json` 和 `dist/plugin.eldenpack` 一起发布为正式版。手动发布时也使用这两个附件名。目录文件为单个条目，包地址固定到同一仓库的 `releases/download/v1.0.0/plugin.eldenpack`。每次更新递增版本。
+4. GitHub 搜索收录后，打开「插件广场」，按仓库名、作者或插件名搜索并点「安装」。默认开启 GitHub 自动发现，每次进入检查 30 分钟缓存。「同步广场」可立即刷新。每轮最多读取 10 页共 1,000 个仓库，分批读取最新正式版附件。限流或网络失败时保留可用缓存。
+5. 同一 ID 优先使用官方源，其次为自定义 HTTPS 源和 GitHub。官方源只收录有正式下载包和校验值的插件。商店在安装前核对 SHA-256、ID、版本、类型、插槽、能力和最低宿主版本。单包最多 256 项，解压后不超过 32 MiB。
+
+### 授权与卸载
+
+社区可执行插件以当前用户身份运行。Broker 的 15 项能力控制插件能调用哪些宿主接口。macOS 另行管理辅助功能、自动化、摄像头等权限。请把运行时数据写到插件目录外。宿主会检查清单、入口和附带文件的摘要，变更后需要重新确认信任。插件可以通过 `/usr/bin/env python3` 使用随工具包安装的 Python。
+
+主题和布局在「外观与插槽」选用。可执行插件在「已安装与权限」确认能力，整套替换类还需选择插槽。按键和指针只供相应插槽使用。键盘密码框输入需要单独授权，停用时撤销。输入法候选仅接收普通输入。安全模式会暂停社区插件和可选桌面增强。
+
+用户安装的插件在等待审批、已停用或已启用时均可卸载。卸载会清除信任和插槽选择。内置插件可按需停用。管理员安装的插件可在访达中定位，由管理员维护。
 
 ### 一键校验并打包
 

@@ -4,7 +4,6 @@
 
 #import <Foundation/Foundation.h>
 #import <ApplicationServices/ApplicationServices.h>
-#include <dlfcn.h>
 #include <termios.h>
 #include <readpassphrase.h>
 #include <sysexits.h>
@@ -18,6 +17,7 @@
 
 #include "EldenUnlockCore.h"
 #include "EldenUnlockSystem.h"
+#define ELDEN_AQUA_LOGIN_SWITCH 1
 #include "../EldenLockSwitch.h"
 
 using namespace elden_unlock;
@@ -118,13 +118,7 @@ int main(int argc, char **argv) {
             perror("FAIL: login switch lock");
             return 1;
         }
-        void *h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY);
-        typedef void (*VoidFn)(void);
-        VoidFn fn = h ? reinterpret_cast<VoidFn>(dlsym(h, "SACSwitchToLoginWindow")) : nullptr;
-        if (!fn) {
-            fprintf(stderr, "FAIL: SACSwitchToLoginWindow unavailable\n");
-            return 1;
-        }
+        bool recovery = false;
         @autoreleasepool {
             NSDictionary *sess = CFBridgingRelease(CGSessionCopyCurrentDictionary());
             NSNumber *onConsole = sess ? sess[(__bridge NSString *)kCGSessionOnConsoleKey] : nil;
@@ -143,29 +137,13 @@ int main(int argc, char **argv) {
                 printf("SKIP: session is not on native screen lock\n");
                 return 0;
             }
-            const bool recovery = eldenSwitchPending(gate.fd) && screenLocked.boolValue && isSoleDesktop();
-            if (!eldenBeginSwitch(gate.fd, recovery)) {
-                fprintf(stderr, "BUSY: prior login handoff unresolved\n");
-                return EX_TEMPFAIL;
-            }
+            recovery = eldenSwitchPending(gate.fd) && screenLocked.boolValue && isSoleDesktop();
         }
-        fn();
-        // Returning from SAC only confirms submission. Keep the lock through the
-        // asynchronous handoff, bounded by the same 3 s window as EldenStatus.
-        for (int i = 0; i < 60; ++i) {
-            @autoreleasepool {
-                NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-                NSNumber *active = session[(__bridge NSString *)kCGSessionOnConsoleKey];
-                if (active && !active.boolValue) {
-                    eldenFinishSwitch(gate.fd);
-                    printf("OK: login handoff completed\n");
-                    return 0;
-                }
-            }
-            usleep(50000);
-        }
-        fprintf(stderr, "PENDING: login handoff not confirmed\n");
-        return EX_TEMPFAIL;
+        int result = eldenSubmitLoginSwitch(gate.fd, recovery, false);
+        if (result == 0) printf("OK: login handoff completed\n");
+        else if (result == EX_TEMPFAIL) fprintf(stderr, "PENDING: login handoff not confirmed\n");
+        else fprintf(stderr, "FAIL: SACSwitchToLoginWindow unavailable\n");
+        return result;
     }
 
     if (cmd == "backup-authdb") {

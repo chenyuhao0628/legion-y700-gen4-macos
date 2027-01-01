@@ -14,12 +14,12 @@ display_height = 3040
 display_stride = 7616
 
 [hosts]
-# Override via environment variables (ELDEN_BUILD_HOST, ELDEN_REPO, ELDEN_OUT, etc.)
+# Build directories follow the upstream patch series, independent of the release tag.
 build_ssh = "builder"
-repo_dir = "/data/elden-macos/onepluspad-2pro-macos-v0.17.0"
-out_dir = "/data/elden-macos/out-v0.17.0"
-release_dir = "/data/elden-macos/elden-v0.17.0-release"
-inputs_dir = "/data/elden-macos/inputs"
+build_root = "/data/elden-macos"
+upstream_version = "1.1.0"
+upstream_revision = "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0"
+default_profile = "gpu_touch_wifi_usb_v017_dpuflip"
 docker_image = "erhai-macos-build:72bd104aabefd5bd"
 
 [avb_redlines]
@@ -728,5 +728,5 @@ required_markers = ["EldenDoubleTapEnabled", "EldenDoubleTapMs", "Elden double t
 base_profile = "gpu_touch_wifi_usb_v017_dpuflip"
 bundle_id = "org.erhai.driver.Sm8750Gunyah"
 factory_default = true
-factory_abi = "elden-gh-abi-v1-924f5f392b68ca03bb0b6603"
+factory_abi = "elden-gh-abi-v1-f73308ea2280015e377854db"
 docker_engine = "29.10.2"

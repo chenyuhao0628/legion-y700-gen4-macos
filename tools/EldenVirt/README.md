@@ -99,7 +99,7 @@ D=/Library/EldenDocker/docker
 
 ## 验证结论与边界
 
-[实测 #230 至 #232](../../config/experiments.jsonl) 在同一台平板的新终端中确认了命令、版本和停机状态。
+[实测 #232 至 #234](../../config/experiments.jsonl) 在同一台平板的新终端中确认了命令、版本和停机状态。
 旧版 2 GiB 来宾一次被 RM 拒绝 `MEM_APPEND`，已借出的内存和 VMID 都成功归还。
 另两次分别在分配到 899 MiB 和 490 MiB 后无法再取得所需的连续内存块，尚未申请 VMID。三次都没有进入 `VM_INIT`。
 以 2 MiB 块分配 1 GiB 只需 512 个块，单次 `MEM_LEND` 可容纳 512 个区间。碎片多时仍可能需要追加区间，或在借出前耗尽可用块。
@@ -108,12 +108,12 @@ D=/Library/EldenDocker/docker
 
 | 层次 | 目前的证据 |
 |---|---|
-| 原版 TB322FC | [只读记录 #223、#224](../../config/experiments.jsonl) 显示 VZ 不可用，原版启动器没传入 RM 属性，系统无 Sm8750Gunyah 和 VMM。 |
-| 真机 probe | [实测 #225](../../config/experiments.jsonl) 使用 EFI `fa0205d0` 和 BOOT `58e7b193`。重启后驱动和启动器 ABI 一致，RM 属性长 40 字节，驱动状态为 `handoff-ready`。全分区读回、10 个文件校验、FAT 检查和写租约关闭均通过。此次未调用 Gunyah。 |
-| 真机 rm | [实测 #226](../../config/experiments.jsonl) 使用同一 EFI 和 BOOT `408987df`。Gunyah API 检查和 GET_VMID 成功，队列中断随后被屏蔽。日志、系统注册表均确认 `rm-ready`。重启后全分区摘要与读回一致。该阶段不创建虚拟机。 |
-| 真机 vm 启动 | [实测 #227](../../config/experiments.jsonl) 使用同一 EFI 和 BOOT `02665398`。首次发布 `vm-enabled` 后，CPU 3 停留在空闲状态，系统保护复位一次。事发时尚未运行来宾。复位后仍为 `vm-enabled`。原因未定。 |
-| 真机只读 Linux | [实测 #228](../../config/experiments.jsonl) 守卫进入健康状态且八核计数均增长后，1 核、512 MiB 来宾进入 PID 1 并正常关机。磁盘摘要未变。VM_INIT、VM_START、两次内存回收、VMID 释放均返回成功。 |
-| 真机 Docker | [实测 #229](../../config/experiments.jsonl) 4 核、2 GiB 来宾运行 ARM64 Docker Engine 29.10.2。普通账户经私有 vsock 操作成功。两次启动用时 12.1 秒和 7.9 秒，均运行官方 hello-world。已验证 Alpine、本机 HTTP 转发和卷持久化。两次正常停机均耗时 5.7 秒，内存和 VMID 已归还。 |
+| 原版 TB322FC | [只读记录 #225、#226](../../config/experiments.jsonl) 显示 VZ 不可用，原版启动器没传入 RM 属性，系统无 Sm8750Gunyah 和 VMM。 |
+| 真机 probe | [实测 #227](../../config/experiments.jsonl) 使用 EFI `fa0205d0` 和 BOOT `58e7b193`。重启后驱动和启动器 ABI 一致，RM 属性长 40 字节，驱动状态为 `handoff-ready`。全分区读回、10 个文件校验、FAT 检查和写租约关闭均通过。此次未调用 Gunyah。 |
+| 真机 rm | [实测 #228](../../config/experiments.jsonl) 使用同一 EFI 和 BOOT `408987df`。Gunyah API 检查和 GET_VMID 成功，队列中断随后被屏蔽。日志、系统注册表均确认 `rm-ready`。重启后全分区摘要与读回一致。该阶段不创建虚拟机。 |
+| 真机 vm 启动 | [实测 #229](../../config/experiments.jsonl) 使用同一 EFI 和 BOOT `02665398`。首次发布 `vm-enabled` 后，CPU 3 停留在空闲状态，系统保护复位一次。事发时尚未运行来宾。复位后仍为 `vm-enabled`。原因未定。 |
+| 真机只读 Linux | [实测 #230](../../config/experiments.jsonl) 守卫进入健康状态且八核计数均增长后，1 核、512 MiB 来宾进入 PID 1 并正常关机。磁盘摘要未变。VM_INIT、VM_START、两次内存回收、VMID 释放均返回成功。 |
+| 真机 Docker | [实测 #231](../../config/experiments.jsonl) 4 核、2 GiB 来宾运行 ARM64 Docker Engine 29.10.2。普通账户经私有 vsock 操作成功。两次启动用时 12.1 秒和 7.9 秒，均运行官方 hello-world。已验证 Alpine、本机 HTTP 转发和卷持久化。两次正常停机均耗时 5.7 秒，内存和 VMID 已归还。 |
 | 文件配套 | 对比本机活动 BOOT，先逐字节重建 113,917,952 字节的原内核集合，再添加驱动。原命令行、ADT、信任缓存和种子盘保持不变。用真实 76,120 字节 ADT 加合成 RM 节点测试引导交接。 |
 | 开发 Mac 上的硬件虚拟化 | 使用 Hypervisor.framework 执行 ARM64 指令，复用本目录的设备树、MMIO、virtio 和磁盘代码。通过只读 PID 1、Docker 29.10.2、虚拟网卡回环、私有 vsock、4 路各 16 MiB 回传、96 MiB 数据卷重启校验和关机后的 ext4 检查。官方 hello-world 在无网卡的来宾中连续两次冷启动运行成功。 |
 | 尚待真机验证 | 宿主反复开机的稳定性、运行中休眠与恢复、vmnet 出网。旧版 elden Linux 的 [VM_INIT 0xA](https://github.com/xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux/blob/main/kernel/virtualization/archive/20261219-reports-old/gunyah-b15-iceland-rmdrv-20261113.md) 在此次测试中未出现。 |
@@ -133,6 +133,7 @@ Mac 和 Linux 组装命令加 `--no-docker` 可以使用原始引导配置。复
 工具要求和 `CACHE/base.tar.gz` 见下节。按第三步生成 `G/Image`、`G/build/.config` 和 `G/first.img` 即可，
 不需要创建第三步中的测试密钥和私有盘。固定的 Image 和配置摘要对应 Homebrew clang 23.1.6。
 `BASE_DIST` 指向已核验的同版本普通版预编译包目录，可替换为同版本构建输出并省略第一次 `hydrate`。
+基础包必须支持当前休眠协议和启动菜单。打包和严格校验会分别检查普通版与 Docker 版 EFI 能否读取并保存上次启动的系统。
 需要随本分支重新构建 EldenCenter 或旧版 EldenToolbox。打包、归档校验和安装文件清单都会检查内嵌 `elden-ota` 的配套保护。
 工具箱构建还需要 Rust、Cargo 和项目要求的运行时及人脸组件。已有同版本人脸组件时可传 `--face-dir` 复用。
 
@@ -151,7 +152,7 @@ python3 "$P" hydrate --dist "$BASE_DIST" --out "$W/out"
 python3 "$V/build_factory.py" --tree "$W/src" --efi "$W/UniXNU.efi" \
     --image "$G/Image" --config "$G/build/.config" --cache "$CACHE" --fetch \
     --output "$W/out/factory-docker"
-(umask 022 && bash scripts/package_toolkit_release.sh --version v1.1.2-elden-docker-local \
+(umask 022 && bash scripts/package_toolkit_release.sh --version v1.1.3-elden-docker-local \
     --out "$W/kit" --upstream "$W/src")
 ditto -xk "$W"/kit/EldenCenter-*-macos-arm64.zip "$W/apps"
 python3 "$P" pack --repo "$W/src" --out "$W/out" --dist "$W/dist" \

@@ -72,6 +72,16 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     -framework AppKit -framework Security -o "$OUT_DIR/test_admin_mechanism"
   "$OUT_DIR/test_admin_mechanism"
   clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$SCRIPT_DIR" "$SCRIPT_DIR/tests/test_unlock_mechanism.mm" \
+    -framework AppKit -framework Security -framework CoreGraphics -framework IOKit \
+    -o "$OUT_DIR/test_unlock_mechanism"
+  "$OUT_DIR/test_unlock_mechanism"
+  clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$SCRIPT_DIR" "$SCRIPT_DIR/tests/test_unlock_daemon.mm" -lpam \
+    -framework Foundation -framework OpenDirectory -framework Security -framework IOKit -framework SystemConfiguration \
+    -o "$OUT_DIR/test_unlock_daemon"
+  "$OUT_DIR/test_unlock_daemon"
+  clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$SCRIPT_DIR" "$SCRIPT_DIR/tests/test_display_state.mm" -framework Foundation \
     -o "$OUT_DIR/test_display_state"
   "$OUT_DIR/test_display_state"

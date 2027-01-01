@@ -298,7 +298,7 @@ enum CenterOverlayPackRegistry {
             byId[spec.id] = LoadedCenterTheme(spec: spec, source: .builtin)
             order.append(spec.id)
         }
-        let discovered = EldenPluginDiscovery.discoverAll(
+        let discovered = EldenPluginDiscovery.enabledPacks(
             builtinDir: builtinDir, adminDir: adminDir, userDir: userDir
         )
         let decoder = JSONDecoder()
@@ -344,7 +344,7 @@ enum CenterOverlayPackRegistry {
             byId[spec.id] = LoadedOverlayTheme(spec: spec, source: .builtin)
             order.append(spec.id)
         }
-        let discovered = EldenPluginDiscovery.discoverAll(
+        let discovered = EldenPluginDiscovery.enabledPacks(
             builtinDir: builtinDir, adminDir: adminDir, userDir: userDir
         )
         let decoder = JSONDecoder()

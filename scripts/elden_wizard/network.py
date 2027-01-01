@@ -23,7 +23,7 @@ from .state import WizardState
 OFFICIAL_SITE = "https://elden.0v0.live"
 OFFICIAL_INDEX = OFFICIAL_SITE + "/api/v1/downloads/manifest"
 GITHUB_REPO = "chenyuhao0628/legion-y700-gen4-macos"
-DEFAULT_RELEASE_TAG = "v1.1.1-elden"
+DEFAULT_RELEASE_TAG = "v1.1.3-elden"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 _OFFICIAL_RELEASE_RE = re.compile(
     rf"^https://github\.com/{re.escape(GITHUB_REPO)}/releases/"

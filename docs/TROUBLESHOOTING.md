@@ -5,7 +5,7 @@
 <!-- AUTO-INDEX:START -->
 ## 快速排障索引（症状 / 报错签名速查）
 
-> **命令行检索**覆盖本文、全部 173 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
+> **命令行检索**覆盖本文、全部 181 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
 > `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
 
 | 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
@@ -17,14 +17,14 @@
 | §4 | 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3） | `#19`, `#63`, `#64`, `#66`, `#113`, `#114` … | [直达](#sleep-powerkey-bt) |
 | §5 | 禁装模块与 `boot-args` 拼写门禁 | — | [直达](#banned-modules) |
 | §6 | 进 9008、快速重启脱困与无损还原原厂安卓 | — | [直达](#recovery) |
-| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L192 |
-| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L212 |
+| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L209 |
+| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L229 |
 | §6.3 | 电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148） | `#124`, `#131`, `#139`, `#148` | [直达](#wizard-and-9008-errors) |
 | §7 | 首次装机黑屏拒挂系统盘与条纹花屏滚代码排查 | — | [直达](#stage2b-store-and-uefi-fb) |
-| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L240 |
-| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L253 |
-| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L260 |
-| §7.4 | 登录后无法修改密码，或「仍要打开」拒绝正确密码（Issue #13 / Pitfall #79 / #168） | `#79`, `#168` | L268 |
+| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L257 |
+| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L270 |
+| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L277 |
+| §7.4 | 登录后修改密码失败，或「隐私与安全 → 仍要打开」输正确密码仍报错（Issue #13 / Pitfall #79 / #170） | `#79`, `#170` | L285 |
 | §7.5 | 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） | `#82` | [直达](#fresh-install-sensors-pack) |
 | §7.6 | 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115） | `#115` | [直达](#multiboot-spss-0700) |
 | §7.6.1 | 双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156） | `#156` | [直达](#android-recovery-via-fastboot) |
@@ -40,7 +40,7 @@
 | §9 | macOS 原生屏幕共享卡在“正在连接”（Issue #27） | — | [直达](#screen-sharing) |
 | §10 | Wi-Fi 连不上特定路由器或连上后假死断流（Pitfall #140 / #154 / #155） | `#140`, `#154`, `#155` | [直达](#wifi-compat) |
 | §11 | 外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126） | `#112`, `#125`, `#126` | [直达](#external-display) |
-| §12 | 机内 OTA 回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123） | `#116`, `#120`, `#123` | [直达](#ota-unlock-tcc) |
+| §12 | 机内 OTA 授权与回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123 / #168） | `#116`, `#120`, `#123`, `#168`, `#172` | [直达](#ota-unlock-tcc) |
 | §12.1 | 正式版旧键盘文件被拒绝，或系统和配套工具版本不一致（Pitfall #159） | `#159` | [直达](#ota-release-pairing) |
 | §12.2 | 息屏/锁屏后按电源键永久黑屏，但调试口/SSH 在线且报 `Cannot sustain full wake due to emergency sle`… | `#164` | [直达](#thermal-emergency-sleep-black-screen) |
 | §13 | 近期社区上报、尚在排查中的已知现象与临时规避 | — | [直达](#known-investigating) |
@@ -158,6 +158,23 @@ sudo sysctl -n machdep.sm8750_last_console > ~/Desktop/last-console.txt
 
 ## 4. 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3） {#sleep-powerkey-bt}
 
+**待机后手势界面被盖住，或画完图案一直进不了桌面（Pitfall #174）**
+
+新版解锁组件会在唤醒时检查窗口。出现“系统未能完成解锁”时可重新画图案或改用系统密码。若一直显示“正在解锁”，等 5 秒点“重新登录”。恢复后在 EldenCenter 点“采集日志”，`powerkey-lock-sleep.txt` 默认覆盖最近一小时。按同一个 `ui` 编号查看唤醒、提交结果和退出顺序。
+
+**强制关机后直接进安卓（Pitfall #175）**
+
+先记下是否插电、接了外屏、看到过倒计时。若已允许 USB 调试，在电脑工具包目录执行第一条命令，保存这次启动信息。等下次从菜单手动选安卓时执行第二条，发回两份报告。两次都要在离开安卓前采集。
+
+```bash
+python3 scripts/multiboot/android_boot.py direct > direct.json
+python3 scripts/multiboot/android_boot.py menu --compare direct.json > menu.json
+```
+
+**按电源键锁屏后只剩鼠标指针，或刚解锁又黑屏（Pitfall #171）**
+
+锁屏切换期间过早休眠会让桌面一直盖着黑屏。先在 EldenCenter「组件与自启」对齐电源键、解锁服务和状态中心，再完成「系统更新」并重启。旧内核仍走原生休眠，设置页会提示更新系统。两边更新后，电源键会等本次锁屏界面显示稳定再息屏。解锁或切换超时会取消本次请求。复现后可在黑匣子日志的 `powerkey-lock-sleep.txt` 中按同一次按键序号核对锁屏与休眠顺序。
+
 1. **执行 `sudo pmset -a disablesleep 1`（或接扩展坞）后按电源键无法息屏**：
    - Apple Silicon 上 `IODisplayWrangler` 的 `IORequestIdle` 在禁用系统睡眠时是空操作（Pitfall #19），必须运行配套守护进程 **`elden-powerkey-sleep`** 监听 `Sm8750Policy` 事件触发息屏与瞬时锁屏：
      ```bash
@@ -265,16 +282,15 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
   - 旧版安装器（如早期 `v1.0.2-elden`）里的 Linux 触控驱动 `novatek-nvt36xxx-spi.ko` 硬编码了单一 `PID 0x6097`，在较新批次的 ZUXOS（如 `.251` 固件 `PID 0x609f`）上会返回 `-19`（`-ENODEV`）拒载。
   - **解决**：从 Releases 下载包含多批次 PID 修复的最新 `elden-installer-gki-v4.img`（按 SHA-256 核对，勿仅看旧版本号）重刷 6 秒安装器即可；临时也可通过长边口外接 USB 鼠标完成安装，或通过安装器 USB CDC ACM 诊断串口只读拉取 `dmesg` 与 `/run/erhai/setup.log` 确认报错。
 
-### 7.4 登录后无法修改密码，或「仍要打开」拒绝正确密码（Issue #13 / Pitfall #79 / #168）
-
-- 旧版系统缺少 `no-effaceable-storage = 1` 时，用户可以解锁桌面，却无法修改登录密码。日志中常见 `Access token exists and is already bound` 或 `Failed to add/update SEP credential`。先更新到包含该属性的系统版本。
-- 补齐或更换设备身份后，如果「隐私与安全 → 仍要打开」拒绝正确密码，旧 SecureToken 可能仍绑定之前的设备身份。此时 `opendirectoryd` 可能报告 `Failed getting verifier state` 和 `0xe00002bc`。
-
-更新机内 OTA 工具和刷新服务后重启。系统会尝试补齐缺失的设备身份。如果工具箱显示「已自动补齐，请重启生效」，再重启一次，让新身份生效。
-
-设备身份生效后，后台会检查 Preboot 中的 `secureaccesstoken.plist` 和 APFS 解锁记录。只有确认 FileVault 已关闭、数据卷未加密、设备支持软件令牌时，才会处理已识别的失配记录。读取状态失败、令牌格式未知或旧令牌备份失败时会停止。完成后用原密码重新登录，再试一次原来的操作。
-
-可在平板终端运行 `sudo /usr/local/bin/elden-ota heal-secure-token --dry-run` 预检。输出 `WOULD_HEAL` 时可执行 `sudo /usr/local/bin/elden-ota heal-secure-token`，重新登录后用 `diskutil apfs listUsers /System/Volumes/Data` 核对当前用户的 `Volume Owner: Yes`。
+### 7.4 登录后修改密码失败，或「隐私与安全 → 仍要打开」输正确密码仍报错（Issue #13 / Pitfall #79 / #170）
+- **症状**：
+  1. **改密失败（Pitfall #79）**：预置本地管理员账号已进入桌面、旧密码可正常解锁，但系统设置与 `passwd`/`dscl`/`sysadminctl` 改密全部失败；`sysadminctl -secureTokenStatus` 为 `DISABLED`，`diskutil apfs listUsers` 显示 `No cryptographic users`，`opendirectoryd` 报错 `Access token exists and is already bound` → `ODErrorCredentialsOperationFailed`。
+  2. **「隐私与安全 → 仍要打开」输正确密码仍提示错误，但其他地方密码正常（Pitfall #170）**：重刷/更换过 `EFI/DARWIN/IDENTITY.BIN`（或旧版缺少该文件后升级补齐）导致设备 ECID（`/chosen/unique-chip-id`）变化后，Preboot 中的 `secureaccesstoken.plist`（`EFT1`）与 APFS 解锁记录（`EFV1`）仍绑定旧设备身份，`opendirectoryd` 校验报 `Failed getting verifier state ...: 0xe00002bc`、`Failed to create or bind access token: failed to get bind state: 0xe00002bc`，`diskutil apfs listUsers /System/Volumes/Data` 缺失 `Volume Owner: Yes`，导致 `LocalAuthentication` 弹窗持续拒收正确密码（且残留旧记录会阻止系统自动重签，单靠退出重登无法自愈）。
+- **根因**：旧版 `boards/elden/board.toml` 曾漏写 `no-effaceable-storage = 1`（Pitfall #79），或设备身份 `unique-chip-id` 变更后内核 `KeyStoreStandIn` 的软件 SecureToken 验证器外层 `FV-DMAC` 校验失败（Pitfall #170）。
+- **恢复与复核**
+  1. 在 EldenCenter 对齐机内 OTA 更新工具和后台电源服务。旧内核缺少 `no-effaceable-storage = 1` 时先更新系统。看到「设备身份已补齐」提示后需要重启一次，让新身份生效。
+  2. 开机巡检会确认 FileVault 已关闭、数据卷未加密、账户和解锁记录可读。自动清理只处理已确认与当前设备身份失配的记录，保留主动禁用 SecureToken 的账户。读取失败时先排查报错，单凭用户列表为空无法判断旧令牌失效。
+  3. 在平板终端用 `sudo /usr/local/bin/elden-ota heal-secure-token --dry-run` 只读检查。若显示 `WOULD_HEAL`，去掉 `--dry-run` 执行修复。若显示 `PENDING`，退出登录，输入原密码重新进入桌面，再做只读检查。出现 `PASS` 表示令牌、解锁记录和对应账户的 `Volume Owner: Yes` 已通过复核，最后重试原先失败的操作。
 
 ### 7.5 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） {#fresh-install-sensors-pack}
 - **症状**：新装机可正常进桌面，系统设置里手动切换旋转正常，但物理旋转平板不会自动横竖屏，环境光自动亮度也无效。
@@ -549,8 +565,14 @@ fi
 
 ---
 
-## 12. 机内 OTA 回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123） {#ota-unlock-tcc}
+## 12. 机内 OTA 授权与回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123 / #168） {#ota-unlock-tcc}
 
+- **预装的 EldenCenter 显示已是最新，解锁设置却提示无法确认服务状态（Pitfall #172）**
+  - 打开「组件与自启」点「一键对齐」。首次初始化会补齐配套组件。之后修复会保留已关闭的自启项和已卸载的可选组件。
+  - 若提示服务未启动，先检查「系统设置 → 通用 → 登录项与扩展」里的后台权限，再回到组件页启用对应服务。应用登录自启和系统后台服务可以分别控制。
+- **系统更新停在第 2 步，日志出现 `export-scan` 和 `sudo: a terminal is required to read the password`（Pitfall #168）**
+  - 旧版更新工具需要从启动分区读取本机装机记录，图形窗口无法接收终端密码。装好修复版机内 OTA 更新工具后，点「重新尝试」，按系统提示授权读取。已有匹配记录时会直接进入下载。
+  - 旧版可在平板的「终端」运行 `/usr/local/bin/elden-self-update --stage-only`，按提示输入管理员密码。看到第 2 步显示记录已就绪后，可按 Control+C 停止，再回到系统更新窗口重试。
 - **机内 OTA 重启后卡进度条，随后自动回滚回旧版本（Pitfall #116 / #120）**：
   - **原因**：机内无盘组装依赖 ESP 里的 `EFI/DARWIN/scan/disk.json` 计算持久化存储种子（`SHNGSEED2`）；若 `disk.json` 记录的逻辑容量与本机 `NativeRamBlock` 不一致（或早期 Linux 扫描漏计尾部 1 MiB 备 GPT 预留），新内核会拒绝挂载真实 Data 卷并触发 `BOOT.PREV.BIN` 自动回滚（数据无损）。
   - **解决**：先用独立 `EldenToolbox`「一键对齐」把 `elden-ota` 与 `elden-self-update` 升级到最新版（已内置 `NativeRamBlock` 实时容量校验与自动校准）；若本机缺少历史装机扫描记录，请取回该平板本次装机产出的 `volumes` 扫描记录，或改用电脑向导执行「更新 macOS」。

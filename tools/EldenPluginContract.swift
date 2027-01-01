@@ -73,6 +73,7 @@ enum EldenPluginPaths {
         userAppSupportDir.appendingPathComponent("layout.json")
     }
 
+    static let runtimeChangedNotificationName = NSNotification.Name("org.elden.PluginSupervisor.runtimeChanged")
     static let reloadNotificationName = NSNotification.Name("org.elden.PluginSupervisor.reload")
     static let reloadLayoutNotificationName = NSNotification.Name("org.elden.EldenStatus.reloadLayout")
     static let reloadSlotsNotificationName = NSNotification.Name("org.elden.SlotManager.reload")
@@ -80,6 +81,9 @@ enum EldenPluginPaths {
     static let openPanelNotificationName = NSNotification.Name("org.elden.PluginSupervisor.openPanel")
     static let voiceEventNotificationName = NSNotification.Name("org.elden.SlotManager.voiceEvent")
     static let inlineActionNotificationName = NSNotification.Name("org.elden.PluginSupervisor.inlineAction")
+    // Plugin API compatibility is independent of the OS image and toolkit release tags.
+    static let hostVersion = "3.1.0"
+    static let desktopPrefix = "io.github.chenyuhao0628.elden-desktop-"
     static let builtinNamespacePrefix = "org.elden.builtin."
 }
 
@@ -170,9 +174,7 @@ enum EldenPluginSlot: String, Codable, CaseIterable, Hashable, Sendable {
             return [.themePack]
         case .keyboardLayout, .keyboardLexicon, .keyboardSymbols, .keyboardShortcuts, .trackpadGestures, .automationProfile:
             return [.layoutPack]
-        case .centerWidget:
-            return [.widget]
-        case .menubarWidget, .centerPage:
+        case .centerWidget, .menubarWidget, .centerPage:
             return [.widget, .extensionPlugin]
         case .slotKeyboard, .slotKeyboardIme, .slotTrackpad, .slotControlCenter, .slotOverlayRotation, .slotOverlayHud, .slotVoice:
             return [.slotProvider]
@@ -564,6 +566,31 @@ struct EldenPluginManifest: Codable, Equatable, Sendable {
         capabilities.filter { EldenPluginCapability(rawValue: $0) == nil }
     }
 
+    var compatibilityIssue: String? {
+        if !unknownCapabilities.isEmpty {
+            return "宿主不支持权限 " + unknownCapabilities.joined(separator: "、")
+        }
+        if let version = minHostVersion, !version.isEmpty {
+            guard version.range(of: #"^[0-9]+(\.[0-9]+){0,2}$"#, options: .regularExpression) != nil else {
+                return "最低宿主版本格式无效"
+            }
+            if version.compare(EldenPluginPaths.hostVersion, options: .numeric) == .orderedDescending {
+                return "需要插件宿主 " + version + " 或更高版本"
+            }
+        }
+        if (capabilities.contains("input.key_event") || capabilities.contains("input.secure_field"))
+            && (parsedSlot != .slotKeyboard || parsedKind != .slotProvider) {
+            return "按键和密码框权限仅供键盘提供方申请"
+        }
+        if capabilities.contains("input.pointer_event") && (parsedSlot != .slotTrackpad || parsedKind != .slotProvider) {
+            return "指针权限仅供触控板提供方申请"
+        }
+        if capabilities.contains("ime.compose") && (parsedSlot != .slotKeyboardIme || parsedKind != .slotProvider) {
+            return "候选词权限仅供输入法提供方申请"
+        }
+        return nil
+    }
+
     var placement: EldenPluginPlacement {
         EldenPluginPlacement(rawValue: uiPlacement ?? "home") ?? .home
     }
@@ -573,6 +600,10 @@ struct EldenPluginManifest: Codable, Equatable, Sendable {
     }
 
     func validateSchema() -> Result<Void, SchemaError> {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failure(SchemaError(code: "missing_name_or_version"))
+        }
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty, trimmedId.count <= 128, trimmedId == id else {
             return .failure(SchemaError(code: "invalid_plugin_id"))
@@ -611,6 +642,9 @@ struct EldenPluginManifest: Codable, Equatable, Sendable {
                 guard resolvedSlot.expectedKinds.contains(.slotProvider) else {
                     return .failure(SchemaError(code: "executable_plugin_forbidden_for_slot"))
                 }
+            } else if resolvedApiVersion == 2, resolvedKind == .extensionPlugin, let slot = parsedSlot,
+                      !slot.expectedKinds.contains(.extensionPlugin) {
+                return .failure(SchemaError(code: "slot_kind_mismatch"))
             } else if resolvedKind == .widget {
                 if let resolvedSlot = parsedSlot,
                    resolvedSlot != .centerWidget && resolvedSlot != .menubarWidget && resolvedSlot != .centerPage {
@@ -649,6 +683,10 @@ struct EldenDiscoveredPlugin: Identifiable, Sendable {
     let previewURL: URL?
     let assetURLs: [URL]
     let manifestDigest: String
+
+    var isDesktopExtra: Bool {
+        id.hasPrefix(EldenPluginPaths.desktopPrefix)
+    }
 
     init(
         manifest: EldenPluginManifest,
@@ -733,6 +771,9 @@ struct EldenPluginTrustStore: Codable, Equatable, Sendable {
     /// - Community executable plugins ALWAYS default to `pending` and automatically revert to `pending`
     ///   if their manifest/file digest changes (e.g. capability escalation or entrypoint swap).
     func effectiveTrust(for plugin: EldenDiscoveredPlugin) -> (trust: EldenPluginTrustStatus, enabled: Bool, reason: String?) {
+        if let issue = plugin.manifest.compatibilityIssue {
+            return (.pending, false, issue)
+        }
         if !plugin.manifest.parsedKind.executesCode {
             if let rec = records[plugin.id] {
                 return (.approved, rec.enabled, nil)
@@ -785,7 +826,7 @@ struct EldenPluginTrustStore: Codable, Equatable, Sendable {
             return false
         }
         if let existing = records[plugin.id] {
-            guard existing.status == .approved, existing.approvedDigest == plugin.manifestDigest else {
+            guard existing.enabled, existing.status == .approved, existing.approvedDigest == plugin.manifestDigest else {
                 return false
             }
             var updated = existing
@@ -848,6 +889,7 @@ struct EldenPluginTrustStore: Codable, Equatable, Sendable {
     mutating func setEnabled(_ plugin: EldenDiscoveredPlugin, enabled: Bool, now: TimeInterval = Date().timeIntervalSince1970) {
         if var existing = records[plugin.id] {
             existing.enabled = enabled
+            if !enabled { existing.allowSecureField = false }
             if plugin.source == .builtin || !plugin.manifest.parsedKind.executesCode {
                 existing.status = .approved
             }
@@ -1283,6 +1325,21 @@ enum EldenPluginDiscovery {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    // Include helper scripts and libraries even when the author omitted them from assets.
+    static func packageDigest(in directory: URL, manifest: EldenPluginManifest, data: Data,
+                              references: [(relativePath: String, url: URL)]) -> String {
+        guard manifest.parsedKind.executesCode else { return computeDigest(manifestData: data, files: references) }
+        var files = references
+        let known = Set(references.map(\.relativePath) + ["manifest.json", ".DS_Store"])
+        if let entries = FileManager.default.enumerator(atPath: directory.path) {
+            for case let path as String in entries where !known.contains(path) {
+                let url = directory.appendingPathComponent(path)
+                if isRegularFile(url) { files.append((path, url)) }
+            }
+        }
+        return computeDigest(manifestData: data, files: files)
+    }
+
     /// Validates that a relative path stays strictly inside the plugin directory (blocks `/`, `\`, `..`, and symlink escapes).
     static func resolveSafeRelativePath(in pluginDir: URL, relativePath: String) -> URL? {
         let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1312,11 +1369,14 @@ enum EldenPluginDiscovery {
         return (st.st_mode & S_IFMT) == S_IFREG
     }
 
-    /// Discovers plugins and declarative packs in strict precedence order: Builtin -> Admin -> User.
-    /// Security invariants:
-    /// - Community directories (admin/user) can NEVER claim `org.elden.builtin.*` IDs.
-    /// - Community directories can NEVER silently shadow an already-discovered plugin ID.
-    /// - Declarative packs cannot declare entrypoints or capabilities; executable plugins cannot bind to theme/layout slots.
+    static func enabledPacks(builtinDir: URL, adminDir: URL, userDir: URL) -> [EldenDiscoveredPlugin] {
+        let store = EldenPluginTrustStore.load(from: userDir.deletingLastPathComponent().appendingPathComponent("plugin_state.json"))
+        return discoverAll(builtinDir: builtinDir, adminDir: adminDir, userDir: userDir).filter {
+            !$0.manifest.parsedKind.executesCode && store.effectiveTrust(for: $0).enabled
+        }
+    }
+
+    /// Inventory includes disabled and pending items so users can always manage them.
     static func discoverAll(
         builtinDir: URL = EldenPluginPaths.builtinPluginsDir,
         adminDir: URL = EldenPluginPaths.adminPluginsDir,
@@ -1349,11 +1409,11 @@ enum EldenPluginDiscovery {
                 }
                 let id = manifest.id
                 // Namespace protection: block community plugins from spoofing built-in IDs.
-                if source != .builtin && id.hasPrefix(EldenPluginPaths.builtinNamespacePrefix) {
+                if source != .builtin && id.lowercased().hasPrefix(EldenPluginPaths.builtinNamespacePrefix) {
                     continue
                 }
                 // No silent override of higher-precedence or duplicate plugin IDs.
-                guard seenIds.insert(id).inserted else { continue }
+                guard !seenIds.contains(id.lowercased()) else { continue }
 
                 var digestFiles: [(relativePath: String, url: URL)] = []
                 var entryURL: URL?
@@ -1374,7 +1434,8 @@ enum EldenPluginDiscovery {
                           let resolved = resolveSafeRelativePath(in: dir, relativePath: relPayload),
                           isRegularFile(resolved),
                           let pData = try? Data(contentsOf: resolved),
-                          (try? JSONSerialization.jsonObject(with: pData)) is [String: Any] else {
+                          let object = (try? JSONSerialization.jsonObject(with: pData)) as? [String: Any],
+                          object["id"] == nil || object["id"] as? String == manifest.id else {
                         continue
                     }
                     payloadURL = resolved
@@ -1402,7 +1463,8 @@ enum EldenPluginDiscovery {
                 }
                 guard assetsOk else { continue }
 
-                let digest = computeDigest(manifestData: data, files: digestFiles)
+                seenIds.insert(id.lowercased())
+                let digest = packageDigest(in: dir, manifest: manifest, data: data, references: digestFiles)
                 result.append(EldenDiscoveredPlugin(
                     manifest: manifest,
                     source: source,
@@ -1419,21 +1481,22 @@ enum EldenPluginDiscovery {
     }
 
     /// Removes `com.apple.quarantine` and ensures executable bit (`+x`) on explicit user trust approval.
-    static func prepareApprovedPluginFiles(_ plugin: EldenDiscoveredPlugin) {
+    static func prepareApprovedPluginFiles(_ plugin: EldenDiscoveredPlugin) throws {
         let dirPath = plugin.directoryURL.path
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
         p.arguments = ["-dr", "com.apple.quarantine", dirPath]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        try? p.run()
+        try p.run()
         p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw CocoaError(.fileWriteNoPermission) }
 
         guard let entryURL = plugin.entrypointURL else { return }
         let attrs = (try? FileManager.default.attributesOfItem(atPath: entryURL.path)) ?? [:]
         let curPerm = (attrs[.posixPermissions] as? NSNumber)?.uint16Value ?? 0o644
         if (curPerm & 0o111) == 0 {
-            try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: curPerm | 0o755)],
+            try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: curPerm | 0o700)],
                                                    ofItemAtPath: entryURL.path)
         }
     }
@@ -1496,6 +1559,8 @@ struct EldenPluginFeedStore: Codable, Equatable, Sendable {
 
     var version: Int = 2
     var feeds: [EldenPluginFeedSource] = [officialFeed]
+    var discoverGitHub: Bool?
+    var githubEnabled: Bool { discoverGitHub ?? true }
 
     enum FeedError: Error, Equatable {
         case invalidURL
@@ -1664,6 +1729,7 @@ enum EldenPackInstaller {
         case installFailed(String)
     }
 
+    static let maxArchiveBytes = 34 * 1024 * 1024
     static let maxEntryCount = 256
     static let maxUncompressedBytes: UInt64 = 32 * 1024 * 1024
 
@@ -1693,14 +1759,21 @@ enum EldenPackInstaller {
     static func install(
         packURL: URL,
         destinationDir: URL = EldenPluginPaths.userPluginsDir,
-        expectedSHA256: String? = nil
+        expectedSHA256: String? = nil,
+        listing: EldenStoreCatalogItem? = nil
     ) -> Result<InstallResult, InstallError> {
         let fm = FileManager.default
         guard fm.fileExists(atPath: packURL.path) else {
             return .failure(.fileNotFound)
         }
+        if let size = try? packURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maxArchiveBytes {
+            return .failure(.archiveTooLarge)
+        }
         guard let actualSHA = EldenPluginDiscovery.sha256Hex(ofFile: packURL) else {
             return .failure(.fileNotFound)
+        }
+        if let listing, listing.sha256?.lowercased() != actualSHA.lowercased() {
+            return .failure(.sha256Mismatch(expected: listing.sha256 ?? "", actual: actualSHA))
         }
         if let expected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !expected.isEmpty,
@@ -1813,8 +1886,20 @@ enum EldenPackInstaller {
         if case .failure(let err) = manifest.validateSchema() {
             return .failure(.invalidManifest(err.code))
         }
-        if manifest.id.hasPrefix(EldenPluginPaths.builtinNamespacePrefix) {
+        if manifest.id.lowercased().hasPrefix(EldenPluginPaths.builtinNamespacePrefix) {
             return .failure(.builtinNamespaceForbidden)
+        }
+
+        if let issue = manifest.compatibilityIssue {
+            return .failure(.invalidManifest(issue))
+        }
+        if let listing {
+            guard listing.id == manifest.id, listing.version == manifest.version,
+                  listing.kind == manifest.parsedKind.rawValue, listing.slot == manifest.slot,
+                  Set(listing.capabilities ?? []) == Set(manifest.capabilities),
+                  listing.minHostVersion == manifest.minHostVersion else {
+                return .failure(.invalidManifest("包内身份、版本、插槽或权限与商店信息不符"))
+            }
         }
 
         // 7. Validate all referenced files exist inside package root and are regular files.
@@ -1831,7 +1916,8 @@ enum EldenPackInstaller {
                   let resolved = EldenPluginDiscovery.resolveSafeRelativePath(in: pkgRoot, relativePath: relPayload),
                   EldenPluginDiscovery.isRegularFile(resolved),
                   let pData = try? Data(contentsOf: resolved),
-                  (try? JSONSerialization.jsonObject(with: pData)) is [String: Any] else {
+                  let object = (try? JSONSerialization.jsonObject(with: pData)) as? [String: Any],
+                  object["id"] == nil || object["id"] as? String == manifest.id else {
                 return .failure(.unsafeResourcePath(manifest.payload ?? ""))
             }
             digestFiles.append((relPayload, resolved))
@@ -1851,7 +1937,8 @@ enum EldenPackInstaller {
             digestFiles.append((relAsset, resolved))
         }
 
-        let digest = EldenPluginDiscovery.computeDigest(manifestData: manifestData, files: digestFiles)
+        let digest = EldenPluginDiscovery.packageDigest(in: pkgRoot, manifest: manifest, data: manifestData,
+                                                        references: digestFiles)
 
         // 8. Atomically install into destinationDir/<manifest.id>.
         do {
@@ -1860,10 +1947,25 @@ enum EldenPackInstaller {
             let tmpDest = destinationDir.appendingPathComponent(".tmp-\(manifest.id)-\(UUID().uuidString)", isDirectory: true)
             defer { try? fm.removeItem(at: tmpDest) }
             try fm.copyItem(at: pkgRoot, to: tmpDest)
-            if fm.fileExists(atPath: destURL.path) {
-                try fm.removeItem(at: destURL)
+            try withPluginLock(in: destinationDir) {
+                if fm.fileExists(atPath: destURL.path) {
+                    guard try destURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                        throw CocoaError(.fileWriteNoPermission)
+                    }
+                    let oldData = try Data(contentsOf: destURL.appendingPathComponent("manifest.json"))
+                    let old = try JSONDecoder().decode(EldenPluginManifest.self, from: oldData)
+                    guard old.id == manifest.id else { throw CocoaError(.fileWriteFileExists) }
+                    if listing != nil && old.version.compare(manifest.version, options: .numeric) != .orderedAscending {
+                        throw InstallError.invalidManifest("已安装相同或更高版本")
+                    }
+                    // macOS exchanges both names atomically. tmpDest then holds the old version.
+                    guard renamex_np(tmpDest.path, destURL.path, UInt32(RENAME_SWAP)) == 0 else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                } else {
+                    try fm.moveItem(at: tmpDest, to: destURL)
+                }
             }
-            try fm.moveItem(at: tmpDest, to: destURL)
             return .success(InstallResult(
                 pluginId: manifest.id,
                 kind: manifest.parsedKind,
@@ -1872,8 +1974,66 @@ enum EldenPackInstaller {
                 digest: digest,
                 packSHA256: actualSHA
             ))
+        } catch let error as InstallError {
+            return .failure(error)
         } catch {
             return .failure(.installFailed(error.localizedDescription))
+        }
+    }
+
+    static func withPluginLock<T>(in directory: URL, _ body: () throws -> T) throws -> T {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return try body()
+    }
+
+    static func uninstall(
+        _ plugin: EldenDiscoveredPlugin,
+        directory: URL = EldenPluginPaths.userPluginsDir,
+        trustURL: URL = EldenPluginPaths.trustStateFile,
+        slotURL: URL = EldenPluginPaths.slotStateFile
+    ) throws {
+        let fm = FileManager.default
+        let source = plugin.directoryURL.standardizedFileURL
+        guard plugin.source == .user,
+              source.deletingLastPathComponent().path == directory.standardizedFileURL.path,
+              try source.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true
+        else { throw CocoaError(.fileWriteNoPermission) }
+        try withPluginLock(in: directory) {
+            let manifest = try Data(contentsOf: source.appendingPathComponent("manifest.json"))
+            guard try JSONDecoder().decode(EldenPluginManifest.self, from: manifest) == plugin.manifest else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            let decoder = JSONDecoder()
+            let priorTrust = fm.fileExists(atPath: trustURL.path) ? try Data(contentsOf: trustURL) : nil
+            let priorSlots = fm.fileExists(atPath: slotURL.path) ? try Data(contentsOf: slotURL) : nil
+            var trust = try priorTrust.map { try decoder.decode(EldenPluginTrustStore.self, from: $0) } ?? EldenPluginTrustStore()
+            var slots = try priorSlots.map { try decoder.decode(EldenSlotSelectionStore.self, from: $0) } ?? EldenSlotSelectionStore()
+            let wasLockTheme = slots.activeSlots[EldenPluginSlot.lockscreenTheme.rawValue] == plugin.id
+            trust.records.removeValue(forKey: plugin.id)
+            slots.activeSlots = slots.activeSlots.filter { $0.value != plugin.id }
+            slots.enabledLayouts.removeAll { $0 == plugin.id }
+            slots.enabledWidgets.removeAll { $0 == plugin.id }
+            slots.enabledMenubarWidgets.removeAll { $0 == plugin.id }
+            if slots.lastFallbackNotice?.failedPluginId == plugin.id { slots.lastFallbackNotice = nil }
+            let removed = directory.appendingPathComponent(".removed-" + UUID().uuidString)
+            try fm.moveItem(at: source, to: removed)
+            do {
+                if priorTrust != nil { try trust.save(to: trustURL) }
+                if priorSlots != nil { try slots.save(to: slotURL) }
+                try fm.removeItem(at: removed)
+            } catch {
+                try fm.moveItem(at: removed, to: source)
+                try priorTrust?.write(to: trustURL, options: .atomic)
+                try priorSlots?.write(to: slotURL, options: .atomic)
+                throw error
+            }
+            if wasLockTheme {
+                let safe = slots.safeMode || EldenSlotSelectionStore.isSafeModeFlagPresent()
+                EldenPluginDiscovery.syncSharedLockscreenTheme(plugin: nil, safeMode: safe)
+            }
         }
     }
 }

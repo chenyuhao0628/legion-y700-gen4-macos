@@ -164,9 +164,12 @@ enum ToolboxScanner {
         return fileExists(script) ? script : nil
     }
 
+    static func agentDisabled(_ label: String, overrides: String) -> Bool {
+        overrides.contains("\"\(label)\" => disabled") || overrides.contains("\"\(label)\" => true")
+    }
+
     static func agentEnabled(_ label: String, in directory: String, overrides: String) -> Bool {
-        fileExists("\(directory)/\(label).plist") &&
-            !overrides.contains("\"\(label)\" => disabled") && !overrides.contains("\"\(label)\" => true")
+        fileExists("\(directory)/\(label).plist") && !agentDisabled(label, overrides: overrides)
     }
 
     private static func readRotationState() -> (Int?, Bool?) {
@@ -191,6 +194,31 @@ enum ToolboxScanner {
         return (deg, locked)
     }
 
+    static let receipts = "/Library/Application Support/org.elden.Toolbox/Receipts"
+
+    enum BootAgentState { case enabled, disabled, missing }
+
+    static func bootAgentState(overrides: String, exists: (String) -> Bool = fileExists) -> BootAgentState {
+        let builtIn = exists("/Library/LaunchAgents/org.erhai.boot-healthy.plist")
+            || exists("/System/Library/LaunchAgents/org.erhai.boot-healthy.plist")
+        let installed = exists("/Library/LaunchAgents/org.elden.boot-healthy.plist")
+        let optedOut = agentDisabled("org.elden.boot-healthy", overrides: overrides)
+        if builtIn && !agentDisabled("org.erhai.boot-healthy", overrides: overrides) { return .enabled }
+        if installed && !optedOut { return .enabled }
+        if builtIn || optedOut || exists("\(receipts)/org.elden.boot-healthy.no-autostart") { return .disabled }
+        return .missing
+    }
+
+    static func daemonHealth(_ service: SystemDaemon, overrides: String) -> SystemDaemon.Health {
+        let label = service.rawValue
+        let (rc, output) = runCapture("/bin/launchctl", ["print", "system/" + label])
+        return service.health(
+            overrides: overrides, status: rc, output: output,
+            plistExists: fileExists("/Library/LaunchDaemons/\(label).plist"),
+            optedOut: fileExists("\(receipts)/\(label).no-autostart")
+        )
+    }
+
     static func scan() -> ToolboxSnapshot {
         let home = NSHomeDirectory()
         let userAgents = "\(home)/Library/LaunchAgents"
@@ -213,9 +241,16 @@ enum ToolboxScanner {
         let keyboardHostedByStatus = isExecutable(kbdWorkerPath)
         let padInstalled = padHostedByStatus || fileExists(padPath)
         let keyboardInstalled = keyboardHostedByStatus || fileExists("/Applications/EldenKeyboard.app")
-        let unlockAppInstalled = unlockUIHostedByCenter || fileExists("/Applications/EldenUnlock.app")
+        let unlockStandaloneInstalled = fileExists("/Applications/EldenUnlock.app")
+        let unlockAppInstalled = unlockUIHostedByCenter || unlockStandaloneInstalled
         let unlockPluginInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle")
         let adminBundleInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenAdmin.bundle")
+        let unlockCtlInstalled = isExecutable("/usr/local/bin/elden-unlock-ctl")
+        let unlockPamInstalled = fileExists("/Library/Security/EldenUnlock/pam_elden.so")
+        // Do not treat EldenCenter's bundled UI helper alone as an installed unlock system component (Pitfall #172).
+        let unlockInstalled = unlockPluginInstalled || adminBundleInstalled || unlockCtlInstalled || unlockStandaloneInstalled
+        let refreshdInstalled = isExecutable("/usr/local/bin/elden-refreshd")
+        let npudInstalled = isExecutable("/usr/local/bin/elden-npud")
         let powerkeyInstalled = isExecutable("/usr/local/libexec/elden-powerkey-sleep")
         let otaInstalled = fileExists("/usr/local/bin/elden-ota") || fileExists("/usr/local/bin/elden-self-update")
         let otaReady = isExecutable("/usr/local/bin/elden-ota") && isExecutable("/usr/local/bin/elden-self-update")
@@ -225,10 +260,7 @@ enum ToolboxScanner {
         let hapticsInstalled = isExecutable("/usr/local/bin/elden-haptic")
 
         let statusRunning = isExecutableRunning(fullPath: "\(centerAppPath)/Contents/MacOS/EldenCenter") || isProcessRunning(exactName: "EldenStatus")
-        let refreshdRunning = isProcessRunning(exactName: "elden-refreshd")
         let keyboardRunning = isProcessRunning(exactName: "elden-kbd-worker") || isProcessRunning(exactName: "EldenKeyboard")
-        let unlockdRunning = isProcessRunning(exactName: "elden-unlockd")
-        let powerkeyRunning = isProcessRunning(exactName: "elden-powerkey-sleep")
 
         let userOverrides = runCapture("/bin/launchctl", ["print-disabled", "gui/\(getuid())"]).1
         let systemOverrides = runCapture("/bin/launchctl", ["print-disabled", "system"]).1
@@ -236,22 +268,35 @@ enum ToolboxScanner {
         let legacyStatusAgentOn = agentEnabled("org.elden.EldenStatus", in: userAgents, overrides: userOverrides)
         let statusAgentOn = centerInstalled ? centerAgentOn : legacyStatusAgentOn
         let keyboardAgentOn = agentEnabled("org.elden.EldenKeyboard", in: userAgents, overrides: userOverrides)
-        let daemons = "/Library/LaunchDaemons"
-        let refreshdDaemonOn = agentEnabled("org.elden.refreshd", in: daemons, overrides: systemOverrides)
-        let unlockDaemonOn = agentEnabled("org.elden.unlockd", in: daemons, overrides: systemOverrides)
-        let powerkeyDaemonOn = agentEnabled("org.elden.powerkey-sleep", in: daemons, overrides: systemOverrides)
-        let otaAgentOn = agentEnabled("org.elden.boot-healthy", in: "/Library/LaunchAgents", overrides: userOverrides) ||
-            fileExists("/Library/LaunchAgents/org.erhai.boot-healthy.plist") ||
-            fileExists("/System/Library/LaunchAgents/org.erhai.boot-healthy.plist")
+        let refresh = daemonHealth(.refresh, overrides: systemOverrides)
+        let npu = daemonHealth(.npu, overrides: systemOverrides)
+        let powerKey = daemonHealth(.powerKey, overrides: systemOverrides)
+        var unlock = daemonHealth(.unlock, overrides: systemOverrides)
+        let unlockSnap = unlock == .running ? queryUnlockDaemonStatus() : nil
+        if unlock == .running && unlockSnap?.ok != true { unlock = .noReply }
+
+        let bootAgent = bootAgentState(overrides: userOverrides)
 
         var stalledBtm: [String] = []
         if statusInstalled && statusAgentOn && !statusRunning { stalledBtm.append(centerInstalled ? "EldenCenter" : "EldenStatus") }
-        if statusInstalled && refreshdDaemonOn && !refreshdRunning { stalledBtm.append("elden-refreshd") }
         if keyboardInstalled && keyboardAgentOn && !keyboardRunning { stalledBtm.append("EldenKeyboard") }
-        if unlockPluginInstalled && unlockDaemonOn && !unlockdRunning { stalledBtm.append("elden-unlockd") }
-        if powerkeyInstalled && powerkeyDaemonOn && !powerkeyRunning { stalledBtm.append("elden-powerkey-sleep") }
+        var missingDaemonPlists: [String] = []
+        var disabledDaemons: [String] = []
+        let health: [(String, SystemDaemon.Health, Bool)] = [
+            ("elden-refreshd", refresh, statusInstalled && refreshdInstalled),
+            ("elden-npud", npu, statusInstalled && npudInstalled),
+            ("elden-unlockd", unlock, unlockInstalled),
+            ("elden-powerkey-sleep", powerKey, powerkeyInstalled),
+        ]
+        for (name, state, installed) in health where installed {
+            switch state {
+            case .running: break
+            case .disabled: disabledDaemons.append(name)
+            case .unregistered: missingDaemonPlists.append(name)
+            default: stalledBtm.append(name)
+            }
+        }
 
-        let unlockSnap = unlockdRunning ? queryUnlockDaemonStatus() : nil
         // The Face directory is readable only by the daemon.
         let faceInstalled = unlockSnap?.faceAvailable == true
         let kbProbe = (!keyboardHostedByStatus && keyboardInstalled)
@@ -286,15 +331,19 @@ enum ToolboxScanner {
             padInstalled: padInstalled,
             padHostedByStatus: padHostedByStatus,
             padProbe: padProbe,
-            unlockInstalled: unlockAppInstalled,
+            unlockInstalled: unlockInstalled,
             unlockPluginInstalled: unlockPluginInstalled,
-            unlockDaemonRunning: unlockdRunning,
+            unlockDaemonRunning: unlock == .running,
+            unlockDaemonPlistExists: unlock != .unregistered,
+            unlockDaemonDisabled: unlock == .disabled,
             unlockStatus: unlockSnap,
             sudoPamEnabled: sudoOn,
             adminBundleInstalled: adminBundleInstalled,
             adminAnyActive: adminActive,
             faceComponentInstalled: faceInstalled,
-            btmStalledLabels: stalledBtm
+            btmStalledLabels: stalledBtm,
+            missingDaemonPlistLabels: missingDaemonPlists,
+            disabledDaemonLabels: disabledDaemons
         )
         let permissions = PermissionEvaluator.evaluate(evalInput)
 
@@ -314,14 +363,15 @@ enum ToolboxScanner {
                 running: statusRunning,
                 autostartEnabled: statusAgentOn,
                 detail: statusInstalled
-                    ? "菜单栏：\(statusRunning ? "运行中" : "未启动") · 刷新率守护：\(refreshdRunning ? "运行中" : "未启动")"
+                    ? "菜单栏：\(statusRunning ? "运行中" : "未启动") · 刷新率：\(refresh.rawValue) · NPU 服务：\(npu.rawValue)"
                     : "未安装",
                 primaryPath: centerInstalled ? centerAppPath : "/Applications/EldenStatus.app",
                 extras: [
                     statusAgentOn ? "登录自启：开" : "登录自启：关",
                     padInstalled ? "含 EldenPad 触控板" : "未含触控板",
                 ],
-                needsRepair: !padInstalled || !isExecutable("/usr/local/bin/elden-refreshd") || !isExecutable("/usr/local/bin/elden-npud")
+                needsRepair: !padInstalled || !refreshdInstalled || !npudInstalled,
+                services: [.refresh: refresh, .npu: npu]
             ),
             ToolRecord(
                 code: .keyboard,
@@ -337,12 +387,12 @@ enum ToolboxScanner {
             ),
             ToolRecord(
                 code: .unlock,
-                installed: unlockAppInstalled || unlockPluginInstalled,
-                running: unlockdRunning,
-                autostartEnabled: unlockDaemonOn,
+                installed: unlockInstalled,
+                running: unlock == .running,
+                autostartEnabled: unlock != .disabled && unlock != .unregistered,
                 detail: {
-                    if !(unlockAppInstalled || unlockPluginInstalled) { return "未安装" }
-                    if !unlockdRunning { return "已安装，但 elden-unlockd 未运行" }
+                    if !unlockInstalled { return "未安装" }
+                    if unlock != .running { return "解锁服务：\(unlock.rawValue)" }
                     if unlockSnap?.authdbEnabled == true {
                         return "已接管系统锁屏" + (faceInstalled ? " · 含离线人脸组件" : "")
                     }
@@ -355,28 +405,30 @@ enum ToolboxScanner {
                     faceInstalled ? (unlockSnap?.faceEnrolled == true ? "人脸：已录入" : "人脸：未录入")
                                   : (unlockSnap?.faceAvailable == false ? "无离线人脸组件" : "人脸：待检测"),
                 ],
-                needsRepair: !unlockAppInstalled || !unlockPluginInstalled || !adminBundleInstalled
+                needsRepair: unlockInstalled && (!unlockAppInstalled || !unlockPluginInstalled || !adminBundleInstalled || !unlockCtlInstalled || !unlockPamInstalled),
+                services: [.unlock: unlock]
             ),
             ToolRecord(
                 code: .powerkey,
                 installed: powerkeyInstalled,
-                running: powerkeyRunning,
-                autostartEnabled: powerkeyDaemonOn,
-                detail: powerkeyInstalled
-                    ? (powerkeyRunning ? "守护进程运行中（延迟握手已就绪）" : "已安装但守护进程未运行")
-                    : "未安装",
+                running: powerKey == .running,
+                autostartEnabled: powerKey != .disabled && powerKey != .unregistered,
+                detail: powerkeyInstalled ? "电源键服务：\(powerKey.rawValue)" : "未安装",
                 primaryPath: "/usr/local/libexec/elden-powerkey-sleep",
-                extras: [powerkeyDaemonOn ? "开机自启：开" : "开机自启：关"]
+                extras: [],
+                services: [.powerKey: powerKey]
             ),
             ToolRecord(
                 code: .ota,
                 installed: otaInstalled,
                 running: false,
-                autostartEnabled: otaAgentOn,
+                autostartEnabled: bootAgent == .enabled,
                 detail: otaReady ? "已安装机内更新工具" : (otaInstalled ? "需补齐更新脚本或运行环境" : "未安装"),
                 primaryPath: "/usr/local/bin/elden-ota",
-                extras: [otaAgentOn ? "自动回滚保护：开" : "自动回滚保护：未配置"],
-                needsRepair: !otaReady
+                extras: [bootAgent == .enabled ? "自动回滚保护：开" : "自动回滚保护：未开启"],
+                needsRepair: otaInstalled && !otaReady,
+                bootAgentMissing: bootAgent == .missing,
+                bootAgentDisabled: bootAgent == .disabled
             ),
             ToolRecord(
                 code: .haptics,
@@ -434,11 +486,15 @@ enum ToolboxScanner {
             toolkitScriptPath: installer(in: appBundleURL),
             blackboxScriptPath: blackboxPath,
             restoreAuthDbPath: restorePath,
+            powerkeyProtocol: readSysctlInt("machdep.sm8750_policy_sleep_protocol"),
+            secureTokenStatus: deviceIdentity == .present ? secureTokenStatusThisBoot() : nil,
             deviceIdentity: deviceIdentity,
             identityAutoHealedPendingReboot: identityAutoHealedPendingReboot,
             ensureIdentityOtaPath: ensureOtaPath,
             runningBundlePath: runningBundlePath,
-            centerInstallIssue: centerInstallIssue
+            centerInstallIssue: centerInstallIssue,
+            initializeCenter: (centerInstalled || EldenAppBundle.isHostedByCenter)
+                && !fileExists("\(receipts)/center.json") && !refreshdInstalled
         )
 
         var legacyErhaiApps: [String] = []
@@ -579,7 +635,9 @@ enum ToolboxScanner {
         runningBundlePath: String,
         centerInstalled: Bool,
         centerBinaryUid: uid_t?,
-        centerBinaryMode: mode_t?
+        centerBinaryMode: mode_t?,
+        centerReceiptExists: Bool = true,
+        refreshdExists: Bool = true
     ) -> CenterInstallIssue? {
         if hostedByCenter && runningBundlePath != "/Applications/EldenCenter.app" {
             return .runningOutsideApplications(path: runningBundlePath)
@@ -588,6 +646,9 @@ enum ToolboxScanner {
             guard let uid = centerBinaryUid, let mode = centerBinaryMode,
                   uid == 0, (mode & 0o022) == 0 else {
                 return .manuallyDraggedNotRootOwned
+            }
+            if !centerReceiptExists && !refreshdExists {
+                return .factoryPreinstalledUninitialized
             }
         }
         return nil
@@ -614,12 +675,16 @@ enum ToolboxScanner {
                 }
             }
         }
+        let centerReceiptExists = fileExists("/Library/Application Support/org.elden.Toolbox/Receipts/center.json")
+        let refreshdExists = isExecutable("/usr/local/bin/elden-refreshd")
         return evaluateCenterInstallIssue(
             hostedByCenter: hostedByCenter,
             runningBundlePath: runningBundlePath,
             centerInstalled: centerInstalled,
             centerBinaryUid: uid,
-            centerBinaryMode: mode
+            centerBinaryMode: mode,
+            centerReceiptExists: centerReceiptExists,
+            refreshdExists: refreshdExists
         )
     }
 
@@ -783,6 +848,32 @@ enum ToolboxScanner {
         default:
             return nil
         }
+    }
+
+    static func autostartOnCommand(script: String, service: SystemDaemon?) -> String {
+        let quoted = script.replacingOccurrences(of: "'", with: "'\\''")
+        return "/bin/bash '\(quoted)' --yes --autostart-on \(service?.installerItem ?? "ota")"
+    }
+
+    static func enableSystemDaemon(service: SystemDaemon?, scriptPath: String) -> (Bool, String) {
+        if (service == .refresh || service == .npu) && !ComponentPackage.supportsRepair(scriptPath) {
+            return (false, ComponentPackage.legacyInstallerMessage)
+        }
+        let cmd = autostartOnCommand(script: scriptPath, service: service)
+        let (ok, message) = runAdminScript(shellCommand: cmd)
+        guard ok else { return (false, message) }
+        guard let service else {
+            let overrides = runCapture("/bin/launchctl", ["print-disabled", "gui/\(getuid())"]).1
+            let enabled = bootAgentState(overrides: overrides) == .enabled
+            return (enabled, enabled ? "已开启启动健康检查。" : "启动健康检查尚未启用。")
+        }
+        let overrides = runCapture("/bin/launchctl", ["print-disabled", "system"]).1
+        var state = daemonHealth(service, overrides: overrides)
+        if service == .unlock && state == .running && queryUnlockDaemonStatus()?.ok != true { state = .noReply }
+        guard state == .running else {
+            return (false, "\(service.displayName)服务\(state.rawValue)，请在「登录项与扩展」允许后台运行后重试。")
+        }
+        return (true, "已开启\(service.displayName)后台服务。")
     }
 
     static func setUserAutostart(tool: ToolCode, enable: Bool) -> (Bool, String) {
@@ -1064,19 +1155,32 @@ enum ToolboxScanner {
         return (false, detail.isEmpty ? "重置旧授权记录失败。" : detail)
     }
 
-    static func isIdentityAutoHealedThisBoot(markerPath: String = "/Users/Shared/elden-identity-autohealed.json") -> Bool {
+    private static func currentBootMarker(_ markerPath: String) -> [String: Any]? {
         guard let raw = try? Data(contentsOf: URL(fileURLWithPath: markerPath)),
               let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
-              (obj["pending_reboot"] as? Bool) == true,
               let markerBoot = obj["boot_session_uuid"] as? String, !markerBoot.isEmpty else {
-            return false
+            return nil
         }
         var size: Int = 0
-        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return false }
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return nil }
         var buf = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("kern.bootsessionuuid", &buf, &size, nil, 0) == 0 else { return false }
+        guard sysctlbyname("kern.bootsessionuuid", &buf, &size, nil, 0) == 0 else { return nil }
         let curBoot = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
-        return !curBoot.isEmpty && curBoot == markerBoot
+        return curBoot == markerBoot ? obj : nil
+    }
+
+    static func isIdentityAutoHealedThisBoot(markerPath: String = "/Users/Shared/elden-identity-autohealed.json") -> Bool {
+        currentBootMarker(markerPath)?["pending_reboot"] as? Bool == true
+    }
+
+    static func secureTokenStatusThisBoot(markerPath: String = "/Users/Shared/elden-secure-token-healed.json") -> String? {
+        switch currentBootMarker(markerPath)?["status"] as? String {
+        case "cleaning": return "正在修复"
+        case "pending_login": return "等待重新登录后复核"
+        case "healthy": return "已通过卷所有者核验"
+        case "failed": return "检查失败，请查看排障指南第 7.4 节"
+        default: return nil
+        }
     }
 
     static func resolveEnsureIdentityOtaPath(appBundleURL: URL = EldenAppBundle.url) -> String? {

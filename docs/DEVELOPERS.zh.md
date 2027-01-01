@@ -17,7 +17,7 @@
 | --- | --- |
 | [`boards/elden/board.toml`](../boards/elden/board.toml) + [`gop.toml`](../boards/elden/gop.toml) | TB322FC 硬件定义：CSOT `1904×3040` HiDPI 屏（`gop.toml`/`pins/`）、双 USB-C 温控（`0x747`/`0x147`）、传感器（`a-x+y-z`）、RTC（`0xb0`）、SIP（`0x86f`）、WCD9395 双麦、前后双摄 |
 | [`config/elden_config.toml`](../config/elden_config.toml) | 分区 LBA（`sda1..sda15` 禁写、`sda17..sda19` macOS）、AVB 绿锁、固件 SHA-256、禁用黑名单与 Profile |
-| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 173 条实机踩坑记录的可校验索引及对应防护规则。 |
+| [`config/pitfall_registry.toml`](../config/pitfall_registry.toml) | 全部 181 条实机踩坑记录的可校验索引及对应防护规则。 |
 | [`config/experiments.jsonl`](../config/experiments.jsonl) | 实机试验台账（`#1..#N`、Profile、8 位 SHA-256、状态与结果） |
 | [`config/roadmap.toml`](../config/roadmap.toml) | 路线图规范（`T1_near` / `T2_mid` / `T3_long`）：轨道、门禁与验收标准 |
 | [`patches/v1.0.0-elden/`](../patches/v1.0.0-elden/series) · [`v0.17.0-elden/`](../patches/v0.17.0-elden/series) | 现行 `v1.0.0`（`4c19514f`，见 [split_elden_patch.py](../scripts/split_elden_patch.py)）与旧版 `v0.17.0`（`8ba1bacd`，8 份补丁、218 个文件） |

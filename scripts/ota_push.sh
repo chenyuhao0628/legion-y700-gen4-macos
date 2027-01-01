@@ -15,6 +15,8 @@ CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
 PROFILE="gpu_touch_wifi_usb_v017_dpuflip"
 HOST="${ELDEN_OTA_HOST:-erhai@Lenovo-Legion-Y700-Gen-4.local}"
 BOOT_BIN=""
+OTA_BIN=""
+OTA_SHA=""
 REBOOT_FLAG=""
 USE_DBG3=0
 PYTHON_BIN="${ELDEN_PYTHON:-python3}"
@@ -27,6 +29,8 @@ while [[ $# -gt 0 ]]; do
     --profile) need_arg "$@"; PROFILE="$2"; shift 2 ;;
     --workdir) need_arg "$@"; WORKDIR="$2"; shift 2 ;;
     --boot-bin) need_arg "$@"; BOOT_BIN="$2"; shift 2 ;;
+    --ota-bin) need_arg "$@"; OTA_BIN="$2"; shift 2 ;;
+    --ota-sha256) need_arg "$@"; OTA_SHA="$2"; shift 2 ;;
     --host) need_arg "$@"; HOST="$2"; shift 2 ;;
     --dbg3) USE_DBG3=1; shift ;;
     --dbg3-dev) need_arg "$@"; USE_DBG3=1; DBG3_DEV="$2"; shift 2 ;;
@@ -46,27 +50,48 @@ echo "[1/3] Running pre-flash gate on $BOOT_BIN (profile=$PROFILE)..."
 "$PYTHON_BIN" "$SCRIPT_DIR/verify_release.py" --config "$CONFIG" --boot-bin "$BOOT_BIN" --profile "$PROFILE"
 
 SHA256="$(shasum -a 256 "$BOOT_BIN" | awk '{print $1}')"
+OTA_TOOL=/usr/local/bin/elden-ota
+STAGE_OTA=""
+VERIFY_OTA=""
+CLEAN_OTA="/bin/rm -f /tmp/elden_ota_BOOT.BIN"
+if [[ -n "$OTA_BIN" || -n "$OTA_SHA" ]]; then
+  [[ -f "$OTA_BIN" && "$OTA_SHA" =~ ^[0-9a-f]{64}$ && "$(shasum -a 256 "$OTA_BIN" | awk '{print $1}')" == "$OTA_SHA" ]] ||
+    { echo "ERROR: OTA helper checksum mismatch" >&2; exit 1; }
+  # Verify the private copy after staging, before executing it as root.
+  suffix="$RANDOM-$RANDOM"
+  incoming="/tmp/eo-$suffix"
+  OTA_TOOL="/var/root/eo-$suffix"
+  scp -q "$OTA_BIN" "$HOST:$incoming"
+  STAGE_OTA="/usr/bin/install -m 700 $incoming $OTA_TOOL"
+  VERIFY_OTA="echo \"$OTA_SHA  $OTA_TOOL\" | /usr/bin/shasum -a 256 -c -"
+  CLEAN_OTA="$CLEAN_OTA $incoming $OTA_TOOL"
+fi
 echo "[2/3] Streaming verified BOOT.BIN (${SHA256:0:12}...) to $HOST:/tmp/elden_ota_BOOT.BIN..."
 scp -q "$BOOT_BIN" "$HOST:/tmp/elden_ota_BOOT.BIN"
 
 if [[ "$USE_DBG3" -eq 1 ]]; then
   echo "[3/3] Applying non-interactively via USB DBG3 ($DBG3_DEV) root shell..."
-  "$PYTHON_BIN" - "$SCRIPT_DIR/tablet_selfcheck.py" "$DBG3_DEV" "$SHA256" "$REBOOT_FLAG" <<'PY'
+  "$PYTHON_BIN" - "$SCRIPT_DIR/tablet_selfcheck.py" "$DBG3_DEV" "$SHA256" "$REBOOT_FLAG" \
+    "$OTA_TOOL" "$STAGE_OTA" "$VERIFY_OTA" "$CLEAN_OTA" <<'PY'
 import errno
 import importlib.util
 import sys
 
-sc_path, dev, sha, rflag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+sc_path, dev, sha, rflag, ota, stage, verify, cleanup = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("sc", sc_path)
 sc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sc)
 # Confirm the remote exit status before reboot can tear down the serial link.
-cmd = f"/usr/local/bin/elden-ota apply /tmp/elden_ota_BOOT.BIN --expected-sha256 {sha}; echo OTA_RC=$?"
-result = sc.usb_shell_exec(dev, cmd, timeout=45.0)
-print(result)
-if "OTA_RC=0" not in result.splitlines():
-    sys.exit("DBG3 did not confirm a successful OTA apply")
-sc.usb_shell_exec(dev, "rm -f /tmp/elden_ota_BOOT.BIN", timeout=5.0)
+try:
+    for cmd in (stage, verify, f"{ota} apply /tmp/elden_ota_BOOT.BIN --expected-sha256 {sha} --repair-identity"):
+        if not cmd:
+            continue
+        result = sc.usb_shell_exec(dev, cmd + "; echo OTA_RC=$?", timeout=60.0)
+        print(result)
+        if "OTA_RC=0" not in result.splitlines():
+            sys.exit("DBG3 did not confirm a successful OTA update")
+finally:
+    sc.usb_shell_exec(dev, cleanup, timeout=5.0)
 if rflag == "--reboot":
     try:
         sc.usb_shell_exec(dev, "/sbin/reboot", timeout=5.0)
@@ -78,5 +103,10 @@ if rflag == "--reboot":
 PY
 else
   echo "[3/3] Applying via on-device elden-ota (atomic rename + BOOT.PREV.BIN rollback + F_FULLFSYNC/F_NOCACHE + fsck_msdos -n)..."
-  ssh -t "$HOST" "sudo /usr/local/bin/elden-ota apply /tmp/elden_ota_BOOT.BIN --expected-sha256 $SHA256 $REBOOT_FLAG; rc=\$?; rm -f /tmp/elden_ota_BOOT.BIN; exit \$rc"
+  apply="$OTA_TOOL apply /tmp/elden_ota_BOOT.BIN --expected-sha256 $SHA256 --repair-identity"
+  if [[ -n "$STAGE_OTA" ]]; then
+    apply="$STAGE_OTA && $VERIFY_OTA && $apply"
+  fi
+  # One sudo prompt covers staging, verification, apply and cleanup.
+  ssh -t "$HOST" "sudo /bin/sh -c 'trap \"$CLEAN_OTA\" EXIT; $apply $REBOOT_FLAG'"
 fi

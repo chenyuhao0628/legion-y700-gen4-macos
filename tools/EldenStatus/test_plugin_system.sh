@@ -529,6 +529,55 @@ struct PluginSystemTestRunner {
             default: assertTrue(false, "expected sha256Mismatch")
             }
 
+            // The archive must describe the exact item selected by the user, including capabilities.
+            let listing = EldenStoreCatalogItem(id: "com.community.clear", name: "Clear", version: "1.0.0",
+                author: nil, description: nil, kind: "theme_pack", slot: "keyboard.theme",
+                downloadURL: "https://example.com/plugin.eldenpack", mirrorURLs: [], sha256: goodSHA,
+                previewURL: nil, capabilities: ["input.key_event"], minHostVersion: nil)
+            if case .failure(.invalidManifest) = EldenPackInstaller.install(
+                packURL: goodPackURL, destinationDir: packInstallDst, listing: listing) {
+            } else { assertTrue(false, "mismatched catalog capabilities must be refused") }
+            let oldFile = packInstallDst.appendingPathComponent("com.community.clear/old-version")
+            try! Data().write(to: oldFile)
+            let replaced = try! EldenPackInstaller.install(packURL: goodPackURL, destinationDir: packInstallDst).get()
+            assertEq(replaced.digest, EldenPluginDiscovery.discoverAll(
+                builtinDir: adminDir, adminDir: adminDir, userDir: packInstallDst).first?.manifestDigest)
+            assertTrue(!FileManager.default.fileExists(atPath: oldFile.path))
+            let pendingURL = makePlugin(root: packInstallDst, folder: "pending", id: "org.test.pending", caps: ["ui.panel"])
+            let pending = EldenPluginDiscovery.discoverAll(builtinDir: adminDir, adminDir: adminDir, userDir: packInstallDst)
+                .first(where: { $0.id == "org.test.pending" })!
+            try! EldenPluginDiscovery.prepareApprovedPluginFiles(pending)
+            var approved = EldenPluginTrustStore()
+            approved.approveAndEnable(pending)
+            try! Data("helper".utf8).write(to: pendingURL.appendingPathComponent("sidecar.py"))
+            let modified = EldenPluginDiscovery.discoverAll(builtinDir: adminDir, adminDir: adminDir, userDir: packInstallDst)
+                .first(where: { $0.id == pending.id })!
+            assertEq(approved.effectiveTrust(for: modified).trust, .pending)
+            let ts = base.appendingPathComponent("remove-trust.json")
+            let ss = base.appendingPathComponent("remove-slots.json")
+            var trust = EldenPluginTrustStore()
+            trust.approveAndEnable(community)
+            try! trust.save(to: ts)
+            assertEq(trust.effectiveTrust(for: pending).trust, .pending)
+            let selection = EldenSlotSelectionStore(activeSlots: ["keyboard.theme": "keep", "slot.keyboard": pending.id],
+                enabledLayouts: [pending.id], enabledWidgets: [pending.id, "keep"], enabledMenubarWidgets: [pending.id])
+            try! selection.save(to: ss)
+            try! EldenPackInstaller.uninstall(pending, directory: packInstallDst, trustURL: ts, slotURL: ss)
+            let cleaned = EldenSlotSelectionStore.load(from: ss)
+            assertEq(cleaned.activeSlots, ["keyboard.theme": "keep"])
+            assertEq(cleaned.enabledLayouts, [])
+            assertEq(cleaned.enabledWidgets, ["keep"])
+            assertEq(cleaned.enabledMenubarWidgets, [])
+            assertTrue(!FileManager.default.fileExists(atPath: pendingURL.path))
+            assertEq(EldenPluginTrustStore.load(from: ts).records.count, 1)
+            assertTrue((try? EldenPackInstaller.uninstall(pending, directory: packInstallDst, trustURL: ts, slotURL: ss)) == nil)
+            assertTrue((try? EldenPackInstaller.uninstall(builtin, directory: builtinDir, trustURL: ts, slotURL: ss)) == nil)
+            for (cap, minimum) in [("unknown", "3.1.0"), ("ui.panel", "9.0.0"), ("input.secure_field", "3.1.0")] {
+                let manifest = EldenPluginManifest(id: "test", name: "Test", version: "1", entrypoint: "plugin",
+                    capabilities: [cap], minHostVersion: minimum)
+                assertTrue(manifest.compatibilityIssue != nil)
+            }
+
             let zipSlipURL = base.appendingPathComponent("zipslip.eldenpack")
             makeZipPack(at: zipSlipURL, script: """
             import sys, zipfile
@@ -589,6 +638,10 @@ struct PluginSystemTestRunner {
             assertTrue(!secStore.isSecureFieldExplicitlyApproved(for: secFound[0]), "secure_field must default to false")
             assertTrue(secStore.setSecureFieldAllowed(secFound[0], allowed: true))
             assertTrue(secStore.isSecureFieldExplicitlyApproved(for: secFound[0]))
+            var disabled = secStore
+            disabled.setEnabled(secFound[0], enabled: false)
+            disabled.setEnabled(secFound[0], enabled: true)
+            assertTrue(!disabled.isSecureFieldExplicitlyApproved(for: secFound[0]))
             // Mutate entrypoint -> digest change must revoke secure_field approval
             try! (secScript + "# changed\n").write(to: secKbdPkg.appendingPathComponent("run.sh"), atomically: true, encoding: .utf8)
             let secMutated = EldenPluginDiscovery.discoverAll(builtinDir: adminDir, adminDir: adminDir, userDir: secKbdDir)[0]
@@ -704,13 +757,20 @@ struct PluginSystemTestRunner {
                 .write(to: padPkg.appendingPathComponent("run.sh"), atomically: true, encoding: .utf8)
             try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o755)], ofItemAtPath: padPkg.appendingPathComponent("run.sh").path)
 
+            let rotationEnv = base.appendingPathComponent("live_rotation_env.txt")
+            let rotationPkg = makePlugin(root: v2LiveDir, folder: "live_rotation", id: "com.test.rotation", caps: [],
+                                         script: "#!/bin/sh\necho \"$ELDEN_PLUGIN_TOKEN\" > \"\(rotationEnv.path)\"\nsleep 15\n")
+            let rotationManifest = EldenPluginManifest(apiVersion: 2, id: "com.test.rotation", name: "Rotation",
+                version: "1", kind: "slot_provider", slot: "slot.overlay.rotation", entrypoint: "run.sh")
+            try! JSONEncoder().encode(rotationManifest).write(to: rotationPkg.appendingPathComponent("manifest.json"))
             let liveFound = EldenPluginDiscovery.discoverAll(builtinDir: adminDir, adminDir: adminDir, userDir: v2LiveDir)
-            assertEq(liveFound.count, 2)
+            assertEq(liveFound.count, 3)
             let liveKbdPlugin = liveFound.first(where: { $0.id == "com.test.livekbd" })!
             let livePadPlugin = liveFound.first(where: { $0.id == "com.test.livepad" })!
             var liveStore = EldenPluginTrustStore()
             liveStore.approveAndEnable(liveKbdPlugin)
             liveStore.approveAndEnable(livePadPlugin)
+            liveStore.approveAndEnable(liveFound.first { $0.id == rotationManifest.id }!)
             let liveTrustURL = base.appendingPathComponent("v2_live_trust.json")
             try! liveStore.save(to: liveTrustURL)
 
@@ -721,6 +781,7 @@ struct PluginSystemTestRunner {
             )
             liveSM.select("com.test.livekbd", for: .slotKeyboard)
             liveSM.select("com.test.livepad", for: .slotTrackpad)
+            liveSM.select(rotationManifest.id, for: .slotOverlayRotation)
 
             let supV2 = PluginSupervisor()
             let v2Sock = URL(fileURLWithPath: "/tmp/elden-v2-\(getpid()).sock")
@@ -754,11 +815,19 @@ struct PluginSystemTestRunner {
             let kp = (try! String(contentsOf: kbdEnvOut, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|").map(String.init)
             let pp = (try! String(contentsOf: padEnvOut, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|").map(String.init)
 
+            for _ in 0..<40 where !FileManager.default.fileExists(atPath: rotationEnv.path) {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let rotationToken = try! String(contentsOf: rotationEnv, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rotationFD = connectUnixSocket(v2Sock.path)
+            defer { Darwin.close(rotationFD) }
             let kbdFD = connectUnixSocket(v2Sock.path)
             let padFD = connectUnixSocket(v2Sock.path)
             defer { Darwin.close(kbdFD); Darwin.close(padFD) }
 
             await Task.detached {
+                let rh = rpcCall(rotationFD, ["id": "1", "method": "hello", "params": ["plugin_id": rotationManifest.id, "token": rotationToken]])
+                assertEq(rh["ok"] as? Bool, true)
                 let kh = rpcCall(kbdFD, ["id": "1", "method": "hello", "params": ["plugin_id": kp[0], "token": kp[1]]])
                 assertEq(kh["ok"] as? Bool, true)
                 let khRes = kh["result"] as? [String: Any]
@@ -823,6 +892,9 @@ struct PluginSystemTestRunner {
             supV2.broadcastDisplay(EldenDisplayObservation(displays: [EldenDisplayInfo(displayId: 2, width: 950, height: 1520, scale: 2.0, rotationDeg: 90, isBuiltin: true, isMain: true)]))
 
             await Task.detached {
+                let rotation = readJSONLine(rotationFD)
+                assertEq(rotation["event"] as? String, "slot.overlay.rotation.show")
+                assertEq((rotation["params"] as? [String: Any])?["rotation_deg"] as? Int, 90)
                 let ev1 = readJSONLine(kbdFD)
                 let ev2 = readJSONLine(kbdFD)
                 let eventNames = Set([ev1["event"] as? String ?? "", ev2["event"] as? String ?? ""])
@@ -1150,6 +1222,68 @@ struct PluginSystemTestRunner {
                 supV21.stopAll()
             }
         }.value
+        // A real desktop bridge talks to the real Broker. A fixture records the child PID
+        // without changing the host's display settings or requesting accessibility permission.
+        await Task { @MainActor in
+            let fm = FileManager.default
+            let root = base.appendingPathComponent("DesktopPlugins")
+            let desktop = root.appendingPathComponent(EldenPluginPaths.desktopPrefix + "color")
+            let applet = desktop.appendingPathComponent("color.app/Contents/MacOS/applet")
+            let childPID = base.appendingPathComponent("color.pid")
+            let id = EldenPluginPaths.desktopPrefix + "color"
+            try! fm.createDirectory(at: desktop, withIntermediateDirectories: true)
+            try! fm.createDirectory(at: applet.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let manifest = EldenPluginManifest(apiVersion: 2, id: id, name: "内屏色彩", version: "1.0.0",
+                                               kind: "extension", entrypoint: "desktop-plugin", capabilities: ["ui.panel"])
+            try! JSONEncoder().encode(manifest).write(to: desktop.appendingPathComponent("manifest.json"))
+            try! fm.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[1]), to: desktop.appendingPathComponent("desktop-plugin"))
+            let fixture = """
+            #!/bin/sh
+            test -z "$ELDEN_PLUGIN_TOKEN" || exit 1
+            echo $$ > '\(childPID.path)'
+            exec /bin/sleep 15
+            """
+            try! fixture.write(to: applet, atomically: true, encoding: .utf8)
+            try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: applet.path)
+            let found = EldenPluginDiscovery.discoverAll(builtinDir: adminDir, adminDir: adminDir, userDir: root)
+            assertEq(found.map(\.id), [id])
+            var trust = EldenPluginTrustStore()
+            assertTrue(!trust.effectiveTrust(for: found[0]).enabled)
+            let sup = PluginSupervisor.shared
+            sup.builtinDirOverride = adminDir
+            sup.adminDirOverride = adminDir
+            sup.userDirOverride = root
+            sup.runtimeSnapshotFileOverride = runtimeURL
+            sup.socketURLOverride = sockURL
+            sup.trustStateFileOverride = trustURL
+            sup.slotManager = SlotManager(slotStateFileOverride: base.appendingPathComponent("desktop-slots.json"),
+                                          safeModeFlagOverride: base.appendingPathComponent("desktop-safe"),
+                                          layoutConfigFileOverride: base.appendingPathComponent("desktop-layout.json"))
+            trust.approveAndEnable(found[0])
+            try! trust.save(to: trustURL)
+            sup.start()
+            defer { sup.stopAll() }
+            for _ in 0..<80 where sup.panel(for: id) == nil { try? await Task.sleep(for: .milliseconds(50)) }
+            assertEq(sup.panel(for: id)?.spec.title, manifest.name)
+            sup.openPluginPanel(pluginId: id)
+            for _ in 0..<60 where !fm.fileExists(atPath: childPID.path) { try? await Task.sleep(for: .milliseconds(50)) }
+            let pid = Int32(try! String(contentsOf: childPID, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
+            assertEq(kill(pid, 0), 0)
+            sup.slotManager.setSafeMode(true)
+            sup.reloadPlugins()
+            assertTrue(sup.panel(for: id) == nil)
+            for _ in 0..<60 where kill(pid, 0) == 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            assertEq(kill(pid, 0), -1, "desktop applet must stop in safe mode")
+            sup.slotManager.setSafeMode(false)
+            sup.reloadPlugins()
+            for _ in 0..<80 where sup.panel(for: id) == nil { try? await Task.sleep(for: .milliseconds(50)) }
+            assertTrue(sup.panel(for: id) != nil)
+            trust.setEnabled(found[0], enabled: false)
+            try! trust.save(to: trustURL)
+            sup.reloadPlugins()
+            assertTrue(sup.panel(for: id) == nil)
+            print("PASS: desktop bridge, panel launch, child cleanup, safe mode and disable")
+        }.value
         print("PASS: Protocol v1+v2+v2.1 plugin discovery, .eldenpack security, automation engine, IME proxy, and Broker v2.1")
     }
 }
@@ -1159,4 +1293,5 @@ swiftc -parse-as-library -target arm64-apple-macos15.0 \
   -framework AppKit -framework Carbon -framework Security \
   "$DIR/../EldenPluginContract.swift" "$DIR/CenterOverlayPacks.swift" "$DIR/AutomationEngine.swift" "$DIR/SlotManager.swift" "$DIR/PluginSupervisor.swift" "$TMP/test_main.swift" \
   -o "$TMP/test_plugin_system"
-"$TMP/test_plugin_system"
+swiftc "$DIR/../EldenDesktopExtras/DesktopPlugin.swift" -o "$TMP/desktop-plugin"
+CFFIXED_USER_HOME="$TMP" "$TMP/test_plugin_system" "$TMP/desktop-plugin"

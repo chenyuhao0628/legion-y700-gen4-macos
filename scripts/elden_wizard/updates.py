@@ -2,6 +2,8 @@
 """Incremental macOS assembly and OTA delivery shared by the CLI and GUI."""
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import sys
 
@@ -40,6 +42,34 @@ def assemble_update(
     return work / "release/BOOT.BIN"
 
 
+def _update_helper(out: Path) -> tuple[Path, str] | None:
+    """Use the verified release helper, or the wizard's own CLI for older releases."""
+    manifest = out / "prebuilt-manifest.json"
+    if manifest.is_file():
+        expected = json.loads(manifest.read_bytes()).get("toolbox_components_sha256")
+        if expected:
+            tools = out / "center/EldenCenter.app/Contents/Resources/Toolkit/tools"
+            if not tools.is_dir():
+                tools = out / "toolbox/EldenToolbox.app/Contents/Resources/Toolkit/tools"
+            catalog = (tools / "components.json").read_bytes()
+            if hashlib.sha256(catalog).hexdigest() != expected:
+                raise ValueError("更新包的组件清单校验失败。")
+            ota = tools / "EldenOta/elden-ota"
+            digest = json.loads(catalog)["executables"]["ota"]
+            binary = ota.read_bytes()
+            if hashlib.sha256(binary).hexdigest() != digest:
+                raise ValueError("更新包的 OTA 工具校验失败。")
+            if b"--repair-identity" in binary:
+                return ota, digest
+
+    bundled = SCRIPTS_DIR.parent / "tools/EldenOta/elden-ota"
+    if bundled.is_file():
+        binary = bundled.read_bytes()
+        if b"--repair-identity" in binary:
+            return bundled, hashlib.sha256(binary).hexdigest()
+    return None
+
+
 def push_update(
     state: WizardState, boot: Path, *, channel: str, host: str, reboot: bool, run, dry_run: bool,
 ) -> None:
@@ -50,6 +80,11 @@ def push_update(
         "bash", str(SCRIPTS_DIR / "ota_push.sh"), "--profile", state.profile,
         "--boot-bin", str(boot), "--host", host,
     ]
+    if not dry_run:
+        helper = _update_helper(boot.parent.parent / "out")
+        if helper:
+            ota, digest = helper
+            cmd.extend(["--ota-bin", str(ota), "--ota-sha256", digest])
     if channel == "dbg3":
         cmd.append("--dbg3")
     if reboot:

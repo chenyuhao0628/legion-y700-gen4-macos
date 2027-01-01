@@ -55,6 +55,40 @@ void onSignal(int) {
 
 static void schedulePostUnlockLoginWindowReap(const char *reason);
 
+static constexpr const char *kUnlockPhasePath = "/var/run/elden-unlock-phase";
+
+static std::mutex gPhaseMutex;
+static std::string gUnlockPhase;
+static pid_t gTouchOwner = -1;
+static uint64_t gTouchEpoch = 0;
+static uint64_t gInvokeEpoch = 0;
+static uint64_t gLatestAttempt = 0;
+static uint64_t gHandoffAttempt = 0;
+
+static void writeUnlockPhaseLocked(const char *phase) {
+    gUnlockPhase = phase;
+    struct timespec ts = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const unsigned long long ms =
+        static_cast<unsigned long long>(ts.tv_sec) * 1000ULL +
+        static_cast<unsigned long long>(ts.tv_nsec) / 1000000ULL;
+    char buf[64];
+    const int n = snprintf(buf, sizeof(buf), "%s %llu\n", phase, ms);
+    const bool saved = n > 0 && static_cast<size_t>(n) < sizeof(buf) &&
+        writeTextFileAtomic(kUnlockPhasePath, std::string(buf, static_cast<size_t>(n)), 0644);
+    os_log(OS_LOG_DEFAULT,
+           "[elden-unlockd] phase=%{public}s ui=%{public}llu attempt=%{public}llu saved=%{public}d",
+           phase, gTouchOwner < 0 ? 0ULL : gTouchEpoch, gTouchOwner < 0 ? 0ULL : gLatestAttempt, saved);
+}
+
+static void writeUnlockPhase(const char *phase) {
+    std::lock_guard<std::mutex> guard(gPhaseMutex);
+    // A previous window may still have visibility callbacks queued when a new
+    // login begins. Only its new touch_acquire can establish ownership again.
+    if (strcmp(phase, "INVOKE") == 0) gTouchOwner = -1;
+    writeUnlockPhaseLocked(phase);
+}
+
 class AudioSpinGuardRuntime {
 public:
     void start() {
@@ -93,6 +127,8 @@ public:
         dispatch_sync(queue_, ^{
             started_ = true;
             consoleIsUid0_ = queryConsoleIsUid0Locked(false);
+            // Only the active mechanism can confirm that a window is visible.
+            if (!consoleIsUid0_) writeUnlockPhase("DESKTOP");
             AudioMxdProbe p = probeAudioMxdLocked(false);
             AudioSpinDecision d = guard_.onDaemonStartup(consoleIsUid0_, p.pid, p.isStopped);
             applyDecisionLocked(d, "startup");
@@ -119,6 +155,7 @@ public:
             AudioSpinDecision d = guard_.onTouchRelease(p.pid, p.isStopped);
             applyDecisionLocked(d, "touch_release");
             consoleIsUid0_ = queryConsoleIsUid0Locked(false);
+            writeUnlockPhase(consoleIsUid0_ ? "UNLOCKING" : "DESKTOP");
             reconcileTimerLocked();
             if (!consoleIsUid0_) {
                 schedulePostUnlockLoginWindowReap("touch_release");
@@ -232,8 +269,12 @@ private:
 
     void onConsoleStoreChangedLocked() {
         if (!started_) return;
+        const bool wasUid0 = consoleIsUid0_;
         consoleIsUid0_ = queryConsoleIsUid0Locked(consoleIsUid0_);
-        if (!consoleIsUid0_) touchAcquired_ = false;
+        if (!consoleIsUid0_) {
+            touchAcquired_ = false;
+            if (wasUid0) writeUnlockPhase("DESKTOP");
+        }
         AudioMxdProbe p = probeAudioMxdLocked(false);
         AudioSpinDecision d = guard_.onConsoleUserChanged(consoleIsUid0_, p.pid, p.isStopped);
         applyDecisionLocked(d, "console_user_changed");
@@ -245,8 +286,12 @@ private:
 
     void onTimerTickLocked() {
         if (!started_) return;
+        const bool wasUid0 = consoleIsUid0_;
         consoleIsUid0_ = queryConsoleIsUid0Locked(consoleIsUid0_);
-        if (!consoleIsUid0_) touchAcquired_ = false;
+        if (!consoleIsUid0_) {
+            touchAcquired_ = false;
+            if (wasUid0) writeUnlockPhase("DESKTOP");
+        }
         AudioMxdProbe p = probeAudioMxdLocked(consoleIsUid0_);
         AudioSpinSample s;
         s.nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -443,6 +488,56 @@ static constexpr char kFacePath[]="/Library/Application Support/org.elden.EldenU
 static constexpr char kWorker[]="/Library/Application Support/org.elden.EldenUnlock/Face/elden-face";
 static constexpr char kHelper[]="/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/XPCServices/SecurityAgentHelper-arm64.xpc/Contents/MacOS/SecurityAgentHelper-arm64";
 static std::atomic<unsigned> faceCancel{0};
+
+struct LoginAttempt {
+    uint64_t epoch = 0;
+    uint64_t attempt = 0;
+    bool ownsTouch = false;
+
+    // Cancellation must interrupt an in-flight scan, which holds gStateMutex.
+    // Claim the attempt before waiting on that mutex so a late scan cannot
+    // overtake a manual entry or cancel from the same window.
+    bool begin(const PeerInfo &peer, const std::string &req, const std::string &cmd) {
+        const bool hasEpoch = json_detail::findJsonU64(req, "uiEpoch", epoch);
+        const bool hasAttempt = json_detail::findJsonU64(req, "attempt", attempt);
+        if (hasEpoch != hasAttempt || (hasEpoch && (!epoch || !attempt))) return false;
+        std::lock_guard<std::mutex> guard(gPhaseMutex);
+        if (gTouchOwner < 0) {
+            // A restarted daemon may have missed touch_acquire. Keep credential
+            // verification available without publishing a phase for an unowned UI.
+            return cmd != "face_cancel" && (!hasEpoch || epoch > gTouchEpoch);
+        }
+        if (hasEpoch) {
+            if (attempt <= gLatestAttempt) return false;
+        } else {
+            // Legacy helpers sent untagged verify requests, even after a tagged acquire.
+            if (gLatestAttempt) return false;
+            epoch = gTouchEpoch;
+        }
+        if (peer.pid != gTouchOwner || epoch != gTouchEpoch) return false;
+        ownsTouch = true;
+        gLatestAttempt = attempt;
+        if (cmd != "verify_face") ++faceCancel;
+        return true;
+    }
+
+    bool matchesLocked(const PeerInfo &peer) const {
+        return peer.pid == gTouchOwner && epoch == gTouchEpoch && attempt == gLatestAttempt;
+    }
+
+    bool startHandoff(const PeerInfo &peer) const {
+        if (!ownsTouch) return true;
+        std::lock_guard<std::mutex> guard(gPhaseMutex);
+        if (!matchesLocked(peer)) return false;
+        // A console change can precede touch_release. Let the active helper
+        // finish the request without overwriting an observed desktop.
+        if (gUnlockPhase == "DESKTOP") return true;
+        gHandoffAttempt = attempt;
+        writeUnlockPhaseLocked("UNLOCKING");
+        return true;
+    }
+};
+
 static bool faceVisible(uid_t owner=0) {
     struct stat st{};
     if(stat("/dev/console",&st)!=0 || st.st_uid!=owner)return false;
@@ -1199,24 +1294,34 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         ++faceCancel;
         return R"({"ok":true})";
     }
-    if(cmd=="face_cancel"){
-        if(!login)return errJson("unauthorized");
+    if (!login && (cmd == "face_cancel" || cmd == "verify_face" || cmd == "handoff_failed"))
+        return errJson("unauthorized");
+    const unsigned token = faceCancel.load();
+    const bool loginVerify = login && (cmd == "verify_face" || cmd == "verify_pin" ||
+                                        cmd == "verify_pattern" || cmd == "verify_native");
+    LoginAttempt verification;
+    if (loginVerify || cmd == "face_cancel") {
+        if (!verification.begin(peer, req, cmd)) return errJson("expired");
+        if (cmd == "face_cancel") return R"({"ok":true})";
+        if (cmd == "verify_face" && !faceVisible()) return errJson("face_cancel");
+    }
+    if (login && cmd == "touch_release") {
+        uint64_t epoch = 0;
+        (void)json_detail::findJsonU64(req, "uiEpoch", epoch);
+        std::lock_guard<std::mutex> guard(gPhaseMutex);
+        if (peer.pid != gTouchOwner || epoch != gTouchEpoch) return errJson("expired");
         ++faceCancel;
-        return "{\"ok\":true}";
     }
     const bool enroll = cmd=="settings_enroll" || cmd=="settings_enroll_pin";
     const bool remove = cmd=="settings_remove";
-    if(cmd=="verify_face"){
-        if(!login)return errJson("unauthorized");
-        if(!faceVisible())return errJson("face_cancel");
-    }
-    if(login && (cmd=="verify_pattern"||cmd=="verify_pin"||cmd=="verify_native"||cmd=="touch_release"))++faceCancel;
-    const unsigned token=faceCancel.load();
     std::lock_guard<std::mutex> lock(gStateMutex);
+    if (verification.ownsTouch) {
+        std::lock_guard<std::mutex> guard(gPhaseMutex);
+        if (!verification.matchesLocked(peer)) return errJson("expired");
+    }
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
-    if(login && !adminUI && (cmd=="touch_acquire" || cmd=="verify_face" || cmd=="verify_pattern" ||
-                             cmd=="verify_pin" || cmd=="verify_native")) settingsSession.clear();
+    if (loginVerify) settingsSession.clear();
     if(adminUI) {
         std::string scope,id;
         VaultEnvelope env;
@@ -1395,6 +1500,11 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
     if (cmd == "try_boot_autologin") {
         if (!peer.isSecurityAgentHelper) return errJson("unauthorized");
+        uint64_t epoch = 0;
+        (void)json_detail::findJsonU64(req, "uiEpoch", epoch);
+        if (epoch && (epoch < gInvokeEpoch || epoch <= gTouchEpoch)) return errJson("expired");
+        gInvokeEpoch = epoch;
+        writeUnlockPhase("INVOKE");
         const bool bootArgOn = isDevAutoLoginBootArgEnabled();
         const bool autoLoginOn = isAutoLoginEnabled();
         const bool markerDone = hasBootAutoLoginMarker();
@@ -1410,6 +1520,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             secureZeroString(plainPass);
             return errJson("kcpassword_mismatch");
         }
+        writeUnlockPhase("UNLOCKING");
         (void)markBootAutoLoginDone();
         LockoutState lst = loadLockout();
         recordSuccessfulAuth(lst, now);
@@ -1420,30 +1531,62 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return resp;
     }
 
-    if (cmd == "touch_acquire") {
-        if (!peer.isSecurityAgentHelper && !peer.isRoot) return errJson("unauthorized");
-        if (isAuthDbEnabled()) {
-            suppressLoginWindowAssistiveKeyboard();
-            // Cold boot universalaccessd can spawn Assistive Control ~0.5-1.5s after loginwindow starts.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700LL * NSEC_PER_MSEC),
-                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                if (isAuthDbEnabled()) suppressLoginWindowAssistiveKeyboard();
-            });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1800LL * NSEC_PER_MSEC),
-                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                if (isAuthDbEnabled()) suppressLoginWindowAssistiveKeyboard();
-            });
-        }
-        uint32_t prev = gTouchGuard.acquireDirectTouch();
-        gAudioSpinGuard.notifyTouchAcquire();
-        return "{\"ok\":true,\"prevMode\":" + std::to_string(prev) + "}";
+    if (cmd == "handoff_failed") {
+        uint64_t epoch = 0, attempt = 0;
+        if (!json_detail::findJsonU64(req, "uiEpoch", epoch) || !epoch ||
+            !json_detail::findJsonU64(req, "attempt", attempt) || !attempt) return errJson("bad_request");
+        std::lock_guard<std::mutex> guard(gPhaseMutex);
+        // A later cancellation can advance gLatestAttempt while the original
+        // successful verification still owns the handoff.
+        if (peer.pid != gTouchOwner || epoch != gTouchEpoch ||
+            gUnlockPhase != "UNLOCKING" || attempt != gHandoffAttempt) return errJson("expired");
+        gHandoffAttempt = 0;
+        writeUnlockPhaseLocked("SHOWN");
+        return R"({"ok":true})";
     }
 
-    if (cmd == "touch_release") {
-        if (!peer.isSecurityAgentHelper && !peer.isRoot) return errJson("unauthorized");
-        gAudioSpinGuard.notifyTouchRelease();
-        uint32_t restored = gTouchGuard.releaseDirectTouch();
-        return "{\"ok\":true,\"restoredMode\":" + std::to_string(restored) + "}";
+    if (cmd == "touch_acquire" || cmd == "ui_shown" || cmd == "touch_window_visible" || cmd == "touch_release") {
+        if (!login && !peer.isRoot) return errJson("unauthorized");
+        uint64_t epoch = 0;
+        (void)json_detail::findJsonU64(req, "uiEpoch", epoch);
+        {
+            std::lock_guard<std::mutex> guard(gPhaseMutex);
+            if (cmd == "touch_acquire") {
+                if (epoch && (epoch < gInvokeEpoch || epoch < gTouchEpoch)) return errJson("expired");
+                if (epoch && epoch == gTouchEpoch) {
+                    if (peer.pid != gTouchOwner) return errJson("expired");
+                } else {
+                    gTouchOwner = peer.pid;
+                    gTouchEpoch = epoch;
+                    gLatestAttempt = gHandoffAttempt = 0;
+                    writeUnlockPhaseLocked("INVOKE");
+                }
+            } else {
+                if (peer.pid != gTouchOwner || epoch != gTouchEpoch) return errJson("expired");
+                if (cmd == "touch_release") {
+                    gTouchOwner = -1;
+                } else {
+                    if (!login) return errJson("unauthorized");
+                    // Delayed visibility checks may retry, but cannot end UNLOCKING or
+                    // restart the 450 ms settle interval after the first visible frame.
+                    if (gUnlockPhase == "INVOKE") writeUnlockPhaseLocked("SHOWN");
+                    else if (gUnlockPhase != "SHOWN") return errJson("expired");
+                }
+            }
+        }
+        if (cmd == "touch_acquire") {
+            if (login) settingsSession.clear();
+            uint32_t prev = gTouchGuard.acquireDirectTouch();
+            gAudioSpinGuard.notifyTouchAcquire();
+            return "{\"ok\":true,\"prevMode\":" + std::to_string(prev) + "}";
+        }
+        if (cmd == "touch_release") {
+            gAudioSpinGuard.notifyTouchRelease();
+            uint32_t restored = gTouchGuard.releaseDirectTouch();
+            return "{\"ok\":true,\"restoredMode\":" + std::to_string(restored) + "}";
+        }
+        suppressLoginWindowAssistiveKeyboard();
+        return R"({"ok":true})";
     }
 
     if(cmd=="verify_face"){
@@ -1476,6 +1619,10 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         faceSession.misses=0;
         recordSuccessfulAuth(lst,now);
         saveLockout(lst);
+        if (!verification.startHandoff(peer)) {
+            secureZeroString(pass);
+            return errJson("expired");
+        }
         std::string reply="{\"ok\":true,\"username\":\""+json_detail::escape(env.username)+"\",\"password\":\""+json_detail::escape(pass)+"\"}";
         secureZeroString(pass);
         return reply;
@@ -1660,6 +1807,10 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         // Strictly release decrypted password ONLY to verified SecurityAgentHelper
         if (peer.isSecurityAgentHelper) {
+            if (!verification.startHandoff(peer)) {
+                secureZeroString(plainPass);
+                return errJson("expired");
+            }
             resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";
         }
         resp += "}";
@@ -1680,6 +1831,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             LockoutState lst = loadLockout();
             recordSuccessfulAuth(lst, now);
             saveLockout(lst);
+            if (!verification.startHandoff(peer)) return errJson("expired");
             return "{\"ok\":true}";
         }
         return errJson("wrong_password");
@@ -1753,10 +1905,6 @@ int main() {
     ensureBaseDir();
     std::string bakErr;
     (void)ensureAuthDbBackup(bakErr);
-    if (isAuthDbEnabled()) {
-        suppressLoginWindowAssistiveKeyboard();
-    }
-
     {
         DisplayAlignState bootDst;
         if (loadDisplayState(bootDst)) {

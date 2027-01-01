@@ -83,28 +83,6 @@ index d3e0b5934..c0d0ea96d 100644
  // Apply the fd_map() policy (tests/boot/memory_oracle.py) to a base UEFI descriptor table,
  // returning the dynamic UEFI regions and the EFI-reclaimable outside RAM runs.
  // Returns 1 on success.
-diff --git a/firmware/boot-manager/ErhaiGuardStore.h b/firmware/boot-manager/ErhaiGuardStore.h
-index 1e909b38f..863b72e55 100644
---- a/firmware/boot-manager/ErhaiGuardStore.h
-+++ b/firmware/boot-manager/ErhaiGuardStore.h
-@@ -107,7 +107,7 @@ ErhaiGuardHasLastOsSlot(EFI_BLOCK_IO_PROTOCOL *Block)
- }
-
- /* Read the remembered last-started OS from macos_nvram slot 2 (0 when absent/uninitialized/corrupt). */
--STATIC boot_guard_u8
-+STATIC inline boot_guard_u8
- ErhaiLastOsRead(VOID)
- {
-     struct boot_guard_io Io;
-@@ -127,7 +127,7 @@ ErhaiLastOsRead(VOID)
- }
-
- /* Persist the started OS to macos_nvram slot 2; skips redundant writes when unchanged. */
--STATIC EFI_STATUS
-+STATIC inline EFI_STATUS
- ErhaiLastOsWrite(boot_guard_u8 Os)
- {
-     if (!boot_last_os_is_valid_id(Os)) {
 diff --git a/tests/boot/test_dynamic_memory.c b/tests/boot/test_dynamic_memory.c
 index f353b7889..7147e309d 100644
 --- a/tests/boot/test_dynamic_memory.c

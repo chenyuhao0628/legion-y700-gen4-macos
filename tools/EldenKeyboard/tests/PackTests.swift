@@ -95,6 +95,13 @@ enum PackTests {
         try JSONEncoder().encode(travSpec).write(to: travThemeDir.appendingPathComponent("theme.json"))
 
         // 4. Snapshot loading, theme persistence, layout toggle, and safe mode fallback
+        let initial = EldenSlotSelectionStore(activeSlots: ["keyboard.layout": customLayout.id])
+        try initial.save(to: slotURL)
+        let first = KeyboardPackRegistry.loadSnapshot(
+            builtinDir: bundledDir, adminDir: emptyDir, userDir: userDir,
+            slotStateURL: slotURL, safeModeFlagURL: safeFlagURL)
+        precondition(first.enabledLayoutIds == KeyboardLayoutSpec.defaultEnabledLayoutIds + [customLayout.id])
+        precondition(first.customGridLayouts().first?.id == first.activeLayoutId)
         KeyboardPackRegistry.saveActiveTheme("com.community.kb.neon", slotStateURL: slotURL, postNotification: false)
         let savedLayouts = KeyboardPackRegistry.saveEnabledLayouts(["org.elden.builtin.keyboard.layout.full", "com.community.kb.macro"], slotStateURL: slotURL, postNotification: false)
         precondition(savedLayouts.count == 2)

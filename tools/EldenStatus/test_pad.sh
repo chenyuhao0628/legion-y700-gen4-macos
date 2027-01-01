@@ -13,6 +13,21 @@ assert(!padCanPostEvents(requestIfNeeded:true, check:{false}, request:{false}))
 assert(!padCanPostEvents(requestIfNeeded:false, check:{false}, request:{fatalError()}))
 assert(padCanPostEvents(requestIfNeeded:false, check:{true}, request:{fatalError()}))
 print("pad permission checks passed")
+
+// Host liveness checks: hosted worker tracks initialPpid (preventing reparented orphan leaks),
+// detached NSWorkspace launch accepts both unified EldenCenter and legacy EldenStatus.
+assert(padHostIsAlive(initialPpid: 4321, currentPpid: 4321, hasRunningHostBundle: { _ in fatalError("hosted worker must not query bundle ids") }))
+assert(!padHostIsAlive(initialPpid: 4321, currentPpid: 1, hasRunningHostBundle: { _ in true }))
+assert(!padHostIsAlive(initialPpid: 4321, currentPpid: 9999, hasRunningHostBundle: { _ in true }))
+assert(padHostIsAlive(initialPpid: 1, currentPpid: 1, hasRunningHostBundle: { ids in
+    assert(ids.contains("org.elden.EldenCenter") && ids.contains("org.elden.EldenStatus"))
+    return ids.contains("org.elden.EldenCenter")
+}))
+assert(padHostIsAlive(initialPpid: 1, currentPpid: 1, hasRunningHostBundle: { ids in
+    ids.contains("org.elden.EldenStatus")
+}))
+assert(!padHostIsAlive(initialPpid: 1, currentPpid: 1, hasRunningHostBundle: { _ in false }))
+print("pad host liveness checks passed")
 typealias Event = PadGesture.Output
 let click: [Event] = [.button(true, 1), .button(false, 1)]
 
@@ -358,9 +373,6 @@ assert(padResolveExternalDisplay(
     directLookup: { _ in .miss },
     candidates: { [builtIn, virtExt, dellExt] }
 ) == 2)
-assert(padHostIsRunning(hasRunningBundle: { $0 == "org.elden.EldenCenter" }))
-assert(padHostIsRunning(hasRunningBundle: { $0 == "org.elden.EldenStatus" }))
-assert(!padHostIsRunning(hasRunningBundle: { _ in false }))
 assert(padDesktopMirrorAction(panel: 1, monitor: 2, panelMirrors: 0, monitorMirrors: 0) == .mirrorPanelToMonitor)
 assert(padDesktopMirrorAction(panel: 1, monitor: 2, panelMirrors: 2, monitorMirrors: 0) == .none)
 assert(padDesktopMirrorAction(panel: 1, monitor: 2, panelMirrors: 0, monitorMirrors: 1) == .flipMonitorMirrorToPanel)
@@ -460,5 +472,5 @@ assert(safePad.theme.id == TrackpadThemeSpec.defaultTheme.id)
 assert(safePad.gestures.id == TrackpadGesturesSpec.defaultGestures.id)
 print("trackpad theme/gesture packs and safe mode fallback passed")
 TESTS
-swiftc -warnings-as-errors "$tmp/main.swift" -o "$tmp/test"
+swiftc -warnings-as-errors ../EldenPluginContract.swift "$tmp/main.swift" -o "$tmp/test"
 "$tmp/test"

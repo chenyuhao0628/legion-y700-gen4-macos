@@ -187,6 +187,8 @@ struct SleepDecision: Equatable {
 }
 
 struct SleepPolicy {
+    enum Submission { case deferred, accepted, rejected }
+
     private var darkSince: TimeInterval?
     private var lastSource: Bool?
     private var lastBlank: TimeInterval?
@@ -203,7 +205,7 @@ struct SleepPolicy {
     }
 
     mutating func sleepRejected(at uptime: TimeInterval) {
-        if timerState == .requested { timerState = .failed }
+        if timerState == .dark || timerState == .requested { timerState = .failed }
         sleepRequested = nil
         retryAfter = uptime + 60
     }
@@ -230,7 +232,9 @@ struct SleepPolicy {
     }
 
     mutating func evaluate(_ cfg: SleepSettings, _ s: SleepSample,
-                           otherSleepHold: () -> Bool = { false }) -> SleepDecision {
+                           otherSleepHold: () -> Bool = { false },
+                           blankDisplay: (_ hold: Bool) -> Submission = { _ in .accepted },
+                           requestSleep: () -> Submission = { .accepted }) -> SleepDecision {
         let profile = s.plugged ? cfg.plugged : cfg.battery
         let saving = cfg.saving(s)
         let background = (cfg.protectTransfers && s.transferring) || (cfg.protectAudio && s.playing)
@@ -257,17 +261,22 @@ struct SleepPolicy {
         updateTimer(cfg.sleepAt, s)
         var immediate = false
         if let date = cfg.displayRequest, date != handledDisplay, date <= s.time {
-            immediate = s.time - date <= 5
-            handledDisplay = date
+            // A dark panel already satisfies the request. Never replay it after wake.
+            immediate = s.displayOn && s.time - date <= 5
+            if !immediate { handledDisplay = date }
         }
 
         if s.displayOn {
             let due = cfg.idleDue(s) && !s.displayBusy
             let canBlank = s.uptime - (lastBlank ?? -.infinity) >= 5
-            if !s.keyPending && (immediate || ((timerState == .blanking || due) && canBlank)) {
-                result.action = .blank
-                lastBlank = s.uptime
-            }
+            let shouldBlank = immediate || ((timerState == .blanking || due) && canBlank)
+            guard !s.keyPending, shouldBlank else { return result }
+            let submission = blankDisplay(result.hold)
+            guard submission != .deferred else { return result }
+            // Throttle actual pmset attempts, including a reported system refusal.
+            if immediate { handledDisplay = cfg.displayRequest }
+            lastBlank = s.uptime
+            if submission == .accepted { result.action = .blank }
             return result
         }
         guard !s.keyPending, let start = darkSince else { return result }
@@ -284,10 +293,17 @@ struct SleepPolicy {
         guard !s.docked else { return result }
         let delayed = delay > 0 && !keep && elapsed >= Double(delay) && s.uptime >= retryAfter
         if (timerState == .dark && elapsed >= 2) || (delayed && !otherSleepHold()) {
-            result.action = .sleep
-            result.hold = false
-            sleepRequested = s.uptime
-            if timerState == .dark { timerState = .requested }
+            switch requestSleep() {
+            case .deferred:
+                break
+            case .rejected:
+                sleepRejected(at: s.uptime)
+            case .accepted:
+                result.action = .sleep
+                result.hold = false
+                sleepRequested = s.uptime
+                if timerState == .dark { timerState = .requested }
+            }
         }
         return result
     }

@@ -214,7 +214,7 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
             self.assertIn(token, res_un.stdout)
 
         res_off = subprocess.run(
-            ["bash", str(inst), "--dry-run", "--yes", "--autostart-off", "status"],
+            ["bash", str(inst), "--dry-run", "--yes", "--autostart-off", "refreshd"],
             capture_output=True,
             text=True,
         )
@@ -236,6 +236,239 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
         self.assertEqual(res_on.returncode, 0, res_on.stderr)
         self.assertIn("org.elden.EldenStatus.plist", res_on.stdout)
         self.assertIn("org.elden.EldenKeyboard.plist", res_on.stdout)
+
+    def test_pitfall172_status_disabled_overrides_and_nonfatal_btm_bootstrap(self) -> None:
+        inst = TOOLS_DIR / "install_elden_toolkit.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_tools = root / "tools"
+            (fake_tools / "EldenUnlock/EldenUnlockPlugin.bundle").mkdir(parents=True)
+            (fake_tools / "EldenUnlock/EldenAdmin.bundle").mkdir(parents=True)
+            (fake_tools / "EldenUnlock/EldenUnlock.app").mkdir(parents=True)
+            for fname in ("pam_elden.so", "elden-unlockd", "elden-unlock-ctl", "org.elden.unlockd.plist", "restore_authdb.sh"):
+                (fake_tools / "EldenUnlock" / fname).write_text("stub\n", encoding="utf-8")
+            fake_inst = fake_tools / "install_elden_toolkit.sh"
+            fake_inst.write_bytes(inst.read_bytes())
+
+            daemons_dir = root / "LaunchDaemons"
+            daemons_dir.mkdir()
+            (daemons_dir / "org.elden.unlockd.plist").write_text("<plist/>", encoding="utf-8")
+            (daemons_dir / "org.elden.refreshd.plist").write_text("<plist/>", encoding="utf-8")
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            (fake_bin / "launchctl").write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "$1" = "print-disabled" ] && [ "$2" = "system" ]; then\n'
+                '  echo \'"org.elden.unlockd" => disabled\'\n'
+                '  echo \'"org.elden.refreshd" => enabled\'\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "$1" = "print-disabled" ]; then exit 0; fi\n'
+                'if [ "$1" = "bootstrap" ]; then echo "BTM blocked" >&2; exit 5; fi\n'
+                'if [ "$1" = "enable" ]; then exit 0; fi\n'
+                'if [ "$1" = "kickstart" ]; then exit 5; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (fake_bin / "launchctl").chmod(0o755)
+            (fake_bin / "sudo").write_text('#!/usr/bin/env bash\nexec "$@"\n', encoding="utf-8")
+            (fake_bin / "sudo").chmod(0o755)
+
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "ELDEN_LAUNCHD_DAEMONS_DIR": str(daemons_dir),
+            }
+            env.pop("SUDO_USER", None)
+
+            # 1. --status must distinguish disabled plist (Pitfall #59) from enabled & absent plists.
+            res_st = subprocess.run(["bash", str(fake_inst), "--status"], capture_output=True, text=True, env=env)
+            self.assertEqual(res_st.returncode, 0, res_st.stderr)
+            self.assertIn("Daemon:已禁用", res_st.stdout)
+            self.assertIn("Daemon:开", res_st.stdout)
+
+            for app in ("center", "status"):
+                for mode in ("on", "off"):
+                    result = subprocess.run(
+                        ["bash", str(inst), "--yes", "--dry-run", f"--autostart-{mode}", app],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    self.assertNotIn("system/org.elden.", result.stdout)
+                    self.assertNotIn("sysctl -w", result.stdout)
+
+    def test_pitfall172_toolkit_repair_preserves_services_and_finishes_batches(self) -> None:
+        # Keep the actual argument parser, installer and completion path. Stub every privileged
+        # operation and never dispatch a real launchctl or process-management command.
+        stubs = r"""
+USER_AGENTS_DIR="$fixture/LaunchAgents"
+sleep() { :; }
+refresh_tcc_csreqs_after_install() { :; }
+plutil() {
+  local label="$(basename "$4" .plist)"
+  if [ "$2" = Label ]; then
+    echo "$label"
+  elif [ "$label" = org.elden.powerkey-sleep ]; then
+    echo /usr/local/libexec/elden-powerkey-sleep
+  else
+    echo "/usr/local/bin/elden-${label##*.}"
+  fi
+}
+run_as_user() {
+  echo "USER $*" >> "$fixture/log"
+  case "$1" in
+    pgrep) [[ "$*" == *"Helpers/EldenCenter("* ]] ;;
+    launchctl) "$@" ;;
+    tee) cat >/dev/null ;;
+    *) return 0 ;;
+  esac
+}
+run_root() {
+  echo "ROOT $*" >> "$fixture/log"
+  local dest="${!#}"
+  case "$1" in
+    launchctl) "$@" ;;
+    touch) [[ "$dest" == "$RECEIPTS/"* ]] && touch "$dest" ;;
+    install)
+      if [[ "$dest" == "$SYSTEM_DAEMONS_DIR/"* || "$dest" == "$RECEIPTS/"* || "$dest" == "$AGENTS_DIR/"* ]]; then
+        local src_index=$(($# - 1))
+        cp "${!src_index}" "$dest"
+      fi ;;
+    *) return 0 ;;
+  esac
+}
+launchctl() {
+  case "$1" in
+    print-disabled)
+      if [ "$scenario" = sibling ]; then echo '"org.elden.refreshd" => disabled'; fi
+      return 0 ;;
+    print)
+      local label="${2#system/}"
+      [ -f "$fixture/$label" ] || return 113
+      cat "$fixture/$label"
+      return 0 ;;
+    bootstrap)
+      if [ "$scenario" = blocked ]; then echo "BTM blocked" >&2; return 5; fi
+      local label="$(basename "$3" .plist)"
+      local program="$(plutil -extract ProgramArguments.0 raw "$3")"
+      local state=running
+      if [ "$scenario" = stopped ]; then state=waiting; fi
+      echo "state = $state" > "$fixture/$label"
+      echo "program = $program" >> "$fixture/$label"
+      echo "state = running" >> "$fixture/$label"
+      if [ "$scenario" = race ]; then return 5; fi
+      return 0 ;;
+    enable) [ "$scenario" != denied ] ;;
+    kickstart) [ "$scenario" != restart_failed ] ;;
+    disable|bootout) return 0 ;;
+    *) return 97 ;;
+  esac
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            fixture = Path(td)
+            tools = fixture / "Source/EldenCenter.app/Contents/Resources/Toolkit/tools"
+            for rel in ("EldenStatus/elden-refreshd", "EldenStatus/elden-npud",
+                        "EldenPowerKeySleep/elden-powerkey-sleep", "EldenHaptics/elden-haptic",
+                        "EldenOta/elden-ota", "components.json"):
+                (tools / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tools / rel).touch()
+            (tools.parent / "scripts").mkdir()
+            (tools.parent / "scripts/elden-ota-files.txt").touch()
+            for rel in ("EldenStatus/org.elden.refreshd.plist", "EldenStatus/org.elden.npud.plist",
+                        "EldenPowerKeySleep/org.elden.powerkey-sleep.plist", "EldenOta/org.elden.boot-healthy.plist"):
+                (tools / rel).write_bytes((TOOLS_DIR / rel).read_bytes())
+            installer = tools / "install_elden_toolkit.sh"
+            source = (TOOLS_DIR / installer.name).read_text()
+            marker = 'if [ -z "$ACTION" ]; then\n  interactive_menu'
+            self.assertIn(marker, source)
+            installer.write_text(source.replace(marker, stubs + "\n" + marker))
+            receipts = fixture / "Receipts"
+            daemons = fixture / "LaunchDaemons"
+            agents = fixture / "Agents"
+            apps = fixture / "Apps"
+            for directory in (receipts, daemons, agents, apps):
+                directory.mkdir()
+            env = dict(os.environ, fixture=td, ELDEN_RECEIPTS_DIR=str(receipts), ELDEN_APPS_DIR=str(apps),
+                       ELDEN_LAUNCHD_DAEMONS_DIR=str(daemons), ELDEN_LAUNCHD_AGENTS_DIR=str(agents),
+                       ELDEN_SYSTEM_AGENTS_DIR=str(fixture / "SystemAgents"))
+            env.pop("SUDO_USER", None)
+
+            def run(scenario, *args, status=0):
+                (fixture / "log").touch()
+                (fixture / "log").write_text("")
+                result = subprocess.run(
+                    ["bash", str(installer), "--yes", *args],
+                    capture_output=True, text=True, env=dict(env, scenario=scenario),
+                )
+                self.assertEqual(result.returncode, status, result.stderr + result.stdout)
+                if status:
+                    self.assertIn("登录项与扩展", result.stderr)
+                    self.assertNotIn("操作完成", result.stdout)
+                return (fixture / "log").read_text()
+
+            for scenario in ("blocked", "denied", "stopped"):
+                (fixture / "org.elden.powerkey-sleep").unlink(missing_ok=True)
+                log = run(scenario, "--install", "powerkey", "--update", "haptics", status=3)
+                self.assertIn("/usr/local/bin/elden-haptic", log)
+                self.assertTrue((receipts / "haptics.json").is_file())
+            (fixture / "org.elden.powerkey-sleep").unlink(missing_ok=True)
+            log = run("race", "--repair", "powerkey")
+            self.assertIn("launchctl bootstrap system", log)
+            log = run("restart_failed", "--update", "powerkey", status=3)
+            self.assertIn("launchctl kickstart -k system/org.elden.powerkey-sleep", log)
+
+            (receipts / "center.json").touch()
+            refresh = daemons / "org.elden.refreshd.plist"
+            refresh.write_bytes((tools / "EldenStatus" / refresh.name).read_bytes())
+            for action in ("--repair", "--install"):
+                (daemons / "org.elden.npud.plist").unlink(missing_ok=True)
+                (fixture / "org.elden.npud").unlink(missing_ok=True)
+                log = run("sibling", action, "center")
+                self.assertIn("launchctl bootstrap system", log)
+                self.assertTrue((daemons / "org.elden.npud.plist").is_file())
+                self.assertNotIn("system/org.elden.refreshd", log)
+                self.assertNotIn("org.elden.EldenCenter", log)
+                self.assertNotIn("pkill", log)
+                if action == "--repair":
+                    self.assertNotIn("launchctl enable", log)
+            log = run("healthy", "--repair", "ota")
+            self.assertTrue((agents / "org.elden.boot-healthy.plist").is_file())
+            self.assertNotIn("launchctl enable", log)
+
+            for plist in (*daemons.glob("*.plist"), *agents.glob("*.plist")):
+                plist.unlink()
+            run("healthy", "--install", "powerkey,ota,center", "--no-autostart")
+            for label in ("powerkey-sleep", "npud", "refreshd", "boot-healthy"):
+                self.assertTrue((receipts / f"org.elden.{label}.no-autostart").is_file())
+            log = run("healthy", "--repair", "powerkey,ota,center")
+            self.assertNotIn("launchctl enable", log)
+            self.assertNotIn("launchctl bootstrap", log)
+            self.assertFalse(any(daemons.iterdir()))
+            self.assertFalse(any(agents.iterdir()))
+
+            # A factory image uses its own one-shot agent, including after a manual re-enable.
+            built_in = fixture / "SystemAgents/org.erhai.boot-healthy.plist"
+            built_in.parent.mkdir()
+            built_in.touch()
+            log = run("healthy", "--repair", "ota")
+            self.assertNotIn("launchctl enable", log)
+            log = run("healthy", "--autostart-on", "ota")
+            self.assertIn("launchctl enable gui/", log)
+            self.assertIn("/org.erhai.boot-healthy", log)
+            self.assertFalse(any(agents.iterdir()))
+
+    def test_pitfall172_unlock_page_routes_through_host(self) -> None:
+        settings = (TOOLS_DIR / "EldenUnlock/Settings/EldenUnlock.swift").read_text()
+        button = settings.split('Button("打开 EldenCenter 组件页")')[1].split(".buttonStyle")[0]
+        self.assertIn('org.elden.EldenCenter.openCenterUI', button)
+        self.assertNotIn('org.elden.EldenCenter.activateUI', button)
+        self.assertIn('object: "tools"', button)
+        self.assertIn('config.arguments = ["--section", "tools"]', button)
+        host = (TOOLS_DIR / "EldenStatus/EldenStatus.swift").read_text()
+        self.assertIn("openCenterUI(section: EldenStatusMain.initialSection)", host)
+        self.assertIn("openCenterUI(section: note.object as? String)", host)
+        self.assertIn('args.append(contentsOf: ["--section", section])', host)
 
     def test_toolkit_installer_strips_foreign_app_ownership(self) -> None:
         inst = TOOLS_DIR / "install_elden_toolkit.sh"
@@ -508,6 +741,7 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
             "machdep.sm8750_last_reset",
             "machdep.sm8750_last_panic",
             "machdep.sm8750_last_console",
+            "powerkey-lock-sleep.txt",
             "screen-sharing.txt",
             "Screen Sharing",
             "ScreensharingAgent",
@@ -540,6 +774,19 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
         self.assertIn("<LAN_IP>", san.stdout)
         self.assertIn("<MAC_ADDR>", san.stdout)
         self.assertIn("<SERIAL>", san.stdout)
+
+    def test_blackbox_wake_handoff_log_window(self) -> None:
+        collector = SCRIPTS_DIR / "collect_blackbox_logs.sh"
+        def preview(*args):
+            return subprocess.check_output(["bash", str(collector), "--dry-run", *args], text=True)
+
+        default = preview()
+        self.assertIn("log show --last 10m", default)
+        self.assertIn("最近 60 分钟电源键", default)
+        explicit = preview("--minutes", "7")
+        self.assertIn("log show --last 7m", explicit)
+        self.assertIn("最近 7 分钟电源键", explicit)
+        self.assertNotIn("分钟电源键", preview("--skip-system-log"))
 
     def test_blackbox_collector_flags_third_party_loginwindow_agents(self) -> None:
         collector = SCRIPTS_DIR / "collect_blackbox_logs.sh"

@@ -161,9 +161,9 @@ struct ComponentCatalog: Decodable, Equatable, Sendable {
 
     func status(for tool: ToolRecord) -> ComponentStatus {
         guard tool.installed else { return .missing }
-        guard let old = tool.catalog else { return tool.needsRepair ? .repair : .unknown }
+        guard let old = tool.catalog else { return tool.requiresRepair ? .repair : .unknown }
         if old.isNewer(than: self) && old.revisions[tool.id] != revisions[tool.id] { return .newer }
-        if tool.needsRepair { return .repair }
+        if tool.requiresRepair { return .repair }
         return old.revisions[tool.id] == revisions[tool.id] ? .current : .update
     }
 }
@@ -172,12 +172,18 @@ struct AlignmentPlan {
     let changes: [ToolRecord]
     let newer: [ToolRecord]
 
-    init(_ tools: [ToolRecord], target: ComponentCatalog) {
+    init(_ snapshot: ToolboxSnapshot, target: ComponentCatalog) {
+        self.init(snapshot.tools, target: target, initializeCenter: snapshot.system.initializeCenter,
+                  centerInstalled: snapshot.legacyResidue.unifiedCenterInstalled)
+    }
+
+    init(_ tools: [ToolRecord], target: ComponentCatalog, initializeCenter: Bool = false, centerInstalled: Bool = false) {
         let selected = tools.filter { tool in
             switch target.status(for: tool) {
-            case .missing: return tool.code == .toolbox || tool.code == .ota
+            case .missing: return initializeCenter || tool.code == .toolbox || (!centerInstalled && tool.code == .ota)
             case .repair, .update, .unknown: return true
-            case .current, .newer: return false
+            case .current: return initializeCenter && tool.code == .status
+            case .newer: return false
             }
         }
         // Replace the running app only after its installer has finished all other work.
@@ -188,8 +194,8 @@ struct AlignmentPlan {
     var summary: String {
         var parts = [String]()
         for (verb, tools) in [("安装", changes.filter { !$0.installed }),
-                              ("修复", changes.filter { $0.installed && $0.needsRepair }),
-                              ("更新", changes.filter { $0.installed && !$0.needsRepair })] where !tools.isEmpty {
+                              ("修复", changes.filter { $0.installed && $0.requiresRepair }),
+                              ("更新", changes.filter { $0.installed && !$0.requiresRepair })] where !tools.isEmpty {
             parts.append(verb + " " + tools.map(\.code.displayName).joined(separator: "、"))
         }
         if !newer.isEmpty {
@@ -690,18 +696,56 @@ struct ComponentPackage: Sendable {
         return aligning || codes.contains(where: { centerHosted.contains($0) })
     }
 
-    static func isUpdateAction(
-        aligning: Bool,
-        firstInstalled: Bool,
-        migratingFromLegacy: Bool,
-        centerInstalledOnDisk: Bool
-    ) -> Bool {
-        if migratingFromLegacy && !centerInstalledOnDisk { return false }
-        return aligning || firstInstalled
+    static let legacyInstallerMessage = "此版本的工具包无法保留现有自启设置并修复后台服务。请下载新版 EldenCenter，打开「组件与自启」重试。"
+
+    static func supportsRepair(_ script: String) -> Bool {
+        guard let source = try? String(contentsOfFile: script, encoding: .utf8) else { return false }
+        return source.contains("--install|--repair|--update)")
     }
 
-    func apply(_ tools: [ToolRecord], uninstall: Bool = false, aligning: Bool = false) async throws {
-        guard let first = tools.first else { return }
+    static func planShellCommand(
+        script: String,
+        tools: [ToolRecord],
+        uninstall: Bool,
+        unifiedCenter: Bool = false,
+        initializeCenter: Bool = false
+    ) throws -> String {
+        if uninstall {
+            return command(script: script, codes: tools.map(\.code), installed: false, uninstall: true)
+        }
+        let hosted: Set<ToolCode> = [.toolbox, .status, .keyboard]
+        let center = tools.filter { unifiedCenter && hosted.contains($0.code) }
+        var batches: [String: [String]] = [:]
+        for tool in tools where !unifiedCenter || !hosted.contains(tool.code) {
+            let action = !tool.installed ? "install" : (tool.requiresRepair ? "repair" : "update")
+            batches[action, default: []].append(tool.id)
+        }
+
+        // One invocation lets the script finish all batches before reporting service failures.
+        // Replacing the host must come last, including mixed install/repair/update plans.
+        var actions = ["install", "repair", "update"]
+        if !center.isEmpty {
+            let repair = center.contains { !$0.installed || $0.requiresRepair }
+            let action = initializeCenter ? "install" : (repair ? "repair" : "update")
+            batches[action, default: []].append("center")
+            actions.removeAll { $0 == action }
+            actions.append(action)
+        }
+        let quoted = script.replacingOccurrences(of: "'", with: "'\\''")
+        let prefix = "/bin/bash '\(quoted)' --yes"
+        let flags = actions.compactMap { action -> String? in
+            guard let items = batches[action] else { return nil }
+            return "--\(action) \(items.joined(separator: ","))"
+        }
+        if !supportsRepair(script) {
+            guard batches["repair"] == nil else { throw UpdateError(legacyInstallerMessage) }
+            return flags.map { prefix + " " + $0 }.joined(separator: " && ")
+        }
+        return prefix + " " + flags.joined(separator: " ")
+    }
+
+    func apply(_ tools: [ToolRecord], uninstall: Bool = false, aligning: Bool = false, initializeCenter: Bool = false) async throws {
+        guard !tools.isEmpty else { return }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
         let codes = tools.map(\.code)
@@ -730,15 +774,13 @@ struct ComponentPackage: Sendable {
             throw UpdateError("找不到工具箱内置安装脚本。")
         }
         let centerInstalledOnDisk = FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app")
-        let installed = Self.isUpdateAction(
-            aligning: aligning,
-            firstInstalled: first.installed,
-            migratingFromLegacy: migratingFromLegacy,
-            centerInstalledOnDisk: centerInstalledOnDisk
+        let command = try Self.planShellCommand(
+            script: script.path,
+            tools: tools,
+            uninstall: uninstall,
+            unifiedCenter: unifiedCenter,
+            initializeCenter: initializeCenter || !centerInstalledOnDisk
         )
-        let command = Self.command(script: script.path, codes: codes,
-                                   installed: installed, uninstall: uninstall,
-                                   unifiedCenter: unifiedCenter)
         let (ok, message) = ToolboxScanner.runAdminScript(shellCommand: command)
         if !ok { throw UpdateError(message) }
     }

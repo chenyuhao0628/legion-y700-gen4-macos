@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 234,
+    "total": 242,
     "troubleshooting": 38,
-    "pitfalls": 173,
+    "pitfalls": 181,
     "playbook": 23
   },
   "entries": [
@@ -209,7 +209,7 @@
       "section": "4",
       "anchor": "#sleep-powerkey-bt",
       "start_line": 159,
-      "end_line": 181,
+      "end_line": 198,
       "title": "4. 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3）",
       "display_title": "休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3）",
       "pitfalls": [
@@ -220,9 +220,13 @@
         113,
         114,
         127,
-        152
+        152,
+        171,
+        174,
+        175
       ],
       "signatures": [
+        "powerkey-lock-sleep.txt",
         "elden-powerkey-sleep",
         "ERHAI_BOARD=elden",
         "Tianma NT36532",
@@ -239,10 +243,9 @@
         "/Library/Firmware/Sm8750Video-elden",
         "BCM MM1",
         "desktop.py",
-        "VideoBringup.h",
-        "verify_release.py"
+        "VideoBringup.h"
       ],
-      "excerpt": "执行 `sudo pmset -a disablesleep 1`（或接扩展坞）后按电源键无法息屏： Apple Silicon 上 `IODisplayWrangler` 的 `IORequestIdle` 在禁用系统睡眠时是空操作（Pitfall #19），必须运行配套守护进程 `elden-powerkey-sleep` 监听 `Sm8750Policy` 事件触发息屏与瞬时锁屏： 锁屏/空闲进入系统睡眠约 5 秒后闪烁硬重启（…"
+      "excerpt": "待机后手势界面被盖住，或画完图案一直进不了桌面（Pitfall #174）** 新版解锁组件会在唤醒时检查窗口。出现“系统未能完成解锁”时可重新画图案或改用系统密码。若一直显示“正在解锁”，等 5 秒点“重新登录”。恢复后在 EldenCenter 点“采集日志”，`powerkey-lock-sleep.txt` 默认覆盖最近一小时。按同一个 `ui` 编号查看唤醒、提交结果和退出顺序。 强制关机后直接进安卓（Pitfall #17…"
     },
     {
       "id": "troubleshooting:banned-modules",
@@ -251,8 +254,8 @@
       "level": 2,
       "section": "5",
       "anchor": "#banned-modules",
-      "start_line": 183,
-      "end_line": 188,
+      "start_line": 200,
+      "end_line": 205,
       "title": "5. 禁装模块与 `boot-args` 拼写门禁",
       "display_title": "禁装模块与 `boot-args` 拼写门禁",
       "pitfalls": [],
@@ -273,8 +276,8 @@
       "level": 2,
       "section": "6",
       "anchor": "#recovery",
-      "start_line": 190,
-      "end_line": 190,
+      "start_line": 207,
+      "end_line": 207,
       "title": "6. 进 9008、快速重启脱困与无损还原原厂安卓",
       "display_title": "进 9008、快速重启脱困与无损还原原厂安卓",
       "pitfalls": [],
@@ -288,8 +291,8 @@
       "level": 3,
       "section": "6.1",
       "anchor": "",
-      "start_line": 192,
-      "end_line": 210,
+      "start_line": 209,
+      "end_line": 227,
       "title": "6.1 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78）",
       "display_title": "刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78）",
       "pitfalls": [
@@ -319,8 +322,8 @@
       "level": 3,
       "section": "6.2",
       "anchor": "",
-      "start_line": 212,
-      "end_line": 223,
+      "start_line": 229,
+      "end_line": 240,
       "title": "6.2 进 9008 后一键无损还原原厂安卓",
       "display_title": "进 9008 后一键无损还原原厂安卓",
       "pitfalls": [],
@@ -334,8 +337,8 @@
       "level": 3,
       "section": "6.3",
       "anchor": "#wizard-and-9008-errors",
-      "start_line": 225,
-      "end_line": 236,
+      "start_line": 242,
+      "end_line": 253,
       "title": "6.3 电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148）",
       "display_title": "电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148）",
       "pitfalls": [
@@ -364,8 +367,8 @@
       "level": 2,
       "section": "7",
       "anchor": "#stage2b-store-and-uefi-fb",
-      "start_line": 238,
-      "end_line": 238,
+      "start_line": 255,
+      "end_line": 255,
       "title": "7. 首次装机黑屏拒挂系统盘与条纹花屏滚代码排查",
       "display_title": "首次装机黑屏拒挂系统盘与条纹花屏滚代码排查",
       "pitfalls": [],
@@ -379,8 +382,8 @@
       "level": 3,
       "section": "7.1",
       "anchor": "",
-      "start_line": 240,
-      "end_line": 251,
+      "start_line": 257,
+      "end_line": 268,
       "title": "7.1 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is smaller than the store` / `rootvnode is not set`（Pitfall #74）",
       "display_title": "内核串口报 `NativeRamBlock: persistent store refused: the macos partition is smaller than the store` / `rootvnode is not set`（Pitfall #74）",
       "pitfalls": [
@@ -413,8 +416,8 @@
       "level": 3,
       "section": "7.2",
       "anchor": "",
-      "start_line": 253,
-      "end_line": 258,
+      "start_line": 270,
+      "end_line": 275,
       "title": "7.2 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75）",
       "display_title": "刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75）",
       "pitfalls": [
@@ -438,8 +441,8 @@
       "level": 3,
       "section": "7.3",
       "anchor": "",
-      "start_line": 260,
-      "end_line": 266,
+      "start_line": 277,
+      "end_line": 283,
       "title": "7.3 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfall #76）",
       "display_title": "进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfall #76）",
       "pitfalls": [
@@ -469,29 +472,37 @@
       "excerpt": "症状：ZUXOS `1.1.11.073`（或其它与 `.096` 触控固件不同的 ZUXOS 版本）已正常进入 macOS 桌面，串口中 `ErhaiTouch: trim 15 0e 00 23 65 03` 成功，但随后 SE-DMA 与 bit-bang 回退均报 `ErhaiTouch: boot state failed, raw RX 00` → `controller startup failed`，手指触摸完全无响应。"
     },
     {
-      "id": "troubleshooting:7-4-issue-13-pitfall-79-168",
+      "id": "troubleshooting:7-4-issue-13-pitfall-79-170",
       "source": "troubleshooting",
       "path": "docs/TROUBLESHOOTING.md",
       "level": 3,
       "section": "7.4",
       "anchor": "",
-      "start_line": 268,
-      "end_line": 277,
-      "title": "7.4 登录后无法修改密码，或「仍要打开」拒绝正确密码（Issue #13 / Pitfall #79 / #168）",
-      "display_title": "登录后无法修改密码，或「仍要打开」拒绝正确密码（Issue #13 / Pitfall #79 / #168）",
+      "start_line": 285,
+      "end_line": 293,
+      "title": "7.4 登录后修改密码失败，或「隐私与安全 → 仍要打开」输正确密码仍报错（Issue #13 / Pitfall #79 / #170）",
+      "display_title": "登录后修改密码失败，或「隐私与安全 → 仍要打开」输正确密码仍报错（Issue #13 / Pitfall #79 / #170）",
       "pitfalls": [
         79,
-        168
+        170
       ],
       "signatures": [
-        "no-effaceable-storage = 1",
-        "Failed to add/update SEP credential",
-        "Failed getting verifier state",
-        "0xe00002bc",
+        "ODErrorCredentialsOperationFailed",
+        "EFI/DARWIN/IDENTITY.BIN",
+        "/chosen/unique-chip-id",
         "secureaccesstoken.plist",
-        "WOULD_HEAL"
+        "EFT1",
+        "EFV1",
+        "Failed getting verifier state ...: 0xe00002bc",
+        "Failed to create or bind access token: failed to get bind state: 0xe00002bc",
+        "boards/elden/board.toml",
+        "no-effaceable-storage = 1",
+        "unique-chip-id",
+        "FV-DMAC",
+        "WOULD_HEAL",
+        "--dry-run"
       ],
-      "excerpt": "旧版系统缺少 `no-effaceable-storage = 1` 时，用户可以解锁桌面，却无法修改登录密码。日志中常见 `Access token exists and is already bound` 或 `Failed to add/update SEP credential`。先更新到包含该属性的系统版本。 补齐或更换设备身份后，如果「隐私与安全 → 仍要打开」拒绝正确密码，旧 SecureToken 可能仍绑定之前的设备…"
+      "excerpt": "症状： 改密失败（Pitfall #79）：预置本地管理员账号已进入桌面、旧密码可正常解锁，但系统设置与 `passwd`/`dscl`/`sysadminctl` 改密全部失败；`sysadminctl -secureTokenStatus` 为 `DISABLED`，`diskutil apfs listUsers` 显示 `No cryptographic users`，`opendirectoryd` 报错 `Access t…"
     },
     {
       "id": "troubleshooting:fresh-install-sensors-pack",
@@ -500,8 +511,8 @@
       "level": 3,
       "section": "7.5",
       "anchor": "#fresh-install-sensors-pack",
-      "start_line": 279,
-      "end_line": 306,
+      "start_line": 295,
+      "end_line": 322,
       "title": "7.5 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82）",
       "display_title": "新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82）",
       "pitfalls": [
@@ -532,8 +543,8 @@
       "level": 3,
       "section": "7.6",
       "anchor": "#multiboot-spss-0700",
-      "start_line": 308,
-      "end_line": 317,
+      "start_line": 324,
+      "end_line": 333,
       "title": "7.6 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115）",
       "display_title": "多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115）",
       "pitfalls": [
@@ -563,8 +574,8 @@
       "level": 3,
       "section": "7.6.1",
       "anchor": "#android-recovery-via-fastboot",
-      "start_line": 319,
-      "end_line": 332,
+      "start_line": 335,
+      "end_line": 348,
       "title": "7.6.1 双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156）",
       "display_title": "双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156）",
       "pitfalls": [
@@ -592,8 +603,8 @@
       "level": 3,
       "section": "7.7",
       "anchor": "#boot-guard-not-found",
-      "start_line": 334,
-      "end_line": 346,
+      "start_line": 350,
+      "end_line": 362,
       "title": "7.7 开机停在菜单报 `macOS failed twice in a row; automatic boot paused` 或点 macOS 提示 `'macOS' returned: Not Found`（Boot Guard 触发，Pitfall #151）",
       "display_title": "开机停在菜单报 `macOS failed twice in a row; automatic boot paused` 或点 macOS 提示 `'macOS' returned: Not Found`（Boot Guard 触发，Pitfall #151）",
       "pitfalls": [
@@ -631,8 +642,8 @@
       "level": 3,
       "section": "7.8",
       "anchor": "#installer-network-and-seed",
-      "start_line": 348,
-      "end_line": 357,
+      "start_line": 364,
+      "end_line": 373,
       "title": "7.8 机内 3K 触控安装器下载卡死、HTTPS 证书报错与单槽安卓内核缺失（Pitfall #129 / #149 / #150 / #153）",
       "display_title": "机内 3K 触控安装器下载卡死、HTTPS 证书报错与单槽安卓内核缺失（Pitfall #129 / #149 / #150 / #153）",
       "pitfalls": [
@@ -660,8 +671,8 @@
       "level": 3,
       "section": "7.9",
       "anchor": "#loginwindow-virtualdisplay-and-wifi-latency",
-      "start_line": 359,
-      "end_line": 366,
+      "start_line": 375,
+      "end_line": 382,
       "title": "7.9 锁屏/息屏重亮后黑屏无输入界面（第三方 `LoginWindow` `VirtualDisplay` 死锁，Pitfall #157）与远程桌面延迟抖动",
       "display_title": "锁屏/息屏重亮后黑屏无输入界面（第三方 `LoginWindow` `VirtualDisplay` 死锁，Pitfall #157）与远程桌面延迟抖动",
       "pitfalls": [
@@ -685,8 +696,8 @@
       "level": 3,
       "section": "7.10",
       "anchor": "#apple-id-missing-identity",
-      "start_line": 368,
-      "end_line": 406,
+      "start_line": 384,
+      "end_line": 422,
       "title": "7.10 机内安装器装机后 Apple ID 登录报「验证失败 发生未知错误」（缺 `EFI/DARWIN/IDENTITY.BIN`，Pitfall #158）",
       "display_title": "机内安装器装机后 Apple ID 登录报「验证失败 发生未知错误」（缺 `EFI/DARWIN/IDENTITY.BIN`，Pitfall #158）",
       "pitfalls": [
@@ -721,8 +732,8 @@
       "level": 3,
       "section": "7.11",
       "anchor": "#apple-music-nohls",
-      "start_line": 408,
-      "end_line": 417,
+      "start_line": 424,
+      "end_line": 433,
       "title": "7.11 Apple Music 在线播放失败或自动跳歌（HLS / `-42765`，Pitfall #160）",
       "display_title": "Apple Music 在线播放失败或自动跳歌（HLS / `-42765`，Pitfall #160）",
       "pitfalls": [
@@ -748,8 +759,8 @@
       "level": 3,
       "section": "7.12",
       "anchor": "#airplay-extend-display",
-      "start_line": 419,
-      "end_line": 435,
+      "start_line": 435,
+      "end_line": 451,
       "title": "7.12 MacBook 把平板当 AirPlay 扩展屏时连接成功但全黑（Pitfall #161）",
       "display_title": "MacBook 把平板当 AirPlay 扩展屏时连接成功但全黑（Pitfall #161）",
       "pitfalls": [
@@ -767,8 +778,8 @@
       "level": 3,
       "section": "7.13",
       "anchor": "#loginwindow-tccd-zombie-storm",
-      "start_line": 437,
-      "end_line": 446,
+      "start_line": 453,
+      "end_line": 462,
       "title": "7.13 开关「屏幕共享 / 远程管理」或辅助功能权限后黑屏（残留 `loginwindow` 实例风暴，Pitfall #162）",
       "display_title": "开关「屏幕共享 / 远程管理」或辅助功能权限后黑屏（残留 `loginwindow` 实例风暴，Pitfall #162）",
       "pitfalls": [
@@ -790,8 +801,8 @@
       "level": 2,
       "section": "8",
       "anchor": "#dual-usbc-charging",
-      "start_line": 448,
-      "end_line": 458,
+      "start_line": 464,
+      "end_line": 474,
       "title": "8. 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明",
       "display_title": "双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明",
       "pitfalls": [],
@@ -810,8 +821,8 @@
       "level": 3,
       "section": "8.1",
       "anchor": "#windows-usb-serial-ssh",
-      "start_line": 460,
-      "end_line": 480,
+      "start_line": 476,
+      "end_line": 496,
       "title": "8.1 Windows / 跨平台通过 USB 串口（`ERHAIDBG3`）与 USB NCM / SSH 排障",
       "display_title": "Windows / 跨平台通过 USB 串口（`ERHAIDBG3`）与 USB NCM / SSH 排障",
       "pitfalls": [
@@ -841,8 +852,8 @@
       "level": 2,
       "section": "9",
       "anchor": "#screen-sharing",
-      "start_line": 482,
-      "end_line": 528,
+      "start_line": 498,
+      "end_line": 544,
       "title": "9. macOS 原生屏幕共享卡在“正在连接”（Issue #27）",
       "display_title": "macOS 原生屏幕共享卡在“正在连接”（Issue #27）",
       "pitfalls": [],
@@ -861,8 +872,8 @@
       "level": 2,
       "section": "10",
       "anchor": "#wifi-compat",
-      "start_line": 530,
-      "end_line": 539,
+      "start_line": 546,
+      "end_line": 555,
       "title": "10. Wi-Fi 连不上特定路由器或连上后假死断流（Pitfall #140 / #154 / #155）",
       "display_title": "Wi-Fi 连不上特定路由器或连上后假死断流（Pitfall #140 / #154 / #155）",
       "pitfalls": [
@@ -882,8 +893,8 @@
       "level": 2,
       "section": "11",
       "anchor": "#external-display",
-      "start_line": 541,
-      "end_line": 550,
+      "start_line": 557,
+      "end_line": 566,
       "title": "11. 外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126）",
       "display_title": "外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126）",
       "pitfalls": [
@@ -904,16 +915,20 @@
       "level": 2,
       "section": "12",
       "anchor": "#ota-unlock-tcc",
-      "start_line": 552,
-      "end_line": 561,
-      "title": "12. 机内 OTA 回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123）",
-      "display_title": "机内 OTA 回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123）",
+      "start_line": 568,
+      "end_line": 583,
+      "title": "12. 机内 OTA 授权与回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123 / #168）",
+      "display_title": "机内 OTA 授权与回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123 / #168）",
       "pitfalls": [
         116,
         120,
-        123
+        123,
+        168,
+        172
       ],
       "signatures": [
+        "export-scan",
+        "/usr/local/bin/elden-self-update --stage-only",
         "EFI/DARWIN/scan/disk.json",
         "SHNGSEED2",
         "disk.json",
@@ -924,7 +939,7 @@
         "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh",
         "tools/install_elden_toolkit.sh"
       ],
-      "excerpt": "机内 OTA 重启后卡进度条，随后自动回滚回旧版本（Pitfall #116 / #120）： 原因：机内无盘组装依赖 ESP 里的 `EFI/DARWIN/scan/disk.json` 计算持久化存储种子（`SHNGSEED2`）；若 `disk.json` 记录的逻辑容量与本机 `NativeRamBlock` 不一致（或早期 Linux 扫描漏计尾部 1 MiB 备 GPT 预留），新内核会拒绝挂载真实 Data 卷并触发 `…"
+      "excerpt": "预装的 EldenCenter 显示已是最新，解锁设置却提示无法确认服务状态（Pitfall #172） 打开「组件与自启」点「一键对齐」。首次初始化会补齐配套组件。之后修复会保留已关闭的自启项和已卸载的可选组件。 若提示服务未启动，先检查「系统设置 → 通用 → 登录项与扩展」里的后台权限，再回到组件页启用对应服务。应用登录自启和系统后台服务可以分别控制。 系统更新停在第 2 步，日志出现 `export-scan` 和 `sudo…"
     },
     {
       "id": "troubleshooting:ota-release-pairing",
@@ -933,8 +948,8 @@
       "level": 3,
       "section": "12.1",
       "anchor": "#ota-release-pairing",
-      "start_line": 563,
-      "end_line": 566,
+      "start_line": 585,
+      "end_line": 588,
       "title": "12.1 正式版旧键盘文件被拒绝，或系统和配套工具版本不一致（Pitfall #159）",
       "display_title": "正式版旧键盘文件被拒绝，或系统和配套工具版本不一致（Pitfall #159）",
       "pitfalls": [
@@ -953,8 +968,8 @@
       "level": 3,
       "section": "12.2",
       "anchor": "#thermal-emergency-sleep-black-screen",
-      "start_line": 568,
-      "end_line": 575,
+      "start_line": 590,
+      "end_line": 597,
       "title": "12.2 息屏/锁屏后按电源键永久黑屏，但调试口/SSH 在线且报 `Cannot sustain full wake due to emergency sleep`（Pitfall #164）",
       "display_title": "息屏/锁屏后按电源键永久黑屏，但调试口/SSH 在线且报 `Cannot sustain full wake due to emergency sleep`（Pitfall #164）",
       "pitfalls": [
@@ -977,8 +992,8 @@
       "level": 2,
       "section": "13",
       "anchor": "#known-investigating",
-      "start_line": 577,
-      "end_line": 589,
+      "start_line": 599,
+      "end_line": 611,
       "title": "13. 近期社区上报、尚在排查中的已知现象与临时规避",
       "display_title": "近期社区上报、尚在排查中的已知现象与临时规避",
       "pitfalls": [],
@@ -4866,22 +4881,23 @@
       "section": "#168",
       "anchor": "",
       "start_line": 2310,
-      "end_line": 2324,
-      "title": "Pitfall #168 [P1] secure_token_ecid_mismatch_and_boot_auto_heal",
-      "display_title": "secure_token_ecid_mismatch_and_boot_auto_heal",
+      "end_line": 2322,
+      "title": "Pitfall #168 [P1] ota_gui_scan_authorization",
+      "display_title": "ota_gui_scan_authorization",
       "severity": "P1",
-      "subsystem": "secure_token_ecid_mismatch_and_boot_auto_heal",
+      "subsystem": "ota_gui_scan_authorization",
       "pitfalls": [
         168
       ],
       "related_troubleshooting": [
-        "§7.4"
+        "#ota-unlock-tcc"
       ],
       "signatures": [
-        "secure_token_ecid_mismatch_and_boot_auto_heal",
-        "elden-ota heal-secure-token"
+        "ota_gui_scan_authorization",
+        "export-scan",
+        "scanCancel.primaryAction == .retryFull"
       ],
-      "excerpt": "When /chosen/unique-chip-id (EFI/DARWIN/IDENTITY.BIN) changes after a software SecureToken was issued, Preboot secureaccesstoken.plist (EFT1) and the APFS unlock record (EFV1) fail KeyStoreStandIn fvValidateBlob outer device HMAC with 0xe0…"
+      "excerpt": "GUI staging failed at `export-scan` with 'sudo: a terminal is required to read the password' on a missing or mismatched scan cache. Use macOS authorization for the read-only export, validate the scan before reuse, and authorize the final w…"
     },
     {
       "id": "pitfall:169",
@@ -4890,20 +4906,22 @@
       "level": 2,
       "section": "#169",
       "anchor": "",
-      "start_line": 2326,
-      "end_line": 2341,
-      "title": "Pitfall #169 [P1] elden_gunyah_handoff",
-      "display_title": "elden_gunyah_handoff",
+      "start_line": 2324,
+      "end_line": 2343,
+      "title": "Pitfall #169 [P1] builder_layout",
+      "display_title": "builder_layout",
       "severity": "P1",
-      "subsystem": "elden_gunyah_handoff",
+      "subsystem": "builder_layout",
       "pitfalls": [
         169
       ],
       "related_troubleshooting": [],
       "signatures": [
-        "elden_gunyah_handoff"
+        "builder_layout",
+        "--check-version",
+        "elden_build.py"
       ],
-      "excerpt": "TB322FC v1.0.0 loads Virtualization.framework but isSupported is false. IOUserEthernet alone does not provide a VM. An enumerated USB port can precede the diagnostic shell by tens of seconds. Verify both ABI markers, the 40-byte RM propert…"
+      "excerpt": "A matching VERSION could hide stale board patches, a different upstream revision or an old Sm8750Policy object. Check the source against the pinned checkout and patch series, verify the policy in build outputs, and validate both local and…"
     },
     {
       "id": "pitfall:170",
@@ -4912,20 +4930,23 @@
       "level": 2,
       "section": "#170",
       "anchor": "",
-      "start_line": 2343,
-      "end_line": 2365,
-      "title": "Pitfall #170 [P0] elden_esp_gunyah_pair",
-      "display_title": "elden_esp_gunyah_pair",
-      "severity": "P0",
-      "subsystem": "elden_esp_gunyah_pair",
+      "start_line": 2345,
+      "end_line": 2362,
+      "title": "Pitfall #170 [P1] secure_token_ecid_mismatch_and_boot_auto_heal",
+      "display_title": "secure_token_ecid_mismatch_and_boot_auto_heal",
+      "severity": "P1",
+      "subsystem": "secure_token_ecid_mismatch_and_boot_auto_heal",
       "pitfalls": [
         170
       ],
-      "related_troubleshooting": [],
-      "signatures": [
-        "elden_esp_gunyah_pair"
+      "related_troubleshooting": [
+        "§7.4"
       ],
-      "excerpt": "The active TB322FC ESP can differ from the template LBA and contain a stale UNIXNU/BOOT.BIN after OTA. DBG3 nohup may fail before the updater starts. Never retry blindly. Compare the full readback and running geometry, update both EFI and…"
+      "signatures": [
+        "secure_token_ecid_mismatch_and_boot_auto_heal",
+        "verify-secure-token"
+      ],
+      "excerpt": "After a device identity change, a stale SecureToken can cause Open Anyway to reject a valid password. Only repair confirmed mismatches on an unencrypted volume after a complete inspection. Preserve disabled accounts. Record pending login s…"
     },
     {
       "id": "pitfall:171",
@@ -4934,20 +4955,29 @@
       "level": 2,
       "section": "#171",
       "anchor": "",
-      "start_line": 2367,
-      "end_line": 2378,
-      "title": "Pitfall #171 [P0] elden_vm_boot_health",
-      "display_title": "elden_vm_boot_health",
+      "start_line": 2364,
+      "end_line": 2386,
+      "title": "Pitfall #171 [P0] powerkey_fus_sleep_race_black_shield",
+      "display_title": "powerkey_fus_sleep_race_black_shield",
       "severity": "P0",
-      "subsystem": "elden_vm_boot_health",
+      "subsystem": "powerkey_fus_sleep_race_black_shield",
       "pitfalls": [
         171
       ],
-      "related_troubleshooting": [],
-      "signatures": [
-        "elden_vm_boot_health"
+      "related_troubleshooting": [
+        "#sleep-powerkey-bt"
       ],
-      "excerpt": "On TB322FC vm-enabled was visible before a guard reset (0x50, CPU 3 in retention idle). No guest was running. Before launching a guest check the current healthy milestone, stable boot session, watchdog pings and progress on all eight CPUs.…"
+      "signatures": [
+        "powerkey_fus_sleep_race_black_shield",
+        "sm8750_policy_sleep_protocol",
+        "cancel_kernel_sleep",
+        "org.elden.powerkey-sleep",
+        "ui_shown",
+        "machdep.sm8750_policy_sleep_protocol",
+        "run_power_worker(",
+        "powerkey-lock-sleep.txt"
+      ],
+      "excerpt": "A power-key sleep or display blank during Fast User Switching or unlock can leave the WindowServer sleep shield over a working desktop. With protocol 2, require the current touch login screen to settle before ACK, cancel on unlock or timeo…"
     },
     {
       "id": "pitfall:172",
@@ -4956,20 +4986,24 @@
       "level": 2,
       "section": "#172",
       "anchor": "",
-      "start_line": 2380,
-      "end_line": 2391,
-      "title": "Pitfall #172 [P1] elden_factory_release_privacy",
-      "display_title": "elden_factory_release_privacy",
-      "severity": "P1",
-      "subsystem": "elden_factory_release_privacy",
+      "start_line": 2388,
+      "end_line": 2407,
+      "title": "Pitfall #172 [P0] factory_center_uninitialized_and_missing_daemon_plist_update_trap",
+      "display_title": "factory_center_uninitialized_and_missing_daemon_plist_update_trap",
+      "severity": "P0",
+      "subsystem": "factory_center_uninitialized_and_missing_daemon_plist_update_trap",
       "pitfalls": [
         172
       ],
-      "related_troubleshooting": [],
-      "signatures": [
-        "elden_factory_release_privacy"
+      "related_troubleshooting": [
+        "#ota-unlock-tcc"
       ],
-      "excerpt": "GOPATH pseudo-import names and TinyASR debug maps in EldenCenter voice and keyboard workers, EldenStatus and EldenKeyboard can disclose the builder's home directory in the userland archive. Build each single-file Go entry by filename with…"
+      "signatures": [
+        "factory_center_uninitialized_and_missing_daemon_plist_update_trap",
+        "static func classifyConnectFailure(",
+        "format_launchd_autostart_state"
+      ],
+      "excerpt": "A factory EldenCenter with only its bundled settings and OTA helper still needs first-run installation. Detect actual component files, receipts, launchd jobs and user choices in the GUI, installer and OTA planner. Repair missing registrati…"
     },
     {
       "id": "pitfall:173",
@@ -4978,14 +5012,200 @@
       "level": 2,
       "section": "#173",
       "anchor": "",
-      "start_line": 2393,
-      "end_line": 2407,
-      "title": "Pitfall #173 [P1] elden_gunyah_guest_memory",
+      "start_line": 2409,
+      "end_line": 2425,
+      "title": "Pitfall #173 [P1] legacy_identity_update_recovery",
+      "display_title": "legacy_identity_update_recovery",
+      "severity": "P1",
+      "subsystem": "legacy_identity_update_recovery",
+      "pitfalls": [
+        173
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "legacy_identity_update_recovery",
+        "ensure-identity --for-update",
+        "--repair-identity"
+      ],
+      "excerpt": "A nonempty legacy identity can block OTA before the new updater is installed. Component alignment, computer updates and the touch installer must recover a matching backup or replace only an invalid MAC after verifying the original record.…"
+    },
+    {
+      "id": "pitfall:174",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#174",
+      "anchor": "",
+      "start_line": 2427,
+      "end_line": 2445,
+      "title": "Pitfall #174 [P0] unlock_wake_and_authorization_handoff",
+      "display_title": "unlock_wake_and_authorization_handoff",
+      "severity": "P0",
+      "subsystem": "unlock_wake_and_authorization_handoff",
+      "pitfalls": [
+        174
+      ],
+      "related_troubleshooting": [
+        "#sleep-powerkey-bt"
+      ],
+      "signatures": [
+        "unlock_wake_and_authorization_handoff",
+        "handoff_waiting",
+        "handoff_failed",
+        "test_unlock_mechanism",
+        "test_unlock_daemon"
+      ],
+      "excerpt": "A wake can leave the login window covered. Restore focus only for the current on-console prompt. Failed context writes or result submission must restore input and the matching sleep phase. After an accepted result, request a new invocation…"
+    },
+    {
+      "id": "pitfall:175",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#175",
+      "anchor": "",
+      "start_line": 2447,
+      "end_line": 2461,
+      "title": "Pitfall #175 [P1] unixnu_menu_build_and_prebuilt_selection",
+      "display_title": "unixnu_menu_build_and_prebuilt_selection",
+      "severity": "P1",
+      "subsystem": "unixnu_menu_build_and_prebuilt_selection",
+      "pitfalls": [
+        175
+      ],
+      "related_troubleshooting": [
+        "#sleep-powerkey-bt"
+      ],
+      "signatures": [
+        "unixnu_menu_build_and_prebuilt_selection"
+      ],
+      "excerpt": "Shared last-OS helpers must compile under the loader's unused-function checks. New v1 prebuilts must contain the configured boot menu reader and writer even when a stale cached EFI exists. Compare Android boot fields from direct and menu s…"
+    },
+    {
+      "id": "pitfall:176",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#176",
+      "anchor": "",
+      "start_line": 2463,
+      "end_line": 2476,
+      "title": "Pitfall #176 [P1] plugin_store_lifecycle",
+      "display_title": "plugin_store_lifecycle",
+      "severity": "P1",
+      "subsystem": "plugin_store_lifecycle",
+      "pitfalls": [
+        176
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "plugin_store_lifecycle"
+      ],
+      "excerpt": "Bind listings to the publishing repository, validate downloads, invalidate changed approvals and allow uninstall before approval. Each desktop plugin must start independently. The app library uses the primary screen when the gesture panel…"
+    },
+    {
+      "id": "pitfall:177",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#177",
+      "anchor": "",
+      "start_line": 2478,
+      "end_line": 2493,
+      "title": "Pitfall #177 [P1] elden_gunyah_handoff",
+      "display_title": "elden_gunyah_handoff",
+      "severity": "P1",
+      "subsystem": "elden_gunyah_handoff",
+      "pitfalls": [
+        177
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_gunyah_handoff"
+      ],
+      "excerpt": "TB322FC v1.0.0 loads Virtualization.framework but isSupported is false. IOUserEthernet alone does not provide a VM. An enumerated USB port can precede the diagnostic shell by tens of seconds. Verify both ABI markers, the 40-byte RM propert…"
+    },
+    {
+      "id": "pitfall:178",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#178",
+      "anchor": "",
+      "start_line": 2495,
+      "end_line": 2518,
+      "title": "Pitfall #178 [P0] elden_esp_gunyah_pair",
+      "display_title": "elden_esp_gunyah_pair",
+      "severity": "P0",
+      "subsystem": "elden_esp_gunyah_pair",
+      "pitfalls": [
+        178
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_esp_gunyah_pair"
+      ],
+      "excerpt": "The active TB322FC ESP can differ from the template LBA and contain a stale UNIXNU/BOOT.BIN after OTA. DBG3 nohup may fail before the updater starts. Never retry blindly. Compare the full readback and running geometry, update both EFI and…"
+    },
+    {
+      "id": "pitfall:179",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#179",
+      "anchor": "",
+      "start_line": 2520,
+      "end_line": 2531,
+      "title": "Pitfall #179 [P0] elden_vm_boot_health",
+      "display_title": "elden_vm_boot_health",
+      "severity": "P0",
+      "subsystem": "elden_vm_boot_health",
+      "pitfalls": [
+        179
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_vm_boot_health"
+      ],
+      "excerpt": "On TB322FC vm-enabled was visible before a guard reset (0x50, CPU 3 in retention idle). No guest was running. Before launching a guest check the current healthy milestone, stable boot session, watchdog pings and progress on all eight CPUs.…"
+    },
+    {
+      "id": "pitfall:180",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#180",
+      "anchor": "",
+      "start_line": 2533,
+      "end_line": 2544,
+      "title": "Pitfall #180 [P1] elden_factory_release_privacy",
+      "display_title": "elden_factory_release_privacy",
+      "severity": "P1",
+      "subsystem": "elden_factory_release_privacy",
+      "pitfalls": [
+        180
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_factory_release_privacy"
+      ],
+      "excerpt": "GOPATH pseudo-import names and TinyASR debug maps in EldenCenter voice and keyboard workers, EldenStatus and EldenKeyboard can disclose the builder's home directory in the userland archive. Build each single-file Go entry by filename with…"
+    },
+    {
+      "id": "pitfall:181",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#181",
+      "anchor": "",
+      "start_line": 2546,
+      "end_line": 2560,
+      "title": "Pitfall #181 [P1] elden_gunyah_guest_memory",
       "display_title": "elden_gunyah_guest_memory",
       "severity": "P1",
       "subsystem": "elden_gunyah_guest_memory",
       "pitfalls": [
-        173
+        181
       ],
       "related_troubleshooting": [],
       "signatures": [
@@ -4994,7 +5214,7 @@
         "ELDEN_GUEST_MEMORY_UNAVAILABLE",
         "test_docker_start_sizes_and_failure_advice"
       ],
-      "excerpt": "A healthy TB322FC can exhaust contiguous blocks before VMID allocation (490 and 899 MiB in #232 and #231). A root-only console is a separate permission boundary. Request 1 GiB on demand, keep 2 GiB explicit and preallocation opt-in. Do not…"
+      "excerpt": "A healthy TB322FC can exhaust contiguous blocks before VMID allocation (490 and 899 MiB in #234 and #233). A root-only console is a separate permission boundary. Request 1 GiB on demand, keep 2 GiB explicit and preallocation opt-in. Do not…"
     },
     {
       "id": "playbook:playbook",

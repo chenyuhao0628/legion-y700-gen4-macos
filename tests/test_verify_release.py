@@ -786,6 +786,147 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         for stale in ("18 轮试验台账", "12 个真机踩坑复盘", "21 项门禁"):
             self.assertNotIn(stale, readme, f"README.md still contains stale count marker: {stale}")
 
+    def test_builder_layout_and_version_guard(self) -> None:
+        import os
+        import runpy
+        import subprocess
+        from unittest.mock import patch
+
+        builder = REPO_ROOT / "scripts/builder"
+        resolve = runpy.run_path(str(builder / "elden_build.py"))["build_settings"]
+        hosts = self.cfg["hosts"]
+        version = hosts["upstream_version"]
+        upstream = (REPO_ROOT / "scripts/elden_wizard/upstream.py").read_text()
+        self.assertIn(hosts["upstream_revision"], upstream)
+        self.assertIn(f"patches/v{version}-elden", upstream)
+        self.assertIn(hosts["default_profile"], self.cfg["profiles"])
+        with tempfile.TemporaryDirectory(prefix="builder test ") as td:
+            root = Path(td)
+            env = {"ELDEN_BUILD_ROOT": td, "PATH": os.environ["PATH"]}
+            with patch.dict(os.environ, env, clear=True):
+                settings = resolve(CONFIG_PATH)
+                self.assertEqual(Path(settings["REPO"]), root / f"onepluspad-2pro-macos-v{version}")
+                self.assertEqual(Path(settings["OUT"]), root / f"out-v{version}")
+                self.assertEqual(Path(settings["REL"]), root / f"elden-v{version}-release")
+                os.environ["ELDEN_REL"] = str(root / "custom release")
+                self.assertEqual(resolve(CONFIG_PATH)["REL"], os.environ["ELDEN_REL"])
+            repo = Path(settings["REPO"])
+            out = Path(settings["OUT"])
+            repo.mkdir()
+            out.mkdir()
+            (repo / "VERSION").write_text(version)
+            (out / "prebuilt-manifest.json").write_text('{"upstream_version":"0.0.0"}')
+            for name, args in (("elden-compile-driver.sh", ["ErhaiTouch", "test.cpp", "test.json"]),
+                               ("elden-pack-boot.sh", [])):
+                proc = subprocess.run(["bash", str(builder / name), *args], env=env, text=True, capture_output=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("prebuilt-manifest.json: expected upstream", proc.stderr)
+            (repo / "VERSION").write_text("0.0.0")
+            proc = subprocess.run(["bash", str(builder / "elden-pack-boot.sh")], env=env, text=True, capture_output=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("VERSION: expected upstream", proc.stderr)
+
+    def test_builder_source_and_policy_provenance(self) -> None:
+        import json
+        import runpy
+        import shutil
+
+        builder = runpy.run_path(str(REPO_ROOT / "scripts/builder/elden_build.py"))
+        settings = builder["build_settings"](CONFIG_PATH)
+        version = settings["BUILD_VERSION"]
+        pin = settings["UPSTREAM_COMMIT"]
+        series = builder["patch_series"](settings)
+        stamp = builder["upstream"]._source_stamp(REPO_ROOT / "boards/elden", series)
+        check = builder["check_version"]
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "source"
+            out = Path(td) / "out"
+            settings.update(REPO=str(repo), OUT=str(out))
+            shutil.copytree(REPO_ROOT / "boards/elden", repo / "boards/elden")
+            (repo / "VERSION").write_text(version)
+            wizard = repo / ".elden-wizard-stamp"
+            wizard.write_text(stamp)
+            src = repo / "drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp"
+            src.parent.mkdir(parents=True)
+            obj = out / "native-kexts/Sm8750Policy/Sm8750Policy.o"
+            obj.parent.mkdir(parents=True)
+            manifest = out / "prebuilt-manifest.json"
+            prebuilt = {"upstream_version": version, "upstream_commit": pin[:12]}
+            manifest.write_text(json.dumps(prebuilt))
+            old = b"sm8750_policy_sleep_cancel"
+            current = old + b"\0sm8750_policy_sleep_protocol\0sm8750-policy-display-sleep-request\0"
+            src.write_bytes(old)
+            obj.write_bytes(old)
+            with self.assertRaisesRegex(SystemExit, "Sm8750Policy.cpp.*sleep protocol v2"):
+                check(settings, source_only=True)
+            src.write_bytes(current + b"int sysctlSleepProtocol(void) { int version = 1; }")
+            with self.assertRaisesRegex(SystemExit, "version 2"):
+                check(settings, source_only=True)
+            src.write_bytes(current + b"int sysctlSleepProtocol(void) { int version = 2; }")
+            check(settings, source_only=True)
+            with self.assertRaisesRegex(SystemExit, "Sm8750Policy.o.*sleep protocol v2"):
+                check(settings)
+            obj.write_bytes(current)
+            check(settings)
+            self.assertEqual(settings["SOURCE_STAMP"], stamp)
+            self.assertEqual(settings["BUILD_REVISION"], pin)
+            for key, wrong in (("upstream_commit", "f" * 40), ("source_stamp", "0" * 64)):
+                manifest.write_text(json.dumps({**prebuilt, key: wrong}))
+                with self.assertRaisesRegex(SystemExit, key):
+                    check(settings)
+            manifest.unlink()
+            check(settings)
+            wizard.write_text("stale")
+            with self.assertRaisesRegex(SystemExit, "stale upstream"):
+                check(settings)
+            wizard.write_text(stamp)
+            (repo / "boards/elden/board.toml").write_text("stale board")
+            with self.assertRaisesRegex(SystemExit, "boards/elden"):
+                check(settings)
+
+    def test_builder_local_manifest_guard(self) -> None:
+        import hashlib
+        import json
+        import os
+        import runpy
+        import subprocess
+
+        builder = runpy.run_path(str(REPO_ROOT / "scripts/builder/elden_build.py"))
+        settings = builder["build_settings"](CONFIG_PATH)
+        profile = settings["DEFAULT_PROFILE"]
+        check = builder["check_boot_manifest"]
+        with tempfile.TemporaryDirectory(prefix="stage test ") as td:
+            root = Path(td)
+            original = root / "original"
+            original.write_bytes(b"sm8750_policy_sleep_cancel")
+            boot = root / "BOOT.BIN"
+            boot.symlink_to(original)
+            sidecar = root / "BOOT.BIN.manifest.json"
+            sidecar.write_text('{"sha256":"wrong"}')
+            proc = subprocess.run(
+                ["bash", REPO_ROOT / "scripts/stage_esp.sh", "--from-local", boot, "--archive-only", "--workdir", root],
+                capture_output=True, text=True, env={"PATH": os.environ["PATH"]},
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("manifest mismatch: sha256", proc.stderr)
+            self.assertEqual(list((root / "stage2b/releases").iterdir()), [])
+            digest = hashlib.sha256(boot.read_bytes()).hexdigest()
+            legacy = {"sha256": digest, "profile": profile, "size_bytes": boot.stat().st_size}
+            sidecar.write_text(json.dumps(legacy))
+            self.assertEqual(check(settings, boot, profile, local=True), digest)
+            with self.assertRaisesRegex(SystemExit, "upstream_version"):
+                check(settings, boot, profile, local=False)
+            current = dict(legacy, upstream_version=settings["BUILD_VERSION"], upstream_commit=settings["UPSTREAM_COMMIT"],
+                           source_revision=settings["UPSTREAM_COMMIT"], config_sha256=hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest(),
+                           source_stamp=builder["upstream"]._source_stamp(REPO_ROOT / "boards/elden", builder["patch_series"](settings)))
+            sidecar.write_text(json.dumps(current))
+            with self.assertRaisesRegex(SystemExit, "BOOT.BIN.*sleep protocol v2"):
+                check(settings, boot, profile, local=True)
+            for key in ("profile", "size_bytes", "config_sha256", "upstream_commit", "source_stamp"):
+                sidecar.write_text(json.dumps({**current, key: "wrong"}))
+                with self.assertRaisesRegex(SystemExit, key):
+                    check(settings, boot, profile, local=True)
+
     def test_quiet_graphics_boot_args_pass_gate_and_pack_script_defaults_quiet(self) -> None:
         """Catch: Desktop profiles must default to graphics console (no -v) to avoid 22.1 MiB WC FB scroll stall."""
         quiet_args = (
@@ -807,7 +948,12 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
         pack_script = (REPO_ROOT / "scripts/builder/elden-pack-boot.sh").read_text()
         self.assertIn("VERBOSE_BOOT=0", pack_script)
-        self.assertIn('prof.get("verbose_boot", prof_name == "minimal_9")', pack_script)
+        self.assertIn('assembly["compute_boot_args"]', pack_script)
+        import runpy
+        compute = runpy.run_path(str(REPO_ROOT / "scripts/elden-assemble-macos.py"))["compute_boot_args"]
+        profile = self.cfg["hosts"]["default_profile"]
+        self.assertNotIn("-v", compute(self.cfg, profile)[0].split())
+        self.assertIn("-v", compute(self.cfg, profile, True)[0].split())
 
     def test_virtual_kbd_hid_and_wls_rx_whitelist_in_patch(self) -> None:
         """Pitfalls #15/#24: enforce Kernel Virtual HID keyboard, short-edge WLS 0x34 RX whitelist & Policy sleep-cancel guard."""
@@ -1637,7 +1783,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         """Pitfall #34 guard: builder pack script must derive ELDEN_HIDPI_PORTRAIT and verify_release must block rotate=0 + a+x-y-z."""
         pack_sh = (REPO_ROOT / "scripts/builder/elden-pack-boot.sh").read_text()
         self.assertIn("ELDEN_HIDPI_PORTRAIT", pack_sh)
-        self.assertIn("native-gop-display-rotate=90", pack_sh)
+        self.assertIn('assembly["compute_boot_args"]', pack_sh)
+        self.assertIn('ELDEN_HIDPI_PORTRAIT={int(portrait)}', pack_sh)
         self.assertIn('ELDEN_HIDPI_PORTRAIT="$ELDEN_HIDPI_PORTRAIT"', pack_sh)
 
         base_args = (
@@ -3758,6 +3905,65 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         bad_pf = pf_sec.replace("iopmThermalWarningLevel", "removedCheck")
         errs_pf = vr.check_thermal_warning_no_emergency_sleep_patch(v11_patch.replace(pf_sec, bad_pf, 1))
         self.assertTrue(any("pressure_filter.cpp" in e for e in errs_pf), errs_pf)
+
+    def test_pitfall171_powerkey_fus_transition_fence_and_safe_cancel_guard(self) -> None:
+        """Pitfall #171 (#110/#130): FUS/unlock transition fence, 10s defer + safe cancel sysctl, and os_log telemetry."""
+        for series in ("v1.0.0-elden", "v1.1.0-elden"):
+            ptext = vr.load_elden_patch_text(REPO_ROOT / "patches" / series)
+            for tok in (
+                "kSleepDeferMaxMs = 10000",
+                "sm8750_policy_sleep_cancel",
+                "sysctlSleepCancel",
+                "sm8750_policy_sleep_protocol",
+                "sm8750-policy-display-sleep-request",
+                "if (nowMs >= deferDeadlineMs_)",
+                "if (seq != deferPendingSeq_) return",
+                "cancelled by userspace (safe abort)",
+            ):
+                self.assertIn(tok, ptext, f"{series} missing Pitfall #171 policy guard: {tok}")
+            self.assertNotIn("power key (defer watchdog timeout)", ptext)
+
+        pk = (REPO_ROOT / "scripts/elden_powerkey_sleep.c").read_text(encoding="utf-8")
+        for tok in (
+            "#define kDeferWatchdogMs         10000",
+            "machdep.sm8750_policy_sleep_cancel",
+            "cancel_kernel_sleep(",
+            "is_transition_busy(",
+            "machdep.sm8750_policy_sleep_protocol",
+            "sm8750-policy-display-sleep-request",
+            "eldenLockShown(",
+            "ack.seq == powerSeq",
+            "lock_still_ready(&ack)",
+            "waitpid(pid, &status, WNOHANG)",
+            "org.elden.powerkey-sleep",
+            "unlocked_during_wait",
+        ):
+            self.assertIn(tok, pk, f"elden_powerkey_sleep.c missing Pitfall #171 guard: {tok}")
+        self.assertNotIn("gLastPowerCancelAtMs", pk)
+
+        sw = (REPO_ROOT / "tools/EldenLockSwitch.h").read_text(encoding="utf-8")
+        for tok in ("eldenWriteFusHandoff", "eldenIsTransitionActiveAt", "/Users/Shared/elden-fus-handoff", "/var/run/elden-unlock-phase"):
+            self.assertIn(tok, sw, f"EldenLockSwitch.h missing Pitfall #171 guard: {tok}")
+
+        ss = (REPO_ROOT / "tools/EldenStatus/SleepService.swift").read_text(encoding="utf-8")
+        self.assertIn("isFusOrUnlockTransitionActive", ss)
+        rd = (REPO_ROOT / "tools/EldenStatus/elden-refreshd.swift").read_text(encoding="utf-8")
+        self.assertIn("SleepService.isFusOrUnlockTransitionActive()", rd)
+
+        es = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text(encoding="utf-8")
+        self.assertIn("deadline: .now() + 10.2, execute: timeout", es)
+        self.assertIn("schedulePostUnlockShieldAudit()", es)
+
+        ud = (REPO_ROOT / "tools/EldenUnlock/elden-unlockd.mm").read_text(encoding="utf-8")
+        for tok in ("writeUnlockPhase(", 'cmd == "ui_shown"', 'writeUnlockPhase("INVOKE")', 'writeUnlockPhase("UNLOCKING")'):
+            self.assertIn(tok, ud, f"elden-unlockd.mm missing Pitfall #171 guard: {tok}")
+
+        mech = (REPO_ROOT / "tools/EldenUnlock/Plugin/EldenUnlockMechanism.mm").read_text(encoding="utf-8")
+        self.assertIn('\\"cmd\\":\\"ui_shown\\"', mech)
+        self.assertIn("!visibleWindow.isVisible || !visibleWindow.contentView", mech)
+        self.assertIn("peer.pid != gTouchOwner || epoch != gTouchEpoch", ud)
+        self.assertNotIn('consoleIsUid0_ ? "SHOWN"', ud)
+        self.assertTrue((REPO_ROOT / "tools/EldenPowerKeySleep/test_powerkey_bridge.sh").is_file())
 
 
 if __name__ == "__main__":

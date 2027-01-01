@@ -79,6 +79,29 @@ class TestEldenIdentity(unittest.TestCase):
             self.assertNotIn(mac.hex(), proc.stdout)
             self.assertIn("IDENTITY.BIN OK", proc.stdout)
 
+    def test_host_stage_repairs_only_verified_mac(self) -> None:
+        import struct
+        import zlib
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "IDENTITY.BIN"
+            original = ei.generate_identity()
+            body = original[:16] + ei.PLACEHOLDER_WIFI_MAC + original[22:60]
+            raw = body + struct.pack("<I", zlib.crc32(body))
+            store.write_bytes(raw)
+            action, fixed = ei.ensure_identity(store)
+            self.assertEqual(action, "repaired_mac")
+            self.assertEqual(store.read_bytes(), fixed)
+            self.assertEqual(fixed[:16] + fixed[22:60], raw[:16] + raw[22:60])
+            self.assertEqual(ei.ensure_identity(store), ("verified_store", fixed))
+            saved = store.parent / "identity-originals" / (ei.fingerprint(raw) + ".bin")
+            self.assertEqual(saved.read_bytes(), raw)
+            bad = raw[:-1] + bytes([raw[-1] ^ 1])
+            store.write_bytes(bad)
+            with self.assertRaisesRegex(ValueError, "CRC"):
+                ei.ensure_identity(store)
+            self.assertEqual(store.read_bytes(), bad)
+
 
 if __name__ == "__main__":
     unittest.main()

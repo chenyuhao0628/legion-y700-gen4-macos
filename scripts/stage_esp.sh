@@ -9,15 +9,19 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -n "${ELDEN_ENV_SCRIPT:-}" ]]; then
+  source "$ELDEN_ENV_SCRIPT"
+fi
 WORKDIR="${ELDEN_WORKDIR:-$REPO_ROOT/work}"
 STAGE2B="$WORKDIR/stage2b"
 RELEASES="$STAGE2B/releases"
 VERIFY="$SCRIPT_DIR/verify_release.py"
 CONFIG="${ELDEN_CONFIG:-$REPO_ROOT/config/elden_config.toml}"
-BUILD_HOST="${ELDEN_BUILD_HOST:-builder}"
-REMOTE_RELEASE_DIR="${ELDEN_REMOTE_RELEASE_DIR:-/data/elden-macos/release}"
+settings="$(python3 -B "$SCRIPT_DIR/builder/elden_build.py" --config "$CONFIG")"
+eval "$settings"
+REMOTE_RELEASE_DIR="${ELDEN_REMOTE_RELEASE_DIR:-$REL}"
 
-PROFILE="gpu_touch_wifi_usb_v017_dpuflip"
+PROFILE="$DEFAULT_PROFILE"
 FROM_LOCAL=""
 MARK_GOOD=""
 SKIP_ESP_WRITE=0
@@ -64,28 +68,34 @@ if [[ -n "$MARK_GOOD" ]]; then
   exit 0
 fi
 
-TMP_BOOT="$(mktemp "$RELEASES/.incoming.BOOT.BIN.XXXXXX")"
-trap 'rm -f "$TMP_BOOT"' EXIT
+INCOMING="$(mktemp -d "$RELEASES/.incoming.XXXXXXXX")"
+trap 'rm -rf "$INCOMING"' EXIT
+TMP_BOOT="$INCOMING/BOOT.BIN"
 
+MANIFEST_ARGS=()
 if [[ -n "$FROM_LOCAL" ]]; then
   [[ -f "$FROM_LOCAL" ]] || { echo "ERROR: local file not found: $FROM_LOCAL" >&2; exit 1; }
   cp "$FROM_LOCAL" "$TMP_BOOT"
+  MANIFEST_ARGS+=(--from-local)
+  manifest="$FROM_LOCAL.manifest.json"
+  if [[ -L "$FROM_LOCAL" && ! -e "$manifest" && ! -L "$manifest" ]]; then
+    manifest="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$FROM_LOCAL").manifest.json"
+  fi
+  if [[ -e "$manifest" || -L "$manifest" ]]; then
+    cp "$manifest" "$TMP_BOOT.manifest.json"
+  fi
 else
-  echo "[1/4] Streaming BOOT.BIN from ${BUILD_HOST}:${REMOTE_RELEASE_DIR}/BOOT.BIN via zstd..."
-  ssh "$BUILD_HOST" "zstd -T0 -3 -c '${REMOTE_RELEASE_DIR}/BOOT.BIN'" | zstd -d -f -o "$TMP_BOOT"
+  echo "[1/4] Streaming BOOT.BIN from $BUILD_SSH:$REMOTE_RELEASE_DIR..."
+  printf -v remote_dir '%q' "$REMOTE_RELEASE_DIR"
+  ssh "$BUILD_SSH" "zstd -T0 -3 -c $remote_dir/BOOT.BIN" | zstd -d -f -o "$TMP_BOOT"
+  ssh "$BUILD_SSH" "cat $remote_dir/BOOT.BIN.manifest.json" > "$TMP_BOOT.manifest.json"
 fi
 
-SHA="$(shasum -a 256 "$TMP_BOOT" | awk '{print $1}')"
+SHA="$(python3 -B "$SCRIPT_DIR/builder/elden_build.py" --config "$CONFIG" --check-boot "$TMP_BOOT" \
+  --profile "$PROFILE" ${MANIFEST_ARGS[@]+"${MANIFEST_ARGS[@]}"})"
 SHORT="${SHA:0:8}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 REL_DIR="$RELEASES/${STAMP}_${PROFILE}_${SHORT}"
-mkdir -p "$REL_DIR"
-mv "$TMP_BOOT" "$REL_DIR/BOOT.BIN"
-
-if [[ -z "$FROM_LOCAL" ]]; then
-  ssh "$BUILD_HOST" "test -f '${REMOTE_RELEASE_DIR}/BOOT.BIN.manifest.json' && cat '${REMOTE_RELEASE_DIR}/BOOT.BIN.manifest.json'" \
-    > "$REL_DIR/BOOT.BIN.manifest.json" 2>/dev/null || rm -f "$REL_DIR/BOOT.BIN.manifest.json"
-fi
 
 echo "[2/4] Running pre-flash gate (profile=$PROFILE)..."
 EXTRA_VERIFY_ARGS=()
@@ -96,7 +106,11 @@ if [[ "$ALLOW_UNLISTED_MBN" -eq 1 ]]; then
   EXTRA_VERIFY_ARGS+=(--allow-unlisted-lenovo-mbn)
 fi
 
-python3 "$VERIFY" --config "$CONFIG" --boot-bin "$REL_DIR/BOOT.BIN" --profile "$PROFILE" ${EXTRA_VERIFY_ARGS[@]+"${EXTRA_VERIFY_ARGS[@]}"} | tee "$REL_DIR/gate_report.txt"
+python3 "$VERIFY" --config "$CONFIG" --boot-bin "$TMP_BOOT" --profile "$PROFILE" ${EXTRA_VERIFY_ARGS[@]+"${EXTRA_VERIFY_ARGS[@]}"} | tee "$INCOMING/gate_report.txt"
+if [[ -e "$REL_DIR" ]]; then
+  REL_DIR="$REL_DIR-$$"
+fi
+mv "$INCOMING" "$REL_DIR"
 
 if [[ "$SKIP_ESP_WRITE" -eq 1 ]]; then
   echo "[DONE] Archived and verified only (esp.fat untouched): $REL_DIR"

@@ -125,7 +125,9 @@ final class ToolboxViewModel: ObservableObject {
     @Published var bannerIsError = false
     @Published var identityRepairedPendingReboot = false
     @Published var repairingIdentity = false
+    @Published var confirmRepairIdentity = false
     @Published var confirmRestoreLock = false
+    @Published var confirmEnsureIdentity = false
     @Published var selectedSection: ToolboxSection? = .overview
     @Published var selectedInlinePluginId: String? = nil
     @Published var permissionFilter: PermissionFilter = .ungrantedOnly
@@ -140,7 +142,9 @@ final class ToolboxViewModel: ObservableObject {
     @Published var plugins: [PluginDisplayItem] = []
     @Published var slotStore: EldenSlotSelectionStore = EldenSlotSelectionStore.load()
     @Published var feedStore: EldenPluginFeedStore = EldenPluginFeedStore.load()
-    @Published var storeCatalogItems: [(feedName: String, item: EldenStoreCatalogItem)] = []
+    @Published var storeCatalogItems: [PluginStore.Listing] = []
+    private var storeRefreshTask: Task<Void, Never>?
+    private var pluginRefreshTask: Task<Void, Never>?
     @Published var storeLoading = false
     @Published var storeStatusMessage = ""
     @Published var installingStoreItemId: String? = nil
@@ -158,6 +162,7 @@ final class ToolboxViewModel: ObservableObject {
     private var packImportObserver: NSObjectProtocol?
     private var slotReloadObserver: NSObjectProtocol?
     private var safeModeObserver: NSObjectProtocol?
+    private var pluginRuntimeObserver: NSObjectProtocol?
 
     init() {
         if let idx = CommandLine.arguments.firstIndex(of: "--section"),
@@ -197,6 +202,11 @@ final class ToolboxViewModel: ObservableObject {
                 }
                 self.refreshPluginsOnly()
             }
+        }
+        pluginRuntimeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: EldenPluginPaths.runtimeChangedNotificationName, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refreshPluginsOnly() }
         }
         slotReloadObserver = DistributedNotificationCenter.default().addObserver(
             forName: EldenPluginPaths.reloadSlotsNotificationName,
@@ -289,7 +299,10 @@ final class ToolboxViewModel: ObservableObject {
             }
             st.enabledMenubarWidgets.append(pluginId)
         }
-        try? st.save()
+        do { try st.save() } catch {
+            showBanner("保存插槽失败：" + error.localizedDescription, isError: true)
+            return
+        }
         slotStore = st
         DistributedNotificationCenter.default().postNotificationName(
             EldenPluginPaths.reloadSlotsNotificationName,
@@ -301,16 +314,32 @@ final class ToolboxViewModel: ObservableObject {
 
     var plan: AlignmentPlan? {
         guard let catalog = package?.catalog, let snapshot else { return nil }
-        return AlignmentPlan(snapshot.tools, target: catalog)
+        return AlignmentPlan(snapshot, target: catalog)
     }
 
     var busy: Bool {
         scanning || changing != nil || aligning || installingToSystem || checkingComponents || checkingSystem || repairingIdentity || cleaningLegacy
     }
 
+    private func switchToInstalledCenter() async {
+        let installed = URL(fileURLWithPath: "/Applications/EldenCenter.app")
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        do {
+            _ = try await NSWorkspace.shared.openApplication(at: installed, configuration: config)
+            let external = EldenAppBundle.url.appendingPathComponent("Contents/MacOS/EldenCenter").standardizedFileURL
+            for host in NSWorkspace.shared.runningApplications where host.executableURL?.standardizedFileURL == external {
+                host.terminate()
+            }
+            NSApp.terminate(nil)
+        } catch {
+            showBanner("组件已安装，请从「应用程序」重新打开 EldenCenter。", isError: true)
+        }
+    }
+
     func installCenterToSystem() {
         guard !busy else { return }
-        guard let script = snapshot?.system.toolkitScriptPath else {
+        guard let snapshot, let script = snapshot.system.toolkitScriptPath else {
             showBanner("未找到内置安装脚本，请从最新 Releases 下载完整的 EldenCenter 压缩包。", isError: true)
             return
         }
@@ -318,40 +347,59 @@ final class ToolboxViewModel: ObservableObject {
             && EldenAppBundle.url.standardizedFileURL.path != "/Applications/EldenCenter.app"
         let alert = NSAlert()
         alert.messageText = "一键安装并合并至系统（EldenCenter）？"
-        alert.informativeText = "将把 EldenCenter 安装到 /Applications（root:wheel 属主与本机证书封签），自动合并清理旧版分体应用，并同步刷新率守护、机内更新（OTA）与触控锁屏组件，保留原有锁屏与偏好设置。"
+        let first = snapshot.system.initializeCenter
+        let selected = snapshot.tools.filter { first || $0.installed || $0.code == .toolbox }
+        alert.informativeText = first
+            ? "将安装 EldenCenter、刷新率和 NPU 服务、电源键、震动、机内更新和触控锁屏，合并旧版应用并保留现有设置。"
+            : "将更新 EldenCenter 和已安装的配套组件，合并旧版应用并保留现有自启和锁屏设置。"
         alert.addButton(withTitle: "立即安装")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        let cmd: String
+        do {
+            cmd = try ComponentPackage.planShellCommand(
+                script: script, tools: selected, uninstall: false, unifiedCenter: true,
+                initializeCenter: first || !snapshot.legacyResidue.unifiedCenterInstalled
+            )
+        } catch {
+            showBanner(error.localizedDescription, isError: true)
+            return
+        }
         installingToSystem = true
         checkedSystem = nil
-        let quoted = script.replacingOccurrences(of: "'", with: "'\\''")
-        let cmd = "/bin/bash '\(quoted)' --yes --install center-all"
         Task {
             let (ok, message) = await Task.detached {
                 ToolboxScanner.runAdminScript(shellCommand: cmd)
             }.value
+            let updated = await Task.detached { ToolboxScanner.scan() }.value
+            self.snapshot = updated
             installingToSystem = false
-            if !ok {
-                showBanner("安装未完成：\(message)", isError: true)
-                refresh()
+            guard ok else {
+                showBanner(message, isError: true)
+                return
+            }
+            if let error = updated.verificationError(for: selected) {
+                showBanner(error, isError: true)
                 return
             }
             if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
-                showBanner("已安装到 /Applications/EldenCenter.app，正在切换至正式版窗口…")
-                try? await Task.sleep(for: .milliseconds(350))
-                NSApp.terminate(nil)
+                await switchToInstalledCenter()
                 return
             }
-            showBanner("已完成系统安装、权限封签与组件合并，现在可正常使用「解锁设置」与「系统更新」。")
-            refresh()
+            showBanner("已完成系统安装和组件合并。")
         }
     }
 
     func openUnlockSettings() {
         if snapshot?.system.centerInstallIssue != nil {
             selectedSection = .overview
-            showBanner("请先点击首页「一键安装并合并至系统（EldenCenter）」，完成系统目录安装与权限封签后再打开解锁设置。", isError: true)
+            showBanner("请先点击首页「一键安装并合并至系统（EldenCenter）」，完成系统初始化与权限封签后再打开解锁设置。", isError: true)
+            return
+        }
+        if let unlockRec = snapshot?.tools.first(where: { $0.code == .unlock }), !unlockRec.installed {
+            selectedSection = .tools
+            showBanner("尚未安装「EldenUnlock 触控锁屏」，请在此点击「安装…」后再打开解锁设置。", isError: true)
             return
         }
         ToolboxScanner.openTarget(.unlockApp)
@@ -380,6 +428,11 @@ final class ToolboxViewModel: ObservableObject {
 
     func checkSystem() {
         guard !busy else { return }
+        if snapshot?.tools.first(where: { $0.code == .ota })?.installed == false {
+            selectedSection = .tools
+            showBanner("请先在组件页安装「机内 OTA 更新工具」。")
+            return
+        }
         checkingSystem = true
         SystemUpdate.check(expectedUpdater: package?.catalog.revisions[ToolCode.ota.id]) { release in
             self.checkedSystem = release
@@ -396,24 +449,24 @@ final class ToolboxViewModel: ObservableObject {
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         aligning = true
+        let initializeCenter = snapshot?.system.initializeCenter == true
         checkedSystem = nil
         let runningExternal = EldenAppBundle.isHostedByCenter
             && EldenAppBundle.url.standardizedFileURL.path != "/Applications/EldenCenter.app"
         Task {
             do {
-                try await source.apply(plan.changes, aligning: true)
-                if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
-                    aligning = false
-                    showBanner("已完成组件对齐并安装至 /Applications/EldenCenter.app，正在切换至正式版窗口…")
-                    try? await Task.sleep(for: .milliseconds(350))
-                    NSApp.terminate(nil)
-                    return
-                }
+                try await source.apply(plan.changes, aligning: true, initializeCenter: initializeCenter)
                 let updated = await Task.detached { ToolboxScanner.scan() }.value
                 snapshot = updated
-                let remaining = AlignmentPlan(updated.tools, target: source.catalog)
+                if let error = updated.verificationError(for: plan.changes) { throw UpdateError(error) }
+                let remaining = AlignmentPlan(updated, target: source.catalog)
                 guard remaining.changes.isEmpty else {
                     throw UpdateError("仍需处理 " + remaining.summary)
+                }
+                if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
+                    aligning = false
+                    await switchToInstalledCenter()
+                    return
                 }
                 aligning = false
                 showBanner("组件已更新。请重新打开正在运行的应用。")
@@ -464,28 +517,45 @@ final class ToolboxViewModel: ObservableObject {
 
     func change(_ tool: ToolRecord, uninstall: Bool = false) {
         guard !busy else { return }
+        if !uninstall && snapshot?.system.initializeCenter == true && [.toolbox, .status, .keyboard].contains(tool.code) {
+            installCenterToSystem()
+            return
+        }
         checkedSystem = nil
         let source = package
         let script = snapshot?.system.toolkitScriptPath
         changing = tool.code
         Task {
-            defer { changing = nil; refresh() }
+            defer { changing = nil }
             do {
                 if let source {
                     try await source.apply([tool], uninstall: uninstall)
                 } else if let script {
-                    let cmd = ComponentPackage.command(script: script, codes: [tool.code], installed: tool.installed, uninstall: uninstall)
+                    let cmd = try ComponentPackage.planShellCommand(
+                        script: script,
+                        tools: [tool],
+                        uninstall: uninstall,
+                        unifiedCenter: EldenAppBundle.isHostedByCenter,
+                        initializeCenter: !FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app")
+                    )
                     let (ok, message) = await Task.detached { ToolboxScanner.runAdminScript(shellCommand: cmd) }.value
                     if !ok { throw UpdateError(message) }
                 } else {
                     throw UpdateError("找不到组件安装脚本。")
                 }
-                let action = uninstall ? "已卸载" : (tool.installed ? "已更新" : "已安装")
+                let updated = await Task.detached { ToolboxScanner.scan() }.value
+                snapshot = updated
+                if let error = updated.verificationError(for: [tool], uninstall: uninstall, target: source?.catalog) {
+                    showBanner(error, isError: true)
+                    return
+                }
+                let action = uninstall ? "已卸载" : (tool.requiresRepair ? "已修复" : (tool.installed ? "已更新" : "已安装"))
                 let restart = !uninstall && tool.running && tool.code.appPath != nil
                 showBanner("\(action)\(tool.code.displayName)。" + (restart ? "重新打开应用后生效。" : ""))
             } catch is CancellationError {
                 showBanner("已取消组件下载。")
             } catch {
+                snapshot = await Task.detached { ToolboxScanner.scan() }.value
                 showBanner(error.localizedDescription, isError: true)
             }
         }
@@ -502,11 +572,9 @@ final class ToolboxViewModel: ObservableObject {
         scanning = true
         let isFirst = (snapshot == nil)
         Task {
-            let (snap, pluginItems) = await Task.detached(priority: .userInitiated) {
-                (ToolboxScanner.scan(), Self.loadPlugins())
-            }.value
+            self.refreshPluginsOnly()
+            let snap = await Task.detached(priority: .userInitiated) { ToolboxScanner.scan() }.value
             self.snapshot = snap
-            self.plugins = pluginItems
             self.scanning = false
             if isFirst { checkComponents() }
             if autoFocusPermissionsIfFirstLoad && isFirst && !snap.actionRequiredPermissions.isEmpty {
@@ -554,8 +622,10 @@ final class ToolboxViewModel: ObservableObject {
     }
 
     func refreshPluginsOnly() {
-        Task {
+        pluginRefreshTask?.cancel()
+        pluginRefreshTask = Task {
             let items = await Task.detached(priority: .userInitiated) { Self.loadPlugins() }.value
+            guard !Task.isCancelled else { return }
             self.plugins = items
             self.slotStore = EldenSlotSelectionStore.load()
             self.feedStore = EldenPluginFeedStore.load()
@@ -568,7 +638,7 @@ final class ToolboxViewModel: ObservableObject {
         case .sha256Mismatch: return "SHA-256 校验失败，已阻止安装"
         case .invalidArchive(let d): return "压缩包格式无效（\(d)）"
         case .zipSlipDetected(let p): return "检测到危险越界路径（\(p)），已拦截"
-        case .archiveTooLarge: return "解压体积超过 32 MB 上限"
+        case .archiveTooLarge: return "插件包过大，压缩包上限 34 MiB，解压后上限 32 MiB"
         case .tooManyEntries: return "包内文件数量超过 256 个上限"
         case .symlinkForbidden(let p): return "包内禁止包含符号链接（\(p)）"
         case .invalidManifest(let r): return "清单 manifest.json 校验失败（\(r)）"
@@ -618,7 +688,10 @@ final class ToolboxViewModel: ObservableObject {
     func selectSlotItem(_ pluginId: String, for slot: EldenPluginSlot) {
         var st = EldenSlotSelectionStore.load()
         st.activeSlots[slot.rawValue] = pluginId
-        try? st.save()
+        do { try st.save() } catch {
+            showBanner("保存插槽失败：" + error.localizedDescription, isError: true)
+            return
+        }
         slotStore = st
         if slot == .lockscreenTheme {
             let chosen = plugins.first(where: { $0.id == pluginId })?.plugin
@@ -635,10 +708,13 @@ final class ToolboxViewModel: ObservableObject {
         if !enabled {
             try? FileManager.default.removeItem(at: EldenPluginPaths.safeModeFlagFile)
         }
-        try? st.save()
+        do { try st.save() } catch {
+            showBanner("保存插槽失败：" + error.localizedDescription, isError: true)
+            return
+        }
         slotStore = st
         let lockPlugin = st.activeSlots[EldenPluginSlot.lockscreenTheme.rawValue]
-            .flatMap { id in plugins.first(where: { $0.id == id })?.plugin }
+            .flatMap { id in plugins.first(where: { $0.id == id && $0.enabled })?.plugin }
         EldenPluginDiscovery.syncSharedLockscreenTheme(plugin: lockPlugin, safeMode: enabled)
         DistributedNotificationCenter.default().postNotificationName(
             EldenPluginPaths.safeModeNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
@@ -650,7 +726,10 @@ final class ToolboxViewModel: ObservableObject {
         var st = EldenSlotSelectionStore.load()
         st.resetAllToDefaults()
         try? FileManager.default.removeItem(at: EldenPluginPaths.safeModeFlagFile)
-        try? st.save()
+        do { try st.save() } catch {
+            showBanner("保存插槽失败：" + error.localizedDescription, isError: true)
+            return
+        }
         slotStore = st
         EldenPluginDiscovery.syncSharedLockscreenTheme(plugin: nil, safeMode: false)
         DistributedNotificationCenter.default().postNotificationName(
@@ -659,63 +738,33 @@ final class ToolboxViewModel: ObservableObject {
         refreshPluginsOnly()
     }
 
-    func setSecureFieldAllowed(_ item: PluginDisplayItem, allowed: Bool) {
+    func uninstallPlugin(_ item: PluginDisplayItem) {
         let plugin = item.plugin
+        guard plugin.source == .user else { return }
         Task {
-            let ok: Bool = await Task.detached {
-                var store = EldenPluginTrustStore.load()
-                let changed = store.setSecureFieldAllowed(plugin, allowed: allowed)
-                if changed { try? store.save() }
-                return changed
-            }.value
-            if ok {
-                DistributedNotificationCenter.default().postNotificationName(
-                    EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
-                showBanner(allowed ? "已授权「\(plugin.manifest.name)」在密码框输入（高风险）。" : "已收回「\(plugin.manifest.name)」密码框输入权限。")
-            } else {
-                showBanner("请先信任并启用该键盘插件。", isError: true)
+            do {
+                try await Task.detached { try EldenPackInstaller.uninstall(plugin) }.value
+                notifyPluginChange()
+                showBanner("已卸载「\(plugin.manifest.name)」。")
+            } catch {
+                showBanner("卸载失败：" + error.localizedDescription, isError: true)
             }
             refreshPluginsOnly()
         }
     }
 
-    func uninstallPlugin(_ item: PluginDisplayItem) {
-        guard item.plugin.source == .user else { return }
-        let dir = item.plugin.directoryURL
-        let id = item.id
-        Task {
-            await Task.detached {
-                try? FileManager.default.removeItem(at: dir)
-                var ts = EldenPluginTrustStore.load()
-                ts.records.removeValue(forKey: id)
-                try? ts.save()
-                var ss = EldenSlotSelectionStore.load()
-                for (k, v) in ss.activeSlots where v == id {
-                    ss.activeSlots.removeValue(forKey: k)
-                }
-                ss.enabledLayouts.removeAll { $0 == id }
-                ss.enabledWidgets.removeAll { $0 == id }
-                try? ss.save()
-            }.value
-            DistributedNotificationCenter.default().postNotificationName(
-                EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
-            DistributedNotificationCenter.default().postNotificationName(
-                EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
-            showBanner("已卸载「\(item.plugin.manifest.name)」。")
-            refreshPluginsOnly()
-        }
+    private func notifyPluginChange() {
+        DistributedNotificationCenter.default().postNotificationName(
+            EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
     }
 
     func addCustomFeed(name: String, url: String) {
         var store = feedStore
         switch store.addCustomFeed(name: name, url: url) {
-        case .success(let feed):
-            try? store.save()
-            feedStore = store
-            showBanner("已添加自定义源「\(feed.name)」。")
-            refreshStoreFeeds()
+        case .success:
+            saveSources(store)
         case .failure(.httpsRequired):
-            showBanner("安全限制：仅允许订阅 HTTPS 插件源。", isError: true)
+            showBanner("仅允许订阅 HTTPS 插件源。", isError: true)
         case .failure(.duplicateURL):
             showBanner("该插件源已存在。", isError: true)
         case .failure(.invalidURL):
@@ -726,58 +775,46 @@ final class ToolboxViewModel: ObservableObject {
     func removeCustomFeed(id: String) {
         var store = feedStore
         store.removeCustomFeed(id: id)
-        try? store.save()
-        feedStore = store
-        refreshStoreFeeds()
+        saveSources(store)
     }
 
-    func refreshStoreFeeds() {
-        let activeFeeds = feedStore.feeds.filter(\.enabled)
+    func setGitHubDiscovery(_ enabled: Bool) {
+        var store = feedStore
+        store.discoverGitHub = enabled
+        saveSources(store)
+    }
+
+    private func saveSources(_ store: EldenPluginFeedStore) {
+        do {
+            try store.save()
+            feedStore = store
+            storeCatalogItems = []
+            refreshStoreFeeds(force: false)
+        } catch {
+            showBanner("保存插件源失败：" + error.localizedDescription, isError: true)
+        }
+    }
+
+    func refreshStoreFeeds(force: Bool = true) {
+        storeRefreshTask?.cancel()
         storeLoading = true
-        storeStatusMessage = "正在同步 \(activeFeeds.count) 个插件源…"
-        Task {
-            let (items, errors) = await Task.detached(priority: .utility) { () -> ([(String, EldenStoreCatalogItem)], [String]) in
-                var collected: [(String, EldenStoreCatalogItem)] = []
-                var errs: [String] = []
-                let cfg = URLSessionConfiguration.ephemeral
-                cfg.timeoutIntervalForRequest = 8
-                cfg.timeoutIntervalForResource = 12
-                let session = URLSession(configuration: cfg)
-                let decoder = JSONDecoder()
-                for feed in activeFeeds {
-                    let candidates = EldenPluginFeedURLResolver.feedURLs(feed)
-                    var fetched = false
-                    for cand in candidates {
-                        if let (data, resp) = try? await session.data(from: cand),
-                           let http = resp as? HTTPURLResponse,
-                           (200...299).contains(http.statusCode),
-                           let catalog = try? decoder.decode(EldenStoreCatalog.self, from: data), catalog.schemaVersion == 2 {
-                            for item in catalog.items {
-                                collected.append((catalog.feedName, item))
-                            }
-                            fetched = true
-                            break
-                        }
-                    }
-                    if !fetched {
-                        errs.append(feed.name)
-                    }
-                }
-                return (collected, errs)
-            }.value
-            self.storeCatalogItems = items
-            self.storeLoading = false
-            if !errors.isEmpty {
-                self.storeStatusMessage = items.isEmpty
-                    ? "暂时无法连接插件源（\(errors.joined(separator: "、"))），可稍后重试或拖入本地 .eldenpack。"
-                    : "已加载 \(items.count) 项（以下源同步失败：\(errors.joined(separator: "、"))）。"
-            } else {
-                self.storeStatusMessage = "已同步 \(items.count) 个社区样式与插件。"
+        storeStatusMessage = "正在同步插件…"
+        let sources = feedStore
+        let store = PluginStore()
+        storeRefreshTask = Task {
+            let result = await store.load(sources, force: force)
+            guard !Task.isCancelled else { return }
+            storeCatalogItems = result.listings
+            storeLoading = false
+            storeStatusMessage = "已加载 \(result.listings.count) 项"
+            if !result.failures.isEmpty {
+                storeStatusMessage += "，部分来源未更新（\(result.failures.prefix(3).joined(separator: "、"))），保留可用缓存。"
             }
         }
     }
 
     func installStoreItem(_ item: EldenStoreCatalogItem) {
+        guard installingStoreItemId == nil, PluginStore.valid(item) else { return }
         installingStoreItemId = item.id
         Task {
             let (installed, errMsg) = await Task.detached(priority: .userInitiated) { () -> (EldenPackInstaller.InstallResult?, String?) in
@@ -795,7 +832,7 @@ final class ToolboxViewModel: ObservableObject {
                 for cand in candidates {
                     if let (tmpURL, resp) = try? await session.download(from: cand),
                        let http = resp as? HTTPURLResponse,
-                       (200...299).contains(http.statusCode) {
+                       http.url?.scheme == "https", http.statusCode == 200 {
                         let localPack = FileManager.default.temporaryDirectory
                             .appendingPathComponent("elden-store-\(UUID().uuidString).eldenpack")
                         defer { try? FileManager.default.removeItem(at: localPack) }
@@ -804,8 +841,7 @@ final class ToolboxViewModel: ObservableObject {
                         } catch {
                             continue
                         }
-                        let expected = (item.sha256 ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        switch EldenPackInstaller.install(packURL: localPack, expectedSHA256: expected.isEmpty ? nil : expected) {
+                        switch EldenPackInstaller.install(packURL: localPack, listing: item) {
                         case .success(let res):
                             return (res, nil)
                         case .failure(let err):
@@ -826,7 +862,8 @@ final class ToolboxViewModel: ObservableObject {
                     EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
                 DistributedNotificationCenter.default().postNotificationName(
                     EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
-                self.showBanner("已从广场安装「\(item.name)」（\(res.kind.displayName)）。")
+                let next = res.kind.executesCode ? "请在「已安装与权限」确认权限后启用。" : "请在「外观与插槽」中选用。"
+                self.showBanner("已安装「\(item.name)」。" + next)
                 self.refreshPluginsOnly()
             } else {
                 self.showBanner("安装失败：\(errMsg ?? "未知错误")", isError: true)
@@ -834,79 +871,75 @@ final class ToolboxViewModel: ObservableObject {
         }
     }
 
+    private func changeTrust(
+        _ plugin: EldenDiscoveredPlugin, message: String,
+        apply: @escaping @Sendable (inout EldenPluginTrustStore) throws -> Void
+    ) {
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let root = EldenPluginPaths.userPluginsDir
+                    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                    try EldenPackInstaller.withPluginLock(in: root) {
+                        guard let current = EldenPluginDiscovery.discoverAll().first(where: { $0.id == plugin.id }),
+                              current.directoryURL == plugin.directoryURL, current.manifestDigest == plugin.manifestDigest else {
+                            throw CocoaError(.fileReadNoSuchFile)
+                        }
+                        var store = EldenPluginTrustStore.load()
+                        try apply(&store)
+                        try store.save()
+                        if plugin.manifest.parsedSlot == .lockscreenTheme {
+                            let slots = EldenSlotSelectionStore.load()
+                            if slots.activeSlots[EldenPluginSlot.lockscreenTheme.rawValue] == plugin.id {
+                                let active = store.effectiveTrust(for: plugin).enabled
+                                EldenPluginDiscovery.syncSharedLockscreenTheme(
+                                    plugin: active ? plugin : nil,
+                                    safeMode: slots.safeMode || EldenSlotSelectionStore.isSafeModeFlagPresent())
+                            }
+                        }
+                    }
+                }.value
+                notifyPluginChange()
+                showBanner(message)
+            } catch {
+                showBanner("插件设置失败：" + error.localizedDescription, isError: true)
+            }
+            refreshPluginsOnly()
+        }
+    }
+
+    func setSecureFieldAllowed(_ item: PluginDisplayItem, allowed: Bool) {
+        let plugin = item.plugin
+        changeTrust(plugin, message: allowed ? "已允许密码框输入。" : "已收回密码框输入权限。") { store in
+            guard store.setSecureFieldAllowed(plugin, allowed: allowed) else { throw CocoaError(.fileWriteNoPermission) }
+        }
+    }
+
     func approveAndEnablePlugin(_ item: PluginDisplayItem) {
         let plugin = item.plugin
-        Task {
-            let errMsg: String? = await Task.detached {
-                EldenPluginDiscovery.prepareApprovedPluginFiles(plugin)
-                var store = EldenPluginTrustStore.load()
-                store.approveAndEnable(plugin)
-                do {
-                    try store.save()
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
-            }.value
-            if let errMsg {
-                showBanner("保存插件信任状态失败：\(errMsg)", isError: true)
-            } else {
-                DistributedNotificationCenter.default().postNotificationName(
-                    EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
-                showBanner("已信任并启用插件「\(plugin.manifest.name)」（已自动移除隔离属性）。")
-            }
-            try? await Task.sleep(for: .milliseconds(250))
-            refreshPluginsOnly()
+        changeTrust(plugin, message: "已信任并启用「\(plugin.manifest.name)」。") { store in
+            if plugin.source == .user { try EldenPluginDiscovery.prepareApprovedPluginFiles(plugin) }
+            store.approveAndEnable(plugin)
+        }
+    }
+
+    func revokePluginTrust(_ item: PluginDisplayItem) {
+        changeTrust(item.plugin, message: "已停止插件并撤销授权。") { store in
+            store.records.removeValue(forKey: item.id)
         }
     }
 
     func setPluginEnabled(_ item: PluginDisplayItem, enabled: Bool) {
         let plugin = item.plugin
-        Task {
-            let errMsg: String? = await Task.detached {
-                var store = EldenPluginTrustStore.load()
-                store.setEnabled(plugin, enabled: enabled)
-                do {
-                    try store.save()
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
-            }.value
-            if let errMsg {
-                showBanner("更新插件开关失败：\(errMsg)", isError: true)
-            } else {
-                DistributedNotificationCenter.default().postNotificationName(
-                    EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
-                showBanner(enabled ? "已启用插件「\(plugin.manifest.name)」。" : "已停用插件「\(plugin.manifest.name)」。")
-            }
-            try? await Task.sleep(for: .milliseconds(250))
-            refreshPluginsOnly()
+        let action = enabled ? "启用" : "停用"
+        changeTrust(plugin, message: "已\(action)「\(plugin.manifest.name)」。") { store in
+            store.setEnabled(plugin, enabled: enabled)
         }
     }
 
     func resetFaultAndRestartPlugin(_ item: PluginDisplayItem) {
-        let plugin = item.plugin
-        Task {
-            let errMsg: String? = await Task.detached {
-                var store = EldenPluginTrustStore.load()
-                store.resetFaultAndEnable(plugin)
-                do {
-                    try store.save()
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
-            }.value
-            if let errMsg {
-                showBanner("重置插件熔断失败：\(errMsg)", isError: true)
-            } else {
-                DistributedNotificationCenter.default().postNotificationName(
-                    EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
-                showBanner("已重置熔断并重启插件「\(plugin.manifest.name)」。")
-            }
-            try? await Task.sleep(for: .milliseconds(300))
-            refreshPluginsOnly()
+        changeTrust(item.plugin, message: "已重置并重启「\(item.plugin.manifest.name)」。") { store in
+            store.resetFaultAndEnable(item.plugin)
         }
     }
 
@@ -936,6 +969,22 @@ final class ToolboxViewModel: ObservableObject {
             }.value
             showBanner(msg, isError: !ok)
             refresh()
+        }
+    }
+
+    func enableSystemDaemon(_ service: SystemDaemon?, for tool: ToolCode) {
+        guard !busy else { return }
+        guard let script = snapshot?.system.toolkitScriptPath else {
+            showBanner("未找到内置安装脚本，请从最新 Releases 下载完整的 EldenCenter 压缩包。", isError: true)
+            return
+        }
+        changing = tool
+        Task {
+            defer { changing = nil; refresh() }
+            let (ok, msg) = await Task.detached {
+                ToolboxScanner.enableSystemDaemon(service: service, scriptPath: script)
+            }.value
+            showBanner(msg, isError: !ok)
         }
     }
 
@@ -1221,6 +1270,8 @@ private struct OverviewPage: View {
             return "当前正在临时目录运行，尚未安装到系统"
         case .manuallyDraggedNotRootOwned:
             return "检测到手动拖入的 EldenCenter，需要一键完成系统安装与封签"
+        case .factoryPreinstalledUninitialized:
+            return "首次使用 EldenCenter，需要一键完成系统初始化与组件安装"
         case nil:
             if snap.legacyResidue.hasLegacyResidue {
                 return "检测到旧版分体组件，建议一键合并安装至 EldenCenter"
@@ -1236,6 +1287,8 @@ private struct OverviewPage: View {
             return "当前运行路径：\(path)。请点击右侧按钮一键安装并合并到 /Applications/EldenCenter.app（自动清理旧版分体应用、配置后台服务与解锁权限，完成后自动切换避免菜单栏双开）。"
         case .manuallyDraggedNotRootOwned:
             return "直接从访达拖入 /Applications 会导致属主为普通用户，触发「解锁设置」报 unauthorized 且缺少本机证书封签与后台组件同步；点击右侧按钮一键修复并合并旧版组件。"
+        case .factoryPreinstalledUninitialized:
+            return "系统镜像已预装 EldenCenter.app，但刷新率守护、电源键锁屏桥接、触控锁屏服务与机内更新（OTA）尚未注册到本机；点击右侧按钮一次输入密码即可完成初始化并本机封签。"
         case nil:
             if snap.legacyResidue.hasLegacyResidue {
                 return "已检测到待清理的旧版组件（\(snap.legacyResidue.residueItems.joined(separator: "、"))），一键安装合并后系统设置只需保留 EldenCenter 一项授权。"
@@ -1299,12 +1352,12 @@ private struct OverviewPage: View {
                             .foregroundStyle(identityPendingReboot ? Color.green : Color.orange)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(identityPendingReboot
-                                 ? (vm.identityRepairedPendingReboot ? "设备身份已补齐，请重启生效" : "设备身份已自动补齐，请重启生效")
+                                 ? "Apple ID 设备身份已自动补齐，请重启生效"
                                  : "检测到设备身份文件（IDENTITY.BIN）缺失")
                                 .font(.headline)
                             Text(identityPendingReboot
-                                 ? "设备身份已写入并备份。重启后可在系统设置中检查序列号和 Apple ID 登录状态。"
-                                 : "后台尚未补齐设备身份。请接通电源或将电量充至 50% 后，点「立即补齐身份」。")
+                                 ? "后台已为本机安全写入独立 DRID v2 身份并留存备份；重启后序列号、Apple ID 与安全令牌即自动恢复正常。"
+                                 : "后台自动补齐暂未完成（常见于开机电量不足 50% 或未运行系统守护）；点击右侧按钮可立即补齐，不动系统盘数据。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -1827,18 +1880,24 @@ private struct PermissionRow: View {
                 }
 
                 if item.status != .notInstalled {
-                    if item.status.needsAttention {
-                        Button(item.target.actionLabel) {
+                    let trigger: () -> Void = {
+                        switch item.target {
+                        case .toolsPage:
+                            vm.selectedSection = .tools
+                        case .enableDaemon(let service):
+                            vm.enableSystemDaemon(service, for: .unlock)
+                        default:
                             ToolboxScanner.openPermission(item) { vm.refresh() }
                         }
+                    }
+                    if item.status.needsAttention {
+                        Button(item.target.actionLabel, action: trigger)
                         .buttonStyle(.borderedProminent)
                         .tint(statusColor)
                         .controlSize(.small)
                         .frame(minWidth: 66)
                     } else {
-                        Button(item.status == .granted ? "查看" : item.target.actionLabel) {
-                            ToolboxScanner.openPermission(item) { vm.refresh() }
-                        }
+                        Button(item.status == .granted ? "查看" : item.target.actionLabel, action: trigger)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .frame(minWidth: 66)
@@ -1966,7 +2025,8 @@ private struct ToolRowCard: View {
             HStack(spacing: 8) {
                 let status = vm.package?.catalog.status(for: record)
                 if let status {
-                    Text(status.label(online: vm.package?.zipDigest != nil))
+                    Text(status == .repair && !record.needsRepair
+                         ? "后台服务待修复" : status.label(online: vm.package?.zipDigest != nil))
                         .font(.callout.weight(.medium))
                         .foregroundStyle(status == .update || status == .repair ? Color.orange : Color.secondary)
                         .help(record.catalog.map { "\($0.tag) · \(($0.revisions[record.id] ?? "").prefix(10))" } ?? "")
@@ -1988,14 +2048,27 @@ private struct ToolRowCard: View {
                     ProgressView().controlSize(.small)
                     Text("处理中…").font(.caption)
                 } else if vm.package != nil || vm.snapshot?.system.toolkitScriptPath != nil {
-                    if let action = status?.action ?? (status == nil && !record.installed ? "安装…" : nil) {
+                    if record.installed && vm.snapshot?.system.toolkitScriptPath != nil {
+                        ForEach(SystemDaemon.allCases.filter { record.services[$0] == .disabled }, id: \.self) { service in
+                            Button("开启\(service.displayName)服务") {
+                                vm.enableSystemDaemon(service, for: record.code)
+                            }
+                            .controlSize(.small)
+                        }
+                        if record.bootAgentDisabled {
+                            Button("开启启动健康检查") { vm.enableSystemDaemon(nil, for: .ota) }
+                                .controlSize(.small)
+                        }
+                    }
+                    if let action = status?.action ?? (status == nil && !record.installed ? "安装…" : (status == nil && record.requiresRepair ? "修复…" : nil)) {
                         Button(action) {
                             vm.change(record)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
-                    if record.installed, record.code != .toolbox {
+                    if record.installed, record.code != .toolbox,
+                       !(vm.snapshot?.legacyResidue.unifiedCenterInstalled == true && [.status, .keyboard].contains(record.code)) {
                         Button("卸载…") {
                             vm.change(record, uninstall: true)
                         }
@@ -2034,8 +2107,7 @@ private struct DiagnosticsPage: View {
     @ObservedObject var vm: ToolboxViewModel
 
     private var identityStatusLabel: String {
-        if vm.identityRepairedPendingReboot { return "已补齐（重启后生效）" }
-        if snap.system.identityAutoHealedPendingReboot { return "已自动补齐（重启后生效）" }
+        if vm.identityRepairedPendingReboot || snap.system.identityAutoHealedPendingReboot { return "已自动补齐（重启后生效）" }
         switch snap.system.deviceIdentity {
         case .present: return "已就绪"
         case .missing: return "缺失（将导致 Apple ID 登录失败）"
@@ -2048,9 +2120,12 @@ private struct DiagnosticsPage: View {
             Section("设备与运行环境") {
                 LabeledContent("系统版本", value: snap.system.macOSVersion)
                 LabeledContent("SIP 状态", value: snap.system.sipSummary)
-                LabeledContent("电源键锁屏延迟握手", value: snap.system.powerkeyDeferMs > 0 ? "已就绪 (\(snap.system.powerkeyDeferMs) ms)" : "未开启")
+                LabeledContent("电源键锁屏与休眠", value: snap.system.powerkeyStatus)
                 LabeledContent("机内 OTA 磁盘租约", value: snap.system.espLeaseReady ? "EldenEspDisk 可用" : "未检测到")
                 LabeledContent("Apple ID 设备身份", value: identityStatusLabel)
+                if let status = snap.system.secureTokenStatus {
+                    LabeledContent("本次开机账户授权检查", value: status)
+                }
             }
 
             Section("屏幕方向与自动旋转") {
@@ -2113,8 +2188,8 @@ private struct DiagnosticsPage: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Apple ID 设备身份检测与补齐（IDENTITY.BIN）").font(.headline)
                             Text(snap.system.deviceIdentity == .missing && !identityPendingReboot
-                                 ? "缺少设备身份会影响序列号显示和 Apple ID 登录。可等待开机后自动补齐，或点「立即补齐」。"
-                                 : "核验设备身份并同步备份，保留已有的有效身份。")
+                                 ? "缺失该文件会导致序列号不可用及 Apple ID 报「验证失败 发生未知错误」；正常开机会在后台自动补齐，也可点击右侧立即执行。"
+                                 : "核验 EFI/DARWIN/IDENTITY.BIN 并同步备份；已有有效身份时严格原样保留，绝不轮换 ECID。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -2190,9 +2265,11 @@ private struct PluginsPage: View {
     @State private var dropTargeted = false
     @State private var newFeedName = ""
     @State private var newFeedURL = ""
+    @State private var storeQuery = ""
 
     private let filterOptions: [(String, String)] = [
         ("all", "全部"),
+        ("desktop", "桌面增强"),
         ("keyboard", "软键盘"),
         ("trackpad", "触控板"),
         ("center", "控制中心"),
@@ -2284,7 +2361,7 @@ private struct PluginsPage: View {
                     // Category filter pills
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(filterOptions, id: \.0) { opt in
+                            ForEach(filterOptions.filter { selectedTab != 0 || $0.0 != "desktop" }, id: \.0) { opt in
                                 Button(opt.1) { slotFilter = opt.0 }
                                     .buttonStyle(.bordered)
                                     .tint(slotFilter == opt.0 ? .accentColor : .secondary)
@@ -2329,8 +2406,9 @@ private struct PluginsPage: View {
             return true
         }
         .onChange(of: selectedTab) { _, tab in
-            if tab == 2 && vm.storeCatalogItems.isEmpty && !vm.storeLoading {
-                vm.refreshStoreFeeds()
+            if tab == 0 && slotFilter == "desktop" { slotFilter = "all" }
+            if tab == 2 && !vm.storeLoading {
+                vm.refreshStoreFeeds(force: false)
             }
         }
     }
@@ -2365,12 +2443,16 @@ private struct PluginsPage: View {
         }
 
         let visibleSlots: [EldenPluginSlot] = EldenPluginSlot.allCases.filter { slot in
-            if slot == .centerWidget { return false }
+            if slot == .centerWidget || slot == .centerPage { return false }
             let k = slot.expectedKinds.first ?? .extensionPlugin
             return matchesFilter(slot, kind: k)
         }
         ForEach(visibleSlots, id: \.self) { slot in
-            let options = vm.plugins.filter { $0.plugin.manifest.parsedSlot == slot }
+            let options = vm.plugins.filter { item in
+                guard item.enabled && item.trust == .approved else { return false }
+                if slot == .menubarWidget && item.menubarItem != nil { return true }
+                return item.plugin.manifest.parsedSlot == slot
+            }
             let activeId = vm.slotStore.activeSlots[slot.rawValue] ?? slot.defaultBuiltinId
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -2380,8 +2462,13 @@ private struct PluginsPage: View {
                     if slot == .lockscreenTheme {
                         Text("仅声明式主题 · 官方签名安全渲染")
                             .font(.caption2).foregroundStyle(.green)
-                    } else if slot.isExecutableProviderSlot {
-                        Text("支持整套替换 · 3s/3次自动熔断兜底")
+                    }
+                    if activeId != slot.defaultBuiltinId && slot != .menubarWidget {
+                        Button("恢复默认") { vm.selectSlotItem(slot.defaultBuiltinId, for: slot) }
+                            .controlSize(.small)
+                    }
+                    if slot.isExecutableProviderSlot {
+                        Text("启动超时或连续崩溃时恢复默认")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -2447,8 +2534,8 @@ private struct PluginsPage: View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "shield.lefthalf.filled").font(.title2).foregroundStyle(.blue)
             VStack(alignment: .leading, spacing: 4) {
-                Text("单权限微内核 + Protocol v2 插件沙箱").font(.headline)
-                Text("零代码主题/布局包免权限即装即用；可执行插件在独立子进程运行，经 Broker v2 代理访问受控能力，零额外 TCC 弹窗。可将 .eldenpack 直接拖入此窗口安装。")
+                Text("插件权限").font(.headline)
+                Text("主题和布局只读取数据。可执行插件以当前用户身份运行，以下权限控制宿主接口，辅助功能和摄像头由 macOS 单独授权。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -2456,7 +2543,9 @@ private struct PluginsPage: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-        let filtered = vm.plugins.filter { matchesFilter($0.plugin.manifest.parsedSlot, kind: $0.plugin.manifest.parsedKind) }
+        let filtered = vm.plugins.filter {
+            slotFilter == "desktop" ? $0.plugin.isDesktopExtra : matchesFilter($0.plugin.manifest.parsedSlot, kind: $0.plugin.manifest.parsedKind)
+        }
         if filtered.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "puzzlepiece.extension").font(.system(size: 38)).foregroundStyle(.secondary)
@@ -2484,6 +2573,11 @@ private struct PluginsPage: View {
                 if vm.storeLoading { ProgressView().controlSize(.small) }
                 Button("同步广场") { vm.refreshStoreFeeds() }.controlSize(.small)
             }
+            Toggle("自动发现 GitHub 社区插件", isOn: Binding(
+                get: { vm.feedStore.githubEnabled }, set: vm.setGitHubDiscovery
+            ))
+            .toggleStyle(.switch)
+            .help("打开广场时查找带 elden-plugin 标签的公开仓库，缓存 30 分钟。")
             ForEach(vm.feedStore.feeds) { feed in
                 HStack {
                     Image(systemName: feed.isOfficial ? "checkmark.seal.fill" : "globe")
@@ -2516,15 +2610,24 @@ private struct PluginsPage: View {
         .padding(14)
         .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-        let visibleItems = vm.storeCatalogItems.filter { matchesFilter($0.item.parsedSlot, kind: $0.item.parsedKind) }
+        TextField("搜索插件名、作者或 GitHub 仓库", text: $storeQuery)
+            .textFieldStyle(.roundedBorder)
+        let visibleItems = vm.storeCatalogItems.filter { listing in
+            let item = listing.item
+            let fields = [item.id, item.name, item.author ?? "", listing.feedName]
+            let categoryMatches = slotFilter == "desktop" ? item.id.hasPrefix(EldenPluginPaths.desktopPrefix) : matchesFilter(item.parsedSlot, kind: item.parsedKind)
+            return categoryMatches
+                && (storeQuery.isEmpty || fields.contains { $0.localizedCaseInsensitiveContains(storeQuery) })
+        }
         if visibleItems.isEmpty && !vm.storeLoading {
             Text("当前筛选下暂无远端条目。你也可以直接拖入本地 .eldenpack 包离线安装。")
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(.vertical, 24)
         } else {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
-                ForEach(visibleItems, id: \.item.id) { entry in
+                ForEach(visibleItems) { entry in
                     let it = entry.item
+                    let installed = vm.plugins.first { $0.id.lowercased() == entry.id }
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text(it.name).font(.headline).lineLimit(1)
@@ -2546,17 +2649,31 @@ private struct PluginsPage: View {
                         if let desc = it.description, !desc.isEmpty {
                             Text(desc).font(.caption).foregroundStyle(.secondary).lineLimit(3)
                         }
+                        if let caps = it.capabilities, !caps.isEmpty {
+                            Text(caps.compactMap { EldenPluginCapability(rawValue: $0)?.displayName }.joined(separator: "、"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         HStack {
                             if let sha = it.sha256, !sha.isEmpty {
                                 Label("SHA-256 校验", systemImage: "checkmark.shield").font(.caption2).foregroundStyle(.green)
                             }
                             Spacer()
-                            Button(vm.installingStoreItemId == it.id ? "安装中…" : "安装") {
-                                vm.installStoreItem(it)
+                            if let installed, installed.plugin.source == .user {
+                                Button("卸载", role: .destructive) { vm.uninstallPlugin(installed) }
+                                    .controlSize(.small)
+                                    .disabled(vm.installingStoreItemId != nil)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(vm.installingStoreItemId != nil)
+                            if let installed, installed.plugin.source != .user ||
+                                installed.plugin.manifest.version.compare(it.version, options: .numeric) != .orderedAscending {
+                                Text("已安装").font(.caption)
+                            } else {
+                                Button(vm.installingStoreItemId == it.id ? "安装中…" : (installed == nil ? "安装" : "更新")) {
+                                    vm.installStoreItem(it)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(vm.installingStoreItemId != nil)
+                            }
                         }
                     }
                     .padding(12)
@@ -2624,14 +2741,24 @@ private struct PluginItemCard: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if item.trust == .pending {
+                if item.plugin.source == .user {
+                    Button("卸载", role: .destructive) { vm.uninstallPlugin(item) }
+                        .controlSize(.small)
+                        .disabled(vm.installingStoreItemId == item.id)
+                } else if item.plugin.source == .admin {
+                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([item.plugin.directoryURL]) }
+                        .controlSize(.small)
+                }
+                if item.plugin.manifest.compatibilityIssue != nil {
+                    Text("需要更新").font(.caption)
+                } else if item.trust != .approved {
                     Button("信任并启用") {
                         vm.approveAndEnablePlugin(item)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 } else {
-                    if item.runtimeState == .running, let panelTitle = item.panelTitle, !panelTitle.isEmpty {
+                    if item.runtimeState == .running, item.panelTitle?.isEmpty == false {
                         Button("打开面板") {
                             vm.openPluginPanel(item.id)
                         }
@@ -2640,12 +2767,6 @@ private struct PluginItemCard: View {
                     if item.runtimeState == .faulted {
                         Button("重置并重启") {
                             vm.resetFaultAndRestartPlugin(item)
-                        }
-                        .controlSize(.small)
-                    }
-                    if item.plugin.source == .user {
-                        Button("卸载") {
-                            vm.uninstallPlugin(item)
                         }
                         .controlSize(.small)
                     }
@@ -2663,7 +2784,7 @@ private struct PluginItemCard: View {
             }
 
             if !item.plugin.manifest.parsedCapabilities.isEmpty {
-                HStack(spacing: 6) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], alignment: .leading, spacing: 6) {
                     ForEach(item.plugin.manifest.parsedCapabilities, id: \.self) { cap in
                         HStack(spacing: 4) {
                             if cap.isHighRisk {
@@ -2684,7 +2805,12 @@ private struct PluginItemCard: View {
                 }
             }
 
-            if supportsSecureOptIn && item.trust == .approved {
+            if item.plugin.source != .builtin && item.plugin.manifest.parsedKind.executesCode && item.trust == .approved {
+                Button("撤销信任") { vm.revokePluginTrust(item) }
+                    .controlSize(.small)
+            }
+
+            if supportsSecureOptIn && item.trust == .approved && item.enabled {
                 HStack(spacing: 8) {
                     Image(systemName: "key.fill").foregroundStyle(.red)
                     Toggle("允许在密码框与提权弹窗输入（高风险）", isOn: Binding(

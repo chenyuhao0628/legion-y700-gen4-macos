@@ -3,6 +3,7 @@
 """Regression tests for tools/EldenOta (elden-ota.swift) & companion tool build scripts."""
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import struct
@@ -101,6 +102,9 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
 import errno, os
 def usb_shell_exec(dev, cmd, timeout):
     assert len(cmd) + 32 < 220
+    print(cmd)
+    if "shasum" in cmd and os.environ.get("CORRUPT"):
+        return "OTA_RC=1"
     if cmd == '/sbin/reboot':
         print('REBOOT REQUESTED')
         raise OSError(errno.ENXIO, 'disconnected')
@@ -119,6 +123,26 @@ def usb_shell_exec(dev, cmd, timeout):
                     success = reply == "OTA_RC=0"
                     self.assertEqual(result.returncode == 0, success, result.stderr)
                     self.assertEqual("REBOOT REQUESTED" in result.stdout, success)
+
+            ota = root / "elden-ota"
+            ota.write_bytes(b"new CLI")
+            digest = hashlib.sha256(ota.read_bytes()).hexdigest()
+            (root / "ssh").write_text('#!/bin/sh\necho "$3"\n')
+            (root / "ssh").chmod(0o755)
+            args = ["bash", script, "--boot-bin", boot, "--ota-bin", ota, "--ota-sha256", digest, "--reboot"]
+            env = dict(os.environ, PATH=td + os.pathsep + os.environ["PATH"], ELDEN_PYTHON=sys.executable, REPLY="OTA_RC=0")
+            for channel in ([], ["--dbg3"]):
+                result = subprocess.run(args + channel, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(digest, result.stdout)
+                self.assertIn("--repair-identity", result.stdout)
+                self.assertLess(result.stdout.index("install -m 700"), result.stdout.index("shasum"))
+                self.assertLess(result.stdout.index("shasum"), result.stdout.index(" apply /tmp/"))
+            failed = subprocess.run(args + ["--dbg3"], env=dict(env, CORRUPT="1"), capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertNotIn(" apply /tmp/", failed.stdout)
+            self.assertNotIn("/sbin/reboot", failed.stdout)
+            self.assertIn("rm -f", failed.stdout)
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "macOS swiftc required for live binary tests")
@@ -204,7 +228,7 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             self.assertIn("SHA-256 mismatch", r_sha.stderr)
 
             bad_cases = [
-                # Either marker alone requires a paired EFI and BOOT.BIN update (Pitfall #170).
+                # Either marker alone requires a paired EFI and BOOT.BIN update (Pitfall #178).
                 ("gunyah_driver", base_head, base_adt, base_markers + ("org.erhai.driver.Sm8750Gunyah",),
                  "Gunyah requires a matched UniXNU.efi and BOOT.BIN"),
                 ("gunyah_abi", base_head, base_adt, base_markers + ("elden-gh-abi-v1-" + "a" * 24,),
@@ -374,8 +398,79 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             self.assertIn("heal-secure-token", r_help.stdout + r_help.stderr)
             self.assertIn("verify-identity", r_help.stdout + r_help.stderr)
 
-    def test_pitfall168_secure_token_hmac_heal_and_boot_auto_heal(self):
-        """Pitfall #168: verify EFT1/EFV1 HMAC self-test, FileVault redline, and boot auto-heal wiring."""
+    def test_update_recovers_identity_without_rotating_ecid(self):
+        import importlib.util
+        import zlib
+
+        spec = importlib.util.spec_from_file_location("identity_fixture", REPO_ROOT / "scripts/elden_identity.py")
+        ei = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ei)
+        root = Path(self._tmpdir.name) / "esp"
+        live = root / "EFI/DARWIN/IDENTITY.BIN"
+        backup = root / "EFI/elden-installer/backup/IDENTITY.BIN"
+        live.parent.mkdir(parents=True)
+        backup.parent.mkdir(parents=True)
+        # Exercise the production Swift read/choose/archive/write path on normal files.
+        swift = root / "fixture.swift"
+        harness = root / "fixture"
+        # Exclude both CLI entry points, including the paired build's conditional.
+        swift.write_text(OTA_SWIFT.read_text().rsplit("\nfunc main() {", 1)[0] + """
+do {
+    let files = try EspIdentities(URL(fileURLWithPath: CommandLine.arguments[1]))
+    let staged = CommandLine.arguments.contains("staged") ? generateDridV2Identity() : nil
+    print(try files.sync(staged: staged, updating: CommandLine.arguments.contains("update")).0)
+} catch {
+    print(error)
+    exit(1)
+}
+""")
+        subprocess.run(["swiftc", swift, "-o", harness], check=True)
+
+        def run(*args, success=True):
+            result = subprocess.run([harness, root, *args], capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+            return result.stdout.strip()
+
+        original = ei.generate_identity()
+        for mac in (ei.PLACEHOLDER_WIFI_MAC, bytes(6), b"\x03" * 6):
+            body = original[:16] + mac + original[22:60]
+            legacy = body + struct.pack("<I", zlib.crc32(body))
+            live.write_bytes(legacy)
+            backup.unlink(missing_ok=True)
+            self.assertEqual(run("update"), "repaired_mac")
+            fixed = live.read_bytes()
+            ei.unpack_identity(fixed)
+            self.assertEqual(fixed[:16] + fixed[22:60], legacy[:16] + legacy[22:60])
+            self.assertEqual(fixed, backup.read_bytes())
+            archive = backup.parent / "identity-originals" / (ei.fingerprint(legacy) + ".bin")
+            self.assertEqual(archive.read_bytes(), legacy)
+            self.assertEqual(run("update"), "preserved")
+            self.assertEqual(live.read_bytes(), fixed)
+
+        live.write_bytes(legacy)
+        self.assertIn("IDENTITY MISMATCH", run("staged", success=False))
+        self.assertEqual(backup.read_bytes(), fixed)
+        self.assertEqual(run("update"), "restored_from_backup")
+        self.assertEqual(live.read_bytes(), fixed)
+        live.write_bytes(legacy)
+        backup.write_bytes(ei.generate_identity())
+        self.assertEqual(run("update"), "repaired_mac")
+        self.assertEqual(live.read_bytes()[8:16], original[8:16])
+
+        backup.unlink()
+        for raw in (legacy[:12], legacy[:-1] + bytes([legacy[-1] ^ 1])):
+            live.write_bytes(raw)
+            self.assertIn("Refusing to silently rotate", run(success=False))
+            self.assertEqual(run("update"), "deferred")
+            self.assertEqual(live.read_bytes(), raw)
+            self.assertFalse(backup.exists())
+        backup.write_bytes(legacy)
+        live.unlink()
+        self.assertEqual(run("update"), "repaired_mac")
+        self.assertEqual(live.read_bytes()[8:16], original[8:16])
+
+    def test_pitfall170_secure_token_hmac_heal_and_boot_auto_heal(self):
+        """Run pure #170 fixtures and check the daemon uses the guarded entry points."""
         ota_src = OTA_SWIFT.read_text(encoding="utf-8")
         for token in (
             "func deriveKeyStoreDeviceKey(",
@@ -387,26 +482,33 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             "Refusing to modify SecureToken on encrypted/FileVault volume",
             "writeIdentityAutoHealedMarker(",
         ):
-            self.assertIn(token, ota_src, f"elden-ota.swift missing Pitfall #168 token: {token}")
+            self.assertIn(token, ota_src, f"elden-ota.swift missing Pitfall #170 token: {token}")
 
         refreshd_src = (REPO_ROOT / "tools/EldenStatus/elden-refreshd.swift").read_text(encoding="utf-8")
         for token in (
             "func scheduleBootSelfHealIfNeeded()",
             'runBootHealOta(["ensure-identity"])',
-            'runBootHealOta(["heal-secure-token"])',
+            'runBootHealOta(["boot-secure-token"]) == 75',
+            'runBootHealOta(["verify-secure-token"]) == 75',
+            "process.terminationStatus",
         ):
-            self.assertIn(token, refreshd_src, f"elden-refreshd.swift missing Pitfall #168 token: {token}")
+            self.assertIn(token, refreshd_src, f"elden-refreshd.swift missing Pitfall #170 token: {token}")
 
         scanner_src = (REPO_ROOT / "tools/EldenToolbox/ToolboxScanner.swift").read_text(encoding="utf-8")
         self.assertIn("func isIdentityAutoHealedThisBoot(", scanner_src)
 
+        self.assertNotIn('"AuthenticationAuthority", ";DisabledTags;SecureToken"', ota_src)
+        self.assertNotIn("orphan_bound_token", ota_src)
         r = subprocess.run([str(self._bin), "--self-test-secure-token"], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, f"--self-test-secure-token failed: {r.stderr}")
-        self.assertIn("HMAC self-test OK", r.stdout)
-        self.assertIn("Inspection and backup guards OK", r.stdout)
-        bad = subprocess.run([str(self._bin), "heal-secure-token", "--dryrun"], capture_output=True, text=True)
-        self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("heal-secure-token [--dry-run]", bad.stderr)
+        self.assertEqual(r.returncode, 0, f"--self-test-secure-token failed: {r.stdout} {r.stderr}")
+        for result in (
+            "HMAC self-test OK",
+            "inspection failures blocked",
+            "pending login and same-user Volume Owner verified",
+            "partial cleanup stopped at every failed step",
+            "boot and identity replay checks OK",
+        ):
+            self.assertIn(result, r.stdout)
 
 
 if __name__ == "__main__":

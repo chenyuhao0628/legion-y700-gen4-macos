@@ -187,26 +187,6 @@ enum PadPackLoader {
         let safeMode: Bool?
     }
 
-    private struct MinimalManifest: Decodable {
-        let id: String
-        let kind: String?
-        let slot: String?
-        let payload: String?
-    }
-
-    private static func safePayloadURL(in dir: URL, relative: String) -> URL? {
-        let trimmed = relative.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"), !trimmed.contains("\\"), !trimmed.contains("\0") else {
-            return nil
-        }
-        let segs = trimmed.split(separator: "/", omittingEmptySubsequences: false)
-        guard !segs.contains(".."), !segs.contains("") else { return nil }
-        let base = dir.standardizedFileURL.resolvingSymlinksInPath()
-        let cand = base.appendingPathComponent(trimmed).standardizedFileURL.resolvingSymlinksInPath()
-        let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
-        return cand.path.hasPrefix(prefix) ? cand : nil
-    }
-
     static func load(
         builtinDir: URL? = nil,
         adminDir: URL = URL(fileURLWithPath: "/Library/Application Support/Elden/Plugins", isDirectory: true),
@@ -241,24 +221,16 @@ enum PadPackLoader {
         var resolvedGestures = TrackpadGesturesSpec.defaultGestures
         let decoder = JSONDecoder()
 
-        for (root, isBuiltin) in [(resolvedBuiltin, true), (adminDir, false), (resolvedUser, false)] {
-            guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
-            for dir in items {
-                guard let mData = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
-                      let m = try? decoder.decode(MinimalManifest.self, from: mData),
-                      let payload = m.payload,
-                      let pURL = safePayloadURL(in: dir, relative: payload),
-                      let pData = try? Data(contentsOf: pURL) else { continue }
-                if !isBuiltin && m.id.hasPrefix("org.elden.builtin.") { continue }
-                if m.kind == "theme_pack" && m.slot == "trackpad.theme" && m.id == targetThemeId {
-                    if let decoded = try? decoder.decode(TrackpadThemeSpec.self, from: pData) {
-                        resolvedTheme = decoded
-                    }
-                } else if m.kind == "layout_pack" && m.slot == "trackpad.gestures" && m.id == targetGestureId {
-                    if let decoded = try? decoder.decode(TrackpadGesturesSpec.self, from: pData) {
-                        resolvedGestures = decoded
-                    }
-                }
+        let packs = EldenPluginDiscovery.enabledPacks(builtinDir: resolvedBuiltin, adminDir: adminDir, userDir: resolvedUser)
+        for pack in packs where pack.id == targetThemeId || pack.id == targetGestureId {
+            guard let url = pack.payloadURL, let data = try? Data(contentsOf: url) else { continue }
+            if pack.manifest.parsedSlot == .trackpadTheme && pack.id == targetThemeId,
+               let theme = try? decoder.decode(TrackpadThemeSpec.self, from: data) {
+                resolvedTheme = theme
+            }
+            if pack.manifest.parsedSlot == .trackpadGestures && pack.id == targetGestureId,
+               let gestures = try? decoder.decode(TrackpadGesturesSpec.self, from: data) {
+                resolvedGestures = gestures
             }
         }
         return (resolvedTheme, resolvedGestures)
@@ -494,6 +466,21 @@ func padCanPostEvents(requestIfNeeded: Bool,
     return requestIfNeeded && (request() || check())
 }
 
+let padKnownHostBundleIDs = ["org.elden.EldenCenter", "org.elden.EldenStatus"]
+
+// Host identity differs between the unified microkernel (EldenCenter.app) and the legacy
+// standalone menu-bar app (EldenStatus.app). Hosted workers already watch their initial parent
+// pid (including SIGKILL), so compare against initialPpid when spawned directly and only fall
+// back to bundle-id lookup when launched detached via NSWorkspace (initialPpid == 1).
+func padHostIsAlive(initialPpid: pid_t,
+                    currentPpid: pid_t,
+                    hasRunningHostBundle: ([String]) -> Bool) -> Bool {
+    if initialPpid > 1 {
+        return currentPpid == initialPpid
+    }
+    return hasRunningHostBundle(padKnownHostBundleIDs)
+}
+
 struct PadExternalEDID: Equatable {
     let vendor: UInt32
     let model: UInt32
@@ -573,16 +560,6 @@ func padResolveExternalDisplay(iomfbUUID: String,
     let serialMatches = modelMatches.filter { $0.serial == expected.serial }
     guard serialMatches.count == 1 else { return nil }
     return serialMatches[0].isAsleep ? nil : serialMatches[0].id
-}
-
-let padHostBundleIdentifiers = ["org.elden.EldenCenter", "org.elden.EldenStatus"]
-
-func padHostIsRunning(
-    hasRunningBundle: (String) -> Bool = {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
-    }
-) -> Bool {
-    padHostBundleIdentifiers.contains(where: hasRunningBundle)
 }
 
 enum PadDesktopMirrorAction: Equatable {
@@ -804,11 +781,11 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     private var device: IOHIDDevice?
     private var manager: IOHIDManager?
     private var parentDeathSource: DispatchSourceProcess?
+    private var initialPpid: pid_t = 1
     private let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity:64)
     private var gesture = PadGesture()
     private var timer: Timer?
     private var holdTimer: Timer?
-    private var hasContact = false
     private var surface = PadSurface(size: .zero, rotation: 0)
     private var unrotatedPanelSize: CGSize?
     private var bounds = CGRect.zero
@@ -835,8 +812,9 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n:Notification) {
         // XNU AMP 2P+6E placement: elevate HID forwarding thread QoS without hard-pinning onto 2 Prime cores.
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
-        // If spawned as a hosted worker under EldenStatus, immediately release HID seize and exit on host death (even SIGKILL).
+        // If spawned as a hosted worker under EldenCenter/EldenStatus, immediately release HID seize and exit on host death (even SIGKILL).
         let ppid = getppid()
+        initialPpid = ppid
         if ppid > 1 {
             let src = DispatchSource.makeProcessSource(identifier: ppid, eventMask: .exit, queue: .main)
             src.setEventHandler { [weak self] in
@@ -889,10 +867,6 @@ final class PadDriver: NSObject, NSApplicationDelegate {
                                      userInfo: nil, repeats: true)
         // An external mouse may be used for the entire desktop session.
         if desktop { return }
-        // Never keep a panel that isn't delivering contact reports.
-        DispatchQueue.main.asyncAfter(deadline:.now()+12) { [weak self] in
-            if self?.hasContact == false {self?.stop()}
-        }
         NSCursor.setHiddenUntilMouseMoves(false)
         if panelOnly { move(CGPoint(x: bounds.midX, y: bounds.midY)) }
     }
@@ -902,9 +876,15 @@ final class PadDriver: NSObject, NSApplicationDelegate {
             CGDisplayIsInMirrorSet(panel) == 0 && NSScreen.screens.count == 1
     }
 
+    private var hostRunning: Bool {
+        padHostIsAlive(initialPpid: initialPpid, currentPpid: getppid()) { bundleIDs in
+            bundleIDs.contains { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
+        }
+    }
+
     @objc private func checkSession(_ timer: Timer) {
         guard allowed(),
-              padHostIsRunning(),
+              hostRunning,
               !desktop || refreshDesktop() else {
             stop()
             return
@@ -1094,7 +1074,6 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     func report(_ p: UnsafePointer<UInt8>, n: Int) {
         guard device != nil && !externalOnly else { return }
         let sample = surface.sample(UnsafeBufferPointer(start: p, count: n))
-        if sample.ids != 0 { hasContact = true }
         post(gesture.frame(sample.center, ids: sample.ids, now: ProcessInfo.processInfo.systemUptime,
                            cancel: sample.cancel, span: sample.span, natural: natural,
                            pointerScale: pointerScale, scrollScale: scrollScale,
@@ -1132,34 +1111,39 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     }
 }
 
-if CommandLine.arguments.contains("--probe-permissions") ||
-   CommandLine.arguments.contains("--probe-permissions-file") {
-    let ax = AXIsProcessTrusted()
-    let post = CGPreflightPostEventAccess()
-    let payload = "{\"bundleId\":\"org.elden.EldenPad\",\"axTrusted\":\(ax),\"postEvent\":\(post)}\n"
-    if let idx = CommandLine.arguments.firstIndex(of: "--probe-permissions-file"),
-       idx + 1 < CommandLine.arguments.count {
-        try? payload.write(toFile: CommandLine.arguments[idx + 1], atomically: true, encoding: .utf8)
-    } else {
-        print(payload, terminator: "")
-    }
-    exit(0)
-}
+@main
+struct EldenPadApp {
+    @MainActor static func main() {
+        if CommandLine.arguments.contains("--probe-permissions") ||
+           CommandLine.arguments.contains("--probe-permissions-file") {
+            let ax = AXIsProcessTrusted()
+            let post = CGPreflightPostEventAccess()
+            let payload = "{\"bundleId\":\"org.elden.EldenPad\",\"axTrusted\":\(ax),\"postEvent\":\(post)}\n"
+            if let idx = CommandLine.arguments.firstIndex(of: "--probe-permissions-file"),
+               idx + 1 < CommandLine.arguments.count {
+                try? payload.write(toFile: CommandLine.arguments[idx + 1], atomically: true, encoding: .utf8)
+            } else {
+                print(payload, terminator: "")
+            }
+            exit(0)
+        }
 
-if CommandLine.arguments.contains("--request-accessibility-only") {
-    if !CGPreflightPostEventAccess() {
-        _ = CGRequestPostEventAccess()
-    }
-    if !AXIsProcessTrusted() {
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-    }
-    usleep(250_000)
-    exit(0)
-}
+        if CommandLine.arguments.contains("--request-accessibility-only") {
+            if !CGPreflightPostEventAccess() {
+                _ = CGRequestPostEventAccess()
+            }
+            if !AXIsProcessTrusted() {
+                let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            }
+            usleep(250_000)
+            exit(0)
+        }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let driver = PadDriver()
-app.delegate=driver
-app.run()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let driver = PadDriver()
+        app.delegate=driver
+        app.run()
+    }
+}

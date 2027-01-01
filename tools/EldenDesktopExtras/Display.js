@@ -4,7 +4,10 @@ ObjC.import("CoreGraphics")
 ObjC.import("ColorSync")
 ObjC.bindFunction("CGDisplayCreateUUIDFromDisplayID", ["id", ["unsigned int"]])
 
-var folder = ObjC.unwrap($.NSHomeDirectory()) + "/Library/Application Support/EldenDesktopExtras/profiles/"
+var panelRole = typeof eldenRole === "undefined" ? "" : eldenRole
+var resourceHome = panelRole ? ObjC.unwrap($.NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent) + "/"
+    : ObjC.unwrap($.NSHomeDirectory()) + "/Library/Application Support/EldenDesktopExtras/"
+var folder = resourceHome + "profiles/"
 var original = null
 var modes = [
     ["标准 P3", "Standard-P3"],
@@ -17,7 +20,7 @@ var modes = [
 var win, actions, statusLine, lightLine, lightTask, lightPipe
 var smartButton, ambientLine, smartOn = false, lightAction, notice = ""
 var frontSwitch, frontLine, levels = [], frontLevel = 1, frontEnabled = false
-var toneTool = ObjC.unwrap($.NSHomeDirectory()) + "/Library/Application Support/EldenDesktopExtras/tone.sh"
+var toneTool = resourceHome + "tone.sh"
 var profiles = []
 var pending = -1, timer = null, deadline = 0
 
@@ -421,7 +424,7 @@ function chooseLayout(sender) {
             guard.launchPath = "/usr/bin/osascript"
             guard.standardOutput = $.NSFileHandle.fileHandleWithNullDevice
             guard.standardError = $.NSFileHandle.fileHandleWithNullDevice
-            guard.arguments = ["-l","JavaScript",layoutHome()+"guard.js",String(state.panel),String(state.display),mode,token,JSON.stringify(lastDesktop || null)]
+            guard.arguments = ["-l","JavaScript",resourceHome+"guard.js",String(state.panel),String(state.display),mode,token,JSON.stringify(lastDesktop || null)]
             guard.launch
             if (!guard.isRunning) throw Error("未能启动自动恢复")
             layoutTrial = {mode:mode,display:state.display,token:token,guard:guard,expiry:Date.now()+15000}
@@ -446,12 +449,33 @@ function layoutTick() {
 }
 
 function createPanel() {
-    win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0,0,430,646),7,2,false)
+    var height = {display:261, color:223, tone:196}[panelRole] || 646
+    win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0,0,430,height),7,2,false)
     win.releasedWhenClosed = false
-    win.title = "Y700 显示"
+    win.title = {display:"外接显示", color:"内屏色彩", tone:"智能原彩"}[panelRole] || "Y700 显示"
     win.titlebarAppearsTransparent = true
     glassWindow(win,18)
     var parent = win.contentView
+    if (!panelRole || panelRole === "color") colorControls(parent)
+    if (!panelRole || panelRole === "tone") lightingControls(parent)
+    if (panelRole === "color") return moveControls(parent,-170)
+    if (panelRole === "tone") return
+    if (!panelRole) moveControls(parent,160)
+    externalControls(parent)
+    moveControls(parent,96)
+    layoutRow(parent)
+}
+
+function moveControls(parent, offset) {
+    var views = parent.subviews
+    for (var i=1; i<views.count; i++) {
+        var view = views.objectAtIndex(i)
+        var point = view.frame.origin
+        view.setFrameOrigin($.NSMakePoint(point.x,point.y+offset))
+    }
+}
+
+function colorControls(parent) {
     label(17,347,108,26,18,true).stringValue = "色彩模式"
     statusLine = label(122,349,292,21,13,false)
     statusLine.alignment = 1
@@ -473,6 +497,9 @@ function createPanel() {
         button.tag = i
         tiles.push({plate:plate,icon:icon,check:check,button:button})
     })
+}
+
+function lightingControls(parent) {
     frontRow(parent)
     var footer = roundedBox($.NSMakeRect(16,15,398,74),15,rgba(0.65,0.8,1,0.09))
     parent.addSubview(footer)
@@ -493,19 +520,7 @@ function createPanel() {
     symbol("slider.horizontal.3",357,41,22,rgba(0.83,0.91,1,1))
     var settingsButton = hit("显示器设置","settings:",settings.frame)
     settingsButton.toolTip = "显示器设置"
-    var views = parent.subviews
-    for (var i=1; i<views.count; i++) {
-        var view = views.objectAtIndex(i)
-        var point = view.frame.origin
-        view.setFrameOrigin($.NSMakePoint(point.x,point.y+160))
-    }
-    externalControls(parent)
-    for (var j=1; j<parent.subviews.count; j++) {
-        var child = parent.subviews.objectAtIndex(j)
-        var origin = child.frame.origin
-        child.setFrameOrigin($.NSMakePoint(origin.x,origin.y+96))
-    }
-    layoutRow(parent)
+
 }
 
 function check() {
@@ -549,9 +564,12 @@ function selectMode(sender) {
 }
 
 function refresh() {
-    updateExternal()
-    if (pending < 0) show(currentIndex())
-    if (!lightTask) readLighting("status")
+    if (!panelRole || panelRole === "display") {
+        updateExternal()
+        layoutRefresh()
+    }
+    if ((!panelRole || panelRole === "color") && pending < 0) show(currentIndex())
+    if ((!panelRole || panelRole === "tone") && !lightTask) readLighting("status")
 }
 
 function toggleTone() {
@@ -616,7 +634,8 @@ ObjC.registerSubclass({
 
         "chooseLayout:":method(chooseLayout),
         "tickLayout:":method(layoutTick),
-        "screenChanged:":method(function(){ updateExternal(); layoutRefresh(); refresh() }),
+        "screenChanged:":method(refresh),
+        "reopen:":method(reopen),
         "switchMode:":method(selectMode),
         "check:":method(check),
         "active:":method(refresh),
@@ -642,18 +661,22 @@ ObjC.registerSubclass({
 function run() {
     var app = $.NSApplication.sharedApplication
     actions = $.Y700ColorActions.alloc.init
-    if (innerScreen()) displayUUID()
+    if ((!panelRole || panelRole === "color") && innerScreen()) displayUUID()
+    if (panelRole) $.NSDistributedNotificationCenter.defaultCenter.addObserverSelectorNameObject(
+        actions,"reopen:",$("org.elden.desktop.reopen."+panelRole),$())
     createPanel()
     var center = $.NSNotificationCenter.defaultCenter
     center.addObserverSelectorNameObject(actions, "closeWindow:", $.NSWindowWillCloseNotification, win)
     center.addObserverSelectorNameObject(actions, "active:", $.NSWindowDidBecomeKeyNotification, win)
     center.addObserverSelectorNameObject(actions, "screenChanged:", $.NSApplicationDidChangeScreenParametersNotification, null)
-    layoutTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(1,actions,"tickLayout:",null,true)
+    if (!panelRole || panelRole === "display")
+        layoutTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(1,actions,"tickLayout:",null,true)
     win.center
     win.makeKeyAndOrderFront(null)
     app.activateIgnoringOtherApps(true)
     refresh()
-    $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(20, actions, "poll:", null, true)
+    if (!panelRole || panelRole === "tone")
+        $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(20, actions, "poll:", null, true)
 }
 
 function reopen() { win.makeKeyAndOrderFront(null) }

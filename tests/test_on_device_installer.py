@@ -1634,7 +1634,7 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         self.assertEqual(ENG.userdata_gib_for_layout("macos", 1024), 1)
 
         # 2. DEFAULT_RELEASE_URL targets latest release & write_gki_v4_boot passes PREP inspector
-        self.assertIn("v1.1.1-elden", BLD.DEFAULT_RELEASE_URL)
+        self.assertIn("v1.1.3-elden", BLD.DEFAULT_RELEASE_URL)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_img = bytearray(8192)
@@ -3429,6 +3429,45 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         self.assertIn("Slot %c was not marked successful", ui_src)
         self.assertIn('jstr(m, "slot")', ui_src)
         self.assertIn('jstr(m, "recovery_hint")', ui_src)
+
+    def test_update_repairs_legacy_mac_and_preserves_unrecoverable_identity(self) -> None:
+        with _OnDeviceE2EHarness() as h:
+            def run(mode, name):
+                cfg = h.make_cfg(mode, name)
+                cfg.layout = "macos"
+                result = ENG.run_on_device_install(cfg, ops=h.make_ops(cfg))
+                self.assertTrue(result["ok"])
+                return result["identity_action"]
+
+            self.assertEqual(run("install", "initial"), "generated")
+            live = h.esp_dir / ENG.IDENTITY_REL
+            backup = h.esp_dir / ENG.IDENTITY_BACKUP_REL
+            original = live.read_bytes()
+            body = original[:16] + ENG.ei.PLACEHOLDER_WIFI_MAC + original[22:60]
+            legacy = body + struct.pack("<I", zlib.crc32(body))
+            live.write_bytes(legacy)
+            backup.unlink()
+            self.assertEqual(run("update", "legacy"), "repaired_mac")
+            fixed = live.read_bytes()
+            ENG.ei.unpack_identity(fixed)
+            self.assertEqual((fixed[:16], fixed[22:60]), (legacy[:16], legacy[22:60]))
+            self.assertEqual(backup.read_bytes(), fixed)
+            archive = backup.parent / "identity-originals" / (ENG.ei.fingerprint(legacy) + ".bin")
+            self.assertEqual(archive.read_bytes(), legacy)
+            self.assertEqual(run("update", "retry"), "preserved")
+            self.assertEqual(live.read_bytes(), fixed)
+            live.write_bytes(legacy)
+            self.assertEqual(run("update", "restore"), "restored_from_backup")
+            self.assertEqual(live.read_bytes(), fixed)
+
+            corrupt = legacy[:-1] + bytes([legacy[-1] ^ 1])
+            live.write_bytes(corrupt)
+            backup.unlink()
+            self.assertEqual(run("update", "invalid"), "deferred")
+            self.assertEqual(live.read_bytes(), corrupt)
+            self.assertFalse(backup.exists())
+            self.assertEqual(run("reinstall-macos", "reinstall"), "deferred")
+            self.assertEqual(live.read_bytes(), corrupt)
 
     def test_pitfall158_on_device_identity_generation_preservation_and_builder_staging(self) -> None:
         """Pitfall #158: builder bundles elden_identity.py; on-device install generates DRID v2

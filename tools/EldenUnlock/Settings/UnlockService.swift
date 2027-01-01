@@ -49,6 +49,9 @@ struct Reply: Decodable, Sendable {
         case "vault_corrupt": return "无法读取解锁配置，已停止更改。"
         case "save_failed": return "保存失败，原设置未更改。"
         case "unknown_command": return "请更新平板的 EldenUnlock 服务。"
+        case "unlock_not_installed": return "尚未安装触控锁屏系统组件，请在 EldenCenter 的「组件与自启」页安装「EldenUnlock 触控锁屏」。"
+        case "daemon_not_registered": return "解锁后台服务尚未注册，请到「组件与自启」页选择「开启解锁服务」或「修复…」。"
+        case "daemon_not_running": return "解锁后台服务（elden-unlockd）当前未运行，请检查「系统设置 → 通用 → 登录项与扩展」或在 EldenCenter 中开启后台服务后刷新。"
         default: return "无法确认解锁服务状态，请刷新后重试。"
         }
     }
@@ -88,6 +91,13 @@ final class EnrollmentRequest: @unchecked Sendable {
 }
 
 enum UnlockService {
+    static func classifyConnectFailure(errnoValue: Int32, pluginInstalled: Bool, daemonPlistExists: Bool) -> String? {
+        guard errnoValue == ENOENT || errnoValue == ECONNREFUSED else { return nil }
+        if !pluginInstalled { return "unlock_not_installed" }
+        if !daemonPlistExists { return "daemon_not_registered" }
+        return "daemon_not_running"
+    }
+
     // Use the existing system daemon. Never pass credentials to a shell or argv.
     static func send(_ command: String, secret: String = "", password: String = "", scope: String = "", session: String = "",
                      enrollment: EnrollmentRequest? = nil) -> Reply {
@@ -112,8 +122,18 @@ enum UnlockService {
         let result = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, size) }
         }
+        if result != 0 {
+            let err = errno
+            let fm = FileManager.default
+            let code = classifyConnectFailure(
+                errnoValue: err,
+                pluginInstalled: fm.fileExists(atPath: "/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle"),
+                daemonPlistExists: fm.fileExists(atPath: "/Library/LaunchDaemons/org.elden.unlockd.plist")
+            )
+            return Reply(ok: false, error: code)
+        }
         var uid = uid_t.max, gid = gid_t.max
-        guard result == 0, getpeereid(fd, &uid, &gid) == 0, uid == 0 else { return failed }
+        guard getpeereid(fd, &uid, &gid) == 0, uid == 0 else { return failed }
         if enrollment?.attach(fd) == false { return Reply(ok:false,error:"face_cancel") }
         defer { enrollment?.detach() }
         var body = ["cmd":command]
