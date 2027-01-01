@@ -1,0 +1,13 @@
+{
+  "id": "com.elden.example.rotation-blur-transition",
+  "name": "旋转模糊过渡（实验性）",
+  "version": "1.0.0",
+  "author": "Elden Community",
+  "description": "屏幕方向切换时显示 0.45s 全屏模糊遮罩过渡（ScreenCaptureKit 单帧截图 + 纯 CPU 降采样）。需要屏幕录制权限；默认不随仓库启用，安装后请在插件管理中批准开启。",
+  "entrypoint": "rotation-blur-transition",
+  "capabilities": [
+    "ui.card"
+  ],
+  "min_host_version": "2.4.0",
+  "ui_placement": "plugins_page"
+}
