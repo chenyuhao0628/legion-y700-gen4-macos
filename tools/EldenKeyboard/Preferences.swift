@@ -161,6 +161,7 @@ struct Preferences: Codable, Equatable {
         ("声音", "按键音", "speaker.wave.2"),
         ("振动", "触感反馈", "waveform"),
         ("自动弹", "聚焦自动显示", "sparkles"),
+        ("切换避让", "窗口避让模式", WindowAvoidanceTool.symbol),
         ("原生中文", "全拼原生输入法", "character.textbox"),
         ("数字行", "全拼数字行", "number"),
         ("切换全键盘风格", "全键盘居中 / 标准", "keyboard"),
@@ -234,6 +235,7 @@ struct Preferences: Codable, Equatable {
         topLayoutsID,
         Shortcut.voice.id,
         "快捷键",
+        WindowAvoidanceTool.id,
         "收起",
         "授权",
     ]
@@ -258,6 +260,7 @@ struct Preferences: Codable, Equatable {
             if let right = topRightEntries { return right.filter { valid.contains($0) } }
             var list = [String]()
             if showsAccessBadge { list.append("授权") }
+            if effectiveWindowAvoidanceButton { list.append(WindowAvoidanceTool.id) }
             if self[showsTool: "收起"] { list.append("收起") }
             return list
         }
@@ -295,6 +298,8 @@ struct Preferences: Codable, Equatable {
         let anywhere = left.contains(id) || right.contains(id)
         if id == "授权" {
             showsAccessBadge = anywhere
+        } else if id == WindowAvoidanceTool.id {
+            effectiveWindowAvoidanceButton = anywhere
         } else if id != Self.topLayoutsID {
             self[showsTool: id] = anywhere
         }
@@ -318,6 +323,7 @@ struct Preferences: Codable, Equatable {
         case Self.topLayoutsID: return "布局快速切换"
         case Shortcut.voice.id: return voiceButtonTitle + "（语音）"
         case "快捷键": return "快捷键面板"
+        case WindowAvoidanceTool.id: return WindowAvoidanceTool.id
         case "收起": return "收起键盘"
         case "授权": return "未授权提醒锁图标"
         default: return id
@@ -333,6 +339,7 @@ struct Preferences: Codable, Equatable {
         ("表情", "表情", true),
         (Shortcut.voice.id, "按住说（语音）", false),
         ("切换全拼尺寸", "小/大尺寸切换", false),
+        (WindowAvoidanceTool.id, WindowAvoidanceTool.id, false),
         ("快捷键", "快捷键", false),
         ("收起", "收起键盘", false),
         ("复制", "复制", false),
@@ -554,6 +561,9 @@ struct Preferences: Codable, Equatable {
     var symbolStyle: SymbolPanelStyle?
     var selectionStyle: SelectionPadStyle?
     var showAccessBadge: Bool?
+    var windowAvoidance: WindowAvoidanceMode?
+    var windowAvoidanceButton: Bool?
+    var expandWindowOnHide: Bool?
     var effectiveFullStyle: FullKeyboardStyle {
         get { fullStyle ?? .standard }
         set { fullStyle = newValue }
@@ -573,6 +583,18 @@ struct Preferences: Codable, Equatable {
     var showsAccessBadge: Bool {
         get { showAccessBadge == true }
         set { showAccessBadge = newValue }
+    }
+    var effectiveWindowAvoidance: WindowAvoidanceMode {
+        get { windowAvoidance ?? .off }
+        set { windowAvoidance = newValue }
+    }
+    var effectiveWindowAvoidanceButton: Bool {
+        get { windowAvoidanceButton ?? (effectiveWindowAvoidance != .off) }
+        set { windowAvoidanceButton = newValue }
+    }
+    var effectiveExpandWindowOnHide: Bool {
+        get { expandWindowOnHide ?? true }
+        set { expandWindowOnHide = newValue }
     }
     // Keep number/symbol pages distinct for each originating keyboard.
     var geometryBase: String { (split ? "split." : "single.") + activeLetters.rawValue }
@@ -692,6 +714,7 @@ struct Preferences: Codable, Equatable {
     @Published var secure = false
     @Published var needsAccess = false
     @Published var touchCompact = false
+    @Published var windowFitted = false
     @Published var commitHint: String?
     @Published var fn = false
     @Published var size = ""
@@ -976,7 +999,7 @@ struct TopStrip: View {
         "粘贴": "doc.on.clipboard", "全选": "text.badge.checkmark", "撤销": "arrow.uturn.backward",
         "重做": "arrow.uturn.forward", "关闭标签": "xmark.rectangle", "剪切": "scissors", "滑行": "scribble", "设置": "gearshape",
         "收起": "keyboard.chevron.compact.down", "授权": "lock.open", "取消": "xmark.circle", "声音": "speaker.wave.2",
-        "振动": "waveform",
+        "振动": "waveform", WindowAvoidanceTool.id: WindowAvoidanceTool.symbol,
     ]
     @ViewBuilder func tool(_ id: String) -> some View {
         let p = model.prefs
@@ -986,6 +1009,7 @@ struct TopStrip: View {
         let active =
             model.panel == id || (id == "Fn" && model.fn) || (id == "滑行" && p.glide && model.canGlide)
             || (id == "声音" && p.sounds) || (id == "振动" && p.haptics)
+            || (id == WindowAvoidanceTool.id && model.windowFitted)
         if let item = p.shortcuts.first(where: { $0.id == id }) {
             ShortcutButton(model: model, shortcut: item) {
                 Text(item.name).font(.system(size: 14, weight: .medium)).padding(.horizontal, 5)
@@ -1006,7 +1030,11 @@ struct TopStrip: View {
                 .foregroundStyle(active || id == "授权" ? Color.accentColor : ink)
                 .background(active ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 9))
                 .contentShape(Rectangle())
-            }.help(id == "模式" ? "切换系统输入源 · " + model.sourceName : id).accessibilityLabel(title)
+            }.help(
+                id == "模式" ? "切换系统输入源 · " + model.sourceName
+                    : id == WindowAvoidanceTool.id ? (model.windowFitted ? "恢复前台窗口" : "将前台窗口适配到键盘上方")
+                    : id
+            ).accessibilityLabel(title)
                 .disabled(
                     (id == "滑行" && !model.canGlide) || (id == "简繁" && model.mode != .pinyin)
                         || (id == "Fn" && model.board != .full))
@@ -1101,6 +1129,8 @@ struct TopStrip: View {
             }.help("打开组合快捷键")
         case "授权":
             if model.needsAccess { tool("授权") }
+        case WindowAvoidanceTool.id:
+            if model.previewText == nil { tool(WindowAvoidanceTool.id) }
         case "收起":
             if model.previewText == nil { tool("收起") }
         default:
@@ -1120,6 +1150,10 @@ struct TopStrip: View {
             morePill("振动", symbol: "waveform", active: model.prefs.haptics) { model.action?("振动") }
         case "自动弹":
             morePill("自动弹", symbol: "sparkles", active: model.prefs.auto) { model.action?("自动弹") }
+        case "切换避让":
+            morePill("避让:" + model.prefs.effectiveWindowAvoidance.rawValue,
+                     symbol: WindowAvoidanceTool.symbol,
+                     active: model.prefs.effectiveWindowAvoidance != .off) { model.action?("切换避让") }
         case "原生中文":
             morePill("原生中", symbol: "character.textbox", active: !model.prefs.usesBuiltinPinyin) {
                 model.action?("原生中文")
@@ -1325,9 +1359,18 @@ struct TopStrip: View {
                         topEntry(id)
                     }
                 }
-            } else if !model.prefs.effectiveCustomTopBar || model.prefs[showsTool: "收起"] {
-                Divider().frame(height: 18)
-                tool("收起")
+            } else {
+                if !model.prefs.effectiveCustomTopBar && !model.secure && model.raw.isEmpty
+                    && model.strip == .normal && model.panel != "快捷键"
+                    && model.prefs.effectiveWindowAvoidanceButton
+                {
+                    Divider().frame(height: 18)
+                    tool(WindowAvoidanceTool.id)
+                }
+                if !model.prefs.effectiveCustomTopBar || model.prefs[showsTool: "收起"] {
+                    Divider().frame(height: 18)
+                    tool("收起")
+                }
             }
         }.buttonStyle(.plain).foregroundStyle(ink).padding(.horizontal, 6)
             .animation(reduce ? nil : .easeOut(duration: 0.13), value: model.raw.isEmpty)
@@ -1527,6 +1570,15 @@ struct KeyboardSettings: View {
                         Button("重置默认皮肤与布局") {
                             model.resetPacksToDefault()
                         }
+                    }
+                    Section("窗口适配") {
+                        WindowAvoidanceInlinePreview(model: model)
+                        Picker("窗口自动避让键盘", selection: $model.prefs.effectiveWindowAvoidance) {
+                            ForEach(WindowAvoidanceMode.allCases, id: \.self) { Text($0.rawValue) }
+                        }
+                        Toggle("显示「适配窗口」顶栏按钮", isOn: $model.prefs.effectiveWindowAvoidanceButton)
+                        Toggle("收起键盘时自动充满屏幕", isOn: $model.prefs.effectiveExpandWindowOnHide)
+                            .disabled(model.prefs.effectiveWindowAvoidance == .off && !model.prefs.effectiveWindowAvoidanceButton)
                     }
                     Section("按键反馈与权限") {
                         Toggle("按键音", isOn: $model.prefs.sounds)
@@ -2084,7 +2136,9 @@ private struct ToolbarVisualPreview: View {
         "重做": "arrow.uturn.forward", "关闭标签": "xmark.rectangle", "剪切": "scissors", "滑行": "scribble",
         "设置": "gearshape", "声音": "speaker.wave.2", "振动": "waveform",
         "中/英": "globe", "切换全拼尺寸": "arrow.down.right.and.arrow.up.left",
-        Shortcut.voice.id: "mic.fill", "快捷键": "command", "收起": "keyboard.chevron.compact.down",
+        Shortcut.voice.id: "mic.fill",
+        WindowAvoidanceTool.id: WindowAvoidanceTool.symbol, "快捷键": "command",
+        "收起": "keyboard.chevron.compact.down",
     ]
 
     private func zoneBox<Content: View>(_ target: ToolbarEditZone, @ViewBuilder content: () -> Content) -> some View {
@@ -2133,6 +2187,8 @@ private struct ToolbarVisualPreview: View {
             Text("快捷键").font(.system(size: 10)).fixedSize()
         case "授权":
             Image(systemName: "lock.open").font(.system(size: 10)).foregroundStyle(Color.accentColor)
+        case WindowAvoidanceTool.id:
+            Image(systemName: WindowAvoidanceTool.symbol).font(.system(size: 10.5))
         case "收起":
             Image(systemName: "keyboard.chevron.compact.down").font(.system(size: 10.5))
         default:
@@ -2171,6 +2227,7 @@ private struct ToolbarVisualPreview: View {
                                     HStack(spacing: 3) {
                                         Image(systemName: model.prefs.moreSymbol(for: item.id)).font(.system(size: 9.5, weight: .medium))
                                         Text(item.id == "快捷栏设置" ? "快捷栏" :
+                                             item.id == "切换避让" ? "避让" :
                                              item.id == "切换全键盘风格" ? "风格" :
                                              item.id == "原生中文" ? "原生中" : item.id)
                                             .font(.system(size: 10, weight: .medium)).lineLimit(1)
@@ -2346,6 +2403,72 @@ private struct WritingGestureInlinePreview: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("触控手势与长按").font(.system(size: 13, weight: .semibold))
                 Text("滑行输入\(model.prefs.glide ? "已开启" : "已关闭") · 空格横滑移光标\(model.prefs.spaceCursor ? "已开启" : "已关闭") · 长按 \(Int((model.prefs.delay * 1000).rounded()))ms")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct WindowAvoidanceInlinePreview: View {
+    @ObservedObject var model: KeyboardState
+
+    var body: some View {
+        let p = model.prefs
+        let avoids = p.effectiveWindowAvoidance != .off
+        HStack(spacing: 12) {
+            ZStack(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.primary.opacity(0.06))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.8))
+                VStack(spacing: 2) {
+                    Rectangle().fill(Color.primary.opacity(0.15)).frame(height: 2.5)
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(Color.accentColor.opacity(avoids ? 0.25 : 0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 2.5)
+                                .strokeBorder(Color.accentColor.opacity(avoids ? 0.85 : 0.35), lineWidth: 0.9)
+                        )
+                        .overlay(
+                            Image(systemName: p.effectiveExpandWindowOnHide && avoids ? "arrow.up.and.down" : "macwindow")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                        )
+                        .frame(height: avoids ? 26 : 40)
+                    if avoids {
+                        RoundedRectangle(cornerRadius: 2.5)
+                            .fill(Color.primary.opacity(0.22))
+                            .frame(height: 15)
+                    }
+                }
+                .padding(3)
+                if !avoids {
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(Color.primary.opacity(0.32))
+                        .frame(height: 15)
+                        .padding(3)
+                }
+            }
+            .frame(width: 40, height: 54)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(avoids ? "自动避让：\(p.effectiveWindowAvoidance.rawValue)" : "自动避让已关闭")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(avoids ? .primary : .secondary)
+                    if avoids || p.effectiveWindowAvoidanceButton {
+                        Text(p.effectiveExpandWindowOnHide ? "收起充满屏幕" : "收起恢复原尺寸")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                Text(avoids
+                     ? "弹键盘时自动把前台窗口贴合到键盘上方，收起时自动还原；也可点顶栏按钮手动触发。"
+                     : p.effectiveWindowAvoidanceButton
+                       ? "不会自动缩放窗口，可随时点击顶栏「适配窗口」按钮一键把窗口贴合到键盘上方。"
+                       : "默认关闭，不自动缩放窗口；开启自动避让或显示顶栏按钮后即可启用。")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

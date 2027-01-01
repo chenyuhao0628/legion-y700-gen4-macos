@@ -388,6 +388,7 @@ struct TypingTests {
         checkPanelSizes()
         checkPlacements()
         checkOptInLayoutsAndToolbars()
+        checkWindowAvoidance()
         try checkSplit()
         try PackTests.run()
         checkNumberPad()
