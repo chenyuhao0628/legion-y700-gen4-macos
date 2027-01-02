@@ -44,7 +44,9 @@
 ### 3.2 读取 f2fs 超级块（只读）
 
 ```bash
-# /data 实际在 dm-15；dump.f2fs 是指向 fsck.f2fs 的符号链接，用 exec -a 指定程序名
+# 先确认 /data 的实际设备（本机为 /dev/block/dm-15，编号可能因机型/底包变化）：
+#   adb shell 'mount | grep " /data "'
+# dump.f2fs 是指向 fsck.f2fs 的符号链接，用 exec -a 指定程序名
 adb shell 'su -c "exec -a dump.f2fs /system/bin/fsck.f2fs -d 1 /dev/block/dm-15"' > dump.txt
 ```
 
@@ -52,9 +54,15 @@ adb shell 'su -c "exec -a dump.f2fs /system/bin/fsck.f2fs -d 1 /dev/block/dm-15"
 
 ### 3.3 先生成最终 GPT 布局（只生成文件，此时不要刷写）
 
-- 用仓库工具规划最终要刷写的 GPT 与 rawprogram XML；本机实测用 `scripts/elden_multiboot.py plan --preset android-macos --android-gib 112 --slot a`（参数与用法以脚本 `--help` 为准）。本机生成的布局在 `final_multiboot55/layout_summary.json`。
-- 从最终布局的 `layout_summary.json` 读取 userdata 的 `num_sectors`，作为下一步 `--part-blocks` 的值。`elden_multiboot.py plan` 的输出结构是 `by_name.userdata.num_sectors`（本机 `29361752`）；`elden_gpt_carve.py` 生成的 `layout_summary.json` 是顶层 `userdata.num_sectors`。两者即使都写 `--android-gib 112` 结果也不同（本机模拟：29,361,752 对 29,360,128），**不能互换**，必须用你最终要刷写的那份布局文件中的实际值；如果使用其它工具或版本，直接在最终 GPT/rawprogram XML 里核对 userdata 分区大小并记录下来。
+- 用仓库工具规划最终要刷写的 GPT 与 rawprogram XML。`plan` 必须带 `--gpt-main` 与 `--out-dir`（本机实测命令）：
+  ```bash
+  python3 scripts/elden_multiboot.py plan --preset android-macos --gpt-main <原厂gpt_main0.bin> --android-gib 112 --slot a --out-dir <plan_dir>
+  ```
+  本机生成的布局在 `final_multiboot55/layout_summary.json`；参数与用法以脚本 `--help` 为准。
+- 从最终布局的 `layout_summary.json` 读取 userdata 的 `num_sectors`，作为下一步 `--part-blocks` 的值。`elden_multiboot.py plan` 的输出结构是 `by_name.userdata.num_sectors`（本机 `29361752`）；`elden_gpt_carve.py` 生成的 `layout_summary.json` 是顶层 `userdata.num_sectors`。两者参数名不同：`plan` 用 `--android-gib`，`elden_gpt_carve.py` 用 `--userdata-gib`；即使目标同为 112 GiB 结果也不同（本机模拟：29,361,752 对 29,360,128），**不能互换**，必须用你最终要刷写的那份布局文件中的实际值；如果使用其它工具或版本，直接在最终 GPT/rawprogram XML 里核对 userdata 分区大小并记录下来。
 - 如果最终布局里 userdata 的实际 `num_sectors` 小于本机示例 `29361752`，缩容计算会按实际值缩小（工具已预留 slack 并保证 `new_block_count ≤ P`）；不要照抄本文示例数字。
+- **`stage` 会重新生成 GPT**：`scripts/elden_multiboot.py stage` 每次都会重新调用 `carve_multiboot_gpt()` 生成新的 GPT 与 `layout_summary.json`，不会复用 `elden_gpt_carve.py` 或前一步生成的布局。使用 `stage` 时，`--gpt-main`、`--preset`（或 `--os`）、`--android-gib`、`--shared-gib`、`--esp-mib`、`--slot` 必须与本节 `plan` 的参数**完全一致**（本机 256 GB 模拟：漏传 `--android-gib 112` 会按默认 64 GiB 重新切分，`userdata` 只有 16,778,840 个扇区，比缩容后的 `29,361,747` 块小约 48 GiB）。
+- **刷写前硬核对**：重读的 f2fs `block_count` 必须 ≤ `<staged_bundle>/layout_summary.json` 的 `by_name.userdata.num_sectors`（并核对 `segment_count_main` 与计算结果一致），否则不得刷写 GPT。若只想给 `boot_a` 打钩并保留本节 `plan` 的布局，改用 `hook-boot -o <output>`，不要再运行 `stage`。
 
 ### 3.4 计算并在 Android 内在线缩容（root）
 
@@ -100,7 +108,12 @@ adb reboot   # 重启后再次验证；并确认 /sdcard 数据、应用可正�
 
 - **boot_a**：用 `scripts/elden_multiboot.py hook-boot` 或 `stage`（`--esp-shim` + `--esp-fd` + `--stage0` + 原厂 `--android-boot` + `--avb-key`；`hook-boot` 子命令对应参数名是 `--android` 而不是 `--android-boot`）生成 `boot-elden-multiboot-signed.img`：Stage0 + BootShim/UEFI + 原厂 Android 内核，AOSP testkey 签名，`rollback_index=1738713600`。
 - **boot_a 验证**：`python3 scripts/elden-sign-boot.py verify <img>` → `signature_valid`、`payload_hash_valid` 为 true；`python3 scripts/elden_multiboot.py inspect-boot <img>` → `passed: true`。
-- **其余镜像**：准备多系统 bundle 中的 GPT、`esp.fat`、`macos_nvram.img`、`disk.sparse` + `disk-header.sparse` 与签名后的 boot 镜像；用仓库 `doctor --bundle <bundle> --require-user-payloads`（或 `stage` 流程中等价的 `doctor --require-user-payloads`）检查，确认所有必需的用户载荷与镜像齐全、通过；并对生成/使用的 `flash_gpt0_multiboot.xml`、`flash_stage2b_multiboot.xml`（以及若存在的 `flash_multiboot_esp_boot.xml`）用 `scripts/verify_release.py --xml` 校验。
+- **其余镜像**：准备多系统 bundle 中的 GPT、`esp.fat`、`macos_nvram.img`、`disk.sparse` + `disk-header.sparse` 与签名后的 boot 镜像。`stage` 没有 `--require-user-payloads` 参数（内部审计默认 `require_user_payloads=False`，不会检查缺失的 `disk.sparse`/`disk-header.sparse`）；把 sparse 镜像放入 `<bundle>` 后单独运行：
+  ```bash
+  python3 scripts/elden_multiboot.py doctor --bundle <bundle> --require-user-payloads
+  ```
+  确认所有必需的用户载荷与镜像齐全、通过。
+- **XML 校验**：用 `scripts/verify_release.py --xml <XML>` 校验时，`layout_summary.json` 需与 XML 同目录。`flash_gpt0_multiboot.xml` 必须加 `--custom-gpt`；`flash_stage2b_multiboot.xml` 与 `flash_multiboot_esp_boot.xml` 必须加 `--custom-gpt --allow-boot-a`（校验 slot B 时另加 `--gpt4 <gpt_main4.bin>`）。
 - 可选：自定义启动横幅（本机做法）——把 `erhai-esp.fd` 的 SEC 字符串 `Project Silicium for %a %a` 改为 `Project Silicium for Y700`（独立副本，原预编译包不改），再走上面 stage 流程；改完必须重新签名并验证；本机 boot_a sha256 `1ccb471d…1282aad`。
 
 ### 3.7 一次性统一 QDL 刷写（同一会话）
@@ -109,6 +122,7 @@ adb reboot   # 重启后再次验证；并确认 /sdcard 数据、应用可正�
 - 用**同一个 QDL 会话**刷写 GPT 与 stage2b 载荷（`flash_stage2b_multiboot.xml` 已包含 ESP、NVRAM、macOS sparse 镜像与 `boot_a`；以仓库实际生成的 XML 为准）：
 
   ```powershell
+  qdl.exe -n -s ufs loader.melf flash_gpt0_multiboot.xml flash_stage2b_multiboot.xml   # 先 dry-run 预演（不写入）
   qdl.exe -s ufs loader.melf flash_gpt0_multiboot.xml flash_stage2b_multiboot.xml
   ```
 
@@ -120,7 +134,7 @@ adb reboot   # 重启后再次验证；并确认 /sdcard 数据、应用可正�
 
 | 工具 | 位置 | 说明 |
 | --- | --- | --- |
-| `f2fs-resize`（源码） | `tools/DataKeep/f2fs-resize.c` | 调用 `F2FS_IOC_RESIZE_FS`（0x4008f510）；裸 syscall、无 libc；源自 `hackios-xnu-kernel/tools/android/f2fs-resize.c`，本包修改 `_start` 为全局汇编并调整编译选项以适配 `gcc-aarch64-linux-gnu` |
+| `f2fs-resize`（源码） | `tools/DataKeep/f2fs-resize.c` | 调用 `F2FS_IOC_RESIZE_FS`（0x4008f510）；裸 syscall、无 libc；面向 TB322FC/elden 的纯 `BSD-2-Clause-Patent` 独立实现（在线缩容思路参考 `hxnu-mainline-kernel` 的 `legacy-hackios`） |
 | 编译脚本 | `tools/DataKeep/build.sh` | `aarch64-linux-gnu-gcc -nostdlib -static -O2 -fno-builtin -fno-stack-protector` |
 | 计算/校验脚本 | `tools/DataKeep/f2fs_resize_calc.py` | 输入超级块字段（或 dump 文件）与最终布局的 userdata 分区块数，校验 `log_blocksize=12`/`log_blocks_per_seg=9`/`segs_per_sec=1` 与 section 对齐，输出 slack、新段数、ioctl 目标、缩容后 block_count，并校验 ≤ 分区 |
 | 设备自带 `dump.f2fs` | `/system/bin/dump.f2fs` → `fsck.f2fs` | 用 `exec -a dump.f2fs /system/bin/fsck.f2fs -d 1 /dev/block/dm-15` 读取超级块 |

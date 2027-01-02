@@ -58,6 +58,9 @@ def _fs_fields(part_blocks: int = PART_BLOCKS) -> list[object]:
         "--block-count", BLOCK_COUNT,
         "--main-blkaddr", MAIN_BLKADDR,
         "--main-segments", MAIN_SEGMENTS,
+        "--log-blocksize", LOG_BLOCKSIZE,
+        "--log-blocks-per-seg", LOG_BLOCKS_PER_SEG,
+        "--segs-per-sec", SEGS_PER_SEC,
         "--part-blocks", part_blocks,
     ]
 
@@ -232,6 +235,9 @@ class BoundaryRejectionTests(unittest.TestCase):
             "--block-count", 100,
             "--main-blkaddr", MAIN_BLKADDR,
             "--main-segments", MAIN_SEGMENTS,
+            "--log-blocksize", LOG_BLOCKSIZE,
+            "--log-blocks-per-seg", LOG_BLOCKS_PER_SEG,
+            "--segs-per-sec", SEGS_PER_SEC,
             "--part-blocks", PART_BLOCKS,
         )
         self.assertNotEqual(res.returncode, 0)
@@ -242,6 +248,9 @@ class BoundaryRejectionTests(unittest.TestCase):
             "--block-count", BLOCK_COUNT,
             "--main-blkaddr", MAIN_BLKADDR,
             "--main-segments", MAIN_SEGMENTS,
+            "--log-blocksize", LOG_BLOCKSIZE,
+            "--log-blocks-per-seg", LOG_BLOCKS_PER_SEG,
+            "--segs-per-sec", SEGS_PER_SEC,
             "--part-blocks", 100000,
         )
         self.assertEqual(res.returncode, 1)
@@ -264,6 +273,64 @@ class HelperScriptTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, f"bash -n failed for {BUILD_SH}: {res.stderr}")
+
+
+class ManualModeHardeningTests(unittest.TestCase):
+    """2027-01-02 review: manual mode needs explicit superblock params, anchored dump regex,
+    no mixed dump/manual inputs, and nonpositive / oversized slack rejection."""
+
+    def test_manual_requires_explicit_superblock_params(self):
+        res = _run_calc(
+            "--block-count", BLOCK_COUNT,
+            "--main-blkaddr", MAIN_BLKADDR,
+            "--main-segments", MAIN_SEGMENTS,
+            "--part-blocks", PART_BLOCKS,
+        )
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("--log-blocksize", res.stderr)
+        self.assertNotIn("ioctl_target", res.stdout)
+
+    def test_dump_with_manual_block_count_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            dump = Path(td) / "dump.txt"
+            dump.write_text(_dump_text(), encoding="utf-8")
+            res = _run_calc("--dump-file", dump, "--part-blocks", PART_BLOCKS, "--block-count", BLOCK_COUNT)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("FAIL:", res.stdout)
+        self.assertNotIn("ioctl_target", res.stdout)
+
+    def test_parse_dump_does_not_match_suffix_field(self):
+        calc = _load_calc_module()
+        with tempfile.TemporaryDirectory() as td:
+            dump = Path(td) / "dump.txt"
+            text = _dump_text().replace(
+                "block_count        [0x 34d9e53 : 55418451]\n",
+                "user_block_count   [0x 34d9e53 : 55418451]\n",
+            )
+            dump.write_text(text, encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                calc.parse_dump(str(dump))
+
+    def test_nonpositive_part_blocks_is_rejected(self):
+        res = _run_calc(*_fs_fields(), "--part-blocks", "0")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("FAIL:", res.stdout)
+        self.assertNotIn("ioctl_target", res.stdout)
+
+    def test_slack_not_smaller_than_blocks_per_sec_is_rejected(self):
+        res = _run_calc(
+            "--block-count", MAIN_BLKADDR + MAIN_SEGMENTS * 512 + 512,
+            "--main-blkaddr", MAIN_BLKADDR,
+            "--main-segments", MAIN_SEGMENTS,
+            "--log-blocksize", LOG_BLOCKSIZE,
+            "--log-blocks-per-seg", LOG_BLOCKS_PER_SEG,
+            "--segs-per-sec", SEGS_PER_SEC,
+            "--part-blocks", PART_BLOCKS,
+        )
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("slack=", res.stdout)
+        self.assertIn("FAIL:", res.stdout)
+        self.assertNotIn("ioctl_target", res.stdout)
 
 
 if __name__ == "__main__":

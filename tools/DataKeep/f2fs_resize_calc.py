@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """f2fs_resize_calc.py — 计算 F2FS_IOC_RESIZE_FS 的目标块数（4K 块），并校验对齐。
 
-用法（示例为本机 TB322FC 实测值）：
+用法（示例为本机 TB322FC 实测值；优先用 --dump-file 自动读取超级块参数）：
   python3 f2fs_resize_calc.py --dump-file dump.txt --part-blocks 29361752
-或手动给出超级块字段（仅支持已验证的 4K block / 512 块每段 / 1 段每 section）：
+或手动给出超级块字段（必须显式传入从 dump.txt 读出的三项超级块参数；
+仅支持已验证的 4K block / 512 块每段 / 1 段每 section）：
   python3 f2fs_resize_calc.py --block-count 55418451 --main-blkaddr 171520 \
-      --main-segments 107904 --part-blocks 29361752
+      --main-segments 107904 --log-blocksize 12 --log-blocks-per-seg 9 \
+      --segs-per-sec 1 --part-blocks 29361752
 
-公式（参考 hackios-xnu-kernel/tools/userdata-carve.py）：
+公式：
   slack        = block_count - (main_blkaddr + main_segments * blocks_per_seg)
   new_segments = (part_blocks - slack - main_blkaddr) // blocks_per_seg   # reserve slack so new_block_count <= part_blocks
   ioctl_target = main_blkaddr + new_segments * blocks_per_seg   # 传给 F2FS_IOC_RESIZE_FS 的 4K 块数
@@ -37,7 +39,7 @@ def parse_dump(path):
         text = fh.read()
 
     def pick(name):
-        m = re.search(rf"{name}\s+\[[^\]]*:\s*(\d+)\]", text)
+        m = re.search(rf"(?m)^\s*{re.escape(name)}\s+\[[^\]]*:\s*(\d+)\]", text)
         if not m:
             raise SystemExit(f"dump 文件里找不到字段 {name}：{path}")
         return int(m.group(1))
@@ -111,6 +113,15 @@ def main():
     args = ap.parse_args()
 
     if args.dump_file:
+        mixed = [flag for flag, val in (
+            ("--block-count", args.block_count),
+            ("--main-blkaddr", args.main_blkaddr),
+            ("--main-segments", args.main_segments),
+            ("--blocks-per-seg", args.blocks_per_seg),
+        ) if val is not None]
+        if mixed:
+            print("FAIL: --dump-file 不能与 " + " / ".join(mixed) + " 混用（手动参数会被忽略，可能造成误判）")
+            return 1
         sb = parse_dump(args.dump_file)
         bc = sb["block_count"]
         mb = sb["main_blkaddr"]
@@ -130,10 +141,24 @@ def main():
     else:
         if None in (args.block_count, args.main_blkaddr, args.main_segments):
             ap.error("需要 --dump-file，或同时给 --block-count/--main-blkaddr/--main-segments")
+        missing = [flag for flag, val in (
+            ("--log-blocksize", args.log_blocksize),
+            ("--log-blocks-per-seg", args.log_blocks_per_seg),
+            ("--segs-per-sec", args.segs_per_sec),
+        ) if val is None]
+        if missing:
+            ap.error("手动模式必须显式传入从 dump.txt 读出的超级块参数: " + ", ".join(missing) + "（推荐改用 --dump-file）")
         bc, mb, ms = args.block_count, args.main_blkaddr, args.main_segments
-        lbs = EXPECTED_LOG_BLOCKSIZE if args.log_blocksize is None else args.log_blocksize
-        lbps = EXPECTED_LOG_BLOCKS_PER_SEG if args.log_blocks_per_seg is None else args.log_blocks_per_seg
-        sps = EXPECTED_SEGS_PER_SEC if args.segs_per_sec is None else args.segs_per_sec
+        lbs = args.log_blocksize
+        lbps = args.log_blocks_per_seg
+        sps = args.segs_per_sec
+
+    bad_nonpos = [f"{name}={val}" for name, val in (
+        ("block_count", bc), ("main_blkaddr", mb), ("segment_count_main", ms), ("part_blocks", args.part_blocks),
+    ) if val <= 0]
+    if bad_nonpos:
+        print("FAIL: 块数/偏移必须 > 0: " + ", ".join(bad_nonpos))
+        return 1
 
     problems = check_superblock_params(lbs, lbps, sps)
     if problems:
@@ -153,6 +178,9 @@ def main():
     slack = bc - (mb + ms * k)
     if slack < 0:
         raise SystemExit(f"数据异常：slack={slack} < 0（block_count/main_blkaddr/main_segments 不一致）")
+    if slack >= blocks_per_sec:
+        print(f"FAIL: slack={slack} 必须小于 blocks_per_sec={blocks_per_sec}（超级块数据异常或与已验证布局不符）")
+        return 1
     new_segs = (args.part_blocks - slack - mb) // k
     if new_segs <= 0:
         print("FAIL: new main segment count <= 0 (part_blocks too small or slack too large)")
