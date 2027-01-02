@@ -1,0 +1,204 @@
+{
+  "schema_version": 2,
+  "feed_name": "GitHub 社区自动发现",
+  "updated_at": "2027-01-02T12:43:00Z",
+  "items": [
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-color",
+      "name": "内屏色彩",
+      "version": "1.0.1",
+      "author": "BlissBabel",
+      "description": "在内屏预览和切换 P3、sRGB、鲜艳模式，支持恢复系统原色。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-color/releases/download/v1.0.1/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "9d0b0ac6d5e00c85b3b2e764bc3708ea8abbd7f082602af133329dac242712ce",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-02T09:19:09Z",
+      "repo_url": "https://github.com/chenyuhao0628/elden-desktop-color",
+      "source_repo": "chenyuhao0628/elden-desktop-color"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-display",
+      "name": "外接显示增强",
+      "version": "1.0.1",
+      "author": "BlissBabel",
+      "description": "连接外屏后切换扩展、镜像和仅外屏，调整 HiDPI 缩放。请先在 EldenCenter 选择双屏。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-display/releases/download/v1.0.1/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "27ed1ac55184f6b6f639d274d8a179f52706444c67feeb52ab1e47177f40cbf2",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-02T09:19:16Z",
+      "repo_url": "https://github.com/chenyuhao0628/elden-desktop-display",
+      "source_repo": "chenyuhao0628/elden-desktop-display"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-gestures",
+      "name": "全面屏手势",
+      "version": "1.0.2",
+      "author": "BlissBabel",
+      "description": "在屏幕底部轻点、长按或滑动，切换应用、显示桌面或呼出键盘。可自定义手势和内屏缩放。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-gestures/releases/download/v1.0.2/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "bf57f2121849a43e5385f455214e9b2caa642f711859524e7844a45d6a35b87b",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-02T08:26:58Z",
+      "repo_url": "https://github.com/chenyuhao0628/elden-desktop-gestures",
+      "source_repo": "chenyuhao0628/elden-desktop-gestures"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-library",
+      "name": "触控应用库",
+      "version": "1.0.1",
+      "author": "BlissBabel",
+      "description": "用大图标浏览、翻页和启动应用。可以单独从侧栏打开，也可配合全面屏手势使用。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-library/releases/download/v1.0.1/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "f8c459d2ebf2144d5760cf93d272ccf6f25262020792e60e3e436e91e764baab",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-02T09:19:22Z",
+      "repo_url": "https://github.com/chenyuhao0628/elden-desktop-library",
+      "source_repo": "chenyuhao0628/elden-desktop-library"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-tone",
+      "name": "智能原彩",
+      "version": "1.0.1",
+      "author": "BlissBabel",
+      "description": "按环境光和时段调整内屏原彩强度。前摄辅助默认关闭，可在面板里单独开启。适用于 macOS 27.3（26C62）。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-tone/releases/download/v1.0.1/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "c62707781ba893356079f327958d5452e0318845f5c8c67611fa789bb0c2c5e2",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-02T09:19:29Z",
+      "repo_url": "https://github.com/chenyuhao0628/elden-desktop-tone",
+      "source_repo": "chenyuhao0628/elden-desktop-tone"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-desktop-windows",
+      "name": "窗口管理增强",
+      "version": "1.0.0",
+      "author": "BlissBabel",
+      "description": "切换应用时自动铺满或全屏，支持台前调度和 Steam。首次使用请按提示允许辅助功能，在菜单栏随时暂停。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-windows/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "e526b362d36c9f121800f48bcff027a1e32d4f2c897426479b8407ea89dec032",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-01T17:17:43Z",
+      "repo_url": "https://github.com/chenyuhao0628/elden-desktop-windows",
+      "source_repo": "chenyuhao0628/elden-desktop-windows"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-keyboard-centered",
+      "name": "居中全尺寸键盘",
+      "version": "1.0.0",
+      "author": "ssigpoy",
+      "description": "调整两侧功能键宽度，让字母区居中，保留六行按键、长按和方向键。请使用 v1.1.3 或更高版本。",
+      "kind": "layout_pack",
+      "slot": "keyboard.layout",
+      "download_url": "https://github.com/chenyuhao0628/elden-keyboard-centered/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "f888b64997e2966e5385a269c3c00b1d38039faa69d5f3c83a71fb7059cc4a00",
+      "capabilities": [],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-01T17:20:05Z",
+      "repo_url": "https://github.com/chenyuhao0628/elden-keyboard-centered",
+      "source_repo": "chenyuhao0628/elden-keyboard-centered"
+    },
+    {
+      "id": "io.github.chenyuhao0628.elden-keyboard-phone",
+      "name": "手机式触屏键盘",
+      "version": "1.0.0",
+      "author": "ssigpoy",
+      "description": "大空格、独立符号和数字页，底栏可切换输入法、选择、复制、粘贴或收起。请使用 v1.1.3 或更高版本。",
+      "kind": "layout_pack",
+      "slot": "keyboard.layout",
+      "download_url": "https://github.com/chenyuhao0628/elden-keyboard-phone/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "27205759076883d9880b1c388ce47b4b64a48c4be8fea6df96d6ecc63fedc16c",
+      "capabilities": [],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-01T17:19:48Z",
+      "repo_url": "https://github.com/chenyuhao0628/elden-keyboard-phone",
+      "source_repo": "chenyuhao0628/elden-keyboard-phone"
+    },
+    {
+      "id": "io.github.dr02ac.elden-key-shortcuts",
+      "name": "音量键快捷键",
+      "version": "1.1.0",
+      "author": "dr02ac",
+      "description": "把音量加/减键变成快捷键：单击、长按分别独立设置、同时生效，两键共 4 种效果。一键复制粘贴、实体回车、切换应用、聚焦搜索、语音输入，还能自定义任意组合键，解决平板跑 macOS 没键盘的痛点。首次使用点「去授权」即可。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/dr02ac/elden-key-shortcuts/releases/download/v1.1.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "4eeb7f72ebdecada46050c0f088b529dbf460d0e0295cf8e660e438a82b5113d",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-02T11:43:19Z",
+      "repo_url": "https://github.com/dr02ac/elden-key-shortcuts",
+      "source_repo": "dr02ac/elden-key-shortcuts"
+    },
+    {
+      "id": "io.github.dr02ac.elden-power",
+      "name": "EldenPower 性能调校",
+      "version": "1.0.0",
+      "author": "dr02ac",
+      "description": "给 Y700 四代的 CPU / GPU 放开频率与 Boost 策略：省电、标准、激进一键预设，完整面板可调两簇与 GPU 上限/保底、DCVS 忙时目标、交互保底、升降频间隔与 Savage 热控。首次点「安装服务…」并在系统弹窗输入管理员密码即可。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/dr02ac/elden-power/releases/download/v1.0.0/plugin.eldenpack",
+      "mirror_urls": [],
+      "sha256": "27b6ece8862b8b7cf5f2912cac834264204a1ef24e3830c769f372142e1317c8",
+      "capabilities": [
+        "ui.panel"
+      ],
+      "min_host_version": "3.1.0",
+      "stars": 0,
+      "updated_at": "2027-01-02T09:43:36Z",
+      "repo_url": "https://github.com/dr02ac/elden-power",
+      "source_repo": "dr02ac/elden-power"
+    }
+  ],
+  "discovered_feeds": []
+}
