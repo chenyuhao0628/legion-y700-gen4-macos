@@ -2,9 +2,11 @@
 // EldenCenter sample plugin: rotation-blur-transition
 //
 // Screen-rotation transition for Y700 (TB322FC / macOS 27.3): a full-screen
-// blurred mask (old frame stretched from a 1/32 CPU downscale) is shown when
-// the display orientation changes, then scaled 1.0 -> 1.04 and faded out over
-// 0.45 s while the real interface in the new orientation becomes visible.
+// strongly blurred mask (the old frame downscaled 1/8 and smoothed with three
+// separable box-blur passes, ~100 px Gaussian sigma at native resolution) is
+// shown when the display orientation changes, then scaled 1.0 -> 1.04 and
+// faded out over 0.45 s while the real interface in the new orientation
+// becomes visible.
 //
 // Ported from tools/EldenRotate/rotanim.m (PR #64) to an EldenCenter process
 // plugin (Protocol v2 `extension` style, like plugins/examples/rotation-hud):
@@ -13,6 +15,16 @@
 //   - default state: installed only if the user copies it to the Plugins folder
 //     and approves/enables it in the plugin manager
 //   - standalone debug runs are still possible (no broker env -> no card)
+//
+// v29 (plugin v1.2.0):
+//   - blur: 1/8 downscale + 3-pass separable box blur (clamped edges) replaces
+//     the blocky 1/32 stretch; the mask is smooth and much stronger
+//   - snapshots always use the current CGDisplayBounds of the main display, so
+//     the cached frame has the right orientation after a rotation
+//   - the mask window is a fixed oversized CoverWindow (no setFrame on rotation,
+//     no AppKit screen constraint) that fully covers both 1520x952 and
+//     952x1520 screens; fixes the seam at the screen edges
+//   - CGDisplayRotation watchdog runs at 60 Hz (was 20 Hz)
 //
 // v28 fixes from review:
 //   - main-display changes re-resolve SCDisplay, invalidate pending snapshots,
@@ -82,21 +94,98 @@ static void logmsg(const char *fmt, ...) {
     }
 }
 
-// One-off CPU downscale: the screen image is reduced to 1/32 per axis and the
-// CALayer stretches that tiny bitmap to full screen, which yields a strong blur
-// without CoreImage or any GPU filter.
+// CPU blur for the mask. The snapshot is downscaled to 1/8 per axis and then
+// smoothed with three separable box-blur passes (edges clamped) on that small
+// bitmap. Three box passes approximate a Gaussian with sigma ~= 12.5 px at
+// 1/8 scale, i.e. ~100 px at the native 952x1520 resolution - far smoother
+// and much stronger than the old 1/32 single-step stretch, without CoreImage
+// or a GPU filter. Runs in well under a millisecond on the tiny bitmap.
+static void boxBlur3(const uint8_t *src, uint8_t *dst, size_t w, size_t h, int radius) {
+    size_t bytes = w * h * 4;
+    uint8_t *a = malloc(bytes), *b = malloc(bytes);
+    if (!a || !b) { free(a); free(b); memcpy(dst, src, bytes); return; }
+    memcpy(a, src, bytes);
+    int win = 2 * radius + 1;
+    for (int pass = 0; pass < 3; pass++) {
+        // horizontal: a -> b
+        for (size_t y = 0; y < h; y++) {
+            const uint8_t *row = a + y * w * 4;
+            uint8_t *outRow = b + y * w * 4;
+            for (int c = 0; c < 4; c++) {
+                int sum = 0;
+                for (int k = -radius; k <= radius; k++) {
+                    int x = k < 0 ? 0 : (k >= (int)w ? (int)w - 1 : k);
+                    sum += row[x * 4 + c];
+                }
+                for (size_t x = 0; x < w; x++) {
+                    outRow[x * 4 + c] = (uint8_t)(sum / win);
+                    int xr = (int)x + radius + 1; if (xr > (int)w - 1) xr = (int)w - 1;
+                    int xl = (int)x - radius; if (xl < 0) xl = 0;
+                    sum += row[xr * 4 + c] - row[xl * 4 + c];
+                }
+            }
+        }
+        // vertical: b -> a
+        for (size_t x = 0; x < w; x++) {
+            for (int c = 0; c < 4; c++) {
+                int sum = 0;
+                for (int k = -radius; k <= radius; k++) {
+                    int y = k < 0 ? 0 : (k >= (int)h ? (int)h - 1 : k);
+                    sum += b[(y * w + x) * 4 + c];
+                }
+                for (size_t y = 0; y < h; y++) {
+                    a[(y * w + x) * 4 + c] = (uint8_t)(sum / win);
+                    int yr = (int)y + radius + 1; if (yr > (int)h - 1) yr = (int)h - 1;
+                    int yl = (int)y - radius; if (yl < 0) yl = 0;
+                    sum += b[(yr * w + x) * 4 + c] - b[(yl * w + x) * 4 + c];
+                }
+            }
+        }
+    }
+    memcpy(dst, a, bytes);
+    free(a); free(b);
+}
+
+static void releasePixelData(void *info, const void *data, size_t size) {
+    (void)info; (void)size;
+    free((void *)data);
+}
+
 static CGImageRef createTinyImage(CGImageRef src, size_t sw, size_t sh) {
-    size_t tw = sw / 32, th = sh / 32;
-    if (tw < 8) tw = 8;
-    if (th < 8) th = 8;
+    size_t tw = sw / 8, th = sh / 8;
+    if (tw < 16) tw = 16;
+    if (th < 16) th = 16;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(NULL, tw, th, 8, tw * 4, cs, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
     CGImageRef out = NULL;
     if (ctx) {
-        CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
         CGContextDrawImage(ctx, CGRectMake(0, 0, tw, th), src);
-        out = CGBitmapContextCreateImage(ctx);
+        CGImageRef scaled = CGBitmapContextCreateImage(ctx);
         CGContextRelease(ctx);
+        if (scaled) {
+            CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(scaled));
+            CGImageRelease(scaled);
+            if (data) {
+                size_t bytes = tw * th * 4;
+                uint8_t *blur = malloc(bytes);
+                if (blur && (size_t)CFDataGetLength(data) >= bytes) {
+                    boxBlur3(CFDataGetBytePtr(data), blur, tw, th, 12); // ~100 px sigma at native size
+                    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, blur, bytes, releasePixelData);
+                    if (prov) {
+                        out = CGImageCreate(tw, th, 8, 32, tw * 4, cs,
+                                            (CGBitmapInfo)kCGImageAlphaNoneSkipLast,
+                                            prov, NULL, false, kCGRenderingIntentDefault);
+                        CGDataProviderRelease(prov);
+                    } else {
+                        free(blur);
+                    }
+                } else {
+                    free(blur);
+                }
+                CFRelease(data);
+            }
+        }
     }
     CGColorSpaceRelease(cs);
     return out;
@@ -118,8 +207,8 @@ static CGImageRef createTinyImage(CGImageRef src, size_t sw, size_t sh) {
         if (self.exited) return;
         self.exited = YES;
     }
-    int code = self.failed ? 1 : 0;
     logmsg("record: exit (%s)", self.failed ? "failure" : "ok");
+    int code = self.failed ? 1 : 0;
     exit(code);
 }
 
@@ -309,6 +398,18 @@ static CGImageRef createTinyImage(CGImageRef src, size_t sw, size_t sh) {
 @end
 
 // ---- rotation transition animation (event-driven + 20 Hz watchdog) ----
+// 遮罩窗口需要比屏幕大一圈并覆盖到屏幕之外。AppKit 默认的窗口约束
+// (-constrainFrameRect:toScreen:) 会把越界的窗口拉回屏幕范围内，结果窗口边缘
+// 正好落在屏幕边上（或只差 1px），屏幕边缘就会露出一圈清晰画面。重写为不约束。
+@interface CoverWindow : NSWindow
+@end
+@implementation CoverWindow
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    (void)screen;
+    return frameRect;
+}
+@end
+
 @interface RotAnimator : NSObject
 @property (nonatomic) int lastRot;
 @property (nonatomic, strong) NSWindow *win;
@@ -442,7 +543,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         [self.recorder start];
     }
     [self startWatchdog];
-    logmsg("start: plugins rotation transition (20Hz watchdog) run loop (rot=%d)", self.lastRot);
+    logmsg("start: plugins rotation transition (60Hz watchdog) run loop (rot=%d)", self.lastRot);
     [[NSRunLoop mainRunLoop] run];
     logmsg("start: run loop returned");
 }
@@ -499,7 +600,22 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 }
 
 - (NSRect)mainScreenFrame {
+    // 屏幕旋转完成的瞬间 NSScreen.frame 可能还没更新（要到下一轮 runloop / 通知），
+    // 而 CGDisplayRotation / CGDisplayBounds 已经反映新方向。若此时仍用旧的
+    // NSScreen 尺寸去设置遮罩窗口，0→270（横→竖）时窗口只有新屏的一部分，
+    // 未覆盖的区域露出下面的新界面，形成一条笔直的「切割线」。
+    // 主屏在屏幕坐标系里的原点固定为 (0,0)，尺寸直接取 CGDisplayBounds。
     CGDirectDisplayID mid = CGMainDisplayID();
+    CGRect cb = CGDisplayBounds(mid);
+    if (cb.size.width > 0 && cb.size.height > 0) {
+        for (NSScreen *s in [NSScreen screens]) {
+            NSNumber *num = s.deviceDescription[@"NSScreenNumber"];
+            if (num && (CGDirectDisplayID)[num unsignedIntValue] == mid &&
+                s.frame.size.width == cb.size.width && s.frame.size.height == cb.size.height)
+                return s.frame;
+        }
+        return NSMakeRect(0, 0, cb.size.width, cb.size.height);
+    }
     for (NSScreen *s in [NSScreen screens]) {
         NSNumber *num = s.deviceDescription[@"NSScreenNumber"];
         if (num && (CGDirectDisplayID)[num unsignedIntValue] == mid) return s.frame;
@@ -516,10 +632,6 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
     [self.baseLayer removeAllAnimations];
     self.baseLayer.opacity = 0.0f;
     self.baseLayer.contents = nil;
-    NSRect f = [self mainScreenFrame];
-    [self.win setFrame:f display:NO];
-    self.baseLayer.bounds = CGRectMake(0, 0, f.size.width, f.size.height);
-    self.baseLayer.position = CGPointMake(f.size.width / 2.0, f.size.height / 2.0);
     self.baseLayer.transform = CATransform3DIdentity;
 }
 
@@ -620,8 +732,13 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
     CGDirectDisplayID wantID = self.captureMainDisplayID;
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:d excludingWindows:@[]];
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-    cfg.width = (size_t)d.width;
-    cfg.height = (size_t)d.height;
+    // SCDisplay 的 width/height 是 resolve 那一刻的值，屏幕旋转后同一个
+    // SCDisplay 对象不会更新；继续用旧值截图会让新方向截出的位图尺寸与
+    // 实际屏幕方向相反（例如竖屏截成 1520x952 横图），下一次旋转时就把
+    // 变形的旧帧铺到遮罩上。始终按当前主屏的 CGDisplayBounds 取宽高。
+    CGRect curBounds = CGDisplayBounds(wantID);
+    cfg.width = (size_t)curBounds.size.width;
+    cfg.height = (size_t)curBounds.size.height;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.showsCursor = NO;
     __weak typeof(self) weakSelf = self;
@@ -655,7 +772,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 - (void)startWatchdog {
     if (!self.enabled || self.asleep) return;
     if (self.watchdog) return;
-    self.watchdog = [NSTimer scheduledTimerWithTimeInterval:0.05 target:self selector:@selector(watchdogTick:) userInfo:nil repeats:YES];
+    self.watchdog = [NSTimer scheduledTimerWithTimeInterval:0.016 target:self selector:@selector(watchdogTick:) userInfo:nil repeats:YES];
     self.watchdog.tolerance = 0.01;
 }
 
@@ -717,7 +834,17 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 // Pre-create the full-screen overlay window and its single mask layer (once); hidden normally.
 - (void)buildWindow {
     NSRect frame = [self mainScreenFrame];
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+    // 固定超大窗口（以后方向切换不再 setFrame / 改图层 bounds）。
+    // 关键：主屏旋转时 CG 屏幕坐标系的高度会变（1520x952 <-> 952x1520），但窗口在
+    // WindowServer 里的 CG 位置保持不变。所以要让窗口在 y 方向延伸得足够长
+    // （NS y 从 -800 到 1800，经 CG 换算后覆盖 CG y -848..1752），同时横屏(高 952)
+    // 与竖屏(高 1520)的屏幕都完整落在窗口内部、远离窗口边界，
+    // 屏幕边缘就不会露出一圈清晰画面（“切割线”）。
+    const CGFloat ov = 200.0;
+    const CGFloat ovBottom = 800.0;
+    CGFloat sideW = MAX(frame.size.width, frame.size.height) + 2 * ov;   // 1920
+    CGFloat sideH = 2600.0;
+    NSWindow *win = [[CoverWindow alloc] initWithContentRect:NSMakeRect(-ov, -ovBottom, sideW, sideH)
                                                 styleMask:NSWindowStyleMaskBorderless
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
@@ -735,9 +862,9 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 
     CALayer *base = [CALayer layer];
     base.anchorPoint = CGPointMake(0.5, 0.5);
-    base.bounds = CGRectMake(0, 0, frame.size.width, frame.size.height);
-    base.position = CGPointMake(frame.size.width / 2.0, frame.size.height / 2.0);
-    base.contentsGravity = kCAGravityResize;
+    base.bounds = CGRectMake(0, 0, sideW, sideH);
+    base.position = CGPointMake(sideW / 2.0, sideH / 2.0);
+    base.contentsGravity = kCAGravityResizeAspectFill;
     base.transform = CATransform3DIdentity;
     base.opacity = 0.0f;
     base.backgroundColor = [NSColor clearColor].CGColor;
@@ -746,29 +873,34 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
     [win orderOut:nil];
     self.baseLayer = base;
     self.win = win;
-    logmsg("window: prebuilt %ld frame=%.0fx%.0f", (long)win.windowNumber, (double)frame.size.width, (double)frame.size.height);
+    logmsg("window: prebuilt %ld fixedCover=%.0fx%.0f@%.0f,%.0f", (long)win.windowNumber, (double)sideW, (double)sideH, -ov, -ovBottom);
 }
 
 // Show the tiny bitmap stretched across the main screen (strong blur look), static.
 - (void)showMaskWithTiny:(CGImageRef)tiny {
-    NSRect frame = [self mainScreenFrame];
-    CGFloat cw = frame.size.width > 0 ? frame.size.width : 1280;
-    CGFloat ch = frame.size.height > 0 ? frame.size.height : 720;
+    // 窗口与图层是固定尺寸的超大窗口（见 buildWindow），这里不再改 frame/bounds/position。
+    // 仅更新内容并显形；任何方向下窗口都完整盖住主屏。
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [self.win setFrame:frame display:NO];
     [self.baseLayer removeAllAnimations];
-    self.baseLayer.bounds = CGRectMake(0, 0, cw, ch);
-    self.baseLayer.anchorPoint = CGPointMake(0.5, 0.5);
-    self.baseLayer.position = CGPointMake(cw / 2.0, ch / 2.0);
     self.baseLayer.transform = CATransform3DIdentity;
     self.baseLayer.opacity = 1.0f;
-    self.baseLayer.contentsGravity = kCAGravityResize;
+    // 保持长宽比铺满（方形窗口下总是填满）；旧帧与新方向比例不同时裁剪而非拉伸。
+    self.baseLayer.contentsGravity = kCAGravityResizeAspectFill;
     self.baseLayer.backgroundColor = [NSColor clearColor].CGColor;
     self.baseLayer.contents = (__bridge id)tiny;
     [CATransaction commit];
     [self.win orderFrontRegardless];
     [CATransaction flush];
+    if (gVerbose) {
+        NSRect wf = self.win.frame;
+        CGRect cb = CGDisplayBounds(CGMainDisplayID());
+        logmsg("mask: win=%.0fx%.0f@%.0f,%.0f cg=%.0fx%.0f tiny=%zux%zu cover=%.0fx%.0f",
+               (double)wf.size.width, (double)wf.size.height, (double)wf.origin.x, (double)wf.origin.y,
+               (double)cb.size.width, (double)cb.size.height,
+               CGImageGetWidth(tiny), CGImageGetHeight(tiny),
+               (double)self.baseLayer.bounds.size.width, (double)self.baseLayer.bounds.size.height);
+    }
 }
 
 // Display reconfiguration is starting (old orientation still current): show the
@@ -930,13 +1062,9 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 - (void)demoFire:(NSTimer *)t {
     if (!self.enabled) return;
     if (gRed) {
-        NSRect frame = [self mainScreenFrame];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        [self.win setFrame:frame display:NO];
         [self.baseLayer removeAllAnimations];
-        self.baseLayer.bounds = CGRectMake(0, 0, frame.size.width, frame.size.height);
-        self.baseLayer.position = CGPointMake(frame.size.width / 2.0, frame.size.height / 2.0);
         self.baseLayer.contents = nil;
         self.baseLayer.transform = CATransform3DIdentity;
         self.baseLayer.opacity = 1.0f;

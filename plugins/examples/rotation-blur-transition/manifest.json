@@ -1,9 +1,9 @@
 {
   "id": "com.elden.example.rotation-blur-transition",
   "name": "旋转模糊过渡",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Elden Community",
-  "description": "屏幕方向切换时显示 0.45s 全屏模糊遮罩过渡（ScreenCaptureKit 单帧截图 + 纯 CPU 降采样）。需要屏幕录制权限；默认不启用，安装后请在插件管理中批准开启。",
+  "description": "屏幕方向切换时显示 0.45s 全屏强模糊遮罩过渡（ScreenCaptureKit 单帧截图 + 1/8 下采样三遍盒式模糊，等效高斯 σ≈100px；固定超大遮罩窗口等比铺满，任意方向无露边）。需要屏幕录制权限；默认不启用，安装后请在插件管理中批准开启。",
   "entrypoint": "rotation-blur-transition",
   "capabilities": [
     "ui.card"

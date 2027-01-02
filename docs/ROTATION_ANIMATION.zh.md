@@ -9,17 +9,17 @@
 
 `rotation-blur-transition` 是常驻在 EldenCenter 插件宿主下的进程插件：屏幕方向切换（`CGDisplayRotation` 变化，0/90/180/270 任意变化）时，用一个最高层级的**透明**全屏 `NSWindow` 做一次“全屏模糊遮罩”过渡：
 
-1. **回调 + 20 Hz 轻量 watchdog**：`CGDisplayRegisterReconfigurationCallback` 与 `NSApplicationDidChangeScreenParametersNotification` 作为事件源；由于 TB322FC 的 `sm8750-rotated` 两者都不触发（实机日志无任何 rotate 记录），另有 20 Hz `NSTimer` 只读取一次 `CGDisplayRotation()`（无采集、无进程扫描）。息屏/休眠由 `NSWorkspace` 通知暂停，禁用插件或关闭卡片开关时也会停止 watchdog。
-2. **按需单帧抓取 + 缓存旧画面**：启动就绪、每次淡出结束、前台应用切换时用 `SCScreenshotManager` 抓一帧，由 CPU 缩到 1/32（`CGBitmapContext`）缓存为模糊位图；旋转发生时立即用缓存的旧方向画面作遮罩，无缓存时才异步补抓一帧兜底。**没有** 30 FPS 常驻流、没有 CoreImage/CIContext。
+1. **回调 + 60 Hz 轻量 watchdog**：`CGDisplayRegisterReconfigurationCallback` 与 `NSApplicationDidChangeScreenParametersNotification` 作为事件源；由于 TB322FC 的 `sm8750-rotated` 两者都不触发（实机日志无任何 rotate 记录），另有 60 Hz `NSTimer` 只读取一次 `CGDisplayRotation()`（无采集、无进程扫描）。息屏/休眠由 `NSWorkspace` 通知暂停，禁用插件或关闭卡片开关时也会停止 watchdog。
+2. **按需单帧抓取 + 缓存旧画面**：启动就绪、每次淡出结束、前台应用切换时用 `SCScreenshotManager` 抓一帧。抓帧尺寸始终取主屏当前的 `CGDisplayBounds`（屏幕旋转后旧 `SCDisplay` 对象的 `width/height` 不会更新，沿用旧尺寸会把新方向截成错误比例，下一次切换的遮罩就变形）。截图由 CPU 缩到 1/8 后做 3 遍可分离盒式模糊（边缘 clamp，等效高斯 σ≈100 px @ 952×1520），缓存为强模糊位图；旋转发生时立即用缓存的旧方向画面作遮罩，无缓存时才异步补抓一帧兜底。**没有** 30 FPS 常驻流、没有 CoreImage/CIContext。
 3. **淡出**：0.45 s 内遮罩整体轻微放大（1.0 → 1.04）并淡出（ease `[0.30,0,0.20,1]`），随后 `orderOut`，露出新方向界面。
-4. **不旋转、不裁切、不变形**旧图：只有“模糊位图 + 微微放大 + 淡出”，动画窗口透明（`opaque=NO`），没有黑罩。
+4. **等比铺满、不拉伸**旧图：模糊位图以 `kCAGravityResizeAspectFill` 铺满遮罩层，保持长宽比（旧帧与新方向比例不同时居中裁剪）。遮罩窗口是固定的超大 `CoverWindow`（1920×2600，原点 (-200,-800)，重写 `constrainFrameRect:toScreen:` 不做屏幕内约束），横屏 1520×952 与竖屏 952×1520 两种主屏都完整落在窗口内部。方向切换时**不再** `setFrame` 或改图层 bounds——主屏旋转时 CG 坐标高度会变（1520×952 ↔ 952×1520）而窗口的 CG 位置不变；固定为屏幕大小或方形窗口会让遮罩在屏幕一边只盖住约 75%，留下明显的“切割线”。动画窗口透明（`opaque=NO`），没有黑罩。
 5. **不触碰 Assistive Control / 键盘进程**；旧版中杀进程、扫描 PID、重新拉起键盘等逻辑已删除。
 6. **抓帧失败即不动**：没有屏幕录制权限或截图失败时直接交给系统原生切换（无过渡）；`CGDisplayCreateImage` 在 macOS 15 已 obsolete，不再使用。
 
 ### 插件集成与评审修复
 
 - **Broker 握手与卡片**：由 EldenCenter 启动时通过 `ELDEN_BROKER_SOCK` / `ELDEN_PLUGIN_ID` / `ELDEN_PLUGIN_TOKEN` 连接 Broker 并发送 `hello`；注册「插件页」卡片 `ui.card.set`（声明 `ui.card` 能力）：显示状态、**启用/停用切换**（`transition_enabled`）与**预览**按钮（`preview_transition`）。宿主断开 Broker 时插件自动退出。不设置 broker 环境变量时可直接独立运行用于调试。
-- **主显示器变化**：检测到 `CGMainDisplayID()` 变化时，重新解析并绑定 `SCDisplay`、递增 `captureEpoch` 并使所有在途截图失效、清空旧显示器缓存、按新主屏重建遮罩窗口位置/尺寸，然后重新准备抓帧。
+- **主显示器变化**：检测到 `CGMainDisplayID()` 变化时，重新解析并绑定 `SCDisplay`、递增 `captureEpoch` 并使所有在途截图失效、清空旧显示器缓存并重新准备抓帧；遮罩窗口是固定尺寸的超大窗口，无需重建。
 - **非旋转的显示配置变化**：完成回调（非 begin 的 `CGDisplayRegisterReconfigurationCallback`）或屏幕参数通知到达时若方向未变，立即清除已显示的 precover 遮罩并取消其待处理超时，不再等 0.6 s 超时，同时刷新该分辨率下的缓存帧。
 - **截图时序**：每次 `SCScreenshotManager` 请求分配递增的序号（`captureSeq`）；只有“仍是最新请求且主显示器未变”的回调才能发布画面到缓存或遮罩，旧请求晚到会被丢弃并释放，避免旧方向帧覆盖新帧。
 - **默认不启用**：插件文件位于 `plugins/examples/rotation-blur-transition/`，不在默认安装/启用列表；只有用户自行构建/复制到插件目录并在插件管理中批准/开启后才会运行。
@@ -70,6 +70,11 @@ bash plugins/examples/rotation-blur-transition/build.sh --install
 
 ## 5. 已知限制 / 实测数据
 
+- **2027-01-02 v1.2.0 改进与复测**（TB322FC / macOS 27.3 / EldenCenter 3.0.0）：
+  - 旧版把画面缩到 1/32 再直接拉伸（29×47 / 47×29 的块状）→ 改为 1/8 下采样 + 3 遍盒式模糊（`boxBlur3`，等效 σ≈100 px），过渡帧呈平滑的大色块。
+  - 旧版 `SCDisplay.width/height` 在旋转后不更新，截出的新方向缓存尺寸与实际方向相反（例如 0° 竖屏截成 1520×952 横图）；改为每次抓帧都取主屏当前 `CGDisplayBounds`。修正后旋转完成后的缓存尺寸与新方向一致（270→0 后 `cache: seeded 952x1520`，0→270 后 `cache: seeded 1520x952`）。
+  - 实机 0→270 的 20 ms 抽帧复测（1920×1920 窗口版，即把窗口从屏幕尺寸放大并重写 `constrainFrameRect:toScreen:` 之后）：过渡首帧起整屏为平滑模糊、无边缘露边（此前在 1520×952 左右边缘可见清晰带）。竖屏方向（270→0）当时仍发现窗口只盖住上方约 75%（下方 25% 露出清晰画面与 Dock）；已把窗口加长到 1920×2600（NS y 从 -800 到 1800），使主屏在两种方向下的 CG 高度（952 / 1520）都完整落在窗口内。
+  - 方向轮询从 20 Hz 提高到 60 Hz（旋转后遮罩出现延迟从最多约 50 ms 降到 ≤16 ms）。
 - **2027-01-01 插件版实机测试**（TB322FC / macOS 27.3 / EldenCenter 3.0.0）：
   - 以用户插件安装到 `~/Library/Application Support/Elden/Plugins/rotation-blur-transition/`，批准后插件状态 `running`；宿主已有屏幕录制权限（responsible = `org.elden.EldenCenter`），`SCShareableContent`/`SCScreenshotManager` 正常返回 1520×952 单帧。
   - 用 `sm8750-rotated --set` 依次实机切换 270→90、90→0、0→90、90→180、180→270（以及 0.15 s 内 90→270 快速连续切换）：插件日志每次都有 `rotate A -> B`、`anim A -> B dur=0.45 tiny=47x29`、`hidden (fade complete, animating=1)`，随后 `cache: seeded 1520x952` 刷新新方向缓存；快速连续切换两次都被检测到，没有卡在旧遮罩。
